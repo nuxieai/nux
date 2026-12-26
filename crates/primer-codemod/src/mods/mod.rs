@@ -6,11 +6,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use primer_compile::syntax::Use;
+use primer_compile::read;
+use primer_compile::syntax::{Pos, Span, Use};
 
-use crate::ast_edit::{delete_line, format_use_line, format_use_name};
+use crate::ast_edit::{delete_lines, format_use_line, format_use_name, line_char_len, line_count};
 use crate::codemod::{Codemod, FileContext, FileTransform};
-use crate::patch::FileEdit;
+use crate::patch::{FileEdit, apply_edits_best_effort};
+
+/// Maximum internal passes for [`SyntaxFixes`] when parser edits overlap (for
+/// example, a multi-line tab-indentation edit enclosing a `--` comment edit).
+const MAX_SYNTAX_FIX_PASSES: usize = 4;
 
 /// Applies every machine-applicable parser-level fix offered by
 /// `primer_compile::read` on a single `.pr` file or Markdown fence (e.g.
@@ -29,18 +34,92 @@ impl Codemod for SyntaxFixes {
 
     fn description(&self) -> &'static str {
         "Runs primer_compile::read on each file (or ```primer Markdown block) and applies all \
-         non-overlapping machine-applicable syntax edits (`--` comments, `#a dark #b` tokens, \
-         tab indentation, `if ... then`, etc.) without needing full folder compilation."
+         machine-applicable syntax edits (`--` comments, `#a dark #b` tokens, tab indentation, \
+         `if ... then`, etc.) iteratively until stable without needing full folder compilation."
     }
 
     fn transform_file(&self, ctx: &FileContext<'_>) -> FileTransform {
-        let mut edits = Vec::new();
-        for refusal in &ctx.parsed.refusals {
-            if let Some(write) = &refusal.write {
-                edits.push(FileEdit::from(write).with_label(refusal.id));
+        let initial_edits: Vec<FileEdit> = ctx
+            .parsed
+            .refusals
+            .iter()
+            .filter_map(|refusal| {
+                refusal
+                    .write
+                    .as_ref()
+                    .map(|write| FileEdit::from(write).with_label(refusal.id))
+            })
+            .collect();
+
+        if initial_edits.is_empty() {
+            return FileTransform::default();
+        }
+
+        let first_pass = apply_edits_best_effort(ctx.source, &initial_edits);
+        if !first_pass.changed {
+            return FileTransform::default();
+        }
+
+        // Fast path: if pass 1 had no skipped/overlapping edits AND a follow-up
+        // parse produces no additional fixes, return the exact fine-grained edits.
+        if first_pass.skipped == 0 {
+            let next_parsed = read(&first_pass.text);
+            let has_more = next_parsed.refusals.iter().any(|r| r.write.is_some());
+            if !has_more {
+                return FileTransform { edits: initial_edits, reviews: Vec::new() };
             }
         }
-        FileTransform { edits, reviews: Vec::new() }
+
+        // Multi-pass resolution for overlapping parser edits (such as tab
+        // indentation spanning a `--` comment): converge iteratively and emit
+        // one whole-file replacement span so strict patching stays conflict-free.
+        let mut current = first_pass.text;
+        for _ in 1..MAX_SYNTAX_FIX_PASSES {
+            let parsed = read(&current);
+            let pass_edits: Vec<FileEdit> = parsed
+                .refusals
+                .iter()
+                .filter_map(|refusal| {
+                    refusal
+                        .write
+                        .as_ref()
+                        .map(|write| FileEdit::from(write).with_label(refusal.id))
+                })
+                .collect();
+            if pass_edits.is_empty() {
+                break;
+            }
+            let outcome = apply_edits_best_effort(&current, &pass_edits);
+            if !outcome.changed {
+                break;
+            }
+            current = outcome.text;
+        }
+
+        if current == ctx.source {
+            return FileTransform::default();
+        }
+
+        let Some(whole) = whole_file_span(ctx.source) else {
+            return FileTransform::default();
+        };
+        FileTransform {
+            edits: vec![FileEdit::new(whole, current).with_label("syntax-fixes.multi-pass")],
+            reviews: Vec::new(),
+        }
+    }
+}
+
+fn whole_file_span(source: &str) -> Option<Span> {
+    if source.is_empty() {
+        return Some(Span::new(Pos::new(1, 1), Pos::new(1, 1)));
+    }
+    let last_line = line_count(source);
+    if source.ends_with('\n') {
+        Some(Span::new(Pos::new(1, 1), Pos::new(last_line.saturating_add(1), 1)))
+    } else {
+        let end_col = line_char_len(source, last_line)?.saturating_add(1);
+        Some(Span::new(Pos::new(1, 1), Pos::new(last_line, end_col)))
     }
 }
 
@@ -66,6 +145,7 @@ impl Codemod for DedupeUses {
 
     fn transform_file(&self, ctx: &FileContext<'_>) -> FileTransform {
         let mut edits = Vec::new();
+        let mut lines_to_delete: Vec<u32> = Vec::new();
         // Group indices by `(exported, module_path)`.
         let mut groups: BTreeMap<(bool, &str), Vec<&Use>> = BTreeMap::new();
         for used in &ctx.parsed.file.uses {
@@ -108,19 +188,24 @@ impl Codemod for DedupeUses {
                         merged_names.push(formatted);
                     }
                 }
-                if let Some(del) = delete_line(ctx.source, extra.span.start.line) {
-                    edits.push(del.with_label("dedupe-uses.remove-duplicate-line"));
-                    changed_first = true;
-                }
+                lines_to_delete.push(extra.span.start.line);
+                changed_first = true;
             }
 
-            if changed_first {
+            if changed_first
+                && let Some(formatted) = format_use_line(exported, &merged_names, module)
+            {
                 edits.push(
-                    FileEdit::new(first.span, format_use_line(exported, &merged_names, module))
-                        .with_label("dedupe-uses.merge"),
+                    FileEdit::new(first.span, formatted).with_label("dedupe-uses.merge"),
                 );
             }
         }
+
+        edits.extend(delete_lines(
+            ctx.source,
+            &lines_to_delete,
+            Some("dedupe-uses.remove-duplicate-line"),
+        ));
 
         FileTransform { edits, reviews: Vec::new() }
     }
@@ -174,6 +259,24 @@ mod tests {
     }
 
     #[test]
+    fn syntax_fixes_handles_overlapping_tab_indent_and_dash_comment() {
+        let codemod = find_codemod("syntax-fixes").expect("registered");
+        let src = "component Main\n\tview\n\t\t-- inside tabbed block\n\t\ttext \"ok\"\n";
+        let files = vec![("main.pr".to_owned(), src.to_owned())];
+        let report = run_codemod(
+            codemod,
+            &files,
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("must resolve overlapping parser fixes cleanly");
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(
+            report.files[0].after,
+            "component Main\n  view\n    // inside tabbed block\n    text \"ok\"\n"
+        );
+    }
+
+    #[test]
     fn dedupe_uses_merges_duplicate_module_imports_preserving_comments() {
         let codemod = find_codemod("dedupe-uses").expect("registered");
         let src = "\
@@ -206,5 +309,28 @@ component Main
     text \"hi\"
 "
         );
+    }
+
+    #[test]
+    fn dedupe_uses_merges_three_consecutive_imports_at_eof_and_escapes_paths() {
+        let codemod = find_codemod("dedupe-uses").expect("registered");
+
+        for trailing_nl in ["\n", ""] {
+            let src = format!(
+                "use a from \"x\\\"y\"\nuse b from \"x\\\"y\"\nuse c from \"x\\\"y\"{trailing_nl}"
+            );
+            let files = vec![("main.pr".to_owned(), src)];
+            let report = run_codemod(
+                codemod,
+                &files,
+                MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+            )
+            .expect("coalesced eof deletions + escaped path");
+            assert_eq!(report.files.len(), 1);
+            assert_eq!(
+                report.files[0].after,
+                format!("use a, b, c from \"x\\\"y\"{trailing_nl}")
+            );
+        }
     }
 }

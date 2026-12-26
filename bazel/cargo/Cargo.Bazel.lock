@@ -1,5 +1,5 @@
 {
-  "checksum": "3e602ddbd4a3a2e91c94c0dfc50ad979e4894d845244739fd6b09f60ae04e3f5",
+  "checksum": "6dc5b65ab414c0c18f901a7f7561302e321ce5f126ab298690f4eb0e1b31a606",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -6893,6 +6893,23 @@
       ],
       "version": "0.2.37"
     },
+    "primer-codemod 0.17.0": {
+      "common_attrs": {
+        "edition": "2024"
+      },
+      "library_target_name": "primer_codemod",
+      "name": "primer-codemod",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "primer_codemod",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.17.0"
+    },
     "primer-compile 0.17.0": {
       "common_attrs": {
         "edition": "2024"
@@ -11441,6 +11458,7 @@
     "nuxie-scene-compiler 0.1.0": "bazel/cargo/nuxie-scene-compiler",
     "perf-compare 0.17.0": "bazel/cargo/perf-compare",
     "pixel-compare 0.17.0": "bazel/cargo/pixel-compare",
+    "primer-codemod 0.17.0": "bazel/cargo/primer-codemod",
     "primer-compile 0.17.0": "bazel/cargo/primer-compile",
     "primer-folder 0.17.0": "bazel/cargo/primer-folder",
     "primer-map 0.17.0": "bazel/cargo/primer-map",

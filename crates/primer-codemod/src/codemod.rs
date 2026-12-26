@@ -46,6 +46,9 @@ pub struct ManualReview {
 /// One modified file produced by [`crate::fix_folder`] or [`run_codemod`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileChange {
+    /// Exact 0-based index into the caller's input `files` slice so write
+    /// targets never depend on lossy display paths.
+    pub index: usize,
     pub path: String,
     pub before: String,
     pub after: String,
@@ -75,7 +78,7 @@ pub trait Codemod: Sync {
 /// Options for [`run_codemod`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MigrateOptions {
-    /// Run a second pass on every modified output and fail with
+    /// Run a second pass against the complete migrated file set and fail with
     /// [`MigrateError::NotIdempotent`] if the second pass produces any edits.
     pub verify_idempotent: bool,
     /// Also extract and transform fenced ```` ```primer ```` blocks in `.md`
@@ -202,7 +205,11 @@ pub fn run_codemod(
     let mut markdown_blocks_scanned = 0usize;
     let mut markdown_blocks_changed = 0usize;
 
-    for (path, source) in files {
+    // Build the post-pass-1 snapshot across ALL files first so cross-file
+    // idempotency verification sees the complete migrated project.
+    let mut migrated_files: Vec<(String, String)> = files.to_vec();
+
+    for (index, (path, source)) in files.iter().enumerate() {
         if path.ends_with(".pr") {
             files_scanned = files_scanned.saturating_add(1);
             let parsed = read(source);
@@ -215,24 +222,8 @@ pub fn run_codemod(
             })?;
 
             if outcome.changed {
-                if options.verify_idempotent {
-                    let parsed2 = read(&outcome.text);
-                    let ctx2 = FileContext {
-                        path,
-                        source: &outcome.text,
-                        parsed: &parsed2,
-                        all_files: files,
-                    };
-                    let second = codemod.transform_file(&ctx2);
-                    let second_out = apply_edits(&outcome.text, &second.edits).map_err(|error| {
-                        MigrateError::Patch { file: path.clone(), error }
-                    })?;
-                    if second_out.changed {
-                        return Err(MigrateError::NotIdempotent {
-                            file: path.clone(),
-                            second_pass_edits: second_out.applied,
-                        });
-                    }
+                if let Some(slot) = migrated_files.get_mut(index) {
+                    slot.1 = outcome.text.clone();
                 }
                 let labels = transform
                     .edits
@@ -240,6 +231,7 @@ pub fn run_codemod(
                     .filter_map(|e| e.label.clone())
                     .collect();
                 changed_files.push(FileChange {
+                    index,
                     path: path.clone(),
                     before: source.clone(),
                     after: outcome.text,
@@ -285,26 +277,6 @@ pub fn run_codemod(
                 })?;
 
                 if outcome.changed {
-                    if options.verify_idempotent {
-                        let parsed2 = read(&outcome.text);
-                        let ctx2 = FileContext {
-                            path: &virtual_path,
-                            source: &outcome.text,
-                            parsed: &parsed2,
-                            all_files: &[],
-                        };
-                        let second = codemod.transform_file(&ctx2);
-                        let second_out =
-                            apply_edits(&outcome.text, &second.edits).map_err(|error| {
-                                MigrateError::Patch { file: virtual_path.clone(), error }
-                            })?;
-                        if second_out.changed {
-                            return Err(MigrateError::NotIdempotent {
-                                file: virtual_path,
-                                second_pass_edits: second_out.applied,
-                            });
-                        }
-                    }
                     markdown_blocks_changed = markdown_blocks_changed.saturating_add(1);
                     total_block_edits = total_block_edits.saturating_add(outcome.applied);
                     block_labels.extend(transform.edits.iter().filter_map(|e| e.label.clone()));
@@ -315,7 +287,11 @@ pub fn run_codemod(
             if !replacements.is_empty() {
                 let after = rewrite_markdown_blocks(source, &blocks, &replacements);
                 if after != *source {
+                    if let Some(slot) = migrated_files.get_mut(index) {
+                        slot.1 = after.clone();
+                    }
                     changed_files.push(FileChange {
+                        index,
                         path: path.clone(),
                         before: source.clone(),
                         after,
@@ -327,7 +303,55 @@ pub fn run_codemod(
         }
     }
 
-    changed_files.sort_by(|a, b| a.path.cmp(&b.path));
+    // Second pass over the complete migrated snapshot to verify idempotency.
+    if options.verify_idempotent {
+        for (path, source) in &migrated_files {
+            if path.ends_with(".pr") {
+                let parsed2 = read(source);
+                let ctx2 = FileContext {
+                    path,
+                    source,
+                    parsed: &parsed2,
+                    all_files: &migrated_files,
+                };
+                let second = codemod.transform_file(&ctx2);
+                let second_out = apply_edits(source, &second.edits).map_err(|error| {
+                    MigrateError::Patch { file: path.clone(), error }
+                })?;
+                if second_out.changed {
+                    return Err(MigrateError::NotIdempotent {
+                        file: path.clone(),
+                        second_pass_edits: second_out.applied,
+                    });
+                }
+            } else if options.markdown && path.ends_with(".md") {
+                let blocks = extract_primer_blocks(source, options.markdown_options);
+                for (idx, block) in blocks.iter().enumerate() {
+                    let virtual_path = format!("{path}#primer-block-{}", idx.saturating_add(1));
+                    let parsed2 = read(&block.source);
+                    let ctx2 = FileContext {
+                        path: &virtual_path,
+                        source: &block.source,
+                        parsed: &parsed2,
+                        all_files: &[],
+                    };
+                    let second = codemod.transform_file(&ctx2);
+                    let second_out =
+                        apply_edits(&block.source, &second.edits).map_err(|error| {
+                            MigrateError::Patch { file: virtual_path.clone(), error }
+                        })?;
+                    if second_out.changed {
+                        return Err(MigrateError::NotIdempotent {
+                            file: virtual_path,
+                            second_pass_edits: second_out.applied,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    changed_files.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.index.cmp(&b.index)));
     reviews.sort_by(|a, b| {
         a.file
             .cmp(&b.file)
@@ -343,4 +367,64 @@ pub fn run_codemod(
         markdown_blocks_scanned,
         markdown_blocks_changed,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+    use super::*;
+    use crate::ast_edit::append_to_line;
+
+    /// A cross-file codemod that only changes `a.pr` once `b.pr` contains `// done`,
+    /// proving that `--verify` checks idempotency against the full migrated file set.
+    struct CrossFileNonIdempotent;
+
+    impl Codemod for CrossFileNonIdempotent {
+        fn id(&self) -> &'static str {
+            "test-cross-file"
+        }
+        fn summary(&self) -> &'static str {
+            ""
+        }
+        fn description(&self) -> &'static str {
+            ""
+        }
+        fn transform_file(&self, ctx: &FileContext<'_>) -> FileTransform {
+            if ctx.path == "b.pr" && !ctx.source.contains("// done") {
+                return FileTransform {
+                    edits: append_to_line(ctx.source, 1, "\n// done").into_iter().collect(),
+                    reviews: Vec::new(),
+                };
+            }
+            if ctx.path == "a.pr"
+                && !ctx.source.contains("// saw-b")
+                && ctx
+                    .all_files
+                    .iter()
+                    .any(|(p, s)| p == "b.pr" && s.contains("// done"))
+            {
+                return FileTransform {
+                    edits: append_to_line(ctx.source, 1, "\n// saw-b").into_iter().collect(),
+                    reviews: Vec::new(),
+                };
+            }
+            FileTransform::default()
+        }
+    }
+
+    #[test]
+    fn verify_idempotent_checks_against_complete_migrated_file_set() {
+        let files = vec![
+            ("a.pr".to_owned(), "// a\n".to_owned()),
+            ("b.pr".to_owned(), "// b\n".to_owned()),
+        ];
+        let err = run_codemod(
+            &CrossFileNonIdempotent,
+            &files,
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect_err("must detect second-pass cross-file edit");
+        assert!(matches!(err, MigrateError::NotIdempotent { file, .. } if file == "a.pr"));
+    }
 }

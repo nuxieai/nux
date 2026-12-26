@@ -2,6 +2,7 @@
 //! `.pr` files, directories, and (with `--markdown`) fenced ```` ```primer ````
 //! documentation blocks.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
@@ -9,7 +10,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use primer_codemod::{
-    MarkdownOptions, MigrateOptions, MigrateReport, find_codemod, list_codemods, run_codemod,
+    MarkdownOptions, MigrateOptions, MigrateReport, extract_primer_blocks, find_codemod,
+    list_codemods, run_codemod,
 };
 use primer_compile::{json_string, read as parse_primer};
 
@@ -129,15 +131,41 @@ fn run_migration(asked: RunArgs, out: &mut dyn Write) -> i32 {
     if asked.verify {
         for change in &report.files {
             if change.path.ends_with(".pr") {
-                let before_count = parse_primer(&change.before).refusals.len();
-                let after_parsed = parse_primer(&change.after);
-                if after_parsed.refusals.len() > before_count {
+                check_no_new_parser_refusals(
+                    &change.path,
+                    &change.before,
+                    &change.after,
+                    &mut verify_failures,
+                );
+            } else if asked.markdown && change.path.ends_with(".md") {
+                let before_blocks =
+                    extract_primer_blocks(&change.before, options.markdown_options);
+                let after_blocks = extract_primer_blocks(&change.after, options.markdown_options);
+                if before_blocks.len() != after_blocks.len() {
                     verify_failures.push(format!(
-                        "{}: codemod increased parser refusals from {} to {}",
+                        "{}: codemod changed eligible Markdown ```primer block count from {} to {}",
                         change.path,
-                        before_count,
-                        after_parsed.refusals.len()
+                        before_blocks.len(),
+                        after_blocks.len()
                     ));
+                } else {
+                    for (idx, (before_block, after_block)) in
+                        before_blocks.iter().zip(after_blocks.iter()).enumerate()
+                    {
+                        if before_block.source != after_block.source {
+                            let label = format!(
+                                "{}#primer-block-{}",
+                                change.path,
+                                idx.saturating_add(1)
+                            );
+                            check_no_new_parser_refusals(
+                                &label,
+                                &before_block.source,
+                                &after_block.source,
+                                &mut verify_failures,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -147,9 +175,7 @@ fn run_migration(asked: RunArgs, out: &mut dyn Write) -> i32 {
     let wrote = asked.write && can_write;
     if wrote {
         for change in &report.files {
-            if let Some(entry) = discovered
-                .iter()
-                .find(|entry| entry.display_path == change.path)
+            if let Some(entry) = discovered.get(change.index)
                 && let Err(said) = write_disk_file(&entry.disk_path, &change.path, &change.after)
             {
                 return said::say(out, asked.json, &[said]);
@@ -471,6 +497,37 @@ fn write_disk_file(disk_path: &Path, shown: &str, content: &str) -> Result<(), S
             format!("`{shown}` could not be written: {error}"),
         )
     })
+}
+
+fn check_no_new_parser_refusals(
+    label: &str,
+    before: &str,
+    after: &str,
+    verify_failures: &mut Vec<String>,
+) {
+    let mut prior: BTreeMap<(&'static str, String), usize> = BTreeMap::new();
+    for refusal in parse_primer(before).refusals {
+        let key = (refusal.id, refusal.message);
+        let count = prior.entry(key).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+    let mut introduced: Vec<(&'static str, u32, String)> = Vec::new();
+    for refusal in parse_primer(after).refusals {
+        let key = (refusal.id, refusal.message.clone());
+        match prior.get_mut(&key) {
+            Some(remaining) if *remaining > 0 => {
+                *remaining = remaining.saturating_sub(1);
+            }
+            _ => {
+                introduced.push((refusal.id, refusal.at.start.line, refusal.message));
+            }
+        }
+    }
+    for (id, line, message) in introduced {
+        verify_failures.push(format!(
+            "{label}:{line}: codemod introduced parser refusal `{id}`: {message}"
+        ));
+    }
 }
 
 fn render_list(out: &mut dyn Write, json: bool) {

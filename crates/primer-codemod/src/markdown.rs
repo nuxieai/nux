@@ -1,6 +1,9 @@
 //! Extractor and lossless rewriter for fenced ```` ```primer ```` code blocks
 //! inside Markdown documentation and Agent Skill files.
 //!
+//! Tracks *all* enclosing Markdown code fences (both backtick and tilde fences)
+//! regardless of language so nested ```` ```primer ```` examples inside an outer
+//! ````` ````markdown ````` fence are never misidentified as live Primer blocks.
 //! By default, fences annotated with `refused=...` (intentional negative
 //! compiler-refusal examples in Primer reference docs) are skipped so codemods
 //! never accidentally "fix" deliberate error illustrations.
@@ -31,7 +34,8 @@ pub struct MarkdownBlock {
     pub source: String,
 }
 
-/// Extracts every eligible fenced ```` ```primer ```` block in `markdown`.
+/// Extracts every eligible top-level fenced ```` ```primer ```` block in
+/// `markdown`.
 pub fn extract_primer_blocks(markdown: &str, options: MarkdownOptions) -> Vec<MarkdownBlock> {
     let mut blocks = Vec::new();
     let mut offset = 0usize;
@@ -46,30 +50,34 @@ pub fn extract_primer_blocks(markdown: &str, options: MarkdownOptions) -> Vec<Ma
         let stripped = stripped.strip_suffix('\r').unwrap_or(stripped);
 
         if let Some(active) = &open {
-            if is_closing_fence(stripped, active.tick_count) {
-                let raw_body = markdown
-                    .get(active.content_start..line_start)
-                    .unwrap_or_default();
-                let dedented = dedent_body(raw_body, &active.indent);
-                blocks.push(MarkdownBlock {
-                    start_line: active.start_line,
-                    content_start: active.content_start,
-                    content_end: line_start,
-                    info: active.info.clone(),
-                    indent: active.indent.clone(),
-                    source: dedented,
-                });
+            if is_closing_fence(stripped, active.fence_char, active.fence_count) {
+                if active.eligible {
+                    let raw_body = markdown
+                        .get(active.content_start..line_start)
+                        .unwrap_or_default();
+                    let dedented = dedent_body(raw_body, &active.indent);
+                    blocks.push(MarkdownBlock {
+                        start_line: active.start_line,
+                        content_start: active.content_start,
+                        content_end: line_start,
+                        info: active.info.clone(),
+                        indent: active.indent.clone(),
+                        source: dedented,
+                    });
+                }
                 open = None;
             }
-        } else if let Some((indent, tick_count, info)) = parse_opening_fence(stripped)
-            && is_eligible_primer_info(info, options)
+        } else if let Some((indent, fence_char, fence_count, info)) = parse_opening_fence(stripped)
         {
+            let eligible = fence_char == b'`' && is_eligible_primer_info(info, options);
             open = Some(OpenFence {
                 start_line: line_no.saturating_add(1),
                 content_start: offset,
-                tick_count,
+                fence_char,
+                fence_count,
                 indent: indent.to_owned(),
                 info: info.to_owned(),
+                eligible,
             });
         }
 
@@ -123,34 +131,40 @@ pub fn rewrite_markdown_blocks(
 struct OpenFence {
     start_line: u32,
     content_start: usize,
-    tick_count: usize,
+    fence_char: u8,
+    fence_count: usize,
     indent: String,
     info: String,
+    eligible: bool,
 }
 
-fn parse_opening_fence(line: &str) -> Option<(&str, usize, &str)> {
+fn parse_opening_fence(line: &str) -> Option<(&str, u8, usize, &str)> {
     let trimmed_start = line.trim_start_matches(' ');
     let indent_len = line.len().saturating_sub(trimmed_start.len());
     let indent = line.get(..indent_len)?;
-    let tick_count = trimmed_start.bytes().take_while(|&b| b == b'`').count();
-    if tick_count < 3 {
+    let first = *trimmed_start.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
         return None;
     }
-    let info = trimmed_start.get(tick_count..)?.trim();
-    if info.contains('`') {
+    let fence_count = trimmed_start.bytes().take_while(|&b| b == first).count();
+    if fence_count < 3 {
         return None;
     }
-    Some((indent, tick_count, info))
+    let info = trimmed_start.get(fence_count..)?.trim();
+    if first == b'`' && info.contains('`') {
+        return None;
+    }
+    Some((indent, first, fence_count, info))
 }
 
-fn is_closing_fence(line: &str, min_ticks: usize) -> bool {
+fn is_closing_fence(line: &str, fence_char: u8, min_count: usize) -> bool {
     let trimmed = line.trim_start_matches(' ');
-    let tick_count = trimmed.bytes().take_while(|&b| b == b'`').count();
-    if tick_count < min_ticks {
+    let count = trimmed.bytes().take_while(|&b| b == fence_char).count();
+    if count < min_count {
         return false;
     }
     trimmed
-        .get(tick_count..)
+        .get(count..)
         .is_some_and(|rest| rest.trim().is_empty())
 }
 
@@ -232,6 +246,28 @@ let x = 1;
 
         let all = extract_primer_blocks(md, MarkdownOptions { include_refused: true });
         assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn ignores_primer_fences_nested_inside_outer_non_primer_fence() {
+        let md = "\
+# Meta doc
+
+````markdown
+Write a Primer snippet like this:
+
+```primer
+-- literal doc example, must not be rewritten
+```
+````
+
+```primer
+-- real block
+```
+";
+        let blocks = extract_primer_blocks(md, MarkdownOptions::default());
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].source.contains("-- real block"));
     }
 
     #[test]
