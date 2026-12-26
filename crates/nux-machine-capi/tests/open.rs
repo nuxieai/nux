@@ -2755,3 +2755,352 @@ component Home
 
     free(session);
 }
+
+#[test]
+fn scene_component_artboards_capi_exposes_topological_nxcb_dimensions_and_guards() {
+    use primer_compile::{Asset, AssetKind};
+
+    const STAGE_SCRIPT: &str = "\
+type Inputs = {
+    card: Input<Component>,
+    overlay: Input<Component>,
+}
+return function(): Node<Inputs>
+    return {
+        draw = function(_self, _renderer) end,
+    }
+end
+";
+    const BADGE_HOLDER_SCRIPT: &str = "\
+type Inputs = {
+    badge: Input<Component>,
+}
+return function(): Node<Inputs>
+    return {
+        draw = function(_self, _renderer) end,
+    }
+end
+";
+    const MAIN_PR: &str = "\
+use canvas from \"nux/graphics\"
+
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Badge
+  view
+    box width=60 height=30 background-color=\"light-dark(#e11d48, #112233)\"
+      image \"assets/badge_icon.png\" width=16 height=16
+
+component Card
+  view
+    box width=160 height=100 background-color=#2563eb
+      canvas \"scripts/badge_holder.luau\" id=\"inner\" width=60 height=30 badge=Badge
+
+component Overlay
+  view
+    box width=\"100%\" height=\"100%\" background-color=#10b981
+      box width=\"calc(env(width) - 40)\" height=\"env(height)\"
+
+component Home
+  view
+    column width=240 height=160
+      canvas \"scripts/stage.luau\" id=\"stage\" width=240 height=160 card=Card overlay=Overlay
+";
+
+    let files = [
+        ("main.pr", MAIN_PR),
+        ("scripts/stage.luau", STAGE_SCRIPT),
+        ("scripts/badge_holder.luau", BADGE_HOLDER_SCRIPT),
+    ];
+    let assets = [Asset {
+        path: "assets/badge_icon.png",
+        kind: AssetKind::Picture { width: 32, height: 32 },
+        bytes: 64,
+    }];
+    let header = Header { app: "app", experience: "comp-artboards", version: 1 };
+    let compiled = match primer_folder::compile(&Folder {
+        root: "main",
+        header,
+        files: &files,
+        assets: &assets,
+        drawings: &[],
+    }) {
+        Compiled::Built(built) => built,
+        Compiled::Refused(refused) => panic!("{}", refused.text(&files)),
+    };
+    let opened = open(&compiled.plan);
+    assert_eq!(opened.status, NUX_MACHINE_OK, "{}", opened.text);
+    let s = opened.session;
+
+    let mut count = 0usize;
+    assert_eq!(unsafe { nux_machine_scene_component_artboard_count(s, &mut count) }, NUX_MACHINE_OK);
+    assert_eq!(count, 3);
+
+    // Collect every component artboard entry, copying borrowed bytes before the next call.
+    let mut entries: Vec<(String, f32, f32, Vec<u8>)> = Vec::with_capacity(count);
+    for idx in 0..count {
+        let mut name = NuxMachineStr { ptr: ptr::null(), len: 0 };
+        let (mut w, mut h) = (0.0f32, 0.0f32);
+        let mut nxcb_ptr: *const u8 = ptr::null();
+        let mut nxcb_len = 0usize;
+        unsafe {
+            assert_eq!(
+                nux_machine_scene_component_artboard(
+                    s,
+                    idx,
+                    390.0,
+                    844.0,
+                    &mut name,
+                    &mut w,
+                    &mut h,
+                    &mut nxcb_ptr,
+                    &mut nxcb_len,
+                ),
+                NUX_MACHINE_OK
+            );
+            let name_str = text(name);
+            assert!(name_str.starts_with("nux:component:"), "unexpected name: {name_str}");
+            assert!(!nxcb_ptr.is_null());
+            assert!(nxcb_len >= 4, "expected non-empty NXCB batch for {name_str}");
+            let nxcb = core::slice::from_raw_parts(nxcb_ptr, nxcb_len).to_vec();
+            assert_eq!(&nxcb[..4], b"NXCB", "expected NXCB magic header for {name_str}");
+            entries.push((name_str, w, h, nxcb));
+        }
+    }
+
+    // Verify topological order: `Badge` (60x30) must come before `Card` (160x100), and
+    // `Card`'s NXCB batch references `Badge`'s `"nux:component:<id>"` name.
+    let badge_idx = entries.iter().position(|e| (e.1, e.2) == (60.0, 30.0)).expect("Badge 60x30");
+    let card_idx = entries.iter().position(|e| (e.1, e.2) == (160.0, 100.0)).expect("Card 160x100");
+    let overlay_idx = entries.iter().position(|e| (e.1, e.2) == (390.0, 844.0)).expect("Overlay 390x844");
+    assert!(badge_idx < card_idx, "nested Badge must precede Card in topological order");
+    let badge_name = &entries[badge_idx].0;
+    assert!(
+        entries[card_idx]
+            .3
+            .windows(badge_name.len())
+            .any(|w| w == badge_name.as_bytes()),
+        "Card's NXCB must reference nested Badge artboard `{badge_name}`"
+    );
+
+    // Non-positive / non-finite fallback dimensions default to 320x240 for percentage-sized `Overlay`
+    // and re-evaluate `env(width)` / `env(height)` bindings against the resolved artboard dimensions.
+    assert!(
+        entries[overlay_idx].3.windows(4).any(|w| w == 350.0f32.to_le_bytes()),
+        "Overlay NXCB at 390x844 must evaluate calc(env(width) - 40) == 350.0"
+    );
+    {
+        let mut name = NuxMachineStr { ptr: ptr::null(), len: 0 };
+        let (mut w, mut h) = (0.0f32, 0.0f32);
+        let mut nxcb_ptr: *const u8 = ptr::null();
+        let mut nxcb_len = 0usize;
+        assert_eq!(
+            unsafe {
+                nux_machine_scene_component_artboard(
+                    s,
+                    overlay_idx,
+                    0.0,
+                    f32::NAN,
+                    &mut name,
+                    &mut w,
+                    &mut h,
+                    &mut nxcb_ptr,
+                    &mut nxcb_len,
+                )
+            },
+            NUX_MACHINE_OK
+        );
+        assert_eq!((w, h), (320.0, 240.0));
+        let default_nxcb = unsafe { core::slice::from_raw_parts(nxcb_ptr, nxcb_len) };
+        assert!(
+            default_nxcb.windows(4).any(|w| w == 280.0f32.to_le_bytes()),
+            "Overlay NXCB at default 320x240 must evaluate calc(env(width) - 40) == 280.0"
+        );
+        assert_ne!(default_nxcb, entries[overlay_idx].3.as_slice());
+    }
+
+    // Switching the session environment to dark mode updates `Badge`'s NXCB bytes.
+    let dark_env = NuxMachineEnvironment {
+        struct_size: size_of::<NuxMachineEnvironment>() as u32,
+        dark: true,
+        platform_controls: true,
+        text_size: 17.0,
+        style_sizes: [34.0, 28.0, 22.0, 20.0, 17.0, 17.0, 16.0, 15.0, 13.0, 12.0, 11.0],
+        style_weights: [400.0, 400.0, 400.0, 400.0, 600.0, 400.0, 400.0, 400.0, 400.0, 400.0, 400.0],
+        reduce_motion: false,
+        locale: NuxMachineStr { ptr: ptr::null(), len: 0 },
+        platform: NuxMachineStr { ptr: ptr::null(), len: 0 },
+        supports_haptics: false,
+    };
+    assert_eq!(unsafe { nux_machine_environment(s, &dark_env, NINE) }, NUX_MACHINE_OK);
+    {
+        let mut name = NuxMachineStr { ptr: ptr::null(), len: 0 };
+        let (mut w, mut h) = (0.0f32, 0.0f32);
+        let mut nxcb_ptr: *const u8 = ptr::null();
+        let mut nxcb_len = 0usize;
+        assert_eq!(
+            unsafe {
+                nux_machine_scene_component_artboard(
+                    s,
+                    badge_idx,
+                    390.0,
+                    844.0,
+                    &mut name,
+                    &mut w,
+                    &mut h,
+                    &mut nxcb_ptr,
+                    &mut nxcb_len,
+                )
+            },
+            NUX_MACHINE_OK
+        );
+        let dark_nxcb = unsafe { core::slice::from_raw_parts(nxcb_ptr, nxcb_len) };
+        assert_ne!(dark_nxcb, entries[badge_idx].3.as_slice(), "dark env must re-materialize Badge NXCB");
+    }
+
+    // Verify `nux_machine_scene_screen_assets` for `"home"` includes nested `Badge`'s image asset.
+    let mut total_assets = 0usize;
+    assert_eq!(unsafe { nux_machine_scene_asset_count(s, &mut total_assets) }, NUX_MACHINE_OK);
+    let mut badge_icon_ord = None;
+    for pos in 0..total_assets {
+        let mut kind = 0u32;
+        let mut path = NuxMachineStr { ptr: ptr::null(), len: 0 };
+        assert_eq!(unsafe { nux_machine_scene_asset(s, pos, &mut kind, &mut path) }, NUX_MACHINE_OK);
+        if kind == NUX_MACHINE_ASSET_PICTURE && text(path) == "assets/badge_icon.png" {
+            badge_icon_ord = Some(pos);
+        }
+    }
+    let badge_icon_ord = badge_icon_ord.expect("badge_icon.png in scene assets");
+    let home = "home";
+    let home_str = NuxMachineStr { ptr: home.as_ptr(), len: home.len() };
+    let mut screen_asset_count = 0usize;
+    assert_eq!(
+        unsafe { nux_machine_scene_screen_assets(s, home_str, ptr::null_mut(), 0, &mut screen_asset_count) },
+        NUX_MACHINE_OK
+    );
+    let mut ordinals = vec![usize::MAX; screen_asset_count];
+    assert_eq!(
+        unsafe { nux_machine_scene_screen_assets(s, home_str, ordinals.as_mut_ptr(), ordinals.len(), &mut screen_asset_count) },
+        NUX_MACHINE_OK
+    );
+    assert!(
+        ordinals.contains(&badge_icon_ord),
+        "screen_assets for home must include nested Badge's image ordinal {badge_icon_ord}: {ordinals:?}"
+    );
+
+    // Out-of-range leaves out params untouched; NULL pointer guards reject cleanly.
+    let mut sentinel_name = NuxMachineStr { ptr: ptr::null(), len: 99 };
+    let (mut sentinel_w, mut sentinel_h) = (77.0f32, 88.0f32);
+    let mut sentinel_ptr: *const u8 = ptr::null();
+    let mut sentinel_len = 55usize;
+    unsafe {
+        assert_eq!(
+            nux_machine_scene_component_artboard(
+                s,
+                count,
+                390.0,
+                844.0,
+                &mut sentinel_name,
+                &mut sentinel_w,
+                &mut sentinel_h,
+                &mut sentinel_ptr,
+                &mut sentinel_len,
+            ),
+            NUX_MACHINE_OUT_OF_RANGE
+        );
+        assert_eq!((sentinel_name.len, sentinel_w, sentinel_h, sentinel_len), (99, 77.0, 88.0, 55));
+
+        assert_eq!(nux_machine_scene_component_artboard_count(ptr::null(), &mut count), NUX_MACHINE_NULL_ARGUMENT);
+        assert_eq!(nux_machine_scene_component_artboard_count(s, ptr::null_mut()), NUX_MACHINE_NULL_ARGUMENT);
+        assert_eq!(
+            nux_machine_scene_component_artboard(
+                ptr::null_mut(), 0, 0.0, 0.0,
+                &mut sentinel_name, &mut sentinel_w, &mut sentinel_h, &mut sentinel_ptr, &mut sentinel_len,
+            ),
+            NUX_MACHINE_NULL_ARGUMENT
+        );
+        assert_eq!(
+            nux_machine_scene_component_artboard(
+                s, 0, 0.0, 0.0,
+                ptr::null_mut(), &mut sentinel_w, &mut sentinel_h, &mut sentinel_ptr, &mut sentinel_len,
+            ),
+            NUX_MACHINE_NULL_ARGUMENT
+        );
+        assert_eq!(
+            nux_machine_scene_component_artboard(
+                s, 0, 0.0, 0.0,
+                &mut sentinel_name, ptr::null_mut(), &mut sentinel_h, &mut sentinel_ptr, &mut sentinel_len,
+            ),
+            NUX_MACHINE_NULL_ARGUMENT
+        );
+        assert_eq!(
+            nux_machine_scene_component_artboard(
+                s, 0, 0.0, 0.0,
+                &mut sentinel_name, &mut sentinel_w, ptr::null_mut(), &mut sentinel_ptr, &mut sentinel_len,
+            ),
+            NUX_MACHINE_NULL_ARGUMENT
+        );
+        assert_eq!(
+            nux_machine_scene_component_artboard(
+                s, 0, 0.0, 0.0,
+                &mut sentinel_name, &mut sentinel_w, &mut sentinel_h, ptr::null_mut(), &mut sentinel_len,
+            ),
+            NUX_MACHINE_NULL_ARGUMENT
+        );
+        assert_eq!(
+            nux_machine_scene_component_artboard(
+                s, 0, 0.0, 0.0,
+                &mut sentinel_name, &mut sentinel_w, &mut sentinel_h, &mut sentinel_ptr, ptr::null_mut(),
+            ),
+            NUX_MACHINE_NULL_ARGUMENT
+        );
+    }
+
+    free(s);
+
+    // Freed session is refused with NOT_A_SESSION.
+    assert_eq!(
+        unsafe { nux_machine_scene_component_artboard_count(s, &mut count) },
+        NUX_MACHINE_NOT_A_SESSION
+    );
+
+    // Plan with zero `Input<Component>` returns count 0 and OUT_OF_RANGE for index 0.
+    let plain_built = built(OFFER, "plain");
+    let plain_opened = open(&plain_built.plan);
+    assert_eq!(plain_opened.status, NUX_MACHINE_OK);
+    let mut plain_count = 99usize;
+    assert_eq!(
+        unsafe { nux_machine_scene_component_artboard_count(plain_opened.session, &mut plain_count) },
+        NUX_MACHINE_OK
+    );
+    assert_eq!(plain_count, 0);
+    assert_eq!(
+        unsafe {
+            nux_machine_scene_component_artboard(
+                plain_opened.session,
+                0,
+                0.0,
+                0.0,
+                &mut sentinel_name,
+                &mut sentinel_w,
+                &mut sentinel_h,
+                &mut sentinel_ptr,
+                &mut sentinel_len,
+            )
+        },
+        NUX_MACHINE_OUT_OF_RANGE
+    );
+    free(plain_opened.session);
+}

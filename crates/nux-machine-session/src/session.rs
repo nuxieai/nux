@@ -77,7 +77,7 @@ use primer_plan::{
 };
 use nux_scene_driver::{
     DrawnField, Fields, Half, IslandState, LocatedIsland, Operation, Phase, PressReport, PressTarget, Report, ResolvedCarryPair, ResolvedFlightPair, ResolvedSharedPairs, SceneTarget, Segment, SelectDisplayCache, Stacked, SurfaceFlightCopy, SwipeDirection, SwipeReport, SwipeTarget, Uncarried,
-    find_handler, live_control_state, platform_control_at, resolve_surface_shared_pairs, row_key, select_menu_css_id_at, select_menu_for_press, sync_dynamic_select_displays_cached,
+    component_artboard_size, find_handler, live_control_state, platform_control_at, referenced_component_artboards, resolve_surface_shared_pairs, row_key, select_menu_css_id_at, select_menu_for_press, sync_dynamic_select_displays_cached,
     surface_begin_flights_operations, surface_carried_path_root, surface_drop_flight_records_operations, surface_drop_operations_excluding_views, surface_end_flights_operations, surface_field_heard,
     surface_opacity_operations, surface_opacity_operations_excluding_views, surface_operations, surface_presentation_cover_progress_operations, surface_presentation_progress_operations, surface_presentation_source_id, surface_press_heard, surface_report_heard, surface_row_operations_with_roots, surface_row_root, surface_row_root_box_and_style_ids,
     surface_row_root_opacities_compact, surface_script_event_heard, surface_scroll_snap_heard, surface_scroll_snap_writeback, surface_shared_elements, surface_sleep_operations, surface_slide_heard, surface_step_flights_operations, surface_swipe_heard, surface_transition_drag_operations, surface_video_events_armed, surface_video_heard,
@@ -403,6 +403,31 @@ fn start_event_for(plan: &Plan, entry_id: EntryId) -> Option<primer_plan::Start<
     }
 }
 
+/// One referenced `Input<Component>` artboard materialized in the session's
+/// current environment for registration on an empty command-built surface.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComponentArtboard {
+    /// Plan component id (`ComponentId`).
+    pub component: ComponentId,
+    /// Runtime artboard name (`"nux:component:<id>"`).
+    pub name: String,
+    /// Initial width in points (authored root point width, else fallback or 320).
+    pub width: f32,
+    /// Initial height in points (authored root point height, else fallback or 240).
+    pub height: f32,
+    /// Initial `NXCB` command buffer building the component's view tree
+    /// (empty when the component emits no command writes).
+    pub nxcb: Vec<u8>,
+    /// Distinct non-empty runtime image asset addresses referenced by this
+    /// component's `writes` that are not declared in `plan.assets()`, in
+    /// deterministic first-seen order (matching [`Session::runtime_image_assets`]).
+    pub runtime_images: Vec<String>,
+    /// Distinct non-empty runtime video asset addresses referenced by this
+    /// component's `writes` that are not declared in `plan.assets()`, in
+    /// deterministic first-seen order (matching [`Session::runtime_video_assets`]).
+    pub runtime_videos: Vec<String>,
+}
+
 /// An immutable decoded & validated plan that can be shared across multiple
 /// [`Session`] instances (`Session::open_plan` / `Session::open_plan_standalone`)
 /// without re-decoding `plan.bin`.
@@ -410,6 +435,7 @@ fn start_event_for(plan: &Plan, entry_id: EntryId) -> Option<primer_plan::Start<
 pub struct OpenedPlan {
     plan: std::sync::Arc<Plan>,
     event_starts: std::sync::Arc<[EntryId]>,
+    component_artboards: std::sync::Arc<[(ComponentId, String)]>,
 }
 
 impl OpenedPlan {
@@ -430,9 +456,11 @@ impl OpenedPlan {
             .performing(tables.externs.iter().map(|row| (tables.string(row.name).unwrap_or_default().to_owned(), row.place)));
         let plan = load_plan_with_limits(tables, &provides, limits).map_err(Refused::Load)?;
         let event_starts = collect_event_starts(&plan);
+        let component_artboards = std::sync::Arc::from(referenced_component_artboards(&plan));
         Ok(Self {
             plan: std::sync::Arc::new(plan),
             event_starts,
+            component_artboards,
         })
     }
 
@@ -483,6 +511,9 @@ pub struct Session {
     /// Pre-indexed `On::Event(_)` entry ids (shared with [`OpenedPlan`]) for
     /// O(1) indexed start enumeration.
     event_starts: std::sync::Arc<[EntryId]>,
+    /// Pre-computed `Input<Component>` artboards referenced by `plan` in
+    /// topological dependency order (shared with [`OpenedPlan`]).
+    component_artboards: std::sync::Arc<[(ComponentId, String)]>,
     /// Whether a live server `Answer` has been delivered via [`Delivery::answer`]
     /// for the session's current plan (reset on [`Session::replace_plan`]).
     server_answer_received: bool,
@@ -2066,12 +2097,22 @@ impl Session {
 
     /// Open a cloud-synced session reusing an already-decoded [`OpenedPlan`].
     pub fn open_plan(plan: &OpenedPlan) -> Result<(Session, u64), Refused> {
-        Self::from_arc_plan(std::sync::Arc::clone(&plan.plan), std::sync::Arc::clone(&plan.event_starts), false)
+        Self::from_arc_plan(
+            std::sync::Arc::clone(&plan.plan),
+            std::sync::Arc::clone(&plan.event_starts),
+            std::sync::Arc::clone(&plan.component_artboards),
+            false,
+        )
     }
 
     /// Open a standalone session reusing an already-decoded [`OpenedPlan`].
     pub fn open_plan_standalone(plan: &OpenedPlan) -> Result<(Session, u64), Refused> {
-        Self::from_arc_plan(std::sync::Arc::clone(&plan.plan), std::sync::Arc::clone(&plan.event_starts), true)
+        Self::from_arc_plan(
+            std::sync::Arc::clone(&plan.plan),
+            std::sync::Arc::clone(&plan.event_starts),
+            std::sync::Arc::clone(&plan.component_artboards),
+            true,
+        )
     }
 
     /// Returns the original global asset ordinals (`0..self.assets().len()`)
@@ -2509,6 +2550,7 @@ impl Session {
     /// event start table atomically, returning the previous `Arc<Plan>`.
     pub(crate) fn replace_plan(&mut self, plan: Plan) -> std::sync::Arc<Plan> {
         self.event_starts = collect_event_starts(&plan);
+        self.component_artboards = std::sync::Arc::from(referenced_component_artboards(&plan));
         self.server_answer_received = false;
         self.plan_reads_clock = plan_reads_clock(&plan);
         self.bump_state_epoch();
@@ -2753,10 +2795,15 @@ impl Session {
 
     fn open_with_mode(plan: &[u8], standalone: bool, limits: PlanLimits) -> Result<(Session, u64), Refused> {
         let opened = OpenedPlan::open_with_limits(plan, limits)?;
-        Self::from_arc_plan(opened.plan, opened.event_starts, standalone)
+        Self::from_arc_plan(opened.plan, opened.event_starts, opened.component_artboards, standalone)
     }
 
-    fn from_arc_plan(plan: std::sync::Arc<Plan>, event_starts: std::sync::Arc<[EntryId]>, standalone: bool) -> Result<(Session, u64), Refused> {
+    fn from_arc_plan(
+        plan: std::sync::Arc<Plan>,
+        event_starts: std::sync::Arc<[EntryId]>,
+        component_artboards: std::sync::Arc<[(ComponentId, String)]>,
+        standalone: bool,
+    ) -> Result<(Session, u64), Refused> {
         let name = plan.name().0;
         let known = Known::start(plan.tables()).ok_or(Refused::NoStartingWorld)?;
         let mut device = Device::new(known, Counts::new(&plan), Marks::new(&plan));
@@ -2783,6 +2830,7 @@ impl Session {
         let session = Session {
             plan,
             event_starts,
+            component_artboards,
             server_answer_received: false,
             device,
             rows: Vec::new(),
@@ -4439,6 +4487,96 @@ impl Session {
     /// registers before drawing.
     pub fn assets(&self) -> &[SceneAsset] {
         self.plan.assets()
+    }
+
+    /// How many distinct `Input<Component>` artboards this session's plan
+    /// references (`"nux:component:<id>"`), in topological dependency order
+    /// (nested component inputs before the components that reference them).
+    pub fn scene_component_artboard_count(&self) -> usize {
+        self.component_artboards.len()
+    }
+
+    /// Materialize the `index`-th referenced `Input<Component>` artboard in
+    /// topological dependency order in the session's current environment.
+    ///
+    /// Uses explicit point `width` / `height` from the component's root
+    /// `LayoutCssStyle` when authored, falling back to `(fallback_width,
+    /// fallback_height)` when finite and `> 0.0`, or `(320.0, 240.0)`
+    /// otherwise (via [`nux_scene_driver::component_artboard_size`]).
+    /// Evaluates with `Place { width, height, on_top: false, ..Place::default() }`
+    /// so `env(width)` / `env(height)` bindings see the resolved artboard size
+    /// and nested component artboards always draw engine visuals even when the
+    /// host has `platform_controls: true`.
+    ///
+    /// Returns `Ok(None)` when `index >= self.scene_component_artboard_count()`,
+    /// or `Err(Status::NoArtboard)` when the component's view cannot be built
+    /// or lowered into a single `NXCB` command batch.
+    pub fn scene_component_artboard(
+        &self,
+        index: usize,
+        fallback_width: f32,
+        fallback_height: f32,
+    ) -> Result<Option<ComponentArtboard>, Status> {
+        let Some((component, name)) = self.component_artboards.get(index) else {
+            return Ok(None);
+        };
+        let (width, height) = component_artboard_size(
+            &self.plan,
+            *component,
+            fallback_width,
+            fallback_height,
+        );
+        let place = Place {
+            width: Number::new(f64::from(width)).unwrap_or(Number::ZERO),
+            height: Number::new(f64::from(height)).unwrap_or(Number::ZERO),
+            on_top: false,
+            ..Place::default()
+        };
+        let (_, _, writes) = nux_machine::component_view(
+            &self.plan,
+            *component,
+            &[],
+            &[],
+            self.environment(),
+            place,
+        )
+        .map_err(|_| Status::NoArtboard)?;
+        let mut created_videos: CompactSet<u64> = CompactSet::new();
+        for write in &writes {
+            if let nux_machine::Write::Create { id, kind, .. } = write
+                && *kind == VIDEO_TYPE_KEY
+            {
+                created_videos.insert(*id);
+            }
+        }
+        let runtime_images: Vec<String> =
+            nux_scene_driver::referenced_image_assets_with_videos_compact(&writes, &created_videos)
+                .into_iter()
+                .filter(|name| !self.static_pictures.contains(*name))
+                .map(str::to_owned)
+                .collect();
+        let runtime_videos: Vec<String> =
+            nux_scene_driver::referenced_video_assets_compact(&writes, &created_videos)
+                .into_iter()
+                .filter(|name| !self.static_videos.contains(*name))
+                .map(str::to_owned)
+                .collect();
+        let ops = surface_operations(&writes).map_err(|_| Status::NoArtboard)?;
+        let mut iter = ops.into_iter();
+        let nxcb = match (iter.next(), iter.next()) {
+            (None, _) => Vec::new(),
+            (Some(Operation::Commands { path, buffer }), None) if path.is_empty() => buffer,
+            _ => return Err(Status::NoArtboard),
+        };
+        Ok(Some(ComponentArtboard {
+            component: *component,
+            name: name.clone(),
+            width,
+            height,
+            nxcb,
+            runtime_images,
+            runtime_videos,
+        }))
     }
 
     /// Distinct non-empty runtime image asset addresses referenced by
@@ -27498,5 +27636,212 @@ component Tour
             .unwrap();
         assert!(ops_contain_text(&ops, "p=2 c=3"), "expected p=2 c=3 in ops: {ops:?}");
         assert!(has_target_index(&ops, 2.0), "expected PROP_SCROLL_TARGET_INDEX=2.0 in ops: {ops:?}");
+    }
+
+    #[test]
+    fn scene_component_artboards_materialize_in_topological_order_and_follow_environment() {
+        const STAGE_SCRIPT: &str = "\
+type Inputs = {
+    card: Input<Component>,
+    overlay: Input<Component>,
+}
+return function(): Node<Inputs>
+    return {
+        draw = function(_self, _renderer) end,
+    }
+end
+";
+        const BADGE_HOLDER_SCRIPT: &str = "\
+type Inputs = {
+    badge: Input<Component>,
+}
+return function(): Node<Inputs>
+    return {
+        draw = function(_self, _renderer) end,
+    }
+end
+";
+        const MAIN_PR: &str = "\
+use canvas from \"nux/graphics\"
+
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Badge
+  state note = \"Tap\"
+  action set_note(v: string)
+    note = v
+  view
+    box width=60 height=30 background-color=\"light-dark(#e11d48, #112233)\"
+      input label=\"Note\" value=note change=set_note
+
+component Card
+  view
+    box width=160 height=100 background-color=#2563eb
+      canvas \"scripts/badge_holder.luau\" id=\"inner\" width=60 height=30 badge=Badge
+
+component Overlay
+  state remote_img = \"https://cdn.nuxie.io/pouch/hero.png\"
+  state remote_vid = \"https://cdn.nuxie.io/pouch/loop.mp4\"
+  view
+    box width=\"100%\" height=\"100%\" background-color=#10b981
+      box width=\"calc(env(width) - 40)\" height=\"env(height)\"
+      image remote_img width=64 height=64
+      video remote_vid width=64 height=64
+
+component Home
+  view
+    column width=240 height=160
+      canvas \"scripts/stage.luau\" id=\"stage\" width=240 height=160 card=Card overlay=Overlay
+";
+        let files = [
+            ("main.pr", MAIN_PR),
+            ("scripts/stage.luau", STAGE_SCRIPT),
+            ("scripts/badge_holder.luau", BADGE_HOLDER_SCRIPT),
+        ];
+        let (plan, _, _) = primer_compile::compile_with_scene(
+            &files,
+            "main",
+            &primer_compile::Header {
+                app: "nuxie.test",
+                experience: "component-artboards",
+                version: 1,
+            },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let bytes = primer_plan::encode_plan(plan.tables()).expect("encode plan");
+
+        // Shared `OpenedPlan` preserves the exact topological component artboards.
+        let opened_plan = OpenedPlan::open(&bytes).expect("open plan");
+        let (mut session, _) = Session::open_plan(&opened_plan).expect("open_plan");
+        assert_eq!(session.scene_component_artboard_count(), 3);
+        assert_eq!(session.scene_component_artboard(3, 0.0, 0.0).expect("oob"), None);
+
+        let tables = session.plan.tables();
+        let comp_name = |id: ComponentId| tables.components.get(id.index()).and_then(|c| tables.string(c.name));
+
+        let a0 = session.scene_component_artboard(0, 390.0, 844.0).expect("a0").expect("some");
+        let a1 = session.scene_component_artboard(1, 390.0, 844.0).expect("a1").expect("some");
+        let a2 = session.scene_component_artboard(2, 390.0, 844.0).expect("a2").expect("some");
+
+        // Topological dependency order: `Badge` MUST precede `Card`.
+        let names = [comp_name(a0.component), comp_name(a1.component), comp_name(a2.component)];
+        let badge_pos = names.iter().position(|n| *n == Some("Badge")).expect("Badge");
+        let card_pos = names.iter().position(|n| *n == Some("Card")).expect("Card");
+        let overlay_pos = names.iter().position(|n| *n == Some("Overlay")).expect("Overlay");
+        assert!(badge_pos < card_pos, "Badge must precede Card: {names:?}");
+
+        let all = [&a0, &a1, &a2];
+        let badge = all[badge_pos];
+        let card = all[card_pos];
+        let overlay = all[overlay_pos];
+
+        assert_eq!(badge.name, format!("nux:component:{}", badge.component.0));
+        assert_eq!((badge.width, badge.height), (60.0, 30.0));
+        assert_eq!(&badge.nxcb[..4], b"NXCB");
+
+        assert_eq!(card.name, format!("nux:component:{}", card.component.0));
+        assert_eq!((card.width, card.height), (160.0, 100.0));
+        assert_eq!(&card.nxcb[..4], b"NXCB");
+
+        // `Overlay` uses `width="100%" height="100%"` and an inner child sized by
+        // `calc(env(width) - 40)` / `env(height)`, so fallback applies and `env(width)` /
+        // `env(height)` evaluate against the resolved artboard dimensions (never 0x0).
+        assert_eq!((overlay.width, overlay.height), (390.0, 844.0));
+        let expected_w_390 = 350.0f32.to_le_bytes();
+        let expected_h_844 = 844.0f32.to_le_bytes();
+        assert!(
+            overlay.nxcb.windows(4).any(|w| w == expected_w_390),
+            "Overlay NXCB must encode calc(env(width) - 40) == 350.0"
+        );
+        assert!(
+            overlay.nxcb.windows(4).any(|w| w == expected_h_844),
+            "Overlay NXCB must encode env(height) == 844.0"
+        );
+        let overlay_default = session
+            .scene_component_artboard(overlay_pos, 0.0, f32::NAN)
+            .expect("overlay default")
+            .expect("some");
+        assert_eq!((overlay_default.width, overlay_default.height), (320.0, 240.0));
+        let expected_w_320 = 280.0f32.to_le_bytes();
+        let expected_h_240 = 240.0f32.to_le_bytes();
+        assert!(
+            overlay_default.nxcb.windows(4).any(|w| w == expected_w_320),
+            "default fallback Overlay NXCB must encode calc(env(width) - 40) == 280.0"
+        );
+        assert!(
+            overlay_default.nxcb.windows(4).any(|w| w == expected_h_240),
+            "default fallback Overlay NXCB must encode env(height) == 240.0"
+        );
+        assert_ne!(
+            overlay_default.nxcb, overlay.nxcb,
+            "different resolved artboard dimensions must update env(width)/env(height) bindings"
+        );
+        assert_eq!(
+            overlay.runtime_images,
+            vec!["https://cdn.nuxie.io/pouch/hero.png".to_owned()],
+            "runtime image URL inside component artboard must be surfaced"
+        );
+        assert_eq!(
+            overlay.runtime_videos,
+            vec!["https://cdn.nuxie.io/pouch/loop.mp4".to_owned()],
+            "runtime video URL inside component artboard must be surfaced separately from images"
+        );
+        assert!(badge.runtime_images.is_empty() && badge.runtime_videos.is_empty());
+
+        // Updating session environment to dark mode + `platform_controls: true`:
+        // 1) `Badge`'s NXCB bytes change to reflect `#112233` instead of `#e11d48`.
+        // 2) `platform_controls: true` does NOT suppress engine-drawn controls inside component artboards
+        //    (evaluating with `Place { on_top: false }` keeps `"Tap"` identical to `platform_controls: false`).
+        let dark_no_platform = Environment { dark: true, platform_controls: false, ..Environment::default() };
+        session.delivery().unwrap().environment(dark_no_platform, 10).unwrap();
+        let badge_dark_no_pc = session
+            .scene_component_artboard(badge_pos, 390.0, 844.0)
+            .expect("badge dark")
+            .expect("some");
+        assert_ne!(badge_dark_no_pc.nxcb, badge.nxcb, "dark environment must update component artboard NXCB");
+
+        let dark_with_platform = Environment { dark: true, platform_controls: true, ..Environment::default() };
+        session.delivery().unwrap().environment(dark_with_platform, 20).unwrap();
+        let badge_dark_with_pc = session
+            .scene_component_artboard(badge_pos, 390.0, 844.0)
+            .expect("badge dark + platform_controls")
+            .expect("some");
+        assert_eq!(
+            badge_dark_with_pc.nxcb, badge_dark_no_pc.nxcb,
+            "platform_controls must not hide engine controls inside nested component artboards"
+        );
+
+        // Plan without any `Input<Component>` returns count 0 and `Ok(None)`.
+        let plain_files = [(
+            "main.pr",
+            "routes nav\n  home \"/\"\nevent client started()\ncomponent App\n  on started\n    begin\n  action begin\n    nav = push(nav, path(\"home\"))\n  view\n    for e in stack(nav) key=e.id\n      PlainHome\ncomponent PlainHome\n  view\n    box width=100 height=100\n",
+        )];
+        let (plain_plan, _, _) = primer_compile::compile_with_scene(
+            &plain_files,
+            "main",
+            &primer_compile::Header { app: "nuxie.test", experience: "plain", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&plain_files)));
+        let plain_bytes = primer_plan::encode_plan(plain_plan.tables()).expect("encode plain");
+        let (plain_session, _) = Session::open(&plain_bytes).expect("open plain");
+        assert_eq!(plain_session.scene_component_artboard_count(), 0);
+        assert_eq!(plain_session.scene_component_artboard(0, 390.0, 844.0).expect("empty"), None);
+
+        // `replace_plan` refreshes `component_artboards` cleanly.
+        session.replace_plan(plain_plan);
+        assert_eq!(session.scene_component_artboard_count(), 0);
+        assert_eq!(session.scene_component_artboard(0, 390.0, 844.0).expect("replaced"), None);
     }
 }

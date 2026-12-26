@@ -4011,6 +4011,84 @@ pub unsafe extern "C" fn nux_machine_scene_asset_dimensions(
 }
 
 /// # Safety
+/// `session` must be NULL or a live session; `out_count` valid for a write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_machine_scene_component_artboard_count(
+    session: *const NuxMachineSession,
+    out_count: *mut usize,
+) -> u32 {
+    ffi_guard(|| {
+        reading(session, |s| {
+            if out_count.is_null() {
+                return NUX_MACHINE_NULL_ARGUMENT;
+            }
+            // SAFETY: checked non-NULL; the caller promises it is valid.
+            unsafe { put(out_count, s.scene_component_artboard_count()) };
+            NUX_MACHINE_OK
+        })
+    })
+}
+
+/// # Safety
+/// `session` must be NULL or a live session; every out pointer valid for a
+/// write.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn nux_machine_scene_component_artboard(
+    session: *mut NuxMachineSession,
+    index: usize,
+    fallback_width: f32,
+    fallback_height: f32,
+    out_name: *mut NuxMachineStr,
+    out_width: *mut f32,
+    out_height: *mut f32,
+    out_nxcb: *mut *const u8,
+    out_nxcb_len: *mut usize,
+) -> u32 {
+    ffi_guard(|| {
+        with_held(session, |held| {
+            if any_null(&[
+                out_name.is_null(),
+                out_width.is_null(),
+                out_height.is_null(),
+                out_nxcb.is_null(),
+                out_nxcb_len.is_null(),
+            ]) {
+                return NUX_MACHINE_NULL_ARGUMENT;
+            }
+            let artboard = match held
+                .session
+                .scene_component_artboard(index, fallback_width, fallback_height)
+            {
+                Ok(Some(artboard)) => artboard,
+                Ok(None) => return NUX_MACHINE_OUT_OF_RANGE,
+                Err(found) => return status(found),
+            };
+            // Pack `name` followed by `nxcb` in `held.lent` so both borrowed
+            // views stay valid until the next call on the session (rule 3).
+            let split = artboard.name.len();
+            let mut lent = Vec::with_capacity(split.saturating_add(artboard.nxcb.len()));
+            lent.extend_from_slice(artboard.name.as_bytes());
+            lent.extend_from_slice(&artboard.nxcb);
+            held.lent = lent;
+            let (name, nxcb) = held.lent.split_at(split);
+            // SAFETY: each checked non-NULL; the caller promises they are
+            // valid. `name` is valid UTF-8 and both slices point into
+            // `held.lent` (even when `nxcb` is empty, `nxcb.as_ptr()` is a
+            // valid non-NULL pointer within `held.lent`).
+            unsafe {
+                put(out_name, NuxMachineStr { ptr: name.as_ptr(), len: name.len() });
+                put(out_width, artboard.width);
+                put(out_height, artboard.height);
+                put(out_nxcb, nxcb.as_ptr());
+                put(out_nxcb_len, nxcb.len());
+            }
+            NUX_MACHINE_OK
+        })
+    })
+}
+
+/// # Safety
 /// `session` must be NULL or a live session.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nux_machine_set_now(session: *mut NuxMachineSession, now: i64) -> u32 {

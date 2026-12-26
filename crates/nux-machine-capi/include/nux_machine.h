@@ -241,10 +241,15 @@
 //      changed, held after the presenting step's writes, so the first
 //      round applies both and the first frame is drawn in its place. Then
 //      read the records (`nux_machine_scene_records`), the artboard it is
-//      drawn in (`nux_machine_scene_artboard`), and walk the records'
+//      drawn in (`nux_machine_scene_artboard`), walk the records'
 //      assets (`nux_machine_scene_asset_count`, `nux_machine_scene_asset`,
 //      `nux_machine_scene_asset_dimensions`): what each is, its path, and for a
-//      picture or video its declared intrinsic pixel dimensions.
+//      picture or video its declared intrinsic pixel dimensions, and walk any
+//      referenced `Input<Component>` artboards
+//      (`nux_machine_scene_component_artboard_count`,
+//      `nux_machine_scene_component_artboard`) in topological order so each
+//      `"nux:component:<id>"` template is registered and committed on the
+//      empty `NuxFile` before stepping the presentation.
 //      That artboard is the records' page, the same one for every
 //      presentation: the presentation's own artboard is the page's row
 //      keyed by its instance, which its driver's first round mounts, and
@@ -1852,6 +1857,44 @@ uint32_t nux_machine_scene_asset(const NuxMachineSession *session, size_t positi
 // or `out_height` is NULL.
 uint32_t nux_machine_scene_asset_dimensions(const NuxMachineSession *session, size_t position,
                                             uint32_t *out_width, uint32_t *out_height);
+
+// How many distinct `Input<Component>` artboards this session's plan
+// references (`"nux:component:<id>"`), in topological dependency order
+// (nested component inputs before the components whose `canvas` or placed
+// children reference them). Writes `0` when the plan has no `Input<Component>`
+// bindings. Returns NUX_MACHINE_NULL_ARGUMENT when `session` or `out_count` is
+// NULL.
+uint32_t nux_machine_scene_component_artboard_count(const NuxMachineSession *session,
+                                                    size_t *out_count);
+
+// Materializes the `index`-th referenced `Input<Component>` artboard in
+// topological dependency order using the session's current environment
+// (`dark`, `text_size`, `style_sizes`, `style_weights`, `locale`, `platform`,
+// evaluated with the resolved artboard `(width, height)` for `env(width)` /
+// `env(height)` bindings and with engine-drawn controls since nested component
+// artboards have no platform control overlays).
+//
+// Writes its runtime artboard name (`"nux:component:<id>"`) to `*out_name`,
+// its initial size in points to `*out_width` and `*out_height` (authored root
+// point size when present, else `(fallback_width, fallback_height)` when
+// finite and `> 0`, else `320 x 240`), and its initial `NXCB` command buffer
+// to `*out_nxcb` and `*out_nxcb_len` (0 bytes when the component emits no
+// writes). Both `*out_name` and `*out_nxcb` are borrowed from the session
+// until the next call on `session` (rule 3): copy them before calling again.
+//
+// Hosts register each entry `0..count` on the empty `NuxFile` in order via
+// `nux_file_register_empty_artboard`, apply the `NXCB` batch on an empty
+// template artboard instance, and commit it via
+// `nux_file_commit_artboard_instance` after registering scene assets and
+// before stepping the main presentation. Returns NUX_MACHINE_OUT_OF_RANGE when
+// `index` is at or past the count, NUX_MACHINE_NULL_ARGUMENT when any pointer
+// is NULL, and NUX_MACHINE_NO_ARTBOARD if the component's view cannot be built
+// or lowered into an `NXCB` command batch.
+uint32_t nux_machine_scene_component_artboard(NuxMachineSession *session, size_t index,
+                                              float fallback_width, float fallback_height,
+                                              NuxMachineStr *out_name, float *out_width,
+                                              float *out_height, const uint8_t **out_nxcb,
+                                              size_t *out_nxcb_len);
 
 // Sets the session's moment (milliseconds since the Unix epoch): the `now` a
 // driver's later rounds step the machine at, until another call hands one

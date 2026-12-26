@@ -4168,3 +4168,542 @@ fn c_api_audio_mixer_rejects_misaligned_pointers_and_renders_large_blocks() {
     assert_eq!(unsafe { nux_artboard_instance_free(artboard) }, NuxStatus::Ok);
     assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
 }
+
+#[test]
+#[allow(clippy::panic, clippy::missing_transmute_annotations)]
+fn c_api_machine_component_artboards_materialize_and_render_nested_canvas_inputs() {
+    use nux_capi::*;
+    use nux_machine_capi::{
+        NUX_MACHINE_OK, NuxMachinePlayerDriver, NuxMachineSceneWriterCalls, NuxMachineSession,
+        NuxMachineStr, nux_machine_presented, nux_machine_presented_count,
+        nux_machine_scene_component_artboard, nux_machine_scene_component_artboard_count,
+        nux_machine_scene_driver, nux_machine_session_free, nux_machine_session_open,
+        nux_machine_start,
+    };
+    use std::collections::HashMap;
+    use std::ptr;
+
+    fn compile_enveloped(source: &str) -> Vec<u8> {
+        let bytes = nux_luau_compiler::compile_source(
+            source,
+            &nux_luau_compiler::SafeCompileOptions::default(),
+        )
+        .expect("compile luau script");
+        let mut enveloped = Vec::with_capacity(1 + bytes.len());
+        enveloped.push(0u8);
+        enveloped.extend_from_slice(&bytes);
+        enveloped
+    }
+
+    const STAGE_SCRIPT: &str = "\
+type Inputs = {
+    card: Input<Component>,
+}
+type State = {
+    card: Input<Component>,
+    inst: any,
+}
+local function draw(self: State, renderer: Renderer)
+    if self.inst == nil and self.card ~= nil then
+        self.inst = self.card:instance()
+    end
+    if self.inst ~= nil then
+        self.inst:advance(0)
+        self.inst:draw(renderer)
+    end
+end
+return function(): Node<Inputs>
+    return {
+        draw = draw,
+    }
+end
+";
+    const BADGE_HOLDER_SCRIPT: &str = "\
+type Inputs = {
+    badge: Input<Component>,
+}
+type State = {
+    badge: Input<Component>,
+    inst: any,
+}
+local function draw(self: State, renderer: Renderer)
+    if self.inst == nil and self.badge ~= nil then
+        self.inst = self.badge:instance()
+    end
+    if self.inst ~= nil then
+        self.inst:advance(0)
+        self.inst:draw(renderer)
+    end
+end
+return function(): Node<Inputs>
+    return {
+        draw = draw,
+    }
+end
+";
+    const MAIN_PR: &str = "\
+use canvas from \"nux/graphics\"
+
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Badge
+  view
+    box width=60 height=30 background-color=#e11d48
+
+component Card
+  view
+    box width=160 height=100 background-color=#2563eb
+      canvas \"scripts/badge_holder.luau\" id=\"inner\" width=60 height=30 badge=Badge
+
+component Home
+  view
+    column width=240 height=160
+      canvas \"scripts/stage.luau\" id=\"stage\" width=240 height=160 card=Card
+";
+
+    let files = [
+        ("main.pr", MAIN_PR),
+        ("scripts/stage.luau", STAGE_SCRIPT),
+        ("scripts/badge_holder.luau", BADGE_HOLDER_SCRIPT),
+    ];
+    let header = primer_compile::Header {
+        app: "nuxie.test",
+        experience: "capi-component-artboards",
+        version: 1,
+    };
+    let built = match primer_folder::compile(&primer_folder::Folder {
+        root: "main",
+        header,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        primer_folder::Compiled::Built(built) => built,
+        primer_folder::Compiled::Refused(refused) => panic!("{}", refused.text(&files)),
+    };
+
+    let stage_bytecode = compile_enveloped(STAGE_SCRIPT);
+    let badge_holder_bytecode = compile_enveloped(BADGE_HOLDER_SCRIPT);
+
+    #[derive(Default)]
+    struct DrawCapture {
+        next_handle: u64,
+        paint_colors: HashMap<u64, u32>,
+        drawn_colors: Vec<u32>,
+    }
+
+    unsafe extern "C" fn cap_make_path(
+        user_data: *mut c_void,
+        _path: *const NuxRawPathView,
+        _fill_rule: u8,
+    ) -> u64 {
+        let cap = unsafe { &mut *user_data.cast::<DrawCapture>() };
+        cap.next_handle += 1;
+        cap.next_handle
+    }
+
+    unsafe extern "C" fn cap_make_handle(user_data: *mut c_void) -> u64 {
+        let cap = unsafe { &mut *user_data.cast::<DrawCapture>() };
+        cap.next_handle += 1;
+        cap.next_handle
+    }
+
+    unsafe extern "C" fn cap_paint_color(user_data: *mut c_void, paint: u64, color: u32) {
+        let cap = unsafe { &mut *user_data.cast::<DrawCapture>() };
+        cap.paint_colors.insert(paint, color);
+    }
+
+    unsafe extern "C" fn cap_draw_path(user_data: *mut c_void, _path: u64, paint: u64) {
+        let cap = unsafe { &mut *user_data.cast::<DrawCapture>() };
+        if let Some(&color) = cap.paint_colors.get(&paint) {
+            cap.drawn_colors.push(color);
+        }
+    }
+
+    struct OneShotBatch<'a> {
+        bytes: &'a [u8],
+        applied: bool,
+    }
+
+    unsafe extern "C" fn one_shot_drive(
+        context: *mut c_void,
+        round: *const NuxPlayerDriverRound,
+        writer: *mut NuxSceneWriter,
+    ) -> NuxStatus {
+        let state = unsafe { &mut *context.cast::<OneShotBatch<'_>>() };
+        if unsafe { (*round).index } != 0 || state.applied || state.bytes.is_empty() {
+            return NuxStatus::Ok;
+        }
+        state.applied = true;
+        let mut root: NuxSceneObject = unsafe { std::mem::zeroed() };
+        root.struct_size = std::mem::size_of::<NuxSceneObject>() as u32;
+        root.object_kind = NUX_SCENE_COMMAND_OBJECT_LOADED;
+        root.local_id = 0;
+        let mut outcome: NuxSceneCommandOutcome = unsafe { std::mem::zeroed() };
+        outcome.struct_size = std::mem::size_of::<NuxSceneCommandOutcome>() as u32;
+        unsafe {
+            nux_scene_writer_apply_commands(
+                writer,
+                &root,
+                state.bytes.as_ptr(),
+                state.bytes.len(),
+                &mut outcome,
+            )
+        }
+    }
+
+    let run_with_component_artboards = |register_components: bool| -> Vec<u32> {
+        // Open NuxMachineSession and start the Experience.
+        let mut session: *mut NuxMachineSession = ptr::null_mut();
+        let mut plan_name = 0u64;
+        let mut refusals = vec![0u8; 4096];
+        let mut refusals_len = 0usize;
+        assert_eq!(
+            unsafe {
+                nux_machine_session_open(
+                    built.plan.as_ptr(),
+                    built.plan.len(),
+                    &mut session,
+                    &mut plan_name,
+                    refusals.as_mut_ptr(),
+                    refusals.len(),
+                    &mut refusals_len,
+                )
+            },
+            NUX_MACHINE_OK
+        );
+        let ev = "started";
+        let mut declined = NuxMachineStr { ptr: ptr::null(), len: 0 };
+        assert_eq!(
+            unsafe {
+                nux_machine_start(
+                    session,
+                    NuxMachineStr { ptr: ev.as_ptr(), len: ev.len() },
+                    100,
+                    &mut declined,
+                )
+            },
+            NUX_MACHINE_OK
+        );
+        let mut presented_count = 0usize;
+        assert_eq!(
+            unsafe { nux_machine_presented_count(session, &mut presented_count) },
+            NUX_MACHINE_OK
+        );
+        assert_eq!(presented_count, 1);
+        let (mut journey, mut instance, mut presentation) = (0u64, 0u64, 0u32);
+        let mut route_name = NuxMachineStr { ptr: ptr::null(), len: 0 };
+        assert_eq!(
+            unsafe {
+                nux_machine_presented(
+                    session,
+                    0,
+                    &mut journey,
+                    &mut instance,
+                    &mut route_name,
+                    &mut presentation,
+                )
+            },
+            NUX_MACHINE_OK
+        );
+
+        let mut capture = DrawCapture::default();
+        let callbacks = NuxRenderCallbacks {
+            user_data: (&mut capture as *mut DrawCapture).cast::<c_void>(),
+            make_render_path: Some(cap_make_path),
+            make_empty_render_path: Some(cap_make_handle),
+            make_render_paint: Some(cap_make_handle),
+            render_paint_color: Some(cap_paint_color),
+            draw_path: Some(cap_draw_path),
+            ..NuxRenderCallbacks::default()
+        };
+        let mut file: *mut NuxFile = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_file_new_empty(240.0, 160.0, &callbacks, &mut file) },
+            NuxStatus::Ok
+        );
+
+        for (script_name, bytecode) in [
+            ("scripts/stage.luau", stage_bytecode.as_slice()),
+            ("scripts/badge_holder.luau", badge_holder_bytecode.as_slice()),
+        ] {
+            assert_eq!(
+                unsafe {
+                    nux_file_register_script(
+                        file,
+                        NuxStringView {
+                            data: script_name.as_ptr().cast(),
+                            len: script_name.len(),
+                        },
+                        bytecode.as_ptr(),
+                        bytecode.len(),
+                    )
+                },
+                NuxStatus::Ok
+            );
+        }
+
+        if register_components {
+            let mut comp_count = 0usize;
+            assert_eq!(
+                unsafe { nux_machine_scene_component_artboard_count(session, &mut comp_count) },
+                NUX_MACHINE_OK
+            );
+            assert_eq!(comp_count, 2);
+
+            let tmpl_name = "nux:component:template";
+            let mut tmpl_idx = 0usize;
+            assert_eq!(
+                unsafe {
+                    nux_file_register_empty_artboard(
+                        file,
+                        NuxStringView {
+                            data: tmpl_name.as_ptr().cast(),
+                            len: tmpl_name.len(),
+                        },
+                        240.0,
+                        160.0,
+                        &mut tmpl_idx,
+                    )
+                },
+                NuxStatus::Ok
+            );
+
+            for i in 0..comp_count {
+                let mut name = NuxMachineStr { ptr: ptr::null(), len: 0 };
+                let (mut w, mut h) = (0.0f32, 0.0f32);
+                let mut nxcb_ptr: *const u8 = ptr::null();
+                let mut nxcb_len = 0usize;
+                assert_eq!(
+                    unsafe {
+                        nux_machine_scene_component_artboard(
+                            session,
+                            i,
+                            240.0,
+                            160.0,
+                            &mut name,
+                            &mut w,
+                            &mut h,
+                            &mut nxcb_ptr,
+                            &mut nxcb_len,
+                        )
+                    },
+                    NUX_MACHINE_OK
+                );
+                let name_owned = unsafe {
+                    std::str::from_utf8(std::slice::from_raw_parts(name.ptr, name.len))
+                        .unwrap()
+                        .to_owned()
+                };
+                let nxcb_owned =
+                    unsafe { std::slice::from_raw_parts(nxcb_ptr, nxcb_len).to_vec() };
+
+                let mut target_idx = 0usize;
+                assert_eq!(
+                    unsafe {
+                        nux_file_register_empty_artboard(
+                            file,
+                            NuxStringView {
+                                data: name_owned.as_ptr().cast(),
+                                len: name_owned.len(),
+                            },
+                            w,
+                            h,
+                            &mut target_idx,
+                        )
+                    },
+                    NuxStatus::Ok
+                );
+
+                let mut tmpl_ab: *mut NuxArtboardInstance = ptr::null_mut();
+                assert_eq!(
+                    unsafe { nux_artboard_instance_new(file, tmpl_idx, &mut tmpl_ab) },
+                    NuxStatus::Ok
+                );
+                let mut tmpl_player: *mut NuxPlayer = ptr::null_mut();
+                assert_eq!(
+                    unsafe { nux_player_new_static(tmpl_ab, &mut tmpl_player) },
+                    NuxStatus::Ok
+                );
+                assert_eq!(
+                    unsafe { nux_player_layout_size_set(tmpl_player, w, h) },
+                    NuxStatus::Ok
+                );
+                let mut batch_state = OneShotBatch {
+                    bytes: &nxcb_owned,
+                    applied: false,
+                };
+                let one_shot = NuxPlayerDriver {
+                    struct_size: std::mem::size_of::<NuxPlayerDriver>() as u32,
+                    context: ptr::from_mut(&mut batch_state).cast(),
+                    drive: Some(one_shot_drive),
+                    release: None,
+                };
+                assert_eq!(
+                    unsafe { nux_player_driver_set(tmpl_player, &one_shot) },
+                    NuxStatus::Ok
+                );
+                let mut step_result: *mut NuxPlayerStepResult = ptr::null_mut();
+                assert_eq!(
+                    unsafe {
+                        nux_player_step(tmpl_player, &NuxPlayerStep::default(), &mut step_result)
+                    },
+                    NuxStatus::Ok
+                );
+                assert_eq!(
+                    unsafe { nux_player_step_result_free(step_result) },
+                    NuxStatus::Ok
+                );
+                assert_eq!(unsafe { nux_player_driver_clear(tmpl_player) }, NuxStatus::Ok);
+                assert_eq!(
+                    unsafe { nux_file_commit_artboard_instance(file, target_idx, tmpl_ab) },
+                    NuxStatus::Ok
+                );
+                assert_eq!(unsafe { nux_player_free(tmpl_player) }, NuxStatus::Ok);
+                assert_eq!(unsafe { nux_artboard_instance_free(tmpl_ab) }, NuxStatus::Ok);
+            }
+        }
+
+        // Instantiate main page artboard (index 0) and attach `nux_machine_scene_driver`.
+        let mut main_ab: *mut NuxArtboardInstance = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_artboard_instance_new(file, 0, &mut main_ab) },
+            NuxStatus::Ok
+        );
+        let mut main_player: *mut NuxPlayer = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_player_new_default(main_ab, &mut main_player) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            unsafe { nux_player_layout_size_set(main_player, 240.0, 160.0) },
+            NuxStatus::Ok
+        );
+
+        let writer_calls = unsafe {
+            NuxMachineSceneWriterCalls {
+                set_number: Some(std::mem::transmute::<
+                    unsafe extern "C" fn(*mut NuxSceneWriter, *const NuxSceneObject, u16, f32, *mut bool) -> NuxStatus,
+                    _,
+                >(nux_scene_writer_set_number)),
+                set_unsigned: Some(std::mem::transmute::<
+                    unsafe extern "C" fn(*mut NuxSceneWriter, *const NuxSceneObject, u16, u32, *mut bool) -> NuxStatus,
+                    _,
+                >(nux_scene_writer_set_unsigned)),
+                set_bool: Some(std::mem::transmute::<
+                    unsafe extern "C" fn(*mut NuxSceneWriter, *const NuxSceneObject, u16, bool, *mut bool) -> NuxStatus,
+                    _,
+                >(nux_scene_writer_set_bool)),
+                set_color: Some(std::mem::transmute::<
+                    unsafe extern "C" fn(*mut NuxSceneWriter, *const NuxSceneObject, u16, u32, *mut bool) -> NuxStatus,
+                    _,
+                >(nux_scene_writer_set_color)),
+                set_text: Some(std::mem::transmute::<
+                    unsafe extern "C" fn(*mut NuxSceneWriter, *const NuxSceneObject, u16, NuxStringView, *mut bool) -> NuxStatus,
+                    _,
+                >(nux_scene_writer_set_text)),
+                reset: Some(std::mem::transmute::<
+                    unsafe extern "C" fn(*mut NuxSceneWriter, *const NuxSceneObject, *mut bool) -> NuxStatus,
+                    _,
+                >(nux_scene_writer_reset)),
+                mount_row: Some(std::mem::transmute::<
+                    unsafe extern "C" fn(*mut NuxSceneWriter, *const NuxSceneObject, NuxByteView, *mut bool) -> NuxStatus,
+                    _,
+                >(nux_scene_writer_mount_row)),
+                remove_row: Some(std::mem::transmute::<
+                    unsafe extern "C" fn(*mut NuxSceneWriter, *const NuxSceneObject, NuxByteView, *mut bool) -> NuxStatus,
+                    _,
+                >(nux_scene_writer_remove_row)),
+                move_row: Some(std::mem::transmute::<
+                    unsafe extern "C" fn(*mut NuxSceneWriter, *const NuxSceneObject, NuxByteView, usize, *mut bool) -> NuxStatus,
+                    _,
+                >(nux_scene_writer_move_row)),
+                mount_row_from: Some(std::mem::transmute::<
+                    unsafe extern "C" fn(*mut NuxSceneWriter, *const NuxSceneObject, NuxByteView, u32, *mut bool) -> NuxStatus,
+                    _,
+                >(nux_scene_writer_mount_row_from)),
+                set_row_input_number: Some(std::mem::transmute::<
+                    unsafe extern "C" fn(*mut NuxSceneWriter, *const NuxSceneObject, NuxByteView, NuxStringView, f32, *mut bool) -> NuxStatus,
+                    _,
+                >(nux_scene_writer_set_row_input_number)),
+                apply_commands: Some(std::mem::transmute::<
+                    unsafe extern "C" fn(*mut NuxSceneWriter, *const NuxSceneObject, *const u8, usize, *mut NuxSceneCommandOutcome) -> NuxStatus,
+                    _,
+                >(nux_scene_writer_apply_commands)),
+            }
+        };
+
+        let mut machine_driver = NuxMachinePlayerDriver {
+            struct_size: 0,
+            context: ptr::null_mut(),
+            drive: None,
+            release: None,
+        };
+        assert_eq!(
+            unsafe {
+                nux_machine_scene_driver(
+                    session,
+                    journey,
+                    instance,
+                    &writer_calls,
+                    &mut machine_driver,
+                )
+            },
+            NUX_MACHINE_OK
+        );
+        let engine_driver: NuxPlayerDriver = unsafe { std::mem::transmute(machine_driver) };
+        assert_eq!(
+            unsafe { nux_player_driver_set(main_player, &engine_driver) },
+            NuxStatus::Ok
+        );
+
+        let mut step_result: *mut NuxPlayerStepResult = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_player_step(main_player, &NuxPlayerStep::default(), &mut step_result) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            unsafe { nux_player_step_result_free(step_result) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_artboard_instance_draw(main_ab) }, NuxStatus::Ok);
+
+        assert_eq!(unsafe { nux_player_free(main_player) }, NuxStatus::Ok);
+        assert_eq!(unsafe { nux_artboard_instance_free(main_ab) }, NuxStatus::Ok);
+        assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
+        assert_eq!(unsafe { nux_machine_session_free(session) }, NUX_MACHINE_OK);
+
+        capture.drawn_colors
+    };
+
+    // Without registering referenced component artboards, `self.card` is nil and nothing draws.
+    let without = run_with_component_artboards(false);
+    assert!(
+        !without.contains(&0xff25_63eb) && !without.contains(&0xffe1_1d48),
+        "without component artboard registration, Card/Badge must not draw: {without:x?}"
+    );
+
+    // With component artboard registration via `nux_machine_scene_component_artboard_*`,
+    // BOTH `Card` (#2563eb) and nested `Badge` (#e11d48) instantiate and draw cleanly!
+    let with = run_with_component_artboards(true);
+    assert!(
+        with.contains(&0xff25_63eb),
+        "expected Card's #2563eb fill to draw via Input<Component> C-API path: {with:x?}"
+    );
+    assert!(
+        with.contains(&0xffe1_1d48),
+        "expected nested Badge's #e11d48 fill to draw via Input<Component> C-API path: {with:x?}"
+    );
+}
