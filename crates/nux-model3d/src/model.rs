@@ -549,6 +549,44 @@ impl Model {
             .position(|node| node.name.as_deref() == Some(name))
     }
 
+    /// Resolves the `index`-th unique joint node index across the model's skins
+    /// in deterministic encounter order (matching [`Model::bone_names`]).
+    /// Returns `None` when the model has no skins or `index` is out of bounds.
+    pub fn joint_node_at(&self, index: usize) -> Option<usize> {
+        let mut seen = Vec::new();
+        for skin in &self.skins {
+            for &joint_idx in &skin.joints {
+                if joint_idx >= self.nodes.len() || seen.contains(&joint_idx) {
+                    continue;
+                }
+                if seen.len() == index {
+                    return Some(joint_idx);
+                }
+                seen.push(joint_idx);
+            }
+        }
+        None
+    }
+
+    /// Resolves a bone/node name, preferring skin joint nodes first when
+    /// multiple nodes share the same name and falling back to any named node
+    /// (supporting socket helper nodes and non-skinned hierarchical rigs).
+    pub fn find_bone_node_by_name(&self, name: &str) -> Option<usize> {
+        for skin in &self.skins {
+            for &joint_idx in &skin.joints {
+                if self
+                    .nodes
+                    .get(joint_idx)
+                    .and_then(|node| node.name.as_deref())
+                    == Some(name)
+                {
+                    return Some(joint_idx);
+                }
+            }
+        }
+        self.find_node_by_name(name)
+    }
+
     /// Returns the unique names of all joint nodes referenced by the model's
     /// skins in deterministic encounter order (empty for unskinned models).
     pub fn bone_names(&self) -> Vec<String> {
@@ -564,6 +602,26 @@ impl Model {
                 {
                     seen.insert(name.to_owned(), 0);
                     names.push(name.to_owned());
+                }
+            }
+        }
+        names
+    }
+
+    /// Returns the unique non-empty morph target names across all meshes in
+    /// deterministic encounter order (clamped to each mesh's `morph_target_count`).
+    pub fn morph_target_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut seen: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+        for mesh in &self.meshes {
+            for name in mesh
+                .morph_target_names
+                .iter()
+                .take(mesh.morph_target_count)
+            {
+                if !name.is_empty() && !seen.contains_key(name) {
+                    seen.insert(name.clone(), 0);
+                    names.push(name.clone());
                 }
             }
         }
@@ -1753,6 +1811,50 @@ mod tests {
         assert_eq!(model.find_morph_target_by_name("Ghost"), None);
         // Must skip out-of-range `"Smile"` at index 2 on mesh 0 and resolve mesh 1's valid index 1.
         assert_eq!(model.find_morph_target_by_name("Smile"), Some(1));
+        assert_eq!(
+            model.morph_target_names(),
+            vec!["Valid".to_owned(), "Blink".to_owned(), "Smile".to_owned()]
+        );
+    }
+
+    #[test]
+    fn joint_node_at_and_find_bone_node_prefer_skin_joints() {
+        let node = |name: &str| Node {
+            name: Some(name.to_owned()),
+            parent: None,
+            children: Vec::new(),
+            transform: Transform::Matrix(math::IDENTITY),
+            mesh: None,
+            skin: None,
+            weights: None,
+        };
+        let model = Model {
+            images: Vec::new(),
+            textures: Vec::new(),
+            materials: Vec::new(),
+            meshes: Vec::new(),
+            nodes: vec![node("Head"), node("Root"), node("Head"), node("HatSocket")],
+            scene: vec![0, 1, 2, 3],
+            skins: vec![Skin {
+                name: None,
+                joints: vec![1, 2, 1],
+                inverse_bind_matrices: vec![math::IDENTITY; 3],
+                skeleton: Some(1),
+            }],
+            animations: Vec::new(),
+            draws: Vec::new(),
+            bounds: Bounds::EMPTY,
+            skipped: Vec::new(),
+            order: vec![0, 1, 2, 3],
+        };
+        assert_eq!(model.joint_node_at(0), Some(1));
+        assert_eq!(model.joint_node_at(1), Some(2));
+        assert_eq!(model.joint_node_at(2), None);
+        // Prefers joint node 2 over non-joint node 0 when both are named "Head".
+        assert_eq!(model.find_bone_node_by_name("Head"), Some(2));
+        // Falls back to non-joint helper socket nodes by name.
+        assert_eq!(model.find_bone_node_by_name("HatSocket"), Some(3));
+        assert_eq!(model.find_bone_node_by_name("Missing"), None);
     }
 
     #[test]

@@ -84,32 +84,18 @@ pub fn from_axis_angle(axis: [f32; 3], radians: f32) -> Quat {
     normalize([ax * s, ay * s, az * s, c])
 }
 
-/// Builds a unit quaternion whose local `-Z` axis points along `forward` and
-/// whose local `+Y` axis aligns as closely as possible with `up` (matching
-/// right-handed camera/object look-at orientation).
-///
-/// Falls back to an orthogonal up axis when `forward` and `up` are collinear,
-/// and returns [`IDENTITY`] when `forward` is zero or non-finite.
-pub fn look_rotation(forward: [f32; 3], up: [f32; 3]) -> Quat {
-    let Some(f) = normalize3(forward) else {
-        return IDENTITY;
-    };
-    let up_hint = normalize3(up).unwrap_or([0.0, 1.0, 0.0]);
-    let s = normalize3(cross3(f, up_hint)).unwrap_or_else(|| {
-        let fallback = if f[1].abs() < 0.9 {
-            [0.0, 1.0, 0.0]
-        } else {
-            [0.0, 0.0, 1.0]
-        };
-        normalize3(cross3(f, fallback)).unwrap_or([1.0, 0.0, 0.0])
-    });
-    let u = cross3(s, f);
+#[inline]
+fn dot3([ax, ay, az]: [f32; 3], [bx, by, bz]: [f32; 3]) -> f32 {
+    ax * bx + ay * by + az * bz
+}
 
-    // Rotation matrix columns: col0 = s (+X), col1 = u (+Y), col2 = -f (+Z).
-    let [m00, m10, m20] = s;
-    let [m01, m11, m21] = u;
-    let [m02, m12, m22] = [-f[0], -f[1], -f[2]];
-
+/// Converts three orthonormal right-handed rotation matrix columns (`+X`, `+Y`, `+Z`)
+/// into a unit quaternion using Shepperd's method.
+fn from_basis_columns(
+    [m00, m10, m20]: [f32; 3],
+    [m01, m11, m21]: [f32; 3],
+    [m02, m12, m22]: [f32; 3],
+) -> Quat {
     let trace = m00 + m11 + m22;
     let raw = if trace > 0.0 {
         let scale = (trace + 1.0).sqrt() * 2.0;
@@ -145,6 +131,68 @@ pub fn look_rotation(forward: [f32; 3], up: [f32; 3]) -> Quat {
         ]
     };
     normalize(raw)
+}
+
+/// Builds a unit quaternion whose local `-Z` axis points along `forward` and
+/// whose local `+Y` axis aligns as closely as possible with `up` (matching
+/// right-handed camera/object look-at orientation).
+///
+/// Falls back to an orthogonal up axis when `forward` and `up` are collinear,
+/// and returns [`IDENTITY`] when `forward` is zero or non-finite.
+pub fn look_rotation(forward: [f32; 3], up: [f32; 3]) -> Quat {
+    let Some(f) = normalize3(forward) else {
+        return IDENTITY;
+    };
+    let up_hint = normalize3(up).unwrap_or([0.0, 1.0, 0.0]);
+    let s = normalize3(cross3(f, up_hint)).unwrap_or_else(|| {
+        let fallback = if f[1].abs() < 0.9 {
+            [0.0, 1.0, 0.0]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        normalize3(cross3(f, fallback)).unwrap_or([1.0, 0.0, 0.0])
+    });
+    let u = cross3(s, f);
+    // Rotation matrix columns: col0 = s (+X), col1 = u (+Y), col2 = -f (+Z).
+    from_basis_columns(s, u, [-f[0], -f[1], -f[2]])
+}
+
+/// Extracts a unit rotation quaternion from the upper-left 3x3 of a column-major
+/// 4x4 affine matrix, removing scale and any shear via Gram-Schmidt
+/// orthonormalization.
+///
+/// Reflected matrices (negative upper-3x3 determinant) negate the X basis column
+/// before orthonormalization so the result is always a proper right-handed
+/// rotation (`det = +1`). Returns [`IDENTITY`] if the upper-left 3x3 is
+/// degenerate (zero-scale or collinear columns) or contains non-finite values.
+pub fn from_matrix(m: &Matrix) -> Quat {
+    let mut c0 = [m[0], m[1], m[2]];
+    let c1 = [m[4], m[5], m[6]];
+    let c2 = [m[8], m[9], m[10]];
+    if !vec3_is_finite(c0) || !vec3_is_finite(c1) || !vec3_is_finite(c2) {
+        return IDENTITY;
+    }
+    let det = math::determinant3(m);
+    if !det.is_finite() {
+        return IDENTITY;
+    }
+    if det < 0.0 {
+        c0 = [-c0[0], -c0[1], -c0[2]];
+    }
+    // Verify all three columns are non-degenerate before extracting a basis.
+    let Some(x) = normalize3(c0) else {
+        return IDENTITY;
+    };
+    if normalize3(c2).is_none() {
+        return IDENTITY;
+    }
+    let proj = dot3(c1, x);
+    let c1_orth = [c1[0] - proj * x[0], c1[1] - proj * x[1], c1[2] - proj * x[2]];
+    let Some(y) = normalize3(c1_orth) else {
+        return IDENTITY;
+    };
+    let z = cross3(x, y);
+    from_basis_columns(x, y, z)
 }
 
 /// Spherical linear interpolation along the shortest arc from `a` to `b` for
@@ -387,5 +435,29 @@ mod tests {
         let opp = from_axis_angle([0.0, 1.0, 0.0], PI);
         let half_opp = slerp(a, opp, 0.5);
         assert!(quat_is_finite(half_opp));
+    }
+
+    #[test]
+    fn from_matrix_round_trips_trs_and_handles_reflections_and_degenerates() {
+        let cases = [
+            (IDENTITY, [1.0, 1.0, 1.0]),
+            (from_axis_angle([0.0, 1.0, 0.0], FRAC_PI_2), [2.0, 3.0, 0.5]),
+            (from_axis_angle([1.0, 0.0, 0.0], PI), [1.5, 1.5, 1.5]),
+            (from_euler_yxz(0.6, -1.3, 0.8), [0.25, 4.0, 2.0]),
+            (from_euler_yxz(-1.1, 2.4, -0.5), [-2.0, 2.0, 2.0]), // reflection
+        ];
+        for (expected, scale) in cases {
+            let m = math::trs([5.0, -3.0, 2.0], expected, scale);
+            let extracted = from_matrix(&m);
+            assert!(quat_is_finite(extracted));
+            assert_mat_close(to_matrix(extracted), to_matrix(expected), 1e-4);
+        }
+
+        // Degenerate zero-scale and NaN matrices fall back cleanly to IDENTITY.
+        let zero_scale = math::trs([1.0, 2.0, 3.0], IDENTITY, [0.0, 1.0, 1.0]);
+        assert_eq!(from_matrix(&zero_scale), IDENTITY);
+        let mut nan_mat = math::IDENTITY;
+        nan_mat[5] = f32::NAN;
+        assert_eq!(from_matrix(&nan_mat), IDENTITY);
     }
 }

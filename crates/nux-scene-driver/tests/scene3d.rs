@@ -962,3 +962,410 @@ component Stage
     assert!((exp_end - 1.0).abs() < 0.05, "sprang back scene3d exposure ~1.0, got {exp_end}");
     assert!(cx_end.abs() < 0.1, "sprang back scene3d cube_x ~0.0, got {cx_end}");
 }
+
+fn rigged_morphed_mascot_glb() -> Vec<u8> {
+    use std::f32::consts::FRAC_PI_2;
+
+    let mut bin = Vec::new();
+    let mut bvs = Vec::new();
+    let mut accs = Vec::new();
+    fn push_f32s(
+        bin: &mut Vec<u8>,
+        bvs: &mut Vec<String>,
+        accs: &mut Vec<String>,
+        vals: &[f32],
+        acc_type: &str,
+        count: usize,
+    ) -> usize {
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let off = bin.len();
+        for &v in vals {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        let len = bin.len() - off;
+        let bv_idx = bvs.len();
+        bvs.push(format!(
+            r#"{{"buffer":0,"byteOffset":{off},"byteLength":{len}}}"#
+        ));
+        let acc_idx = accs.len();
+        accs.push(format!(
+            r#"{{"bufferView":{bv_idx},"componentType":5126,"count":{count},"type":"{acc_type}"}}"#
+        ));
+        acc_idx
+    }
+
+    let pos_acc = push_f32s(
+        &mut bin,
+        &mut bvs,
+        &mut accs,
+        &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        "VEC3",
+        3,
+    );
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let j_off = bin.len();
+    bin.extend_from_slice(&[1u8, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+    let j_bv = bvs.len();
+    bvs.push(format!(
+        r#"{{"buffer":0,"byteOffset":{j_off},"byteLength":12}}"#
+    ));
+    let joints_acc = accs.len();
+    accs.push(format!(
+        r#"{{"bufferView":{j_bv},"componentType":5121,"count":3,"type":"VEC4"}}"#
+    ));
+    let weights_acc = push_f32s(
+        &mut bin,
+        &mut bvs,
+        &mut accs,
+        &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        "VEC4",
+        3,
+    );
+    let identity: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let mut ibms = Vec::with_capacity(32);
+    ibms.extend_from_slice(&identity);
+    ibms.extend_from_slice(&identity);
+    let ibm_acc = push_f32s(&mut bin, &mut bvs, &mut accs, &ibms, "MAT4", 2);
+    let morph0_acc = push_f32s(
+        &mut bin,
+        &mut bvs,
+        &mut accs,
+        &[0.0, 0.1, 0.0, 0.0, 0.1, 0.0, 0.0, 0.1, 0.0],
+        "VEC3",
+        3,
+    );
+    let morph1_acc = push_f32s(
+        &mut bin,
+        &mut bvs,
+        &mut accs,
+        &[0.0, 0.2, 0.0, 0.0, 0.2, 0.0, 0.0, 0.2, 0.0],
+        "VEC3",
+        3,
+    );
+    let time_acc = push_f32s(&mut bin, &mut bvs, &mut accs, &[0.0, 1.0], "SCALAR", 2);
+
+    let (s45, c45) = (FRAC_PI_2 * 0.5).sin_cos();
+    let q_id = [0.0f32, 0.0, 0.0, 1.0];
+    let q_y90_neg = [0.0f32, -s45, 0.0, -c45];
+
+    let mut make_clip = |name: &str, t: [f32; 3], r: [f32; 4], w: [f32; 2]| -> String {
+        let t_acc = push_f32s(
+            &mut bin,
+            &mut bvs,
+            &mut accs,
+            &[t[0], t[1], t[2], t[0], t[1], t[2]],
+            "VEC3",
+            2,
+        );
+        let r_acc = push_f32s(
+            &mut bin,
+            &mut bvs,
+            &mut accs,
+            &[r[0], r[1], r[2], r[3], r[0], r[1], r[2], r[3]],
+            "VEC4",
+            2,
+        );
+        let w_acc = push_f32s(
+            &mut bin,
+            &mut bvs,
+            &mut accs,
+            &[w[0], w[1], w[0], w[1]],
+            "SCALAR",
+            4,
+        );
+        format!(
+            r#"{{"name":"{name}","samplers":[{{"input":{time_acc},"output":{t_acc},"interpolation":"LINEAR"}},{{"input":{time_acc},"output":{r_acc},"interpolation":"LINEAR"}},{{"input":{time_acc},"output":{w_acc},"interpolation":"LINEAR"}}],"channels":[{{"sampler":0,"target":{{"node":2,"path":"translation"}}}},{{"sampler":1,"target":{{"node":2,"path":"rotation"}}}},{{"sampler":2,"target":{{"node":0,"path":"weights"}}}}]}}"#
+        )
+    };
+    let clip_idle = make_clip("Idle", [0.0, 2.0, 0.0], q_id, [0.0, 0.2]);
+    let clip_wave = make_clip("Wave", [0.0, 4.0, 0.0], q_y90_neg, [0.8, 1.0]);
+
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let json_str = format!(
+        r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}],"meshes":[{{"extras":{{"targetNames":["Blink","Smile"]}},"weights":[0.0,0.0],"primitives":[{{"attributes":{{"POSITION":{pos_acc},"JOINTS_0":{joints_acc},"WEIGHTS_0":{weights_acc}}},"targets":[{{"POSITION":{morph0_acc}}},{{"POSITION":{morph1_acc}}}]}}]}}],"skins":[{{"joints":[1,2],"inverseBindMatrices":{ibm_acc}}}],"nodes":[{{"name":"BodyMesh","mesh":0,"skin":0}},{{"name":"Root","translation":[0,1,0],"children":[2]}},{{"name":"Head","translation":[0,2,0]}}],"animations":[{clip_idle},{clip_wave}],"scenes":[{{"nodes":[0,1]}}],"scene":0}}"#,
+        bin.len(),
+        bvs.join(","),
+        accs.join(","),
+    );
+    let mut json = json_str.into_bytes();
+    while json.len() % 4 != 0 {
+        json.push(b' ');
+    }
+    let total = 12 + 8 + json.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total as u32).to_le_bytes());
+    glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    glb.extend_from_slice(&json);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+    glb
+}
+
+#[test]
+fn scene3d_mascot_crossfade_additive_bones_sockets_and_morph_clear_end_to_end() {
+    const MASCOT_PR: &str = r#"use scene3d from "nux/graphics"
+
+routes nav
+  stage "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("stage"))
+  view
+    for e in stack(nav) key=e.id
+      Stage()
+
+component Stage
+  state phase = 0
+  state verified = 0
+  action on_verified(code: number)
+    verified = code
+  action wave
+    phase = 1
+  view
+    column width=320 height=480
+      text `Verified: ${verified}` id="status_hud"
+      scene3d "scripts/mascot.luau" id="stage" width=320 height=320 phase=phase verified=on_verified
+      button "Wave" id="wave_btn" press=wave
+"#;
+
+    const MASCOT_LUAU: &str = r#"
+type Inputs = {
+    phase: Input<number>,
+}
+
+type Events = {
+    verified: Event<number>,
+}
+
+return function(scene: Scene3D<Inputs, Events>)
+    local model = scene:model("assets/mascot.glb")
+    local morphs = model:morphNames()
+    assert(#morphs == 2 and morphs[1] == "Blink" and morphs[2] == "Smile", "morphNames mismatch")
+
+    local mascot = scene:spawn(model, { position = vector.create(2, 0, 0), tag = "mascot" })
+    local hat = scene:spawn(Mesh3D.box(0.4, 0.2, 0.4), { tag = "hat" })
+    assert(hat:boneWorldPosition("Head") == nil and hat:boneWorldRotation("Head") == nil, "mesh has no skeleton")
+
+    mascot:playClip("Idle")
+    mascot:setMorphWeight("Blink", 0.5)
+    mascot:setMorphWeight(1, 0.9)
+
+    scene.camera:setPosition(vector.create(0, 3, 8))
+    scene.camera:lookAt(vector.create(2, 3, 0))
+
+    local crossfading = false
+    local elapsed = 0
+    local emittedMid = false
+    local emittedDone = false
+
+    return {
+        phase = 0,
+        update = function(self: Inputs)
+            if self.phase == 1 and not crossfading then
+                crossfading = true
+                elapsed = 0
+                mascot:crossfadeClip("Wave", 0.4, { loop = true, speed = 1.0 })
+                mascot:setBoneEuler("Head", 0.5, 0, 0, { additive = true, weight = 0.5 })
+            end
+        end,
+        advance = function(self: Inputs, dt: number): boolean
+            local hp = mascot:boneWorldPosition("Head")
+            local hr = mascot:boneWorldRotation("Head")
+            assert(hp ~= nil and hr ~= nil, "Head bone world transform missing")
+            hat:setPosition(hp)
+            hat:setRotation(hr)
+
+            if crossfading then
+                elapsed += dt
+                if not emittedMid and elapsed >= 0.19 then
+                    emittedMid = true
+                    -- Midpoint of Idle (y=3) -> Wave (y=5): hat y ~= 4.0
+                    assert(math.abs(hp.x - 2.0) < 0.05 and math.abs(hp.y - 4.0) < 0.15, "midpoint bone position mismatch")
+                    mascot:clearMorphWeight("Blink")
+                    scene:emit("verified", 1)
+                elseif not emittedDone and elapsed >= 0.42 then
+                    emittedDone = true
+                    -- Crossfade completed to Wave (y=5)
+                    assert(math.abs(hp.y - 5.0) < 0.05, "completed crossfade bone position mismatch")
+                    mascot:clearMorphWeight()
+                    mascot:clearBoneOverride("Head")
+                    scene:emit("verified", 2)
+                    return false
+                end
+            end
+            return true
+        end,
+    }
+end
+"#;
+
+    let glb = rigged_morphed_mascot_glb();
+    let assets = [Asset {
+        path: "assets/mascot.glb",
+        kind: AssetKind::Model3d,
+        bytes: glb.len() as u64,
+    }];
+    let files = [("main.pr", MASCOT_PR), ("scripts/mascot.luau", MASCOT_LUAU)];
+    let (plan, names, compiled_scene) =
+        compile_with_scene_in(&files, &assets, &[], "main", &HEADER)
+            .unwrap_or_else(|r| panic!("compile failed:\n{}", r.text(&files)));
+
+    let mut file = EngineFile::new_empty(320.0, 480.0).expect("new_empty");
+    for asset in &compiled_scene.assets {
+        match asset {
+            SceneAsset::Script { path } => {
+                let src = files
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .expect("script source")
+                    .1;
+                let bc = compile_script_asset(src).expect("compile luau");
+                file.register_script(path.as_str(), bc);
+            }
+            SceneAsset::Model3d { path } => {
+                file.register_model3d(path.as_str(), glb.clone());
+            }
+            _ => {}
+        }
+    }
+
+    let state = Rc::new(RefCell::new(MachineState::start(plan, names)));
+    let mut player = file.instantiate(0).expect("instantiate");
+    player.set_driver(Some(Box::new(TestDriver {
+        state: Rc::clone(&state),
+    })));
+
+    // Step 0: init + Idle pose; hat attaches to Idle Head at (2, 3, 0).
+    let mut factory = RecordingFactory::new();
+    let mut renderer = factory.make_renderer();
+    player
+        .step(&EngineStepInput {
+            dt: 0.016,
+            ..EngineStepInput::default()
+        })
+        .expect("step 0");
+    let _ = player.scene.draw(&mut renderer, &mut factory);
+    let (_, s3_id) = find_first_scene3d(&player.scene);
+    assert!(
+        player
+            .scene
+            .scene3d
+            .entry(s3_id)
+            .expect("scene3d entry")
+            .last_error
+            .is_none(),
+        "unexpected init luau error: {:?}",
+        player
+            .scene
+            .scene3d
+            .entry(s3_id)
+            .expect("scene3d entry")
+            .last_error
+    );
+
+    // Trigger "Wave" action to kick off smooth 0.4s crossfade + additive gaze override.
+    state.borrow_mut().tap_button("wave_btn");
+    let _ = player
+        .step(&EngineStepInput {
+            dt: 0.0,
+            ..EngineStepInput::default()
+        })
+        .expect("apply wave action");
+
+    // Step 0.2s -> midpoint emits verified(1), hat sits at Head midpoint (2, 4, 0), draw succeeds.
+    let mid_out = player
+        .step(&EngineStepInput {
+            dt: 0.2,
+            ..EngineStepInput::default()
+        })
+        .expect("step midpoint");
+    let _ = player.scene.draw(&mut renderer, &mut factory);
+    assert!(
+        player
+            .scene
+            .scene3d
+            .entry(s3_id)
+            .expect("scene3d entry")
+            .last_error
+            .is_none(),
+        "unexpected midpoint luau error: {:?}",
+        player
+            .scene
+            .scene3d
+            .entry(s3_id)
+            .expect("scene3d entry")
+            .last_error
+    );
+    for ev in &mid_out.script_events {
+        let EngineObjectRef::Id(created_id) = ev.object.expect("object ref") else {
+            panic!("expected created id");
+        };
+        state
+            .borrow_mut()
+            .forward_script_event(created_id, &ev.name, &ev.payload);
+    }
+    let _ = player
+        .step(&EngineStepInput {
+            dt: 0.0,
+            ..EngineStepInput::default()
+        })
+        .expect("apply midpoint hud");
+    assert_eq!(state.borrow().bound_text("status_hud"), "Verified: 1");
+
+    // Step 0.25s -> crossfade completes, emits verified(2), morphs & bone overrides cleared, hat at (2, 5, 0).
+    let done_out = player
+        .step(&EngineStepInput {
+            dt: 0.25,
+            ..EngineStepInput::default()
+        })
+        .expect("step complete");
+    let _ = player.scene.draw(&mut renderer, &mut factory);
+    assert!(
+        player
+            .scene
+            .scene3d
+            .entry(s3_id)
+            .expect("scene3d entry")
+            .last_error
+            .is_none(),
+        "unexpected completion luau error: {:?}",
+        player
+            .scene
+            .scene3d
+            .entry(s3_id)
+            .expect("scene3d entry")
+            .last_error
+    );
+    for ev in &done_out.script_events {
+        let EngineObjectRef::Id(created_id) = ev.object.expect("object ref") else {
+            panic!("expected created id");
+        };
+        state
+            .borrow_mut()
+            .forward_script_event(created_id, &ev.name, &ev.payload);
+    }
+    let _ = player
+        .step(&EngineStepInput {
+            dt: 0.0,
+            ..EngineStepInput::default()
+        })
+        .expect("apply complete hud");
+    assert_eq!(state.borrow().bound_text("status_hud"), "Verified: 2");
+}

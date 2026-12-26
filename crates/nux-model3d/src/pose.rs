@@ -22,6 +22,66 @@ pub struct Pose {
     pub weights: Vec<Vec<f32>>,
 }
 
+/// Decomposed local TRS transform for one model node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NodeTrs {
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+}
+
+/// Decomposed animation pose (local TRS parts + per-node morph weights) prior
+/// to matrix packing, used for smooth clip crossfading and mid-flight snapshots.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SampledPose {
+    pub parts: Vec<Option<NodeTrs>>,
+    pub weights: Vec<Vec<f32>>,
+}
+
+/// How a per-bone local rotation override composes with the evaluated clip pose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BoneOverrideMode {
+    /// Replaces the bone's local rotation (blended by `weight` from clip rotation
+    /// toward the override rotation; `weight == 1.0` is exact replacement).
+    #[default]
+    Replace,
+    /// Layers `slerp(IDENTITY, rotation, weight)` multiplicatively in the bone's
+    /// local frame (`clip_rot * weighted_delta`), preserving underlying clip motion.
+    Additive,
+}
+
+/// One per-bone local rotation override.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoneRotationOverride {
+    pub node: usize,
+    pub rotation: [f32; 4],
+    pub mode: BoneOverrideMode,
+    /// Blend weight in `[0.0, 1.0]`.
+    pub weight: f32,
+}
+
+impl BoneRotationOverride {
+    #[inline]
+    pub const fn replace(node: usize, rotation: [f32; 4]) -> Self {
+        Self {
+            node,
+            rotation,
+            mode: BoneOverrideMode::Replace,
+            weight: 1.0,
+        }
+    }
+
+    #[inline]
+    pub const fn additive(node: usize, rotation: [f32; 4], weight: f32) -> Self {
+        Self {
+            node,
+            rotation,
+            mode: BoneOverrideMode::Additive,
+            weight,
+        }
+    }
+}
+
 /// Morph target weight override selector: either a numeric target index or a
 /// glTF `mesh.extras.targetNames` name resolved independently on each mesh.
 #[derive(Clone, Debug, PartialEq)]
@@ -66,7 +126,46 @@ pub fn evaluate_with_morph_overrides(
     bone_rot_overrides: &[(usize, [f32; 4])],
     morph_overrides: &[MorphWeightOverride],
 ) -> Pose {
-    let mut parts: Vec<Option<Parts>> = model
+    let bones: Vec<BoneRotationOverride> = bone_rot_overrides
+        .iter()
+        .map(|&(node, rot)| BoneRotationOverride::replace(node, rot))
+        .collect();
+    evaluate_with_bone_overrides(model, animation, seconds, &bones, morph_overrides)
+}
+
+/// Evaluates local node transforms and per-node morph target weights with
+/// absolute and/or additive bone rotation overrides and morph target overrides.
+pub fn evaluate_with_bone_overrides(
+    model: &Model,
+    animation: Option<usize>,
+    seconds: f32,
+    bone_overrides: &[BoneRotationOverride],
+    morph_overrides: &[MorphWeightOverride],
+) -> Pose {
+    let sampled = sample_pose(model, animation, seconds);
+    apply_overrides_and_finalize(model, sampled, bone_overrides, morph_overrides)
+}
+
+/// Samples a model's decomposed node TRS transforms and per-node morph target
+/// weights for `animation` at `seconds` (or rest pose when `animation` is `None`)
+/// without applying manual bone or morph overrides.
+pub fn sample_pose(model: &Model, animation: Option<usize>, seconds: f32) -> SampledPose {
+    sample_pose_inner(model, animation, seconds, true)
+}
+
+/// Samples only decomposed node TRS transforms (`weights` is left empty),
+/// avoiding morph channel evaluation when only bone transforms are needed.
+pub fn sample_pose_transforms(model: &Model, animation: Option<usize>, seconds: f32) -> SampledPose {
+    sample_pose_inner(model, animation, seconds, false)
+}
+
+fn sample_pose_inner(
+    model: &Model,
+    animation: Option<usize>,
+    seconds: f32,
+    include_morphs: bool,
+) -> SampledPose {
+    let mut parts: Vec<Option<NodeTrs>> = model
         .nodes
         .iter()
         .map(|node| match node.transform {
@@ -74,7 +173,7 @@ pub fn evaluate_with_morph_overrides(
                 translation,
                 rotation,
                 scale,
-            } => Some(Parts {
+            } => Some(NodeTrs {
                 translation,
                 rotation,
                 scale,
@@ -82,9 +181,13 @@ pub fn evaluate_with_morph_overrides(
             Transform::Matrix(_) => None,
         })
         .collect();
-    let mut weights: Vec<Vec<f32>> = (0..model.nodes.len())
-        .map(|node_idx| model.rest_morph_weights(node_idx))
-        .collect();
+    let mut weights: Vec<Vec<f32>> = if include_morphs {
+        (0..model.nodes.len())
+            .map(|node_idx| model.rest_morph_weights(node_idx))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     if let Some(animation) = animation.and_then(|idx| model.animations.get(idx)) {
         let seconds = if seconds.is_finite() { seconds } else { 0.0 };
@@ -93,6 +196,9 @@ pub fn evaluate_with_morph_overrides(
                 continue;
             };
             if channel.path == AnimationPath::Weights {
+                if !include_morphs {
+                    continue;
+                }
                 let Some(node_weights) = weights.get_mut(channel.node) else {
                     continue;
                 };
@@ -145,40 +251,188 @@ pub fn evaluate_with_morph_overrides(
         }
     }
 
-    for &(node_idx, raw_rot) in bone_rot_overrides {
-        let Some(norm_rot) = crate::quat::try_normalize(raw_rot) else {
-            continue;
-        };
-        let Some(slot) = parts.get_mut(node_idx) else {
-            continue;
-        };
-        match slot {
-            Some(node_parts) => node_parts.rotation = norm_rot,
-            None => {
-                if let Some(node) = model.nodes.get(node_idx) {
-                    let m = node.transform.matrix();
-                    let translation = [m[12], m[13], m[14]];
-                    let mut sx = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
-                    let sy = (m[4] * m[4] + m[5] * m[5] + m[6] * m[6]).sqrt();
-                    let sz = (m[8] * m[8] + m[9] * m[9] + m[10] * m[10]).sqrt();
-                    // Preserve reflection polarity for matrix-backed nodes with negative determinant.
-                    if crate::math::determinant3(&m) < 0.0 {
-                        sx = -sx;
-                    }
-                    let scale = [
-                        if sx.is_finite() { sx } else { 1.0 },
-                        if sy.is_finite() { sy } else { 1.0 },
-                        if sz.is_finite() { sz } else { 1.0 },
-                    ];
-                    *slot = Some(Parts {
-                        translation,
-                        rotation: norm_rot,
-                        scale,
-                    });
+    SampledPose { parts, weights }
+}
+
+#[inline]
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    let out = a + (b - a) * t;
+    if out.is_finite() {
+        out
+    } else if b.is_finite() {
+        b
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        lerp_f32(a[0], b[0], t),
+        lerp_f32(a[1], b[1], t),
+        lerp_f32(a[2], b[2], t),
+    ]
+}
+
+/// Blends two decomposed poses at `alpha` (clamped to `[0.0, 1.0]`): linear
+/// interpolation for translation, scale, and morph weights, and shortest-path
+/// quaternion `slerp` for rotations.
+pub fn blend_sampled(from: &SampledPose, to: &SampledPose, alpha: f32) -> SampledPose {
+    let t = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if t >= 1.0 {
+        return to.clone();
+    }
+    let parts = to
+        .parts
+        .iter()
+        .enumerate()
+        .map(|(idx, to_part)| match (from.parts.get(idx).copied().flatten(), *to_part) {
+            (Some(a), Some(b)) => {
+                if t <= 0.0 {
+                    Some(a)
+                } else {
+                    Some(NodeTrs {
+                        translation: lerp3(a.translation, b.translation, t),
+                        rotation: crate::quat::slerp(a.rotation, b.rotation, t),
+                        scale: lerp3(a.scale, b.scale, t),
+                    })
                 }
+            }
+            (None, Some(b)) => Some(b),
+            (_, None) => None,
+        })
+        .collect();
+    let weights = to
+        .weights
+        .iter()
+        .enumerate()
+        .map(|(node_idx, to_w)| {
+            let from_w = from.weights.get(node_idx);
+            to_w.iter()
+                .enumerate()
+                .map(|(k, &wb)| {
+                    let wa = from_w.and_then(|v| v.get(k)).copied().unwrap_or(0.0);
+                    lerp_f32(wa, wb, t)
+                })
+                .collect()
+        })
+        .collect();
+    SampledPose { parts, weights }
+}
+
+fn decompose_matrix_node(m: &Matrix) -> NodeTrs {
+    let translation = [m[12], m[13], m[14]];
+    let mut sx = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
+    let sy = (m[4] * m[4] + m[5] * m[5] + m[6] * m[6]).sqrt();
+    let sz = (m[8] * m[8] + m[9] * m[9] + m[10] * m[10]).sqrt();
+    // Preserve reflection polarity for matrix-backed nodes with negative determinant.
+    if crate::math::determinant3(m) < 0.0 {
+        sx = -sx;
+    }
+    let scale = [
+        if sx.is_finite() { sx } else { 1.0 },
+        if sy.is_finite() { sy } else { 1.0 },
+        if sz.is_finite() { sz } else { 1.0 },
+    ];
+    NodeTrs {
+        translation,
+        rotation: crate::quat::from_matrix(m),
+        scale,
+    }
+}
+
+fn apply_bone_overrides_to_parts(
+    model: &Model,
+    parts: &mut [Option<NodeTrs>],
+    bone_overrides: &[BoneRotationOverride],
+) {
+    for ov in bone_overrides {
+        if !ov.weight.is_finite() {
+            continue;
+        }
+        let weight = ov.weight.clamp(0.0, 1.0);
+        let Some(norm_rot) = crate::quat::try_normalize(ov.rotation) else {
+            continue;
+        };
+        let Some(slot) = parts.get_mut(ov.node) else {
+            continue;
+        };
+        if weight <= 0.0 {
+            continue;
+        }
+        let node_parts = match slot {
+            Some(p) => p,
+            None => {
+                let Some(node) = model.nodes.get(ov.node) else {
+                    continue;
+                };
+                let m = node.transform.matrix();
+                *slot = Some(decompose_matrix_node(&m));
+                match slot.as_mut() {
+                    Some(p) => p,
+                    None => continue,
+                }
+            }
+        };
+        match ov.mode {
+            BoneOverrideMode::Replace => {
+                if weight >= 1.0 {
+                    node_parts.rotation = norm_rot;
+                } else {
+                    let base = crate::quat::normalize(node_parts.rotation);
+                    node_parts.rotation = crate::quat::slerp(base, norm_rot, weight);
+                }
+            }
+            BoneOverrideMode::Additive => {
+                let base = crate::quat::normalize(node_parts.rotation);
+                let delta = if weight >= 1.0 {
+                    norm_rot
+                } else {
+                    crate::quat::slerp(crate::quat::IDENTITY, norm_rot, weight)
+                };
+                node_parts.rotation = crate::quat::mul(base, delta);
             }
         }
     }
+}
+
+/// Applies bone rotation overrides to a sampled pose and packs the resulting
+/// local 4x4 node matrices (without evaluating morph weights).
+pub fn apply_bone_overrides_to_locals(
+    model: &Model,
+    mut sampled: SampledPose,
+    bone_overrides: &[BoneRotationOverride],
+) -> Vec<Matrix> {
+    apply_bone_overrides_to_parts(model, &mut sampled.parts, bone_overrides);
+    model
+        .nodes
+        .iter()
+        .zip(sampled.parts)
+        .map(|(node, parts)| match parts {
+            Some(NodeTrs {
+                translation,
+                rotation,
+                scale,
+            }) => math::trs(translation, rotation, scale),
+            None => node.transform.matrix(),
+        })
+        .collect()
+}
+
+/// Applies bone rotation overrides and morph target overrides on top of a
+/// sampled (or crossfaded) pose and packs the final local 4x4 node matrices.
+pub fn apply_overrides_and_finalize(
+    model: &Model,
+    mut sampled: SampledPose,
+    bone_overrides: &[BoneRotationOverride],
+    morph_overrides: &[MorphWeightOverride],
+) -> Pose {
+    apply_bone_overrides_to_parts(model, &mut sampled.parts, bone_overrides);
 
     for ov in morph_overrides {
         match ov {
@@ -186,7 +440,7 @@ pub fn evaluate_with_morph_overrides(
                 if !weight.is_finite() {
                     continue;
                 }
-                for node_weights in &mut weights {
+                for node_weights in &mut sampled.weights {
                     if let Some(slot) = node_weights.get_mut(*target_idx) {
                         *slot = *weight;
                     }
@@ -196,7 +450,7 @@ pub fn evaluate_with_morph_overrides(
                 if !weight.is_finite() {
                     continue;
                 }
-                for (node, node_weights) in model.nodes.iter().zip(weights.iter_mut()) {
+                for (node, node_weights) in model.nodes.iter().zip(sampled.weights.iter_mut()) {
                     let Some(mesh_idx) = node.mesh else {
                         continue;
                     };
@@ -216,9 +470,9 @@ pub fn evaluate_with_morph_overrides(
     let locals = model
         .nodes
         .iter()
-        .zip(parts)
+        .zip(sampled.parts)
         .map(|(node, parts)| match parts {
-            Some(Parts {
+            Some(NodeTrs {
                 translation,
                 rotation,
                 scale,
@@ -226,7 +480,10 @@ pub fn evaluate_with_morph_overrides(
             None => node.transform.matrix(),
         })
         .collect();
-    Pose { locals, weights }
+    Pose {
+        locals,
+        weights: sampled.weights,
+    }
 }
 
 /// The model's local node transforms with animation `animation` at
@@ -234,12 +491,6 @@ pub fn evaluate_with_morph_overrides(
 /// on a node written as a matrix, keep their rest transforms.
 pub fn animated_locals(model: &Model, animation: usize, seconds: f32) -> Vec<Matrix> {
     evaluate(model, animation, seconds).locals
-}
-
-struct Parts {
-    translation: [f32; 3],
-    rotation: [f32; 4],
-    scale: [f32; 3],
 }
 
 /// Writes the sampler's value at `seconds` into `out` (its components),
@@ -708,5 +959,219 @@ mod tests {
         }
         assert!((clip_pose.weights[0][0] - 0.9).abs() < 1e-5);
         assert!((clip_pose.weights[0][1] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn blend_sampled_interpolates_trs_shortest_path_slerp_and_morph_weights() {
+        use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
+
+        let rot_a = crate::quat::IDENTITY;
+        // Negated quaternion for +90 deg around Y (negative dot product with IDENTITY).
+        let rot_b_pos = crate::quat::from_axis_angle([0.0, 1.0, 0.0], FRAC_PI_2);
+        let rot_b_neg = [-rot_b_pos[0], -rot_b_pos[1], -rot_b_pos[2], -rot_b_pos[3]];
+
+        let from = SampledPose {
+            parts: vec![
+                Some(NodeTrs {
+                    translation: [0.0, 2.0, -4.0],
+                    rotation: rot_a,
+                    scale: [1.0, 1.0, 1.0],
+                }),
+                None,
+            ],
+            weights: vec![vec![0.0, 1.0], Vec::new()],
+        };
+        let to = SampledPose {
+            parts: vec![
+                Some(NodeTrs {
+                    translation: [4.0, 6.0, 0.0],
+                    rotation: rot_b_neg,
+                    scale: [3.0, 5.0, 1.0],
+                }),
+                None,
+            ],
+            weights: vec![vec![0.8, 0.2], Vec::new()],
+        };
+
+        let mid = blend_sampled(&from, &to, 0.5);
+        let n0 = mid.parts[0].expect("TRS node");
+        assert!((n0.translation[0] - 2.0).abs() < 1e-5);
+        assert!((n0.translation[1] - 4.0).abs() < 1e-5);
+        assert!((n0.translation[2] - (-2.0)).abs() < 1e-5);
+        assert!((n0.scale[0] - 2.0).abs() < 1e-5);
+        assert!((n0.scale[1] - 3.0).abs() < 1e-5);
+        assert!((n0.scale[2] - 1.0).abs() < 1e-5);
+        // Shortest-path midpoint between 0 and 90 deg is +45 deg around Y.
+        let expected_mid = crate::quat::from_axis_angle([0.0, 1.0, 0.0], FRAC_PI_4);
+        let m_actual = crate::quat::to_matrix(n0.rotation);
+        let m_expected = crate::quat::to_matrix(expected_mid);
+        for i in 0..16 {
+            assert!(
+                (m_actual[i] - m_expected[i]).abs() < 1e-5,
+                "shortest-path slerp mismatch at {i}: {m_actual:?} vs {m_expected:?}"
+            );
+        }
+        assert!((mid.weights[0][0] - 0.4).abs() < 1e-5);
+        assert!((mid.weights[0][1] - 0.6).abs() < 1e-5);
+        assert!(mid.parts[1].is_none());
+
+        // Endpoints and non-finite alpha stay clean.
+        assert_eq!(blend_sampled(&from, &to, 0.0), from);
+        assert_eq!(blend_sampled(&from, &to, 1.0), to);
+        assert_eq!(blend_sampled(&from, &to, f32::NAN), to);
+    }
+
+    #[test]
+    fn additive_bone_override_layers_weighted_delta_over_clip_and_matrix_nodes() {
+        use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_6};
+        use std::sync::Arc;
+
+        use crate::model::{Animation, AnimationSampler, Bounds, Channel, Node};
+        use crate::quat;
+
+        let base_rot_clip = quat::from_axis_angle([0.0, 1.0, 0.0], FRAC_PI_4);
+        let base_rot_matrix = quat::from_axis_angle([0.0, 0.0, 1.0], FRAC_PI_6);
+        let model = Model {
+            meshes: Vec::new(),
+            materials: Vec::new(),
+            textures: Vec::new(),
+            images: Vec::new(),
+            nodes: vec![
+                Node {
+                    name: Some("Head".to_owned()),
+                    parent: None,
+                    children: Vec::new(),
+                    transform: Transform::Trs {
+                        translation: [0.0, 1.0, 0.0],
+                        rotation: quat::IDENTITY,
+                        scale: [1.0; 3],
+                    },
+                    mesh: None,
+                    skin: None,
+                    weights: None,
+                },
+                Node {
+                    name: Some("MatrixBone".to_owned()),
+                    parent: None,
+                    children: Vec::new(),
+                    transform: Transform::Matrix(math::trs(
+                        [2.0, 0.0, 0.0],
+                        base_rot_matrix,
+                        [1.0; 3],
+                    )),
+                    mesh: None,
+                    skin: None,
+                    weights: None,
+                },
+            ],
+            scene: vec![0, 1],
+            skins: Vec::new(),
+            animations: vec![Animation {
+                name: Some("Idle".to_owned()),
+                channels: vec![Channel {
+                    sampler: 0,
+                    node: 0,
+                    path: AnimationPath::Rotation,
+                }],
+                samplers: vec![AnimationSampler {
+                    times: Arc::from([0.0, 1.0]),
+                    values: Arc::from([
+                        base_rot_clip[0],
+                        base_rot_clip[1],
+                        base_rot_clip[2],
+                        base_rot_clip[3],
+                        base_rot_clip[0],
+                        base_rot_clip[1],
+                        base_rot_clip[2],
+                        base_rot_clip[3],
+                    ]),
+                    components: 4,
+                    interpolation: Interpolation::Linear,
+                }],
+                duration: 1.0,
+            }],
+            draws: Vec::new(),
+            bounds: Bounds::EMPTY,
+            skipped: Vec::new(),
+            order: vec![0, 1],
+        };
+
+        let delta_pitch = quat::from_axis_angle([1.0, 0.0, 0.0], FRAC_PI_2);
+
+        // weight = 0.0 preserves exact clip pose.
+        let p0 = evaluate_with_bone_overrides(
+            &model,
+            Some(0),
+            0.5,
+            &[BoneRotationOverride::additive(0, delta_pitch, 0.0)],
+            &[],
+        );
+        let expected_w0 = math::trs([0.0, 1.0, 0.0], base_rot_clip, [1.0; 3]);
+        for i in 0..16 {
+            assert!((p0.locals[0][i] - expected_w0[i]).abs() < 1e-5);
+        }
+
+        // weight = 0.5 composes clip_rot * slerp(IDENTITY, delta_pitch, 0.5) (local +45 deg X).
+        let p_half = evaluate_with_bone_overrides(
+            &model,
+            Some(0),
+            0.5,
+            &[BoneRotationOverride::additive(0, delta_pitch, 0.5)],
+            &[],
+        );
+        let half_pitch = quat::from_axis_angle([1.0, 0.0, 0.0], FRAC_PI_4);
+        let expected_half = math::trs(
+            [0.0, 1.0, 0.0],
+            quat::mul(base_rot_clip, half_pitch),
+            [1.0; 3],
+        );
+        for i in 0..16 {
+            assert!(
+                (p_half.locals[0][i] - expected_half[i]).abs() < 1e-5,
+                "half-weight additive mismatch at {i}: {:?} vs {:?}",
+                p_half.locals[0],
+                expected_half
+            );
+        }
+
+        // weight = 1.0 composes full local delta on both TRS clip bone and Matrix-backed bone.
+        let delta_z = quat::from_axis_angle([0.0, 0.0, 1.0], FRAC_PI_6);
+        let p1 = evaluate_with_bone_overrides(
+            &model,
+            Some(0),
+            0.5,
+            &[
+                BoneRotationOverride::additive(0, delta_pitch, 1.0),
+                BoneRotationOverride::additive(1, delta_z, 1.0),
+            ],
+            &[],
+        );
+        let expected_full = math::trs(
+            [0.0, 1.0, 0.0],
+            quat::mul(base_rot_clip, delta_pitch),
+            [1.0; 3],
+        );
+        let expected_mat_node = math::trs(
+            [2.0, 0.0, 0.0],
+            quat::mul(base_rot_matrix, delta_z),
+            [1.0; 3],
+        );
+        for i in 0..16 {
+            assert!((p1.locals[0][i] - expected_full[i]).abs() < 1e-5);
+            assert!((p1.locals[1][i] - expected_mat_node[i]).abs() < 1e-5);
+        }
+
+        // Replace mode discards clip rotation (matches existing behavior).
+        let p_rep = evaluate_with_bone_overrides(
+            &model,
+            Some(0),
+            0.5,
+            &[BoneRotationOverride::replace(0, delta_pitch)],
+            &[],
+        );
+        let expected_rep = math::trs([0.0, 1.0, 0.0], delta_pitch, [1.0; 3]);
+        for i in 0..16 {
+            assert!((p_rep.locals[0][i] - expected_rep[i]).abs() < 1e-5);
+        }
     }
 }

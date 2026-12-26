@@ -18,8 +18,9 @@ use nux_render_api::compact_hash_map::CompactStringHashMap as SharedStringMap;
 use nux_render_api::{ColorInt, SCENE3D_INSTANCE_STRIDE, ShaderUniformValue};
 
 use super::{
-    Batch3dHandle, CameraProjection, ColliderKind, Entity3dHandle, EntityAnimState,
-    EntityGeometrySource, Light3dEntry, Light3dHandle, Light3dKind, Material3dHandle, Mesh3dHandle,
+    Batch3dHandle, BoneQuery, CameraProjection, ClipSelector, ColliderKind, CrossfadeClipOptions,
+    CrossfadeEasing, CrossfadeFrom, Entity3dHandle, EntityAnimState, EntityGeometrySource,
+    Light3dEntry, Light3dHandle, Light3dKind, Material3dHandle, Mesh3dHandle, MorphClearTarget,
     Scene3dAudioCommand, Scene3dShadowMode, Scene3dWorld, ScriptEventPayload,
     color_int_to_linear_rgb, color_int_to_linear_rgba, color_int_to_rgba_f32,
 };
@@ -3127,6 +3128,12 @@ fn entity_op(ctx: &mut HostCtx<'_>, op: u8) -> Result<usize, HostError> {
                 && let Some(anim) = w.anim_state[h.slot as usize].as_mut()
             {
                 anim.playing = false;
+                if let Some(cf) = anim.crossfade.as_mut() {
+                    cf.paused = true;
+                    if let CrossfadeFrom::Clip { playing, .. } = &mut cf.from {
+                        *playing = false;
+                    }
+                }
                 w.dirty_render = true;
             }
             Ok(0)
@@ -3143,6 +3150,8 @@ fn entity_op(ctx: &mut HostCtx<'_>, op: u8) -> Result<usize, HostError> {
                 let anim = w.anim_state[i].get_or_insert_with(EntityAnimState::default);
                 if op == 25 {
                     anim.time = val.max(0.0);
+                    anim.crossfade = None;
+                    w.anim_bounds_dirty[i] = true;
                     mark_entity_transform_dirty(&mut w, i);
                 } else {
                     anim.speed = val;
@@ -3153,17 +3162,36 @@ fn entity_op(ctx: &mut HostCtx<'_>, op: u8) -> Result<usize, HostError> {
         _ => {
             // 27: setBoneRotation, 28: setBoneEuler
             let Some(h) = h else { return Ok(0) };
-            let Some(bone_name) = arg_string(ctx, 2) else {
+            let Some(bone) = parse_bone_query_arg(ctx, 2) else {
                 return Ok(0);
             };
-            let q = if op == 27 {
-                extract_quat_arg(ctx, 3, keys)
+            let (q, opts_idx) = if op == 27 {
+                (extract_quat_arg(ctx, 3, keys), 4isize)
+            } else if ctx.arg_f64(3).is_some() {
+                let euler = match (arg_f32(ctx, 3), arg_f32(ctx, 4), arg_f32(ctx, 5)) {
+                    (Some(rx), Some(ry), Some(rz)) => Some(quat::from_euler_yxz(rx, ry, rz)),
+                    _ => None,
+                };
+                (euler, 6isize)
             } else {
-                extract_vec3_or_xyz_args(ctx, 3, keys)
-                    .map(|[rx, ry, rz]| quat::from_euler_yxz(rx, ry, rz))
+                (
+                    extract_vec3_arg(ctx, 3, keys)
+                        .map(|[rx, ry, rz]| quat::from_euler_yxz(rx, ry, rz)),
+                    4isize,
+                )
             };
-            if let Some(q) = q {
-                set_entity_bone_override(&mut state.world.borrow_mut(), h, &bone_name, q);
+            let Some(q) = q else { return Ok(0) };
+            let Some((mode, weight)) = parse_bone_override_opts(ctx, opts_idx) else {
+                return Ok(0);
+            };
+            let mut w = state.world.borrow_mut();
+            match &bone {
+                ParsedBoneQuery::Name(name) => {
+                    w.set_bone_override(h, BoneQuery::Name(name), q, mode, weight);
+                }
+                ParsedBoneQuery::Index(idx) => {
+                    w.set_bone_override(h, BoneQuery::Index(*idx), q, mode, weight);
+                }
             }
             Ok(0)
         }
@@ -3377,9 +3405,55 @@ fn entity_play_clip(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
     existing.speed = speed;
     existing.looping = looping;
     existing.playing = clip_index.is_some();
+    existing.crossfade = None;
     w.dirty_world[i] = true;
+    w.anim_bounds_dirty[i] = true;
     w.dirty_transforms = true;
     w.dirty_render = true;
+    Ok(0)
+}
+
+fn entity_crossfade_clip(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let Some(h) = read_entity_handle_arg(ctx, 1, &state.mts.keys) else {
+        return Ok(0);
+    };
+    enum ParsedClip {
+        Name(String),
+        Index(usize),
+    }
+    let clip = if let Some(idx) = arg_non_neg_exact_index(ctx, 2) {
+        ParsedClip::Index(idx)
+    } else if ctx.arg_is_nil(2) {
+        ParsedClip::Name(String::new())
+    } else if let Some(name) = arg_string(ctx, 2) {
+        ParsedClip::Name(name)
+    } else {
+        return Ok(0);
+    };
+    let duration = arg_f32(ctx, 3).unwrap_or(0.0);
+    let mut opts = CrossfadeClipOptions::default();
+    if let Some(tbl) = arg_opt_table(ctx, 4) {
+        if let Some(b) = tbl_get_opt_bool(ctx, &tbl, "loop") {
+            opts.looping = b;
+        }
+        if let Some(f) = tbl_get_opt_f32(ctx, &tbl, "speed") {
+            opts.speed = f;
+        }
+        if let Some(f) = tbl_get_opt_f32(ctx, &tbl, "time") {
+            opts.start_time = f.max(0.0);
+        }
+        if let Some(ease_name) = tbl_get_opt_str(ctx, &tbl, "easing")
+            && let Some(easing) = CrossfadeEasing::from_str_opt(&ease_name)
+        {
+            opts.easing = easing;
+        }
+    }
+    let mut w = state.world.borrow_mut();
+    match &clip {
+        ParsedClip::Name(name) => w.crossfade_clip(h, ClipSelector::Name(name), duration, opts),
+        ParsedClip::Index(idx) => w.crossfade_clip(h, ClipSelector::Index(*idx), duration, opts),
+    }
     Ok(0)
 }
 
@@ -3488,6 +3562,31 @@ fn entity_set_morph_weight(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
     Ok(0)
 }
 
+fn entity_clear_morph_weight(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let Some(h) = read_entity_handle_arg(ctx, 1, &state.mts.keys) else {
+        return Ok(0);
+    };
+    if ctx.top() < 2 || ctx.arg_is_nil(2) {
+        state.world.borrow_mut().clear_morph_weight(h, None);
+        return Ok(0);
+    }
+    if let Some(idx) = arg_non_neg_usize(ctx, 2) {
+        state
+            .world
+            .borrow_mut()
+            .clear_morph_weight(h, Some(MorphClearTarget::Index(idx)));
+        return Ok(0);
+    }
+    if let Some(name) = arg_string(ctx, 2) {
+        state
+            .world
+            .borrow_mut()
+            .clear_morph_weight(h, Some(MorphClearTarget::Name(&name)));
+    }
+    Ok(0)
+}
+
 fn entity_set_bone_rotation(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
     entity_op(ctx, 27)
 }
@@ -3500,38 +3599,65 @@ fn entity_clear_bone_override(ctx: &mut HostCtx<'_>) -> Result<usize, HostError>
     let Some(h) = read_entity_handle_arg(ctx, 1, &state.mts.keys) else {
         return Ok(0);
     };
-    let bone_name = arg_string(ctx, 2);
-    let clear_all = ctx.arg_is_nil(2);
-    let mut w = state.world.borrow_mut();
-    if !w.entity_alive(h) {
+    if ctx.top() < 2 || ctx.arg_is_nil(2) {
+        state.world.borrow_mut().clear_bone_override(h, None);
         return Ok(0);
     }
-    let i = h.slot as usize;
-    let node_idx_opt = bone_name.as_deref().and_then(|name| {
-        if let EntityGeometrySource::Model { asset_id, .. } = w.source[i] {
-            let reg = w.registry.borrow();
-            reg.models_by_id
-                .get(&asset_id)
-                .and_then(|a| a.model.find_node_by_name(name))
-        } else {
-            None
-        }
-    });
-    if let Some(anim) = w.anim_state[i].as_mut() {
-        if let Some(name) = bone_name.as_deref() {
-            anim.named_bone_overrides.retain(|(n, _)| n != name);
-            if let Some(ni) = node_idx_opt {
-                anim.bone_overrides.retain(|(k, _)| *k != ni);
-            }
-        } else if clear_all {
-            anim.bone_overrides.clear();
-            anim.named_bone_overrides.clear();
-        }
-        w.dirty_world[i] = true;
-        w.dirty_transforms = true;
-        w.dirty_render = true;
+    let Some(bone) = parse_bone_query_arg(ctx, 2) else {
+        return Ok(0);
+    };
+    let mut w = state.world.borrow_mut();
+    match &bone {
+        ParsedBoneQuery::Name(name) => w.clear_bone_override(h, Some(BoneQuery::Name(name))),
+        ParsedBoneQuery::Index(idx) => w.clear_bone_override(h, Some(BoneQuery::Index(*idx))),
     }
     Ok(0)
+}
+
+fn entity_bone_world_position(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let Some(h) = read_entity_handle_arg(ctx, 1, &state.mts.keys) else {
+        return push_val(ctx, Value::Nil);
+    };
+    let Some(bone) = parse_bone_query_arg(ctx, 2) else {
+        return push_val(ctx, Value::Nil);
+    };
+    let res = {
+        let mut w = state.world.borrow_mut();
+        match &bone {
+            ParsedBoneQuery::Name(name) => w.bone_world_transform(h, BoneQuery::Name(name)),
+            ParsedBoneQuery::Index(idx) => w.bone_world_transform(h, BoneQuery::Index(*idx)),
+        }
+    };
+    match res {
+        Some((pos, _)) => push_val(ctx, Value::Vector(pos)),
+        None => push_val(ctx, Value::Nil),
+    }
+}
+
+fn entity_bone_world_rotation(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let state = host_state(ctx)?;
+    let keys = &state.mts.keys;
+    let Some(h) = read_entity_handle_arg(ctx, 1, keys) else {
+        return push_val(ctx, Value::Nil);
+    };
+    let Some(bone) = parse_bone_query_arg(ctx, 2) else {
+        return push_val(ctx, Value::Nil);
+    };
+    let res = {
+        let mut w = state.world.borrow_mut();
+        match &bone {
+            ParsedBoneQuery::Name(name) => w.bone_world_transform(h, BoneQuery::Name(name)),
+            ParsedBoneQuery::Index(idx) => w.bone_world_transform(h, BoneQuery::Index(*idx)),
+        }
+    };
+    match res {
+        Some((_, rot)) => {
+            push_quat(ctx, rot, keys, &state.mts.quat_mt)?;
+            Ok(1)
+        }
+        None => push_val(ctx, Value::Nil),
+    }
 }
 
 const ENTITY_METHODS: &[(&str, &str, NativeHostFn)] = &[
@@ -3571,6 +3697,11 @@ const ENTITY_METHODS: &[(&str, &str, NativeHostFn)] = &[
     ("setMaterial", "Entity3D.setMaterial", entity_set_material),
     ("setTint", "Entity3D.setTint", entity_set_tint),
     ("playClip", "Entity3D.playClip", entity_play_clip),
+    (
+        "crossfadeClip",
+        "Entity3D.crossfadeClip",
+        entity_crossfade_clip,
+    ),
     ("stopClip", "Entity3D.stopClip", entity_stop_clip),
     ("setClipTime", "Entity3D.setClipTime", entity_set_clip_time),
     (
@@ -3589,6 +3720,11 @@ const ENTITY_METHODS: &[(&str, &str, NativeHostFn)] = &[
         entity_set_morph_weight,
     ),
     (
+        "clearMorphWeight",
+        "Entity3D.clearMorphWeight",
+        entity_clear_morph_weight,
+    ),
+    (
         "setBoneRotation",
         "Entity3D.setBoneRotation",
         entity_set_bone_rotation,
@@ -3602,6 +3738,16 @@ const ENTITY_METHODS: &[(&str, &str, NativeHostFn)] = &[
         "clearBoneOverride",
         "Entity3D.clearBoneOverride",
         entity_clear_bone_override,
+    ),
+    (
+        "boneWorldPosition",
+        "Entity3D.boneWorldPosition",
+        entity_bone_world_position,
+    ),
+    (
+        "boneWorldRotation",
+        "Entity3D.boneWorldRotation",
+        entity_bone_world_rotation,
     ),
 ];
 
@@ -3630,41 +3776,49 @@ fn build_entity_metatable(vm: &mut Vm) -> Result<Table, ScriptError> {
     Ok(mt)
 }
 
-fn set_entity_bone_override(w: &mut Scene3dWorld, h: Entity3dHandle, bone_name: &str, q: Quat) {
-    if !w.entity_alive(h) {
-        return;
+enum ParsedBoneQuery {
+    Name(String),
+    Index(usize),
+}
+
+#[inline(never)]
+fn arg_non_neg_exact_index(ctx: &HostCtx<'_>, i: isize) -> Option<usize> {
+    if let Some(n) = ctx.arg_i64(i) {
+        return (n >= 0).then_some(n as usize);
     }
-    let i = h.slot as usize;
-    let node_idx = match w.source[i] {
-        EntityGeometrySource::Model { asset_id, .. } => {
-            let reg = w.registry.borrow();
-            reg.models_by_id
-                .get(&asset_id)
-                .and_then(|a| a.model.find_node_by_name(bone_name))
-        }
-        _ => None,
+    arg_f64_finite(ctx, i)
+        .filter(|&n| n >= 0.0 && n.fract() == 0.0 && n <= f64::from(u32::MAX))
+        .map(|n| n as usize)
+}
+
+#[inline(never)]
+fn parse_bone_query_arg(ctx: &HostCtx<'_>, i: isize) -> Option<ParsedBoneQuery> {
+    if let Some(idx) = arg_non_neg_exact_index(ctx, i) {
+        return Some(ParsedBoneQuery::Index(idx));
+    }
+    arg_string(ctx, i).map(ParsedBoneQuery::Name)
+}
+
+#[inline(never)]
+fn parse_bone_override_opts(
+    ctx: &mut HostCtx<'_>,
+    opts_idx: isize,
+) -> Option<(nux_model3d::BoneOverrideMode, f32)> {
+    if (ctx.top() as isize) < opts_idx || ctx.arg_is_nil(opts_idx) {
+        return Some((nux_model3d::BoneOverrideMode::Replace, 1.0));
+    }
+    let opts = arg_opt_table(ctx, opts_idx)?;
+    let additive = tbl_get_opt_bool(ctx, &opts, "additive").unwrap_or(false);
+    let weight = match tbl_get_val(ctx, &opts, "weight") {
+        None | Some(Value::Nil) => 1.0,
+        Some(v) => val_f32(Some(&v))?.clamp(0.0, 1.0),
     };
-    let Some(ni) = node_idx else {
-        return;
+    let mode = if additive {
+        nux_model3d::BoneOverrideMode::Additive
+    } else {
+        nux_model3d::BoneOverrideMode::Replace
     };
-    let anim = w.anim_state[i].get_or_insert_with(EntityAnimState::default);
-    if let Some(slot) = anim.bone_overrides.iter_mut().find(|(k, _)| *k == ni) {
-        slot.1 = q;
-    } else {
-        anim.bone_overrides.push((ni, q));
-    }
-    if let Some(slot) = anim
-        .named_bone_overrides
-        .iter_mut()
-        .find(|(n, _)| n == bone_name)
-    {
-        slot.1 = q;
-    } else {
-        anim.named_bone_overrides.push((bone_name.to_owned(), q));
-    }
-    w.dirty_world[i] = true;
-    w.dirty_transforms = true;
-    w.dirty_render = true;
+    Some((mode, weight))
 }
 
 #[inline(never)]
@@ -4148,22 +4302,21 @@ fn model_asset_op(ctx: &mut HostCtx<'_>, op: u8) -> Result<usize, HostError> {
     let state = host_state(ctx)?;
     let aid = read_model_asset_id(ctx);
     match op {
-        0 | 1 => {
+        0 | 1 | 4 => {
             let names = aid
                 .and_then(|aid| {
                     let w = state.world.borrow();
                     let reg = w.registry.borrow();
-                    reg.models_by_id.get(&aid).map(|a| {
-                        if op == 0 {
-                            a.model
-                                .animations
-                                .iter()
-                                .enumerate()
-                                .map(|(i, c)| c.name.clone().unwrap_or_else(|| format!("clip_{i}")))
-                                .collect()
-                        } else {
-                            a.model.bone_names()
-                        }
+                    reg.models_by_id.get(&aid).map(|a| match op {
+                        0 => a
+                            .model
+                            .animations
+                            .iter()
+                            .enumerate()
+                            .map(|(i, c)| c.name.clone().unwrap_or_else(|| format!("clip_{i}")))
+                            .collect(),
+                        1 => a.model.bone_names(),
+                        _ => a.model.morph_target_names(),
                     })
                 })
                 .unwrap_or_default();
@@ -4213,6 +4366,9 @@ fn model_asset_morph_count(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
 fn model_asset_bounds(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
     model_asset_op(ctx, 3)
 }
+fn model_asset_morph_names(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    model_asset_op(ctx, 4)
+}
 
 const MODEL_ASSET_METHODS: &[(&str, &str, NativeHostFn)] = &[
     ("clips", "ModelAsset3D.clips", model_asset_clips),
@@ -4221,6 +4377,11 @@ const MODEL_ASSET_METHODS: &[(&str, &str, NativeHostFn)] = &[
         "morphCount",
         "ModelAsset3D.morphCount",
         model_asset_morph_count,
+    ),
+    (
+        "morphNames",
+        "ModelAsset3D.morphNames",
+        model_asset_morph_names,
     ),
     ("bounds", "ModelAsset3D.bounds", model_asset_bounds),
 ];
