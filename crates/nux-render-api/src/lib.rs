@@ -3549,7 +3549,8 @@ impl Factory for PersistentFactoryContext {
         Some(self.clone())
     }
     fn render_frame_id(&self) -> Option<u64> {
-        self.with_factory(|factory| factory.render_frame_id())
+        self.try_with_factory(|factory| factory.render_frame_id())
+            .flatten()
     }
     fn is_render_context(&self) -> bool {
         self.with_factory(|factory| factory.is_render_context())
@@ -3713,7 +3714,9 @@ impl<F: Factory + 'static> Factory for PersistentFactory<F> {
         Some(PersistentFactoryContext { access, identity })
     }
     fn render_frame_id(&self) -> Option<u64> {
-        self.borrow().render_frame_id()
+        self.try_borrow()
+            .ok()
+            .and_then(|factory| factory.render_frame_id())
     }
 
     fn is_render_context(&self) -> bool {

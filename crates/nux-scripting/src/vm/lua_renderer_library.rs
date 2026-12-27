@@ -92,13 +92,10 @@ impl RendererBindings {
             let epoch = self.fast.next_factory_epoch.get();
             self.fast.next_factory_epoch.set(epoch.wrapping_add(1).max(1));
             self.fast.factory_epoch.set(epoch);
-            if let Some(frame_id) = factory.render_frame_id() {
-                self.fast.has_factory_frame_id.set(true);
-                self.fast.last_factory_frame_id.set(frame_id);
-            } else {
-                self.fast.has_factory_frame_id.set(false);
-                self.fast.last_factory_frame_id.set(0);
-            }
+            // Defer probing `factory.render_frame_id()` until a draw or Paint.with
+            // runs so installation stays borrow-safe when another clone holds a borrow.
+            self.fast.has_factory_frame_id.set(false);
+            self.fast.last_factory_frame_id.set(0);
             if let Ok(mut cache) = self.paint_cache.try_borrow_mut() {
                 cache.clear();
             }
@@ -112,6 +109,10 @@ impl RendererBindings {
             self.fast.has_factory_frame_id.set(true);
             self.fast.last_factory_frame_id.set(frame_id);
             frame_id
+        } else if self.fast.has_factory_frame_id.get() {
+            // Stay conservatively on the last observed submission ID if the
+            // factory's frame ID is temporarily unavailable (e.g. borrow conflict).
+            self.fast.last_factory_frame_id.get()
         } else {
             self.fast.render_frame_id.get()
         }
@@ -119,17 +120,25 @@ impl RendererBindings {
 
     #[inline]
     pub(crate) fn render_frame_id(&self) -> u64 {
-        if self.fast.has_factory_frame_id.get() {
-            if let Some(Some(frame_id)) = self
-                .render_context
-                .try_with_factory(|factory| factory.render_frame_id())
-            {
+        if let Some(factory_frame_id) = self
+            .render_context
+            .try_with_factory(|factory| factory.render_frame_id())
+        {
+            if let Some(frame_id) = factory_frame_id {
+                self.fast.has_factory_frame_id.set(true);
                 self.fast.last_factory_frame_id.set(frame_id);
                 return frame_id;
             }
-            return self.fast.last_factory_frame_id.get();
+            if self.fast.has_factory_frame_id.get() {
+                return self.fast.last_factory_frame_id.get();
+            }
+            return self.fast.render_frame_id.get();
         }
-        self.fast.render_frame_id.get()
+        if self.fast.has_factory_frame_id.get() {
+            self.fast.last_factory_frame_id.get()
+        } else {
+            self.fast.render_frame_id.get()
+        }
     }
 
     #[inline]
@@ -316,18 +325,11 @@ impl RendererBindings {
                 let epoch = self.fast.next_factory_epoch.get();
                 self.fast.next_factory_epoch.set(epoch.wrapping_add(1).max(1));
                 self.fast.factory_epoch.set(epoch);
-                if let Some(frame_id) = factory.render_frame_id() {
-                    self.fast.has_factory_frame_id.set(true);
-                    self.fast.last_factory_frame_id.set(frame_id);
-                } else {
-                    self.fast.has_factory_frame_id.set(false);
-                    self.fast.last_factory_frame_id.set(0);
-                }
             } else {
                 self.fast.factory_epoch.set(0);
-                self.fast.has_factory_frame_id.set(false);
-                self.fast.last_factory_frame_id.set(0);
             }
+            self.fast.has_factory_frame_id.set(false);
+            self.fast.last_factory_frame_id.set(0);
             if let Ok(mut cache) = self.paint_cache.try_borrow_mut() {
                 cache.clear();
             }

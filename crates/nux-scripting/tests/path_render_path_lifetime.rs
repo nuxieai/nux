@@ -725,5 +725,171 @@ fn switching_factory_invalidates_cached_render_path_for_clean_and_reset_draws() 
         1
     );
 }
+
+#[test]
+fn install_render_factory_is_borrow_safe_and_unavailable_frame_id_does_not_rewind() {
+    use nux_render_api::{
+        ColorInt, FillRule, ImageDecodeError, Mat2D, NullFactory, RawPath, RenderBuffer,
+        RenderBufferFlags, RenderBufferType, RenderImage, RenderPaint, RenderPath, RenderShader,
+    };
+    use std::any::Any;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct CountingRewindPath {
+        rewinds: Rc<Cell<usize>>,
+    }
+    impl RenderPath for CountingRewindPath {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+        fn rewind(&mut self) {
+            self.rewinds.set(self.rewinds.get() + 1);
+        }
+        fn fill_rule(&mut self, _: FillRule) {}
+        fn move_to(&mut self, _: f32, _: f32) {}
+        fn line_to(&mut self, _: f32, _: f32) {}
+        fn cubic_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+        fn close(&mut self) {}
+        fn add_render_path(&mut self, _: &dyn RenderPath, _: Mat2D) {}
+        fn add_render_path_self(&mut self, _: Mat2D) {}
+        fn add_raw_path(&mut self, _: nux_render_api::RawPathRef<'_>) {}
+    }
+
+    struct FlakyFrameIdFactory {
+        inner: NullFactory,
+        frame_id: Rc<Cell<Option<u64>>>,
+        empty_paths: Rc<Cell<usize>>,
+        rewinds: Rc<Cell<usize>>,
+    }
+    impl Factory for FlakyFrameIdFactory {
+        fn render_frame_id(&self) -> Option<u64> {
+            self.frame_id.get()
+        }
+        fn make_render_buffer(
+            &mut self,
+            kind: RenderBufferType,
+            flags: RenderBufferFlags,
+            size: usize,
+        ) -> Box<dyn RenderBuffer> {
+            self.inner.make_render_buffer(kind, flags, size)
+        }
+        fn make_linear_gradient(
+            &mut self,
+            sx: f32,
+            sy: f32,
+            ex: f32,
+            ey: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner
+                .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+        }
+        fn make_radial_gradient(
+            &mut self,
+            cx: f32,
+            cy: f32,
+            radius: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner
+                .make_radial_gradient(cx, cy, radius, colors, stops)
+        }
+        fn make_render_path(&mut self, path: RawPath, fill: FillRule) -> Box<dyn RenderPath> {
+            self.inner.make_render_path(path, fill)
+        }
+        fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+            self.empty_paths.set(self.empty_paths.get() + 1);
+            Box::new(CountingRewindPath {
+                rewinds: Rc::clone(&self.rewinds),
+            })
+        }
+        fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+            self.inner.make_render_paint()
+        }
+        fn decode_image(&mut self, data: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+            self.inner.decode_image(data)
+        }
+    }
+
+    let frame_id = Rc::new(Cell::new(Some(5)));
+    let empty_paths = Rc::new(Cell::new(0));
+    let rewinds = Rc::new(Cell::new(0));
+    let mut factory = PersistentFactory::new(FlakyFrameIdFactory {
+        inner: NullFactory::new(),
+        frame_id: Rc::clone(&frame_id),
+        empty_paths: Rc::clone(&empty_paths),
+        rewinds: Rc::clone(&rewinds),
+    });
+    let mut factory_clone = factory.clone();
+    let vm = ScriptVm::new();
+
+    // 1. Installing a PersistentFactory while another clone holds `borrow_mut()`
+    // must NOT panic on an eager `render_frame_id()` probe.
+    {
+        let _held = factory.borrow_mut();
+        assert_eq!(factory_clone.render_frame_id(), None);
+        vm.install_render_factory(&mut factory_clone).unwrap();
+    }
+    vm.install_rive_globals().unwrap();
+
+    let chunk = vm
+        .load(
+            "flaky-frame-id",
+            r#"
+            local p = Path.new()
+            local paint = Paint.new()
+            local step = 0
+            return function(_)
+                return {
+                    draw = function(self, renderer)
+                        step += 1
+                        p:reset()
+                        p:moveTo(Vector(step, 0))
+                        p:lineTo(Vector(step + 10, 0))
+                        p:close()
+                        renderer:drawPath(p, paint)
+                    end,
+                }
+            end
+            "#,
+        )
+        .unwrap();
+    let generator: nux_scripting::luau::Function = chunk.call(()).unwrap();
+    let table: nux_scripting::luau::Table = generator.call(nux_scripting::luau::Value::Nil).unwrap();
+    let mut instance = vm.script_instance_from_table(table);
+    let mut host = NoopScriptHost;
+    let mut renderer = nux_render_api::NullRenderer;
+
+    // Draw 1 at factory frame 5
+    instance
+        .call_draw(&mut factory, &mut renderer, &mut host)
+        .unwrap();
+    assert_eq!(empty_paths.get(), 1);
+    assert_eq!(rewinds.get(), 0);
+
+    // Draw 2 while factory frame ID is temporarily unavailable (`None`):
+    // MUST stay conservatively on frame 5 (allocate fresh path, zero rewinds)
+    // instead of switching clocks to manual counter 0 and rewinding!
+    frame_id.set(None);
+    instance
+        .call_draw(&mut factory, &mut renderer, &mut host)
+        .unwrap();
+    assert_eq!(empty_paths.get(), 2);
+    assert_eq!(rewinds.get(), 0);
+
+    // Draw 3 after submission advances to frame 6: safely rewinds!
+    frame_id.set(Some(6));
+    instance
+        .call_draw(&mut factory, &mut renderer, &mut host)
+        .unwrap();
+    assert_eq!(empty_paths.get(), 2);
+    assert_eq!(rewinds.get(), 1);
+}
 mod support;
 use support::ScriptVmSourceTestExt as _;
