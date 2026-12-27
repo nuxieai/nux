@@ -12040,7 +12040,7 @@ component App
   on started
     begin
 
-  task ping  when armed and here and device.onLine
+  task ping  when armed and device.onLine  needs ui
     change(mark_pinged)
 
   action begin
@@ -12135,7 +12135,7 @@ component App
   on started
     begin
 
-  task ping  when armed and here and device.prefersReducedMotion
+  task ping  when armed and device.prefersReducedMotion  needs ui
     change(mark_pinged)
 
   action begin
@@ -13568,7 +13568,7 @@ component App
   on promoted
     start
 
-  task show_when_here  when here and tier != ""
+  task show_when_here  when tier != ""  needs ui
     change(open_promo)
 
   action start(next_tier: string)
@@ -14568,7 +14568,7 @@ component Main
     begin
   task bump_home when step_flag == 1
     after(10ms, do_bump_home)
-  task push_d2 when step_flag == 2 and here
+  task push_d2 when step_flag == 2  needs ui
     after(10ms, do_push_d2)
   action begin
     nav = push(nav, path("home"))
@@ -14737,7 +14737,7 @@ component Main
     begin
   task bump_home when stage == 1
     after(10ms, do_bump_home)
-  task push_d2 when stage == 2 and here
+  task push_d2 when stage == 2  needs ui
     after(10ms, do_push_d2)
   task pop_both when stage == 3
     after(50ms, do_pop_both)
@@ -14911,9 +14911,9 @@ component Main
     begin
   task bump_home when stage == 1
     after(10ms, do_bump_home)
-  task push_d2 when stage == 2 and here
+  task push_d2 when stage == 2  needs ui
     after(10ms, do_push_d2)
-  task replace_d2 when stage == 3 and here
+  task replace_d2 when stage == 3  needs ui
     after(50ms, do_replace_d2)
   action begin
     nav = push(nav, path("home"))
@@ -15227,7 +15227,7 @@ component Main
     begin
   task bump_home when stage == 1
     after(10ms, do_bump_home)
-  task push_d2 when stage == 2 and here
+  task push_d2 when stage == 2  needs ui
     after(10ms, do_push_d2)
   task pop_d2 when stage == 3
     after(50ms, do_pop_d2)
@@ -15424,7 +15424,7 @@ component Main
     begin
   task bump_home when stage == 1
     after(10ms, do_bump_home)
-  task push_d2 when stage == 2 and here
+  task push_d2 when stage == 2  needs ui
     after(10ms, do_push_d2)
   task pop_d2 when stage == 3
     after(50ms, do_pop_d2)
@@ -19470,6 +19470,8 @@ component Home
     #[test]
     fn standalone_rolls_back_presence_when_server_extern_is_refused() {
         let source = r#"
+use app from "nux/app"
+
 routes nav
   home "/"
 
@@ -19480,7 +19482,7 @@ component Root
   on started
     open
 
-  task away  when not here
+  task away  when not app.open
     change(send_away)
 
   action open
@@ -19609,7 +19611,7 @@ component Root
   on started
     open
 
-  task reduced  when here and device.prefersReducedMotion
+  task reduced  when device.prefersReducedMotion  needs ui
     change(call_srv)
 
   action open
@@ -19652,6 +19654,8 @@ component Home
     #[test]
     fn standalone_presence_return_refusal_does_not_commit_catchup_wake() {
         let source = r#"
+use app from "nux/app"
+
 routes nav
   home "/"
 
@@ -19664,10 +19668,10 @@ component Root
   on started
     open
 
-  task wait  when not here and away_ticks == 0
+  task wait  when not app.open and away_ticks == 0
     after(5s, mark_away)
 
-  task back  when here and away_ticks > 0
+  task back  when away_ticks > 0  needs ui
     change(call_srv)
 
   action open
@@ -21451,7 +21455,7 @@ component Root
     request
   action request
     refresh headline
-  task show  when not pending(headline) and here
+  task show  when not pending(headline)  needs ui
     change(present)
   action present
     nav = push(nav, path(\"home\"))
@@ -21727,7 +21731,7 @@ component Root
     noop
   action noop
     ready_flag = true
-  task setup  when ready_flag and here
+  task setup  when ready_flag  needs ui
     change(do_setup)
   action do_setup
     if pending(headline)
@@ -22531,7 +22535,7 @@ component Root
     flip
   action flip
     k = \"b\"
-  task revert  when pending(r) and here
+  task revert  when pending(r)  needs ui
     change(do_revert)
   action do_revert
     k = \"a\"
@@ -26227,7 +26231,7 @@ component App
   state arm_other = false
   on opened
     open_home
-  task other_timer when arm_other and here
+  task other_timer when arm_other  needs ui
     after(500ms, open_other)
   action open_home
     nav = push(nav, path("home"))
@@ -27334,7 +27338,9 @@ component Step
         assert_eq!(s.stack().len(), 2, "backward timestamp must not pop the page");
 
         // Time-dependent handler: `Session::swipe` evaluates ONCE at delivery `now` (not stale `self.now`).
-        const TIMED_SRC: &str = r##"routes nav
+        const TIMED_SRC: &str = r##"use app from "nux/app"
+
+routes nav
   home "/"
   timed "/timed"
 
@@ -27350,7 +27356,7 @@ component App
     nav = push(push(nav, path("home")), path("timed"))
 
   action timed_back
-    if (match since(here) { case some(d) => d, case none => 0s }) >= 5s
+    if (match since(app.open) { case some(d) => d, case none => 0s }) >= 5s
       nav = back(nav)
     else
       blocked = blocked + 1
@@ -27426,7 +27432,7 @@ component App
   on started
     open
 
-  task guard  when tick > 0 and here  key=tick
+  task guard  when tick > 0  key=tick  needs ui
     change(guard_exit)
 
   action open

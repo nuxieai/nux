@@ -2514,6 +2514,7 @@ impl<'a> Checker<'a> {
         };
         // The fact as the `match` wrote it, inside its `some(…)`, when that
         // is a plain name (or `<app>.open`) that reads the same fact here.
+        let mut written_app_base: Option<&str> = None;
         let plain: Option<String> = match &matched.subject.kind {
             syn::ExprKind::Call { name, arguments } if name.text == words::SOME => match arguments.as_slice() {
                 [syn::Argument { name: None, value: inner, .. }] => match &inner.kind {
@@ -2522,10 +2523,13 @@ impl<'a> Checker<'a> {
                         if *fact == Read::AppOpen && name.text == crate::library::APP_OPEN_FIELD =>
                     {
                         match &of.kind {
-                            syn::ExprKind::Name(base)
-                                if matches!(self.find(cx, base, Space::Value), Found::Item(Item::Resource(res)) if self.is_app_resource(res)) =>
-                            {
-                                Some(format!("{base}.{}", name.text))
+                            syn::ExprKind::Name(base) => {
+                                written_app_base = Some(base.as_str());
+                                if matches!(self.find(cx, base, Space::Value), Found::Item(Item::Resource(res)) if self.is_app_resource(res)) {
+                                    Some(format!("{base}.{}", name.text))
+                                } else {
+                                    None
+                                }
                             }
                             _ => None,
                         }
@@ -2536,12 +2540,32 @@ impl<'a> Checker<'a> {
             },
             _ => None,
         };
-        let shown = plain.as_deref().unwrap_or(own);
         let since = words::SINCE;
-        let fix = Remedy::written(
-            Written::SinceCaseName,
-            format!("`{case_name}` holds the value `{shown}` had when it was matched, not the fact. Hand `{since}` the fact by its own name: `{since}({shown})`."),
-        );
+        let fix_text = if let Some(plain_expr) = plain.as_deref() {
+            format!("`{case_name}` holds the value `{plain_expr}` had when it was matched, not the fact. Hand `{since}` the fact by its own name: `{since}({plain_expr})`.")
+        } else if *fact == Read::AppOpen {
+            if let Some(base) = written_app_base {
+                let shown = format!("{base}.{}", crate::library::APP_OPEN_FIELD);
+                if case_name == base {
+                    format!("`{case_name}` holds the value `{shown}` had when it was matched, not the fact, and hides `{base}` here. Rename `{case_name}` first, then hand `{since}` `{shown}` directly.")
+                } else {
+                    format!("`{case_name}` holds the value `{shown}` had when it was matched, not the fact, and `{base}` is hidden here. Rename the shadowing binding first, then hand `{since}` `{shown}` directly.")
+                }
+            } else if matches!(self.find(cx, crate::library::APP.1, Space::Value), Found::Item(Item::Resource(res)) if self.is_app_resource(res)) {
+                format!("`{case_name}` holds the value `{own}` had when it was matched, not the fact. Hand `{since}` the fact by its own name: `{since}({own})`.")
+            } else {
+                format!("`{case_name}` holds the value the `nux/app` presence flag had when it was matched, not the fact. Rename any shadowing binding first, then hand `{since}` `<app>.{}` directly.", crate::library::APP_OPEN_FIELD)
+            }
+        } else if self.reads_here(cx, own).as_ref() != Some(fact) {
+            if case_name == own {
+                format!("`{case_name}` holds the value `{own}` had when it was matched, not the fact, and hides `{own}` here. Rename `{case_name}` first, then hand `{since}` `{own}` directly.")
+            } else {
+                format!("`{case_name}` holds the value `{own}` had when it was matched, not the fact, and `{own}` is hidden here. Rename the shadowing binding first, then hand `{since}` `{own}` directly.")
+            }
+        } else {
+            format!("`{case_name}` holds the value `{own}` had when it was matched, not the fact. Hand `{since}` the fact by its own name: `{since}({own})`.")
+        };
+        let fix = Remedy::written(Written::SinceCaseName, fix_text);
         let write = plain.map(|plain| ids::Edit { at: value.span, text: plain });
         Some((fix, write))
     }

@@ -56,6 +56,7 @@ impl Codemod for CapabilitiesV1 {
             .iter()
             .map(|table| table.name.text.as_str())
             .collect();
+        let top_level_here_bound = is_locally_bound(ctx.parsed, "here");
 
         for decl in &ctx.parsed.file.declarations {
             match decl {
@@ -151,10 +152,12 @@ impl Codemod for CapabilitiesV1 {
                     }
                 }
                 Declaration::Component(comp) => {
+                    let here_bound = top_level_here_bound || component_declares_name(comp, "here");
                     migrate_component_tasks(
                         ctx,
                         comp,
                         &router_names,
+                        here_bound,
                         &mut edits,
                         &mut reviews,
                         &mut handled_here_spans,
@@ -182,10 +185,12 @@ impl Codemod for CapabilitiesV1 {
 
         // Rewrite all remaining `here` references (e.g. `not here`, `since(here)`,
         // parenthesized groups, or `within` tasks) to `<target_ident>.open`,
-        // tracking lexical shadowing per component/action/function/block.
+        // tracking lexical shadowing for both `<target_ident>` and user-declared
+        // `here` bindings per component/action/function/block.
         let mut remaining_here: Vec<(Span, bool)> = Vec::new();
         for decl in &ctx.parsed.file.declarations {
-            let mut scope = ShadowScope::new(target_ident, top_level_collision);
+            let mut scope =
+                ShadowScope::new(target_ident, top_level_collision, top_level_here_bound);
             collect_here_in_declaration(decl, &handled_here_spans, &mut scope, &mut remaining_here);
         }
         if !remaining_here.is_empty() {
@@ -233,30 +238,63 @@ impl Codemod for CapabilitiesV1 {
 
 struct ShadowScope<'a> {
     target: &'a str,
-    depth: usize,
+    target_depth: usize,
+    here_depth: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ScopeEntry {
+    target: bool,
+    here: bool,
 }
 
 impl<'a> ShadowScope<'a> {
-    fn new(target: &'a str, initially_shadowed: bool) -> Self {
-        Self { target, depth: usize::from(initially_shadowed) }
-    }
-
-    fn is_shadowed(&self) -> bool {
-        self.depth > 0
-    }
-
-    fn enter_name(&mut self, name: &str) -> bool {
-        if name == self.target {
-            self.depth = self.depth.saturating_add(1);
-            true
-        } else {
-            false
+    fn new(target: &'a str, target_initially_shadowed: bool, here_initially_bound: bool) -> Self {
+        Self {
+            target,
+            target_depth: usize::from(target_initially_shadowed),
+            here_depth: usize::from(here_initially_bound),
         }
     }
 
-    fn exit_name(&mut self, entered: bool) {
-        if entered {
-            self.depth = self.depth.saturating_sub(1);
+    fn is_shadowed(&self) -> bool {
+        self.target_depth > 0
+    }
+
+    fn is_here_bound(&self) -> bool {
+        self.here_depth > 0
+    }
+
+    fn enter_name(&mut self, name: &str) -> ScopeEntry {
+        let target = name == self.target;
+        let here = name == "here";
+        if target {
+            self.target_depth = self.target_depth.saturating_add(1);
+        }
+        if here {
+            self.here_depth = self.here_depth.saturating_add(1);
+        }
+        ScopeEntry { target, here }
+    }
+
+    fn enter_component(&mut self, comp: &Component) -> ScopeEntry {
+        let target = component_declares_name(comp, self.target);
+        let here = component_declares_name(comp, "here");
+        if target {
+            self.target_depth = self.target_depth.saturating_add(1);
+        }
+        if here {
+            self.here_depth = self.here_depth.saturating_add(1);
+        }
+        ScopeEntry { target, here }
+    }
+
+    fn exit_name(&mut self, entered: ScopeEntry) {
+        if entered.target {
+            self.target_depth = self.target_depth.saturating_sub(1);
+        }
+        if entered.here {
+            self.here_depth = self.here_depth.saturating_sub(1);
         }
     }
 }
@@ -493,6 +531,7 @@ fn migrate_component_tasks(
     ctx: &FileContext<'_>,
     comp: &Component,
     router_names: &BTreeSet<&str>,
+    here_bound: bool,
     edits: &mut Vec<FileEdit>,
     reviews: &mut Vec<ManualReview>,
     handled_here_spans: &mut BTreeSet<(u32, u32, u32, u32)>,
@@ -512,7 +551,11 @@ fn migrate_component_tasks(
         let Member::Task(task) = member else {
             continue;
         };
-        let added_needs_ui = migrate_single_task(ctx, task, edits, handled_here_spans);
+        let added_needs_ui = if here_bound {
+            false
+        } else {
+            migrate_single_task(ctx, task, edits, handled_here_spans)
+        };
 
         // Flag unmarked timed tasks targeting a local UI action for explicit
         // disambiguation (`needs ui` vs `within <dur>`).
@@ -694,11 +737,7 @@ fn collect_here_in_declaration(
 ) {
     match decl {
         Declaration::Component(comp) => {
-            let entered_comp = if component_declares_name(comp, scope.target) {
-                scope.enter_name(scope.target)
-            } else {
-                false
-            };
+            let entered_comp = scope.enter_component(comp);
             for member in &comp.members {
                 match member {
                     Member::State(s) => {
@@ -706,7 +745,7 @@ fn collect_here_in_declaration(
                     }
                     Member::Derive(d) => collect_here_in_expr(&d.value, handled, scope, out),
                     Member::Action(a) => {
-                        let entered_params: Vec<bool> = a
+                        let entered_params: Vec<ScopeEntry> = a
                             .receives
                             .iter()
                             .map(|p| scope.enter_name(&p.name.text))
@@ -756,7 +795,7 @@ fn collect_here_in_declaration(
         }
         Declaration::Derive(d) => collect_here_in_expr(&d.value, handled, scope, out),
         Declaration::Function(f) => {
-            let entered_params: Vec<bool> = f
+            let entered_params: Vec<ScopeEntry> = f
                 .parameters
                 .iter()
                 .map(|p| scope.enter_name(&p.name.text))
@@ -767,7 +806,7 @@ fn collect_here_in_declaration(
             }
         }
         Declaration::Operation(op) => {
-            let entered_params: Vec<bool> = op
+            let entered_params: Vec<ScopeEntry> = op
                 .parameters
                 .iter()
                 .map(|p| scope.enter_name(&p.name.text))
@@ -779,14 +818,14 @@ fn collect_here_in_declaration(
         }
         Declaration::Send(s) => {
             if let Some(body) = &s.body {
-                let entered_params: Vec<bool> = s
+                let entered_params: Vec<ScopeEntry> = s
                     .parameters
                     .iter()
                     .map(|p| scope.enter_name(&p.name.text))
                     .collect();
                 collect_here_in_steps(&body.steps, handled, scope, out);
                 if let Some(answer) = &body.answer {
-                    let entered_lets: Vec<bool> = body
+                    let entered_lets: Vec<ScopeEntry> = body
                         .steps
                         .iter()
                         .filter_map(|step| match step {
@@ -872,21 +911,25 @@ fn collect_here_in_nodes(
             Node::For { item, index, list, attributes, body, .. } => {
                 collect_here_in_expr(list, handled, scope, out);
                 let e1 = scope.enter_name(&item.text);
-                let e2 = index.as_ref().is_some_and(|i| scope.enter_name(&i.text));
+                let e2 = index.as_ref().map(|i| scope.enter_name(&i.text));
                 collect_here_in_attributes(attributes, handled, scope, out);
                 collect_here_in_nodes(body, handled, scope, out);
-                scope.exit_name(e2);
+                if let Some(e2) = e2 {
+                    scope.exit_name(e2);
+                }
                 scope.exit_name(e1);
             }
             Node::Match { value, cases, .. } => {
                 collect_here_in_expr(value, handled, scope, out);
                 for case in cases {
                     let entered = match &case.pattern {
-                        Pattern::Some(name) => scope.enter_name(&name.text),
-                        _ => false,
+                        Pattern::Some(name) => Some(scope.enter_name(&name.text)),
+                        _ => None,
                     };
                     collect_here_in_nodes(&case.nodes, handled, scope, out);
-                    scope.exit_name(entered);
+                    if let Some(entered) = entered {
+                        scope.exit_name(entered);
+                    }
                 }
             }
         }
@@ -929,11 +972,13 @@ fn collect_here_in_steps(
                 collect_here_in_expr(value, handled, scope, out);
                 for case in cases {
                     let entered = match &case.pattern {
-                        Pattern::Some(name) => scope.enter_name(&name.text),
-                        _ => false,
+                        Pattern::Some(name) => Some(scope.enter_name(&name.text)),
+                        _ => None,
                     };
                     collect_here_in_steps(&case.steps, handled, scope, out);
-                    scope.exit_name(entered);
+                    if let Some(entered) = entered {
+                        scope.exit_name(entered);
+                    }
                 }
             }
             Step::Refresh { .. } | Step::Fire { .. } => {}
@@ -971,11 +1016,13 @@ fn collect_here_in_op_steps(
                 collect_here_in_expr(subject, handled, scope, out);
                 for case in cases {
                     let entered = match &case.pattern {
-                        Pattern::Some(name) => scope.enter_name(&name.text),
-                        _ => false,
+                        Pattern::Some(name) => Some(scope.enter_name(&name.text)),
+                        _ => None,
                     };
                     collect_here_in_op_steps(&case.steps, handled, scope, out);
-                    scope.exit_name(entered);
+                    if let Some(entered) = entered {
+                        scope.exit_name(entered);
+                    }
                 }
             }
         }
@@ -993,7 +1040,7 @@ fn collect_here_in_expr(
 ) {
     match &expr.kind {
         ExprKind::Name(name) if name == "here" => {
-            if !handled.contains(&span_key(expr.span)) {
+            if !scope.is_here_bound() && !handled.contains(&span_key(expr.span)) {
                 out.push((expr.span, scope.is_shadowed()));
             }
         }
@@ -1050,11 +1097,13 @@ fn collect_here_in_expr(
             collect_here_in_expr(value, handled, scope, out);
             for case in cases {
                 let entered = match &case.pattern {
-                    Pattern::Some(name) => scope.enter_name(&name.text),
-                    _ => false,
+                    Pattern::Some(name) => Some(scope.enter_name(&name.text)),
+                    _ => None,
                 };
                 collect_here_in_expr(&case.value, handled, scope, out);
-                scope.exit_name(entered);
+                if let Some(entered) = entered {
+                    scope.exit_name(entered);
+                }
             }
         }
     }
@@ -1489,5 +1538,75 @@ component App
             "{}",
             aliased_report.files[0].after
         );
+    }
+
+    #[test]
+    fn preserves_user_declared_here_bindings() {
+        let codemod = find_codemod("capabilities-v1").expect("registered");
+        let cases = [
+            (
+                "component state here",
+                "\
+component App
+  state here = false
+  state done = false
+
+  task greet  when here
+    change(finish)
+
+  action finish
+    done = true
+",
+            ),
+            (
+                "top-level derive here",
+                "\
+derive here = true
+
+component App
+  derive away = not here
+",
+            ),
+            (
+                "function parameter here",
+                "\
+fn echo(here: boolean): boolean = here
+
+component App
+  derive x = echo(true)
+",
+            ),
+            (
+                "local let and match case here",
+                "\
+component App
+  state flag = false
+  state maybe: option<boolean> = some(true)
+  derive matched = match maybe { case some(here) => here, case none => false }
+  action run
+    let here = true
+    flag = here
+",
+            ),
+        ];
+
+        for (label, src) in cases {
+            let report = run_codemod(
+                codemod,
+                &[("main.pr".to_owned(), src.to_owned())],
+                MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+            )
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(
+                report.files.is_empty(),
+                "{label}: user-declared `here` must not be rewritten: {:?}",
+                report.files
+            );
+            assert!(
+                report.reviews.is_empty(),
+                "{label}: user-declared `here` must not emit reviews: {:?}",
+                report.reviews
+            );
+        }
     }
 }

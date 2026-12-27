@@ -674,7 +674,7 @@ component App
   action buy_ios
     send buy = purchase(annual)
 
-  task ios_buy  when device.platform == "ios" and trigger_ios and here
+  task ios_buy  when device.platform == "ios" and trigger_ios  needs ui
     change(buy_ios)
 
   view
@@ -826,7 +826,7 @@ component App
   action open_paywall
     nav = push(nav, path("paywall"))
 
-  task boot  when started and here
+  task boot  when started  needs ui
     change(open_paywall)
 
   view
@@ -875,10 +875,10 @@ component App
   action open_checkout
     nav = push(nav, path("checkout"))
 
-  task step1  when started and here
+  task step1  when started  needs ui
     change(mark_ready)
 
-  task step2  when ready and here
+  task step2  when ready  needs ui
     change(open_checkout)
 
   view
@@ -1041,7 +1041,7 @@ component App
   action bad_redirect
     nav = push(nav, path("home"))
 
-  task redirect  when depth(nav) > 0 and here
+  task redirect  when depth(nav) > 0  needs ui
     change(bad_redirect)
 
   view
@@ -1088,7 +1088,7 @@ component App
   action open_checkout
     nav = push(nav, path("checkout"))
 
-  task watch_restore  when pending(restored) and here
+  task watch_restore  when pending(restored)  needs ui
     change(open_checkout)
 
   view
