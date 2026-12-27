@@ -524,8 +524,10 @@ pub(crate) fn replay_render_commands_with_optional_factory(
                             }
                             if shadow.image != INVALID_RENDER_HANDLE {
                                 let mut image = if shadow.image & CANVAS_HANDLE_FLAG != 0 {
-                                    hooks.canvas_image.as_mut().and_then(|resolve| {
-                                        resolve(shadow.image & CANVAS_HANDLE_MASK)
+                                    shadow.foreign_image.clone().or_else(|| {
+                                        hooks.canvas_image.as_mut().and_then(|resolve| {
+                                            resolve(shadow.image & CANVAS_HANDLE_MASK)
+                                        })
                                     })
                                 } else {
                                     table.images.get(shadow.image)
@@ -732,6 +734,13 @@ pub(crate) fn replay_render_commands_with_optional_factory(
                     );
                     let shadow = &mut table.paint_shadows[c.paint as usize];
                     shadow.image = c.image;
+                    shadow.foreign_image = if c.image != INVALID_RENDER_HANDLE
+                        && c.image & CANVAS_HANDLE_FLAG != 0
+                    {
+                        image.clone()
+                    } else {
+                        None
+                    };
                     shadow.image_sampler = image_sampler;
                     shadow.image_matrix = image_matrix;
                 }
