@@ -2870,12 +2870,22 @@ pub mod source_execution {
     /// Total flush-ring slots available to `RenderContextMetal`.
     ///
     /// Upstream `rive-runtime` uses `gpu::kBufferRingSize = 3` assuming one Rive
-    /// flush per frame on a triple-buffered swapchain. CSS `PushIsolation`
-    /// screen transitions can issue up to 4 Rive flushes per frame across 3
-    /// pipelined frames in flight (`4 × 3 = 12`). Slots `0..3` are allocated
-    /// eagerly (matching upstream); overflow slots `3..12` are allocated lazily
-    /// only when more than 3 flushes are concurrently in flight.
-    pub(crate) const METAL_BUFFER_RING_SIZE: usize = 12;
+    /// flush per frame on a triple-buffered swapchain. Multi-pass CSS
+    /// `PushIsolation`, `backdrop-filter`, and `<shader>`/`filter` frames can
+    /// issue 8–21 Rive flushes inside a single coalesced `MTLCommandBuffer`
+    /// across up to 3 pipelined frames in flight. Keeping 32 slots (matching the
+    /// 32-bit `m_uncommittedRingMask`) ensures single frames with up to 32 Rive
+    /// flushes never split `shared_cb` mid-frame and block in `prepare_to_flush`
+    /// waiting on the first half of the same frame, while typical 8-flush
+    /// `backdrop-filter` frames pipeline 3-deep (`8 × 3 = 24 <= 32`) with zero
+    /// ring-lock stalls. Slots `0..3` are allocated eagerly (matching upstream);
+    /// overflow slots `3..32` are allocated lazily only when >3 flushes are
+    /// concurrently in flight.
+    pub(crate) const METAL_BUFFER_RING_SIZE: usize = 32;
+    const _: () = assert!(
+        METAL_BUFFER_RING_SIZE <= u32::BITS as usize,
+        "m_uncommittedRingMask is u32 and must cover every Metal flush-ring slot"
+    );
 
     #[repr(C)]
     pub struct BufferRingMetal {
@@ -9016,18 +9026,18 @@ mod source_owner_regressions {
             let command = Handle::new(100 + i as u32, MetalObjectKind::CommandBuffer);
             unsafe { context.post_flush(&mut metal, command, None) };
         }
-        let allocs_after_12 = metal
+        let allocs_after_overflow = metal
             .calls
             .iter()
             .filter(|call| call.selector == "newBufferWithLength:options:")
             .count();
         assert_eq!(
-            allocs_after_12 - initial_allocs,
+            allocs_after_overflow - initial_allocs,
             METAL_BUFFER_RING_SIZE - 3,
-            "each overflow slot 3..12 allocates lazily once on first use"
+            "each overflow slot 3..METAL_BUFFER_RING_SIZE allocates lazily once on first use"
         );
 
-        // Complete all 12 in-flight handlers and verify every slot is unlocked.
+        // Complete all METAL_BUFFER_RING_SIZE in-flight handlers and verify every slot is unlocked.
         for _ in 0..METAL_BUFFER_RING_SIZE {
             metal.run_next_completed_handler();
         }

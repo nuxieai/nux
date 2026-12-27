@@ -173,6 +173,42 @@ impl MetalSubmissionCompletion {
     }
 }
 
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) struct SendSyncMetalCommandBuffer(
+    pub(crate) Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+);
+// SAFETY: `MTLCommandBuffer` is an Objective-C reference-counted handle safe
+// to retain/release across threads; actual command encoding onto the active
+// recording command buffer remains serialized on the recording thread.
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+unsafe impl Send for SendSyncMetalCommandBuffer {}
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+unsafe impl Sync for SendSyncMetalCommandBuffer {}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) enum UncommittedTextureHazard {
+    None,
+    ActiveCommandBuffer(Retained<ProtocolObject<dyn MTLCommandBuffer>>),
+    ActiveRenderPass,
+}
+
+pub(crate) struct ActiveRenderPassGuard {
+    pipelining: Arc<FramePipeliningState>,
+}
+
+impl Drop for ActiveRenderPassGuard {
+    fn drop(&mut self) {
+        self.pipelining.end_render_pass();
+    }
+}
+
+pub(crate) enum ExternalCommandBufferState {
+    None,
+    Recording,
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    Suspended(RetainedMetalCommandBuffer),
+}
+
 struct InFlightEntry {
     serial: u64,
     committed: bool,
@@ -185,10 +221,14 @@ struct FramePipeliningInner {
     max_in_flight: usize,
     retired_serial: u64,
     peak_in_flight: usize,
+    slot_wait_count: u64,
     // Keyed by underlying root `MTLTexture` pointer identity so multiple
     // wrappers (`makeTexture`, `wrap_native_texture`, `wrapRiveTexture`,
     // `mtlWrapTarget`) share upload fences; pruned as frames retire.
     texture_use_serials: HashMap<usize, u64>,
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    active_recording_cb: Option<(u64, SendSyncMetalCommandBuffer)>,
+    active_render_passes: usize,
     pending_error: Option<String>,
     had_error: bool,
     on_error: Option<Arc<dyn Fn(String) + Send + Sync>>,
@@ -223,7 +263,11 @@ impl FramePipeliningState {
                 max_in_flight: bounded,
                 retired_serial: 0,
                 peak_in_flight: 0,
+                slot_wait_count: 0,
                 texture_use_serials: HashMap::new(),
+                #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+                active_recording_cb: None,
+                active_render_passes: 0,
                 pending_error: None,
                 had_error: false,
                 on_error: None,
@@ -280,19 +324,87 @@ impl FramePipeliningState {
         self.lock_inner().peak_in_flight
     }
 
+    pub(crate) fn slot_wait_count(&self) -> u64 {
+        self.lock_inner().slot_wait_count
+    }
+
     pub(crate) fn retired_serial(&self) -> u64 {
         self.lock_inner().retired_serial
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    pub(crate) fn set_active_recording_cb(
+        &self,
+        active: Option<(u64, Retained<ProtocolObject<dyn MTLCommandBuffer>>)>,
+    ) {
+        self.lock_inner().active_recording_cb =
+            active.map(|(serial, cb)| (serial, SendSyncMetalCommandBuffer(cb)));
+    }
+
+    pub(crate) fn clear_active_recording_cb(&self) {
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+        {
+            self.lock_inner().active_recording_cb = None;
+        }
+    }
+
+    pub(crate) fn begin_render_pass_guard(self: &Arc<Self>) -> ActiveRenderPassGuard {
+        let mut inner = self.lock_inner();
+        inner.active_render_passes = inner.active_render_passes.saturating_add(1);
+        drop(inner);
+        ActiveRenderPassGuard {
+            pipelining: Arc::clone(self),
+        }
+    }
+
+    pub(crate) fn end_render_pass(&self) {
+        let mut inner = self.lock_inner();
+        inner.active_render_passes = inner.active_render_passes.saturating_sub(1);
+    }
+
+    /// Checks whether `texture_id` was already bound on the currently open or
+    /// suspended uncommitted command buffer, so `TextureMetal::uploadImpl` can
+    /// serialize CPU pixel uploads via a GPU blit encoder on that command
+    /// buffer rather than racing earlier passes with CPU-immediate
+    /// `replaceRegion`.
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    pub(crate) fn check_uncommitted_texture_hazard(
+        &self,
+        texture_id: usize,
+    ) -> UncommittedTextureHazard {
+        if texture_id == 0 {
+            return UncommittedTextureHazard::None;
+        }
+        let inner = self.lock_inner();
+        let Some((active_serial, ref active_cb)) = inner.active_recording_cb else {
+            return UncommittedTextureHazard::None;
+        };
+        let Some(use_serial) = inner.texture_use_serials.get(&texture_id).copied() else {
+            return UncommittedTextureHazard::None;
+        };
+        if use_serial != active_serial || active_cb.0.status() != MTLCommandBufferStatus::NotEnqueued
+        {
+            return UncommittedTextureHazard::None;
+        }
+        if inner.active_render_passes > 0 {
+            UncommittedTextureHazard::ActiveRenderPass
+        } else {
+            UncommittedTextureHazard::ActiveCommandBuffer(active_cb.0.clone())
+        }
     }
 
     /// Blocks only when `max_in_flight` committed frames occupy the contiguous
     /// FIFO ring. Never counts or blocks on an uncommitted external CB.
     pub(crate) fn wait_for_slot(&self) {
         let mut inner = self.lock_inner();
-        while Self::committed_fifo_occupancy(&inner) >= inner.max_in_flight {
-            inner = self
-                .completed_cv
-                .wait(inner)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if Self::committed_fifo_occupancy(&inner) >= inner.max_in_flight {
+            inner.slot_wait_count = inner.slot_wait_count.saturating_add(1);
+            while Self::committed_fifo_occupancy(&inner) >= inner.max_in_flight {
+                inner = self
+                    .completed_cv
+                    .wait(inner)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
         }
     }
 
@@ -819,7 +931,7 @@ pub struct ContextMetal {
     pub(crate) m_inFlightCommands: ManuallyDrop<VecDeque<(u64, RetainedMetalCommandBuffer)>>,
     pub(crate) m_pendingExternalCommands: ManuallyDrop<VecDeque<(u64, RetainedMetalCommandBuffer)>>,
     pub(crate) m_lastSubmission: ManuallyDrop<Option<MetalSubmissionCompletion>>,
-    pub(crate) m_external_command_buffer: bool,
+    pub(crate) m_external_state: ManuallyDrop<ExternalCommandBufferState>,
     pub(crate) m_shaderPrewarmer: ManuallyDrop<MetalShaderPrewarmer>,
 }
 
@@ -864,6 +976,7 @@ impl Drop for ContextMetal {
             // the exact source aggregate, then tear that aggregate down in
             // reverse.
             ManuallyDrop::drop(&mut self.m_shaderPrewarmer);
+            ManuallyDrop::drop(&mut self.m_external_state);
             ManuallyDrop::drop(&mut self.m_lastSubmission);
             ManuallyDrop::drop(&mut self.m_pendingExternalCommands);
             ManuallyDrop::drop(&mut self.m_inFlightCommands);
@@ -970,7 +1083,50 @@ impl ContextMetal {
     /// Returns true if an active ORE frame is currently recording onto a
     /// caller-owned external command buffer.
     pub fn is_recording_external_command_buffer(&self) -> bool {
-        self.m_external_command_buffer && self.m_mtlCommandBuffer.is_some()
+        matches!(&*self.m_external_state, ExternalCommandBufferState::Recording)
+            && self.m_mtlCommandBuffer.is_some()
+    }
+
+    /// Returns true if an external command buffer was opened for an earlier ORE
+    /// slice in the current display frame and is suspended awaiting either
+    /// another ORE slice or finalization before commit.
+    pub fn is_suspended_external_command_buffer(&self) -> bool {
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+        {
+            matches!(
+                &*self.m_external_state,
+                ExternalCommandBufferState::Suspended(_)
+            )
+        }
+        #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+        {
+            false
+        }
+    }
+
+    /// Returns true if ORE's active or suspended external command buffer is
+    /// `command_buffer`.
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    pub fn is_external_command_buffer_matching(
+        &self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> bool {
+        match &*self.m_external_state {
+            ExternalCommandBufferState::Recording => self
+                .m_mtlCommandBuffer
+                .as_ref()
+                .is_some_and(|cb| Retained::as_ptr(cb) == std::ptr::from_ref(command_buffer)),
+            ExternalCommandBufferState::Suspended(cb) => {
+                Retained::as_ptr(cb) == std::ptr::from_ref(command_buffer)
+            }
+            ExternalCommandBufferState::None => false,
+        }
+    }
+
+    /// Total number of times frame admission blocked in `wait_for_slot()`
+    /// waiting for an in-flight GPU frame to retire.
+    pub fn slot_wait_count(&self) -> u64 {
+        self.m_pipelining.slot_wait_count()
     }
 
     /// Promotes any finalized external command buffers that have now been
@@ -1071,6 +1227,8 @@ impl ContextMetal {
     /// force-commits any orphaned `NotEnqueued` external command buffers so
     /// completion handlers retire cleanly without deadlocking.
     pub(crate) fn drain_all_on_drop(&mut self) {
+        self.m_pipelining.clear_active_recording_cb();
+        *self.m_external_state = ExternalCommandBufferState::None;
         self.drain_committed_in_flight();
         #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
         {
@@ -1138,7 +1296,7 @@ impl ContextMetal {
             )),
             m_pendingExternalCommands: ManuallyDrop::new(VecDeque::new()),
             m_lastSubmission: ManuallyDrop::new(None),
-            m_external_command_buffer: false,
+            m_external_state: ManuallyDrop::new(ExternalCommandBufferState::None),
             m_shaderPrewarmer: ManuallyDrop::new(MetalShaderPrewarmer::new()),
         }
     }

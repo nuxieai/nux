@@ -2563,8 +2563,16 @@ impl ContextMetal {
                 encoder.setLabel(Some(&NSString::from_str(label)));
             }
         }
+        let active_pass_guard = encoder
+            .is_some()
+            .then(|| self.m_pipelining.begin_render_pass_guard());
         let pass = RenderPassMetal::new_with_context(&self.base.state);
-        pass.initializeNative(encoder, (*self.m_mtlCommandBuffer).clone(), desc);
+        pass.initializeNative(
+            encoder,
+            (*self.m_mtlCommandBuffer).clone(),
+            desc,
+            active_pass_guard,
+        );
         Some(Box::new(pass))
     }
 
@@ -2704,6 +2712,11 @@ impl ContextMetal {
             _ => true,
         };
         if changed {
+            if !matches!(&*self.m_external_state, ExternalCommandBufferState::None) {
+                let _ = self.finish_frame_internal(false);
+            } else {
+                self.m_pipelining.clear_active_recording_cb();
+            }
             self.drain_committed_in_flight();
             *self.m_mtlQueue = queue;
         }
@@ -2713,32 +2726,45 @@ impl ContextMetal {
     // void ContextMetal::beginFrame(const FrameDescriptor&)
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     pub fn beginFrame(&mut self, _descriptor: &FrameDescriptor) {
+        if !matches!(&*self.m_external_state, ExternalCommandBufferState::None) {
+            let _ = self.finish_frame_internal(false);
+        }
         // Gate CPU recording only when the in-flight frame ring is full so
         // fewer than `max_in_flight_frames` overlap asynchronously with the GPU
         // while keeping `BufferMetal` backing pools bounded.
         self.prune_retired_commands();
         self.m_pipelining.wait_for_slot();
         *self.m_lastSubmission = None;
-        self.m_external_command_buffer = false;
-        *self.m_mtlCommandBuffer = self
+        *self.m_external_state = ExternalCommandBufferState::None;
+        let command_buffer = self
             .m_mtlQueue
             .as_ref()
             .and_then(|queue| queue.commandBuffer());
         // Serial of the command buffer about to be recorded.
-        self.m_bufferState
-            .setCurrentSerial(self.currentSerial().wrapping_add(1));
+        let serial = self.currentSerial().wrapping_add(1);
+        self.m_bufferState.setCurrentSerial(serial);
+        self.m_pipelining
+            .set_active_recording_cb(command_buffer.as_ref().map(|cb| (serial, cb.clone())));
+        *self.m_mtlCommandBuffer = command_buffer;
         // m_pendingFrame.reset();
         self.base.pendingFrame().borrow_mut().reset();
     }
 
-    /// Begins an ORE frame recording onto a caller-owned shared
+    /// Begins or resumes an ORE frame recording onto a caller-owned shared
     /// `MTLCommandBuffer` from the same `MTLDevice` / `MTLCommandQueue`.
     ///
+    /// When `command_buffer` matches an already suspended external command
+    /// buffer from an earlier ORE slice in the same display frame, recording
+    /// resumes immediately on the **same** frame serial and pipelining slot
+    /// with zero `wait_for_slot()` stall. Otherwise a new pipelining slot and
+    /// serial are acquired once for `command_buffer`.
+    ///
     /// Returns `false` if the command buffer belongs to a different device or
-    /// has already been enqueued/committed. Otherwise the caller retains commit
-    /// responsibility and must invoke `end_frame_external()` (or `endFrame()`)
-    /// followed by committing the supplied command buffer so ORE's completion
-    /// handler retires its serial and deferred bind groups.
+    /// queue, or has already been enqueued/committed. Otherwise the caller
+    /// retains commit responsibility and may call
+    /// `suspend_external_command_buffer()` between interleaved slices before
+    /// invoking `end_frame_external()` once right before committing
+    /// `command_buffer`.
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     pub fn begin_frame_with_external_command_buffer(
         &mut self,
@@ -2769,14 +2795,74 @@ impl ContextMetal {
             );
             return false;
         }
+        let resume_same_cb = match &*self.m_external_state {
+            ExternalCommandBufferState::Suspended(existing) => {
+                Retained::as_ptr(existing) == Retained::as_ptr(&command_buffer)
+            }
+            ExternalCommandBufferState::Recording => self
+                .m_mtlCommandBuffer
+                .as_ref()
+                .is_some_and(|existing| {
+                    Retained::as_ptr(existing) == Retained::as_ptr(&command_buffer)
+                }),
+            ExternalCommandBufferState::None => false,
+        };
+        if resume_same_cb {
+            if let ExternalCommandBufferState::Suspended(existing) = core::mem::replace(
+                &mut *self.m_external_state,
+                ExternalCommandBufferState::Recording,
+            ) {
+                *self.m_mtlCommandBuffer = Some(existing);
+            } else if self.m_mtlCommandBuffer.is_some() {
+                let pending = self.base.pendingFrame();
+                if !pending.borrow().empty() {
+                    crate::ore_cmd::ore_replay::replayCommandBuffer(self, &pending.borrow(), None);
+                    pending.borrow_mut().reset();
+                }
+            }
+            self.base.pendingFrame().borrow_mut().reset();
+            return true;
+        }
+        if !matches!(&*self.m_external_state, ExternalCommandBufferState::None) {
+            let _ = self.finish_frame_internal(false);
+        }
         self.prune_retired_commands();
         self.m_pipelining.wait_for_slot();
         *self.m_lastSubmission = None;
-        self.m_external_command_buffer = true;
+        *self.m_external_state = ExternalCommandBufferState::Recording;
+        let serial = self.currentSerial().wrapping_add(1);
+        self.m_bufferState.setCurrentSerial(serial);
+        self.m_pipelining
+            .set_active_recording_cb(Some((serial, command_buffer.clone())));
         *self.m_mtlCommandBuffer = Some(command_buffer);
-        self.m_bufferState
-            .setCurrentSerial(self.currentSerial().wrapping_add(1));
         self.base.pendingFrame().borrow_mut().reset();
+        true
+    }
+
+    /// Flushes any deferred ORE passes onto the active external command buffer
+    /// and suspends ORE recording without installing a completion handler or
+    /// committing the command buffer. A subsequent
+    /// `begin_frame_with_external_command_buffer` with the same
+    /// `MTLCommandBuffer` resumes on the same serial and pipelining slot;
+    /// `end_frame_external()` finalizes the command buffer once before commit.
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    pub fn suspend_external_command_buffer(&mut self) -> bool {
+        if !matches!(&*self.m_external_state, ExternalCommandBufferState::Recording) {
+            return false;
+        }
+        if self.m_mtlCommandBuffer.is_some() {
+            let pending = self.base.pendingFrame();
+            if !pending.borrow().empty() {
+                crate::ore_cmd::ore_replay::replayCommandBuffer(self, &pending.borrow(), None);
+                pending.borrow_mut().reset();
+            }
+        }
+        let Some(command_buffer) = self.m_mtlCommandBuffer.take() else {
+            *self.m_external_state = ExternalCommandBufferState::None;
+            self.m_pipelining.clear_active_recording_cb();
+            return false;
+        };
+        *self.m_external_state = ExternalCommandBufferState::Suspended(command_buffer);
         true
     }
 
@@ -2787,7 +2873,11 @@ impl ContextMetal {
         // Drain every committed in-flight frame first (previously `waitForGPU`
         // only checked `m_mtlCommandBuffer`, which is `None` after `endFrame`).
         self.drain_committed_in_flight();
-        if let Some(command_buffer) = self.m_mtlCommandBuffer.as_ref()
+        let active_cb = self.m_mtlCommandBuffer.as_ref().or_else(|| match &*self.m_external_state {
+            ExternalCommandBufferState::Suspended(cb) => Some(cb),
+            ExternalCommandBufferState::None | ExternalCommandBufferState::Recording => None,
+        });
+        if let Some(command_buffer) = active_cb
             && command_buffer.status() != MTLCommandBufferStatus::NotEnqueued
         {
             command_buffer.waitUntilCompleted();
@@ -2798,7 +2888,7 @@ impl ContextMetal {
     // void ContextMetal::endFrame()
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     pub fn endFrame(&mut self) {
-        let should_commit = !self.m_external_command_buffer;
+        let should_commit = matches!(&*self.m_external_state, ExternalCommandBufferState::None);
         let _ = self.finish_frame_internal(should_commit);
     }
 
@@ -2810,20 +2900,25 @@ impl ContextMetal {
         self.finish_frame_internal(true)
     }
 
-    /// Finalizes ORE recording onto an external shared `MTLCommandBuffer` and
-    /// installs ORE's completion handler without calling `commit()`. If the
-    /// active frame was opened via standalone `beginFrame()` (not external),
-    /// commits normally so standalone command buffers can never leak
-    /// uncommitted.
+    /// Finalizes ORE recording onto an active or suspended external shared
+    /// `MTLCommandBuffer` and installs ORE's single completion handler without
+    /// calling `commit()`. If the active frame was opened via standalone
+    /// `beginFrame()` (not external), commits normally so standalone command
+    /// buffers can never leak uncommitted.
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     pub fn end_frame_external(&mut self) -> Option<MetalSubmissionCompletion> {
-        let should_commit = !self.m_external_command_buffer;
+        let should_commit = matches!(&*self.m_external_state, ExternalCommandBufferState::None);
         self.finish_frame_internal(should_commit)
     }
 
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     fn finish_frame_internal(&mut self, commit: bool) -> Option<MetalSubmissionCompletion> {
-        self.m_external_command_buffer = false;
+        if let ExternalCommandBufferState::Suspended(command_buffer) = core::mem::replace(
+            &mut *self.m_external_state,
+            ExternalCommandBufferState::None,
+        ) {
+            *self.m_mtlCommandBuffer = Some(command_buffer);
+        }
         // if (m_mtlCommandBuffer) {
         //     if (!m_pendingFrame.empty()) {
         //         cmd::replayCommandBuffer(*this, m_pendingFrame);
@@ -2838,6 +2933,7 @@ impl ContextMetal {
                 pending.borrow_mut().reset();
             }
         }
+        self.m_pipelining.clear_active_recording_cb();
         self.prune_retired_commands();
         if let Some(command_buffer) = self.m_mtlCommandBuffer.take() {
             // Capture the exact authored deferred owner vector and clear it
@@ -5526,5 +5622,501 @@ fragment float4 fs_main(VOut in [[stage_in]]) {
         fallback_pass.finish();
         context.endFrame();
         context.waitForGPU();
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    #[allow(
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::needless_range_loop
+    )]
+    #[test]
+    fn multi_slice_external_cb_shares_one_serial_and_one_slot_with_zero_mid_frame_stalls() {
+        let Some(mut context) = live_context() else {
+            return;
+        };
+        let queue = context
+            .m_mtlQueue
+            .as_ref()
+            .expect("live Metal queue")
+            .clone();
+        let source = br#"
+#include <metal_stdlib>
+using namespace metal;
+struct UniformColor { float4 color; };
+struct VsOut { float4 pos [[position]]; };
+vertex VsOut vs_main(uint vid [[vertex_id]]) {
+    float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    return VsOut { float4(pos[vid], 0.0, 1.0) };
+}
+fragment float4 fs_main(constant UniformColor& u [[buffer(0)]]) { return u.color; }
+"#;
+        let binding_map = [
+            3, 2, 14, 0, 1, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 2, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0,
+            0,
+        ];
+        let entry = BindGroupLayoutEntry {
+            binding: 0,
+            kind: BindingKind::uniformBuffer,
+            nativeSlotVS: BindGroupLayoutEntry::kNativeSlotAbsent,
+            nativeSlotFS: 0,
+            nativeSlotCS: BindGroupLayoutEntry::kNativeSlotAbsent,
+            ..BindGroupLayoutEntry::default()
+        };
+        let (layout, pipeline) = make_rgba8_pipeline(
+            &mut context,
+            source,
+            &binding_map,
+            std::slice::from_ref(&entry),
+        );
+        let ubo = context
+            .makeBuffer(&BufferDesc::uninitialized(
+                crate::types::BufferUsage::uniform,
+                16,
+            ))
+            .expect("shared UBO");
+        let ubo_entries = [UBOEntry {
+            slot: 0,
+            buffer: Some(&ubo),
+            offset: 0,
+            size: 16,
+        }];
+        let bind_group = context
+            .makeBindGroup(&BindGroupDesc {
+                layout: Some(&layout),
+                ubos: &ubo_entries,
+                uboCount: 1,
+                ..BindGroupDesc::default()
+            })
+            .expect("bind group");
+
+        const SLICES: usize = 8;
+        const SIZE: usize = 4;
+        let (targets, views, can_readback_shared) = make_rgba8_targets(&context, SLICES, SIZE);
+
+        // 1. Single display frame with 8 interleaved ORE slices (> MAX_IN_FLIGHT_FRAMES=3)
+        //    on ONE external command buffer: must consume 1 serial, 1 slot, 0 stalls!
+        let cb = queue.commandBuffer().expect("external CB");
+        let mut expected_colors = Vec::with_capacity(SLICES);
+        for slice_idx in 0..SLICES {
+            assert!(context.begin_frame_with_external_command_buffer(
+                &FrameDescriptor::new(0, 1),
+                cb.clone(),
+            ));
+            let color = [
+                (20 + slice_idx * 28) as u8,
+                (235 - slice_idx * 24) as u8,
+                (40 + slice_idx * 18) as u8,
+                255_u8,
+            ];
+            expected_colors.push(color);
+            let mut bytes = [0_u8; 16];
+            for (lane, value) in color.iter().enumerate() {
+                bytes[lane * 4..(lane + 1) * 4]
+                    .copy_from_slice(&(f32::from(*value) / 255.0).to_ne_bytes());
+            }
+            ubo.downcast_ref::<BufferMetal>()
+                .expect("BufferMetal")
+                .update(&bytes, 16, 0)
+                .expect("update UBO");
+            draw_fullscreen_pass(&mut context, &views[slice_idx], &pipeline, &bind_group, SIZE);
+            assert!(context.suspend_external_command_buffer());
+            assert!(context.is_suspended_external_command_buffer());
+            assert!(!context.is_recording_external_command_buffer());
+            assert_eq!(cb.status(), MTLCommandBufferStatus::NotEnqueued);
+        }
+        assert_eq!(
+            context.currentSerial(),
+            1,
+            "all 8 intra-frame ORE slices must share one ORE frame serial"
+        );
+        assert_eq!(
+            context.slot_wait_count(),
+            0,
+            "8 intra-frame ORE slices must incur 0 wait_for_slot() stalls"
+        );
+        let sub = context
+            .end_frame_external()
+            .expect("single ORE submission for 8-slice CB");
+        assert!(!context.is_suspended_external_command_buffer());
+        assert_eq!(cb.status(), MTLCommandBufferStatus::NotEnqueued);
+        cb.commit();
+        context.notify_external_command_buffers_committed();
+        assert_eq!(sub.wait(), Ok(()));
+        context.waitForGPU();
+        assert_eq!(context.completedSerial(), 1);
+        if can_readback_shared {
+            for (idx, color) in expected_colors.iter().enumerate() {
+                assert_shared_pixel(&targets[idx], SIZE, *color, idx);
+            }
+        }
+
+        // 2. Multi-frame pipelining across 6 consecutive display frames, each with
+        //    6 ORE slices (36 total slices), verifying serials, slot reuse, bounded
+        //    UBO backing pool, and pixel accuracy.
+        const DISPLAY_FRAMES: usize = 6;
+        const SLICES_PER_FRAME: usize = 6;
+        let mut frame_submissions = Vec::with_capacity(DISPLAY_FRAMES);
+        let mut final_colors = Vec::with_capacity(SLICES_PER_FRAME);
+        for frame_idx in 0..DISPLAY_FRAMES {
+            let frame_cb = queue.commandBuffer().expect("frame external CB");
+            if frame_idx + 1 == DISPLAY_FRAMES {
+                final_colors.clear();
+            }
+            for slice_idx in 0..SLICES_PER_FRAME {
+                assert!(context.begin_frame_with_external_command_buffer(
+                    &FrameDescriptor::new(0, (frame_idx + 2) as u64),
+                    frame_cb.clone(),
+                ));
+                let color = [
+                    ((frame_idx * 31 + slice_idx * 23 + 17) % 256) as u8,
+                    ((240 - frame_idx * 19 - slice_idx * 17) % 256) as u8,
+                    ((frame_idx * 13 + slice_idx * 37 + 50) % 256) as u8,
+                    255_u8,
+                ];
+                if frame_idx + 1 == DISPLAY_FRAMES {
+                    final_colors.push(color);
+                }
+                let mut bytes = [0_u8; 16];
+                for (lane, value) in color.iter().enumerate() {
+                    bytes[lane * 4..(lane + 1) * 4]
+                        .copy_from_slice(&(f32::from(*value) / 255.0).to_ne_bytes());
+                }
+                ubo.downcast_ref::<BufferMetal>()
+                    .expect("BufferMetal")
+                    .update(&bytes, 16, 0)
+                    .expect("update UBO");
+                draw_fullscreen_pass(&mut context, &views[slice_idx], &pipeline, &bind_group, SIZE);
+                assert!(context.suspend_external_command_buffer());
+            }
+            let submission = context
+                .end_frame_external()
+                .expect("single ORE submission for multi-slice frame");
+            frame_cb.commit();
+            context.notify_external_command_buffers_committed();
+            frame_submissions.push(submission);
+        }
+        context.waitForGPU();
+        assert_eq!(
+            context.completedSerial(),
+            (1 + DISPLAY_FRAMES) as u64,
+            "each multi-slice display frame must advance ORE serial by exactly 1"
+        );
+        assert!(context.peak_in_flight_frames() <= MAX_IN_FLIGHT_FRAMES);
+        let ubo_backings = ubo
+            .downcast_ref::<BufferMetal>()
+            .expect("BufferMetal")
+            .backing_count();
+        assert!(
+            ubo_backings <= SLICES.max(SLICES_PER_FRAME * MAX_IN_FLIGHT_FRAMES) + 1,
+            "UBO pool grew unboundedly to {ubo_backings} backings across {DISPLAY_FRAMES} multi-slice frames"
+        );
+        for submission in frame_submissions {
+            assert_eq!(submission.result(), Some(Ok(())));
+        }
+        if can_readback_shared {
+            for (idx, color) in final_colors.iter().enumerate() {
+                assert_shared_pixel(&targets[idx], SIZE, *color, idx);
+            }
+        }
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    #[allow(clippy::expect_used, clippy::indexing_slicing)]
+    #[test]
+    fn intra_cb_texture_upload_hazard_serializes_via_blit_with_exact_pixels() {
+        use crate::types::{ClearColor, LoadOp, StoreOp, TextureDataDesc};
+
+        let Some(mut context) = live_context() else {
+            return;
+        };
+        let device = context.device().expect("live Metal device");
+        let queue = context
+            .m_mtlQueue
+            .as_ref()
+            .expect("live Metal queue")
+            .clone();
+        let source = br#"
+#include <metal_stdlib>
+using namespace metal;
+struct VsOut { float4 pos [[position]]; };
+vertex VsOut vs_main(uint vid [[vertex_id]]) {
+    float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    return VsOut { float4(pos[vid], 0.0, 1.0) };
+}
+fragment float4 fs_main(texture2d<float> tex [[texture(0)]], sampler samp [[sampler(0)]]) {
+    return tex.sample(samp, float2(0.5, 0.5));
+}
+"#;
+        let binding_map = [
+            3, 2, 14, 0, 2, 0, 0, 0, 9, 0, 0, 0, 0, 0, 3, 2, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0,
+            0, 0, 1, 5, 2, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0,
+        ];
+        let entries = [
+            BindGroupLayoutEntry {
+                binding: 0,
+                kind: BindingKind::sampledTexture,
+                nativeSlotVS: BindGroupLayoutEntry::kNativeSlotAbsent,
+                nativeSlotFS: 0,
+                nativeSlotCS: BindGroupLayoutEntry::kNativeSlotAbsent,
+                ..BindGroupLayoutEntry::default()
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                kind: BindingKind::sampler,
+                nativeSlotVS: BindGroupLayoutEntry::kNativeSlotAbsent,
+                nativeSlotFS: 0,
+                nativeSlotCS: BindGroupLayoutEntry::kNativeSlotAbsent,
+                ..BindGroupLayoutEntry::default()
+            },
+        ];
+        let (layout, pipeline) = make_rgba8_pipeline(&mut context, source, &binding_map, &entries);
+        let mutable_tex = context
+            .makeTexture(&TextureDesc {
+                width: 2,
+                height: 2,
+                format: TextureFormat::rgba8unorm,
+                ..TextureDesc::default()
+            })
+            .expect("mutable sampled texture");
+        let mutable_view = context
+            .makeTextureView(&TextureViewDesc {
+                texture: Some(&mutable_tex),
+                ..TextureViewDesc::default()
+            })
+            .expect("mutable view");
+        let sampler = context
+            .makeSampler(&SamplerDesc::default())
+            .expect("sampler");
+        let bind_group = context
+            .makeBindGroup(&BindGroupDesc {
+                layout: Some(&layout),
+                textures: &[TexEntry {
+                    slot: 0,
+                    view: Some(&mutable_view),
+                }],
+                textureCount: 1,
+                samplers: &[SampEntry {
+                    slot: 1,
+                    sampler: Some(&sampler),
+                }],
+                samplerCount: 1,
+                ..BindGroupDesc::default()
+            })
+            .expect("bind group");
+
+        // Also create an uploadable render-target texture to verify
+        // render-pass-write -> intra-CB upload -> sample ordering.
+        let rt_desc = MTLTextureDescriptor::new();
+        rt_desc.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        rt_desc.setStorageMode(uploadableTextureStorageMode(&Some(device.clone())));
+        rt_desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        unsafe {
+            rt_desc.setWidth(2);
+            rt_desc.setHeight(2);
+            rt_desc.setMipmapLevelCount(1);
+        }
+        let native_rt = device
+            .newTextureWithDescriptor(&rt_desc)
+            .expect("uploadable RT");
+        let rt_view = context
+            .wrap_native_texture(native_rt.clone(), 2, 2, true)
+            .expect("wrap RT view");
+        let rt_upload_view = context
+            .wrap_native_texture(native_rt, 2, 2, false)
+            .expect("wrap RT upload view");
+        let rt_bind_group = context
+            .makeBindGroup(&BindGroupDesc {
+                layout: Some(&layout),
+                textures: &[TexEntry {
+                    slot: 0,
+                    view: Some(&rt_upload_view),
+                }],
+                textureCount: 1,
+                samplers: &[SampEntry {
+                    slot: 1,
+                    sampler: Some(&sampler),
+                }],
+                samplerCount: 1,
+                ..BindGroupDesc::default()
+            })
+            .expect("RT bind group");
+
+        const SIZE: usize = 4;
+        let (targets, views, can_readback_shared) = make_rgba8_targets(&context, 4, SIZE);
+
+        let upload_solid = |tex: &TextureMetal, color: [u8; 4]| {
+            let pixels: Vec<u8> = color.into_iter().cycle().take(2 * 2 * 4).collect();
+            tex.upload(&TextureDataDesc {
+                data: Some(&pixels),
+                dataSize: pixels.len() as u32,
+                bytesPerRow: 2 * 4,
+                rowsPerImage: 2,
+                mipLevel: 0,
+                layer: 0,
+                x: 0,
+                y: 0,
+                z: 0,
+                width: 2,
+                height: 2,
+                depth: 1,
+            })
+        };
+
+        let red = [230_u8, 25, 30, 255];
+        let green = [25_u8, 220, 45, 255];
+        let blue = [35_u8, 60, 235, 255];
+        let cyan = [20_u8, 215, 230, 255];
+
+        let cb = queue.commandBuffer().expect("single shared CB");
+        let tex_metal = mutable_tex
+            .downcast_ref::<TextureMetal>()
+            .expect("TextureMetal");
+
+        // Slice 1: upload RED (unused on cb -> replaceRegion) and sample into targets[0].
+        assert!(context.begin_frame_with_external_command_buffer(
+            &FrameDescriptor::new(0, 1),
+            cb.clone(),
+        ));
+        upload_solid(tex_metal, red).expect("slice 1 upload");
+        draw_fullscreen_pass(&mut context, &views[0], &pipeline, &bind_group, SIZE);
+        assert!(context.suspend_external_command_buffer());
+
+        // Slice 2: upload GREEN to the SAME texture (already bound on uncommitted cb ->
+        // must encode blit on cb rather than racing Slice 1!) and sample into targets[1].
+        assert!(context.begin_frame_with_external_command_buffer(
+            &FrameDescriptor::new(0, 1),
+            cb.clone(),
+        ));
+        upload_solid(tex_metal, green).expect("slice 2 intra-CB blit upload");
+        draw_fullscreen_pass(&mut context, &views[1], &pipeline, &bind_group, SIZE);
+        assert!(context.suspend_external_command_buffer());
+
+        // Slice 3: upload BLUE to the SAME texture again and sample into targets[2].
+        assert!(context.begin_frame_with_external_command_buffer(
+            &FrameDescriptor::new(0, 1),
+            cb.clone(),
+        ));
+        upload_solid(tex_metal, blue).expect("slice 3 intra-CB blit upload");
+        draw_fullscreen_pass(&mut context, &views[2], &pipeline, &bind_group, SIZE);
+
+        // Verify uploading to an in-use texture while a render pass is actively
+        // open fails closed instead of corrupting memory or hitting Metal validation.
+        let mut active_pass = context
+            .beginRenderPass(
+                &RenderPassDesc {
+                    colorAttachments: [
+                        ColorAttachment {
+                            view: Some(&views[3]),
+                            loadOp: LoadOp::clear,
+                            storeOp: StoreOp::store,
+                            clearColor: ClearColor::default(),
+                            ..ColorAttachment::default()
+                        },
+                        ColorAttachment::default(),
+                        ColorAttachment::default(),
+                        ColorAttachment::default(),
+                    ],
+                    ..RenderPassDesc::default()
+                },
+                None,
+            )
+            .expect("active pass");
+        assert!(
+            upload_solid(tex_metal, red).is_err(),
+            "uploading to a texture bound on the active CB while a render pass is open must fail closed"
+        );
+        active_pass.finish();
+        assert!(context.suspend_external_command_buffer());
+
+        // Slice 4: clear uploadable RT to YELLOW, finish pass, upload CYAN (must
+        // serialize via blit AFTER the YELLOW clear), then sample into targets[3].
+        assert!(context.begin_frame_with_external_command_buffer(
+            &FrameDescriptor::new(0, 1),
+            cb.clone(),
+        ));
+        let mut clear_pass = context
+            .beginRenderPass(
+                &RenderPassDesc {
+                    colorAttachments: [
+                        ColorAttachment {
+                            view: Some(&rt_view),
+                            loadOp: LoadOp::clear,
+                            storeOp: StoreOp::store,
+                            clearColor: ClearColor {
+                                r: 1.0,
+                                g: 1.0,
+                                b: 0.0,
+                                a: 1.0,
+                            },
+                            ..ColorAttachment::default()
+                        },
+                        ColorAttachment::default(),
+                        ColorAttachment::default(),
+                        ColorAttachment::default(),
+                    ],
+                    ..RenderPassDesc::default()
+                },
+                None,
+            )
+            .expect("clear RT pass");
+        clear_pass.finish();
+        let rt_tex = rt_upload_view
+            .downcast_ref::<TextureViewMetal>()
+            .and_then(TextureViewMetal::baseTexture)
+            .expect("RT base texture");
+        upload_solid(rt_tex, cyan).expect("slice 4 intra-CB blit upload after clear");
+        draw_fullscreen_pass(&mut context, &views[3], &pipeline, &rt_bind_group, SIZE);
+        assert!(context.suspend_external_command_buffer());
+
+        assert_eq!(context.currentSerial(), 1);
+        assert_eq!(context.slot_wait_count(), 0);
+        let submission = context
+            .end_frame_external()
+            .expect("single submission for 4-slice upload hazard test");
+        cb.commit();
+        context.notify_external_command_buffers_committed();
+        assert_eq!(submission.wait(), Ok(()));
+        context.waitForGPU();
+
+        if can_readback_shared {
+            assert_shared_pixel(&targets[0], SIZE, red, 0);
+            assert_shared_pixel(&targets[1], SIZE, green, 1);
+            assert_shared_pixel(&targets[2], SIZE, blue, 2);
+            assert_shared_pixel(&targets[3], SIZE, cyan, 3);
+        }
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    #[allow(clippy::expect_used)]
+    #[test]
+    fn suspended_external_cb_handles_idempotency_wait_for_gpu_and_drop() {
+        let Some(mut context) = live_context() else {
+            return;
+        };
+        let queue = context
+            .m_mtlQueue
+            .as_ref()
+            .expect("live Metal queue")
+            .clone();
+        let cb = queue.commandBuffer().expect("external CB");
+        assert!(context.begin_frame_with_external_command_buffer(
+            &FrameDescriptor::new(4, 4),
+            cb.clone(),
+        ));
+        assert!(context.suspend_external_command_buffer());
+        assert!(
+            !context.suspend_external_command_buffer(),
+            "suspending an already-suspended external CB must be a safe no-op"
+        );
+        assert!(context.is_external_command_buffer_matching(&cb));
+        context.waitForGPU();
+        assert_eq!(
+            cb.status(),
+            MTLCommandBufferStatus::NotEnqueued,
+            "waitForGPU must never commit a suspended external CB"
+        );
+        // Dropping the context while suspended must clear state without deadlocking.
+        drop(context);
     }
 }

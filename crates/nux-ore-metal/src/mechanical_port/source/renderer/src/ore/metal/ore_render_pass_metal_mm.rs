@@ -574,6 +574,7 @@ impl RenderPassMetalState {
             encoder.endEncoding();
             // m_mtlEncoder = nil;
         }
+        *self.m_activePassGuard = None;
         self.base.releaseBoundResources();
         // m_currentPipeline.reset();
         *self.m_currentPipeline = None;
