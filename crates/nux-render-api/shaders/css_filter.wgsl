@@ -21,9 +21,11 @@ struct FilterParams {
     // z  = pair_count (number of symmetric bilinear tap pairs 0..=5),
     // w  = apply_color_matrix (> 0.5 applies 5x4 color matrix to output).
     pass_info: vec4<f32>,
-    // Center weight `w0` + symmetric pair weights `w1..w3`.
+    // Center weight `w0` + symmetric pair weights `w1..w3`
+    // (for `fs_drop_shadow`: shadow source `src_tex` active `uv_rect`).
     tap_weights_a: vec4<f32>,
-    // Symmetric pair weights `w4..w5` + unused `zw`.
+    // Symmetric pair weights `w4..w5` + unused `zw`
+    // (for `fs_drop_shadow`: shadow source `src_tex` active `uv_bounds`).
     tap_weights_b: vec4<f32>,
     // Symmetric bilinear tap offsets `o1..o4` (in texel units along `pass_info.xy`).
     tap_offsets_a: vec4<f32>,
@@ -37,7 +39,7 @@ struct FilterParams {
     cm_offset: vec4<f32>,
     // Drop-shadow straight RGBA tint color (rgb in 0..1, a in 0..1).
     shadow_color: vec4<f32>,
-    // Drop-shadow UV shift `(dx_uv, dy_uv)` + unused `zw`.
+    // Drop-shadow active-logical UV shift `(dx_px / active_w, dy_px / active_h)` + unused `zw`.
     shadow_params: vec4<f32>,
 };
 
@@ -144,17 +146,22 @@ fn fs_color_matrix(in: VertOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_drop_shadow(in: VertOut) -> @location(0) vec4<f32> {
     let base_uv = u.uv_rect.xy + in.uv * u.uv_rect.zw;
-    let sh_uv = base_uv - u.shadow_params.xy;
+    let sharp = textureSample(aux_tex, aux_sampler, clamp_uv(base_uv));
 
-    let sh_inside = sh_uv.x >= 0.0
-        && sh_uv.x <= 1.0
-        && sh_uv.y >= 0.0
-        && sh_uv.y <= 1.0;
-    let sh_sample = textureSample(src_tex, src_sampler, clamp_uv(sh_uv));
+    // Shadow source (`src_tex`) may have independent bucketed capacity dimensions
+    // from sharp source (`aux_tex`), so its active UV rect and clamp bounds are
+    // supplied in `u.tap_weights_a` / `u.tap_weights_b`, while `u.shadow_params.xy`
+    // is the shift in normalized active-region coordinates (`dx_px / active_w`).
+    let sh_logical_uv = in.uv - u.shadow_params.xy;
+    let sh_inside = sh_logical_uv.x >= 0.0
+        && sh_logical_uv.x <= 1.0
+        && sh_logical_uv.y >= 0.0
+        && sh_logical_uv.y <= 1.0;
+    let sh_uv = u.tap_weights_a.xy + sh_logical_uv * u.tap_weights_a.zw;
+    let sh_clamped = clamp(sh_uv, u.tap_weights_b.xy, u.tap_weights_b.zw);
+    let sh_sample = textureSample(src_tex, src_sampler, sh_clamped);
     let shadow_a = select(0.0, sh_sample.a, sh_inside) * u.shadow_color.a;
     let shadow = vec4<f32>(u.shadow_color.rgb * shadow_a, shadow_a);
-
-    let sharp = textureSample(aux_tex, aux_sampler, clamp_uv(base_uv));
 
     let composed = sharp + shadow * (1.0 - sharp.a);
     if (u.pass_info.w > 0.5) {

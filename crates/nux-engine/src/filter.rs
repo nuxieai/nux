@@ -8,7 +8,8 @@ use crate::compact_map::CompactU64U32Map;
 
 use nux_render_api::{
     BackdropFilterSpec, ColorInt, ColorMatrix5x4, CssFilterSpec, DropShadowSpec, Factory,
-    FilterGpuCache, FilterSurfaceState, MAX_FILTER_BLUR_RADIUS_PT, RenderCanvasHandle,
+    FilterGpuCache, FilterPassOutput, FilterSurfaceState, MAX_FILTER_BLUR_RADIUS_PT,
+    RenderCanvasHandle,
 };
 
 use crate::flight::FlightTable;
@@ -634,18 +635,21 @@ impl FilterTable {
         }
     }
 
-    /// Executes the ORE element `filter:` pass for `id` reading from `source_canvas`.
-    /// Returns `Some(filtered_canvas)` when ORE executed cleanly, or `None` on
-    /// headless/recording factories or graceful failure fallback.
+    /// Executes the ORE element `filter:` pass for `id` reading from `source_canvas`
+    /// (restricted to `source_active_size` when `source_canvas` is backed by a larger
+    /// pooled capacity canvas). Returns `Some(FilterPassOutput)` when ORE executed
+    /// cleanly, or `None` on headless/recording factories or graceful failure fallback.
+    #[allow(clippy::too_many_arguments)]
     pub fn execute_element_filter(
         &mut self,
         id: FilterId,
         source_canvas: &RenderCanvasHandle,
+        source_active_size: Option<(u32, u32)>,
         capture_scale_x: f32,
         capture_scale_y: f32,
         flight_blur_override: Option<f32>,
         factory: &mut dyn Factory,
-    ) -> Option<RenderCanvasHandle> {
+    ) -> Option<FilterPassOutput> {
         let sx = if capture_scale_x.is_finite() && capture_scale_x > 0.0 {
             capture_scale_x
         } else {
@@ -658,15 +662,15 @@ impl FilterTable {
         };
         let entry = self.entries.get_mut(id.as_usize()).filter(|e| e.alive)?;
         let spec = entry.build_element_spec(sx, sy, flight_blur_override)?;
-        match self.gpu_cache.execute_element_filter(
-            factory,
-            &mut entry.element_surface,
-            source_canvas,
-            &spec,
-        ) {
-            Ok(canvas) => canvas,
-            Err(_) => None,
-        }
+        self.gpu_cache
+            .execute_element_filter(
+                factory,
+                &mut entry.element_surface,
+                source_canvas,
+                source_active_size,
+                &spec,
+            )
+            .unwrap_or_default()
     }
 
     /// Executes the ORE `backdrop-filter:` pass for `id` reading `roi_uv` from `scene_canvas`.
@@ -683,7 +687,7 @@ impl FilterTable {
         min_decimation_k: u32,
         flight_blur_override: Option<f32>,
         factory: &mut dyn Factory,
-    ) -> Option<RenderCanvasHandle> {
+    ) -> Option<FilterPassOutput> {
         if self.reduce_transparency {
             return None;
         }
@@ -702,17 +706,16 @@ impl FilterTable {
         let entry = self.entries.get_mut(id.as_usize()).filter(|e| e.alive)?;
         let spec =
             entry.build_backdrop_spec(scale, roi_uv, effective_min_k, flight_blur_override)?;
-        match self.gpu_cache.execute_backdrop_filter(
-            factory,
-            &mut entry.backdrop_surface,
-            scene_canvas,
-            out_w,
-            out_h,
-            &spec,
-        ) {
-            Ok(canvas) => canvas,
-            Err(_) => None,
-        }
+        self.gpu_cache
+            .execute_backdrop_filter(
+                factory,
+                &mut entry.backdrop_surface,
+                scene_canvas,
+                out_w,
+                out_h,
+                &spec,
+            )
+            .unwrap_or_default()
     }
 
     /// Releases retained GPU filter surfaces for sleeping or collapsed `BoxFilter` nodes

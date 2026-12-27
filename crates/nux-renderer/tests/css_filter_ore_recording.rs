@@ -159,7 +159,7 @@ fn css_filter_runner_records_all_passes_cleanly_across_all_four_backends() {
             min_decimation_k: 0,
         };
         let out = cache
-            .execute_element_filter(&mut factory, &mut state, &source_canvas, &blur_spec)
+            .execute_element_filter(&mut factory, &mut state, &source_canvas, None, &blur_spec)
             .unwrap_or_else(|e| panic!("target {target:?} blur failed: {e}"));
         assert!(out.is_some(), "target {target:?} blur returned None");
         assert!(
@@ -179,7 +179,7 @@ fn css_filter_runner_records_all_passes_cleanly_across_all_four_backends() {
             min_decimation_k: 0,
         };
         let out = cache
-            .execute_element_filter(&mut factory, &mut state, &source_canvas, &cm_spec)
+            .execute_element_filter(&mut factory, &mut state, &source_canvas, None, &cm_spec)
             .unwrap_or_else(|e| panic!("target {target:?} color_matrix failed: {e}"));
         assert!(
             out.is_some(),
@@ -204,7 +204,7 @@ fn css_filter_runner_records_all_passes_cleanly_across_all_four_backends() {
             min_decimation_k: 0,
         };
         let out = cache
-            .execute_element_filter(&mut factory, &mut state, &source_canvas, &ds_spec)
+            .execute_element_filter(&mut factory, &mut state, &source_canvas, None, &ds_spec)
             .unwrap_or_else(|e| panic!("target {target:?} drop_shadow failed: {e}"));
         assert!(out.is_some(), "target {target:?} drop_shadow returned None");
         assert!(
@@ -227,7 +227,13 @@ fn css_filter_runner_records_all_passes_cleanly_across_all_four_backends() {
             min_decimation_k: 0,
         };
         let out = cache
-            .execute_element_filter(&mut factory, &mut state, &source_canvas, &combined_spec)
+            .execute_element_filter(
+                &mut factory,
+                &mut state,
+                &source_canvas,
+                None,
+                &combined_spec,
+            )
             .unwrap_or_else(|e| panic!("target {target:?} combined failed: {e}"));
         assert!(out.is_some(), "target {target:?} combined returned None");
         assert!(
@@ -2718,4 +2724,246 @@ fn hoist_and_defer_handle_nested_ore_passes_pending_prefix_retained_paints_and_r
             "all 200 independent siblings must commute into segment 0, and the dependent 201st producer must stay at segment 201"
         );
     }
+}
+
+#[test]
+fn bucketed_filter_runner_eliminates_per_frame_texture_thrash_and_reclaims_unused_scratch() {
+    use nux_ore_metal::cmd::command_stream::WirePod;
+    use nux_ore_metal::ore_cmd::ore_commands::{CommandType, ore_payload_size_of};
+    use nux_renderer::deferred::cmd::deferred_replayer::take_frame;
+    use std::cell::Cell;
+
+    struct CountingFactory {
+        session: DeferredSession,
+        host: DeferredCanvasHostHandle,
+        canvas_allocs: Rc<Cell<usize>>,
+    }
+    impl Factory for CountingFactory {
+        fn ore(&mut self) -> Option<OreContextHandle> {
+            self.session.ore()
+        }
+        fn make_render_canvas(
+            &mut self,
+            width: u32,
+            height: u32,
+        ) -> Result<Box<dyn RenderCanvas>, RenderCanvasError> {
+            self.canvas_allocs.set(self.canvas_allocs.get() + 1);
+            let img: Rc<dyn RenderImage> =
+                Rc::from(NullFactory::new().decode_image(&[]).expect("null image"));
+            Ok(Box::new(DummyCanvas(width, height, img)))
+        }
+        fn canvas_content_host(&mut self) -> Option<DeferredCanvasHostHandle> {
+            Some(Rc::clone(&self.host))
+        }
+        fn make_render_buffer(
+            &mut self,
+            ty: nux_render_api::RenderBufferType,
+            flags: nux_render_api::RenderBufferFlags,
+            size: usize,
+        ) -> Box<dyn nux_render_api::RenderBuffer> {
+            self.session.make_render_buffer(ty, flags, size)
+        }
+        fn make_linear_gradient(
+            &mut self,
+            sx: f32,
+            sy: f32,
+            ex: f32,
+            ey: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn nux_render_api::RenderShader> {
+            self.session
+                .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+        }
+        fn make_radial_gradient(
+            &mut self,
+            cx: f32,
+            cy: f32,
+            r: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn nux_render_api::RenderShader> {
+            self.session.make_radial_gradient(cx, cy, r, colors, stops)
+        }
+        fn make_render_path(
+            &mut self,
+            raw: nux_render_api::RawPath,
+            rule: nux_render_api::FillRule,
+        ) -> Box<dyn nux_render_api::RenderPath> {
+            self.session.make_render_path(raw, rule)
+        }
+        fn make_empty_render_path(&mut self) -> Box<dyn nux_render_api::RenderPath> {
+            self.session.make_empty_render_path()
+        }
+        fn make_render_paint(&mut self) -> Box<dyn nux_render_api::RenderPaint> {
+            self.session.make_render_paint()
+        }
+        fn decode_image(
+            &mut self,
+            data: &[u8],
+        ) -> Result<Box<dyn RenderImage>, nux_render_api::ImageDecodeError> {
+            self.session.decode_image(data)
+        }
+    }
+
+    let count_ore_ops = |session: &mut DeferredSession| -> (usize, usize, usize) {
+        let frame = take_frame(session);
+        let bytes = &frame.ore_commands;
+        let mut make_tex = 0usize;
+        let mut set_vp = 0usize;
+        let mut set_scissor = 0usize;
+        let mut off = 0usize;
+        while off + 4 <= bytes.len() {
+            let cmd = CommandType::decode(&bytes[off..off + 4]);
+            off += 4 + ore_payload_size_of(cmd);
+            match cmd {
+                CommandType::makeTexture => make_tex += 1,
+                CommandType::setViewport => set_vp += 1,
+                CommandType::setScissorRect => set_scissor += 1,
+                _ => {}
+            }
+        }
+        (make_tex, set_vp, set_scissor)
+    };
+
+    let caps = ReplayCaps {
+        features: Features::default(),
+        featuresKnown: true,
+        shaderTarget: ShaderTarget::msl,
+        canvasTargetFormat: TextureFormat::rgba8unorm,
+    };
+    let host: DeferredCanvasHostHandle = Rc::new(RefCell::new(DummyHost));
+    let canvas_allocs = Rc::new(Cell::new(0usize));
+    let mut factory = CountingFactory {
+        session: DeferredSession::with_caps(caps),
+        host: Rc::clone(&host),
+        canvas_allocs: Rc::clone(&canvas_allocs),
+    };
+    let mut cache = FilterGpuCache::new();
+    let mut elem_state = FilterSurfaceState::default();
+
+    // 1. Element filter `blur(2px @3x = 6px, k=1)` growing +1px/frame across 30 frames
+    //    (`1230..1260 x 855`, matching `rubber-stamp-passport` `Covers` closing transition),
+    //    fed from a bucketed 1344x960 capture canvas!
+    let bucketed_source = host
+        .borrow_mut()
+        .make_content_canvas(1344, 960)
+        .expect("bucketed source canvas");
+    let blur_spec = CssFilterSpec {
+        blur_px: 6.0,
+        color_matrix: ColorMatrix5x4::IDENTITY,
+        drop_shadow: None,
+        min_decimation_k: 0,
+    };
+    let mut total_ore_tex_allocs = 0usize;
+    let mut total_vp = 0usize;
+    let mut total_scissor = 0usize;
+    for step in 0..30u32 {
+        let active_w = 1230 + step;
+        let out = cache
+            .execute_element_filter(
+                &mut factory,
+                &mut elem_state,
+                &bucketed_source,
+                Some((active_w, 855)),
+                &blur_spec,
+            )
+            .expect("element blur step")
+            .expect("element blur output");
+        assert_eq!((out.active_width, out.active_height), (active_w, 855));
+        assert_eq!(elem_state.output_active_dimensions(), Some((active_w, 855)));
+        let (mt, vp, sc) = count_ore_ops(&mut factory.session);
+        total_ore_tex_allocs += mt;
+        total_vp += vp;
+        total_scissor += sc;
+    }
+    assert!(
+        canvas_allocs.get() <= 2,
+        "expected <= 2 element output canvas allocations across 30 +1px resize frames, got {}",
+        canvas_allocs.get()
+    );
+    assert!(
+        total_ore_tex_allocs <= 4,
+        "expected <= 4 ORE blur scratch texture allocations (2 initial + 2 bucketed growth), got {total_ore_tex_allocs}"
+    );
+    assert!(
+        total_vp > 0 && total_vp == total_scissor,
+        "every sub-viewport filter pass must pair setViewport ({total_vp}) with setScissorRect ({total_scissor})"
+    );
+    // Switching to color-matrix-only reclaims unused blur scratch textures cleanly.
+    let bytes_with_blur = elem_state.retained_bytes();
+    let cm_only = CssFilterSpec {
+        blur_px: 0.0,
+        color_matrix: ColorMatrix5x4::saturate(0.9),
+        drop_shadow: None,
+        min_decimation_k: 0,
+    };
+    let _ = cache
+        .execute_element_filter(
+            &mut factory,
+            &mut elem_state,
+            &bucketed_source,
+            Some((1259, 855)),
+            &cm_only,
+        )
+        .expect("cm-only pass");
+    assert!(
+        elem_state.retained_bytes() < bytes_with_blur,
+        "switching from blur to color-matrix-only must reclaim unused downsample/ping scratch textures"
+    );
+
+    // 2. Backdrop filter `blur(16px @3x = 48px, k=4)` oscillating across 35 frames
+    //    (`(376,240) <-> (336,205) -> (408,266)`, matching `woolgathering` sheet animation).
+    canvas_allocs.set(0);
+    let _ = count_ore_ops(&mut factory.session);
+    let scene_canvas = host
+        .borrow_mut()
+        .make_content_canvas(1320, 2868)
+        .expect("scene canvas");
+    let mut backdrop_state = FilterSurfaceState::default();
+    let mut bd_ore_tex_allocs = 0usize;
+    let sizes = [
+        (376u32, 240u32),
+        (360, 224),
+        (336, 205),
+        (352, 220),
+        (384, 248),
+        (408, 266),
+        (392, 252),
+    ];
+    for frame in 0..35usize {
+        let (ow, oh) = sizes[frame % sizes.len()];
+        let spec = BackdropFilterSpec {
+            blur_px: 48.0,
+            color_matrix: ColorMatrix5x4::saturate(1.6),
+            roi_uv: [0.1, 0.2, ow as f32 / 1320.0, oh as f32 / 2868.0],
+            min_decimation_k: 0,
+        };
+        let out = cache
+            .execute_backdrop_filter(
+                &mut factory,
+                &mut backdrop_state,
+                &scene_canvas,
+                ow,
+                oh,
+                &spec,
+            )
+            .expect("backdrop step")
+            .expect("backdrop output");
+        assert_eq!(
+            (out.active_width, out.active_height),
+            ((ow >> 4).max(1), (oh >> 4).max(1))
+        );
+        let (mt, _, _) = count_ore_ops(&mut factory.session);
+        bd_ore_tex_allocs += mt;
+    }
+    assert!(
+        canvas_allocs.get() <= 2,
+        "expected <= 2 backdrop output canvas allocations across 35 oscillating frames, got {}",
+        canvas_allocs.get()
+    );
+    assert!(
+        bd_ore_tex_allocs <= 10,
+        "expected <= 10 ORE mip-pyramid allocations (5 initial + 5 bucketed growth), got {bd_ore_tex_allocs}"
+    );
 }

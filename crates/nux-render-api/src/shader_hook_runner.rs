@@ -1927,7 +1927,7 @@ fn upsert_cached_group1(
 }
 
 #[inline]
-fn align_up_u32(value: u32, align: u32) -> u32 {
+pub(crate) fn align_up_u32(value: u32, align: u32) -> u32 {
     if align <= 1 {
         return value;
     }
@@ -1936,6 +1936,154 @@ fn align_up_u32(value: u32, align: u32) -> u32 {
         value
     } else {
         value.saturating_add(align.saturating_sub(rem))
+    }
+}
+
+/// Capacity-reuse and shrink-back policy shared by retained shader targets and
+/// CSS `FilterRunner` output/scratch targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CapacityReusePolicy {
+    /// Minimum requested width and height to enable bucketed capacity reuse.
+    pub(crate) min_dim: u32,
+    /// Consecutive steady frames before shrinking a dramatically oversized target
+    /// (`backing_bytes > 2 * req_bytes` and excess `>= fast_shrink_min_excess_bytes`).
+    pub(crate) fast_shrink_frames: u16,
+    /// Consecutive steady frames before shrinking any oversized target back to exact size.
+    pub(crate) settle_shrink_frames: u16,
+    /// Minimum excess backing bytes required to trigger `fast_shrink_frames`.
+    pub(crate) fast_shrink_min_excess_bytes: u64,
+}
+
+impl CapacityReusePolicy {
+    pub(crate) const SHADER_HOOK: Self = Self {
+        min_dim: 64,
+        fast_shrink_frames: 4,
+        settle_shrink_frames: 4,
+        fast_shrink_min_excess_bytes: 0,
+    };
+
+    pub(crate) const FILTER_TARGET: Self = Self {
+        min_dim: 1,
+        fast_shrink_frames: 4,
+        settle_shrink_frames: 30,
+        fast_shrink_min_excess_bytes: 256 * 1024,
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BucketedTargetDecision {
+    Reuse { new_shrink_streak: u16 },
+    Allocate { backing_w: u32, backing_h: u32 },
+}
+
+/// Decides whether an existing retained GPU target can be reused via sub-viewport
+/// rendering or should allocate a new exact/bucketed backing texture.
+///
+/// `prev` is `Some((backing_w, backing_h, active_w, active_h, shrink_streak))`.
+pub(crate) fn plan_bucketed_target(
+    prev: Option<(u32, u32, u32, u32, u16)>,
+    width: u32,
+    height: u32,
+    max_dim: u32,
+    max_bytes: u64,
+    policy: Option<CapacityReusePolicy>,
+) -> BucketedTargetDecision {
+    let req_w = width.max(1);
+    let req_h = height.max(1);
+    let active_policy = policy.filter(|p| req_w >= p.min_dim && req_h >= p.min_dim);
+
+    if let Some((bw, bh, aw, ah, streak)) = prev {
+        let exact_match = bw == req_w && bh == req_h;
+        if exact_match {
+            return BucketedTargetDecision::Reuse {
+                new_shrink_streak: 0,
+            };
+        }
+        if let Some(p) = active_policy
+            && bw >= req_w
+            && bh >= req_h
+        {
+            if aw == req_w && ah == req_h {
+                let next_streak = streak.saturating_add(1);
+                let backing_bytes = u64::from(bw).saturating_mul(u64::from(bh)).saturating_mul(4);
+                let req_bytes = u64::from(req_w)
+                    .saturating_mul(u64::from(req_h))
+                    .saturating_mul(4);
+                let excess_bytes = backing_bytes.saturating_sub(req_bytes);
+                let fast_shrink = backing_bytes > req_bytes.saturating_mul(2)
+                    && excess_bytes >= p.fast_shrink_min_excess_bytes;
+                let threshold = if fast_shrink {
+                    p.fast_shrink_frames
+                } else {
+                    p.settle_shrink_frames
+                };
+                if next_streak >= threshold {
+                    return BucketedTargetDecision::Allocate {
+                        backing_w: req_w,
+                        backing_h: req_h,
+                    };
+                }
+                return BucketedTargetDecision::Reuse {
+                    new_shrink_streak: next_streak,
+                };
+            }
+            return BucketedTargetDecision::Reuse {
+                new_shrink_streak: 0,
+            };
+        }
+    }
+
+    let (backing_w, backing_h) = if let (Some((prev_w, prev_h, _, _, _)), Some(_)) =
+        (prev, active_policy)
+        && (req_w > prev_w || req_h > prev_h)
+    {
+        let cap_dim = max_dim.max(1);
+        let grow_axis = |req: u32, old: u32| -> u32 {
+            if req >= old {
+                // Grow both the overflowing axis and any flush axis (`req == old`) so
+                // 2D scale/aspect animations whose axes cross integer pixel steps on
+                // consecutive frames only reallocate once instead of twice.
+                let delta = req.saturating_sub(old);
+                let target = if req < 64 {
+                    align_up_u32(req.saturating_add(16), 16)
+                } else if delta <= 128 {
+                    align_up_u32(req.saturating_add(64), 64)
+                } else {
+                    // Keep 2D large-step growth under the 2x fast-shrink area threshold
+                    // (1.25 * 1.25 = 1.5625x) so newly grown targets do not immediately
+                    // bounce back to exact size 4 frames later.
+                    let grown = req.saturating_mul(5) / 4;
+                    align_up_u32(grown.max(req.saturating_add(128)), 64)
+                };
+                target.clamp(req, cap_dim.max(req))
+            } else if old > req.saturating_mul(2) && old.saturating_sub(req) > 128 {
+                let target = if req < 64 {
+                    align_up_u32(req.saturating_add(16), 16)
+                } else {
+                    align_up_u32(req.saturating_add(64), 64)
+                };
+                target.clamp(req, old)
+            } else {
+                old
+            }
+        };
+        let cw = grow_axis(req_w, prev_w);
+        let ch = grow_axis(req_h, prev_h);
+        let bytes = u64::from(cw)
+            .saturating_mul(u64::from(ch))
+            .saturating_mul(4);
+        if bytes <= max_bytes {
+            (cw, ch)
+        } else {
+            (req_w, req_h)
+        }
+    } else {
+        (req_w, req_h)
+    };
+
+    BucketedTargetDecision::Allocate {
+        backing_w,
+        backing_h,
     }
 }
 
@@ -1948,20 +2096,11 @@ pub(crate) fn ensure_retained_target(
     width: u32,
     height: u32,
 ) -> Result<bool, String> {
-    ensure_retained_target_with_capacity(factory, ore, slot, width, height, false)
+    ensure_retained_target_with_policy(factory, ore, slot, width, height, None)
 }
 
-/// Ensures `slot` holds a render canvas target covering `(width, height)`.
-///
-/// When `allow_capacity_reuse` is `true` and `(width, height) >= (64, 64)`:
-/// - Initial allocation uses exact `(width, height)` so static shaders pay zero padding.
-/// - Subsequent frames reuse the existing backing canvas whenever `backing >= requested`,
-///   avoiding per-frame GPU texture destruction/reallocation during shrinking or oscillating
-///   size animations, and shrink ANY settled oversized backing back to exact `(width, height)`
-///   after 4 consecutive frames at a steady size.
-/// - When an axis actively grows beyond the current backing capacity, allocates 1.5x growth
-///   bucketed to 128px multiples (bounded by host `max_canvas_dim()` and
-///   `MAX_SHADER_AGGREGATE_TARGET_BYTES`), reducing 60-90 animation-frame reallocations to 1.
+/// Ensures `slot` holds a render canvas target covering `(width, height)` using
+/// `CapacityReusePolicy::SHADER_HOOK` when `allow_capacity_reuse` is `true`.
 fn ensure_retained_target_with_capacity(
     factory: &mut dyn Factory,
     ore: &OreContextHandle,
@@ -1970,85 +2109,96 @@ fn ensure_retained_target_with_capacity(
     height: u32,
     allow_capacity_reuse: bool,
 ) -> Result<bool, String> {
-    let use_capacity = allow_capacity_reuse && width >= 64 && height >= 64;
-    if let Some(t) = slot.as_mut() {
-        let exact_match = t.width == width && t.height == height;
-        let fits_capacity = use_capacity && t.width >= width && t.height >= height;
-        if exact_match || fits_capacity {
-            let mut should_shrink = false;
-            if fits_capacity && !exact_match {
-                let steady_size = t.active_width == width && t.active_height == height;
-                if steady_size {
-                    t.shrink_streak = t.shrink_streak.saturating_add(1);
-                    if t.shrink_streak >= 4 {
-                        should_shrink = true;
-                    }
-                } else {
-                    t.shrink_streak = 0;
-                }
-            } else {
-                t.shrink_streak = 0;
-            }
-            if !should_shrink {
+    ensure_retained_target_with_policy(
+        factory,
+        ore,
+        slot,
+        width,
+        height,
+        allow_capacity_reuse.then_some(CapacityReusePolicy::SHADER_HOOK),
+    )
+}
+
+/// Ensures `slot` holds a render canvas target covering `(width, height)` under
+/// an optional [`CapacityReusePolicy`].
+///
+/// When `policy` is `Some` and `(width, height) >= (policy.min_dim, policy.min_dim)`:
+/// - Initial allocation uses exact `(width, height)` so static targets pay zero padding.
+/// - Subsequent frames reuse the existing backing canvas whenever `backing >= requested`,
+///   avoiding per-frame GPU texture destruction/reallocation during shrinking or oscillating
+///   size animations, and shrink settled oversized backings back to exact `(width, height)`.
+/// - When an axis actively grows beyond the current backing capacity, allocates bucketed
+///   headroom bounded by host `max_canvas_dim()` and `MAX_SHADER_AGGREGATE_TARGET_BYTES`.
+pub(crate) fn ensure_retained_target_with_policy(
+    factory: &mut dyn Factory,
+    ore: &OreContextHandle,
+    slot: &mut Option<RetainedTarget>,
+    width: u32,
+    height: u32,
+    policy: Option<CapacityReusePolicy>,
+) -> Result<bool, String> {
+    let max_dim = factory
+        .canvas_content_host()
+        .map_or(4096, |h| h.borrow().max_canvas_dim())
+        .max(1);
+    let prev = slot
+        .as_ref()
+        .map(|t| (t.width, t.height, t.active_width, t.active_height, t.shrink_streak));
+    match plan_bucketed_target(
+        prev,
+        width,
+        height,
+        max_dim,
+        MAX_SHADER_AGGREGATE_TARGET_BYTES,
+        policy,
+    ) {
+        BucketedTargetDecision::Reuse { new_shrink_streak } => {
+            if let Some(t) = slot.as_mut() {
                 t.active_width = width;
                 t.active_height = height;
+                t.shrink_streak = new_shrink_streak;
                 factory.ensure_canvas_backing(&t.canvas);
                 return Ok(false);
             }
         }
-    }
-
-    let (backing_w, backing_h) = if let Some(prev) = slot.as_ref()
-        && use_capacity
-        && (width > prev.width || height > prev.height)
-    {
-        let max_dim = factory
-            .canvas_content_host()
-            .map_or(4096, |h| h.borrow().max_canvas_dim())
-            .max(1);
-        let grow_axis = |req: u32, old: u32| -> u32 {
-            if req > old {
-                let grown = req.saturating_mul(3) / 2;
-                align_up_u32(grown.max(req.saturating_add(128)), 128).clamp(req, max_dim.max(req))
-            } else {
-                old
-            }
-        };
-        let cw = grow_axis(width, prev.width);
-        let ch = grow_axis(height, prev.height);
-        let bytes = u64::from(cw)
-            .saturating_mul(u64::from(ch))
-            .saturating_mul(4);
-        if bytes <= MAX_SHADER_AGGREGATE_TARGET_BYTES {
-            (cw, ch)
-        } else {
-            (width, height)
+        BucketedTargetDecision::Allocate {
+            backing_w,
+            backing_h,
+        } => {
+            let make_canvas = |f: &mut dyn Factory, cw: u32, ch: u32| {
+                if f.deferred_canvas_host().is_some() {
+                    f.make_deferred_render_canvas(cw, ch)
+                } else {
+                    f.make_render_canvas(cw, ch)
+                }
+            };
+            let (final_bw, final_bh, canvas) = match make_canvas(factory, backing_w, backing_h) {
+                Ok(c) => (backing_w, backing_h, c),
+                Err(_) if backing_w != width || backing_h != height => {
+                    let c = make_canvas(factory, width, height)
+                        .map_err(|e| format!("shader hook render canvas failed: {e}"))?;
+                    (width, height, c)
+                }
+                Err(e) => return Err(format!("shader hook render canvas failed: {e}")),
+            };
+            let canvas: RenderCanvasHandle = Rc::new(RefCell::new(canvas));
+            factory.ensure_canvas_backing(&canvas);
+            let info = canvas_texture_info(&canvas);
+            let view = unsafe { ore.borrow_mut().wrapCanvasTextureInfo(info) }
+                .ok_or_else(|| "shader hook render canvas could not be wrapped".to_owned())?;
+            *slot = Some(RetainedTarget {
+                canvas,
+                view,
+                width: final_bw,
+                height: final_bh,
+                active_width: width,
+                active_height: height,
+                shrink_streak: 0,
+            });
+            return Ok(true);
         }
-    } else {
-        (width, height)
-    };
-
-    let canvas = if factory.deferred_canvas_host().is_some() {
-        factory.make_deferred_render_canvas(backing_w, backing_h)
-    } else {
-        factory.make_render_canvas(backing_w, backing_h)
     }
-    .map_err(|e| format!("shader hook render canvas failed: {e}"))?;
-    let canvas: RenderCanvasHandle = Rc::new(RefCell::new(canvas));
-    factory.ensure_canvas_backing(&canvas);
-    let info = canvas_texture_info(&canvas);
-    let view = unsafe { ore.borrow_mut().wrapCanvasTextureInfo(info) }
-        .ok_or_else(|| "shader hook render canvas could not be wrapped".to_owned())?;
-    *slot = Some(RetainedTarget {
-        canvas,
-        view,
-        width: backing_w,
-        height: backing_h,
-        active_width: width,
-        active_height: height,
-        shrink_streak: 0,
-    });
-    Ok(true)
+    Err("retained target reuse missed existing slot".to_owned())
 }
 
 fn ensure_hook_depth_target(

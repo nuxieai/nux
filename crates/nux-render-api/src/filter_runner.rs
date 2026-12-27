@@ -37,8 +37,9 @@ use nux_ore_metal::types::{
 use crate::authored_ore_shader::{ExactGpuCanvasShaderOccurrence, profile_for_target};
 use crate::model3d_runner::decode_builtin_verified_artifact;
 use crate::shader_hook_runner::{
-    RetainedTarget, ensure_retained_target, ensure_ubo_pool, make_ore_bind_group,
-    make_render_target_texture_and_view, wrap_canvas_for_sampling,
+    BucketedTargetDecision, CapacityReusePolicy, RetainedTarget, ensure_retained_target_with_policy,
+    ensure_ubo_pool, make_ore_bind_group, make_render_target_texture_and_view, plan_bucketed_target,
+    wrap_canvas_for_sampling,
 };
 use crate::{
     ColorInt, Factory, GpuCanvasShaderArtifact, GpuCanvasShaderEntrySelection,
@@ -77,8 +78,8 @@ pub fn builtin_css_filter_rstb() -> &'static [u8] {
 
 /// SHA-256 of the full 4-backend `shaders/css_filter.rstb` binary.
 const BUILTIN_CSS_FILTER_FULL_SHA256: [u8; 32] = [
-    0x22, 0xce, 0xd7, 0xfe, 0x83, 0x75, 0xa3, 0x80, 0xb2, 0xaa, 0xe4, 0xb1, 0x50, 0x8b, 0xe9, 0x4a,
-    0x29, 0x4e, 0x90, 0x3c, 0x4d, 0x83, 0xbe, 0x90, 0xa0, 0x5b, 0x94, 0x6b, 0x60, 0x0b, 0xdc, 0x2d,
+    0x57, 0x06, 0xd5, 0x04, 0xbb, 0xd4, 0xf1, 0x1d, 0x9b, 0xf8, 0xc7, 0x82, 0x96, 0xf6, 0x38, 0xec,
+    0x47, 0x7d, 0xf8, 0x11, 0x12, 0x9d, 0x12, 0x10, 0x4f, 0x6f, 0x8a, 0xd7, 0x1e, 0xc8, 0xb7, 0xab,
 ];
 #[cfg(any(
     test,
@@ -95,8 +96,8 @@ const BUILTIN_CSS_FILTER_FULL_SHA256: [u8; 32] = [
     )
 ))]
 const BUILTIN_CSS_FILTER_WEB_SHA256: [u8; 32] = [
-    0xaa, 0xf9, 0x6f, 0x6f, 0xb6, 0x6f, 0xe6, 0x43, 0xd4, 0x55, 0x9f, 0xf4, 0xcf, 0xf8, 0xac, 0x4a,
-    0xb7, 0xee, 0x53, 0x98, 0xe3, 0x7a, 0xcc, 0x07, 0x1c, 0x8f, 0x91, 0x02, 0x83, 0x68, 0x96, 0x60,
+    0x35, 0x22, 0x27, 0xe2, 0x73, 0x80, 0x29, 0x1e, 0x45, 0xcb, 0x09, 0xc1, 0x98, 0x72, 0x0b, 0x2a,
+    0xf6, 0xab, 0xf6, 0xda, 0x2c, 0x58, 0xa0, 0x79, 0x87, 0xa1, 0x2e, 0x2b, 0x4e, 0xa5, 0x40, 0x0d,
 ];
 #[cfg(any(
     test,
@@ -108,8 +109,8 @@ const BUILTIN_CSS_FILTER_WEB_SHA256: [u8; 32] = [
     )
 ))]
 const BUILTIN_CSS_FILTER_WEB_WGSL_SHA256: [u8; 32] = [
-    0x06, 0x67, 0x4b, 0x2f, 0x73, 0x64, 0xab, 0xaa, 0xce, 0x3e, 0x2c, 0x06, 0xf4, 0x37, 0x93, 0x6e,
-    0x7c, 0xaf, 0x7c, 0x37, 0xbc, 0xc7, 0xa5, 0xc5, 0x7b, 0x1d, 0x16, 0xee, 0x08, 0xb4, 0xac, 0x2e,
+    0x84, 0x69, 0xb3, 0x6c, 0xcb, 0xe8, 0x57, 0x55, 0x1b, 0xad, 0x99, 0x8d, 0x6b, 0x9e, 0x65, 0x91,
+    0xc9, 0x14, 0x90, 0xca, 0xf0, 0x79, 0x23, 0x4b, 0xe3, 0x68, 0xc0, 0xcc, 0xe1, 0xe6, 0xef, 0x83,
 ];
 #[cfg(any(
     test,
@@ -121,16 +122,16 @@ const BUILTIN_CSS_FILTER_WEB_WGSL_SHA256: [u8; 32] = [
     )
 ))]
 const BUILTIN_CSS_FILTER_WEB_GLSL_SHA256: [u8; 32] = [
-    0x84, 0x0d, 0x20, 0xde, 0xdc, 0x6b, 0x52, 0xcf, 0xbe, 0x34, 0x5c, 0xdb, 0x35, 0xbc, 0x8b, 0xa5,
-    0x1b, 0x92, 0xbb, 0x5b, 0x82, 0xe1, 0xce, 0xb1, 0x62, 0x97, 0xb3, 0x9a, 0x99, 0x3c, 0xfc, 0x5a,
+    0x0e, 0x65, 0x5e, 0x61, 0xb0, 0x90, 0xd5, 0xa6, 0xdd, 0xff, 0x0b, 0x59, 0x2f, 0xc4, 0xa4, 0x44,
+    0x9b, 0xb1, 0x2e, 0x51, 0x7d, 0xc2, 0x5c, 0x24, 0x99, 0x24, 0xc8, 0x67, 0x89, 0xed, 0xa1, 0x63,
 ];
 const BUILTIN_CSS_FILTER_APPLE_METAL_SHA256: [u8; 32] = [
-    0x72, 0xfd, 0x34, 0x70, 0x18, 0xc7, 0x25, 0xc2, 0x4c, 0x90, 0xb2, 0x76, 0xbb, 0xbe, 0x82, 0xe3,
-    0x3c, 0x69, 0x3f, 0x89, 0xfd, 0xbd, 0x94, 0x2a, 0x26, 0x1f, 0xb8, 0x33, 0xd2, 0x5e, 0x87, 0xdd,
+    0x0d, 0x1d, 0x89, 0x71, 0x67, 0x9b, 0xd5, 0xbe, 0x02, 0x4f, 0x1f, 0x12, 0xd6, 0xa8, 0x6a, 0x8a,
+    0x1f, 0x26, 0xfb, 0xc2, 0x68, 0x15, 0xb8, 0x66, 0x38, 0x96, 0x21, 0x85, 0xae, 0xb8, 0x43, 0x1a,
 ];
 const BUILTIN_CSS_FILTER_ANDROID_VULKAN_SHA256: [u8; 32] = [
-    0x81, 0x22, 0x40, 0x8b, 0x5e, 0x02, 0x5b, 0xaa, 0x96, 0xa1, 0xb6, 0x9c, 0xab, 0x9a, 0x8c, 0x94,
-    0xc8, 0x3f, 0xc4, 0x49, 0x15, 0x0c, 0x25, 0xb0, 0x0b, 0xc1, 0xe8, 0x75, 0x0f, 0x54, 0x24, 0x82,
+    0xbd, 0x1e, 0x76, 0x18, 0x15, 0x54, 0xdf, 0x27, 0x1b, 0xfa, 0xb5, 0x5d, 0x6c, 0xb8, 0xe0, 0xe6,
+    0x17, 0x9a, 0xfc, 0x45, 0x33, 0x17, 0xcb, 0x5f, 0x14, 0x9e, 0x2c, 0x55, 0x19, 0xd0, 0x56, 0x56,
 ];
 
 /// SHA-256 of the exact `builtin_css_filter_rstb()` binary embedded for the
@@ -615,11 +616,27 @@ impl FilterUniformData {
     }
 }
 
+/// Output of a CSS `filter:` or `backdrop-filter:` ORE pass.
+///
+/// When bucketed capacity reuse is active, `canvas` may have backing dimensions
+/// larger than `(active_width, active_height)`. Callers MUST composite strictly
+/// the top-left `[0..active_width, 0..active_height]` sub-rectangle so spare
+/// capacity never stretches or bleeds.
+#[derive(Clone)]
+pub struct FilterPassOutput {
+    pub canvas: RenderCanvasHandle,
+    pub active_width: u32,
+    pub active_height: u32,
+}
+
 struct ScratchTex {
     _texture: AnyResourceHandle,
     view: AnyResourceHandle,
     width: u32,
     height: u32,
+    active_width: u32,
+    active_height: u32,
+    shrink_streak: u16,
 }
 
 /// Per-element retained output and intermediate scratch targets for CSS filters.
@@ -650,6 +667,18 @@ impl FilterSurfaceState {
             self.clear();
             self.ore_key = Some(key);
         }
+    }
+
+    /// Active rendered pixel dimensions inside `state.output`, if allocated.
+    pub fn output_active_dimensions(&self) -> Option<(u32, u32)> {
+        self.output
+            .as_ref()
+            .map(|out| (out.active_width, out.active_height))
+    }
+
+    /// Backing GPU texture dimensions of `state.output`, if allocated.
+    pub fn output_backing_dimensions(&self) -> Option<(u32, u32)> {
+        self.output.as_ref().map(|out| (out.width, out.height))
     }
 
     /// Approximate GPU target bytes currently retained by this filter surface.
@@ -726,24 +755,34 @@ impl FilterGpuCache {
     }
 
     /// Executes an element CSS `filter:` chain (`blur`, `drop-shadow`, and/or
-    /// `5x4` color matrix) reading from `source_canvas` and writing the filtered
-    /// output into `state.output`.
+    /// `5x4` color matrix) reading from `source_canvas` (optionally restricted to
+    /// its active top-left sub-rectangle `source_active_size` when `source_canvas`
+    /// comes from a bucketed pool capture) and writing the filtered output into
+    /// `state.output`.
     ///
-    /// Returns `Ok(Some(output_canvas))` on live ORE factories, or `Ok(None)`
+    /// Returns `Ok(Some(FilterPassOutput))` on live ORE factories, or `Ok(None)`
     /// cleanly on headless/recording factories (`factory.ore().is_none()`).
     pub fn execute_element_filter(
         &mut self,
         factory: &mut dyn Factory,
         state: &mut FilterSurfaceState,
         source_canvas: &RenderCanvasHandle,
+        source_active_size: Option<(u32, u32)>,
         spec: &CssFilterSpec,
-    ) -> Result<Option<RenderCanvasHandle>, String> {
+    ) -> Result<Option<FilterPassOutput>, String> {
         if !spec.is_active() {
             return Ok(None);
         }
-        let (src_w, src_h) = {
+        let (src_backing_w, src_backing_h) = {
             let c = source_canvas.borrow();
             (c.width(), c.height())
+        };
+        if src_backing_w == 0 || src_backing_h == 0 {
+            return Ok(None);
+        }
+        let (src_w, src_h) = match source_active_size {
+            Some((aw, ah)) => (aw.min(src_backing_w), ah.min(src_backing_h)),
+            None => (src_backing_w, src_backing_h),
         };
         if src_w == 0 || src_h == 0 {
             return Ok(None);
@@ -763,7 +802,18 @@ impl FilterGpuCache {
         }
         let ore_key = self.ensure_pipelines(&ore)?;
         state.ensure_ore_key(ore_key);
-        ensure_retained_target(factory, &ore, &mut state.output, src_w, src_h)?;
+        let max_dim = factory
+            .canvas_content_host()
+            .map_or(4096, |h| h.borrow().max_canvas_dim())
+            .max(1);
+        ensure_retained_target_with_policy(
+            factory,
+            &ore,
+            &mut state.output,
+            src_w,
+            src_h,
+            Some(CapacityReusePolicy::FILTER_TARGET),
+        )?;
 
         let Some(pipelines) = self.pipelines.as_ref() else {
             return Ok(None);
@@ -773,6 +823,7 @@ impl FilterGpuCache {
         };
         let out_view = out_target.view.clone();
         let out_canvas = out_target.canvas.clone();
+        let (out_bw, out_bh) = (out_target.width, out_target.height);
 
         let target_format = ore.borrow().canvasTargetFormat();
         let src_view = {
@@ -780,17 +831,24 @@ impl FilterGpuCache {
             wrap_canvas_for_sampling(&mut *ctx, source_canvas)
                 .ok_or_else(|| "css_filter failed to wrap source canvas".to_owned())?
         };
+        let (src_uv_rect, src_uv_bounds) =
+            subrect_uv_and_bounds(src_w, src_h, src_backing_w, src_backing_h);
 
         let mut ubo_cursor = 0usize;
         let has_blur = spec.blur_px.is_finite() && spec.blur_px > 0.01;
         let has_cm = !spec.color_matrix.is_identity();
         let shadow = spec.drop_shadow.filter(|s| s.is_active());
+        let mut max_downsample_k = 0usize;
+        let mut used_ping_a = false;
+        let mut used_ping_b = false;
+        let mut used_shadow_tmp = false;
 
         // Step 1: If drop-shadow is active, blur source alpha (or use sharp source if shadow.blur == 0)
         // and composite tinted shadow under sharp source.
         // If blur or color-matrix also follows (or stands alone), chain cleanly into `out_view`.
         if let Some(ds) = shadow {
-            let ds_target_view = if has_blur {
+            let (ds_target_view, ds_target_bw, ds_target_bh) = if has_blur {
+                used_shadow_tmp = true;
                 let mut ctx = ore.borrow_mut();
                 ensure_scratch_tex(
                     &mut *ctx,
@@ -798,55 +856,56 @@ impl FilterGpuCache {
                     src_w,
                     src_h,
                     target_format,
+                    max_dim,
                 )?;
                 state
                     .shadow_tmp
                     .as_ref()
-                    .map(|t| t.view.clone())
+                    .map(|t| (t.view.clone(), t.width, t.height))
                     .ok_or_else(|| {
                         "css_filter missing drop-shadow intermediate target".to_owned()
                     })?
             } else {
-                out_view.clone()
+                (out_view.clone(), out_bw, out_bh)
             };
 
-            let shadow_src_view = if ds.blur_px.is_finite() && ds.blur_px > 0.01 {
-                run_blur_chain(
-                    &ore,
-                    pipelines,
-                    state,
-                    &mut ubo_cursor,
-                    &src_view,
-                    src_w,
-                    src_h,
-                    [0.0, 0.0, 1.0, 1.0],
-                    ds.blur_px,
-                    spec.min_decimation_k,
-                    None,
-                    target_format,
-                    None,
-                )?
-            } else {
-                src_view.clone()
-            };
+            let (shadow_src_view, sh_uv_rect, sh_uv_bounds) =
+                if ds.blur_px.is_finite() && ds.blur_px > 0.01 {
+                    let (view, sh_aw, sh_ah, sh_bw, sh_bh) = run_blur_chain(
+                        &ore,
+                        pipelines,
+                        state,
+                        &mut ubo_cursor,
+                        &src_view,
+                        src_w,
+                        src_h,
+                        src_uv_rect,
+                        ds.blur_px,
+                        spec.min_decimation_k,
+                        None,
+                        target_format,
+                        max_dim,
+                        None,
+                        &mut max_downsample_k,
+                        &mut used_ping_a,
+                        &mut used_ping_b,
+                    )?;
+                    let (r, b) = subrect_uv_and_bounds(sh_aw, sh_ah, sh_bw, sh_bh);
+                    (view, r, b)
+                } else {
+                    (src_view.clone(), src_uv_rect, src_uv_bounds)
+                };
 
             let (sa, sr, sg, sb) = unpack_argb_straight(ds.color);
             let dx_uv = ds.offset_x_px / src_w.max(1) as f32;
             let dy_uv = ds.offset_y_px / src_h.max(1) as f32;
-            let half_u = 0.5 / src_w.max(1) as f32;
-            let half_v = 0.5 / src_h.max(1) as f32;
             let fuse_cm_now = !has_blur && has_cm;
-            let final_ds_target = if !has_blur {
-                out_view.clone()
-            } else {
-                ds_target_view
-            };
             let ubo_data = FilterUniformData {
-                uv_rect: [0.0, 0.0, 1.0, 1.0],
-                uv_bounds: [half_u, half_v, 1.0 - half_u, 1.0 - half_v],
+                uv_rect: src_uv_rect,
+                uv_bounds: src_uv_bounds,
                 pass_info: [0.0, 0.0, 0.0, if fuse_cm_now { 1.0 } else { 0.0 }],
-                tap_weights_a: [1.0, 0.0, 0.0, 0.0],
-                tap_weights_b: [0.0; 4],
+                tap_weights_a: sh_uv_rect,
+                tap_weights_b: sh_uv_bounds,
                 tap_offsets_a: [0.0; 4],
                 tap_offsets_b: [0.0; 4],
                 cm: if fuse_cm_now {
@@ -865,31 +924,41 @@ impl FilterGpuCache {
                 &mut ubo_cursor,
                 &shadow_src_view,
                 &src_view,
-                &final_ds_target,
+                &ds_target_view,
+                src_w,
+                src_h,
+                ds_target_bw,
+                ds_target_bh,
                 &ubo_data,
             )?;
 
             if has_blur {
                 let cm_opt = has_cm.then_some(spec.color_matrix);
-                run_blur_chain(
+                let (st_uv_rect, _) =
+                    subrect_uv_and_bounds(src_w, src_h, ds_target_bw, ds_target_bh);
+                let _ = run_blur_chain(
                     &ore,
                     pipelines,
                     state,
                     &mut ubo_cursor,
-                    &final_ds_target,
+                    &ds_target_view,
                     src_w,
                     src_h,
-                    [0.0, 0.0, 1.0, 1.0],
+                    st_uv_rect,
                     spec.blur_px,
                     spec.min_decimation_k,
                     cm_opt,
                     target_format,
-                    Some(&out_view),
+                    max_dim,
+                    Some((&out_view, src_w, src_h, out_bw, out_bh)),
+                    &mut max_downsample_k,
+                    &mut used_ping_a,
+                    &mut used_ping_b,
                 )?;
             }
         } else if has_blur {
             let cm_opt = has_cm.then_some(spec.color_matrix);
-            run_blur_chain(
+            let _ = run_blur_chain(
                 &ore,
                 pipelines,
                 state,
@@ -897,19 +966,21 @@ impl FilterGpuCache {
                 &src_view,
                 src_w,
                 src_h,
-                [0.0, 0.0, 1.0, 1.0],
+                src_uv_rect,
                 spec.blur_px,
                 spec.min_decimation_k,
                 cm_opt,
                 target_format,
-                Some(&out_view),
+                max_dim,
+                Some((&out_view, src_w, src_h, out_bw, out_bh)),
+                &mut max_downsample_k,
+                &mut used_ping_a,
+                &mut used_ping_b,
             )?;
         } else if has_cm {
-            let half_u = 0.5 / src_w.max(1) as f32;
-            let half_v = 0.5 / src_h.max(1) as f32;
             let ubo_data = FilterUniformData {
-                uv_rect: [0.0, 0.0, 1.0, 1.0],
-                uv_bounds: [half_u, half_v, 1.0 - half_u, 1.0 - half_v],
+                uv_rect: src_uv_rect,
+                uv_bounds: src_uv_bounds,
                 pass_info: [0.0, 0.0, 0.0, 1.0],
                 tap_weights_a: [1.0, 0.0, 0.0, 0.0],
                 tap_weights_b: [0.0; 4],
@@ -927,17 +998,39 @@ impl FilterGpuCache {
                 &mut ubo_cursor,
                 &src_view,
                 &out_view,
+                src_w,
+                src_h,
+                out_bw,
+                out_bh,
                 &ubo_data,
             )?;
         }
 
+        // Release any intermediate scratch targets unused on this frame so
+        // disabling blur/drop-shadow or lowering decimation depth reclaims VRAM.
+        state.downsample_chain.truncate(max_downsample_k);
+        if !used_ping_a {
+            state.ping_a = None;
+        }
+        if !used_ping_b {
+            state.ping_b = None;
+        }
+        if !used_shadow_tmp {
+            state.shadow_tmp = None;
+        }
+
         factory.scrub_state_after_ore();
-        Ok(Some(out_canvas))
+        Ok(Some(FilterPassOutput {
+            canvas: out_canvas,
+            active_width: src_w,
+            active_height: src_h,
+        }))
     }
 
     /// Executes a `backdrop-filter:` pass reading `spec.roi_uv` from `scene_canvas`
     /// and writing the blurred + color-matrixed result into a compact target of
-    /// `(out_w, out_h)` device pixels.
+    /// `(out_w, out_h)` device pixels (decimated to `(final_w, final_h)` when
+    /// blurred).
     pub fn execute_backdrop_filter(
         &mut self,
         factory: &mut dyn Factory,
@@ -946,7 +1039,7 @@ impl FilterGpuCache {
         out_w: u32,
         out_h: u32,
         spec: &BackdropFilterSpec,
-    ) -> Result<Option<RenderCanvasHandle>, String> {
+    ) -> Result<Option<FilterPassOutput>, String> {
         if !spec.is_active() || out_w == 0 || out_h == 0 {
             return Ok(None);
         }
@@ -962,6 +1055,10 @@ impl FilterGpuCache {
         };
         let ore_key = self.ensure_pipelines(&ore)?;
         state.ensure_ore_key(ore_key);
+        let max_dim = factory
+            .canvas_content_host()
+            .map_or(4096, |h| h.borrow().max_canvas_dim())
+            .max(1);
 
         let has_blur = spec.blur_px.is_finite() && spec.blur_px > 0.01;
         let has_cm = !spec.color_matrix.is_identity();
@@ -979,7 +1076,14 @@ impl FilterGpuCache {
             ),
             _ => (out_w, out_h),
         };
-        ensure_retained_target(factory, &ore, &mut state.output, final_w, final_h)?;
+        ensure_retained_target_with_policy(
+            factory,
+            &ore,
+            &mut state.output,
+            final_w,
+            final_h,
+            Some(CapacityReusePolicy::FILTER_TARGET),
+        )?;
 
         let Some(pipelines) = self.pipelines.as_ref() else {
             return Ok(None);
@@ -989,6 +1093,7 @@ impl FilterGpuCache {
         };
         let out_view = out_target.view.clone();
         let out_canvas = out_target.canvas.clone();
+        let (out_bw, out_bh) = (out_target.width, out_target.height);
         let target_format = ore.borrow().canvasTargetFormat();
         let src_view = {
             let mut ctx = ore.borrow_mut();
@@ -997,9 +1102,12 @@ impl FilterGpuCache {
         };
 
         let mut ubo_cursor = 0usize;
+        let mut max_downsample_k = 0usize;
+        let mut used_ping_a = false;
+        let mut used_ping_b = false;
         if has_blur {
             let cm_opt = has_cm.then_some(spec.color_matrix);
-            run_blur_chain(
+            let _ = run_blur_chain(
                 &ore,
                 pipelines,
                 state,
@@ -1012,7 +1120,11 @@ impl FilterGpuCache {
                 spec.min_decimation_k,
                 cm_opt,
                 target_format,
-                Some(&out_view),
+                max_dim,
+                Some((&out_view, final_w, final_h, out_bw, out_bh)),
+                &mut max_downsample_k,
+                &mut used_ping_a,
+                &mut used_ping_b,
             )?;
         } else if has_cm {
             let half_u = 0.5 / src_w.max(1) as f32;
@@ -1041,18 +1153,62 @@ impl FilterGpuCache {
                 &mut ubo_cursor,
                 &src_view,
                 &out_view,
+                final_w,
+                final_h,
+                out_bw,
+                out_bh,
                 &ubo_data,
             )?;
         }
 
+        state.downsample_chain.truncate(max_downsample_k);
+        if !used_ping_a {
+            state.ping_a = None;
+        }
+        if !used_ping_b {
+            state.ping_b = None;
+        }
+        state.shadow_tmp = None;
+
         factory.scrub_state_after_ore();
-        Ok(Some(out_canvas))
+        Ok(Some(FilterPassOutput {
+            canvas: out_canvas,
+            active_width: final_w,
+            active_height: final_h,
+        }))
     }
+}
+
+/// Computes `(uv_rect, uv_bounds)` for an active top-left sub-rectangle
+/// `[0..active_w, 0..active_h]` inside a texture of backing `(backing_w, backing_h)`.
+/// `uv_bounds` clamps strictly to `[0.5 / backing, (active - 0.5) / backing]` so
+/// bilinear taps never sample outside texel `active - 1`.
+#[inline]
+fn subrect_uv_and_bounds(
+    active_w: u32,
+    active_h: u32,
+    backing_w: u32,
+    backing_h: u32,
+) -> ([f32; 4], [f32; 4]) {
+    let bw = backing_w.max(1);
+    let bh = backing_h.max(1);
+    let aw = active_w.max(1).min(bw) as f32;
+    let ah = active_h.max(1).min(bh) as f32;
+    let bwf = bw as f32;
+    let bhf = bh as f32;
+    let ext_u = aw / bwf;
+    let ext_v = ah / bhf;
+    let half_u = 0.5 / bwf;
+    let half_v = 0.5 / bhf;
+    let u1 = (ext_u - half_u).max(half_u);
+    let v1 = (ext_v - half_v).max(half_v);
+    ([0.0, 0.0, ext_u, ext_v], [half_u, half_v, u1, v1])
 }
 
 /// Executes the iOS-style decimation pyramid + horizontal & vertical separable
 /// Gaussian blur (with optional fused 5x4 color matrix on the vertical pass).
-/// Writes into `dest_view` if provided, or into `state.ping_b` and returns its view.
+/// Writes into `dest` (`(view, active_w, active_h, backing_w, backing_h)`) if
+/// provided, or into `state.ping_b`, returning `(view, active_w, active_h, backing_w, backing_h)`.
 #[allow(clippy::too_many_arguments)]
 fn run_blur_chain(
     ore: &OreContextHandle,
@@ -1067,10 +1223,15 @@ fn run_blur_chain(
     min_decimation_k: u32,
     fused_cm: Option<ColorMatrix5x4>,
     format: TextureFormat,
-    dest_view: Option<&AnyResourceHandle>,
-) -> Result<AnyResourceHandle, String> {
+    max_dim: u32,
+    dest: Option<(&AnyResourceHandle, u32, u32, u32, u32)>,
+    max_downsample_k: &mut usize,
+    used_ping_a: &mut bool,
+    used_ping_b: &mut bool,
+) -> Result<(AnyResourceHandle, u32, u32, u32, u32), String> {
     let schedule = plan_gaussian_schedule(blur_px, min_decimation_k);
     let k = schedule.decimation_k as usize;
+    *max_downsample_k = (*max_downsample_k).max(k);
 
     // 1. Power-of-2 tent/box decimation pyramid (crops ROI directly on pass 0).
     let mut cur_view = src_view.clone();
@@ -1089,10 +1250,20 @@ fn run_blur_chain(
         }
         {
             let mut ctx = ore.borrow_mut();
-            ensure_downsample_chain(&mut *ctx, &mut state.downsample_chain, &target_dims, format)?;
+            ensure_downsample_chain(
+                &mut *ctx,
+                &mut state.downsample_chain,
+                &target_dims,
+                format,
+                max_dim,
+            )?;
         }
         for (level, &(dw, dh)) in target_dims.iter().enumerate() {
-            let dst_view = state.downsample_chain[level].view.clone();
+            let (dst_view, dst_bw, dst_bh) = state
+                .downsample_chain
+                .get(level)
+                .map(|t| (t.view.clone(), t.width, t.height))
+                .ok_or_else(|| "css_filter missing downsample level target".to_owned())?;
             let step_u = 0.5 * cur_uv_rect[2] / cur_w.max(1) as f32;
             let step_v = 0.5 * cur_uv_rect[3] / cur_h.max(1) as f32;
             let u0 = (cur_uv_rect[0] + step_u).clamp(0.0, 1.0);
@@ -1119,24 +1290,30 @@ fn run_blur_chain(
                 ubo_cursor,
                 &cur_view,
                 &dst_view,
+                dw,
+                dh,
+                dst_bw,
+                dst_bh,
                 &ubo_data,
             )?;
             cur_view = dst_view;
             cur_w = dw;
             cur_h = dh;
-            cur_uv_rect = [0.0, 0.0, 1.0, 1.0];
+            let (next_uv_rect, _) = subrect_uv_and_bounds(dw, dh, dst_bw, dst_bh);
+            cur_uv_rect = next_uv_rect;
         }
     }
 
-    // 2. Horizontal separable Gaussian pass -> `state.ping_a` at `(cur_w, cur_h)`.
+    // 2. Horizontal separable Gaussian pass -> `state.ping_a` at active `(cur_w, cur_h)`.
+    *used_ping_a = true;
     {
         let mut ctx = ore.borrow_mut();
-        ensure_scratch_tex(&mut *ctx, &mut state.ping_a, cur_w, cur_h, format)?;
+        ensure_scratch_tex(&mut *ctx, &mut state.ping_a, cur_w, cur_h, format, max_dim)?;
     }
-    let ping_a_view = state
+    let (ping_a_view, ping_a_bw, ping_a_bh) = state
         .ping_a
         .as_ref()
-        .map(|t| t.view.clone())
+        .map(|t| (t.view.clone(), t.width, t.height))
         .ok_or_else(|| "css_filter missing horizontal blur scratch target".to_owned())?;
 
     let texel_u = cur_uv_rect[2] / cur_w.max(1) as f32;
@@ -1180,32 +1357,34 @@ fn run_blur_chain(
         ubo_cursor,
         &cur_view,
         &ping_a_view,
+        cur_w,
+        cur_h,
+        ping_a_bw,
+        ping_a_bh,
         &h_ubo,
     )?;
 
     // 3. Vertical separable Gaussian pass (with optional fused 5x4 color matrix) -> final view.
-    let final_view = if let Some(dst) = dest_view {
-        dst.clone()
-    } else {
-        let mut ctx = ore.borrow_mut();
-        ensure_scratch_tex(&mut *ctx, &mut state.ping_b, cur_w, cur_h, format)?;
-        state
-            .ping_b
-            .as_ref()
-            .map(|t| t.view.clone())
-            .ok_or_else(|| "css_filter missing vertical blur scratch target".to_owned())?
-    };
+    let (final_view, final_aw, final_ah, final_bw, final_bh) =
+        if let Some((dst, aw, ah, bw, bh)) = dest {
+            (dst.clone(), aw, ah, bw, bh)
+        } else {
+            *used_ping_b = true;
+            let mut ctx = ore.borrow_mut();
+            ensure_scratch_tex(&mut *ctx, &mut state.ping_b, cur_w, cur_h, format, max_dim)?;
+            state
+                .ping_b
+                .as_ref()
+                .map(|t| (t.view.clone(), cur_w, cur_h, t.width, t.height))
+                .ok_or_else(|| "css_filter missing vertical blur scratch target".to_owned())?
+        };
 
-    let v_texel_u = 1.0 / cur_w.max(1) as f32;
-    let v_texel_v = 1.0 / cur_h.max(1) as f32;
+    let (ping_a_uv_rect, ping_a_uv_bounds) =
+        subrect_uv_and_bounds(cur_w, cur_h, ping_a_bw, ping_a_bh);
+    let v_texel_v = 1.0 / ping_a_bh.max(1) as f32;
     let v_ubo = FilterUniformData {
-        uv_rect: [0.0, 0.0, 1.0, 1.0],
-        uv_bounds: [
-            0.5 * v_texel_u,
-            0.5 * v_texel_v,
-            (1.0 - 0.5 * v_texel_u).max(0.5 * v_texel_u),
-            (1.0 - 0.5 * v_texel_v).max(0.5 * v_texel_v),
-        ],
+        uv_rect: ping_a_uv_rect,
+        uv_bounds: ping_a_uv_bounds,
         pass_info: [
             0.0,
             v_texel_v,
@@ -1228,10 +1407,14 @@ fn run_blur_chain(
         ubo_cursor,
         &ping_a_view,
         &final_view,
+        final_aw,
+        final_ah,
+        final_bw,
+        final_bh,
         &v_ubo,
     )?;
 
-    Ok(final_view)
+    Ok((final_view, final_aw, final_ah, final_bw, final_bh))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1244,6 +1427,10 @@ fn run_filter_tex_pass(
     src_view: &AnyResourceHandle,
     aux_view: Option<&AnyResourceHandle>,
     dst_view: &AnyResourceHandle,
+    dst_active_w: u32,
+    dst_active_h: u32,
+    dst_backing_w: u32,
+    dst_backing_h: u32,
     ubo_data: &FilterUniformData,
 ) -> Result<(), String> {
     let bytes = ubo_data.to_bytes();
@@ -1319,7 +1506,16 @@ fn run_filter_tex_pass(
             err_ctx,
         )?
     };
-    issue_fullscreen_triangle(ore, &pass_pipe.pipeline, &bind_group, dst_view)
+    issue_fullscreen_triangle(
+        ore,
+        &pass_pipe.pipeline,
+        &bind_group,
+        dst_view,
+        dst_active_w,
+        dst_active_h,
+        dst_backing_w,
+        dst_backing_h,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1331,10 +1527,26 @@ fn run_single_tex_pass(
     ubo_cursor: &mut usize,
     src_view: &AnyResourceHandle,
     dst_view: &AnyResourceHandle,
+    dst_active_w: u32,
+    dst_active_h: u32,
+    dst_backing_w: u32,
+    dst_backing_h: u32,
     ubo_data: &FilterUniformData,
 ) -> Result<(), String> {
     run_filter_tex_pass(
-        ore, pass_pipe, sampler, state, ubo_cursor, src_view, None, dst_view, ubo_data,
+        ore,
+        pass_pipe,
+        sampler,
+        state,
+        ubo_cursor,
+        src_view,
+        None,
+        dst_view,
+        dst_active_w,
+        dst_active_h,
+        dst_backing_w,
+        dst_backing_h,
+        ubo_data,
     )
 }
 
@@ -1348,6 +1560,10 @@ fn run_two_tex_pass(
     src_view: &AnyResourceHandle,
     aux_view: &AnyResourceHandle,
     dst_view: &AnyResourceHandle,
+    dst_active_w: u32,
+    dst_active_h: u32,
+    dst_backing_w: u32,
+    dst_backing_h: u32,
     ubo_data: &FilterUniformData,
 ) -> Result<(), String> {
     run_filter_tex_pass(
@@ -1359,15 +1575,24 @@ fn run_two_tex_pass(
         src_view,
         Some(aux_view),
         dst_view,
+        dst_active_w,
+        dst_active_h,
+        dst_backing_w,
+        dst_backing_h,
         ubo_data,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn issue_fullscreen_triangle(
     ore: &OreContextHandle,
     pipeline: &AnyResourceHandle,
     bind_group: &AnyResourceHandle,
     dst_view: &AnyResourceHandle,
+    active_w: u32,
+    active_h: u32,
+    backing_w: u32,
+    backing_h: u32,
 ) -> Result<(), String> {
     let mut desc = RenderPassDesc {
         colorCount: 1,
@@ -1393,6 +1618,12 @@ fn issue_fullscreen_triangle(
             ore.borrow().lastError()
         )
     })?;
+    let act_w = active_w.max(1).min(backing_w.max(1));
+    let act_h = active_h.max(1).min(backing_h.max(1));
+    if act_w < backing_w || act_h < backing_h {
+        pass.setViewport(0.0, 0.0, act_w as f32, act_h as f32, 0.0, 1.0);
+        pass.setScissorRect(0, 0, act_w, act_h);
+    }
     pass.setPipeline(Some(pipeline));
     pass.setBindGroup(0, Some(bind_group), None, 0);
     pass.draw(3, 1, 0, 0);
@@ -1428,15 +1659,45 @@ fn ensure_scratch_tex(
     width: u32,
     height: u32,
     format: TextureFormat,
+    max_dim: u32,
 ) -> Result<(), String> {
-    if slot
+    let req_w = width.max(1);
+    let req_h = height.max(1);
+    let prev = slot
         .as_ref()
-        .is_some_and(|s| s.width == width && s.height == height)
-    {
-        return Ok(());
+        .map(|s| (s.width, s.height, s.active_width, s.active_height, s.shrink_streak));
+    match plan_bucketed_target(
+        prev,
+        req_w,
+        req_h,
+        max_dim,
+        crate::shader_hook_runner::MAX_SHADER_AGGREGATE_TARGET_BYTES / 4,
+        Some(CapacityReusePolicy::FILTER_TARGET),
+    ) {
+        BucketedTargetDecision::Reuse { new_shrink_streak } => {
+            if let Some(s) = slot.as_mut() {
+                s.active_width = req_w;
+                s.active_height = req_h;
+                s.shrink_streak = new_shrink_streak;
+                return Ok(());
+            }
+        }
+        BucketedTargetDecision::Allocate {
+            backing_w,
+            backing_h,
+        } => {
+            let tex = match make_scratch_tex(ctx, backing_w, backing_h, req_w, req_h, format) {
+                Ok(t) => t,
+                Err(_) if backing_w != req_w || backing_h != req_h => {
+                    make_scratch_tex(ctx, req_w, req_h, req_w, req_h, format)?
+                }
+                Err(e) => return Err(e),
+            };
+            *slot = Some(tex);
+            return Ok(());
+        }
     }
-    *slot = Some(make_scratch_tex(ctx, width, height, format)?);
-    Ok(())
+    Err("css_filter scratch reuse missed existing slot".to_owned())
 }
 
 fn ensure_downsample_chain(
@@ -1444,34 +1705,70 @@ fn ensure_downsample_chain(
     chain: &mut Vec<ScratchTex>,
     dims: &[(u32, u32)],
     format: TextureFormat,
+    max_dim: u32,
 ) -> Result<(), String> {
-    if chain.len() == dims.len()
-        && chain
-            .iter()
-            .zip(dims.iter())
-            .all(|(s, &(w, h))| s.width == w && s.height == h)
-    {
-        return Ok(());
-    }
-    chain.clear();
-    for &(w, h) in dims {
-        chain.push(make_scratch_tex(ctx, w, h, format)?);
+    for (level, &(dw, dh)) in dims.iter().enumerate() {
+        let req_w = dw.max(1);
+        let req_h = dh.max(1);
+        if let Some(existing) = chain.get_mut(level) {
+            let prev = Some((
+                existing.width,
+                existing.height,
+                existing.active_width,
+                existing.active_height,
+                existing.shrink_streak,
+            ));
+            match plan_bucketed_target(
+                prev,
+                req_w,
+                req_h,
+                max_dim,
+                crate::shader_hook_runner::MAX_SHADER_AGGREGATE_TARGET_BYTES / 4,
+                Some(CapacityReusePolicy::FILTER_TARGET),
+            ) {
+                BucketedTargetDecision::Reuse { new_shrink_streak } => {
+                    existing.active_width = req_w;
+                    existing.active_height = req_h;
+                    existing.shrink_streak = new_shrink_streak;
+                }
+                BucketedTargetDecision::Allocate {
+                    backing_w,
+                    backing_h,
+                } => {
+                    *existing = match make_scratch_tex(
+                        ctx, backing_w, backing_h, req_w, req_h, format,
+                    ) {
+                        Ok(t) => t,
+                        Err(_) if backing_w != req_w || backing_h != req_h => {
+                            make_scratch_tex(ctx, req_w, req_h, req_w, req_h, format)?
+                        }
+                        Err(e) => return Err(e),
+                    };
+                }
+            }
+        } else {
+            chain.push(make_scratch_tex(ctx, req_w, req_h, req_w, req_h, format)?);
+        }
     }
     Ok(())
 }
 
 fn make_scratch_tex(
     ctx: &mut dyn ContextApi,
-    width: u32,
-    height: u32,
+    backing_w: u32,
+    backing_h: u32,
+    active_w: u32,
+    active_h: u32,
     format: TextureFormat,
 ) -> Result<ScratchTex, String> {
-    let w = width.max(1);
-    let h = height.max(1);
+    let bw = backing_w.max(1);
+    let bh = backing_h.max(1);
+    let aw = active_w.max(1).min(bw);
+    let ah = active_h.max(1).min(bh);
     let (tex, view) = make_render_target_texture_and_view(
         ctx,
-        w,
-        h,
+        bw,
+        bh,
         format,
         1,
         TextureAspect::all,
@@ -1483,8 +1780,11 @@ fn make_scratch_tex(
     Ok(ScratchTex {
         _texture: tex,
         view,
-        width: w,
-        height: h,
+        width: bw,
+        height: bh,
+        active_width: aw,
+        active_height: ah,
+        shrink_streak: 0,
     })
 }
 
@@ -2032,5 +2332,119 @@ mod tests {
         let m = ColorMatrix5x4::then(ColorMatrix5x4::brightness(0.5), ColorMatrix5x4::invert(1.0));
         let r = m.r[0] + m.r[1] + m.r[2] + m.r[3] + m.offset[0];
         assert!((r - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn bucketed_filter_policy_subrect_uv_and_shrink_bounds() {
+        use crate::shader_hook_runner::{
+            BucketedTargetDecision, CapacityReusePolicy, MAX_SHADER_AGGREGATE_TARGET_BYTES,
+            plan_bucketed_target,
+        };
+
+        // 1. Sub-rect UV bounds strictly clamp inside `[0.5 / backing, (active - 0.5) / backing]`.
+        let (rect, bounds) = subrect_uv_and_bounds(1231, 855, 1344, 896);
+        assert!((rect[2] - 1231.0 / 1344.0).abs() < 1e-6);
+        assert!((rect[3] - 855.0 / 896.0).abs() < 1e-6);
+        assert!((bounds[0] - 0.5 / 1344.0).abs() < 1e-6);
+        assert!((bounds[1] - 0.5 / 896.0).abs() < 1e-6);
+        assert!((bounds[2] - 1230.5 / 1344.0).abs() < 1e-6);
+        assert!((bounds[3] - 854.5 / 896.0).abs() < 1e-6);
+        // 1x1 active region inside larger backing still produces valid degenerate clamp at texel 0.
+        let (r1, b1) = subrect_uv_and_bounds(1, 1, 16, 16);
+        assert!((r1[2] - 1.0 / 16.0).abs() < 1e-6);
+        assert_eq!(b1[0], b1[2]);
+        assert_eq!(b1[1], b1[3]);
+
+        // 2. Small mip target (< 64px, e.g. 23x15 backdrop blur mip) starts exact, buckets
+        //    on upward growth to 16px multiples, and reuses across +/- oscillations.
+        let p = Some(CapacityReusePolicy::FILTER_TARGET);
+        let d0 = plan_bucketed_target(None, 23, 15, 4096, MAX_SHADER_AGGREGATE_TARGET_BYTES, p);
+        assert_eq!(
+            d0,
+            BucketedTargetDecision::Allocate {
+                backing_w: 23,
+                backing_h: 15,
+            }
+        );
+        let d1 = plan_bucketed_target(
+            Some((23, 15, 23, 15, 0)),
+            25,
+            16,
+            4096,
+            MAX_SHADER_AGGREGATE_TARGET_BYTES,
+            p,
+        );
+        assert_eq!(
+            d1,
+            BucketedTargetDecision::Allocate {
+                backing_w: 48,
+                backing_h: 32,
+            }
+        );
+        // Tiny mip (< 256 KiB excess) waits `settle_shrink_frames` (30) before shrinking,
+        // avoiding thrash on small scale oscillations.
+        let mut streak = 0u16;
+        for _ in 0..29 {
+            match plan_bucketed_target(
+                Some((48, 32, 21, 12, streak)),
+                21,
+                12,
+                4096,
+                MAX_SHADER_AGGREGATE_TARGET_BYTES,
+                p,
+            ) {
+                BucketedTargetDecision::Reuse { new_shrink_streak } => {
+                    streak = new_shrink_streak;
+                }
+                other => panic!("unexpected early shrink at streak={streak}: {other:?}"),
+            }
+        }
+        assert_eq!(
+            plan_bucketed_target(
+                Some((48, 32, 21, 12, streak)),
+                21,
+                12,
+                4096,
+                MAX_SHADER_AGGREGATE_TARGET_BYTES,
+                p,
+            ),
+            BucketedTargetDecision::Allocate {
+                backing_w: 21,
+                backing_h: 12,
+            }
+        );
+
+        // 3. Large target dramatically oversized (> 2x bytes and >= 256 KiB excess)
+        //    reclaims promptly after 4 steady frames.
+        let mut fast_streak = 0u16;
+        for _ in 0..3 {
+            match plan_bucketed_target(
+                Some((1280, 960, 200, 200, fast_streak)),
+                200,
+                200,
+                4096,
+                MAX_SHADER_AGGREGATE_TARGET_BYTES,
+                p,
+            ) {
+                BucketedTargetDecision::Reuse { new_shrink_streak } => {
+                    fast_streak = new_shrink_streak;
+                }
+                other => panic!("unexpected shrink before 4th steady frame: {other:?}"),
+            }
+        }
+        assert_eq!(
+            plan_bucketed_target(
+                Some((1280, 960, 200, 200, fast_streak)),
+                200,
+                200,
+                4096,
+                MAX_SHADER_AGGREGATE_TARGET_BYTES,
+                p,
+            ),
+            BucketedTargetDecision::Allocate {
+                backing_w: 200,
+                backing_h: 200,
+            }
+        );
     }
 }
