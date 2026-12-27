@@ -1656,6 +1656,35 @@ impl ShaderHookGpuCache {
     }
 }
 
+/// Rounds a dynamic GPU buffer allocation up to a bucketed capacity so
+/// fluctuating per-frame sizes (dynamic instance streams, deformed VBs,
+/// material UBOs) do not reallocate `MTLBuffer` / `WGPUBuffer` / `VkBuffer`
+/// backings on every incremental growth.
+///
+/// - `<= 256` bytes -> `256` bytes
+/// - `257 ..= 1 MiB` -> next power of two
+/// - `> 1 MiB` -> rounded up to `256 KiB` increments
+///
+/// Always clamped to `[byte_len, max_capacity.max(byte_len)]` so callers
+/// operating near an aggregate GPU memory ceiling never exceed their budget.
+#[inline]
+pub(crate) fn bucketed_buffer_capacity(byte_len: u32, max_capacity: u32) -> u32 {
+    if byte_len == 0 {
+        return 0;
+    }
+    const MIN_BUCKET_BYTES: u32 = 256;
+    const MAX_POW2_BUCKET_BYTES: u32 = 1024 * 1024;
+    const LARGE_STEP_BYTES: u32 = 256 * 1024;
+    let bucket = if byte_len <= MIN_BUCKET_BYTES {
+        MIN_BUCKET_BYTES
+    } else if byte_len <= MAX_POW2_BUCKET_BYTES {
+        byte_len.checked_next_power_of_two().unwrap_or(byte_len)
+    } else {
+        align_up_u32(byte_len, LARGE_STEP_BYTES)
+    };
+    bucket.min(max_capacity.max(byte_len))
+}
+
 pub(crate) fn make_ore_buffer(
     ctx: &mut dyn ContextApi,
     usage: BufferUsage,
@@ -1673,6 +1702,37 @@ pub(crate) fn make_ore_buffer(
         label: Some(label),
     })
     .ok_or_else(|| format!("{err_ctx} failed: {}", ctx.lastError()))
+}
+
+pub(crate) fn make_ore_buffer_with_capacity(
+    ctx: &mut dyn ContextApi,
+    usage: BufferUsage,
+    capacity: u32,
+    data: &[u8],
+    immutable: bool,
+    label: &str,
+    err_ctx: &str,
+) -> Result<AnyResourceHandle, String> {
+    let byte_len = data.len() as u32;
+    let size = capacity.max(byte_len);
+    if size == byte_len {
+        return make_ore_buffer(ctx, usage, data, immutable, label, err_ctx);
+    }
+    ctx.clearLastError();
+    let buf = ctx
+        .makeBuffer(&BufferDesc {
+            usage,
+            size,
+            data: None,
+            immutable,
+            label: Some(label),
+        })
+        .ok_or_else(|| format!("{err_ctx} failed: {}", ctx.lastError()))?;
+    if !data.is_empty() {
+        buf.update(data, byte_len, 0)
+            .map_err(|e| format!("{err_ctx} initial upload failed: {e:?}"))?;
+    }
+    Ok(buf)
 }
 
 fn ensure_fixed_uniform_buffer(
@@ -1706,13 +1766,37 @@ pub(crate) fn ensure_sized_ore_buffer(
     label: &str,
     err_ctx: &str,
 ) -> Result<(), String> {
+    ensure_sized_ore_buffer_with_max_capacity(
+        ctx,
+        slot,
+        usage,
+        data,
+        u32::MAX,
+        drop_first,
+        label,
+        err_ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ensure_sized_ore_buffer_with_max_capacity(
+    ctx: &mut dyn ContextApi,
+    slot: &mut Option<(AnyResourceHandle, u32)>,
+    usage: BufferUsage,
+    data: &[u8],
+    max_capacity: u32,
+    drop_first: bool,
+    label: &str,
+    err_ctx: &str,
+) -> Result<(), String> {
     let byte_len = data.len() as u32;
     if slot.as_ref().is_none_or(|(_, cap)| *cap < byte_len) {
         if drop_first {
             *slot = None;
         }
-        let buf = make_ore_buffer(ctx, usage, data, false, label, err_ctx)?;
-        *slot = Some((buf, byte_len));
+        let cap = bucketed_buffer_capacity(byte_len, max_capacity);
+        let buf = make_ore_buffer_with_capacity(ctx, usage, cap, data, false, label, err_ctx)?;
+        *slot = Some((buf, cap));
     } else if let Some((buf, _)) = slot {
         let _ = buf.update(data, byte_len, 0);
     }

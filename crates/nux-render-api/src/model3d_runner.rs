@@ -5,7 +5,7 @@
 //! zero `wgpu` dependency. On headless/recording factories (`factory.ore().is_none()`),
 //! returns `Ok(None)` cleanly.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -349,6 +349,7 @@ impl Model3dSurfaceState {
 #[derive(Clone, Default)]
 pub struct SharedModel3dAssetCache(
     pub(crate) Rc<RefCell<CompactU64HashMap<u32, UploadedModelAsset>>>,
+    pub(crate) Rc<Cell<u64>>,
 );
 
 impl SharedModel3dAssetCache {
@@ -358,6 +359,32 @@ impl SharedModel3dAssetCache {
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[inline]
+    pub(crate) fn eviction_generation(&self) -> u64 {
+        self.1.get()
+    }
+
+    #[inline]
+    pub(crate) fn bump_eviction_generation(&self) {
+        self.1.set(self.1.get().wrapping_add(1));
+    }
+
+    pub(crate) fn remove_asset(&self, asset_id: u32) -> Option<UploadedModelAsset> {
+        let removed = self.0.borrow_mut().remove(&asset_id);
+        if removed.is_some() {
+            self.bump_eviction_generation();
+        }
+        removed
+    }
+
+    pub(crate) fn clear_assets(&self) {
+        let mut map = self.0.borrow_mut();
+        if !map.is_empty() {
+            map.clear();
+            self.bump_eviction_generation();
+        }
     }
 }
 
@@ -389,12 +416,12 @@ impl Model3dGpuCache {
     }
 
     pub fn invalidate_asset(&mut self, asset_id: u32) {
-        self.uploaded_assets.0.borrow_mut().remove(&asset_id);
+        self.uploaded_assets.remove_asset(asset_id);
     }
 
     pub fn clear(&mut self) {
         self.pipelines.clear();
-        self.uploaded_assets.0.borrow_mut().clear();
+        self.uploaded_assets.clear_assets();
         self.fallback_white_tex = None;
         self.fallback_normal_tex = None;
         self.fallback_sampler = None;
@@ -493,6 +520,7 @@ impl Model3dGpuCache {
                         }
                         if let Some(removed) = assets_map.remove(&k) {
                             cache_bytes = cache_bytes.saturating_sub(removed.gpu_bytes);
+                            self.uploaded_assets.bump_eviction_generation();
                         }
                     }
                     if cache_bytes.saturating_add(delta_bytes) > single_limit {
