@@ -5824,6 +5824,7 @@ impl Scene3dTable {
         if changed {
             for e in &mut self.entries {
                 if e.alive {
+                    e.surface.clear_user_texture_bind_groups();
                     e.world.borrow_mut().dirty_render = true;
                 }
             }
@@ -5874,6 +5875,7 @@ impl Scene3dTable {
         if removed {
             for e in &mut self.entries {
                 if e.alive {
+                    e.surface.clear_user_texture_bind_groups();
                     e.world.borrow_mut().dirty_render = true;
                 }
             }
@@ -5916,6 +5918,7 @@ impl Scene3dTable {
         if removed {
             for e in &mut self.entries {
                 if e.alive {
+                    e.surface.clear_user_texture_bind_groups();
                     e.world.borrow_mut().dirty_render = true;
                 }
             }
@@ -5998,6 +6001,7 @@ impl Scene3dTable {
         if changed {
             for e in &mut self.entries {
                 if e.alive {
+                    e.surface.clear_user_texture_bind_groups();
                     e.world.borrow_mut().dirty_render = true;
                     dirtied_any = true;
                 }
