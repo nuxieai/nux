@@ -5972,4 +5972,106 @@ mod tests {
                 .any(|e| e.name == "dpr" && e.payload == ScriptEventPayload::Number(3.0))
         );
     }
+
+    #[cfg(feature = "scripting-luau")]
+    #[test]
+    fn scene3d_post_motion_resize_observes_updated_time_scale_effective_dt() {
+        use crate::motion::{
+            PROP_PROP_TRANSITION_DURATION, PROP_PROP_TRANSITION_KEY, TYPE_PROPERTY_TRANSITION,
+        };
+        use crate::scene3d::{
+            PROP_SCENE3D_SCRIPT_ASSET_ID, PROP_SCENE3D_TIME_SCALE, ScriptEventPayload, TYPE_SCENE3D,
+        };
+        use nux_kernels::css_layout::keys as css_keys;
+
+        let luau = r#"
+            return function(scene)
+                return {
+                    resize = function(self, w, h)
+                        scene:emit("resize_dt", scene.dt)
+                    end,
+                    advance = function(self, dt)
+                        scene:emit("advance_dt", dt)
+                        return false
+                    end,
+                }
+            end
+        "#;
+
+        let mut file = EngineFile::new_empty(320.0, 400.0).expect("file");
+        file.register_script_with_id(1, "ts_resize.luau", compile_scene3d_test_luau(luau));
+        let mut player = file.instantiate(0).expect("player");
+
+        let mut b = NxcbBuilder::new();
+        b.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 320.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 320.0)
+            .create(12, TYPE_PROPERTY_TRANSITION, Some(ObjectRef::Id(11)), None)
+            .set_unsigned(
+                ObjectRef::Id(12),
+                PROP_PROP_TRANSITION_KEY,
+                u32::from(css_keys::HEIGHT_KIND + 1),
+            )
+            .set_number(ObjectRef::Id(12), PROP_PROP_TRANSITION_DURATION, 0.1)
+            .create(13, TYPE_SCENE3D, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(13), PROP_SCENE3D_SCRIPT_ASSET_ID, 1)
+            .set_number(ObjectRef::Id(13), PROP_SCENE3D_TIME_SCALE, 1.0)
+            .create(14, TYPE_PROPERTY_TRANSITION, Some(ObjectRef::Id(13)), None)
+            .set_unsigned(
+                ObjectRef::Id(14),
+                PROP_PROP_TRANSITION_KEY,
+                u32::from(PROP_SCENE3D_TIME_SCALE),
+            )
+            .set_number(ObjectRef::Id(14), PROP_PROP_TRANSITION_DURATION, 0.1);
+        player
+            .apply_command_buffer(&b.finish())
+            .expect("apply init");
+        let _ = player.step(&EngineStepInput::default()).expect("frame 0");
+
+        // Animate both CSS height (320 -> 160) and Scene3D timeScale (1.0 -> 0.0) together.
+        assert!(
+            player
+                .scene
+                .set_driver_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 160.0)
+        );
+        assert!(
+            player
+                .scene
+                .set_driver_number(ObjectRef::Id(13), PROP_SCENE3D_TIME_SCALE, 0.0)
+        );
+
+        let out = player
+            .step(&EngineStepInput {
+                dt: 0.05,
+                ..EngineStepInput::default()
+            })
+            .expect("frame 1");
+        let resize_dt = out
+            .script_events
+            .iter()
+            .find_map(|e| match (&e.name[..], &e.payload) {
+                ("resize_dt", ScriptEventPayload::Number(v)) => Some(*v),
+                _ => None,
+            })
+            .expect("resize_dt event");
+        let advance_dt = out
+            .script_events
+            .iter()
+            .find_map(|e| match (&e.name[..], &e.payload) {
+                ("advance_dt", ScriptEventPayload::Number(v)) => Some(*v),
+                _ => None,
+            })
+            .expect("advance_dt event");
+        assert!(
+            (resize_dt - advance_dt).abs() < 1e-5,
+            "post-motion resize must observe the same updated timeScale dt as advance: resize={resize_dt}, advance={advance_dt}"
+        );
+        assert!(
+            resize_dt < 0.049,
+            "expected post-motion scaled dt below unscaled 0.05, got {resize_dt}"
+        );
+    }
 }
