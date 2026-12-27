@@ -965,6 +965,385 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
     });
 }
 
+#[cfg(feature = "apple-authored-msl")]
+#[test]
+fn hoisted_independent_shaders_and_dependent_effects_preserve_exact_pixels_on_metal() {
+    use primer_folder::{ShaderGeometryKind, ShaderHookKind, compile_hook_shader_asset};
+    use runtime_test_support::nxcb_wire::{WireCommandBuffer, WireObjectRef};
+
+    const LAYOUT_COMPONENT: u16 = 409;
+    const LAYOUT_CSS_STYLE: u16 = 61000;
+    const DISPLAY: u16 = 61000;
+    const POSITION: u16 = 61002;
+    const OVERFLOW_X: u16 = 61003;
+    const OVERFLOW_Y: u16 = 61004;
+    const WIDTH_KIND: u16 = 61021;
+    const HEIGHT_KIND: u16 = 61024;
+    const INSET_TOP_KIND: u16 = 61051;
+    const INSET_LEFT_KIND: u16 = 61060;
+    const PROP_OPACITY: u16 = 18;
+    const FILL: u16 = 20;
+    const SOLID_COLOR: u16 = 18;
+    const SOLID_COLOR_VALUE: u16 = 37;
+    const TYPE_BOX_FILTER: u16 = 61006;
+    const PROP_BACKDROP_BLUR: u16 = 61132;
+    const TYPE_SHADER_DRAWABLE: u16 = 63000;
+    const PROP_SHADER_DRAWABLE_ASSET_ID: u16 = 63000;
+    const TYPE_SHADER_EFFECT: u16 = 63001;
+    const PROP_SHADER_EFFECT_ASSET_ID: u16 = 63010;
+
+    const RED_WGSL: &str = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return vec4<f32>(200.0 / 255.0, 0.0, 0.0, 1.0);
+}
+"#;
+    const BLUE_WGSL: &str = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 200.0 / 255.0, 1.0);
+}
+"#;
+    // Dependent ShaderEffect reading `nux_layer`: inverts RGB channels while keeping alpha.
+    const INVERT_EFFECT_WGSL: &str = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let c = textureSample(nux_layer, nux_sampler, in.uv);
+    return vec4<f32>((1.0 - c.rgb) * c.a, c.a);
+}
+"#;
+
+    let red_rstb =
+        compile_hook_shader_asset(RED_WGSL, ShaderHookKind::Surface, ShaderGeometryKind::Quad)
+            .expect("compile red.wgsl");
+    let blue_rstb =
+        compile_hook_shader_asset(BLUE_WGSL, ShaderHookKind::Surface, ShaderGeometryKind::Quad)
+            .expect("compile blue.wgsl");
+    let invert_rstb = compile_hook_shader_asset(
+        INVERT_EFFECT_WGSL,
+        ShaderHookKind::LayerEffect,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("compile invert.wgsl");
+
+    const SIZE: u32 = 128;
+    autoreleasepool(|_| {
+        let renderer = renderer(SIZE, SIZE);
+        let mut file = ptr::null_mut();
+        let mut result = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_file_new_empty_metal(
+                    renderer,
+                    SIZE as f32,
+                    SIZE as f32,
+                    &raw mut file,
+                    &raw mut result,
+                )
+            },
+            NuxStatus::Ok
+        );
+        unsafe { assert_result(result, NuxStatus::Ok) };
+
+        for (name, bytes) in [
+            ("shaders/red.wgsl", &red_rstb),
+            ("shaders/blue.wgsl", &blue_rstb),
+            ("shaders/invert.wgsl", &invert_rstb),
+        ] {
+            let view = NuxStringView {
+                data: name.as_ptr().cast(),
+                len: name.len(),
+            };
+            assert_eq!(
+                unsafe {
+                    nux_file_register_shader_with_trusted_native_shaders(
+                        file,
+                        view,
+                        bytes.as_ptr(),
+                        bytes.len(),
+                    )
+                },
+                NuxStatus::Ok
+            );
+        }
+
+        let mut artboard = ptr::null_mut();
+        let mut player = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_artboard_instance_new(file, 0, &raw mut artboard) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            unsafe { nux_player_new_static(artboard, &raw mut player) },
+            NuxStatus::Ok
+        );
+
+        let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+        // 1. Opaque white background covering full 128x128 viewport (forces SceneTex background).
+        b.create(1, LAYOUT_COMPONENT, Some(WireObjectRef::Loaded(0)), None)
+            .create(2, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(1)), None)
+            .set_unsigned(WireObjectRef::Id(2), DISPLAY, 1)
+            .set_unsigned(WireObjectRef::Id(2), WIDTH_KIND, 1)
+            .set_number(WireObjectRef::Id(2), WIDTH_KIND + 1, SIZE as f32)
+            .set_unsigned(WireObjectRef::Id(2), HEIGHT_KIND, 1)
+            .set_number(WireObjectRef::Id(2), HEIGHT_KIND + 1, SIZE as f32)
+            .create(3, FILL, Some(WireObjectRef::Id(1)), None)
+            .create(4, SOLID_COLOR, Some(WireObjectRef::Id(3)), None)
+            .set_color(WireObjectRef::Id(4), SOLID_COLOR_VALUE, 0xFFFF_FFFF);
+
+        // 2. Top half (y in [0..64]): `PushShaderEffect(invert.wgsl)` wrapping an overflow-hidden
+        //    clip box (`x in [0..96]`) containing:
+        //    - Independent red shader (`x in [0..56]`)
+        //    - Overlapping vector green bar (`x in [32..80]`) -> MUST paint OVER red shader
+        //    - Independent blue shader (`x in [64..120]`) -> MUST paint OVER green bar AND clip at x=96!
+        b.create(
+            10,
+            LAYOUT_COMPONENT,
+            Some(WireObjectRef::Loaded(0)),
+            Some(WireObjectRef::Id(1)),
+        )
+        .create(11, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(10)), None)
+        .set_unsigned(WireObjectRef::Id(11), DISPLAY, 1)
+        .set_unsigned(WireObjectRef::Id(11), POSITION, 2)
+        .set_unsigned(WireObjectRef::Id(11), INSET_TOP_KIND, 1)
+        .set_number(WireObjectRef::Id(11), INSET_TOP_KIND + 1, 0.0)
+        .set_unsigned(WireObjectRef::Id(11), INSET_LEFT_KIND, 1)
+        .set_number(WireObjectRef::Id(11), INSET_LEFT_KIND + 1, 0.0)
+        .set_unsigned(WireObjectRef::Id(11), WIDTH_KIND, 1)
+        .set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, 96.0)
+        .set_unsigned(WireObjectRef::Id(11), HEIGHT_KIND, 1)
+        .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, 64.0)
+        .set_unsigned(WireObjectRef::Id(11), OVERFLOW_X, 2)
+        .set_unsigned(WireObjectRef::Id(11), OVERFLOW_Y, 2)
+        .create(12, TYPE_SHADER_EFFECT, Some(WireObjectRef::Id(10)), None)
+        .set_asset(
+            WireObjectRef::Id(12),
+            PROP_SHADER_EFFECT_ASSET_ID,
+            "shaders/invert.wgsl",
+        )
+        // Child 2a: red shader [0..56]
+        .create(20, LAYOUT_COMPONENT, Some(WireObjectRef::Id(10)), None)
+        .create(21, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(20)), None)
+        .set_unsigned(WireObjectRef::Id(21), DISPLAY, 1)
+        .set_unsigned(WireObjectRef::Id(21), POSITION, 2)
+        .set_unsigned(WireObjectRef::Id(21), INSET_LEFT_KIND, 1)
+        .set_number(WireObjectRef::Id(21), INSET_LEFT_KIND + 1, 0.0)
+        .set_unsigned(WireObjectRef::Id(21), INSET_TOP_KIND, 1)
+        .set_number(WireObjectRef::Id(21), INSET_TOP_KIND + 1, 0.0)
+        .set_unsigned(WireObjectRef::Id(21), WIDTH_KIND, 1)
+        .set_number(WireObjectRef::Id(21), WIDTH_KIND + 1, 56.0)
+        .set_unsigned(WireObjectRef::Id(21), HEIGHT_KIND, 1)
+        .set_number(WireObjectRef::Id(21), HEIGHT_KIND + 1, 64.0)
+        .create(22, TYPE_SHADER_DRAWABLE, Some(WireObjectRef::Id(20)), None)
+        .set_asset(
+            WireObjectRef::Id(22),
+            PROP_SHADER_DRAWABLE_ASSET_ID,
+            "shaders/red.wgsl",
+        )
+        // Child 2b: vector green bar [32..80]
+        .create(
+            30,
+            LAYOUT_COMPONENT,
+            Some(WireObjectRef::Id(10)),
+            Some(WireObjectRef::Id(20)),
+        )
+        .create(31, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(30)), None)
+        .set_unsigned(WireObjectRef::Id(31), DISPLAY, 1)
+        .set_unsigned(WireObjectRef::Id(31), POSITION, 2)
+        .set_unsigned(WireObjectRef::Id(31), INSET_LEFT_KIND, 1)
+        .set_number(WireObjectRef::Id(31), INSET_LEFT_KIND + 1, 32.0)
+        .set_unsigned(WireObjectRef::Id(31), INSET_TOP_KIND, 1)
+        .set_number(WireObjectRef::Id(31), INSET_TOP_KIND + 1, 0.0)
+        .set_unsigned(WireObjectRef::Id(31), WIDTH_KIND, 1)
+        .set_number(WireObjectRef::Id(31), WIDTH_KIND + 1, 48.0)
+        .set_unsigned(WireObjectRef::Id(31), HEIGHT_KIND, 1)
+        .set_number(WireObjectRef::Id(31), HEIGHT_KIND + 1, 64.0)
+        .create(32, FILL, Some(WireObjectRef::Id(30)), None)
+        .create(33, SOLID_COLOR, Some(WireObjectRef::Id(32)), None)
+        .set_color(WireObjectRef::Id(33), SOLID_COLOR_VALUE, 0xFF00_C800)
+        // Child 2c: blue shader [64..120] (extends past x=96 clip boundary!)
+        .create(
+            40,
+            LAYOUT_COMPONENT,
+            Some(WireObjectRef::Id(10)),
+            Some(WireObjectRef::Id(30)),
+        )
+        .create(41, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(40)), None)
+        .set_unsigned(WireObjectRef::Id(41), DISPLAY, 1)
+        .set_unsigned(WireObjectRef::Id(41), POSITION, 2)
+        .set_unsigned(WireObjectRef::Id(41), INSET_LEFT_KIND, 1)
+        .set_number(WireObjectRef::Id(41), INSET_LEFT_KIND + 1, 64.0)
+        .set_unsigned(WireObjectRef::Id(41), INSET_TOP_KIND, 1)
+        .set_number(WireObjectRef::Id(41), INSET_TOP_KIND + 1, 0.0)
+        .set_unsigned(WireObjectRef::Id(41), WIDTH_KIND, 1)
+        .set_number(WireObjectRef::Id(41), WIDTH_KIND + 1, 56.0)
+        .set_unsigned(WireObjectRef::Id(41), HEIGHT_KIND, 1)
+        .set_number(WireObjectRef::Id(41), HEIGHT_KIND + 1, 64.0)
+        .create(42, TYPE_SHADER_DRAWABLE, Some(WireObjectRef::Id(40)), None)
+        .set_asset(
+            WireObjectRef::Id(42),
+            PROP_SHADER_DRAWABLE_ASSET_ID,
+            "shaders/blue.wgsl",
+        );
+
+        // 3. Bottom-left (y in [64..128], x in [0..64]): `PushIsolation(opacity = 0.5)`
+        //    containing TWO independent shaders (red + blue overlapping) -> must blend once over white!
+        b.create(
+            50,
+            LAYOUT_COMPONENT,
+            Some(WireObjectRef::Loaded(0)),
+            Some(WireObjectRef::Id(10)),
+        )
+        .set_number(WireObjectRef::Id(50), PROP_OPACITY, 0.5)
+        .create(51, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(50)), None)
+        .set_unsigned(WireObjectRef::Id(51), DISPLAY, 1)
+        .set_unsigned(WireObjectRef::Id(51), POSITION, 2)
+        .set_unsigned(WireObjectRef::Id(51), INSET_LEFT_KIND, 1)
+        .set_number(WireObjectRef::Id(51), INSET_LEFT_KIND + 1, 0.0)
+        .set_unsigned(WireObjectRef::Id(51), INSET_TOP_KIND, 1)
+        .set_number(WireObjectRef::Id(51), INSET_TOP_KIND + 1, 64.0)
+        .set_unsigned(WireObjectRef::Id(51), WIDTH_KIND, 1)
+        .set_number(WireObjectRef::Id(51), WIDTH_KIND + 1, 64.0)
+        .set_unsigned(WireObjectRef::Id(51), HEIGHT_KIND, 1)
+        .set_number(WireObjectRef::Id(51), HEIGHT_KIND + 1, 64.0)
+        // First child: full red shader
+        .create(52, LAYOUT_COMPONENT, Some(WireObjectRef::Id(50)), None)
+        .create(53, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(52)), None)
+        .set_unsigned(WireObjectRef::Id(53), DISPLAY, 1)
+        .set_unsigned(WireObjectRef::Id(53), POSITION, 2)
+        .set_unsigned(WireObjectRef::Id(53), WIDTH_KIND, 1)
+        .set_number(WireObjectRef::Id(53), WIDTH_KIND + 1, 64.0)
+        .set_unsigned(WireObjectRef::Id(53), HEIGHT_KIND, 1)
+        .set_number(WireObjectRef::Id(53), HEIGHT_KIND + 1, 64.0)
+        .create(54, TYPE_SHADER_DRAWABLE, Some(WireObjectRef::Id(52)), None)
+        .set_asset(
+            WireObjectRef::Id(54),
+            PROP_SHADER_DRAWABLE_ASSET_ID,
+            "shaders/red.wgsl",
+        )
+        // Second child: right half blue shader overlapping red
+        .create(
+            55,
+            LAYOUT_COMPONENT,
+            Some(WireObjectRef::Id(50)),
+            Some(WireObjectRef::Id(52)),
+        )
+        .create(56, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(55)), None)
+        .set_unsigned(WireObjectRef::Id(56), DISPLAY, 1)
+        .set_unsigned(WireObjectRef::Id(56), POSITION, 2)
+        .set_unsigned(WireObjectRef::Id(56), INSET_LEFT_KIND, 1)
+        .set_number(WireObjectRef::Id(56), INSET_LEFT_KIND + 1, 32.0)
+        .set_unsigned(WireObjectRef::Id(56), WIDTH_KIND, 1)
+        .set_number(WireObjectRef::Id(56), WIDTH_KIND + 1, 32.0)
+        .set_unsigned(WireObjectRef::Id(56), HEIGHT_KIND, 1)
+        .set_number(WireObjectRef::Id(56), HEIGHT_KIND + 1, 64.0)
+        .create(57, TYPE_SHADER_DRAWABLE, Some(WireObjectRef::Id(55)), None)
+        .set_asset(
+            WireObjectRef::Id(57),
+            PROP_SHADER_DRAWABLE_ASSET_ID,
+            "shaders/blue.wgsl",
+        );
+
+        // 4. Backdrop-filter pill (`blur(6px)`) straddling the boundary between inverted-red
+        //    and inverted-green at (x in [24..40], y in [40..60]) -> promotes root to SceneTex!
+        b.create(
+            70,
+            LAYOUT_COMPONENT,
+            Some(WireObjectRef::Loaded(0)),
+            Some(WireObjectRef::Id(50)),
+        )
+        .create(71, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(70)), None)
+        .set_unsigned(WireObjectRef::Id(71), DISPLAY, 1)
+        .set_unsigned(WireObjectRef::Id(71), POSITION, 2)
+        .set_unsigned(WireObjectRef::Id(71), INSET_LEFT_KIND, 1)
+        .set_number(WireObjectRef::Id(71), INSET_LEFT_KIND + 1, 24.0)
+        .set_unsigned(WireObjectRef::Id(71), INSET_TOP_KIND, 1)
+        .set_number(WireObjectRef::Id(71), INSET_TOP_KIND + 1, 40.0)
+        .set_unsigned(WireObjectRef::Id(71), WIDTH_KIND, 1)
+        .set_number(WireObjectRef::Id(71), WIDTH_KIND + 1, 16.0)
+        .set_unsigned(WireObjectRef::Id(71), HEIGHT_KIND, 1)
+        .set_number(WireObjectRef::Id(71), HEIGHT_KIND + 1, 20.0)
+        .create(72, TYPE_BOX_FILTER, Some(WireObjectRef::Id(70)), None)
+        .set_number(WireObjectRef::Id(72), PROP_BACKDROP_BLUR, 6.0);
+
+        apply_nxcb_batch(player, b.finish());
+
+        let (pixels, stride) = render_and_readback_bgra(renderer, player, SIZE, 0xFFFF_FFFF);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let o = y * stride + x * 4;
+            [pixels[o], pixels[o + 1], pixels[o + 2], pixels[o + 3]]
+        };
+
+        // BGRA order: [B, G, R, A]
+        // Inside ShaderEffect (inverted):
+        // - (16, 16): red (200,0,0) inverted -> RGB(55, 255, 255) => BGRA(255, 255, 55, 255)
+        let inv_red = px(16, 16);
+        assert!(
+            inv_red[0].abs_diff(255) <= 2
+                && inv_red[1].abs_diff(255) <= 2
+                && inv_red[2].abs_diff(55) <= 2,
+            "inverted red shader pixel mismatch: BGRA={inv_red:?}"
+        );
+        // - (48, 16): green vector over red shader (z-order!) -> inverted RGB(255, 55, 255) => BGRA(255, 55, 255, 255)
+        let inv_green = px(48, 16);
+        assert!(
+            inv_green[0].abs_diff(255) <= 2
+                && inv_green[1].abs_diff(55) <= 2
+                && inv_green[2].abs_diff(255) <= 2,
+            "inverted overlapping green vector pixel mismatch: BGRA={inv_green:?}"
+        );
+        // - (80, 16): blue shader over green vector (z-order!) -> inverted RGB(255, 255, 55) => BGRA(55, 255, 255, 255)
+        let inv_blue = px(80, 16);
+        assert!(
+            inv_blue[0].abs_diff(55) <= 2
+                && inv_blue[1].abs_diff(255) <= 2
+                && inv_blue[2].abs_diff(255) <= 2,
+            "inverted overlapping blue shader pixel mismatch: BGRA={inv_blue:?}"
+        );
+        // - (110, 16): past x=96 overflow-hidden clip -> MUST remain un-inverted white background!
+        let clipped_out = px(110, 16);
+        assert!(
+            clipped_out[0] >= 253 && clipped_out[1] >= 253 && clipped_out[2] >= 253,
+            "blue shader overflowing clip box must be clipped cleanly: BGRA={clipped_out:?}"
+        );
+
+        // Inside PushIsolation(opacity = 0.5) over white:
+        // - (16, 96): red shader at 0.5 over white -> RGB(228, 128, 128) => BGRA(128, 128, 228)
+        let iso_red = px(16, 96);
+        assert!(
+            iso_red[0].abs_diff(128) <= 2
+                && iso_red[1].abs_diff(128) <= 2
+                && iso_red[2].abs_diff(228) <= 2,
+            "isolated hoisted red shader pixel mismatch: BGRA={iso_red:?}"
+        );
+        // - (48, 96): blue shader overlapping red at 0.5 over white (single blend, zero red leak!)
+        //   -> RGB(128, 128, 228) => BGRA(228, 128, 128)
+        let iso_blue = px(48, 96);
+        assert!(
+            iso_blue[0].abs_diff(228) <= 2
+                && iso_blue[1].abs_diff(128) <= 2
+                && iso_blue[2].abs_diff(128) <= 2,
+            "isolated hoisted overlapping blue shader must not double-blend red: BGRA={iso_blue:?}"
+        );
+
+        // Inside backdrop-filter pill at seam (32, 50): blur mixes inverted-red RGB(55,255,255)
+        // and inverted-green RGB(255,55,255) -> both R and G are intermediate (~120..190), B stays ~255!
+        let glass = px(32, 50);
+        assert!(
+            glass[0] >= 245 && glass[1] > 90 && glass[1] < 220 && glass[2] > 90 && glass[2] < 220,
+            "backdrop-filter over dependent ShaderEffect must sample blurred inverted seam: BGRA={glass:?}"
+        );
+
+        assert_eq!(unsafe { nux_player_free(player) }, NuxStatus::Ok);
+        assert_eq!(
+            unsafe { nux_artboard_instance_free(artboard) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
+        assert_eq!(unsafe { nux_renderer_free(renderer) }, NuxStatus::Ok);
+    });
+}
+
 #[test]
 fn uncollapsing_display_none_child_in_translated_ancestor_renders_in_place_on_metal() {
     use runtime_test_support::nxcb_wire::{WireCommandBuffer, WireObjectRef};

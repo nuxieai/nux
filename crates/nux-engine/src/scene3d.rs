@@ -8051,6 +8051,16 @@ impl Scene3dTable {
             }
         }
 
+        let ore_begin = if self.flush_ore_before_draw {
+            factory.canvas_content_host().and_then(|host| {
+                let h = host.borrow();
+                h.supports_interleaved_ore()
+                    .then(|| h.begin_independent_ore())
+                    .flatten()
+            })
+        } else {
+            None
+        };
         let world_rc = Rc::clone(&self.entries[id.as_usize()].world);
         world_rc.borrow_mut().update_world_transforms();
 
@@ -10042,7 +10052,7 @@ impl Scene3dTable {
                 && let Some(host) = factory.canvas_content_host()
                 && host.borrow().supports_interleaved_ore()
             {
-                host.borrow_mut().flush_interleaved_ore();
+                host.borrow_mut().hoist_independent_ore(&canvas, ore_begin);
             }
             let sx = width / pixel_w as f32;
             let sy = height / pixel_h as f32;

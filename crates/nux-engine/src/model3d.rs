@@ -1651,6 +1651,16 @@ impl Model3dTable {
             height: pixel_h,
         };
 
+        let ore_begin = if self.flush_ore_before_draw {
+            factory.canvas_content_host().and_then(|host| {
+                let h = host.borrow();
+                h.supports_interleaved_ore()
+                    .then(|| h.begin_independent_ore())
+                    .flatten()
+            })
+        } else {
+            None
+        };
         let (rendered_canvas, err) = if let Some(entry_mut) = self.models.get_mut(id.as_usize()) {
             match self
                 .gpu
@@ -1674,7 +1684,7 @@ impl Model3dTable {
                 && let Some(host) = factory.canvas_content_host()
                 && host.borrow().supports_interleaved_ore()
             {
-                host.borrow_mut().flush_interleaved_ore();
+                host.borrow_mut().hoist_independent_ore(&canvas, ore_begin);
             }
             let scale_x = width / pixel_w as f32;
             let scale_y = height / pixel_h as f32;

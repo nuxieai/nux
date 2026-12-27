@@ -86,6 +86,16 @@ impl DeferredCanvasHost for SessionHost {
     fn flush_interleaved_ore(&mut self) {
         self.session.flush_interleaved_ore();
     }
+    fn begin_independent_ore(&self) -> Option<u32> {
+        self.session.begin_independent_ore()
+    }
+    fn hoist_independent_ore(
+        &mut self,
+        output_canvas: &RenderCanvasHandle,
+        ore_begin: Option<u32>,
+    ) {
+        self.session.hoist_independent_ore(output_canvas, ore_begin);
+    }
 }
 
 struct SessionFactory {
@@ -802,6 +812,16 @@ fn cross_player_external_backdrop_root_blurs_lower_layer_and_handles_reduce_tran
         fn flush_interleaved_ore(&mut self) {
             self.inner.flush_interleaved_ore();
         }
+        fn begin_independent_ore(&self) -> Option<u32> {
+            self.inner.begin_independent_ore()
+        }
+        fn hoist_independent_ore(
+            &mut self,
+            output_canvas: &RenderCanvasHandle,
+            ore_begin: Option<u32>,
+        ) {
+            self.inner.hoist_independent_ore(output_canvas, ore_begin);
+        }
     }
     let caps = ReplayCaps {
         features: Features::default(),
@@ -908,5 +928,269 @@ fn cross_player_external_backdrop_root_blurs_lower_layer_and_handles_reduce_tran
         ends_n.get(),
         2,
         "both nested capture and borrowed root must each close end_canvas_content exactly once"
+    );
+}
+
+#[test]
+fn independent_shaders_inside_offscreen_captures_hoist_without_splitting_canvas() {
+    use nux_engine::shader::{
+        PROP_SHADER_DRAWABLE_ASSET_ID, PROP_SHADER_EFFECT_ASSET_ID, PROP_SHADER_EFFECT_ENABLED,
+        TYPE_SHADER_DRAWABLE, TYPE_SHADER_EFFECT,
+    };
+    use nux_render_api::shader_asset::{
+        NUX_INTERFACE_SECTION, RSTB_MAGIC, RSTB_VERSION, WGSL_BINDING_MAP_TARGET,
+        WGSL_SOURCE_TARGET,
+    };
+    use nux_render_api::{
+        Material3dFlags, ShaderGeometryKind, ShaderHookKind, ShaderInterface, ShaderReadFlags,
+        encode_shader_interface,
+    };
+
+    // Build minimal valid RSTB v4 + NXIF shader artifacts (WGSL source + binding map) so
+    // `DeferredSession` records real ORE render passes for every shader node.
+    let make_rstb = |hook_kind: ShaderHookKind, uses_layer: bool| -> Vec<u8> {
+        let iface = ShaderInterface {
+            hook_kind,
+            geometry: ShaderGeometryKind::Quad,
+            reads: ShaderReadFlags {
+                uses_layer,
+                ..ShaderReadFlags::default()
+            },
+            ubo_size: 0,
+            fields: Vec::new(),
+            textures: Vec::new(),
+            passes: Vec::new(),
+            material_flags: Material3dFlags::default(),
+        };
+        let nxif = encode_shader_interface(&iface).expect("encode NXIF");
+        let wgsl_src = b"@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } @fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+        let mut wgsl_blob = vec![2u8]; // 2 entries: vs_main + fs_main
+        for (stage, name) in [(0u8, b"vs_main" as &[u8]), (1u8, b"fs_main" as &[u8])] {
+            wgsl_blob.push(stage);
+            wgsl_blob.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            wgsl_blob.extend_from_slice(name);
+            wgsl_blob.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            wgsl_blob.extend_from_slice(name);
+        }
+        wgsl_blob.extend_from_slice(&(wgsl_src.len() as u32).to_le_bytes());
+        wgsl_blob.extend_from_slice(wgsl_src);
+        let bmap: Vec<u8> = vec![3, 2, 18, 0, 0, 0, 0, 0, 9, 0, 0, 0];
+
+        let variants: &[(u8, &[u8])] = &[
+            (WGSL_SOURCE_TARGET, &wgsl_blob),
+            (WGSL_BINDING_MAP_TARGET, &bmap),
+        ];
+        let sections: &[(u8, &[u8])] = &[(NUX_INTERFACE_SECTION, &nxif)];
+        let mut out = vec![0x00u8]; // unsigned envelope
+        out.extend_from_slice(&RSTB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&RSTB_VERSION.to_le_bytes());
+        out.push(variants.len() as u8);
+        out.push(sections.len() as u8);
+        let mut offset = 0u32;
+        for &(target, blob) in variants {
+            out.push(target);
+            out.extend_from_slice(&offset.to_le_bytes());
+            out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+            offset = offset.wrapping_add(blob.len() as u32);
+        }
+        for &(tag, payload) in sections {
+            out.push(tag);
+            out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+        for &(_, blob) in variants {
+            out.extend_from_slice(blob);
+        }
+        out
+    };
+
+    // Scene 1: 4 independent <shader> nodes interleaved with vector boxes inside a
+    // `PushShaderEffect` (mirroring `rubber-stamp-passport`'s `leaf.wgsl` `Cc(20)`).
+    let mut scene = Scene::with_size(400.0, 400.0);
+    scene
+        .register_shader_asset(1, "shaders/paper.wgsl", make_rstb(ShaderHookKind::Surface, false))
+        .expect("register surface shader");
+    scene
+        .register_shader_asset(2, "shaders/leaf.wgsl", make_rstb(ShaderHookKind::LayerEffect, true))
+        .expect("register effect shader");
+
+    let mut b = NxcbBuilder::new();
+    add_box(
+        &mut b,
+        10,
+        ObjectRef::Loaded(0),
+        None,
+        0.0,
+        0.0,
+        400.0,
+        400.0,
+        Some(0xFF10_2030),
+        None,
+    );
+    b.create(15, TYPE_SHADER_EFFECT, Some(ObjectRef::Id(10)), None)
+        .set_unsigned(ObjectRef::Id(15), PROP_SHADER_EFFECT_ASSET_ID, 2)
+        .set_bool(ObjectRef::Id(15), PROP_SHADER_EFFECT_ENABLED, true);
+    let mut prev_child: Option<ObjectRef> = None;
+    for i in 0..4u64 {
+        let base = 100 + i * 20;
+        add_box(
+            &mut b,
+            base,
+            ObjectRef::Id(10),
+            prev_child,
+            10.0 + i as f32 * 80.0,
+            10.0,
+            60.0,
+            60.0,
+            Some(0xFF33_4455),
+            None,
+        );
+        b.create(base + 10, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(base)), None)
+            .set_unsigned(
+                ObjectRef::Id(base + 10),
+                PROP_SHADER_DRAWABLE_ASSET_ID,
+                1,
+            );
+        prev_child = Some(ObjectRef::Id(base));
+    }
+    scene.apply_command_buffer(&b.finish()).unwrap();
+    scene.advance(0.0);
+
+    let (mut session, mut factory, _allocs) = make_session_factory(ShaderTarget::wgsl);
+    let screen = session.screen_renderer(0);
+    let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+    assert_eq!(stats.draw.shaders_drawn, 4);
+    assert_eq!(stats.draw.shader_effects_applied, 1);
+
+    let frame = take_frame(&mut session);
+    let ore_segs = frame
+        .segments
+        .iter()
+        .filter(|s| s.target == SegmentTarget::Ore)
+        .count();
+    let canvas_segs: Vec<_> = frame
+        .segments
+        .iter()
+        .filter(|s| s.target == SegmentTarget::Canvas)
+        .collect();
+    let preserve_segs = canvas_segs
+        .iter()
+        .filter(|s| s.preserve_contents)
+        .count();
+    assert_eq!(
+        ore_segs, 1,
+        "all 4 independent shaders inside PushShaderEffect must hoist into 1 pre-canvas ORE slice"
+    );
+    assert_eq!(
+        canvas_segs.len(),
+        1,
+        "PushShaderEffect capture canvas must NOT split across 4 independent shaders"
+    );
+    assert_eq!(
+        preserve_segs, 0,
+        "0 preserve_contents splits expected for independent shaders inside PushShaderEffect"
+    );
+
+    // Scene 2: `SceneTex` (via backdrop-filter) + independent shader + nested PushShaderEffect
+    // containing another independent shader (mirroring `woolgathering`).
+    let mut wool = Scene::with_size(400.0, 400.0);
+    wool.register_shader_asset(1, "shaders/sky.wgsl", make_rstb(ShaderHookKind::Surface, false))
+        .expect("register sky");
+    wool.register_shader_asset(2, "shaders/lens.wgsl", make_rstb(ShaderHookKind::LayerEffect, true))
+        .expect("register lens");
+
+    let mut bw = NxcbBuilder::new();
+    // Background fill + independent sky shader inside SceneTex.
+    add_box(
+        &mut bw,
+        10,
+        ObjectRef::Loaded(0),
+        None,
+        0.0,
+        0.0,
+        400.0,
+        400.0,
+        Some(0xFFA4_B9D4),
+        None,
+    );
+    bw.create(15, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(10)), None)
+        .set_unsigned(ObjectRef::Id(15), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+    // Nested PushShaderEffect (`lens`) wrapping an independent shader inside it.
+    add_box(
+        &mut bw,
+        30,
+        ObjectRef::Loaded(0),
+        Some(ObjectRef::Id(10)),
+        0.0,
+        0.0,
+        400.0,
+        400.0,
+        None,
+        None,
+    );
+    bw.create(35, TYPE_SHADER_EFFECT, Some(ObjectRef::Id(30)), None)
+        .set_unsigned(ObjectRef::Id(35), PROP_SHADER_EFFECT_ASSET_ID, 2)
+        .set_bool(ObjectRef::Id(35), PROP_SHADER_EFFECT_ENABLED, true);
+    add_box(
+        &mut bw,
+        40,
+        ObjectRef::Id(30),
+        None,
+        0.0,
+        0.0,
+        400.0,
+        400.0,
+        None,
+        None,
+    );
+    bw.create(45, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(40)), None)
+        .set_unsigned(ObjectRef::Id(45), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+    // Single backdrop-filter button on top.
+    add_box(
+        &mut bw,
+        60,
+        ObjectRef::Loaded(0),
+        Some(ObjectRef::Id(30)),
+        320.0,
+        320.0,
+        44.0,
+        44.0,
+        Some(0x661A_2713),
+        Some(8.0),
+    );
+    wool.apply_command_buffer(&bw.finish()).unwrap();
+    wool.advance(0.0);
+
+    let (mut session_w, mut factory_w, _) = make_session_factory(ShaderTarget::wgsl);
+    let screen_w = session_w.screen_renderer(0);
+    let stats_w = wool.draw(screen_w.borrow_mut().as_mut(), &mut factory_w);
+    assert_eq!(stats_w.draw.shaders_drawn, 2);
+    assert_eq!(stats_w.draw.shader_effects_applied, 1);
+    assert_eq!(stats_w.draw.backdrop_splits, 1);
+
+    let frame_w = take_frame(&mut session_w);
+    let ore_w = frame_w
+        .segments
+        .iter()
+        .filter(|s| s.target == SegmentTarget::Ore)
+        .count();
+    let preserve_w = frame_w
+        .segments
+        .iter()
+        .filter(|s| s.target == SegmentTarget::Canvas && s.preserve_contents)
+        .count();
+    // Expect 3 ORE slices total:
+    //   1) hoisted [sky + inner surface shader] merged BEFORE SceneTex opens
+    //   2) dependent `lens` shader-effect reading nested capture
+    //   3) dependent `backdrop-filter` blur reading SceneTex
+    assert_eq!(
+        ore_w, 3,
+        "sky and nested surface shader must hoist & merge into 1 pre-canvas ORE slice, leaving 3 total ORE slices (hoisted + lens + backdrop)"
+    );
+    // Expect only 2 preserve_contents resumptions on SceneTex (after lens + after backdrop),
+    // with ZERO splits on the nested lens capture canvas and ZERO splits for sky!
+    assert_eq!(
+        preserve_w, 2,
+        "only post-lens and post-backdrop SceneTex resumptions should preserve contents"
     );
 }

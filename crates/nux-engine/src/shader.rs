@@ -2097,6 +2097,16 @@ impl ShaderTable {
 
         let mut final_canvas: Option<RenderCanvasHandle> = None;
         let mut err: Option<String> = None;
+        let ore_begin = if self.flush_ore_before_draw {
+            factory.canvas_content_host().and_then(|host| {
+                let h = host.borrow();
+                h.supports_interleaved_ore()
+                    .then(|| h.begin_independent_ore())
+                    .flatten()
+            })
+        } else {
+            None
+        };
         if target_bytes > MAX_SHADER_AGGREGATE_TARGET_BYTES {
             err = Some(format!(
                 "glyph shader target allocation ({target_bytes} bytes) exceeds per-instance budget of {MAX_SHADER_AGGREGATE_TARGET_BYTES} bytes"
@@ -2165,7 +2175,7 @@ impl ShaderTable {
                 && let Some(host) = factory.canvas_content_host()
                 && host.borrow().supports_interleaved_ore()
             {
-                host.borrow_mut().flush_interleaved_ore();
+                host.borrow_mut().hoist_independent_ore(&canvas, ore_begin);
             }
             let effective_opacity = (opacity * paint_opacity).clamp(0.0, 1.0);
             let img = canvas.borrow().render_image();
@@ -2395,6 +2405,16 @@ impl ShaderTable {
             (b.width(), b.height())
         });
 
+        let ore_begin = if self.flush_ore_before_draw && layer_canvas.is_none() {
+            factory.canvas_content_host().and_then(|host| {
+                let h = host.borrow();
+                h.supports_interleaved_ore()
+                    .then(|| h.begin_independent_ore())
+                    .flatten()
+            })
+        } else {
+            None
+        };
         if child_passes.len() > MAX_SHADER_PASSES {
             err = Some(format!(
                 "shader pass count ({}) exceeds per-instance budget of {MAX_SHADER_PASSES}",
@@ -2684,7 +2704,11 @@ impl ShaderTable {
                 && let Some(host) = factory.canvas_content_host()
                 && host.borrow().supports_interleaved_ore()
             {
-                host.borrow_mut().flush_interleaved_ore();
+                if layer_canvas.is_none() {
+                    host.borrow_mut().hoist_independent_ore(&canvas, ore_begin);
+                } else {
+                    host.borrow_mut().flush_interleaved_ore();
+                }
             }
             let effective_opacity = if role == ShaderNodeRole::Paint {
                 (opacity * paint_opacity).clamp(0.0, 1.0)

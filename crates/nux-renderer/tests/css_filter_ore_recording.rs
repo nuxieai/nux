@@ -278,14 +278,23 @@ fn interleaved_ore_and_resume_canvas_replay_in_chronological_order() {
         Rc::from(NullFactory::new().decode_image(&[]).expect("null image"));
     let canvas: RenderCanvasHandle = Rc::new(RefCell::new(Box::new(DummyCanvas(64, 64, img))));
     let screen = session.screen_renderer(0);
+    let draw_unit_path = |session: &mut DeferredSession, r: &mut dyn Renderer| {
+        let mut raw = nux_render_api::RawPath::default();
+        raw.move_to(0.0, 0.0);
+        raw.line_to(10.0, 0.0);
+        raw.line_to(10.0, 10.0);
+        raw.close();
+        let path = session.make_render_path(raw, nux_render_api::FillRule::NonZero);
+        let paint = session.make_render_paint();
+        r.draw_path(path.as_ref(), paint.as_ref());
+    };
 
-    // 1. Begin canvas content (clear).
+    // 1. Begin canvas content (clear) with an actual draw command.
     {
         let mut r = session
             .begin_canvas_content(canvas.clone(), 0xFF11_2233)
             .expect("canvas begin");
-        r.save();
-        r.restore();
+        draw_unit_path(&mut session, r.as_mut());
     }
     session.end_canvas_content(&canvas);
 
@@ -302,13 +311,12 @@ fn interleaved_ore_and_resume_canvas_replay_in_chronological_order() {
     }
     session.flush_interleaved_ore();
 
-    // 3. Resume the same canvas preserving pixels (`LoadAction::preserveRenderTarget`).
+    // 3. Resume the same canvas preserving pixels (`LoadAction::preserveRenderTarget`) with a draw.
     {
         let mut r = session
             .resume_canvas_content(canvas.clone())
             .expect("canvas resume");
-        r.save();
-        r.restore();
+        draw_unit_path(&mut session, r.as_mut());
     }
     session.end_canvas_content(&canvas);
 
@@ -422,20 +430,32 @@ fn interleaved_replay_defers_screen_until_offscreen_completes_and_restores_inter
 
     // 0. Native CAPI entry points record `screen.save()` BEFORE scene draw opens offscreen canvases.
     screen.borrow_mut().save();
+    let make_draw = |session: &mut DeferredSession| {
+        let mut raw = nux_render_api::RawPath::default();
+        raw.move_to(0.0, 0.0);
+        raw.line_to(12.0, 0.0);
+        raw.line_to(12.0, 12.0);
+        raw.close();
+        (
+            session.make_render_path(raw, nux_render_api::FillRule::NonZero),
+            session.make_render_paint(),
+        )
+    };
+    let (path, paint) = make_draw(&mut session);
 
-    // 1. Open outer canvas and install a 2x capture transform.
+    // 1. Open outer canvas, install a 2x capture transform, and paint content before interruption.
     let mut outer_r = session
         .begin_canvas_content(outer.clone(), 0)
         .expect("outer begin");
     outer_r.transform(Mat2D([2.0, 0.0, 0.0, 2.0, 10.0, 20.0]));
+    outer_r.draw_path(path.as_ref(), paint.as_ref());
 
     // 2. Open nested inner canvas, draw, close it.
     {
         let mut inner_r = session
             .begin_canvas_content(inner.clone(), 0)
             .expect("inner begin");
-        inner_r.save();
-        inner_r.restore();
+        inner_r.draw_path(path.as_ref(), paint.as_ref());
     }
     session.end_canvas_content(&inner);
 
@@ -453,8 +473,7 @@ fn interleaved_replay_defers_screen_until_offscreen_completes_and_restores_inter
     session.flush_interleaved_ore();
 
     // 4. Composite onto outer canvas (must see the restored 2x capture transform on replay!).
-    outer_r.save();
-    outer_r.restore();
+    outer_r.draw_path(path.as_ref(), paint.as_ref());
     drop(outer_r);
     session.end_canvas_content(&outer);
 
@@ -601,4 +620,861 @@ fn interleaved_replay_defers_screen_until_offscreen_completes_and_restores_inter
         &[Mat2D([2.0, 0.0, 0.0, 2.0, 10.0, 20.0])],
         "resumed interrupted outer canvas must restore its recorded capture transform"
     );
+}
+
+#[test]
+fn independent_ore_hoisting_eliminates_open_canvas_splits_and_merges_batch() {
+    use nux_ore_metal::types::{BufferDesc, BufferUsage};
+    use nux_render_api::{
+        BlendMode, ImageSampler, PersistentFactory, PersistentFactoryContext, RecordingFactory,
+    };
+    use nux_renderer::deferred::cmd::deferred_replayer::{
+        DeferredFrameSink, DeferredReplayer, take_frame,
+    };
+    use nux_renderer::deferred::cmd::deferred_session::SegmentTarget;
+    use nux_renderer::deferred::cmd::render_replay::RendererOwner;
+
+    let mut session = DeferredSession::with_caps(ReplayCaps::default());
+    let make_canvas = |w: u32, h: u32| -> RenderCanvasHandle {
+        let img: Rc<dyn RenderImage> =
+            Rc::from(NullFactory::new().decode_image(&[]).expect("null img"));
+        Rc::new(RefCell::new(Box::new(DummyCanvas(w, h, img))))
+    };
+    let outer = make_canvas(256, 256);
+    let sh1 = make_canvas(64, 64);
+    let sh2 = make_canvas(64, 64);
+    let sh3 = make_canvas(64, 64);
+    let screen = session.screen_renderer(0);
+    let mut raw = nux_render_api::RawPath::default();
+    raw.move_to(0.0, 0.0);
+    raw.line_to(10.0, 0.0);
+    raw.line_to(10.0, 10.0);
+    raw.close();
+    let path = session.make_render_path(raw, nux_render_api::FillRule::NonZero);
+    let paint = session.make_render_paint();
+
+    // Open an offscreen canvas and interleave vector draws with 3 independent ORE producers.
+    let mut outer_r = session
+        .begin_canvas_content(outer.clone(), 0)
+        .expect("outer begin");
+    outer_r.draw_path(path.as_ref(), paint.as_ref());
+    for producer_canvas in [&sh1, &sh2, &sh3] {
+        let ore_begin = session.begin_independent_ore();
+        {
+            let mut ore = session.ore_context.borrow_mut();
+            let _ = ore.makeBuffer(&BufferDesc {
+                size: 64,
+                usage: BufferUsage::uniform,
+                data: None,
+                immutable: false,
+                label: None,
+            });
+        }
+        session.hoist_independent_ore(producer_canvas, ore_begin);
+        let img = producer_canvas.borrow().render_image();
+        outer_r.draw_image(
+            Some(img.as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            BlendMode::SrcOver,
+            1.0,
+        );
+        outer_r.draw_path(path.as_ref(), paint.as_ref());
+    }
+    drop(outer_r);
+    session.end_canvas_content(&outer);
+    screen.borrow_mut().draw_image(
+        Some(outer.borrow().render_image().as_ref()),
+        ImageSampler::LINEAR_CLAMP,
+        BlendMode::SrcOver,
+        1.0,
+    );
+
+    let frame = take_frame(&mut session);
+    let ore_segs: Vec<_> = frame
+        .segments
+        .iter()
+        .filter(|s| s.target == SegmentTarget::Ore)
+        .collect();
+    let canvas_segs: Vec<_> = frame
+        .segments
+        .iter()
+        .filter(|s| s.target == SegmentTarget::Canvas)
+        .collect();
+    assert_eq!(
+        ore_segs.len(),
+        1,
+        "all 3 independent ORE producers must merge into 1 pre-canvas ORE segment"
+    );
+    assert_eq!(
+        canvas_segs.len(),
+        1,
+        "open offscreen canvas must NOT split on independent ORE producers"
+    );
+    assert!(canvas_segs[0].starts_frame && !canvas_segs[0].preserve_contents);
+
+    struct TraceSink {
+        factory: PersistentFactory<RecordingFactory>,
+        events: Rc<RefCell<Vec<&'static str>>>,
+        ore: OreContextHandle,
+    }
+    impl DeferredFrameSink for TraceSink {
+        fn factory(&mut self) -> PersistentFactoryContext {
+            self.factory.persistent_context().unwrap()
+        }
+        fn render_context(&mut self) -> Option<PersistentFactoryContext> {
+            self.factory.persistent_context()
+        }
+        fn ore_context(&mut self) -> Option<OreContextHandle> {
+            Some(Rc::clone(&self.ore))
+        }
+        fn begin_screen_frame(&mut self, _: u64) -> Option<RendererOwner> {
+            self.events.borrow_mut().push("begin_screen");
+            Some(Rc::new(RefCell::new(
+                Box::new(RecordingFactory::new().make_renderer()) as Box<dyn Renderer>,
+            )))
+        }
+        fn begin_ore_frame(&mut self) {
+            self.events.borrow_mut().push("begin_ore");
+        }
+        fn end_ore_frame(&mut self) {
+            self.events.borrow_mut().push("end_ore");
+        }
+        fn begin_canvas_content(
+            &mut self,
+            _: RenderCanvasHandle,
+            _: u32,
+        ) -> Option<RendererOwner> {
+            self.events.borrow_mut().push("begin_canvas_clear");
+            Some(Rc::new(RefCell::new(
+                Box::new(RecordingFactory::new().make_renderer()) as Box<dyn Renderer>,
+            )))
+        }
+        fn begin_canvas_content_preserving(&mut self, _: RenderCanvasHandle) -> Option<RendererOwner> {
+            self.events.borrow_mut().push("begin_canvas_preserve");
+            Some(Rc::new(RefCell::new(
+                Box::new(RecordingFactory::new().make_renderer()) as Box<dyn Renderer>,
+            )))
+        }
+        fn end_canvas_content(&mut self) {
+            self.events.borrow_mut().push("end_canvas");
+        }
+    }
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let replay_ore = DeferredSession::with_caps(ReplayCaps::default())
+        .ore_context
+        .clone();
+    let mut sink = TraceSink {
+        factory: PersistentFactory::new(RecordingFactory::new()),
+        events: Rc::clone(&events),
+        ore: replay_ore,
+    };
+    DeferredReplayer::default().replay_frame(&frame, &mut sink);
+    assert_eq!(
+        events.borrow().as_slice(),
+        &[
+            "begin_ore",
+            "end_ore",
+            "begin_canvas_clear",
+            "end_canvas",
+            "begin_screen",
+        ]
+    );
+}
+
+#[test]
+fn independent_ore_commutes_across_canvases_and_respects_war_and_raw_hazards() {
+    use nux_ore_metal::types::{BufferDesc, BufferUsage};
+    use nux_render_api::{BlendMode, ImageSampler};
+    use nux_renderer::deferred::cmd::deferred_replayer::take_frame;
+    use nux_renderer::deferred::cmd::deferred_session::SegmentTarget;
+
+    let make_canvas = |w: u32, h: u32| -> RenderCanvasHandle {
+        let img: Rc<dyn RenderImage> =
+            Rc::from(NullFactory::new().decode_image(&[]).expect("null img"));
+        Rc::new(RefCell::new(Box::new(DummyCanvas(w, h, img))))
+    };
+    let record_ore_buf = |session: &mut DeferredSession| {
+        let mut ore = session.ore_context.borrow_mut();
+        let _ = ore.makeBuffer(&BufferDesc {
+            size: 64,
+            usage: BufferUsage::uniform,
+            data: None,
+            immutable: false,
+            label: None,
+        });
+    };
+
+    // A. Independent producer inside `inner` commutes past `outer` to merge into the earlier ORE batch.
+    {
+        let mut session = DeferredSession::with_caps(ReplayCaps::default());
+        let outer = make_canvas(256, 256);
+        let inner = make_canvas(128, 128);
+        let sh1 = make_canvas(64, 64);
+        let sh2 = make_canvas(64, 64);
+
+        let mut outer_r = session.begin_canvas_content(outer.clone(), 0).unwrap();
+        let b1 = session.begin_independent_ore();
+        record_ore_buf(&mut session);
+        session.hoist_independent_ore(&sh1, b1);
+        outer_r.draw_image(
+            Some(sh1.borrow().render_image().as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            BlendMode::SrcOver,
+            1.0,
+        );
+        {
+            let mut inner_r = session.begin_canvas_content(inner.clone(), 0).unwrap();
+            let b2 = session.begin_independent_ore();
+            record_ore_buf(&mut session);
+            session.hoist_independent_ore(&sh2, b2);
+            inner_r.draw_image(
+                Some(sh2.borrow().render_image().as_ref()),
+                ImageSampler::LINEAR_CLAMP,
+                BlendMode::SrcOver,
+                1.0,
+            );
+        }
+        session.end_canvas_content(&inner);
+        drop(outer_r);
+        session.end_canvas_content(&outer);
+
+        let frame = take_frame(&mut session);
+        let ore_count = frame
+            .segments
+            .iter()
+            .filter(|s| s.target == SegmentTarget::Ore)
+            .count();
+        assert_eq!(
+            ore_count, 1,
+            "independent ORE in inner canvas must commute past outer canvas and merge into 1 ORE batch"
+        );
+        assert_eq!(frame.segments[0].target, SegmentTarget::Ore);
+    }
+
+    // B. WAR hazard in the same canvas segment (overwriting `sh1` after `outer` already sampled `sh1`)
+    //    must fall back to `flush_interleaved_ore` so both draws see their respective frames.
+    {
+        let mut session = DeferredSession::with_caps(ReplayCaps::default());
+        let outer = make_canvas(256, 256);
+        let sh1 = make_canvas(64, 64);
+        let mut outer_r = session.begin_canvas_content(outer.clone(), 0).unwrap();
+
+        let b1 = session.begin_independent_ore();
+        record_ore_buf(&mut session);
+        session.hoist_independent_ore(&sh1, b1);
+        outer_r.draw_image(
+            Some(sh1.borrow().render_image().as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            BlendMode::SrcOver,
+            1.0,
+        );
+
+        let b2 = session.begin_independent_ore();
+        record_ore_buf(&mut session);
+        session.hoist_independent_ore(&sh1, b2);
+        outer_r.draw_image(
+            Some(sh1.borrow().render_image().as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            BlendMode::SrcOver,
+            1.0,
+        );
+        drop(outer_r);
+        session.end_canvas_content(&outer);
+
+        let frame = take_frame(&mut session);
+        let ore_count = frame
+            .segments
+            .iter()
+            .filter(|s| s.target == SegmentTarget::Ore)
+            .count();
+        let preserve_count = frame
+            .segments
+            .iter()
+            .filter(|s| s.target == SegmentTarget::Canvas && s.preserve_contents)
+            .count();
+        assert_eq!(ore_count, 2, "WAR hazard must emit a second chronological ORE slice");
+        assert_eq!(
+            preserve_count, 1,
+            "WAR hazard must split and preserve the open canvas before the second write"
+        );
+    }
+
+    // C. Cross-canvas WAR hazard: `outer` already sampled `sh2`, so `inner` rewriting `sh2`
+    //    must NOT commute ahead of `outer`.
+    {
+        let mut session = DeferredSession::with_caps(ReplayCaps::default());
+        let outer = make_canvas(256, 256);
+        let inner = make_canvas(128, 128);
+        let sh1 = make_canvas(64, 64);
+        let sh2 = make_canvas(64, 64);
+
+        let mut outer_r = session.begin_canvas_content(outer.clone(), 0).unwrap();
+        let b1 = session.begin_independent_ore();
+        record_ore_buf(&mut session);
+        session.hoist_independent_ore(&sh1, b1);
+        outer_r.draw_image(
+            Some(sh2.borrow().render_image().as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            BlendMode::SrcOver,
+            1.0,
+        );
+        {
+            let mut inner_r = session.begin_canvas_content(inner.clone(), 0).unwrap();
+            let b2 = session.begin_independent_ore();
+            record_ore_buf(&mut session);
+            session.hoist_independent_ore(&sh2, b2);
+            inner_r.draw_image(
+                Some(sh2.borrow().render_image().as_ref()),
+                ImageSampler::LINEAR_CLAMP,
+                BlendMode::SrcOver,
+                1.0,
+            );
+        }
+        session.end_canvas_content(&inner);
+        drop(outer_r);
+        session.end_canvas_content(&outer);
+
+        let frame = take_frame(&mut session);
+        let targets: Vec<_> = frame.segments.iter().map(|s| s.target).collect();
+        // Expect Ore(sh1) -> Canvas(outer reading old sh2) -> Ore(sh2) -> Canvas(inner reading new sh2) -> Canvas(outer empty)
+        let first_outer = frame
+            .segments
+            .iter()
+            .position(|s| s.target == SegmentTarget::Canvas && s.starts_frame)
+            .unwrap();
+        let second_ore = frame
+            .segments
+            .iter()
+            .rposition(|s| s.target == SegmentTarget::Ore)
+            .unwrap();
+        assert!(
+            second_ore > first_outer,
+            "second ORE writing sh2 must remain AFTER outer canvas that sampled old sh2; segments={targets:?}"
+        );
+    }
+
+    // D. RAW hazard defense-in-depth: if the ORE slice wraps the currently open canvas
+    //    via `recordWrapCanvasImage`, `hoist_independent_ore` must fall back to splitting.
+    {
+        let mut session = DeferredSession::with_caps(ReplayCaps::default());
+        let outer = make_canvas(256, 256);
+        let sh_out = make_canvas(64, 64);
+        let mut outer_r = session.begin_canvas_content(outer.clone(), 0).unwrap();
+        let b = session.begin_independent_ore();
+        {
+            let info = nux_render_api::canvas_texture_info(&outer);
+            let _ = session.ore_context.borrow_mut().recordWrapCanvasImage(info);
+        }
+        session.hoist_independent_ore(&sh_out, b);
+        outer_r.draw_image(
+            Some(sh_out.borrow().render_image().as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            BlendMode::SrcOver,
+            1.0,
+        );
+        drop(outer_r);
+        session.end_canvas_content(&outer);
+
+        let frame = take_frame(&mut session);
+        let first_canvas = frame
+            .segments
+            .iter()
+            .position(|s| s.target == SegmentTarget::Canvas && s.starts_frame)
+            .unwrap();
+        let ore_pos = frame
+            .segments
+            .iter()
+            .position(|s| s.target == SegmentTarget::Ore)
+            .unwrap();
+        assert!(
+            first_canvas < ore_pos,
+            "ORE pass referencing the open canvas must NOT hoist ahead of that canvas"
+        );
+    }
+}
+
+#[test]
+fn drawless_canvas_clear_defers_safely_and_skips_noop_preserve_splits() {
+    use nux_ore_metal::types::{BufferDesc, BufferUsage};
+    use nux_render_api::{Mat2D, PersistentFactory, PersistentFactoryContext, RecordingFactory};
+    use nux_renderer::deferred::cmd::deferred_replayer::{
+        DeferredFrameSink, DeferredReplayer, take_frame,
+    };
+    use nux_renderer::deferred::cmd::render_replay::RendererOwner;
+
+    let make_canvas = |w: u32, h: u32| -> RenderCanvasHandle {
+        let img: Rc<dyn RenderImage> =
+            Rc::from(NullFactory::new().decode_image(&[]).expect("null img"));
+        Rc::new(RefCell::new(Box::new(DummyCanvas(w, h, img))))
+    };
+    let make_draw = |session: &mut DeferredSession| {
+        let mut raw = nux_render_api::RawPath::default();
+        raw.move_to(0.0, 0.0);
+        raw.line_to(16.0, 0.0);
+        raw.line_to(16.0, 16.0);
+        raw.close();
+        (
+            session.make_render_path(raw, nux_render_api::FillRule::NonZero),
+            session.make_render_paint(),
+        )
+    };
+
+    struct InspectSink {
+        factory: PersistentFactory<RecordingFactory>,
+        events: Rc<RefCell<Vec<String>>>,
+        clear_transforms: Rc<RefCell<Vec<Mat2D>>>,
+        ore: OreContextHandle,
+    }
+    struct LogRenderer {
+        inner: nux_render_api::RecordingRenderer,
+        log: Rc<RefCell<Vec<Mat2D>>>,
+    }
+    impl Renderer for LogRenderer {
+        fn save(&mut self) {
+            self.inner.save();
+        }
+        fn restore(&mut self) {
+            self.inner.restore();
+        }
+        fn transform(&mut self, m: Mat2D) {
+            self.log.borrow_mut().push(m);
+            self.inner.transform(m);
+        }
+        fn draw_path(
+            &mut self,
+            p: &dyn nux_render_api::RenderPath,
+            paint: &dyn nux_render_api::RenderPaint,
+        ) {
+            self.inner.draw_path(p, paint);
+        }
+        fn clip_path(&mut self, p: &dyn nux_render_api::RenderPath) {
+            self.inner.clip_path(p);
+        }
+        fn draw_image(
+            &mut self,
+            i: Option<&dyn RenderImage>,
+            s: nux_render_api::ImageSampler,
+            b: nux_render_api::BlendMode,
+            o: f32,
+        ) {
+            self.inner.draw_image(i, s, b, o);
+        }
+        fn draw_image_mesh(
+            &mut self,
+            i: Option<&dyn RenderImage>,
+            s: nux_render_api::ImageSampler,
+            v: Option<&dyn nux_render_api::RenderBuffer>,
+            uv: Option<&dyn nux_render_api::RenderBuffer>,
+            idx: Option<&dyn nux_render_api::RenderBuffer>,
+            vc: u32,
+            ic: u32,
+            b: nux_render_api::BlendMode,
+            o: f32,
+        ) {
+            self.inner.draw_image_mesh(i, s, v, uv, idx, vc, ic, b, o);
+        }
+        fn modulate_opacity(&mut self, o: f32) {
+            self.inner.modulate_opacity(o);
+        }
+    }
+    impl DeferredFrameSink for InspectSink {
+        fn factory(&mut self) -> PersistentFactoryContext {
+            self.factory.persistent_context().unwrap()
+        }
+        fn render_context(&mut self) -> Option<PersistentFactoryContext> {
+            self.factory.persistent_context()
+        }
+        fn ore_context(&mut self) -> Option<OreContextHandle> {
+            Some(Rc::clone(&self.ore))
+        }
+        fn begin_screen_frame(&mut self, _: u64) -> Option<RendererOwner> {
+            self.events.borrow_mut().push("begin_screen".to_owned());
+            Some(Rc::new(RefCell::new(
+                Box::new(RecordingFactory::new().make_renderer()) as Box<dyn Renderer>,
+            )))
+        }
+        fn begin_ore_frame(&mut self) {
+            self.events.borrow_mut().push("begin_ore".to_owned());
+        }
+        fn end_ore_frame(&mut self) {
+            self.events.borrow_mut().push("end_ore".to_owned());
+        }
+        fn begin_canvas_content(
+            &mut self,
+            _: RenderCanvasHandle,
+            clear_color: u32,
+        ) -> Option<RendererOwner> {
+            self.events
+                .borrow_mut()
+                .push(format!("clear:{clear_color:#010x}"));
+            Some(Rc::new(RefCell::new(Box::new(LogRenderer {
+                inner: RecordingFactory::new().make_renderer(),
+                log: Rc::clone(&self.clear_transforms),
+            }) as Box<dyn Renderer>)))
+        }
+        fn begin_canvas_content_preserving(&mut self, _: RenderCanvasHandle) -> Option<RendererOwner> {
+            self.events.borrow_mut().push("preserve".to_owned());
+            Some(Rc::new(RefCell::new(
+                Box::new(RecordingFactory::new().make_renderer()) as Box<dyn Renderer>,
+            )))
+        }
+        fn end_canvas_content(&mut self) {
+            self.events.borrow_mut().push("end_canvas".to_owned());
+        }
+    }
+
+    struct ReplayStubOre {
+        base: nux_ore_metal::context::Context,
+    }
+    impl ReplayStubOre {
+        fn new() -> OreContextHandle {
+            Rc::new(RefCell::new(Self {
+                base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+            }))
+        }
+    }
+    impl ContextApi for ReplayStubOre {
+        fn contextBase(&self) -> &nux_ore_metal::context::Context {
+            &self.base
+        }
+        fn features(&self) -> Features {
+            Features::default()
+        }
+        fn lastError(&self) -> String {
+            String::new()
+        }
+        fn clearLastError(&self) {}
+        fn setLastError(&self, _: &str) {}
+        unsafe fn wrapRiveTexture(
+            &mut self,
+            _: *mut std::ffi::c_void,
+            _: u32,
+            _: u32,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            None
+        }
+        fn makeBuffer(
+            &mut self,
+            _: &nux_ore_metal::types::BufferDesc<'_>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            None
+        }
+        fn makeTexture(
+            &mut self,
+            _: &nux_ore_metal::types::TextureDesc<'_>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            None
+        }
+        fn makeTextureViewImpl(
+            &mut self,
+            _: &nux_ore_metal::types::TextureViewDesc<'_>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            None
+        }
+        fn makeSampler(
+            &mut self,
+            _: &nux_ore_metal::types::SamplerDesc<'_>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            None
+        }
+        fn makeShaderModule(
+            &mut self,
+            _: &nux_ore_metal::types::ShaderModuleDesc<'_>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            None
+        }
+        fn makeBindGroupLayout(
+            &mut self,
+            _: &nux_ore_metal::types::BindGroupLayoutDesc<'_>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            None
+        }
+        fn makePipeline(
+            &mut self,
+            _: &nux_ore_metal::types::PipelineDesc<'_>,
+            _: Option<&mut String>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            None
+        }
+        fn makeBindGroup(
+            &mut self,
+            _: &nux_ore_metal::types::BindGroupDesc<'_>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            None
+        }
+        fn beginRenderPass(
+            &mut self,
+            _: &nux_ore_metal::types::RenderPassDesc<'_>,
+            _: Option<&mut String>,
+        ) -> Option<Box<dyn nux_ore_metal::render_pass::RenderPassApi>> {
+            None
+        }
+        fn beginFrame(&mut self, _: &nux_ore_metal::context::FrameDescriptor) {}
+        fn endFrame(&mut self) {}
+        fn waitForGPU(&mut self) {}
+        unsafe fn wrapCanvasTexture(
+            &mut self,
+            _: *mut std::ffi::c_void,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            None
+        }
+        unsafe fn wrapCanvasSampleView(
+            &mut self,
+            _: nux_ore_metal::context::CanvasTextureInfo,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            None
+        }
+        unsafe fn wrapCanvasTextureInfo(
+            &mut self,
+            _: nux_ore_metal::context::CanvasTextureInfo,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            None
+        }
+        fn shaderTarget(&self) -> ShaderTarget {
+            ShaderTarget::msl
+        }
+    }
+
+    // A. Outer opens with transform (0 draws) -> inner draws -> ORE runs (not touching outer)
+    //    -> outer draws. Outer's empty clear defers so outer runs 1 Clear (with exact clear_color
+    //    and restored transform!) and 0 Preserves.
+    {
+        let mut session = DeferredSession::with_caps(ReplayCaps::default());
+        let outer = make_canvas(128, 128);
+        let inner = make_canvas(64, 64);
+        let (path, paint) = make_draw(&mut session);
+        let screen = session.screen_renderer(0);
+        screen.borrow_mut().save();
+
+        let mut outer_r = session.begin_canvas_content(outer.clone(), 0xFF11_2233).unwrap();
+        outer_r.transform(Mat2D([3.0, 0.0, 0.0, 3.0, 5.0, 7.0]));
+        {
+            let mut inner_r = session.begin_canvas_content(inner.clone(), 0).unwrap();
+            inner_r.draw_path(path.as_ref(), paint.as_ref());
+        }
+        session.end_canvas_content(&inner);
+        {
+            let mut ore = session.ore_context.borrow_mut();
+            let _ = ore.makeBuffer(&BufferDesc {
+                size: 64,
+                usage: BufferUsage::uniform,
+                data: None,
+                immutable: false,
+                label: None,
+            });
+        }
+        session.flush_interleaved_ore();
+        outer_r.draw_path(path.as_ref(), paint.as_ref());
+        drop(outer_r);
+        session.end_canvas_content(&outer);
+        screen.borrow_mut().restore();
+
+        let frame = take_frame(&mut session);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let clear_transforms = Rc::new(RefCell::new(Vec::new()));
+        let mut sink = InspectSink {
+            factory: PersistentFactory::new(RecordingFactory::new()),
+            events: Rc::clone(&events),
+            clear_transforms: Rc::clone(&clear_transforms),
+            ore: ReplayStubOre::new(),
+        };
+        DeferredReplayer::default().replay_frame(&frame, &mut sink);
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[
+                "clear:0x00000000",
+                "end_canvas",
+                "begin_ore",
+                "end_ore",
+                "clear:0xff112233",
+                "end_canvas",
+                "begin_screen",
+            ],
+            "drawless outer open must defer clear until its first draw, eliminating preserve"
+        );
+        assert_eq!(
+            clear_transforms.borrow().as_slice(),
+            &[Mat2D([3.0, 0.0, 0.0, 3.0, 5.0, 7.0])],
+            "deferred clear must restore recorded capture transform"
+        );
+    }
+
+    // B. Safety: empty canvas BEFORE an ORE pass that SAMPLES that canvas (e.g. backdrop-filter
+    //    on an empty SceneTex) MUST still clear before ORE reads it.
+    {
+        let mut session = DeferredSession::with_caps(ReplayCaps::default());
+        let scene = make_canvas(128, 128);
+        let (path, paint) = make_draw(&mut session);
+        let screen = session.screen_renderer(0);
+        screen.borrow_mut().save();
+
+        {
+            let mut r = session.begin_canvas_content(scene.clone(), 0xFFAA_BBCC).unwrap();
+            r.transform(Mat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+        }
+        session.end_canvas_content(&scene);
+        {
+            let info = nux_render_api::canvas_texture_info(&scene);
+            let _ = session.ore_context.borrow_mut().recordWrapCanvasImage(info);
+        }
+        session.flush_interleaved_ore();
+        {
+            let mut r = session.resume_canvas_content(scene.clone()).unwrap();
+            r.draw_path(path.as_ref(), paint.as_ref());
+        }
+        session.end_canvas_content(&scene);
+        screen.borrow_mut().restore();
+
+        let frame = take_frame(&mut session);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut sink = InspectSink {
+            factory: PersistentFactory::new(RecordingFactory::new()),
+            events: Rc::clone(&events),
+            clear_transforms: Rc::new(RefCell::new(Vec::new())),
+            ore: ReplayStubOre::new(),
+        };
+        DeferredReplayer::default().replay_frame(&frame, &mut sink);
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[
+                "clear:0xffaabbcc",
+                "end_canvas",
+                "begin_ore",
+                "end_ore",
+                "preserve",
+                "end_canvas",
+                "begin_screen",
+            ],
+            "canvas sampled by ORE must still clear before ORE even when it has 0 draws"
+        );
+    }
+
+    // C. Drawless middle `resume_canvas_content` (e.g. `draw_into_backdrop_root` with transform
+    //    only before an immediate backdrop split) skips the no-op preserve pass completely.
+    {
+        let mut session = DeferredSession::with_caps(ReplayCaps::default());
+        let shared = make_canvas(128, 128);
+        let (path, paint) = make_draw(&mut session);
+        let screen = session.screen_renderer(0);
+        screen.borrow_mut().save();
+
+        {
+            let mut r = session.begin_canvas_content(shared.clone(), 0).unwrap();
+            r.draw_path(path.as_ref(), paint.as_ref());
+        }
+        session.end_canvas_content(&shared);
+        // Upper layer resumes shared canvas, installs transform only (0 draws), then backdrop splits!
+        {
+            let mut r = session.resume_canvas_content(shared.clone()).unwrap();
+            r.transform(Mat2D([2.0, 0.0, 0.0, 2.0, 0.0, 0.0]));
+        }
+        session.end_canvas_content(&shared);
+        {
+            let info = nux_render_api::canvas_texture_info(&shared);
+            let _ = session.ore_context.borrow_mut().recordWrapCanvasImage(info);
+        }
+        session.flush_interleaved_ore();
+        {
+            let mut r = session.resume_canvas_content(shared.clone()).unwrap();
+            r.draw_path(path.as_ref(), paint.as_ref());
+        }
+        session.end_canvas_content(&shared);
+        screen.borrow_mut().restore();
+
+        let frame = take_frame(&mut session);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut sink = InspectSink {
+            factory: PersistentFactory::new(RecordingFactory::new()),
+            events: Rc::clone(&events),
+            clear_transforms: Rc::new(RefCell::new(Vec::new())),
+            ore: ReplayStubOre::new(),
+        };
+        DeferredReplayer::default().replay_frame(&frame, &mut sink);
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[
+                "clear:0x00000000",
+                "end_canvas",
+                "begin_ore",
+                "end_ore",
+                "preserve",
+                "end_canvas",
+                "begin_screen",
+            ],
+            "drawless middle resume_canvas_content must not trigger a redundant preserve pass"
+        );
+    }
+
+    // D. Cross-frame persistent ORE handle safety: if Frame 0 keeps a wrapped view of `scene`
+    //    alive across frames, Frame 1 must NOT defer `scene`'s drawless clear past an ORE pass.
+    {
+        let mut session = DeferredSession::with_caps(ReplayCaps::default());
+        let mut replayer = DeferredReplayer::default();
+        let scene = make_canvas(128, 128);
+        let (path, paint) = make_draw(&mut session);
+
+        // Frame 0: wrap `scene` and keep the DeferredTextureView alive into Frame 1!
+        let retained_view = {
+            let info = nux_render_api::canvas_texture_info(&scene);
+            unsafe { session.ore_context.borrow_mut().wrapCanvasTextureInfo(info) }
+                .expect("wrapped view")
+        };
+        session.flush_interleaved_ore();
+        let frame0 = take_frame(&mut session);
+        let events0 = Rc::new(RefCell::new(Vec::new()));
+        let mut sink0 = InspectSink {
+            factory: PersistentFactory::new(RecordingFactory::new()),
+            events: Rc::clone(&events0),
+            clear_transforms: Rc::new(RefCell::new(Vec::new())),
+            ore: ReplayStubOre::new(),
+        };
+        replayer.replay_frame(&frame0, &mut sink0);
+
+        // Frame 1: `scene` opens with 0 draws -> ORE runs a render pass using retained_view -> `scene` draws.
+        {
+            let mut r = session.begin_canvas_content(scene.clone(), 0xFF33_4455).unwrap();
+            r.transform(Mat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+        }
+        session.end_canvas_content(&scene);
+        {
+            let mut ore = session.ore_context.borrow_mut();
+            let mut desc = nux_ore_metal::types::RenderPassDesc::default();
+            desc.colorCount = 1;
+            desc.colorAttachments[0].view = Some(&retained_view);
+            if let Some(mut pass) = ore.beginRenderPass(&desc, None) {
+                pass.finish();
+            }
+        }
+        session.flush_interleaved_ore();
+        {
+            let mut r = session.resume_canvas_content(scene.clone()).unwrap();
+            r.draw_path(path.as_ref(), paint.as_ref());
+        }
+        session.end_canvas_content(&scene);
+        drop(retained_view);
+
+        let frame1 = take_frame(&mut session);
+        let events1 = Rc::new(RefCell::new(Vec::new()));
+        let mut sink1 = InspectSink {
+            factory: PersistentFactory::new(RecordingFactory::new()),
+            events: Rc::clone(&events1),
+            clear_transforms: Rc::new(RefCell::new(Vec::new())),
+            ore: ReplayStubOre::new(),
+        };
+        replayer.replay_frame(&frame1, &mut sink1);
+        assert_eq!(
+            events1.borrow().as_slice(),
+            &[
+                "clear:0xff334455",
+                "end_canvas",
+                "begin_ore",
+                "end_ore",
+                "preserve",
+                "end_canvas",
+                "begin_screen",
+            ],
+            "cross-frame persistent ORE canvas handle must prevent deferring clear past ORE render pass"
+        );
+    }
 }

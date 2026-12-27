@@ -10,6 +10,10 @@ use crate::authored_ore_shader::{ExactGpuCanvasShaderOccurrence, profile_for_tar
 use crate::deferred::ore::ore_deferred_context::DeferredOreContext;
 use nux_ore_metal::context::ContextApi;
 pub use nux_ore_metal::context::ReplayCaps;
+use nux_ore_metal::ore_cmd::{
+    ore_command_buffer::OreCommandReader,
+    ore_commands::{CommandType, WrapCanvasViewMode, WrapCanvasViewPOD, ore_payload_size_of},
+};
 use nux_render_api::*;
 use std::{
     cell::RefCell,
@@ -315,8 +319,173 @@ impl SessionRouting {
             None
         };
         let was_open_screen = self.active_routed && is_screen_target(self.active_target);
-        self.close_active_range();
+        // When an inner canvas closed and auto-routed back to the outer canvas
+        // (`!active_starts_frame && active_restore_state`), `PopFilter` /
+        // `PopShaderEffect` immediately flushes ORE before drawing anything into
+        // the resumed outer canvas. Skip emitting that dead bracket-only segment.
+        let begin_cmd_len = 1u32.saturating_add(payload_size_of(RenderCmd::CanvasContentBegin) as u32);
+        let skip_empty_resumed_canvas = reopen_canvas.is_some()
+            && !self.active_starts_frame
+            && self.active_restore_state
+            && self.stream_size() <= self.active_begin.saturating_add(begin_cmd_len);
+        if !skip_empty_resumed_canvas {
+            self.close_active_range();
+        }
         self.active_routed = false;
+        if let Some(last) = self.segments.last_mut() {
+            if last.target == SegmentTarget::Ore && last.end == self.ore_stream_offset {
+                last.end = ore_stream_len;
+            } else {
+                self.segments.push(DeferredSegment {
+                    target: SegmentTarget::Ore,
+                    target_id: 0,
+                    begin: self.ore_stream_offset,
+                    end: ore_stream_len,
+                    starts_frame: false,
+                    preserve_contents: false,
+                    restore_state: false,
+                });
+            }
+        } else {
+            self.segments.push(DeferredSegment {
+                target: SegmentTarget::Ore,
+                target_id: 0,
+                begin: self.ore_stream_offset,
+                end: ore_stream_len,
+                starts_frame: false,
+                preserve_contents: false,
+                restore_state: false,
+            });
+        }
+        self.ore_stream_offset = ore_stream_len;
+        self.has_ore_marker = true;
+        self.has_interleaved_ore = true;
+        if let Some(canvas_id) = reopen_canvas {
+            self.route_to(canvas_id);
+            self.active_starts_frame = false;
+            self.active_preserve_contents = true;
+            self.active_restore_state = true;
+        } else if was_open_screen {
+            self.reopen_unrouted_range();
+        }
+    }
+    /// Schedules an independent ORE producer slice `[self.ore_stream_offset .. ore_stream_len]`
+    /// BEFORE the currently open offscreen canvas segment (merging adjacent
+    /// independent slices into one pre-canvas ORE batch) so the open canvas is
+    /// not split with a `preserve_contents` TBDR round-trip.
+    ///
+    /// Falls back to [`Self::flush_interleaved_ore`] if the currently open canvas
+    /// already sampled or matches `output_canvas_id` (WAR/WAW) or if the ORE slice
+    /// references the currently open canvas or `targetView` (RAW).
+    pub fn hoist_independent_ore(
+        &mut self,
+        output_canvas_id: u32,
+        ore_begin: Option<u32>,
+        ore_stream_len: u32,
+        ore_bytes: &[u8],
+    ) {
+        if ore_stream_len <= self.ore_stream_offset {
+            return;
+        }
+        // Screen segments already replay after trailing ORE commands in Phase B.
+        if !self.active_routed || is_screen_target(self.active_target) {
+            return;
+        }
+
+        let slice_start = (self.ore_stream_offset as usize).min(ore_bytes.len());
+        let slice_end = (ore_stream_len as usize).min(ore_bytes.len());
+        let ore_slice = ore_bytes.get(slice_start..slice_end).unwrap_or(&[]);
+        if ore_slice_references_canvas(ore_slice, self.active_target)
+            || ore_slice_references_target_view(ore_slice)
+        {
+            self.flush_interleaved_ore(ore_stream_len);
+            return;
+        }
+
+        let target_id = u64::from(output_canvas_id);
+        let active_conflict = {
+            let Ok(buf) = self.buffer.lock() else {
+                self.flush_interleaved_ore(ore_stream_len);
+                return;
+            };
+            let cmds = buf.command_bytes();
+            let begin = (self.active_begin as usize).min(cmds.len());
+            let active_cmds = cmds.get(begin..).unwrap_or(&[]);
+            ore_slice_color_targets_conflict(ore_slice, target_id, self.active_target, active_cmds)
+        };
+        if active_conflict {
+            self.flush_interleaved_ore(ore_stream_len);
+            return;
+        }
+
+        // Case 1: Merge directly into an immediately preceding `SegmentTarget::Ore`
+        // right before the still-open canvas segment.
+        if let Some(last) = self.segments.last_mut() {
+            if last.target == SegmentTarget::Ore && last.end == self.ore_stream_offset {
+                last.end = ore_stream_len;
+                self.ore_stream_offset = ore_stream_len;
+                self.has_ore_marker = true;
+                self.has_interleaved_ore = true;
+                return;
+            }
+        }
+
+        // Case 2: If the entire pending ORE range came purely from this independent
+        // producer (`ore_begin == Some(self.ore_stream_offset)`), commute backward
+        // past intervening non-conflicting `Canvas`/`Screen` segments to merge into
+        // the most recent `SegmentTarget::Ore` (keeping ORE byte order monotonic).
+        if ore_begin == Some(self.ore_stream_offset) {
+            if let Some(prev_ore_idx) = self
+                .segments
+                .iter()
+                .rposition(|seg| seg.target == SegmentTarget::Ore)
+            {
+                let prev_matches = self
+                    .segments
+                    .get(prev_ore_idx)
+                    .is_some_and(|seg| seg.end == self.ore_stream_offset);
+                if prev_matches {
+                    let can_commute = if let Ok(buf) = self.buffer.lock() {
+                        let cmds = buf.command_bytes();
+                        let tail = self
+                            .segments
+                            .get(prev_ore_idx.saturating_add(1)..)
+                            .unwrap_or(&[]);
+                        tail.iter().all(|seg| {
+                            if seg.target != SegmentTarget::Canvas {
+                                return true;
+                            }
+                            if ore_slice_references_canvas(ore_slice, seg.target_id) {
+                                return false;
+                            }
+                            let begin = (seg.begin as usize).min(cmds.len());
+                            let end = (seg.end as usize).min(cmds.len());
+                            let seg_cmds = cmds.get(begin..end).unwrap_or(&[]);
+                            !ore_slice_color_targets_conflict(
+                                ore_slice,
+                                target_id,
+                                seg.target_id,
+                                seg_cmds,
+                            )
+                        })
+                    } else {
+                        false
+                    };
+                    if can_commute {
+                        if let Some(prev_ore) = self.segments.get_mut(prev_ore_idx) {
+                            prev_ore.end = ore_stream_len;
+                            self.ore_stream_offset = ore_stream_len;
+                            self.has_ore_marker = true;
+                            self.has_interleaved_ore = true;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Case 3: Insert a new `SegmentTarget::Ore` immediately before the still-open
+        // canvas segment; subsequent independent producers in this segment hit Case 1.
         self.segments.push(DeferredSegment {
             target: SegmentTarget::Ore,
             target_id: 0,
@@ -329,14 +498,6 @@ impl SessionRouting {
         self.ore_stream_offset = ore_stream_len;
         self.has_ore_marker = true;
         self.has_interleaved_ore = true;
-        if let Some(canvas_id) = reopen_canvas {
-            self.route_to(canvas_id);
-            self.active_starts_frame = false;
-            self.active_preserve_contents = true;
-            self.active_restore_state = true;
-        } else if was_open_screen {
-            self.reopen_unrouted_range();
-        }
     }
     pub fn scheduler_segments(&self) -> Vec<DeferredSegment> {
         let mut all = self.segments.clone();
@@ -941,6 +1102,142 @@ impl DeferredCanvasHost for DeferredSession {
             .len() as u32;
         self.routing.borrow_mut().flush_interleaved_ore(ore_len);
     }
+    fn begin_independent_ore(&self) -> Option<u32> {
+        let ore_len = self
+            .ore_context
+            .borrow()
+            .stream()
+            .borrow()
+            .command_bytes()
+            .len() as u32;
+        Some(ore_len)
+    }
+    fn hoist_independent_ore(
+        &mut self,
+        output_canvas: &RenderCanvasHandle,
+        ore_begin: Option<u32>,
+    ) {
+        let output_canvas_id = self
+            .routing
+            .borrow_mut()
+            .register_canvas(output_canvas.clone());
+        let ore_stream = self.ore_context.borrow().stream();
+        let ore_stream = ore_stream.borrow();
+        let ore_bytes = ore_stream.command_bytes();
+        let ore_len = ore_bytes.len() as u32;
+        self.routing.borrow_mut().hoist_independent_ore(
+            output_canvas_id,
+            ore_begin,
+            ore_len,
+            ore_bytes,
+        );
+    }
+}
+
+pub(super) fn segment_samples_canvas(bytes: &[u8], canvas_id: u64) -> bool {
+    let mut pos = 0usize;
+    while let Some(&opcode) = bytes.get(pos) {
+        let Some(cmd) = RenderCmd::from_byte(opcode) else {
+            break;
+        };
+        let Some(payload_start) = pos.checked_add(1) else {
+            break;
+        };
+        let Some(end) = payload_start.checked_add(payload_size_of(cmd)) else {
+            break;
+        };
+        let Some(payload) = bytes.get(payload_start..end) else {
+            break;
+        };
+        if matches!(
+            cmd,
+            RenderCmd::DrawImage
+                | RenderCmd::DrawImageMesh
+                | RenderCmd::DrawImageMeshInstanced
+                | RenderCmd::ApplyLayerMask
+                | RenderCmd::CanvasSample
+        ) {
+            let handle = super::canvas_schedule::drawn_image_handle(payload);
+            if handle != INVALID_RENDER_HANDLE
+                && (handle & CANVAS_HANDLE_FLAG) != 0
+                && u64::from(handle & CANVAS_HANDLE_MASK) == canvas_id
+            {
+                return true;
+            }
+        }
+        pos = end;
+    }
+    false
+}
+
+fn ore_slice_color_targets_conflict(
+    ore_slice: &[u8],
+    primary_target_id: u64,
+    seg_target_id: u64,
+    seg_cmds: &[u8],
+) -> bool {
+    if seg_target_id == primary_target_id || segment_samples_canvas(seg_cmds, primary_target_id) {
+        return true;
+    }
+    let mut reader = OreCommandReader::new(ore_slice, &[]);
+    while let Some(kind) = reader.next::<CommandType>() {
+        if kind == CommandType::wrapCanvasView {
+            let pod: WrapCanvasViewPOD = reader.read();
+            if pod.mode == WrapCanvasViewMode::colorView as u32 {
+                let id = u64::from(pod.canvasId);
+                if id != primary_target_id
+                    && (seg_target_id == id || segment_samples_canvas(seg_cmds, id))
+                {
+                    return true;
+                }
+            }
+        } else {
+            reader.skip(ore_payload_size_of(kind));
+        }
+    }
+    false
+}
+
+pub(super) fn wrap_pod_matches_canvas(pod: &WrapCanvasViewPOD, canvas_id: u64) -> bool {
+    if pod.mode == WrapCanvasViewMode::targetView as u32 {
+        return false;
+    }
+    if pod.mode == WrapCanvasViewMode::imageView as u32 {
+        (pod.canvasId & CANVAS_HANDLE_FLAG) != 0
+            && u64::from(pod.canvasId & CANVAS_HANDLE_MASK) == canvas_id
+    } else {
+        u64::from(pod.canvasId) == canvas_id
+    }
+}
+
+pub(super) fn ore_slice_references_canvas(ore_slice: &[u8], canvas_id: u64) -> bool {
+    let mut reader = OreCommandReader::new(ore_slice, &[]);
+    while let Some(kind) = reader.next::<CommandType>() {
+        if kind == CommandType::wrapCanvasView {
+            let pod: WrapCanvasViewPOD = reader.read();
+            if wrap_pod_matches_canvas(&pod, canvas_id) {
+                return true;
+            }
+        } else {
+            reader.skip(ore_payload_size_of(kind));
+        }
+    }
+    false
+}
+
+fn ore_slice_references_target_view(ore_slice: &[u8]) -> bool {
+    let mut reader = OreCommandReader::new(ore_slice, &[]);
+    while let Some(kind) = reader.next::<CommandType>() {
+        if kind == CommandType::wrapCanvasView {
+            let pod: WrapCanvasViewPOD = reader.read();
+            if pod.mode == WrapCanvasViewMode::targetView as u32 {
+                return true;
+            }
+        } else {
+            reader.skip(ore_payload_size_of(kind));
+        }
+    }
+    false
 }
 impl Factory for DeferredSession {
     fn supports_layer_mask(&self) -> bool {
