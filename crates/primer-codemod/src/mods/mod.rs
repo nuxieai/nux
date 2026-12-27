@@ -4,6 +4,10 @@
 //! isolated modules implementing [`Codemod`] without coupling legacy parsing
 //! into `primer-compile`.
 
+mod capabilities_v1;
+
+pub use capabilities_v1::CapabilitiesV1;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use primer_compile::read;
@@ -250,9 +254,10 @@ impl Codemod for DedupeUses {
 
 static SYNTAX_FIXES: SyntaxFixes = SyntaxFixes;
 static DEDUPE_USES: DedupeUses = DedupeUses;
+static CAPABILITIES_V1: CapabilitiesV1 = CapabilitiesV1;
 
 /// Every registered built-in codemod.
-pub const ALL: &[&dyn Codemod] = &[&SYNTAX_FIXES, &DEDUPE_USES];
+pub const ALL: &[&dyn Codemod] = &[&SYNTAX_FIXES, &DEDUPE_USES, &CAPABILITIES_V1];
 
 #[cfg(test)]
 mod tests {

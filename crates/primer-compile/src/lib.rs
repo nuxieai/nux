@@ -138,8 +138,9 @@ pub use emit::{
     compile_with_tests, compile_with_tests_in, compile_with_tests_in_packages, compile_with_tests_options, emit, emit_editor_map_and_lowering, emit_for_host, emit_preview, emit_tests_with_work, emit_with_names, emit_with_scene, emit_with_server, emit_with_tests, emit_with_warnings, emit_with_work,
 };
 pub use capabilities::{
-    CapabilityAnnotation, CapabilityEffect, CapabilitySegment, MAX_CAPABILITY_ID_BYTES,
+    CapabilityPattern, CapabilitySegment, CoreCapability, DeclaredNeeds, MAX_CAPABILITY_ID_BYTES,
     MAX_CAPABILITY_SEGMENT_BYTES, is_valid_capability_id, is_valid_capability_segment,
+    parse_needs_clause,
 };
 pub use library::{
     CatalogSpec, ExternalModule, ExternalPackages, HostFeatures, PORTABLE_NUX_APP_ITEMS,

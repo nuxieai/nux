@@ -535,6 +535,30 @@ pub struct TagEvent {
     pub comments: Vec<Comment>,
 }
 
+/// One capability item written inside a `needs` clause: a built-in core
+/// capability (`ui`, `device`, `cloud`, `host_ui`, `draft`) or a dotted
+/// capability pattern (`drafts.read`, `sibling.<alias>.<operation>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Need {
+    pub span: Span,
+    pub pattern: String,
+}
+
+/// A brace-free `needs a, b` clause or indented `needs` block.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NeedsClause {
+    /// Span covering from `needs` through the final listed capability item
+    /// (or `None` when no `needs` clause was written).
+    pub span: Option<Span>,
+    pub items: Vec<Need>,
+}
+
+impl NeedsClause {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
 /// `tag name`, the attributes on its line (`engine=`, `inside=`, `host=`), the
 /// attributes the tag takes, one `name: type` field a line beneath it (each
 /// with what follows its type kept as a shape's field's rules are), and any
@@ -551,6 +575,8 @@ pub struct Tag {
     pub fields: Vec<Field>,
     /// Typed events declared beneath a host widget tag, in the order written.
     pub events: Vec<TagEvent>,
+    /// Optional `needs` capabilities declared on this library tag.
+    pub needs: NeedsClause,
     /// The comments kept with it ([`Comment`]).
     pub comments: Vec<Comment>,
 }
@@ -961,6 +987,8 @@ pub struct Resource {
     /// Each `persist` written last on its line: read so the checker
     /// refuses the first (`persist.resource`).
     pub persist: Vec<Span>,
+    /// Optional `needs` capabilities declared on this host resource.
+    pub needs: NeedsClause,
     /// The comments kept with it ([`Comment`]).
     pub comments: Vec<Comment>,
 }
@@ -988,6 +1016,8 @@ pub struct Send {
     /// The steps beneath it, when lines are written beneath it: the work
     /// the server does when it is sent.
     pub body: Option<SendBody>,
+    /// Optional `needs` capabilities declared on this host extern.
+    pub needs: NeedsClause,
     /// The comments kept with it ([`Comment`]).
     pub comments: Vec<Comment>,
 }
@@ -1092,6 +1122,9 @@ pub struct Operation {
     pub name: Name,
     pub parameters: Vec<Parameter>,
     pub returns: Type,
+    /// Explicit `needs` capabilities declared on this operation (inline or
+    /// indented block).
+    pub needs: NeedsClause,
     pub steps: Vec<OperationStep>,
     /// The comments kept with it ([`Comment`]).
     pub comments: Vec<Comment>,

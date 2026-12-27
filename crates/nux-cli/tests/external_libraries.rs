@@ -529,14 +529,12 @@ host = "acme/workspace@1"
   mode: enum<"live", "draft">
   draft_head: number
 
-// @capability drafts.read effect=read draft_required=false
-resource client scope: Scope
+resource scope: Scope  needs drafts.read
 
 shape OpenReview
   ok: boolean
 
-// @capability drafts.review_ui effect=host_ui draft_required=true
-send client openReview(): OpenReview
+send openReview(): OpenReview  needs drafts.review_ui, host_ui, draft
 "#,
     )
     .unwrap();
@@ -567,11 +565,9 @@ shape StageOutcome
   ok: boolean
   new_head: number
 
-// @capability experiments.read effect=read draft_required=false
-source client get(head: number, id: string): option<ExperimentDetail>
+source get(head: number, id: string): option<ExperimentDetail>  needs experiments.read
 
-// @capability experiments.stage effect=stage_draft draft_required=true
-send client stageWeights(head: number, id: string, pct: number): StageOutcome
+send stageWeights(head: number, id: string, pct: number): StageOutcome  needs experiments.stage, draft
 "#,
     )
     .unwrap();
@@ -617,6 +613,7 @@ fn is_valid_total(total: number): boolean = total == 100
 
 // Summarize variant allocation splits for an Experiment in the active scope.
 export operation summarize_splits(experiment_id: string): SplitSummary
+  needs drafts.read, experiments.read
   let detail = get(head=scope.draft_head, id=experiment_id)
   match detail
     case none
@@ -646,6 +643,7 @@ export operation summarize_splits(experiment_id: string): SplitSummary
 
 // Stage an experiment weight update into the active Draft.
 export operation stage_default_weight(experiment_id: string, pct: number): StageOutcome
+  needs drafts.read, experiments.stage, draft
   let outcome = stageWeights(head=scope.draft_head, id=experiment_id, pct=pct)
   outcome
 

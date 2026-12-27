@@ -1008,6 +1008,7 @@ fn empty_starter_checked(
         required_capabilities: Vec::new(),
         used_library_widgets: Vec::new(),
         compiled_operations: primer_plan::CompiledOperations::default(),
+        operation_unused_needs: Vec::new(),
         steps: Vec::new(),
         call_tests: Vec::new(),
         keyframes: Vec::new(),
@@ -2067,8 +2068,8 @@ struct ResourceInfo<'a> {
     side: Side,
     /// `None` when its type was refused.
     ty: Option<Ty>,
-    /// Optional parsed `@capability` annotation on a library resource.
-    capability: Option<crate::CapabilityAnnotation>,
+    /// Optional parsed `needs` capabilities on a library resource.
+    needs: Option<crate::DeclaredNeeds>,
 }
 
 /// The parameters of a function or a send.
@@ -2116,8 +2117,8 @@ struct ExternInfo<'a> {
     source: bool,
     /// The shapes its calls hand its parameters with no type.
     handed: out::Handed,
-    /// Optional parsed `@capability` annotation on a library extern.
-    capability: Option<crate::CapabilityAnnotation>,
+    /// Optional parsed `needs` capabilities on a library extern.
+    needs: Option<crate::DeclaredNeeds>,
 }
 
 /// An `event`, which the root hears on an `on` line.
@@ -2138,8 +2139,8 @@ struct SendInfo<'a> {
     place: Side,
     /// The shapes its calls hand its parameters with no type.
     handed: out::Handed,
-    /// Optional parsed `@capability` annotation on a library send.
-    capability: Option<crate::CapabilityAnnotation>,
+    /// Optional parsed `needs` capabilities on a library send.
+    needs: Option<crate::DeclaredNeeds>,
 }
 
 struct FunctionInfo<'a> {
@@ -2697,6 +2698,8 @@ pub(crate) struct Checker<'a> {
     pub(super) derive_reads: Vec<(CapabilityOwner, usize, usize)>,
     /// Derived deduplicated sorted capability IDs computed by [`Self::check_capabilities`].
     pub(super) required_capabilities: Vec<String>,
+    /// Unused capabilities declared on `export operation` `needs` clauses.
+    pub(super) operation_unused_needs: Vec<out::UnusedOperationNeed>,
     /// Deduplicated sorted external-library host widget tag names instantiated in production views.
     pub(super) used_library_widgets: std::collections::BTreeSet<String>,
     /// Structural admission budget for this check (`CheckOptions::budget`).
@@ -3233,6 +3236,7 @@ impl<'a> Checker<'a> {
             fact_reads: Vec::new(),
             derive_reads: Vec::new(),
             required_capabilities: Vec::new(),
+            operation_unused_needs: Vec::new(),
             used_library_widgets: std::collections::BTreeSet::new(),
             budget: mode.budget,
             targets: meter.each(mode.targets).map(|t| (*t).to_owned()).collect(),
@@ -3550,24 +3554,25 @@ impl<'a> Checker<'a> {
                         (&shape.name, Item::Shape(id))
                     }
                     syn::Declaration::Resource(resource) => {
-                        if source.external
-                            && let Some(place) = resource.place
-                            && place.side == Side::Server
-                        {
+                        let side = self.resource_place(file, resource);
+                        let place_span = resource
+                            .place
+                            .map(|p| p.span)
+                            .or(resource.needs.span)
+                            .unwrap_or(resource.name.span);
+                        if source.external && side == Side::Server {
                             let message = format!("`{}` is a `server` resource, and external library `{}` may declare only `client` declarations", resource.name.text, source.path);
-                            self.refuse(file, place.span, ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
+                            self.refuse(file, place_span, ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
                             (&resource.name, Item::Broken)
                         } else {
                             if self.standalone
                                 && !source.is_library()
                                 && !source.test_file
-                                && let Some(place) = resource.place
-                                && place.side == Side::Server
+                                && side == Side::Server
                             {
                                 let message = format!("`{}` is a `server` resource, which requires Nuxie Cloud and is not available in standalone mode", resource.name.text);
-                                self.refuse(file, place.span, ids::STANDALONE_SERVER_DECLARATION, message, ids::STANDALONE_SERVER_DECLARATION.remedy());
+                                self.refuse(file, place_span, ids::STANDALONE_SERVER_DECLARATION, message, ids::STANDALONE_SERVER_DECLARATION.remedy());
                             }
-                            let side = self.resource_place(file, resource);
                             if side == Side::Client
                                 && resource.name.text == crate::library::CONNECTION.1
                                 && !(source.shipped && source.path == crate::library::CONNECTION.0)
@@ -3585,40 +3590,41 @@ impl<'a> Checker<'a> {
                                 self.transient_handed_in(file, resource);
                                 self.persist_not_state(file, &resource.persist, ids::PERSIST_RESOURCE, &resource.name.text);
                                 let id = self.resources.len();
-                                self.resources.push(ResourceInfo { file, syntax: resource, side, ty: None, capability: None });
+                                self.resources.push(ResourceInfo { file, syntax: resource, side, ty: None, needs: None });
                                 (&resource.name, Item::Resource(id))
                             }
                         }
                     }
                     syn::Declaration::Send(send) => {
-                        if source.external
-                            && let Some(place) = send.place
-                            && place.side == Side::Server
-                        {
+                        let place = self.place(file, send);
+                        let place_span = send
+                            .place
+                            .map(|p| p.span)
+                            .or(send.needs.span)
+                            .unwrap_or(send.name.span);
+                        if source.external && place == Side::Server {
                             let word = words::sent_word(send.source);
                             let message = format!("`{}` is a `server` `{word}`, and external library `{}` may declare only `client` declarations", send.name.text, source.path);
-                            self.refuse(file, place.span, ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
+                            self.refuse(file, place_span, ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
                             (&send.name, Item::Broken)
                         } else {
                             if self.standalone
                                 && !source.is_library()
                                 && !source.test_file
-                                && let Some(place) = send.place
-                                && place.side == Side::Server
+                                && place == Side::Server
                             {
                                 let word = words::sent_word(send.source);
                                 let message = format!("`{}` is a `server` `{word}`, which requires Nuxie Cloud and is not available in standalone mode", send.name.text);
-                                self.refuse(file, place.span, ids::STANDALONE_SERVER_DECLARATION, message, ids::STANDALONE_SERVER_DECLARATION.remedy());
+                                self.refuse(file, place_span, ids::STANDALONE_SERVER_DECLARATION, message, ids::STANDALONE_SERVER_DECLARATION.remedy());
                             }
-                            let place = self.place(file, send);
                             if send.answer.is_some() || send.source {
                                 let id = self.externs.len();
                                 let answer = send.answer.is_some().then(poison);
-                                self.externs.push(ExternInfo { file, syntax: send, signature: Signature::empty(), place, answer, source: send.source, handed: out::Handed::default(), capability: None });
+                                self.externs.push(ExternInfo { file, syntax: send, signature: Signature::empty(), place, answer, source: send.source, handed: out::Handed::default(), needs: None });
                                 (&send.name, Item::Extern(id))
                             } else {
                                 let id = self.sends.len();
-                                self.sends.push(SendInfo { file, syntax: send, signature: Signature::empty(), place, handed: out::Handed::default(), capability: None });
+                                self.sends.push(SendInfo { file, syntax: send, signature: Signature::empty(), place, handed: out::Handed::default(), needs: None });
                                 (&send.name, Item::Send(id))
                             }
                         }
@@ -3642,6 +3648,8 @@ impl<'a> Checker<'a> {
                             syntax: operation,
                             signature: Signature::empty(),
                             returns: poison(),
+                            needs: None,
+                            inferred_draft: false,
                             mode: primer_plan::OperationMode::Read,
                             extern_calls: Vec::new(),
                             descriptor: None,
@@ -3876,10 +3884,19 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Where a send runs, written straight after `send` (`send.place`).
+    /// Where a send or source runs, written straight after `send`/`source`
+    /// (`send.place`), or inferred from a `needs` clause on a host extern with
+    /// no server step body (`needs cloud` => `server`, otherwise `client`).
     fn place(&mut self, file: usize, send: &syn::Send) -> Side {
         match &send.place {
             Some(at) => at.side,
+            None if send.body.is_none() && !send.needs.is_empty() => {
+                if crate::capabilities::clause_has_cloud(&send.needs) {
+                    Side::Server
+                } else {
+                    Side::Client
+                }
+            }
             None => {
                 let message = format!("`{}` says nowhere it runs", send.name.text);
                 self.refuse(file, send.name.span, ids::SEND_PLACE, message, ids::SEND_PLACE.remedy());
@@ -3889,11 +3906,19 @@ impl<'a> Checker<'a> {
     }
 
     /// The side whose host hands a resource in, written straight after
-    /// `resource`. One with no side is refused at its name
-    /// (`resource.place`) and is `client`, as a send with none is.
+    /// `resource` or inferred from its `needs` clause (`needs cloud` =>
+    /// `server`, otherwise `client`). One with neither is refused
+    /// (`resource.place`).
     fn resource_place(&mut self, file: usize, resource: &syn::Resource) -> Side {
         match resource.place {
             Some(place) => place.side,
+            None if !resource.needs.is_empty() => {
+                if crate::capabilities::clause_has_cloud(&resource.needs) {
+                    Side::Server
+                } else {
+                    Side::Client
+                }
+            }
             None => {
                 let message = format!("`{}` says no side whose host hands it in", resource.name.text);
                 self.refuse(file, resource.name.span, ids::RESOURCE_PLACE, message, ids::RESOURCE_PLACE.remedy());
@@ -7355,7 +7380,7 @@ impl<'a> Checker<'a> {
                 name: info.syntax.name.clone(),
                 ty: info.ty.unwrap_or_else(poison),
                 from: info.side,
-                capability: info.capability,
+                needs: info.needs,
             })
             .collect();
         let externs = meter
@@ -7369,7 +7394,7 @@ impl<'a> Checker<'a> {
                 answer: info.answer,
                 source: info.source,
                 handed: info.handed,
-                capability: info.capability,
+                needs: info.needs,
             })
             .collect();
         let sends = meter
@@ -7381,7 +7406,7 @@ impl<'a> Checker<'a> {
                 parameters: info.signature.parameters,
                 place: info.place,
                 handed: info.handed,
-                capability: info.capability,
+                needs: info.needs,
             })
             .collect();
         let functions = meter
@@ -7443,6 +7468,7 @@ impl<'a> Checker<'a> {
             targets: self.targets,
             required_capabilities: self.required_capabilities,
             used_library_widgets: meter.each(self.used_library_widgets).collect(),
+            operation_unused_needs: self.operation_unused_needs,
             compiled_operations: {
                 let mut op_pairs: Vec<(primer_plan::OperationDescriptor, primer_plan::OperationProgram)> = Vec::new();
                 for info in meter.each(self.operations) {

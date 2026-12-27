@@ -1,4 +1,4 @@
-//! Checker phase for metadata-driven `@capability` annotations, static
+//! Checker phase for first-class `needs` capability declarations, static
 //! capability derivation across production extern calls and library resource
 //! reads, and `[capabilities].required` compile-time enforcement.
 
@@ -7,11 +7,12 @@ use std::collections::BTreeSet;
 use crate::hashed::{HashMap, HashSet};
 
 use crate::capabilities::{
-    CapabilityAnnotation, CapabilitySegment, MAX_IMPORTED_LIBRARIES, MAX_REQUIRED_CAPABILITIES,
-    is_valid_capability_id, is_valid_capability_segment, parse_capability_annotations,
+    CapabilityPattern, CapabilitySegment, CoreCapability, DeclaredNeeds, MAX_IMPORTED_LIBRARIES,
+    MAX_REQUIRED_CAPABILITIES, is_valid_capability_id, is_valid_capability_segment,
+    parse_needs_clause,
 };
-use crate::checked::{self as out, CanvasInputValue, ExprKind, FieldDecl, Step, To, Ty, ViewNode};
-use crate::refusals as ids;
+use crate::checked::{self as out, CanvasInputValue, ExprKind, FieldDecl, Step, To, Ty, UnusedOperationNeed, ViewNode};
+use crate::refusals::{self as ids, Edit, Raised};
 use crate::syntax::{Side, Span};
 
 use super::scope::{Cx, Site};
@@ -45,38 +46,42 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Parses and validates `@capability` comments on all library `resource`,
-    /// `source`, and `send` declarations once their parameter types are resolved.
+    /// Validates `needs` clauses on all `resource`, `source`, `send`, `tag`,
+    /// and `export operation` declarations once parameter types are resolved.
     pub(super) fn check_capability_annotations(&mut self) {
         let resource_count = self.resources.len();
         for idx in self.meter.each(0..resource_count) {
-            let (file, is_lib, comments) = match self.resources.get(idx) {
-                Some(info) => (
-                    info.file,
-                    self.files.get(info.file).is_some_and(|f| f.is_library()),
-                    &info.syntax.comments,
-                ),
-                None => continue,
-            };
-            if !is_lib {
+            let Some((file, place, clause)) = self
+                .resources
+                .get(idx)
+                .map(|info| (info.file, info.side, &info.syntax.needs))
+            else {
                 continue;
-            }
-            match parse_capability_annotations(comments) {
-                Ok(Some(ann)) => {
-                    if ann.has_params() {
+            };
+            match parse_needs_clause(clause) {
+                Ok(Some(needs)) => {
+                    if let Some(bad) = needs.first_param_pattern() {
                         let message = format!(
-                            "`@capability {}` on a `resource` cannot use `<param>` placeholders",
-                            ann.pattern
+                            "`needs {}` on a `resource` cannot use `<param>` placeholders",
+                            bad.pattern
                         );
                         self.refuse(
                             file,
-                            ann.span,
+                            bad.span,
+                            ids::CAPABILITY_INVALID_ANNOTATION,
+                            message,
+                            ids::CAPABILITY_INVALID_ANNOTATION.remedy(),
+                        );
+                    } else if let Some((span, message)) = needs.validate_side_consistency(place) {
+                        self.refuse(
+                            file,
+                            span,
                             ids::CAPABILITY_INVALID_ANNOTATION,
                             message,
                             ids::CAPABILITY_INVALID_ANNOTATION.remedy(),
                         );
                     } else if let Some(info) = self.resources.get_mut(idx) {
-                        info.capability = Some(ann);
+                        info.needs = Some(needs);
                     }
                 }
                 Ok(None) => {}
@@ -94,32 +99,36 @@ impl<'a> Checker<'a> {
 
         let extern_count = self.externs.len();
         for idx in self.meter.each(0..extern_count) {
-            let (file, is_lib, comments) = match self.externs.get(idx) {
-                Some(info) => (
-                    info.file,
-                    self.files.get(info.file).is_some_and(|f| f.is_library()),
-                    &info.syntax.comments,
-                ),
-                None => continue,
-            };
-            if !is_lib {
+            let Some((file, place, clause)) = self
+                .externs
+                .get(idx)
+                .map(|info| (info.file, info.place, &info.syntax.needs))
+            else {
                 continue;
-            }
-            match parse_capability_annotations(comments) {
-                Ok(Some(ann)) => {
+            };
+            match parse_needs_clause(clause) {
+                Ok(Some(needs)) => {
                     let param_error = self.externs.get(idx).and_then(|info| {
-                        self.validate_annotation_params(&ann, &info.signature.parameters)
+                        self.validate_needs_params(&needs, &info.signature.parameters)
                     });
-                    if let Some(message) = param_error {
+                    if let Some((span, message)) = param_error {
                         self.refuse(
                             file,
-                            ann.span,
+                            span,
+                            ids::CAPABILITY_INVALID_ANNOTATION,
+                            message,
+                            ids::CAPABILITY_INVALID_ANNOTATION.remedy(),
+                        );
+                    } else if let Some((span, message)) = needs.validate_side_consistency(place) {
+                        self.refuse(
+                            file,
+                            span,
                             ids::CAPABILITY_INVALID_ANNOTATION,
                             message,
                             ids::CAPABILITY_INVALID_ANNOTATION.remedy(),
                         );
                     } else if let Some(info) = self.externs.get_mut(idx) {
-                        info.capability = Some(ann);
+                        info.needs = Some(needs);
                     }
                 }
                 Ok(None) => {}
@@ -137,32 +146,36 @@ impl<'a> Checker<'a> {
 
         let send_count = self.sends.len();
         for idx in self.meter.each(0..send_count) {
-            let (file, is_lib, comments) = match self.sends.get(idx) {
-                Some(info) => (
-                    info.file,
-                    self.files.get(info.file).is_some_and(|f| f.is_library()),
-                    &info.syntax.comments,
-                ),
-                None => continue,
-            };
-            if !is_lib {
+            let Some((file, place, clause)) = self
+                .sends
+                .get(idx)
+                .map(|info| (info.file, info.place, &info.syntax.needs))
+            else {
                 continue;
-            }
-            match parse_capability_annotations(comments) {
-                Ok(Some(ann)) => {
+            };
+            match parse_needs_clause(clause) {
+                Ok(Some(needs)) => {
                     let param_error = self.sends.get(idx).and_then(|info| {
-                        self.validate_annotation_params(&ann, &info.signature.parameters)
+                        self.validate_needs_params(&needs, &info.signature.parameters)
                     });
-                    if let Some(message) = param_error {
+                    if let Some((span, message)) = param_error {
                         self.refuse(
                             file,
-                            ann.span,
+                            span,
+                            ids::CAPABILITY_INVALID_ANNOTATION,
+                            message,
+                            ids::CAPABILITY_INVALID_ANNOTATION.remedy(),
+                        );
+                    } else if let Some((span, message)) = needs.validate_side_consistency(place) {
+                        self.refuse(
+                            file,
+                            span,
                             ids::CAPABILITY_INVALID_ANNOTATION,
                             message,
                             ids::CAPABILITY_INVALID_ANNOTATION.remedy(),
                         );
                     } else if let Some(info) = self.sends.get_mut(idx) {
-                        info.capability = Some(ann);
+                        info.needs = Some(needs);
                     }
                 }
                 Ok(None) => {}
@@ -180,33 +193,81 @@ impl<'a> Checker<'a> {
 
         let tag_count = self.tags.len();
         for idx in self.meter.each(0..tag_count) {
-            let (file, is_lib, comments) = match self.tags.get(idx) {
-                Some(info) => (
-                    info.file,
-                    self.files.get(info.file).is_some_and(|f| f.is_library()),
-                    &info.syntax.comments,
-                ),
-                None => continue,
-            };
-            if !is_lib {
+            let Some((file, clause)) = self
+                .tags
+                .get(idx)
+                .map(|info| (info.file, &info.syntax.needs))
+            else {
                 continue;
-            }
-            match parse_capability_annotations(comments) {
-                Ok(Some(ann)) => {
-                    if ann.has_params() {
+            };
+            match parse_needs_clause(clause) {
+                Ok(Some(needs)) => {
+                    if let Some(bad) = needs.first_param_pattern() {
                         let message = format!(
-                            "`@capability {}` on a `tag` cannot use `<param>` placeholders",
-                            ann.pattern
+                            "`needs {}` on a `tag` cannot use `<param>` placeholders",
+                            bad.pattern
                         );
                         self.refuse(
                             file,
-                            ann.span,
+                            bad.span,
                             ids::CAPABILITY_INVALID_ANNOTATION,
                             message,
                             ids::CAPABILITY_INVALID_ANNOTATION.remedy(),
                         );
                     } else if let Some(info) = self.tags.get_mut(idx) {
-                        info.capability = Some(ann);
+                        info.needs = Some(needs);
+                    }
+                }
+                Ok(None) => {}
+                Err((span, message)) => {
+                    self.refuse(
+                        file,
+                        span,
+                        ids::CAPABILITY_INVALID_ANNOTATION,
+                        message,
+                        ids::CAPABILITY_INVALID_ANNOTATION.remedy(),
+                    );
+                }
+            }
+        }
+
+        let op_count = self.operations.len();
+        for idx in self.meter.each(0..op_count) {
+            let Some((file, op_name, clause)) = self
+                .operations
+                .get(idx)
+                .map(|info| (info.file, info.syntax.name.text.clone(), &info.syntax.needs))
+            else {
+                continue;
+            };
+            match parse_needs_clause(clause) {
+                Ok(Some(needs)) => {
+                    if let Some(bad) = needs.first_param_pattern() {
+                        let message = format!(
+                            "`needs {}` on `export operation {op_name}` cannot use `<param>` placeholders",
+                            bad.pattern
+                        );
+                        self.refuse(
+                            file,
+                            bad.span,
+                            ids::CAPABILITY_INVALID_ANNOTATION,
+                            message,
+                            ids::CAPABILITY_INVALID_ANNOTATION.remedy(),
+                        );
+                    } else if let Some((span, cap)) = needs.forbidden_operation_core() {
+                        let message = format!(
+                            "`export operation {op_name}` runs headless and cannot require `{}`",
+                            cap.as_str()
+                        );
+                        self.refuse(
+                            file,
+                            span,
+                            ids::OPERATION_HOST_UI,
+                            message,
+                            ids::OPERATION_HOST_UI.remedy(),
+                        );
+                    } else if let Some(info) = self.operations.get_mut(idx) {
+                        info.needs = Some(needs);
                     }
                 }
                 Ok(None) => {}
@@ -517,6 +578,41 @@ impl<'a> Checker<'a> {
         let op_count = self.operations.len();
         self.meter.charge(op_count);
         let mut op_caps: Vec<BTreeSet<String>> = vec![BTreeSet::new(); op_count];
+        self.meter.charge(op_count);
+        let mut op_inferred_draft: Vec<bool> = vec![false; op_count];
+        let mut op_host_ui_refusals: Vec<(usize, Span, String)> = Vec::new();
+
+        // Map each reachable top-level `derive` (`fact`) back to the `export operation`s
+        // that transitively read it so operation `needs` / `host_ui` checks cannot be bypassed
+        // via a top-level `derive`.
+        self.meter.charge(fact_count);
+        let mut fact_to_ops: Vec<Vec<usize>> = vec![Vec::new(); fact_count];
+        for op_idx in self.meter.each(0..op_count) {
+            let mut visited: HashSet<usize> = HashSet::new();
+            let mut queue: Vec<usize> = Vec::new();
+            for &(owner, fact_idx) in self.meter.each(&self.fact_reads) {
+                if matches!(owner, CapabilityOwner::Operation(idx) if idx == op_idx)
+                    && visited.insert(fact_idx)
+                {
+                    queue.push(fact_idx);
+                }
+            }
+            while let Some(fact_idx) = queue.pop() {
+                if !self.meter.charge(1) {
+                    break;
+                }
+                if let Some(ops) = fact_to_ops.get_mut(fact_idx) {
+                    ops.push(op_idx);
+                }
+                if let Some(adj) = fact_edges.get(fact_idx) {
+                    for &next in self.meter.each(adj) {
+                        if visited.insert(next) {
+                            queue.push(next);
+                        }
+                    }
+                }
+            }
+        }
 
         // 5. Production reads of library `resource` declarations from reachable owners.
         for &(owner, use_file, use_span, res_idx) in self.meter.each(&self.resource_reads) {
@@ -546,21 +642,66 @@ impl<'a> Checker<'a> {
             if !lib_file.is_library() {
                 continue;
             }
-            if let Some(ann) = &res.capability
-                && let Some(cap_id) = ann.static_id()
-            {
-                if let CapabilityOwner::Operation(op_idx) = owner
-                    && let Some(bucket) = op_caps.get_mut(op_idx)
-                {
-                    bucket.insert(cap_id.to_owned());
+            if let Some(needs) = &res.needs {
+                let mut affected_ops: Vec<usize> = Vec::new();
+                match owner {
+                    CapabilityOwner::Operation(op_idx) => affected_ops.push(op_idx),
+                    CapabilityOwner::Fact(fact_idx) => {
+                        if let Some(ops) = fact_to_ops.get(fact_idx) {
+                            for &op_idx in self.meter.each(ops) {
+                                affected_ops.push(op_idx);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                uses.push(CapabilityUse {
-                    capability_id: cap_id.to_owned(),
-                    file: use_file,
-                    span: use_span,
-                    lib_path: lib_file.path.to_owned(),
-                    decl_name: res.syntax.name.text.clone(),
-                });
+                if !affected_ops.is_empty() {
+                    if let Some((_, cap)) = needs.forbidden_operation_core() {
+                        let res_name = &res.syntax.name.text;
+                        for &op_idx in self.meter.each(&affected_ops) {
+                            if let Some(op) = self.operations.get(op_idx) {
+                                let (refuse_file, refuse_span) =
+                                    if matches!(owner, CapabilityOwner::Operation(_)) {
+                                        (use_file, use_span)
+                                    } else {
+                                        (op.file, op.syntax.name.span)
+                                    };
+                                op_host_ui_refusals.push((
+                                    refuse_file,
+                                    refuse_span,
+                                    format!(
+                                        "`{res_name}` needs `{}` and cannot be read inside `export operation {}`",
+                                        cap.as_str(),
+                                        op.syntax.name.text
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    if needs.requires_draft() {
+                        for &op_idx in self.meter.each(&affected_ops) {
+                            if let Some(slot) = op_inferred_draft.get_mut(op_idx) {
+                                *slot = true;
+                            }
+                        }
+                    }
+                }
+                for pat in self.meter.each(&needs.domain) {
+                    if let Some(cap_id) = pat.static_id() {
+                        for &op_idx in self.meter.each(&affected_ops) {
+                            if let Some(bucket) = op_caps.get_mut(op_idx) {
+                                bucket.insert(cap_id.to_owned());
+                            }
+                        }
+                        uses.push(CapabilityUse {
+                            capability_id: cap_id.to_owned(),
+                            file: use_file,
+                            span: use_span,
+                            lib_path: lib_file.path.to_owned(),
+                            decl_name: res.syntax.name.text.clone(),
+                        });
+                    }
+                }
             }
         }
 
@@ -596,16 +737,18 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 self.used_library_widgets.insert(tag_info.syntax.name.text.clone());
-                if let Some(ann) = &tag_info.capability
-                    && let Some(cap_id) = ann.static_id()
-                {
-                    uses.push(CapabilityUse {
-                        capability_id: cap_id.to_owned(),
-                        file: comp_file,
-                        span: tag_span,
-                        lib_path: lib_file.path.to_owned(),
-                        decl_name: tag_info.syntax.name.text.clone(),
-                    });
+                if let Some(needs) = &tag_info.needs {
+                    for pat in self.meter.each(&needs.domain) {
+                        if let Some(cap_id) = pat.static_id() {
+                            uses.push(CapabilityUse {
+                                capability_id: cap_id.to_owned(),
+                                file: comp_file,
+                                span: tag_span,
+                                lib_path: lib_file.path.to_owned(),
+                                decl_name: tag_info.syntax.name.text.clone(),
+                            });
+                        }
+                    }
                 }
             }
             for tag_pos in self.meter.each(0..comp.host_tags.len()) {
@@ -619,16 +762,18 @@ impl<'a> Checker<'a> {
                 if !lib_file.is_library() {
                     continue;
                 }
-                if let Some(ann) = &tag_info.capability
-                    && let Some(cap_id) = ann.static_id()
-                {
-                    uses.push(CapabilityUse {
-                        capability_id: cap_id.to_owned(),
-                        file: comp_file,
-                        span: host_tag.span,
-                        lib_path: lib_file.path.to_owned(),
-                        decl_name: host_tag.tag.text.clone(),
-                    });
+                if let Some(needs) = &tag_info.needs {
+                    for pat in self.meter.each(&needs.domain) {
+                        if let Some(cap_id) = pat.static_id() {
+                            uses.push(CapabilityUse {
+                                capability_id: cap_id.to_owned(),
+                                file: comp_file,
+                                span: host_tag.span,
+                                lib_path: lib_file.path.to_owned(),
+                                decl_name: tag_info.syntax.name.text.clone(),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -673,11 +818,163 @@ impl<'a> Checker<'a> {
                 uses.push(u);
             }
         }
+        for (file, span, message) in self.meter.each(op_host_ui_refusals) {
+            self.refuse(
+                file,
+                span,
+                ids::OPERATION_HOST_UI,
+                message,
+                ids::OPERATION_HOST_UI.remedy(),
+            );
+        }
+
+        // Enforce explicit `needs` on every `export operation` that uses
+        // capabilities, and record unused declared entries for `operation.unused_need`.
+        let mut op_missing_refusals: Vec<Raised> = Vec::new();
         for op_idx in self.meter.each(0..op_count) {
-            let caps_vec: Vec<String> = match op_caps.get(op_idx) {
-                Some(set) => self.meter.each(set).cloned().collect(),
-                None => Vec::new(),
+            let inferred_domain: BTreeSet<String> = op_caps
+                .get(op_idx)
+                .cloned()
+                .unwrap_or_default();
+            let res_draft = op_inferred_draft.get(op_idx).copied().unwrap_or(false);
+            let Some((
+                op_file,
+                op_name,
+                op_name_span,
+                returns_end,
+                clause_span,
+                inferred_draft,
+                declared_needs,
+            )) = self.operations.get(op_idx).map(|op| {
+                (
+                    op.file,
+                    op.syntax.name.text.clone(),
+                    op.syntax.name.span,
+                    op.syntax.returns.span.end,
+                    op.syntax.needs.span,
+                    op.inferred_draft || res_draft,
+                    op.needs.clone(),
+                )
+            }) else {
+                continue;
             };
+
+            let mut declared_domain: BTreeSet<String> = BTreeSet::new();
+            let mut declared_draft = false;
+            if let Some(needs) = &declared_needs {
+                declared_draft = needs.requires_draft();
+                for pat in self.meter.each(&needs.domain) {
+                    if let Some(id) = pat.static_id() {
+                        declared_domain.insert(id.to_owned());
+                    }
+                }
+            }
+
+            let mut missing: Vec<String> = inferred_domain
+                .difference(&declared_domain)
+                .cloned()
+                .collect();
+            if inferred_draft && !declared_draft {
+                missing.push(CoreCapability::Draft.as_str().to_owned());
+            }
+
+            if !missing.is_empty() {
+                let mut combined: Vec<String> = declared_domain
+                    .union(&inferred_domain)
+                    .cloned()
+                    .collect();
+                if inferred_draft || declared_draft {
+                    combined.push(CoreCapability::Draft.as_str().to_owned());
+                }
+                self.meter.charge(combined.len());
+                let edit = match clause_span {
+                    Some(span) => Edit {
+                        at: span,
+                        text: crate::capabilities::format_needs_list("", &combined),
+                    },
+                    None => Edit {
+                        at: Span::new(returns_end, returns_end),
+                        text: crate::capabilities::format_needs_list("  ", &combined),
+                    },
+                };
+                self.meter.charge(missing.len());
+                let listed = crate::capabilities::format_quoted_caps(&missing);
+                let message = format!(
+                    "`export operation {op_name}` uses {listed}, which must be listed in its `{}` clause",
+                    crate::words::NEEDS
+                );
+                let mut raised = Raised::new(
+                    op_file,
+                    op_name_span,
+                    ids::OPERATION_NEEDS,
+                    message,
+                    ids::OPERATION_NEEDS.remedy(),
+                );
+                raised.write = Some(edit);
+                op_missing_refusals.push(raised);
+            } else if let Some(needs) = &declared_needs {
+                // Record any declared capability not used by the operation body.
+                let mut minimal: Vec<String> = Vec::new();
+                for cap in self.meter.each(&inferred_domain) {
+                    minimal.push(cap.clone());
+                }
+                if inferred_draft {
+                    minimal.push(CoreCapability::Draft.as_str().to_owned());
+                }
+                self.meter.charge(minimal.len());
+                let prune_edit = clause_span.map(|span| {
+                    if minimal.is_empty() {
+                        if span.start.line == returns_end.line {
+                            Edit { at: Span::new(returns_end, span.end), text: String::new() }
+                        } else {
+                            Edit {
+                                at: Span::new(
+                                    crate::syntax::Pos { line: span.start.line, column: 1 },
+                                    crate::syntax::Pos {
+                                        line: span.end.line.saturating_add(1),
+                                        column: 1,
+                                    },
+                                ),
+                                text: String::new(),
+                            }
+                        }
+                    } else {
+                        Edit {
+                            at: span,
+                            text: crate::capabilities::format_needs_list("", &minimal),
+                        }
+                    }
+                });
+                for pat in self.meter.each(&needs.domain) {
+                    if let Some(id) = pat.static_id()
+                        && !inferred_domain.contains(id)
+                    {
+                        self.operation_unused_needs.push(UnusedOperationNeed {
+                            file: out::FileId(op_file),
+                            span: pat.span,
+                            operation: op_name.clone(),
+                            capability: id.to_owned(),
+                            edit: prune_edit.clone(),
+                        });
+                    }
+                }
+                if let Some(draft_span) = needs.core_span(CoreCapability::Draft)
+                    && !inferred_draft
+                {
+                    self.operation_unused_needs.push(UnusedOperationNeed {
+                        file: out::FileId(op_file),
+                        span: draft_span,
+                        operation: op_name.clone(),
+                        capability: CoreCapability::Draft.as_str().to_owned(),
+                        edit: prune_edit,
+                    });
+                }
+            }
+
+            let mut caps_vec: Vec<String> = Vec::new();
+            for cap in self.meter.each(&inferred_domain) {
+                caps_vec.push(cap.clone());
+            }
             if caps_vec.len() > primer_plan::MAX_OPERATION_CAPABILITIES
                 && let Some(op) = self.operations.get(op_idx)
             {
@@ -695,11 +992,21 @@ impl<'a> Checker<'a> {
                     ids::OPERATION_DECLARATION.remedy(),
                 );
             }
-            if let Some(op) = self.operations.get_mut(op_idx)
-                && let Some(desc) = op.descriptor.as_mut()
-            {
-                desc.required_capabilities = caps_vec;
+            if let Some(op) = self.operations.get_mut(op_idx) {
+                if inferred_draft {
+                    op.inferred_draft = true;
+                    op.mode = primer_plan::OperationMode::StageDraft;
+                }
+                if let Some(desc) = op.descriptor.as_mut() {
+                    desc.required_capabilities = caps_vec;
+                    if inferred_draft {
+                        desc.mode = primer_plan::OperationMode::StageDraft;
+                    }
+                }
             }
+        }
+        for raised in self.meter.each(op_missing_refusals) {
+            self.raise(raised);
         }
 
         for (file, span, message) in self.meter.each(dynamic_refusals) {
@@ -915,18 +1222,20 @@ impl<'a> Checker<'a> {
                 decl_name: ext.syntax.name.text.clone(),
             });
         }
-        if let Some(ann) = &ext.capability {
-            self.resolve_annotation_at_call(
-                use_file,
-                use_span,
-                lib_file.path,
-                &ext.syntax.name.text,
-                ann,
-                &ext.signature.parameters,
-                arguments,
-                uses,
-                dynamic_refusals,
-            );
+        if let Some(needs) = &ext.needs {
+            for pat in self.meter.each(&needs.domain) {
+                self.resolve_pattern_at_call(
+                    use_file,
+                    use_span,
+                    lib_file.path,
+                    &ext.syntax.name.text,
+                    pat,
+                    &ext.signature.parameters,
+                    arguments,
+                    uses,
+                    dynamic_refusals,
+                );
+            }
         }
     }
 
@@ -956,35 +1265,37 @@ impl<'a> Checker<'a> {
                 decl_name: send.syntax.name.text.clone(),
             });
         }
-        if let Some(ann) = &send.capability {
-            self.resolve_annotation_at_call(
-                use_file,
-                use_span,
-                lib_file.path,
-                &send.syntax.name.text,
-                ann,
-                &send.signature.parameters,
-                arguments,
-                uses,
-                dynamic_refusals,
-            );
+        if let Some(needs) = &send.needs {
+            for pat in self.meter.each(&needs.domain) {
+                self.resolve_pattern_at_call(
+                    use_file,
+                    use_span,
+                    lib_file.path,
+                    &send.syntax.name.text,
+                    pat,
+                    &send.signature.parameters,
+                    arguments,
+                    uses,
+                    dynamic_refusals,
+                );
+            }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn resolve_annotation_at_call(
+    fn resolve_pattern_at_call(
         &self,
         use_file: usize,
         use_span: Span,
         lib_path: &str,
         decl_name: &str,
-        ann: &CapabilityAnnotation,
+        pat: &CapabilityPattern,
         parameters: &[FieldDecl],
         arguments: &[out::Argument],
         uses: &mut Vec<CapabilityUse>,
         dynamic_refusals: &mut Vec<(usize, Span, String)>,
     ) {
-        if let Some(cap_id) = ann.static_id() {
+        if let Some(cap_id) = pat.static_id() {
             uses.push(CapabilityUse {
                 capability_id: cap_id.to_owned(),
                 file: use_file,
@@ -995,7 +1306,7 @@ impl<'a> Checker<'a> {
             return;
         }
         let mut resolved = String::new();
-        for segment in self.meter.each(&ann.segments) {
+        for segment in self.meter.each(&pat.segments) {
             match segment {
                 CapabilitySegment::Literal(lit) => resolved.push_str(lit),
                 CapabilitySegment::Param(param_name) => {
@@ -1017,7 +1328,7 @@ impl<'a> Checker<'a> {
                             use_span,
                             format!(
                                 "`{decl_name}` requires static string literal `{param_name}` to derive capability `{}`",
-                                ann.pattern
+                                pat.pattern
                             ),
                         ));
                         return;
@@ -1032,7 +1343,7 @@ impl<'a> Checker<'a> {
                                 arg.value.span,
                                 format!(
                                     "`{val}` is not a valid capability segment for `{param_name}` in `{}` (expected lowercase letters, digits, `_`, or `-`)",
-                                    ann.pattern
+                                    pat.pattern
                                 ),
                             ));
                             return;
@@ -1043,7 +1354,7 @@ impl<'a> Checker<'a> {
                                 arg.value.span,
                                 format!(
                                     "argument `{param_name}` of `{decl_name}` must be a plain quoted string literal so capability `{}` can be derived statically",
-                                    ann.pattern
+                                    pat.pattern
                                 ),
                             ));
                             return;
@@ -1066,35 +1377,44 @@ impl<'a> Checker<'a> {
                 use_span,
                 format!(
                     "resolved capability `{resolved}` from `{}` exceeds limits or is not a valid capability identifier",
-                    ann.pattern
+                    pat.pattern
                 ),
             ));
         }
     }
-    fn validate_annotation_params(
+
+    fn validate_needs_params(
         &self,
-        ann: &CapabilityAnnotation,
+        needs: &DeclaredNeeds,
         parameters: &[FieldDecl],
-    ) -> Option<String> {
-        for segment in self.meter.each(&ann.segments) {
-            let CapabilitySegment::Param(param_name) = segment else {
-                continue;
-            };
-            let Some(field) = self
-                .meter
-                .each(parameters)
-                .find(|field| field.name.text == *param_name)
-            else {
-                return Some(format!(
-                    "`@capability {}` references unknown parameter `<{param_name}>`",
-                    ann.pattern
-                ));
-            };
-            if field.ty != Ty::Text {
-                return Some(format!(
-                    "`@capability {}` parameter `<{param_name}>` must have type `string`",
-                    ann.pattern
-                ));
+    ) -> Option<(Span, String)> {
+        for pat in self.meter.each(&needs.domain) {
+            for segment in self.meter.each(&pat.segments) {
+                let CapabilitySegment::Param(param_name) = segment else {
+                    continue;
+                };
+                let Some(field) = self
+                    .meter
+                    .each(parameters)
+                    .find(|field| field.name.text == *param_name)
+                else {
+                    return Some((
+                        pat.span,
+                        format!(
+                            "`needs {}` references unknown parameter `<{param_name}>`",
+                            pat.pattern
+                        ),
+                    ));
+                };
+                if field.ty != Ty::Text {
+                    return Some((
+                        pat.span,
+                        format!(
+                            "`needs {}` parameter `<{param_name}>` must have type `string`",
+                            pat.pattern
+                        ),
+                    ));
+                }
             }
         }
         None

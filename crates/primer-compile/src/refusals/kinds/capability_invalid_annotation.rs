@@ -5,13 +5,13 @@ use super::super::helpers::*;
 
 pub(crate) const ORDER: u32 = 491;
 
-/// A malformed `@capability` annotation comment on a library `resource`,
-/// `source`, or `send` declaration.
+/// A malformed `needs` capability pattern on a `resource`, `source`, `send`,
+/// `tag`, or `export operation` declaration.
 pub const CAPABILITY_INVALID_ANNOTATION: Kind = Kind {
     id: "capability.invalid_annotation",
     unit: Unit::Place,
-    rule: "A library `@capability` annotation must specify a valid lowercase dotted capability identifier or `<param>` template matching `string` parameters of the declaration, followed only by optional `effect=` and `draft_required=` metadata.",
-    fix: "Fix the `@capability` annotation to use a valid capability pattern (for example `// @capability ops.read effect=read draft_required=false`).",
+    rule: "A `needs` clause must list valid core capabilities (`ui`, `device`, `cloud`, `host_ui`, `draft`) or lowercase dotted capability identifiers / `<param>` templates matching `string` parameters of the declaration, without duplicates.",
+    fix: "Fix the `needs` clause to use valid capability names (for example `send ping()  needs ops.ping`).",
     wrong: wrong_with_libraries(
         main!("\
 use ping from \"acme/bad\"
@@ -29,20 +29,18 @@ component App
             File {
                 path: "acme/bad",
                 text: "\
-// @capability Bad.Cap
-send client ping()
+send ping()  needs Bad.Cap
 ",
             },
             File {
                 path: "acme/good",
                 text: "\
-// @capability ops.ping effect=read draft_required=false
-send client ping()
+send ping()  needs ops.ping
 ",
             },
         ],
         "acme/bad",
-        "// @capability Bad.Cap",
+        "Bad.Cap",
         0,
         Stage::Checking,
     ),

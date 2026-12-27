@@ -746,7 +746,7 @@ component Home
     );
 
     // 2. Host-defined closed catalog (zero shipped libraries, only `workspace/*` external prefix)
-    //    with `@capability` metadata on resource, source, answered send, unanswered send,
+    //    with `needs` clauses on resource, source, answered send, unanswered send,
     //    and parameterized `<alias>.<operation>` templates.
     const HOST_CATALOG: CatalogSpec<'static> = CatalogSpec {
         name: "acme/workspace@1",
@@ -763,20 +763,16 @@ component Home
     let ws_drafts = r#"shape Scope
   head: number
 
-// @capability drafts.read effect=read draft_required=false
-resource client scope: Scope
+resource scope: Scope  needs drafts.read
 
-// @capability drafts.review_ui effect=host_ui draft_required=true
-send client open_review()
+send open_review()  needs drafts.review_ui, host_ui, draft
 "#;
     let ws_ops = r#"shape Item
   id: string
 
-// @capability items.read effect=read draft_required=false
-source client list_items(head: number): Item[]
+source list_items(head: number): Item[]  needs items.read
 
-// @capability sibling.<alias>.<op> effect=stage_draft draft_required=true
-send client call_sibling(alias: string, op: string): Item
+send call_sibling(alias: string, op: string): Item  needs sibling.<alias>.<op>, draft
 "#;
     let ext = ExternalPackages {
         prefixes: &["workspace", "other"],
@@ -913,8 +909,7 @@ fn wrapper_component_in_external_library_cannot_bypass_capability_enforcement() 
     let ops_lib = r#"shape Scope
   head: number
 
-// @capability drafts.read effect=read draft_required=false
-resource client scope: Scope
+resource scope: Scope  needs drafts.read
 "#;
     let kit_lib = r#"use scope from "workspace/drafts"
 
@@ -985,8 +980,7 @@ fn unused_external_declarations_do_not_require_capabilities_but_transitive_deriv
     let ops_lib = r#"shape Scope
   head: number
 
-// @capability drafts.read effect=read draft_required=false
-resource client scope: Scope
+resource scope: Scope  needs drafts.read
 "#;
     let kit_lib = r#"use scope from "workspace/drafts"
 
@@ -1177,8 +1171,7 @@ component App
 
     // 2. Exceeding MAX_REQUIRED_CAPABILITIES (256) via parameterized capability
     //    templates refuses cleanly at compile time with `limit.plan`.
-    let ops_lib = r#"// @capability ops.<item> effect=stage_draft draft_required=true
-send client invoke(item: string)
+    let ops_lib = r#"send invoke(item: string)  needs ops.<item>, draft
 "#;
     let mut main_src = String::from("use invoke from \"ops/many\"\n\nevent client opened()\n\ncomponent App\n  on opened\n    run0\n");
     // Spread 257 calls across small actions to stay well below per-action step limits.
@@ -1279,12 +1272,10 @@ export fn compute(n: number): number = bump(n) * 2
 fn local_only(n: number): number = n - 1
 ";
     let exp_api = "\
-// @capability experiences.read effect=read draft_required=false
-export source client get(id: string): string
+export source get(id: string): string  needs experiences.read
 ";
     let draft_api = "\
-// @capability drafts.read effect=read draft_required=false
-export source client get(id: string): string
+export source get(id: string): string  needs drafts.read
 ";
 
     let pkg_modules = [
@@ -1847,8 +1838,7 @@ export shape GridRow
   id: string
   cells: string[]
 
-// @capability ui.grid effect=read draft_required=false
-export tag acme-grid host=\"acme-ui\"
+export tag acme-grid host=\"acme-ui\"  needs ui.grid
   rows: GridRow[]
   selected_id: option<string>
   sort_dir: enum<\"asc\", \"desc\">
@@ -2058,5 +2048,244 @@ component BadEventHome
     assert!(
         bad_event_err.refusals.iter().any(|r| r.id == "event.action"),
         "expected event.action, got: {bad_event_err:#?}"
+    );
+}
+
+#[test]
+fn first_class_needs_enforces_operation_clauses_side_consistency_and_transitive_resources() {
+    let drafts_lib = "\
+shape Scope
+  head: number
+
+resource scope: Scope  needs drafts.read
+resource viewport: Scope  needs drafts.view, host_ui
+send stage_plan(head: number): Scope  needs drafts.stage, draft
+";
+    let ext = ExternalPackages {
+        prefixes: &["workspace"],
+        modules: &[("workspace/drafts", drafts_lib)],
+        ..Default::default()
+    };
+
+    // 1. Indented `needs` block on `export operation` compiles cleanly with zero unused warnings.
+    let valid_block_op = "\
+use Scope, scope, stage_plan from \"workspace/drafts\"
+
+export operation bump(): Scope
+  needs
+    drafts.read
+    drafts.stage
+    draft
+  let res = stage_plan(head=scope.head)
+  res
+
+event client started()
+
+component App
+  on started
+    done
+  action done
+    exit
+";
+    let checked = check_with_options(
+        &[("main.pr", valid_block_op)],
+        CheckOptions {
+            external: ext,
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&["drafts.read", "drafts.stage"]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("valid indented needs block should check clean: {r:#?}"));
+    assert!(checked.operation_unused_needs.is_empty());
+    assert_eq!(checked.compiled_operations.descriptors.len(), 1);
+    assert_eq!(
+        checked.compiled_operations.descriptors[0].mode,
+        primer_plan::OperationMode::StageDraft
+    );
+    assert_eq!(
+        checked.compiled_operations.descriptors[0].required_capabilities,
+        vec!["drafts.read", "drafts.stage"]
+    );
+
+    // 2. Omitting `draft` or a capability read from a library `resource`
+    //    refuses with `operation.needs` and provides a fix edit.
+    let missing_needs = "\
+use Scope, scope, stage_plan from \"workspace/drafts\"
+
+export operation bump(): Scope  needs drafts.stage
+  let res = stage_plan(head=scope.head)
+  res
+
+event client started()
+
+component App
+  on started
+    done
+  action done
+    exit
+";
+    let missing_err = check_with_options(
+        &[("main.pr", missing_needs)],
+        CheckOptions {
+            external: ext,
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&["drafts.read", "drafts.stage"]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("missing drafts.read and draft must refuse with operation.needs");
+    let op_needs = missing_err
+        .refusals
+        .iter()
+        .find(|r| r.id == "operation.needs")
+        .unwrap_or_else(|| panic!("expected operation.needs: {missing_err:#?}"));
+    assert!(op_needs.message.contains("drafts.read"), "{}", op_needs.message);
+    assert!(op_needs.message.contains("draft"), "{}", op_needs.message);
+    let edit_text = op_needs.write.as_ref().expect("auto-fix edit").text.as_str();
+    assert_eq!(edit_text, "needs drafts.read, drafts.stage, draft");
+
+    // 3. Reading a `needs host_ui` resource inside an `export operation`
+    //    refuses with `operation.host_ui`.
+    let host_ui_res_op = "\
+use Scope, viewport from \"workspace/drafts\"
+
+export operation peek(): Scope  needs drafts.view
+  Scope(head=viewport.head)
+
+event client started()
+
+component App
+  on started
+    done
+  action done
+    exit
+";
+    let host_ui_err = check_with_options(
+        &[("main.pr", host_ui_res_op)],
+        CheckOptions {
+            external: ext,
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&["drafts.view"]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("reading host_ui resource in export operation must refuse");
+    assert!(
+        host_ui_err.refusals.iter().any(|r| r.id == "operation.host_ui"),
+        "expected operation.host_ui: {host_ui_err:#?}"
+    );
+
+    // 4. Unused declared needs emit `operation.unused_need` while keeping
+    //    `descriptor.required_capabilities` a strict subset of `checked.required_capabilities`.
+    let unused_need_op = "\
+shape Out
+  ok: boolean
+
+export operation pure_op(): Out
+  needs
+    ops.unused
+    draft
+  Out(ok=true)
+
+event client started()
+
+component App
+  on started
+    done
+  action done
+    exit
+";
+    let checked_unused = check_with_options(
+        &[("main.pr", unused_need_op)],
+        CheckOptions {
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("unused need should warn, not refuse: {r:#?}"));
+    assert_eq!(checked_unused.operation_unused_needs.len(), 2);
+    assert!(checked_unused.required_capabilities.is_empty());
+    assert!(
+        checked_unused.compiled_operations.descriptors[0]
+            .required_capabilities
+            .is_empty(),
+        "descriptor caps must stay subset of checked.required_capabilities"
+    );
+
+    // 5. `needs cloud` infers `Side::Server` on side-free declarations, while
+    //    contradictory explicit `client ... needs cloud` or `server ... needs ui` refuses.
+    let cloud_inferred = "\
+send sync_user(id: string)  needs cloud
+
+event client started()
+
+component App
+  on started
+    go
+  action go
+    sync_user(id=\"u1\")
+    exit
+";
+    let cloud_checked = check_with_options(
+        &[("main.pr", cloud_inferred)],
+        CheckOptions::default(),
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("side-free send with needs cloud should infer server: {r:#?}"));
+    assert_eq!(cloud_checked.sends[0].place, primer_compile::syntax::Side::Server);
+    let cloud_standalone_err = check_with_options(
+        &[("main.pr", cloud_inferred)],
+        CheckOptions { catalog: CatalogSpec::STANDALONE, ..CheckOptions::default() },
+        "main",
+    )
+    .expect_err("side-free send with needs cloud must be refused under standalone catalog");
+    assert!(
+        cloud_standalone_err
+            .refusals
+            .iter()
+            .any(|r| r.id == "standalone.server_declaration"),
+        "{cloud_standalone_err:#?}"
+    );
+
+    let bad_client_cloud = "\
+send client sync_user(id: string)  needs cloud
+component App
+";
+    let bad_client_err = check_with_options(
+        &[("main.pr", bad_client_cloud)],
+        CheckOptions::default(),
+        "main",
+    )
+    .expect_err("client + needs cloud must refuse");
+    assert!(
+        bad_client_err
+            .refusals
+            .iter()
+            .any(|r| r.id == "capability.invalid_annotation"),
+        "{bad_client_err:#?}"
+    );
+
+    let bad_server_ui = "\
+send server paint()  needs ui
+component App
+";
+    let bad_server_err = check_with_options(
+        &[("main.pr", bad_server_ui)],
+        CheckOptions::default(),
+        "main",
+    )
+    .expect_err("server + needs ui must refuse");
+    assert!(
+        bad_server_err
+            .refusals
+            .iter()
+            .any(|r| r.id == "capability.invalid_annotation"),
+        "{bad_server_err:#?}"
     );
 }

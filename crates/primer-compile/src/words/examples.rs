@@ -3720,3 +3720,30 @@ component App
     assets: &[],
     drawings: &[],
 };
+
+pub(super) const NEEDS_EXAMPLE: Program = Program {
+    files: &[File {
+        path: "main.pr",
+        text: "\
+shape PingResult
+  ok: boolean
+
+send ping(): PingResult  needs ops.ping
+
+event client started()
+
+component App
+  mutation res: PingResult
+
+  on started
+    run
+
+  action run
+    send res = ping()
+    exit
+",
+    }],
+    root: "main",
+    assets: &[],
+    drawings: &[],
+};

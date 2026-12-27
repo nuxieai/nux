@@ -60,7 +60,7 @@ pub use publication::{
 pub use scripted_resource_compiler::{RstbTargetProfile, ShaderGeometryKind, ShaderHookKind};
 pub use nux_machine::{HOLDOUT_VARIANT_ID, PlanExperiment, PlanExperimentVariant};
 pub use primer_compile::{
-    CapabilityAnnotation, CapabilityEffect, CatalogSpec, ExternalModule, HostFeatures,
+    CapabilityPattern, CatalogSpec, CoreCapability, DeclaredNeeds, ExternalModule, HostFeatures,
     PORTABLE_NUX_APP_ITEMS, ShippedAdmission, is_reserved_package_name, is_valid_capability_id,
     is_valid_host_contract, is_valid_package_name,
 };
@@ -1004,8 +1004,8 @@ pub struct Built {
     pub web_entry_event: Option<String>,
     /// Deterministic, deduplicated, sorted capability identifiers statically
     /// derived from all production library externs and resources used by this
-    /// folder (covering built-in `nux/*` capabilities and external `@capability`
-    /// metadata).
+    /// folder (covering built-in `nux/*` capabilities and external `needs`
+    /// clauses).
     pub required_capabilities: Vec<String>,
     /// Deterministic, deduplicated, sorted external-library host widget tag names
     /// instantiated in reachable production views (`tag <name> host="..."`).
@@ -1840,8 +1840,7 @@ mod operation_roundtrip_tests {
   mode: enum<"live", "draft">
   draft_head: number
 
-// @capability drafts.read effect=read draft_required=false
-resource client scope: Scope
+resource scope: Scope  needs drafts.read
 "#,
             ),
             (
@@ -1855,8 +1854,7 @@ shape ExperimentDetail
   id: string
   variants: Variant[]
 
-// @capability experiments.read effect=read draft_required=false
-source client get(head: number, id: string): option<ExperimentDetail>
+source get(head: number, id: string): option<ExperimentDetail>  needs experiments.read
 "#,
             ),
         ];
@@ -1870,6 +1868,7 @@ shape Summary
   first_id: option<string>
 
 export operation summarize(experiment_id: string): Summary
+  needs drafts.read, experiments.read
   let detail = get(head=scope.draft_head, id=experiment_id)
   match detail
     case none
