@@ -588,10 +588,11 @@ fn renderer_clip_path(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
     with_lent_vm_result(vm, || {
         let this = borrow_tagged(&cell, "Renderer")?;
         let mut path = borrow_tagged_mut(&path_cell, "Path")?;
-        let render_frame_id = this.bindings.render_frame_id();
+        let factory_epoch = this.bindings.factory_epoch();
         this.bindings
             .with_factory(|factory| {
-                let render_path = path.render_path(factory, render_frame_id);
+                let render_frame_id = this.bindings.resolve_render_frame_id(factory);
+                let render_path = path.render_path(factory, render_frame_id, factory_epoch);
                 this.with_renderer_mut(loan, |renderer| {
                     renderer.clip_path(render_path);
                     Ok(())
@@ -617,10 +618,11 @@ fn renderer_draw_path(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
         let this = borrow_tagged(&cell, "Renderer")?;
         let mut path = borrow_tagged_mut(&path_cell, "Path")?;
         let paint = borrow_tagged(&paint_cell, "Paint")?;
-        let render_frame_id = this.bindings.render_frame_id();
+        let factory_epoch = this.bindings.factory_epoch();
         this.bindings
             .with_factory(|factory| {
-                let render_path = path.render_path(factory, render_frame_id);
+                let render_frame_id = this.bindings.resolve_render_frame_id(factory);
+                let render_path = path.render_path(factory, render_frame_id, factory_epoch);
                 this.with_renderer_mut(loan, |renderer| {
                     paint.render_paint.mark_used(render_frame_id);
                     let paint = crate::SafeRefCell::safe_borrow(&paint.render_paint.paint)?;

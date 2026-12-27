@@ -144,6 +144,7 @@ pub(super) struct ScriptedPath {
     non_finite_cache: Cell<NonFinitePointCache>,
     render_path: Option<Box<dyn RenderPath>>,
     render_frame_id: u64,
+    factory_epoch: u64,
     charge: HostMemoryCharge,
 }
 
@@ -155,6 +156,7 @@ impl ScriptedPath {
             non_finite_cache: Cell::new(NonFinitePointCache::AllFinite),
             render_path: None,
             render_frame_id: 0,
+            factory_epoch: 0,
             charge: HostMemoryCharge::default(),
         }
     }
@@ -168,6 +170,7 @@ impl ScriptedPath {
             non_finite_cache: Cell::new(NonFinitePointCache::Unknown),
             render_path: None,
             render_frame_id: 0,
+            factory_epoch: 0,
             charge: HostMemoryCharge::default(),
         }
     }
@@ -275,16 +278,22 @@ impl ScriptedPath {
         &mut self,
         factory: &mut dyn RenderFactory,
         render_frame_id: u64,
+        factory_epoch: u64,
     ) -> &dyn RenderPath {
-        if self.dirty {
+        let factory_changed = self.render_path.is_some()
+            && (factory_epoch == 0 || self.factory_epoch != factory_epoch);
+        if self.dirty || factory_changed {
             self.dirty = false;
             // Pinned lua_path.cpp replaces a path rebuilt in the same frame:
             // the renderer may retain the first backend path until submission.
+            // Switching factories also invalidates any backend path allocated
+            // in a prior factory domain.
             let same_frame_rebuild =
                 self.render_path.is_some() && self.render_frame_id == render_frame_id;
             self.render_frame_id = render_frame_id;
+            self.factory_epoch = factory_epoch;
             let path = match self.render_path.take() {
-                Some(mut path) if !same_frame_rebuild => {
+                Some(mut path) if !same_frame_rebuild && !factory_changed => {
                     path.rewind();
                     path
                 }
@@ -307,7 +316,10 @@ impl ScriptedPath {
             Some(path) => &**path,
             // First use while clean: a path is dirty from construction, so
             // this is reached only if a host cleared `dirty` itself.
-            render_path => &**render_path.insert(factory.make_empty_render_path()),
+            render_path => {
+                self.factory_epoch = factory_epoch;
+                &**render_path.insert(factory.make_empty_render_path())
+            }
         }
     }
 

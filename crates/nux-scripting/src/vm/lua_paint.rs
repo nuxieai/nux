@@ -443,20 +443,14 @@ fn decode_blend_mode(value: u8) -> BlendMode {
     }
 }
 
-/// Apply ONLY the properties that differ between `from` and `to` onto `paint`.
-/// Used both to initialize a fresh `RenderPaint` (with `from = PaintCacheKey::DEFAULT`)
-/// without emitting redundant default-value ops and to recycle a prior-frame
-/// cached paint in place with minimal diff commands.
-fn apply_paint_key_diff(
+/// Apply ONLY the non-color properties that differ between `from` and `to`.
+fn apply_paint_non_color_diff(
     paint: &mut dyn RenderPaintTrait,
     from: PaintCacheKey,
     to: PaintCacheKey,
 ) {
     if from.style != to.style {
         paint.style(decode_style(to.style));
-    }
-    if from.color != to.color {
-        paint.color(to.color);
     }
     if from.thickness_bits != to.thickness_bits {
         paint.thickness(f32::from_bits(to.thickness_bits));
@@ -474,6 +468,21 @@ fn apply_paint_key_diff(
         let mode = decode_blend_mode(to.blend_mode);
         paint.blend_mode(mode);
         paint.additiveness(nux_kernels::blend_mode::additiveness_for(mode, 255));
+    }
+}
+
+/// Apply ONLY the properties that differ between `from` and `to` onto `paint`.
+/// Used both to initialize a fresh `RenderPaint` (with `from = PaintCacheKey::DEFAULT`)
+/// without emitting redundant default-value ops and to recycle a prior-frame
+/// cached paint in place with minimal diff commands.
+fn apply_paint_key_diff(
+    paint: &mut dyn RenderPaintTrait,
+    from: PaintCacheKey,
+    to: PaintCacheKey,
+) {
+    apply_paint_non_color_diff(paint, from, to);
+    if from.color != to.color {
+        paint.color(to.color);
     }
 }
 
@@ -849,6 +858,10 @@ struct ParsedPaintDefinition {
     blend_mode: BlendMode,
     gradient: Option<ScriptedGradient>,
     gradient_transform: Mat2D,
+    /// True when a `color` field appeared after a non-nil `gradient` during raw
+    /// table iteration so `Paint.with` preserves the original setter order where
+    /// `color(...)` overrides `shader(...)`.
+    color_after_gradient: bool,
 }
 
 impl Default for ParsedPaintDefinition {
@@ -863,6 +876,7 @@ impl Default for ParsedPaintDefinition {
             blend_mode: BlendMode::SrcOver,
             gradient: None,
             gradient_transform: Mat2D::IDENTITY,
+            color_after_gradient: false,
         }
     }
 }
@@ -894,11 +908,19 @@ impl ParsedPaintDefinition {
             ParsedPaintField::Update(PaintUpdate::Thickness(v)) => self.thickness = v,
             ParsedPaintField::Update(PaintUpdate::BlendMode(v)) => self.blend_mode = v,
             ParsedPaintField::Update(PaintUpdate::Feather(v)) => self.feather = v,
-            ParsedPaintField::Update(PaintUpdate::Color(v)) => self.color = v,
+            ParsedPaintField::Update(PaintUpdate::Color(v)) => {
+                self.color = v;
+                if self.gradient.is_some() {
+                    self.color_after_gradient = true;
+                }
+            }
             ParsedPaintField::Update(PaintUpdate::GradientTransform(v)) => {
                 self.gradient_transform = v;
             }
-            ParsedPaintField::Gradient(g) => self.gradient = g,
+            ParsedPaintField::Gradient(g) => {
+                self.gradient = g;
+                self.color_after_gradient = false;
+            }
         }
     }
 }
@@ -1421,11 +1443,22 @@ fn paint_with(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     };
     let gradient_for_apply = parsed.gradient.clone();
     let gradient_transform = parsed.gradient_transform;
+    let color_after_gradient = parsed.color_after_gradient;
     let render_paint = match crate::luau::with_lent_vm_result(ctx, move || {
         let mut render_paint = render_paint;
-        apply_paint_key_diff(&mut *render_paint, PaintCacheKey::DEFAULT, key);
-        if let Some(grad) = gradient_for_apply.as_ref() {
-            render_paint.shader(Some(&*grad.shader));
+        apply_paint_non_color_diff(&mut *render_paint, PaintCacheKey::DEFAULT, key);
+        if color_after_gradient {
+            if let Some(grad) = gradient_for_apply.as_ref() {
+                render_paint.shader(Some(&*grad.shader));
+            }
+            render_paint.color(key.color);
+        } else {
+            if key.color != PaintCacheKey::DEFAULT.color {
+                render_paint.color(key.color);
+            }
+            if let Some(grad) = gradient_for_apply.as_ref() {
+                render_paint.shader(Some(&*grad.shader));
+            }
         }
         if gradient_transform != Mat2D::IDENTITY {
             render_paint.shader_transform(gradient_transform);
@@ -3563,5 +3596,177 @@ mod host_ctx_regression_tests {
         assert_eq!(p1_thick, 9.0);
         assert_eq!(p2_color, 0xff11_2233);
         assert_eq!(p2_thick, 2.0);
+    }
+
+    #[test]
+    fn paint_with_preserves_color_and_gradient_iteration_order() {
+        use nux_render_api::*;
+        use std::any::Any;
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum PaintSource {
+            Solid(ColorInt),
+            Shader,
+        }
+
+        struct OrderTrackingPaint {
+            source: Rc<RefCell<PaintSource>>,
+        }
+
+        impl RenderPaint for OrderTrackingPaint {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn style(&mut self, _: RenderPaintStyle) {}
+            fn color(&mut self, value: ColorInt) {
+                *self.source.borrow_mut() = PaintSource::Solid(value);
+            }
+            fn thickness(&mut self, _: f32) {}
+            fn join(&mut self, _: StrokeJoin) {}
+            fn cap(&mut self, _: StrokeCap) {}
+            fn feather(&mut self, _: f32) {}
+            fn blend_mode(&mut self, _: BlendMode) {}
+            fn shader(&mut self, shader: Option<&dyn RenderShader>) {
+                if shader.is_some() {
+                    *self.source.borrow_mut() = PaintSource::Shader;
+                }
+            }
+            fn shader_transform(&mut self, _: Mat2D) {}
+            fn invalidate_stroke(&mut self) {}
+        }
+
+        struct OrderTrackingFactory {
+            inner: NullFactory,
+            sources: Rc<RefCell<Vec<Rc<RefCell<PaintSource>>>>>,
+        }
+
+        impl Factory for OrderTrackingFactory {
+            fn make_render_buffer(
+                &mut self,
+                kind: RenderBufferType,
+                flags: RenderBufferFlags,
+                size: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(kind, flags, size)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                radius: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_radial_gradient(cx, cy, radius, colors, stops)
+            }
+            fn make_render_path(&mut self, path: RawPath, fill: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(path, fill)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                let source = Rc::new(RefCell::new(PaintSource::Solid(0xff00_0000)));
+                self.sources.borrow_mut().push(Rc::clone(&source));
+                Box::new(OrderTrackingPaint { source })
+            }
+            fn decode_image(
+                &mut self,
+                data: &[u8],
+            ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(data)
+            }
+        }
+
+        let vm = ScriptVm::new();
+        let sources = Rc::new(RefCell::new(Vec::new()));
+        let mut factory = PersistentFactory::new(OrderTrackingFactory {
+            inner: NullFactory::new(),
+            sources: Rc::clone(&sources),
+        });
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+
+        // Compare `Paint.with(t)` directly against `Paint.new():copy(t)` for
+        // mixed gradient+color tables with both non-default and default black
+        // color, ensuring backend paint source matches raw pairs() order.
+        let (last_t1, last_t2, last_t3): (String, String, String) = vm
+            .eval(
+                r#"
+                local g = Gradient.linear(Vector.xy(0, 0), Vector.xy(10, 0), {
+                    { position = 0, color = 0xffff0000 },
+                    { position = 1, color = 0xff0000ff },
+                })
+                local function last_key(tbl)
+                    local last = ""
+                    for k, _ in pairs(tbl) do
+                        if k == "color" or k == "gradient" then
+                            last = k
+                        end
+                    end
+                    return last
+                end
+
+                local t1 = {}
+                t1.gradient = g
+                t1.thickness = 2
+                t1.color = 0xff112233
+                local _w1 = Paint.with(t1)
+                local _c1 = Paint.new():copy(t1)
+
+                local t2 = {}
+                t2.gradient = g
+                t2.thickness = 2
+                t2.color = 0xff000000
+                local _w2 = Paint.with(t2)
+                local _c2 = Paint.new():copy(t2)
+
+                local t3 = { color = 0xff445566, gradient = g }
+                local _w3 = Paint.with(t3)
+                local _c3 = Paint.new():copy(t3)
+
+                return last_key(t1), last_key(t2), last_key(t3)
+                "#,
+            )
+            .unwrap();
+
+        // Each (Paint.with, Paint.new, copy) allocates 3 paints: indices [0]=with, [1]=new, [2]=copy.
+        let sources = sources.borrow();
+        assert_eq!(sources.len(), 9);
+        assert_eq!(
+            *sources[0].borrow(),
+            *sources[2].borrow(),
+            "t1 (last={last_t1}) Paint.with must match Paint.new():copy"
+        );
+        assert_eq!(
+            *sources[3].borrow(),
+            *sources[5].borrow(),
+            "t2 (default black, last={last_t2}) Paint.with must match Paint.new():copy"
+        );
+        assert_eq!(
+            *sources[6].borrow(),
+            *sources[8].borrow(),
+            "t3 (last={last_t3}) Paint.with must match Paint.new():copy"
+        );
+        // Verify t1/t2 actually exercised the color-after-gradient path.
+        if last_t1 == "color" {
+            assert_eq!(*sources[0].borrow(), PaintSource::Solid(0xff11_2233));
+        }
+        if last_t2 == "color" {
+            assert_eq!(*sources[3].borrow(), PaintSource::Solid(0xff00_0000));
+        }
     }
 }

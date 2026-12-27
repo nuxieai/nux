@@ -797,18 +797,6 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
         }
         self.audio_mixer.drain_retired();
     }
-
-    fn begin_render_frame(&mut self) {
-        if let Ok(host) = self.host.try_borrow()
-            && host
-                .active_draw_contexts
-                .try_borrow()
-                .is_ok_and(|stack| stack.is_empty())
-            && let Some(vm) = host.vm.as_ref()
-        {
-            vm.advance_render_frame();
-        }
-    }
     fn instantiate(
         &mut self,
         asset_id: u32,

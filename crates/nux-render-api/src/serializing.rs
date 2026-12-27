@@ -243,6 +243,9 @@ impl Factory for SerializingFactory {
     fn supports_layer_mask(&self) -> bool {
         true
     }
+    fn render_frame_id(&self) -> Option<u64> {
+        Some(super::artboard_draw_frame_id())
+    }
     fn make_image_mesh_instances(&mut self, count: usize) -> ImageMeshInstancesHandle {
         let id = self.next_image_mesh_instances_id;
         self.next_image_mesh_instances_id += 1;

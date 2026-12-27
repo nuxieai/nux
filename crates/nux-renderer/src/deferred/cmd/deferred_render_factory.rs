@@ -104,6 +104,9 @@ impl Drop for DeferredFactory {
     }
 }
 impl Factory for DeferredFactory {
+    fn render_frame_id(&self) -> Option<u64> {
+        Some(u64::from(self.buffer.lock().unwrap().frame_id()))
+    }
     fn make_render_path(&mut self, path: RawPath, fill_rule: FillRule) -> Box<dyn RenderPath> {
         let base = self.allocate(ResourceKind::Path, &self.path_ids);
         let (verbs, points) = raw_path_bytes(path.as_ref());

@@ -990,6 +990,12 @@ impl Factory for NativeMetalFactory {
     fn supports_layer_mask(&self) -> bool {
         self.mechanical.borrow().supports_layer_mask()
     }
+    fn render_frame_id(&self) -> Option<u64> {
+        self.mechanical
+            .try_borrow()
+            .ok()
+            .map(|mechanical| mechanical.current_frame_number())
+    }
     fn max_texture_size(&self) -> u32 {
         self.source_capabilities().max_texture_size
     }

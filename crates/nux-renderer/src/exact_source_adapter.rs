@@ -6,7 +6,7 @@
 //! `nux-render-api`.
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 #[cfg(all(
     feature = "rive-decoders",
     feature = "software-decoders",
@@ -559,6 +559,7 @@ pub(crate) struct ExactSourceFactoryCore<B: ExactSourceBackend> {
     backend: Rc<RefCell<B>>,
     resource_domain: RenderResourceDomain,
     ore_owner_cache: OreContextOwnerCache,
+    render_frame_id: Rc<Cell<u64>>,
 }
 
 impl<B: ExactSourceBackend> Clone for ExactSourceFactoryCore<B> {
@@ -567,6 +568,7 @@ impl<B: ExactSourceBackend> Clone for ExactSourceFactoryCore<B> {
             backend: self.backend.clone(),
             resource_domain: self.resource_domain.clone(),
             ore_owner_cache: self.ore_owner_cache.clone(),
+            render_frame_id: Rc::clone(&self.render_frame_id),
         }
     }
 }
@@ -577,6 +579,7 @@ impl<B: ExactSourceBackend> ExactSourceFactoryCore<B> {
             backend: Rc::new(RefCell::new(backend)),
             resource_domain: RenderResourceDomain::new(),
             ore_owner_cache: OreContextOwnerCache::default(),
+            render_frame_id: Rc::new(Cell::new(0)),
         }
     }
 
@@ -594,6 +597,8 @@ impl<B: ExactSourceBackend> ExactSourceFactoryCore<B> {
                 frame_number,
             )
         };
+        self.render_frame_id
+            .set(self.render_frame_id.get().wrapping_add(1));
         Ok(ExactSourceFrameCore {
             renderer,
             backend: Rc::clone(&self.backend),
@@ -810,6 +815,9 @@ pub(crate) fn check_texture_extent_within(
 impl<B: ExactSourceBackend> Factory for ExactSourceFactoryCore<B> {
     fn supports_layer_mask(&self) -> bool {
         self.with_context(|context| context.supportsLayerMask())
+    }
+    fn render_frame_id(&self) -> Option<u64> {
+        Some(self.render_frame_id.get())
     }
     fn max_texture_size(&self) -> u32 {
         self.with_context(|context| {

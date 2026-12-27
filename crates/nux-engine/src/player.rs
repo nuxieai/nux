@@ -2089,7 +2089,6 @@ impl EnginePlayer {
         factory: &mut dyn Factory,
     ) -> FrameDrawStats {
         self.sync_assets();
-        self.scene.scripts.begin_render_frame();
         self.scene.draw(renderer, factory)
     }
 
@@ -2107,7 +2106,6 @@ impl EnginePlayer {
         factory: &mut dyn Factory,
     ) -> Result<FrameDrawStats, crate::draw_order::BackdropRootDrawError> {
         self.sync_assets();
-        self.scene.scripts.begin_render_frame();
         self.scene.draw_into_backdrop_root(backdrop, factory)
     }
 
