@@ -317,6 +317,7 @@ pub(crate) mod internal {
     pub(crate) use super::test_steps::PREFER;
     pub(crate) use super::test_steps::PREFERS_COLOR_SCHEME;
     pub(crate) use super::test_steps::PREFERS_REDUCED_MOTION;
+    pub(crate) use super::test_steps::PROVIDE;
     pub(crate) use super::test_steps::PULL;
     pub(crate) use super::test_steps::REDUCE;
     pub(crate) use super::test_steps::REFUSED;

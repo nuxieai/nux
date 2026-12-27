@@ -165,6 +165,9 @@ pub enum TestDoes {
     /// typed as what that reaches; with none, `value` is typed as the row. A `given` of one key of what a host
     /// answers ([`HostKey`]) is carried here with the resource as `read`.
     Given { read: Expr, key: Option<GivenKey>, value: Expr },
+    /// `provide drafts.read, experiments.read` or `provide none`: sets the
+    /// capability environment in a test.
+    Provide(Vec<String>),
     /// `clock to 09:00`.
     ClockTo(TimeOfDay),
     /// `clock +2d`.

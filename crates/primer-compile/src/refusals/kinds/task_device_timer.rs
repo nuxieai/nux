@@ -5,21 +5,19 @@ use super::super::helpers::*;
 
 pub(crate) const ORDER: u32 = 59;
 
-/// PROPOSED: a task whose `when` or key reads what only the person's
-/// device knows, timed with `after` or `every`: the server holds the
-/// Experience while they are away and does not know when its `when` came
-/// true.
+/// A timed task whose `when` or `key` reads device-only state must declare
+/// `needs device` (or `needs ui`) so on-device arming is explicit.
 pub const TASK_DEVICE_TIMER: Kind = Kind {
     id: "task.device_timer",
     unit: Unit::Place,
-    rule: "A task whose `when` reads what only the person's device knows runs with `change`. `after` and `every` count from the moment the `when` became true, and the server does not know that moment.",
-    fix: "Use `change` on this task to set state, and time a second task from that state: `task seen  when here and pro.owned`, `change(mark)`, then `task later  when marked`, `after(10s, act)`.",
+    rule: "A timed task (`after`, `after(next)`, or `every`) whose `when` or `key` reads device-only state (such as `device.onLine` or a `product`) cannot be armed by the server while away and must declare `needs device` (or `needs ui`).",
+    fix: "Add `needs device` (or `needs ui, device`) on the task to make on-device arming explicit, or use `change(...)` to copy the device read into persisted state.",
     wrong: wrong(main!("\
 use product from \"nux/store\"
 
 component App
   resource pro = product(ios=\"app.pro.yearly\", android=\"pro:yearly\")
-  task later  when here and pro.owned
+  task later  when pro.owned
     after(10s, leave)
   action leave
     exit
@@ -29,13 +27,8 @@ use product from \"nux/store\"
 
 component App
   resource pro = product(ios=\"app.pro.yearly\", android=\"pro:yearly\")
-  state marked = false
-  task seen  when here and pro.owned
-    change(mark)
-  task later  when marked
+  task later  when pro.owned  needs device
     after(10s, leave)
-  action mark
-    marked = true
   action leave
     exit
 "),

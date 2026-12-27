@@ -639,6 +639,7 @@ impl<'a> Checker<'a> {
         };
         match &step.does {
             syn::Does::Given { read, value } => self.given(root, file, site, read, value, before_first),
+            syn::Does::Provide(needs) => self.provide_step(file, needs),
             syn::Does::ClockTo(time) => Some(TestDoes::ClockTo(*time)),
             syn::Does::ClockBy(length) => Some(TestDoes::ClockBy(*length)),
             syn::Does::Heard { event, fields } => self.heard_step(root, file, site, event, kept_fields(fields)),
@@ -1339,11 +1340,73 @@ impl<'a> Checker<'a> {
     }
 
     /// Refuses a `given` of `nux/app`'s `device`, whole or a field of it
-    /// ([`crate::library::CONNECTION`]): `onLine` and whole `device` are set
-    /// by `offline` and `online` (`test.given_connection`), and
-    /// `prefersReducedMotion` is set by `prefer prefers-reduced-motion`
-    /// (`test.given_preference`). True when it refused.
+    /// `provide <caps>` or `provide none`: validates capability names and
+    /// returns the sorted deduplicated capability list for the test runtime.
+    fn provide_step(&mut self, file: usize, clause: &syn::NeedsClause) -> Option<TestDoes> {
+        if clause.items.len() == 1
+            && clause.items.first().is_some_and(|item| item.pattern == words::NONE)
+        {
+            return Some(TestDoes::Provide(Vec::new()));
+        }
+        match crate::capabilities::parse_needs_clause(clause) {
+            Ok(Some(needs)) => {
+                if let Some(bad) = needs.first_param_pattern() {
+                    let message = format!(
+                        "`provide {}` cannot use `<param>` placeholders",
+                        bad.pattern
+                    );
+                    self.refuse(
+                        file,
+                        bad.span,
+                        ids::CAPABILITY_INVALID_ANNOTATION,
+                        message,
+                        ids::CAPABILITY_INVALID_ANNOTATION.remedy(),
+                    );
+                    return None;
+                }
+                let mut caps: Vec<String> = needs.canonical_names();
+                self.meter.charge(caps.len());
+                caps.sort(); // unmetered: charged above
+                caps.dedup();
+                Some(TestDoes::Provide(caps))
+            }
+            Ok(None) => Some(TestDoes::Provide(Vec::new())),
+            Err((span, message)) => {
+                self.refuse(
+                    file,
+                    span,
+                    ids::CAPABILITY_INVALID_ANNOTATION,
+                    message,
+                    ids::CAPABILITY_INVALID_ANNOTATION.remedy(),
+                );
+                None
+            }
+        }
+    }
+
+    /// Refuses a `given` of `nux/app`'s `app` / `app.open` (set by `app opens`
+    /// and `app closes`) or `device` ([`crate::library::CONNECTION`]): `onLine`
+    /// and whole `device` are set by `offline` and `online`
+    /// (`test.given_connection`), and `prefersReducedMotion` is set by
+    /// `prefer prefers-reduced-motion` (`test.given_preference`). True when it
+    /// refused.
     fn given_connection(&mut self, file: usize, read: &Expr, written: &'a syn::Expr) -> bool {
+        let is_app = matches!(read.kind, ExprKind::Read(Read::Here))
+            || matches!(read.kind, ExprKind::Read(Read::Resource(res)) if self.is_app_resource(res.0));
+        if is_app {
+            let spelled = super::expected::spelled(written).unwrap_or_else(|| crate::library::APP.1.to_string());
+            self.meter.charge(spelled.len());
+            let message = format!(
+                "`{spelled}` is set by the steps `{} {}` and `{} {}`, not by a `{}`",
+                words::APP,
+                words::OPENS,
+                words::APP,
+                words::CLOSES,
+                words::GIVEN
+            );
+            self.refuse(file, written.span, ids::TEST_NOT_ANSWERED, message, ids::TEST_NOT_ANSWERED.remedy());
+            return true;
+        }
         let Some(which) = self.device_read(read) else {
             return false;
         };
@@ -4850,6 +4913,7 @@ fn allowed_pacing(does: &syn::Does) -> AllowedPacing {
 fn step_kind_name(does: &syn::Does) -> &'static str {
     match does {
         syn::Does::Given { .. } => words::GIVEN,
+        syn::Does::Provide(_) => words::PROVIDE,
         syn::Does::ClockTo(_) | syn::Does::ClockBy(_) => words::CLOCK,
         syn::Does::Heard { .. } => words::EVENT,
         syn::Does::Wait(_) => words::WAIT,

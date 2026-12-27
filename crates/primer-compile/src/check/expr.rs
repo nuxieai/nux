@@ -1155,6 +1155,20 @@ impl<'a> Checker<'a> {
                     read(ty.unwrap_or_else(poison), Read::Fact(out::FactId(fact)))
                 }
                 Item::Resource(resource) => {
+                    if self.is_app_resource(resource) {
+                        if matches!(cx.site(), Site::Steps(_)) {
+                            self.steps_reach(cx, span, &format!("`{name}`, which asks where the person is,"));
+                            return super::poisoned(span);
+                        }
+                        if matches!(cx.site(), Site::Operation(_)) {
+                            let message = format!("`{name}` is not available inside an `export operation`");
+                            return self.refused_with(cx, span, ids::OPERATION_BODY, message, ids::OPERATION_BODY.remedy());
+                        }
+                        let Some(ty) = self.resources.get(resource).and_then(|info| info.ty.clone()) else {
+                            return super::poisoned(span);
+                        };
+                        return read(ty, Read::Resource(out::ResourceId(resource)));
+                    }
                     let info = self.resources.get(resource);
                     if info.is_some_and(|info| info.side == Side::Server) {
                         cx.server = true;
@@ -1473,6 +1487,14 @@ impl<'a> Checker<'a> {
         if optional_dot {
             self.question_dot(cx, span, written, name, &of.ty);
             return super::poisoned(span);
+        }
+        // `app.open` from `nux/app` lowers directly to the built-in `AppOpen`
+        // presence fact (`Read::Here`), readable on both client and server and
+        // accepted by `since(app.open)`.
+        if matches!(of.kind, ExprKind::Read(Read::Resource(res)) if self.is_app_resource(res.0))
+            && name.text == crate::library::APP_OPEN_FIELD
+        {
+            return Expr { span, ty: Ty::Boolean, kind: ExprKind::Read(Read::Here) };
         }
         let maybe = matches!(of.ty, Ty::Optional(_));
         if maybe {

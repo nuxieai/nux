@@ -170,7 +170,16 @@ fn walk<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
         ExprKind::Call(
             Call::Env(_) | Call::Pending(_) | Call::Failed(_) | Call::Failure(_) | Call::ReadPending(_) | Call::ReadFailed(_) | Call::ReadFailure(_) | Call::Current(_),
         ) => {}
-        ExprKind::Call(Call::Since(of) | Call::Valid { of, .. } | Call::Problem { of, .. } | Call::BuiltinLength(of) | Call::BuiltinAbs(of)) => walk(of, out),
+        ExprKind::Call(
+            Call::Since(of)
+            | Call::Valid { of, .. }
+            | Call::Problem { of, .. }
+            | Call::BuiltinLength(of)
+            | Call::BuiltinAbs(of)
+            | Call::BuiltinRound { value: of, .. }
+            | Call::BuiltinSum { list: of, .. }
+            | Call::BuiltinSortBy { list: of, .. },
+        ) => walk(of, out),
         ExprKind::Call(Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. }) => {
             walk(list, out);
             walk(body, out);

@@ -206,10 +206,10 @@ fn stillwater_root_reads_into_its_declarations() {
         assert!(matches!(runs, Some(Runs::AfterNext { time, .. }) if (time.hour, time.minute) == (hour, 0)), "{at}");
     }
     let Some(Member::Task(evening)) = root.members.get(37) else { panic!() };
-    assert_eq!(tree(&evening.when), "(and ready here)");
+    assert_eq!(evening.when.as_ref().map(tree).as_deref(), Some("(and ready here)"));
     assert!(matches!(evening.schedule.as_ref().map(|schedule| schedule.runs), Some(Runs::Change)));
     let Some(Member::Task(lapses)) = root.members.get(38) else { panic!() };
-    assert_eq!(tree(&lapses.when), "(and ready (not here))");
+    assert_eq!(lapses.when.as_ref().map(tree).as_deref(), Some("(and ready (not here))"));
     assert!(matches!(lapses.schedule.as_ref().map(|schedule| schedule.runs), Some(Runs::After(length)) if length.count == 6));
 
 }
@@ -295,17 +295,23 @@ fn the_library_texts_read_into_their_declarations() {
             primer_compile::library::REDEEM_OFFER_CODE.1,
         ]
     );
+    fn need_texts(clause: &primer_compile::syntax::NeedsClause) -> Vec<&str> {
+        clause.items.iter().map(|entry| entry.pattern.as_str()).collect()
+    }
     for index in [5, 6] {
         let Some(Declaration::Send(send)) = store.declarations.get(index) else { panic!() };
-        assert_eq!(send.place.as_ref().map(|place| place.side), Some(Side::Client));
+        assert!(send.place.is_none());
+        assert_eq!(need_texts(&send.needs), ["ui", "device"]);
         assert!(matches!(send.answer.as_ref().map(|answer| &answer.kind), Some(TypeKind::Named(name)) if name == "Purchase"));
     }
     let Some(Declaration::Send(review)) = store.declarations.get(7) else { panic!() };
-    assert_eq!(review.place.as_ref().map(|place| place.side), Some(Side::Client));
+    assert!(review.place.is_none());
+    assert_eq!(need_texts(&review.needs), ["ui", "device"]);
     assert!(matches!(review.answer.as_ref().map(|answer| &answer.kind), Some(TypeKind::Named(name)) if name == primer_compile::library::REVIEW_OUTCOME_SHAPE));
     for index in [8, 9] {
         let Some(Declaration::Send(sheet)) = store.declarations.get(index) else { panic!() };
-        assert_eq!(sheet.place.as_ref().map(|place| place.side), Some(Side::Client));
+        assert!(sheet.place.is_none());
+        assert_eq!(need_texts(&sheet.needs), ["ui", "device"]);
         assert!(matches!(sheet.answer.as_ref().map(|answer| &answer.kind), Some(TypeKind::Named(name)) if name == primer_compile::library::STORE_SHEET_OUTCOME_SHAPE));
     }
 
@@ -314,12 +320,14 @@ fn the_library_texts_read_into_their_declarations() {
     for index in [4, 5, 6] {
         let Some(Declaration::Send(source)) = person.declarations.get(index) else { panic!() };
         assert!(source.source);
-        assert_eq!(source.place.as_ref().map(|place| place.side), Some(Side::Server));
+        assert!(source.place.is_none());
+        assert_eq!(need_texts(&source.needs), ["cloud"]);
     }
     for index in [8, 9] {
         let Some(Declaration::Send(send)) = person.declarations.get(index) else { panic!() };
         assert!(!send.source);
-        assert_eq!(send.place.as_ref().map(|place| place.side), Some(Side::Server));
+        assert!(send.place.is_none());
+        assert_eq!(need_texts(&send.needs), ["cloud"]);
         assert!(send.answer.is_none());
     }
 
@@ -333,11 +341,13 @@ fn the_library_texts_read_into_their_declarations() {
     assert_eq!(
         names(&app),
         [
+            "App",
             "Device",
             primer_compile::library::PERMISSION_STATUS_SHAPE,
             primer_compile::library::LIMITED_PERMISSION_STATUS_SHAPE,
             primer_compile::library::LOCATION_PERMISSION_STATUS_SHAPE,
             primer_compile::library::APP_SETTINGS_OUTCOME_SHAPE,
+            "app",
             "device",
             "app_opened",
             "app_installed",
@@ -387,12 +397,22 @@ fn the_library_texts_read_into_their_declarations() {
             primer_compile::library::OPEN_APP_SETTINGS.1,
         ]
     );
-    let Some(Declaration::Resource(device)) = app.declarations.get(5) else { panic!() };
-    assert_eq!(device.place.as_ref().map(|place| place.side), Some(Side::Client));
-    for (index, is_source) in [(11, true), (12, false), (13, true), (14, false)] {
+    let Some(Declaration::Resource(app_res)) = app.declarations.get(6) else { panic!() };
+    assert!(app_res.place.is_none());
+    assert!(app_res.needs.is_empty());
+    let Some(Declaration::Resource(device)) = app.declarations.get(7) else { panic!() };
+    assert!(device.place.is_none());
+    assert_eq!(need_texts(&device.needs), ["device"]);
+    for (index, is_source, expected_needs) in [
+        (13, true, vec!["device"]),
+        (14, false, vec!["ui", "device"]),
+        (15, true, vec!["device"]),
+        (16, false, vec!["ui", "device"]),
+    ] {
         let Some(Declaration::Send(call)) = app.declarations.get(index) else { panic!() };
         assert_eq!(call.source, is_source);
-        assert_eq!(call.place.as_ref().map(|place| place.side), Some(Side::Client));
+        assert!(call.place.is_none());
+        assert_eq!(need_texts(&call.needs), expected_needs);
         assert!(matches!(
             call.answer.as_ref().map(|answer| &answer.kind),
             Some(TypeKind::Named(name)) if name == primer_compile::library::PERMISSION_STATUS_SHAPE
@@ -402,17 +422,20 @@ fn the_library_texts_read_into_their_declarations() {
     let responses = clean(shipped("nuxie/responses"));
     assert_eq!(names(&responses), ["submit", "response"]);
     let Some(Declaration::Send(submit)) = responses.declarations.first() else { panic!() };
-    assert_eq!(submit.place.as_ref().map(|place| place.side), Some(Side::Server));
+    assert!(submit.place.is_none());
+    assert_eq!(need_texts(&submit.needs), ["cloud"]);
     assert!(submit.answer.is_none());
     let Some(Declaration::Send(response)) = responses.declarations.get(1) else { panic!() };
-    assert_eq!(response.place.as_ref().map(|place| place.side), Some(Side::Server));
+    assert!(response.place.is_none());
+    assert_eq!(need_texts(&response.needs), ["cloud"]);
     assert!(response.answer.is_none());
 
     let messages = clean(shipped("nuxie/messages"));
     assert_eq!(names(&messages), ["push", "email", "sms"]);
     for decl in &messages.declarations {
         let Declaration::Send(send) = decl else { panic!() };
-        assert_eq!(send.place.as_ref().map(|place| place.side), Some(Side::Server));
+        assert!(send.place.is_none());
+        assert_eq!(need_texts(&send.needs), ["cloud"]);
         assert!(send.answer.is_none());
         assert!(!send.source);
     }

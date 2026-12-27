@@ -502,6 +502,12 @@ pub struct HearingDecl {
     /// ([`crate::library::NAVIGATE`]): the router's entry for an opened
     /// link's address, which starts nothing.
     pub navigate: bool,
+    /// Optional finite owed delivery window (`within <dur>`), for `event server`
+    /// hearings whose action needs a client.
+    pub within: Option<Duration>,
+    /// Optional fallback root action (`else <action>`) run when `within`
+    /// expires while away.
+    pub otherwise: Option<usize>,
 }
 
 /// How often an `on` line may start an Experience for one person.
@@ -559,6 +565,15 @@ pub struct TaskDecl {
     /// part and each clock part given the answer that helps, and each call
     /// part as written.
     pub open: Expr,
+    /// Optional finite owed delivery window (`within <dur>`) for timed tasks
+    /// whose action needs a client.
+    pub within: Option<Duration>,
+    /// Optional fallback root action (`else <action>`) run when `within`
+    /// expires while away.
+    pub otherwise: Option<usize>,
+    /// Whether the task explicitly declared `needs cloud` (requiring a server
+    /// runtime and refused in standalone mode).
+    pub needs_cloud: bool,
 }
 
 impl TaskDecl {

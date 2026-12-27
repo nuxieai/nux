@@ -3747,3 +3747,35 @@ component App
     assets: &[],
     drawings: &[],
 };
+
+pub(super) const PROVIDE_EXAMPLE: Program = Program {
+    files: &[
+        File {
+            path: "main.pr",
+            text: "\
+event client started()
+
+component App
+  state ok = false
+
+  on started
+    mark
+
+  action mark
+    ok = true
+",
+        },
+        File {
+            path: "main.test.pr",
+            text: "\
+test \"runs with provided capabilities\"
+  provide ui, device
+  event started
+  expect state ok == true
+",
+        },
+    ],
+    root: "main",
+    assets: &[],
+    drawings: &[],
+};

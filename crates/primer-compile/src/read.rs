@@ -2666,8 +2666,27 @@ impl Reader<'_> {
                 cursor.expect_word(words::ACTION)?;
                 let name = cursor.name("the action's name")?;
                 let (receives, untyped) = if cursor.is_mark(words::OPEN) { cursor.receives()? } else { (Vec::new(), Vec::new()) };
+                let mut needs = if cursor.is_word(words::NEEDS) {
+                    read_inline_needs(&mut cursor, line, words::NEEDS, &[])?
+                } else {
+                    NeedsClause::default()
+                };
                 cursor.finish()?;
-                Member::Action(Action { span, name, receives, untyped, steps: self.steps(&line.children), comments: noted(line) })
+                let mut step_lines = line.children.as_slice();
+                if let Some((first_child, rest)) = step_lines.split_first()
+                    && is_indented_needs_line(first_child)
+                {
+                    if !needs.is_empty() {
+                        return Err(Refused::new(
+                            SYNTAX_TWICE,
+                            first_child.own(),
+                            format!("`{}` is written twice: put it either on the header line or indented beneath it", words::NEEDS),
+                        ));
+                    }
+                    needs = read_indented_needs(first_child)?;
+                    step_lines = rest;
+                }
+                Member::Action(Action { span, name, receives, untyped, needs, steps: self.steps(step_lines), comments: noted(line) })
             }
             words::SLOT => {
                 cursor.expect_word(words::SLOT)?;
@@ -3379,10 +3398,26 @@ impl Reader<'_> {
         Ok(NodeCase { span: case.block(), at, pattern, written, nodes, comments: noted(case) })
     }
 
-    /// `on signed_up`, and the one line beneath it ([`heard_line`]).
+    /// `on signed_up [needs ui] [within 3d [else give_up]]`, and the one line
+    /// beneath it ([`heard_line`]).
     fn hearing(&mut self, mut cursor: Cursor, line: &Line) -> Read<Hearing> {
         cursor.expect_word(words::ON)?;
         let event = cursor.name("the event it hears, as `on signed_up`")?;
+        let needs = if cursor.is_word(words::NEEDS) {
+            read_inline_needs(&mut cursor, line, words::NEEDS, &[words::WITHIN, words::ELSE])?
+        } else {
+            NeedsClause::default()
+        };
+        let within = if cursor.eat_word(words::WITHIN) {
+            Some(length(&mut cursor, "a length of time: `3d`")?)
+        } else {
+            None
+        };
+        let otherwise = if cursor.eat_word(words::ELSE) {
+            Some(cursor.name("the fallback action to run when the `within` window expires")?)
+        } else {
+            None
+        };
         cursor.finish()?;
         let mut comments = noted(line);
         let Some((first, more)) = line.children.split_first() else {
@@ -3411,27 +3446,57 @@ impl Reader<'_> {
             Some(Heard { limit, action }) => (limit, Some(action)),
             None => (Limit::None, None),
         };
-        Ok(Hearing { span: line.block(), event, limit, action, comments })
+        Ok(Hearing { span: line.block(), event, needs, within, otherwise, limit, action, comments })
     }
 
-    /// `task name  when <condition> key=<value>`, and the one schedule
-    /// beneath it ([`schedule_line`]).
+    /// `task name  [when <condition>] [key=<value>] [needs <caps>]`, and the
+    /// one schedule beneath it ([`schedule_line`]).
     fn task(&mut self, mut cursor: Cursor, line: &Line) -> Read<Task> {
         cursor.expect_word(words::TASK)?;
         let name = cursor.name("the task's name")?;
-        if !cursor.eat_word(words::WHEN) {
-            let what = format!("`{}` and the condition that arms the task: `{} {}  {} due`", words::WHEN, words::TASK, name.text, words::WHEN);
+        let mut when: Option<Expr> = None;
+        let mut key: Option<Expr> = None;
+        let mut needs = NeedsClause::default();
+        if cursor.is_word(words::NEEDS) {
+            needs = read_inline_needs(&mut cursor, line, words::NEEDS, &[words::WHEN, words::KEY])?;
+        }
+        if cursor.eat_word(words::WHEN) {
+            when = Some(cursor.expression()?);
+        }
+        if cursor.eat_word(words::KEY) {
+            cursor.expect(words::EQUALS)?;
+            key = Some(cursor.expression()?);
+        }
+        if cursor.is_word(words::NEEDS) {
+            if !needs.is_empty() {
+                return Err(Refused::new(
+                    SYNTAX_TWICE,
+                    cursor.here_span(),
+                    format!("`{}` is written twice on this task", words::NEEDS),
+                ));
+            }
+            needs = read_inline_needs(&mut cursor, line, words::NEEDS, &[words::KEY])?;
+        }
+        if key.is_none() && cursor.eat_word(words::KEY) {
+            cursor.expect(words::EQUALS)?;
+            key = Some(cursor.expression()?);
+        }
+        if when.is_none() && needs.is_empty() {
+            let what = format!(
+                "`{}` or `{}`: `{} {}  {} due` or `{} {}  {} ui`",
+                words::WHEN,
+                words::NEEDS,
+                words::TASK,
+                name.text,
+                words::WHEN,
+                words::TASK,
+                name.text,
+                words::NEEDS
+            );
             return Err(cursor.expected(TASK_WHEN, &what));
         }
-        let when = cursor.expression()?;
-        let key = if cursor.eat_word(words::KEY) {
-            cursor.expect(words::EQUALS)?;
-            Some(cursor.expression()?)
-        } else {
-            None
-        };
         cursor.finish()?;
-        let mut task = Task { span: line.block(), name, when, key, schedule: None, comments: noted(line) };
+        let mut task = Task { span: line.block(), name, when, key, needs, schedule: None, comments: noted(line) };
         for child in &line.children {
             also(&mut task.comments, child);
             let read = schedule_line(task.schedule.as_ref(), child);
@@ -4160,20 +4225,88 @@ fn split_trailing_needs(text: &str, origin: Pos) -> (&str, Option<(&str, Pos)>) 
 }
 
 fn parse_raw_needs_clause(raw: &str, origin: Pos) -> Read<NeedsClause> {
-    let Some(after) = raw.strip_prefix(words::NEEDS) else {
+    parse_raw_keyword_needs_clause(raw, origin, words::NEEDS)
+}
+
+fn parse_raw_keyword_needs_clause(raw: &str, origin: Pos, keyword: &str) -> Read<NeedsClause> {
+    let Some(after) = raw.strip_prefix(keyword) else {
         return Ok(NeedsClause::default());
     };
-    let word_end = Pos { line: origin.line, column: origin.column.saturating_add(words::NEEDS.len() as u32) };
+    let word_end = Pos { line: origin.line, column: origin.column.saturating_add(keyword.len() as u32) };
     if after.trim().is_empty() {
         return Err(Refused::new(
             SYNTAX_EXPECTED,
             Span::new(origin, word_end),
-            "expected a capability name (for example `drafts.read` or `draft`)",
+            "expected a capability name (for example `ui`, `drafts.read`, or `draft`)",
         ));
     }
     let items = parse_raw_needs_items(after, word_end)?;
     let end = items.last().map_or(word_end, |item| item.span.end);
     Ok(NeedsClause { span: Some(Span::new(origin, end)), items })
+}
+
+/// Reads an inline `<keyword> <cap>, ...` clause starting at `cursor`'s
+/// current position in `line.text`, stopping before any whitespace-separated
+/// word in `stop_words` (or end of line), and advances `cursor` past it.
+fn read_inline_needs(cursor: &mut Cursor, line: &Line, keyword: &str, stop_words: &[&str]) -> Read<NeedsClause> {
+    let start_pos = cursor.here();
+    let mut cur_line = line.start.line;
+    let mut cur_col = line.start.column;
+    let mut start_byte: Option<usize> = None;
+    for (byte_idx, ch) in line.text.char_indices() {
+        if cur_line == start_pos.line && cur_col == start_pos.column {
+            start_byte = Some(byte_idx);
+            break;
+        }
+        if ch == '\n' {
+            cur_line = cur_line.saturating_add(1);
+            cur_col = 1;
+        } else {
+            cur_col = cur_col.saturating_add(1);
+        }
+    }
+    let Some(start_byte) = start_byte else {
+        return Err(cursor.expected(SYNTAX_EXPECTED, &format!("`{keyword}`")));
+    };
+    let slice = line.text.get(start_byte..).unwrap_or("");
+    let kw_bytes = keyword.len();
+    let mut end_byte = slice.len();
+    let mut end_pos = Pos {
+        line: start_pos.line,
+        column: start_pos.column.saturating_add(slice.chars().count() as u32),
+    };
+    if !stop_words.is_empty() && slice.len() > kw_bytes {
+        let mut prev_ws = false;
+        let mut col = start_pos.column;
+        let mut scan_line = start_pos.line;
+        for (rel_byte, ch) in slice.char_indices() {
+            if rel_byte >= kw_bytes && prev_ws && !matches!(ch, ' ' | '\t') {
+                let tail = slice.get(rel_byte..).unwrap_or("");
+                let matched_stop = stop_words.iter().any(|stop| {
+                    tail.strip_prefix(stop).is_some_and(|after| {
+                        after.is_empty() || after.starts_with([' ', '\t', '=', '\n'])
+                    })
+                });
+                if matched_stop {
+                    end_byte = rel_byte;
+                    end_pos = Pos { line: scan_line, column: col };
+                    break;
+                }
+            }
+            if ch == '\n' {
+                scan_line = scan_line.saturating_add(1);
+                col = 1;
+                prev_ws = true;
+            } else {
+                prev_ws = matches!(ch, ' ' | '\t');
+                col = col.saturating_add(1);
+            }
+        }
+    }
+    let raw = slice.get(..end_byte).unwrap_or("").trim_end_matches([' ', '\t']);
+    let clause = parse_raw_keyword_needs_clause(raw, start_pos, keyword)?;
+    cursor.skip_before(end_pos);
+    Ok(clause)
 }
 
 fn parse_raw_needs_items(raw: &str, origin: Pos) -> Read<Vec<Need>> {
@@ -4972,6 +5105,16 @@ fn schedule_line(already: Option<&Schedule>, line: &Line) -> Read<Schedule> {
     };
     let written = cursor.expression()?;
     cursor.expect(words::CLOSE)?;
+    let within = if cursor.eat_word(words::WITHIN) {
+        Some(length(&mut cursor, "a length of time: `6h`")?)
+    } else {
+        None
+    };
+    let otherwise = if cursor.eat_word(words::ELSE) {
+        Some(cursor.name("the fallback action to run when the `within` window expires")?)
+    } else {
+        None
+    };
     cursor.finish()?;
     childless(line, "a task's schedule")?;
     if already.is_some() {
@@ -4986,7 +5129,7 @@ fn schedule_line(already: Option<&Schedule>, line: &Line) -> Read<Schedule> {
         Some((action, word)) => (action, Some(word)),
         None => (written, None),
     };
-    Ok(Schedule { span: line.own(), runs, action, once })
+    Ok(Schedule { span: line.own(), runs, action, once, within, otherwise })
 }
 
 /// `change(once(begin))`: the action inside `once`, and the word's span;
@@ -5132,6 +5275,10 @@ fn test_step_read(line: &Line) -> Read<TestStep> {
             cursor.expect(words::EQUALS)?;
             let value = cursor.expression()?;
             Does::Given { read, value }
+        }
+        Some(StepWord::Provide) => {
+            let needs = read_inline_needs(&mut cursor, line, words::PROVIDE, &[])?;
+            Does::Provide(needs)
         }
         Some(StepWord::Offline) => {
             cursor.expect_word(words::OFFLINE)?;

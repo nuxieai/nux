@@ -5,16 +5,15 @@ use super::super::helpers::*;
 
 pub(crate) const ORDER: u32 = 58;
 
-// The redesign's new ids (section 15).
-/// PROPOSED: a task that needs the person's device, whose `when` can hold
-/// while they are away: its action shows a component or makes a `send
-/// client`, or its `when`, key or action reads what only their device
-/// knows.
+/// A timed task whose action needs `ui` or `device` must choose either
+/// `needs ui` on the task (foreground timer) or `within <dur> [else <act>]` on
+/// its schedule (wall-clock timer with finite owed delivery); and a `change`
+/// task whose `when` requires `not app.open` cannot run a `ui` action.
 pub const TASK_HERE: Kind = Kind {
     id: "task.here",
     unit: Unit::Place,
-    rule: "A task that needs the person's device is one whose action shows a component or makes a `send client`, or whose `when` or action reads what only their device knows, such as a product's `owned` or `device.onLine`. Its `when` cannot hold while they are away. Reading `here` is not enough: `ready or here` and `not here` can both hold while they are away, and a `derive` is not looked into.",
-    fix: "Add `and here` to the task's `when`: `when ready and here`.",
+    rule: "A timed task (`after`, `after(next)`, or `every`) whose action needs `ui` or `device` must choose either `needs ui` on the task (a foreground timer that ticks only while the app is open) or `within <dur> [else <act>]` on its schedule (a wall-clock timer with finite owed delivery). A `change` task whose `when` requires `not app.open` cannot run an action that needs `ui`.",
+    fix: "Add `needs ui` on the task for a foreground timer (`task show  when ready  needs ui`), or add `within <dur>` on the schedule for owed delivery (`after(10m, open)  within 6h`).",
     wrong: wrong(main!("\
 routes nav
   home \"/\"
@@ -22,7 +21,7 @@ routes nav
 component App
   state ready = false
   task show  when ready
-    change(open)
+    after(10m, open)
   action open
     ready = false
     nav = push(nav, path(\"home\"))
@@ -38,8 +37,8 @@ routes nav
 
 component App
   state ready = false
-  task show  when ready and here
-    change(open)
+  task show  when ready  needs ui
+    after(10m, open)
   action open
     ready = false
     nav = push(nav, path(\"home\"))

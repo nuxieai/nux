@@ -1375,6 +1375,9 @@ pub struct Action {
     /// Each value it receives written with no type, `pick(n)`, read so the
     /// checker refuses it (`parameter.type_missing`); not among `receives`.
     pub untyped: Vec<Parameter>,
+    /// Optional explicit capability requirements (`needs ui, device` or
+    /// indented `needs` block).
+    pub needs: NeedsClause,
     pub steps: Vec<Step>,
     /// The comments kept with it ([`Comment`]).
     pub comments: Vec<Comment>,
@@ -1944,14 +1947,21 @@ pub struct Attribute {
     pub value: Expr,
 }
 
-/// `on signed_up` in the root, and the one line beneath it: the action
-/// the event runs, alone or inside `once(…)`.
+/// `on signed_up [needs ui] [within 3d [else give_up]]` in the root, and the
+/// one line beneath it: the action the event runs, alone or inside `once(…)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hearing {
     /// Its line and the line beneath it.
     pub span: Span,
     /// The event it hears, as written after `on`.
     pub event: Name,
+    /// Optional capability requirements (e.g. `needs ui`).
+    pub needs: NeedsClause,
+    /// Optional finite owed delivery window (e.g. `within 3d`).
+    pub within: Option<Duration>,
+    /// Optional fallback action name run when `within` expires while away
+    /// (e.g. `else give_up`).
+    pub otherwise: Option<Name>,
     /// How often it may start an Experience for her.
     pub limit: Limit,
     /// The action named beneath it, inside `once(…)` or alone, as written.
@@ -1974,16 +1984,19 @@ pub enum Limit {
     Per(Duration),
 }
 
-/// `task name  when <condition> key=<value>` and the one schedule beneath
-/// it.
+/// `task name  [when <condition>] [key=<value>] [needs <caps>]` and the one
+/// schedule beneath it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Task {
     pub span: Span,
     pub name: Name,
-    /// The condition after `when`, which arms it while it holds.
-    pub when: Expr,
+    /// The condition after `when`, which arms it while it holds. May be omitted
+    /// when `needs` is given (for example `task greet  needs ui`).
+    pub when: Option<Expr>,
     /// The value after `key=`: when it changes, the task starts again.
     pub key: Option<Expr>,
+    /// Optional capability requirements (for example `needs ui` or `needs device`).
+    pub needs: NeedsClause,
     /// The line beneath it. None only when the reader refused that line,
     /// and so the task.
     pub schedule: Option<Schedule>,
@@ -2002,6 +2015,11 @@ pub struct Schedule {
     pub action: Expr,
     /// `change(once(begin))`: the word `once`, around the action.
     pub once: Option<Span>,
+    /// Optional finite owed delivery window for timed schedules (`within 6h`).
+    pub within: Option<Duration>,
+    /// Optional fallback action name run when `within` expires while away
+    /// (`else give_up`).
+    pub otherwise: Option<Name>,
 }
 
 /// When a schedule runs its action.
@@ -2225,6 +2243,9 @@ pub enum Does {
     /// `given who.plan = "free"`, `given annual.owned = true`: what is
     /// read, and the value it is given.
     Given { read: Expr, value: Expr },
+    /// `provide drafts.read, experiments.read` or `provide none`: sets the
+    /// capability environment in a test.
+    Provide(NeedsClause),
     /// `clock to 09:00`.
     ClockTo(TimeOfDay),
     /// `clock +2d`.

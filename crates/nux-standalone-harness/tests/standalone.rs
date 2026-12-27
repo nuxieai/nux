@@ -330,3 +330,116 @@ fn server_only_tests_fail_cleanly_in_standalone_runner() {
         );
     }
 }
+
+#[test]
+fn owed_task_within_and_else_and_app_open_work_end_to_end() {
+    let main = "\
+use app from \"nux/app\"
+
+routes nav
+  home \"/\"
+  offer \"/offer\"
+  nudge \"/nudge\"
+
+event client started()
+
+component App
+  state armed = false  persist
+  state active = false  persist
+  state lapsed = false  persist
+  state saw_open = false  persist
+
+  on started
+    begin
+
+  task greet  needs ui
+    change(note_open)
+
+  task nudge  when active  needs ui
+    after(10m, show_nudge)
+
+  task offer  when armed
+    after(1h, show_offer)  within 6h  else give_up
+
+  action begin
+    armed = true
+    active = true
+    nav = push(nav, path(\"home\"))
+
+  action note_open
+    saw_open = app.open
+
+  action show_nudge
+    active = false
+    nav = push(nav, path(\"nudge\"))
+
+  action show_offer
+    armed = false
+    nav = push(nav, path(\"offer\"))
+
+  action give_up
+    armed = false
+    lapsed = true
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == \"home\"
+        Home
+      if e.name == \"offer\"
+        Offer
+      if e.name == \"nudge\"
+        Nudge
+
+component Home
+  view
+    text \"Home\" id=\"title\"
+
+component Offer
+  view
+    text \"Evening Offer\" id=\"title\"
+
+component Nudge
+  view
+    text \"Foreground Nudge\" id=\"title\"
+";
+    let test_file = "\
+test \"owed task delivers on return within window and foreground timer resets on close\"
+  provide ui, device
+  event started
+  expect route home
+  expect state saw_open == true
+  clock +5m
+  app closes
+  clock +2h
+  app opens
+  expect route offer
+  expect state lapsed == false
+  expect text \"title\" == \"Evening Offer\"
+
+test \"owed task expires into else action when return misses within window\"
+  event started
+  expect route home
+  app closes
+  clock +8h
+  app opens
+  expect route home
+  expect state lapsed == true
+";
+    let files = [("main.pr", main), ("main.test.pr", test_file)];
+    let built = match compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(built) => built,
+        Compiled::Refused(refused) => panic!("owed task program refused:\n{}", refused.text(&files)),
+    };
+    let tested = test_folder(&built, &files, "owed-task");
+    let failures: Vec<String> = tested
+        .iter()
+        .filter_map(|t| t.failure.as_ref().map(ToString::to_string))
+        .collect();
+    assert!(passed(&tested), "owed-task failures:\n{}", failures.join("\n\n"));
+}

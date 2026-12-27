@@ -224,16 +224,17 @@ component Done
 
 /// An action that reads what only the person's device knows runs there,
 /// though it only sets state: on a line, in what it sends, or through a
-/// derive or an action it runs. A task that runs it needs `and here`
-/// (`task.here`), and is marked her phone's only where its own `when`
-/// reads it.
+/// derive or an action it runs. An immediate `change(...)` task waits for
+/// `device` automatically, while a timed task needs `needs ui` / `and here`
+/// or `within <dur>` (`task.here`), and a task is marked her phone's only
+/// where its own `when` reads a device fact or declares `needs device`.
 #[test]
 fn an_action_that_reads_what_only_the_device_knows_runs_there() {
-    let program = |when: &str| {
+    let program = |when: &str, schedule: &str| {
         format!(
             "use product from \"nux/store\"\nuse track from \"nuxie/person\"\nresource client late: boolean\nshape Late\n  late: boolean\n\
              component App\n  resource pro = product(ios=\"app.pro.yearly\", android=\"pro:yearly\")\n  state ready = false\n  state set = false\n  derive pro_owned = pro.owned\n  \
-             task w  when {when}\n    change(mark)\n  task v  when here and late\n    change(sets)\n  \
+             task w  when {when}\n    {schedule}\n  task v  when here and late\n    change(sets)\n  \
              action mark\n    if pro.owned\n      ready = true\n  \
              action tell\n    track(\"x\", props=Late(late=late))\n  \
              action through\n    set = pro_owned\n  \
@@ -241,7 +242,7 @@ fn an_action_that_reads_what_only_the_device_knows_runs_there() {
              action sets\n    set = true\n"
         )
     };
-    let checked = support::clean(&[("main.pr", &program("ready and here"))], "main");
+    let checked = support::clean(&[("main.pr", &program("ready and here", "change(mark)"))], "main");
     let root = root(&checked);
     for name in ["mark", "tell", "through", "runs"] {
         assert_eq!(action(root, name).1.home, Home::Client, "{name}");
@@ -249,8 +250,13 @@ fn an_action_that_reads_what_only_the_device_knows_runs_there() {
     assert_eq!(action(root, "sets").1.home, Home::Either);
     let marks: Vec<(&str, bool)> = root.tasks.iter().map(|task| (task.name.text.as_str(), task.phone)).collect();
     assert_eq!(marks, [("w", false), ("v", true)]);
-    let refusals = support::refused(&[("main.pr", &program("ready"))], "main");
+    // Immediate `change(mark)` waits implicitly without requiring `and here`.
+    support::clean(&[("main.pr", &program("ready", "change(mark)"))], "main");
+    // Timed `after(5s, mark)` requires explicit disambiguation (`needs ui` or `within`).
+    let refusals = support::refused(&[("main.pr", &program("ready", "after(5s, mark)"))], "main");
     assert_eq!(refusals.iter().map(|refusal| refusal.id).collect::<Vec<_>>(), ["task.here"], "{refusals:#?}");
+    support::clean(&[("main.pr", &program("ready  needs ui", "after(5s, mark)"))], "main");
+    support::clean(&[("main.pr", &program("ready", "after(5s, mark)  within 1h"))], "main");
 }
 
 /// The rows of the stack hand the root's actions to the screens' action props,

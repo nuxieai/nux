@@ -167,6 +167,22 @@ impl Cursor {
         self.tokens.get(self.index).map_or(self.end, |placed| placed.start)
     }
 
+    /// Span of the next token, or the end-of-line fallback span.
+    pub fn here_span(&self) -> Span {
+        self.wrong()
+    }
+
+    /// Consumes tokens while their start position is strictly before `end`.
+    pub fn skip_before(&mut self, end: Pos) {
+        while let Some(placed) = self.tokens.get(self.index) {
+            if (placed.start.line, placed.start.column) < (end.line, end.column) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+    }
+
     /// From `start` to the end of the last token taken.
     pub fn since(&self, start: Pos) -> Span {
         Span::new(start, self.last.max(start))

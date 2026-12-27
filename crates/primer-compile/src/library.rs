@@ -177,6 +177,8 @@ pub fn is_valid_host_module_tag(tag: &str) -> bool {
 /// Portable declarations inside `nux/app` that carry no native OS permission
 /// or device-settings entitlement and are safe inside sandboxed hosts.
 pub const PORTABLE_NUX_APP_ITEMS: &[&str] = &[
+    "App",
+    "app",
     "Device",
     "device",
     "app_opened",
@@ -515,6 +517,8 @@ pub const TEXT_UNITS: [(&str, u32); 4] = [("word", 2), ("letter", 0), ("letter-n
 /// (`test.given_preference`); the compiled tests name its row, when the
 /// program reads it, so a test's host sets it from those steps
 /// ([`crate::CompiledTest::connection`]).
+pub const APP: (&str, &str) = ("nux/app", "app");
+pub const APP_OPEN_FIELD: &str = "open";
 pub const CONNECTION: (&str, &str) = ("nux/app", "device");
 
 /// The field of `nux/app`'s `Device` that says whether the person asked

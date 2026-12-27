@@ -690,7 +690,8 @@ fn lower_act(act: &Act) -> TakeAction {
         Act::ExpectMissing(element) => TakeAction::ExpectMissing { id: element.id.clone() },
         Act::ExpectText { element, words } => TakeAction::ExpectText { id: element.id.clone(), words: words.clone() },
         Act::On(device) => TakeAction::OnDevice { device: *device },
-        Act::ExpectOwed(_)
+        Act::Provide(_)
+        | Act::ExpectOwed(_)
         | Act::ExpectHeld(_)
         | Act::ExpectState { .. }
         | Act::ExpectSaved { .. }

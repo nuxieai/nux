@@ -3828,6 +3828,7 @@ impl<'p> Emit<'p> {
                 _ => None,
             };
             let Ok(action) = self.root_action(task.action) else { continue };
+            let else_action = task.otherwise.and_then(|otherwise| self.root_action(otherwise).ok());
             self.names(&[task.name.text.as_str()]);
             let (strings, meter, b) = (&self.strings, self.meter, &mut self.b);
             let write_moment = |e: &mut Emitter<'_>| {
@@ -3844,6 +3845,12 @@ impl<'p> Emit<'p> {
             let id = b.task(&task.name.text, |e| armed.replay(e, strings, meter), schedule, action);
             if let Some(key) = &key {
                 b.task_key(id, |e| key.replay(e, strings, meter));
+            }
+            if let Some(within) = task.within {
+                b.task_within(id, types::millis(&within));
+            }
+            if let Some(else_act) = else_action {
+                b.task_else(id, else_act);
             }
             self.waiting.push((id, waits, open));
             if task.phone {
@@ -3863,6 +3870,7 @@ impl<'p> Emit<'p> {
         for hearing in self.m().each(&root.hearings) {
             self.at = (root.file, hearing.span);
             let Ok(action) = self.root_action(hearing.action) else { continue };
+            let else_action = hearing.otherwise.and_then(|otherwise| self.root_action(otherwise).ok());
             let none: [&dyn Fn(&mut Emitter<'_>); 0] = [];
             let id = self.b.entry(action, &none);
             self.names(&[hearing.host.as_str()]);
@@ -3873,6 +3881,12 @@ impl<'p> Emit<'p> {
             };
             self.b.entry_on_event(id, starts, &hearing.host);
             self.b.entry_surface(id, entry_surface);
+            if let Some(within) = hearing.within {
+                self.b.entry_within(id, types::millis(&within));
+            }
+            if let Some(else_act) = else_action {
+                self.b.entry_else(id, else_act);
+            }
             // The router hands an opened link's address to this line.
             if hearing.navigate {
                 self.b.router_navigate(id);
@@ -4707,8 +4721,8 @@ fn covered(program: &Checked) {
         for StateDecl { span: _, name: _, ty: _, value: _, persist: _ } in states {} // unmetered: as above; slots and own slots, a root slot marked saved
         for DeriveDecl { span: _, name: _, ty: _, value: _, server: _ } in derives {} // unmetered: as above; root derive rows, else worked out in place
         for ActionDecl { span: _, name: _, receives: _, steps: _, writes: _, home: _ } in actions {} // unmetered: as above; `action_rows`, `other_components`
-        for crate::checked::HearingDecl { span: _, event: _, host: _, side: _, values: _, limit: _, action: _, navigate: _ } in hearings {} // unmetered: as above; `hearing_rows`, the host's name, the side, the limit, the action and the router's `navigate` entry; the values are the action's to take
-        for TaskDecl { span: _, name: _, when: _, key: _, schedule: _, action: _, only_here: _, phone: _, starts: _, once: _, waits: _, open: _ } in tasks {} // unmetered: as above; `task_rows`, the mark from `phone`, the waiting condition from `waits` and `open`, `rest_rows` from `starts` and `once`; `only_here` is for a later step
+        for crate::checked::HearingDecl { span: _, event: _, host: _, side: _, values: _, limit: _, action: _, navigate: _, within: _, otherwise: _ } in hearings {} // unmetered: as above; `hearing_rows`, the host's name, the side, the limit, the action, the router's `navigate` entry, and optional `within`/`else` owed delivery; the values are the action's to take
+        for TaskDecl { span: _, name: _, when: _, key: _, schedule: _, action: _, only_here: _, phone: _, starts: _, once: _, waits: _, open: _, within: _, otherwise: _, needs_cloud: _ } in tasks {} // unmetered: as above; `task_rows`, the mark from `phone`, the waiting condition from `waits` and `open`, `within`/`else`, `rest_rows` from `starts` and `once`; `only_here` and `needs_cloud` are checker-side
         covered_view(view);
         covered_tests(tests);
     }
@@ -4721,6 +4735,7 @@ fn covered_tests(tests: &[TestDecl]) {
         for TestStepDecl { span: _, does, timing: _ } in steps { // unmetered: as above
             match does {
                 TestDoes::Given { read: _, key: _, value: _ } // a row found by what is asked (`known::answered`), a constant
+                | TestDoes::Provide(_) // capabilities provided to the test runner (`test::act`)
                 | TestDoes::ClockTo(_) // a moment on the test's clock (`test::clock_to`)
                 | TestDoes::ClockBy(_)
                 | TestDoes::Heard { host: _, side: _, fields: _ } // the hearing's row, by name, and constants

@@ -21,23 +21,35 @@ fn a_task_when_here_shows_a_component() {
     clean(&[("main.pr", &format!("{source}\ncomponent Home\n  props\n    close: action\n"))]);
 }
 
-/// A task runs what needs the person here only when its `when` can be
-/// true only while they are: `here`, or an `and` with such a side,
-/// through brackets. Anything else can hold while they are away, and a
-/// `derive` is not looked into (`task.here`).
+/// A timed task whose action needs `ui`/`device` must disambiguate between
+/// foreground time (`needs ui` or `and here`) and wall-clock owed delivery
+/// (`within <dur>`). An immediate `change(...)` task waits implicitly for
+/// `ui`/`device` and is refused only when its `when` contradicts `app.open`.
 #[test]
 fn a_task_that_shows_a_component_needs_here_in_its_when() {
-    let program = |when: &str| {
+    let timed = |header: &str, schedule: &str| {
         let root = BASE.split("\ncomponent Home").next().unwrap();
         let states = "  state ready = false\n  state a = false\n  state b = false\n  derive present = here\n";
-        format!("{root}{states}  task w  when {when}\n    change(open)\n\ncomponent Home\n  props\n    close: action\n")
+        format!("{root}{states}  task w  {header}\n    {schedule}\n\ncomponent Home\n  props\n    close: action\n")
     };
-    for when in ["here", "here and ready", "ready and here", "(here and a) and b", "a and (b and here)"] {
-        clean(&[("main.pr", &program(when))]);
+    for header in [
+        "needs ui",
+        "when ready  needs ui",
+        "when here",
+        "when here and ready",
+        "when ready and here",
+        "when (here and a) and b",
+        "when a and (b and here)",
+    ] {
+        clean(&[("main.pr", &timed(header, "after(1h, open)"))]);
     }
+    clean(&[("main.pr", &timed("when ready", "after(1h, open)  within 6h"))]);
     for when in ["here or ready", "ready or here", "not here", "ready", "not (here and ready)", "ready and present"] {
-        refused(&program(when), "task.here", &format!("{when}\n    change(open)"));
+        refused(&timed(&format!("when {when}"), "after(1h, open)"), "task.here", &format!("{when}\n    after(1h, open)"));
     }
+    // Immediate `change(open)` works with zero annotation, unless `when` contradicts `app.open`.
+    clean(&[("main.pr", &timed("when ready", "change(open)"))]);
+    refused(&timed("when not here", "change(open)"), "task.here", "not here\n    change(open)");
 }
 
 /// The live list's two tasks (`BUILD-11-s4-step5-live-list-plan.md`):
@@ -87,42 +99,53 @@ fn message_of(source: &str) -> String {
     refusals[0].message.clone()
 }
 
-/// A task whose `when` or key reads what only the person's device knows
-/// needs them here, whatever its action does: the server is never told
-/// it (`task.here`). The refusal is at the read and names what was read,
-/// through a derive too. An `and here` makes it clean.
+/// Immediate `change(...)` tasks whose `when` or key reads what only the
+/// person's device knows work cleanly with zero annotation; timed tasks
+/// reading device state must explicitly declare `needs device` (or `needs ui`)
+/// so on-device timer arming is explicit (`task.device_timer`).
 #[test]
 fn a_task_that_reads_what_only_the_device_knows_needs_here() {
-    let task = |when: &str| reading_the_device(&format!("  task w  when {when}\n    change(mark)\n"));
-    for when in ["here and pro.owned", "pro.owned and here", "here and late", "here and seen", "here and pro_owned"] {
-        clean(&[("main.pr", &task(when))]);
+    let change_task = |when: &str| reading_the_device(&format!("  task w  when {when}\n    change(mark)\n"));
+    for when in [
+        "here and pro.owned",
+        "pro.owned and here",
+        "ready and pro.owned",
+        "late",
+        "not seen",
+        "pro_owned",
+    ] {
+        clean(&[("main.pr", &change_task(when))]);
     }
-    refused_nth(&task("ready and pro.owned"), "task.here", "pro.owned", 1);
-    refused(&task("pro.owned or here"), "task.here", "pro.owned or");
-    refused(&task("late"), "task.here", "late\n    change");
-    refused(&task("not seen"), "task.here", "seen\n    change");
-    refused(&task("pro_owned"), "task.here", "pro_owned\n    change");
-    let keyed = reading_the_device("  task w  when ready key=late\n    change(mark)\n");
-    refused(&keyed, "task.here", "late\n    change");
-    assert!(message_of(&task("pro_owned")).contains("this task's `when` reads `pro`, which only the person's device knows"));
-    assert!(message_of(&task("not seen")).contains("reads `seen`"));
+    let timed_task = |when: &str| reading_the_device(&format!("  task w  when {when}\n    after(10s, mark)\n"));
+    refused(&timed_task("ready and pro.owned"), "task.device_timer", "after(10s, mark)");
+    refused(&timed_task("late"), "task.device_timer", "after(10s, mark)");
+    refused(&timed_task("not seen"), "task.device_timer", "after(10s, mark)");
+    refused(&timed_task("pro_owned"), "task.device_timer", "after(10s, mark)");
+    let keyed = reading_the_device("  task w  when ready key=late\n    after(10s, mark)\n");
+    refused(&keyed, "task.device_timer", "after(10s, mark)");
+    assert!(message_of(&timed_task("pro_owned")).contains("this task's `when` reads `pro`, which only the person's device knows"));
+    assert!(message_of(&timed_task("not seen")).contains("reads `seen`"));
     assert!(message_of(&keyed).contains("this task's key reads `late`"));
 }
 
-/// A task whose `when` reads what only the person's device knows runs
-/// with `change`: `after` and `every`, of a length or of a time of day,
-/// are refused at the schedule (`task.device_timer`), standing or not.
+/// A timed task (`after`, `every`, `after(next ...)`) whose `when` reads what
+/// only the person's device knows is refused at the schedule
+/// (`task.device_timer`) unless it explicitly marks `needs device` (or
+/// `needs ui`), making on-device timer arming explicit.
 #[test]
 fn a_task_that_reads_what_only_the_device_knows_has_no_timer() {
-    let task = |schedule: &str| reading_the_device(&format!("  task w  when here and pro.owned\n    {schedule}\n"));
+    let task = |schedule: &str| reading_the_device(&format!("  task w  when pro.owned\n    {schedule}\n"));
     clean(&[("main.pr", &task("change(mark)"))]);
     for schedule in ["after(10s, mark)", "every(1h, mark)", "after(next 18:00, mark)"] {
         refused(&task(schedule), "task.device_timer", schedule);
     }
-    assert!(message_of(&task("after(10s, mark)")).contains("so nobody can run its timer while the server holds the Experience"));
-    // The fix: `change` sets state, and a second task is timed from it.
+    assert!(message_of(&task("after(10s, mark)")).contains("add `needs device`"));
+    // Fix 1: declare `needs device` on the task.
+    let marked = reading_the_device("  task w  when pro.owned  needs device\n    after(10s, leave)\n");
+    clean(&[("main.pr", &marked)]);
+    // Fix 2: `change` sets state, and a second task is timed from it.
     let fixed = reading_the_device(
-        "  state marked = false\n  task seen_it  when here and pro.owned\n    change(note)\n  task later  when marked\n    after(10s, leave)\n  action note\n    marked = true\n",
+        "  state marked = false\n  task seen_it  when pro.owned\n    change(note)\n  task later  when marked\n    after(10s, leave)\n  action note\n    marked = true\n",
     );
     clean(&[("main.pr", &fixed)]);
 }
@@ -153,7 +176,7 @@ fn what_a_server_event_runs_reads_nothing_only_the_device_knows() {
     refused(&heard("server", in_then), "event.reads_device", "seen\n  action open");
     refused(&heard("server", shows), "event.away", "begin\n  task");
     assert!(message_of(&heard("server", own)).contains(
-        "the server runs this when `lapsed` arrives, and is never told `pro`, which only her device knows: set a state here, and read `pro` in the action a task runs `when` that state `and here`, or in an action an `event client` starts"
+        "the server runs this when `lapsed` arrives, and is never told `pro`, which only her device knows: add `needs ui  within 3d` on `on lapsed`, or set state and read `pro` in a `change(...)` task"
     ));
     clean(&[("main.pr", &heard("client", own))]);
     let fixed = "  action begin\n    asked = true\n";
@@ -194,4 +217,440 @@ fn no_task_form_compiles_and_does_nothing() {
     clean(&[("main.pr", &task("  task w  when ready  key=ready\n    every(1h, leave)\n"))]);
     let outside = format!("{BASE}  state ready = false\n  task w  when ready\n    after(6h, close)\n");
     refused(&outside, "root.only", "task w");
+}
+
+#[test]
+fn app_open_resource_lowers_and_enforces_rules() {
+    use primer_compile::{CatalogSpec, CheckOptions, check_with_options, compile_with_tests};
+    use primer_plan::{FactRef, Instr};
+
+    let main = "\
+use app from \"nux/app\"
+
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  state snap_open = false  persist
+  state missed = false  persist
+
+  on started
+    note
+
+  derive away_long_enough =
+    match since(app.open)
+      case some(d) => d >= 1h
+      case none => false
+
+  task away_long  when not app.open and away_long_enough
+    change(mark_missed)
+
+  action note
+    let current = app
+    snap_open = current.open
+    nav = push(nav, path(\"home\"))
+
+  action mark_missed
+    missed = true
+
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+    let header = Header { app: "app", experience: "app_open", version: 1 };
+    let checked = check(&[("main.pr", main)], "main").expect("clean");
+    let plan = emit(&checked, &header).expect("emit");
+    let tables = plan.tables();
+    assert!(tables.resources.is_empty(), "nux/app `app` must emit zero host resource rows");
+    assert!(
+        tables.code.iter().any(|instr| matches!(instr, Instr::AppOpen)),
+        "app.open / bare app must lower to Instr::AppOpen"
+    );
+    assert!(
+        tables.code.iter().any(|instr| matches!(instr, Instr::SinceFact(FactRef::AppOpen))),
+        "since(app.open) must lower to Instr::SinceFact(FactRef::AppOpen)"
+    );
+
+    // `app` is portable in SANDBOXED and STANDALONE catalogs.
+    let portable = "\
+use app from \"nux/app\"
+
+event client started()
+
+component App
+  state open_now = false
+  on started
+    record
+  action record
+    open_now = app.open
+";
+    for catalog in [CatalogSpec::SANDBOXED, CatalogSpec::STANDALONE] {
+        check_with_options(
+            &[("main.pr", portable)],
+            CheckOptions { catalog, ..CheckOptions::default() },
+            "main",
+        )
+        .unwrap_or_else(|e| panic!("app.open must compile in {catalog:?}: {}", e.text(&[("main.pr", portable)])));
+    }
+
+    // `given app = ...` and `given app.open = ...` are refused in `.test.pr`.
+    let test_bad_field = "test \"cannot stub app.open\"\n  given app.open = false\n  event started\n";
+    let err_field = compile_with_tests(&[("main.pr", main), ("main.test.pr", test_bad_field)], "main", &header)
+        .expect_err("given app.open must refuse");
+    assert!(
+        err_field.refusals.iter().any(|r| r.id == "test.not_answered" && r.message.contains("app opens")),
+        "expected test.not_answered mentioning `app opens`, got: {err_field:#?}"
+    );
+    let test_bad_whole = "test \"cannot stub app\"\n  given app = App(open=false)\n  event started\n";
+    let err_whole = compile_with_tests(&[("main.pr", main), ("main.test.pr", test_bad_whole)], "main", &header)
+        .expect_err("given app must refuse");
+    assert!(
+        err_whole.refusals.iter().any(|r| r.id == "test.not_answered" && r.message.contains("app opens")),
+        "expected test.not_answered mentioning `app opens`, got: {err_whole:#?}"
+    );
+
+    // `app` is not readable inside `export operation` or `send server` steps.
+    let bad_op = "\
+use app from \"nux/app\"
+
+shape Out
+  open: boolean
+
+export operation is_open(): Out
+  Out(open=app.open)
+
+event client started()
+
+component App
+  on started
+    done
+  action done
+    exit
+";
+    let op_err = check(&[("main.pr", bad_op)], "main").expect_err("app in operation must refuse");
+    assert!(
+        op_err.refusals.iter().any(|r| r.id == "operation.body"),
+        "expected operation.body refusal: {op_err:#?}"
+    );
+
+    let bad_steps = "\
+use app from \"nux/app\"
+
+send server notify(flag: boolean)
+
+send server run()
+  notify(flag=app.open)
+
+event client started()
+
+component App
+  on started
+    go
+  action go
+    run()
+";
+    let steps_err = check(&[("main.pr", bad_steps)], "main").expect_err("app in send server steps must refuse");
+    assert!(
+        steps_err.refusals.iter().any(|r| r.id == "steps.reach"),
+        "expected steps.reach refusal: {steps_err:#?}"
+    );
+}
+
+#[test]
+fn task_needs_ui_within_and_else_rules() {
+    let header = Header { app: "app", experience: "task_within", version: 1 };
+    let build = |task_block: &str| {
+        format!(
+            "\
+use app from \"nux/app\"
+
+routes nav
+  offer \"/\"
+
+event client started()
+
+component App
+  state armed = false  persist
+  state lapsed = false  persist
+
+  on started
+    arm
+
+{task_block}
+
+  action arm
+    armed = true
+
+  action show_offer
+    nav = push(nav, path(\"offer\"))
+
+  action give_up
+    lapsed = true
+
+  view
+    for e in stack(nav) key=e.id
+      Offer
+
+component Offer
+  view
+    text \"Offer\"
+"
+        )
+    };
+
+    // 1. Omitted `when` with `needs ui` works cleanly.
+    clean(&[("main.pr", &build("  task greet  needs ui\n    change(show_offer)"))]);
+
+    // 2. Foreground timer with `needs ui` compiles cleanly.
+    clean(&[("main.pr", &build("  task nudge  when armed  needs ui\n    after(5m, show_offer)"))]);
+
+    // 3. Wall-clock timer + finite `within` + `else` emits TaskRow.{within, else_}.
+    let owed_src = build("  task offer  when armed\n    after(next 18:00, show_offer)  within 6h  else give_up");
+    let owed_checked = check(&[("main.pr", &owed_src)], "main").expect("clean owed task");
+    let owed_plan = emit(&owed_checked, &header).expect("emit owed task");
+    let row = &owed_plan.tables().tasks[0];
+    assert_eq!(row.within, Some(6 * 3_600_000));
+    assert!(row.else_.is_some());
+
+    // 4. Away-only timer with owed delivery (`when not app.open / after(...) within 6h else give_up`) is valid.
+    clean(&[(
+        "main.pr",
+        &build("  task welcome_back  when not app.open\n    after(10m, show_offer)  within 6h  else give_up"),
+    )]);
+
+    // 5. Refusals: both `needs ui` and `within`, `within` on `change`, `within > 90d`, `within 0s`,
+    //    `else` needing UI, `within` on non-client action, and `not app.open` + `needs ui`.
+    refused(
+        &build("  task bad  when armed  needs ui\n    after(5m, show_offer)  within 6h"),
+        "task.length",
+        "6h",
+    );
+    refused(
+        &build("  task bad  when armed\n    change(show_offer)  within 6h"),
+        "task.length",
+        "6h",
+    );
+    refused(
+        &build("  task bad  when armed\n    after(5m, show_offer)  within 91d"),
+        "task.length",
+        "91d",
+    );
+    refused(
+        &build("  task bad  when armed\n    after(5m, show_offer)  within 0s"),
+        "task.length",
+        "0s",
+    );
+    refused(
+        &build("  task bad  when armed\n    after(5m, show_offer)  within 6h  else show_offer"),
+        "task.here",
+        "6h",
+    );
+    refused(
+        &build("  task bad  when armed\n    after(5m, give_up)  within 6h"),
+        "task.length",
+        "6h",
+    );
+    refused(
+        &build("  task bad  when not app.open  needs ui\n    after(5m, show_offer)"),
+        "task.here",
+        "not app.open",
+    );
+    refused(
+        &build("  task bad  when not app.open\n    change(show_offer)"),
+        "task.here",
+        "not app.open",
+    );
+}
+
+#[test]
+fn server_event_hearing_needs_ui_within_and_else_rules() {
+    let header = Header { app: "app", experience: "hearing_within", version: 1 };
+    let build = |event_decl: &str, on_header: &str| {
+        format!(
+            "\
+routes nav
+  invite \"/\"
+
+{event_decl}
+
+component App
+  state lapsed = false  persist
+
+  {on_header}
+    show_invite
+
+  action show_invite
+    nav = push(nav, path(\"invite\"))
+
+  action give_up
+    lapsed = true
+
+  view
+    for e in stack(nav) key=e.id
+      Invite
+
+component Invite
+  view
+    text \"Invited\"
+"
+        )
+    };
+
+    // Valid server event with `needs ui  within 3d  else give_up` lowers to EntryRow.{within, else_}.
+    let ok = build("event server invited()", "on invited  needs ui  within 3d  else give_up");
+    let checked = check(&[("main.pr", &ok)], "main").expect("clean hearing within");
+    let plan = emit(&checked, &header).expect("emit hearing within");
+    let entry = &plan.tables().entries[0];
+    assert_eq!(entry.within, Some(3 * 86_400_000));
+    assert!(entry.else_.is_some());
+
+    // Bare `needs ui` without `within` on `event server` is refused.
+    refused(
+        &build("event server invited()", "on invited  needs ui"),
+        "event.away",
+        "needs ui",
+    );
+    // `within > 90d` is refused.
+    refused(
+        &build("event server invited()", "on invited  needs ui  within 91d"),
+        "task.length",
+        "91d",
+    );
+    // `else` action needing UI is refused.
+    refused(
+        &build("event server invited()", "on invited  needs ui  within 3d  else show_invite"),
+        "event.away",
+        "3d",
+    );
+    // `within` on `event client` is refused.
+    refused(
+        &build("event client opened()", "on opened  within 3d"),
+        "event.away",
+        "3d",
+    );
+}
+
+#[test]
+fn action_optional_needs_checked_against_inferred() {
+    let base = "\
+use product, purchase, Purchase from \"nux/store\"
+
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  resource pro = product(ios=\"pro\")
+  mutation bought: Purchase
+
+  on started
+    open
+
+  {actions}
+
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+    // Inline and indented matching `needs` compile cleanly.
+    let ok = base.replace(
+        "{actions}",
+        "\
+action open  needs ui
+    nav = push(nav, path(\"home\"))
+
+  action buy
+    needs
+      ui
+      device
+    send bought = purchase(pro)",
+    );
+    clean(&[("main.pr", &ok)]);
+
+    // Missing `ui` on a route-pushing action refuses with `action.needs`.
+    let missing_ui = base.replace(
+        "{actions}",
+        "\
+action open  needs cloud
+    nav = push(nav, path(\"home\"))",
+    );
+    refused_nth(&missing_ui, "action.needs", "open", 1);
+
+    // Missing `device` on an action calling `purchase` (`needs ui, device`) refuses with `action.needs`.
+    let missing_device = base.replace(
+        "{actions}",
+        "\
+action open  needs ui
+    nav = push(nav, path(\"home\"))
+    send bought = purchase(pro)",
+    );
+    let err = refusals_of(&[("main.pr", &missing_device)]);
+    assert_eq!(err.iter().map(|r| r.id).collect::<Vec<_>>(), vec!["action.needs"]);
+    assert!(err[0].message.contains("`device`"), "{}", err[0].message);
+}
+
+#[test]
+fn provide_step_in_tests() {
+    use primer_compile::{Act, compile_with_tests};
+
+    let main = "\
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+    let test_ok = "\
+test \"provide capabilities\"
+  provide ui, device, drafts.read
+  event started
+  expect route home
+  provide none
+";
+    let header = Header { app: "app", experience: "provide", version: 1 };
+    let (_, tests) = compile_with_tests(&[("main.pr", main), ("main.test.pr", test_ok)], "main", &header)
+        .unwrap_or_else(|e| panic!("provide test must compile: {e:#?}"));
+    assert!(matches!(
+        &tests[0].steps[0].act,
+        Act::Provide(caps) if caps == &vec!["device".to_owned(), "drafts.read".to_owned(), "ui".to_owned()]
+    ));
+    assert!(matches!(
+        &tests[0].steps[3].act,
+        Act::Provide(caps) if caps.is_empty()
+    ));
+
+    let test_bad = "\
+test \"bad provide\"
+  provide Bad.Cap
+  event started
+";
+    let err = compile_with_tests(&[("main.pr", main), ("main.test.pr", test_bad)], "main", &header)
+        .expect_err("invalid provide capability must refuse");
+    assert!(
+        err.refusals.iter().any(|r| r.id == "capability.invalid_annotation"),
+        "expected capability.invalid_annotation: {err:#?}"
+    );
 }
