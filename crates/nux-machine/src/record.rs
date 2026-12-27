@@ -164,11 +164,15 @@ pub struct OwedEntry {
 
 /// A timed task's action, owed since `from` (when the task came due while
 /// away), whose deadline is counted from `from + task.within`
-/// (`owed_task_deadline`).
+/// (`owed_task_deadline`). `armed` and `due` preserve the firing identity
+/// (working choice 22) so told sends made on deferred delivery carry the exact
+/// same [`Cause`] as immediate delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OwedTask {
     pub task: TaskId,
     pub from: Moment,
+    pub armed: Moment,
+    pub due: Moment,
 }
 
 /// The deadline of the entry's `do` owed since `from`: plus the entry's
@@ -1756,6 +1760,9 @@ fn owed_holds(t: &Tables, saved: &Saved, budget: &mut Budget) -> bool {
         let Some(row) = t.tasks.get(item.task.index()) else {
             return false;
         };
+        let Some(task_rec) = saved.tasks.get(item.task.index()) else {
+            return false;
+        };
         let Some(seen) = seen_tasks.get_mut(item.task.index()) else {
             return false;
         };
@@ -1763,7 +1770,20 @@ fn owed_holds(t: &Tables, saved: &Saved, budget: &mut Budget) -> bool {
             return false;
         }
         *seen = true;
-        if row.within.is_none() || !later(item.deadline(t)) || item.from > now || !needs_client(row.action) {
+        if let Some(own_entry) = crate::tasks::own_row(t, item.task, row)
+            && saved.entry != Some(own_entry)
+        {
+            return false;
+        }
+        if row.within.is_none()
+            || row.phone
+            || !later(item.deadline(t))
+            || item.from > now
+            || item.armed > item.due
+            || item.due > now
+            || !needs_client(row.action)
+            || !task_rec.fired.is_some_and(|fired| fired >= item.from && fired <= now)
+        {
             return false;
         }
     }
@@ -1949,12 +1969,28 @@ fn lifecycle_holds(saved: &Saved, shows: bool, router: bool) -> bool {
 }
 
 /// Whether a saved record's `unsaid` goes with the rest: set only on a
-/// record whose entry is an `on rest` row and on which no task has fired,
-/// since the first task's action to run makes its `started` note.
+/// record whose entry is an `on rest` row and on which no task action has run
+/// yet (`say_started` clears it as soon as a task's action or executing `else`
+/// runs). A task with `within` may fire into an owed obligation or expire
+/// without an executing `else` while `started` remains unsaid; in that case no
+/// route has been shown and no send has been made either.
 fn unsaid_holds(t: &Tables, saved: &Saved) -> bool {
-    !saved.unsaid
-        || (saved.entry.and_then(|entry| t.entries.get(entry.index())).is_some_and(|row| matches!(row.on, primer_plan::On::Rest(_)))
-            && saved.tasks.iter().all(|task| task.fired.is_none()))
+    if !saved.unsaid {
+        return true;
+    }
+    let on_rest = saved
+        .entry
+        .and_then(|entry| t.entries.get(entry.index()))
+        .is_some_and(|row| matches!(row.on, primer_plan::On::Rest(_)));
+    on_rest
+        && saved.first_shown.is_none()
+        && saved.sends.is_empty()
+        && saved.held_exposures.is_empty()
+        && saved
+            .tasks
+            .iter()
+            .zip(&t.tasks)
+            .all(|(task, row)| task.fired.is_none() || row.within.is_some())
 }
 
 /// Whether a saved record's ending is one a step of its plan could leave:
@@ -2042,11 +2078,24 @@ pub(crate) fn schedule(
     // it: in a record of that row, until it has fired (`tasks::Own`).
     let own = tasks::Own { entry: Some(entry) };
     let anywhere = |action: ActionId| !t.actions.get(action.index()).is_some_and(primer_plan::ActionRow::needs_client);
-    let (tasks_quiet, task_horizon) =
-        match tasks::pass(t, &reads, env.now, &tasks_fired, &anywhere, true, tasks::Phone::Either, own, &[], &mut tasks_after, budget)? {
-            tasks::Pass::Quiet { again, horizon } => (again.is_empty() && tasks_after == tasks, horizon),
-            tasks::Pass::Fires(..) | tasks::Pass::Owe(..) => (false, None),
-        };
+    let no_owed_ready = |_: TaskId| false;
+    let (tasks_quiet, task_horizon) = match tasks::pass(
+        t,
+        &reads,
+        env.now,
+        &tasks_fired,
+        &anywhere,
+        true,
+        &no_owed_ready,
+        tasks::Phone::Either,
+        own,
+        &[],
+        &mut tasks_after,
+        budget,
+    )? {
+        tasks::Pass::Quiet { again, horizon } => (again.is_empty() && tasks_after == tasks, horizon),
+        tasks::Pass::Fires(..) | tasks::Pass::Owe { .. } => (false, None),
+    };
     let later = |m: Option<Moment>| m.filter(|m| *m > env.now);
     let mut wake = earliest(later(state.horizon), later(exit_horizon));
     for deadline in owed.deadlines(t, Some(entry), open) {

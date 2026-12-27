@@ -1035,7 +1035,9 @@ fn migrate_given_checkpoint(
     fallback_now: nux_machine::Moment,
 ) -> Result<Saved, AdoptRefused> {
     let old_t = old_plan.tables();
-    if let Some(owed) = old_saved.owed.entry.as_ref() {
+    if old_saved.owed.tasks.is_empty()
+        && let Some(owed) = old_saved.owed.entry.as_ref()
+    {
         let old_entry = old_saved
             .entry
             .ok_or_else(|| AdoptRefused::IncompatibleState("persisted checkpoint has no entry".to_owned()))?;
@@ -1432,6 +1434,42 @@ fn migrate_record(
         });
     }
 
+    // Owed tasks: remap plan-local `TaskId`s by task name and verify each
+    // destination task remains a compatible owable timed task.
+    let mut new_owed_tasks = Vec::with_capacity(old_saved.owed.tasks.len());
+    for item in &old_saved.owed.tasks {
+        let old_row = old_t
+            .tasks
+            .get(item.task.index())
+            .ok_or_else(|| AdoptRefused::IncompatibleState("owed task missing in old plan".to_owned()))?;
+        let task_name = old_t
+            .string(old_row.name)
+            .ok_or_else(|| AdoptRefused::IncompatibleState("unnamed owed task".to_owned()))?;
+        let new_task = new_idx
+            .tasks
+            .get(task_name)
+            .ok_or_else(|| AdoptRefused::IncompatibleState(format!("owed task `{task_name}` removed")))?;
+        let new_row = new_t
+            .tasks
+            .get(new_task.index())
+            .ok_or_else(|| AdoptRefused::IncompatibleState(format!("owed task `{task_name}` missing in new plan")))?;
+        let new_needs_client = new_t
+            .actions
+            .get(new_row.action.index())
+            .is_some_and(primer_plan::ActionRow::needs_client);
+        if new_row.within.is_none() || new_row.phone || !new_needs_client {
+            return Err(AdoptRefused::IncompatibleState(format!(
+                "owed task `{task_name}` is no longer an owable timed task in new plan"
+            )));
+        }
+        new_owed_tasks.push(nux_machine::OwedTask {
+            task: new_task,
+            from: item.from,
+            armed: item.armed,
+            due: item.due,
+        });
+    }
+
     let new_known = migrate_known(old_t, &old_saved.known, new_idx)?;
 
     let new_saved = Saved {
@@ -1452,7 +1490,10 @@ fn migrate_record(
         known: new_known,
         stamps: new_stamps,
         tasks: new_tasks,
-        owed: old_saved.owed,
+        owed: nux_machine::Owed {
+            entry: old_saved.owed.entry,
+            tasks: new_owed_tasks,
+        },
         open: old_saved.open,
         given: old_saved.given,
         unsaid: old_saved.unsaid,
@@ -15875,6 +15916,100 @@ component Card
         assert!(
             (gap_mid - gap_before - 8.0).abs() < 0.5,
             "gap animation on overflow-y=\"auto\" column must animate content_layout spacing linearly (+8px over 150ms of 4px->20px/300ms): before={gap_before}, mid={gap_mid}"
+        );
+    }
+
+    #[test]
+    fn migrate_record_remaps_swapped_owed_task_ids_and_rejects_incompatible_within() {
+        use super::{NewIndex, migrate_record};
+        use nux_machine::{Event, EventKind, Moment, OwedTask, Record, RecordId, Side, View, step};
+        use primer_plan::{Builder, Plan, Presentation, Provides, TaskId, TaskSchedule};
+
+        let make_plan = |swap: bool, drop_alpha_within: bool| {
+            let mut b = Builder::new("app", "adopt-owed-tasks", if swap { 2 } else { 1 });
+            b.needs_server(true);
+            let comp = b.component("C");
+            let r_a = b.route("a", comp, Presentation::Push);
+            let r_b = b.route("b", comp, Presentation::Push);
+            let noop = b.action("noop", &[], &[], |_| {});
+            let show_a = b.action("show_a", &[], &[], |e| { e.go(r_a, false); });
+            let show_b = b.action("show_b", &[], &[], |e| { e.go(r_b, false); });
+            b.entry(noop, &[]);
+            if !swap {
+                let ta = b.task("alpha", |e| { e.boolean(true); }, TaskSchedule::After(1_000), show_a);
+                if !drop_alpha_within {
+                    b.task_within(ta, 5_000);
+                }
+                let tb = b.task("beta", |e| { e.boolean(false); }, TaskSchedule::After(2_000), show_b);
+                b.task_within(tb, 5_000);
+            } else {
+                let tb = b.task("beta", |e| { e.boolean(false); }, TaskSchedule::After(2_000), show_b);
+                b.task_within(tb, 5_000);
+                let ta = b.task("alpha", |e| { e.boolean(true); }, TaskSchedule::After(1_000), show_a);
+                if !drop_alpha_within {
+                    b.task_within(ta, 5_000);
+                }
+            }
+            Plan::load(b.finish(), &Provides::nothing()).unwrap()
+        };
+
+        let old_plan = make_plan(false, false);
+        let rec0 = Record::new(&old_plan, RecordId(1)).unwrap();
+        let s0 = step(
+            &old_plan,
+            rec0,
+            View::default(),
+            Event {
+                plan: old_plan.name(),
+                generation: 0,
+                now: Moment(0),
+                side: Side::Server,
+                kind: EventKind::Start { entry: primer_plan::EntryId(0), fields: vec![] },
+            },
+        );
+        let s1 = step(
+            &old_plan,
+            s0.record,
+            View::default(),
+            Event {
+                plan: old_plan.name(),
+                generation: 0,
+                now: Moment(1_000),
+                side: Side::Server,
+                kind: EventKind::Wake,
+            },
+        );
+        assert_eq!(
+            s1.record.owed().tasks,
+            vec![OwedTask {
+                task: TaskId(0),
+                from: Moment(1_000),
+                armed: Moment(0),
+                due: Moment(0),
+            }]
+        );
+
+        // Swapped order: `alpha` moves from TaskId(0) to TaskId(1); adoption must remap it.
+        let swapped_plan = make_plan(true, false);
+        let swapped_idx = NewIndex::build(swapped_plan.tables());
+        let migrated = migrate_record(&old_plan, &s1.record, &swapped_plan, &swapped_idx)
+            .expect("swapped owed task must migrate cleanly");
+        assert_eq!(
+            migrated.owed().tasks,
+            vec![OwedTask {
+                task: TaskId(1),
+                from: Moment(1_000),
+                armed: Moment(0),
+                due: Moment(0),
+            }]
+        );
+
+        // Removing `within` on `alpha` must be rejected rather than silently misrouting or dropping.
+        let incompatible_plan = make_plan(true, true);
+        let incompatible_idx = NewIndex::build(incompatible_plan.tables());
+        assert!(
+            migrate_record(&old_plan, &s1.record, &incompatible_plan, &incompatible_idx).is_err(),
+            "dropping within on an owed task must refuse adoption"
         );
     }
 }
