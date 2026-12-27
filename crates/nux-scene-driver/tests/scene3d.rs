@@ -1722,3 +1722,340 @@ end
         step1.audio_commands
     );
 }
+
+struct InteractivePressDriver {
+    state: Rc<RefCell<MachineState>>,
+}
+
+impl EngineDriver for InteractivePressDriver {
+    fn drive(
+        &mut self,
+        round: EngineDriverRound<'_>,
+        scene: &mut EngineWriter<'_>,
+    ) -> Result<(), String> {
+        use nux::engine::{EnginePlayerEvent, EnginePressKind};
+        use nux_scene_driver::{PressReport, PressTarget, surface_press_heard};
+
+        for ev in round.events {
+            if let EnginePlayerEvent::Press(press) = ev
+                && press.kind == EnginePressKind::Tap
+                && let Some(obj) = press.object
+            {
+                let target = match obj {
+                    EngineObjectRef::Loaded(id) => PressTarget::Loaded(id),
+                    EngineObjectRef::Id(id) => PressTarget::Created(id),
+                };
+                let mut st = self.state.borrow_mut();
+                let (instance, comp) = st.top();
+                if let Ok(kind) = surface_press_heard(
+                    &st.plan,
+                    &st.view,
+                    comp,
+                    instance,
+                    &PressReport { target, path: &[] },
+                ) {
+                    st.deliver(kind);
+                }
+            }
+        }
+        let ops = std::mem::take(&mut self.state.borrow_mut().pending);
+        for op in ops {
+            match &op {
+                Operation::Commands { path, buffer } => {
+                    assert!(path.is_empty());
+                    scene
+                        .apply_command_buffer(buffer)
+                        .map_err(|why| format!("{op:?}: {why:?}"))?;
+                }
+                _ => common::write_operation(scene, &op)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+fn find_scene3d_by_parent_name(scene: &nux::engine::Scene, name: &str) -> Option<Scene3dId> {
+    for idx in 0..scene.tree.slot_count() {
+        let node = NodeIdx(idx as u32);
+        if scene.tree.is_idx_alive(node) && scene.tree.kind(node) == NodeKind::Scene3d {
+            let parent = scene.tree.parent(node);
+            if scene.node_name(node) == Some(name)
+                || (parent.is_some() && scene.node_name(parent) == Some(name))
+            {
+                return Some(Scene3dId(scene.tree.payload(node)));
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn primer_scene3d_frame0_if_branch_and_tap_resize_settle_same_frame_without_double_ticking_sibling()
+{
+    use nux::engine::scene3d::CameraProjection;
+
+    const HERO_LUAU: &str = r#"
+type Inputs = {
+    stage: Input<number>,
+}
+
+return function(scene: Scene3D<Inputs>)
+    local crate = scene:spawn(Mesh3D.box(1, 1, 1), { tag = "crate" })
+    -- Deliberately omit camera/entity framing during init so Frame 0 and resize
+    -- reconciliation depend entirely on dirty `advance(self, 0.0)` settlement.
+    return {
+        stage = 1,
+        advance = function(self: Inputs, dt: number): boolean
+            local fov = 35 + scene.height * 0.05
+            scene.camera:setPosition(vector.create(0, 2.5, 6.0))
+            scene.camera:lookAt(vector.create(0, 0, 0))
+            scene.camera:perspective(fov, 0.1, 100)
+            crate:setPosition(self.stage * 2.0, scene.dt, 0)
+            return false
+        end,
+    }
+end
+"#;
+
+    const TURNTABLE_LUAU: &str = r#"
+return function(scene: Scene3D<{}>)
+    local platter = scene:spawn(Mesh3D.box(1, 0.2, 1), { tag = "platter" })
+    local ticks = 0
+    return {
+        advance = function(self, dt: number): boolean
+            ticks = ticks + 1
+            platter:setPosition(ticks, 0, 0)
+            return true
+        end,
+    }
+end
+"#;
+
+    const DETAIL_LUAU: &str = r#"
+type Inputs = {
+    index: Input<number>,
+}
+
+return function(scene: Scene3D<Inputs>)
+    local sleeve = scene:spawn(Mesh3D.box(1, 1, 0.1), { tag = "sleeve" })
+    return {
+        index = 0,
+        advance = function(self: Inputs, dt: number): boolean
+            scene.camera:setPosition(vector.create(2.0, 4.0, 8.0))
+            scene.camera:lookAt(vector.create(0, 0, 0))
+            scene.camera:perspective(52, 0.1, 100)
+            sleeve:setPosition(self.index * 3.0, 0, 0)
+            return false
+        end,
+    }
+end
+"#;
+
+    const CRATE_TUNER_PR: &str = r#"use scene3d from "nux/graphics"
+
+routes nav
+  tuner "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("tuner"))
+  view
+    for e in stack(nav) key=e.id
+      CrateTuner()
+
+component CrateTuner
+  state stage = 1
+  state hero_height = 320
+  state show_detail = false
+
+  action inspect
+    stage = 2
+    hero_height = 180
+    show_detail = true
+
+  view
+    column width=320 height=600
+      button "Inspect" id="inspect" width=120 height=50 press=inspect
+      scene3d "scripts/hero.luau" id="hero" width=320 height=hero_height stage=stage
+      scene3d "scripts/turntable.luau" id="turntable" width=120 height=80
+      if show_detail
+        scene3d "scripts/detail.luau" id="detail" width=160 height=120 index=3
+"#;
+
+    let files = [
+        ("main.pr", CRATE_TUNER_PR),
+        ("scripts/hero.luau", HERO_LUAU),
+        ("scripts/turntable.luau", TURNTABLE_LUAU),
+        ("scripts/detail.luau", DETAIL_LUAU),
+    ];
+
+    let (plan, names, compiled_scene) = compile_with_scene_in(&files, &[], &[], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("compile failed:\n{}", r.text(&files)));
+
+    let mut file = EngineFile::new_empty(320.0, 600.0).expect("new_empty");
+    for asset in &compiled_scene.assets {
+        if let SceneAsset::Script { path } = asset {
+            let src = files
+                .iter()
+                .find(|(p, _)| *p == path.as_str())
+                .expect("script source")
+                .1;
+            let bc = compile_script_asset(src).expect("compile luau");
+            file.register_script(path.as_str(), bc);
+        }
+    }
+
+    let state = Rc::new(RefCell::new(MachineState::start(plan, names)));
+    let mut player = file.instantiate(0).expect("instantiate");
+    player.set_driver(Some(Box::new(InteractivePressDriver {
+        state: Rc::clone(&state),
+    })));
+
+    // Frame 0: hero and turntable mount & settle at dt=0.0 BEFORE Frame 0 draws!
+    let s0 = player.step(&EngineStepInput::default()).expect("frame 0");
+    assert!(s0.driver_wrote);
+    assert!(s0.owes_time, "animating turntable keeps owes_time true");
+    let hero_id = find_scene3d_by_parent_name(&player.scene, "hero").expect("hero scene3d");
+    let turntable_id =
+        find_scene3d_by_parent_name(&player.scene, "turntable").expect("turntable scene3d");
+    assert!(
+        find_scene3d_by_parent_name(&player.scene, "detail").is_none(),
+        "detail if-branch must not be mounted on Frame 0"
+    );
+    {
+        let hw = player.scene.scene3d.entry(hero_id).unwrap().world.borrow();
+        assert!(
+            (hw.camera.position[1] - 2.5).abs() < 1e-4 && (hw.camera.position[2] - 6.0).abs() < 1e-4,
+            "Frame 0 hero camera must be settled (no default 0,1.5,4 flash): {:?}",
+            hw.camera.position
+        );
+        assert!(
+            matches!(
+                hw.camera.projection,
+                CameraProjection::Perspective { fov_deg, .. } if (fov_deg - 51.0).abs() < 1e-3
+            ),
+            "Frame 0 hero FOV must be 51.0 (35 + 320*0.05): {:?}",
+            hw.camera.projection
+        );
+        assert!(
+            (hw.world_matrix[0][12] - 2.0).abs() < 1e-4,
+            "Frame 0 hero entity world X must be 2.0 (stage=1), got {}",
+            hw.world_matrix[0][12]
+        );
+        let tw = player
+            .scene
+            .scene3d
+            .entry(turntable_id)
+            .unwrap()
+            .world
+            .borrow();
+        assert!(
+            (tw.local_pos[0][0] - 1.0).abs() < 1e-4,
+            "Frame 0 turntable must tick once (ticks=1), got {}",
+            tw.local_pos[0][0]
+        );
+    }
+
+    // Frame N (dt = 1/60): tap #inspect via real pointer Down + Up!
+    // Driver mutates hero stage=2 + resizes hero height 320 -> 180 + mounts if-branch `detail`,
+    // while `turntable` is untouched and must NOT double-tick!
+    let btn = common::bounds_by_name(&player.scene, "inspect").expect("inspect button bounds");
+    let cx = btn[0] + btn[2] * 0.5;
+    let cy = btn[1] + btn[3] * 0.5;
+    let s_tap = player
+        .step(&EngineStepInput {
+            dt: 1.0 / 60.0,
+            pointer_events: vec![
+                EnginePointerEvent::Down {
+                    x: cx,
+                    y: cy,
+                    pointer_id: 1,
+                },
+                EnginePointerEvent::Up {
+                    x: cx,
+                    y: cy,
+                    pointer_id: 1,
+                },
+            ],
+            ..EngineStepInput::default()
+        })
+        .expect("frame N inspect tap");
+    assert!(s_tap.driver_wrote);
+    assert!(s_tap.owes_time);
+
+    let detail_id =
+        find_scene3d_by_parent_name(&player.scene, "detail").expect("mounted detail scene3d");
+    {
+        let hw = player.scene.scene3d.entry(hero_id).unwrap().world.borrow();
+        assert!(
+            matches!(
+                hw.camera.projection,
+                CameraProjection::Perspective { fov_deg, .. } if (fov_deg - 44.0).abs() < 1e-3
+            ),
+            "Frame N resized hero FOV must settle to 44.0 (35 + 180*0.05) BEFORE draw: {:?}",
+            hw.camera.projection
+        );
+        assert!(
+            (hw.world_matrix[0][12] - 4.0).abs() < 1e-4,
+            "Frame N hero entity world X must be 4.0 (stage=2) BEFORE draw, got {}",
+            hw.world_matrix[0][12]
+        );
+        assert!(
+            hw.local_pos[0][1].abs() < 1e-6,
+            "Frame N settle advance must see scene.dt == 0.0, got {}",
+            hw.local_pos[0][1]
+        );
+
+        let dw = player.scene.scene3d.entry(detail_id).unwrap().world.borrow();
+        assert!(
+            (dw.camera.position[0] - 2.0).abs() < 1e-4
+                && (dw.camera.position[1] - 4.0).abs() < 1e-4
+                && (dw.camera.position[2] - 8.0).abs() < 1e-4,
+            "Frame N newly mounted if-branch detail camera must settle BEFORE draw: {:?}",
+            dw.camera.position
+        );
+        assert!(
+            matches!(
+                dw.camera.projection,
+                CameraProjection::Perspective { fov_deg, .. } if (fov_deg - 52.0).abs() < 1e-3
+            ),
+            "Frame N newly mounted detail FOV must be 52.0: {:?}",
+            dw.camera.projection
+        );
+        assert!(
+            (dw.world_matrix[0][12] - 9.0).abs() < 1e-4,
+            "Frame N newly mounted detail entity world X must be 9.0 (index=3), got {}",
+            dw.world_matrix[0][12]
+        );
+
+        let tw = player
+            .scene
+            .scene3d
+            .entry(turntable_id)
+            .unwrap()
+            .world
+            .borrow();
+        assert!(
+            (tw.local_pos[0][0] - 2.0).abs() < 1e-4,
+            "untouched animating turntable must stay at ticks=2 (zero double-tick), got {}",
+            tw.local_pos[0][0]
+        );
+    }
+
+    // Clean step_settle() must not replay advance() on any <scene3d> while keeping owes_time true.
+    let s_clean = player.step_settle().expect("clean step_settle");
+    assert!(s_clean.owes_time);
+    assert_eq!(s_clean.advance.scene3d.scenes_advanced, 0);
+    let tw = player
+        .scene
+        .scene3d
+        .entry(turntable_id)
+        .unwrap()
+        .world
+        .borrow();
+    assert!((tw.local_pos[0][0] - 2.0).abs() < 1e-4);
+}

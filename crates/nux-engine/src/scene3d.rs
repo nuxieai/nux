@@ -3805,6 +3805,20 @@ pub struct Scene3dAdvanceStats {
     pub owes_time: bool,
 }
 
+/// Execution mode for [`Scene3dTable::advance_inner`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Scene3dAdvanceMode {
+    /// Normal frame advance: advances `elapsed_time`, glTF clips, and `advance(self, effective_dt)`.
+    Frame,
+    /// Intra-frame / post-layout settle: runs reactive callbacks and settles dirty
+    /// (`needs_settle_advance == true`) controllers once at `dt = 0.0` without ticking
+    /// untouched controllers or advancing clip clocks.
+    SettleDirty,
+    /// Timeline seek (`apply_linear_animation_at`): settles reactive `update(self)` /
+    /// pixel-ratio resize / deferred triggers without running `advance(self, dt)`.
+    ReactiveOnly,
+}
+
 #[derive(Clone, Debug)]
 struct Scene3dScriptAsset {
     name: String,
@@ -3853,6 +3867,7 @@ pub struct Scene3dEntry {
     pub waiting_models: Vec<ScriptAssetRef>,
     pub waiting_materials: Vec<ScriptAssetRef>,
     pub advance_wants_time: bool,
+    pub(crate) needs_settle_advance: bool,
     pub inputs_dirty: bool,
     pub pixel_ratio_dirty: bool,
     pub pending_triggers: Vec<String>,
@@ -3879,6 +3894,7 @@ impl Scene3dEntry {
         self.last_error = Some(err);
         self.init_failed = true;
         self.advance_wants_time = false;
+        self.needs_settle_advance = false;
         self.inputs_dirty = false;
         self.pending_triggers.clear();
     }
@@ -4427,6 +4443,7 @@ impl Scene3dTable {
                         .is_some_and(luau_bindings::Scene3dVmState::has_advance)
                     {
                         entry.advance_wants_time = true;
+                        entry.needs_settle_advance = true;
                     }
                 }
             }
@@ -4535,6 +4552,7 @@ impl Scene3dTable {
                     e.waiting_models.clear();
                     e.waiting_materials.clear();
                     e.advance_wants_time = false;
+                    e.needs_settle_advance = false;
                     e.pixel_ratio_dirty = false;
                     if replacing_controller {
                         e.pending_triggers.clear();
@@ -4701,6 +4719,7 @@ impl Scene3dTable {
                         }
                         if write_err.is_none() && vm.has_advance() {
                             e.advance_wants_time = true;
+                            e.needs_settle_advance = true;
                         }
                     }
                     #[cfg(feature = "scripting-luau")]
@@ -5087,6 +5106,7 @@ impl Scene3dTable {
                         }
                         if write_err.is_none() && vm.has_advance() {
                             e.advance_wants_time = true;
+                            e.needs_settle_advance = true;
                         }
                     }
                     #[cfg(feature = "scripting-luau")]
@@ -5470,6 +5490,7 @@ impl Scene3dTable {
                             if any_refreshed {
                                 if vm.has_advance() {
                                     e.advance_wants_time = true;
+                                    e.needs_settle_advance = true;
                                 }
                                 e.inputs_dirty = true;
                             }
@@ -5727,6 +5748,7 @@ impl Scene3dTable {
             waiting_models: Vec::new(),
             waiting_materials: Vec::new(),
             advance_wants_time: false,
+            needs_settle_advance: false,
             inputs_dirty: false,
             pixel_ratio_dirty: false,
             pending_triggers: Vec::new(),
@@ -5769,6 +5791,7 @@ impl Scene3dTable {
             e.waiting_models.clear();
             e.waiting_materials.clear();
             e.advance_wants_time = false;
+            e.needs_settle_advance = false;
             e.inputs_dirty = false;
             e.pixel_ratio_dirty = false;
             e.pending_triggers.clear();
@@ -6018,6 +6041,7 @@ impl Scene3dTable {
                                 failed = true;
                             } else if e.initialized && !e.init_failed && vm.has_advance() {
                                 e.advance_wants_time = true;
+                                e.needs_settle_advance = true;
                             }
                         }
                         if !failed {
@@ -6070,6 +6094,7 @@ impl Scene3dTable {
                         failed = true;
                     } else if e.initialized && !e.init_failed && vm.has_advance() {
                         e.advance_wants_time = true;
+                        e.needs_settle_advance = true;
                     }
                 }
                 if !failed {
@@ -6136,6 +6161,7 @@ impl Scene3dTable {
                             failed = true;
                         } else if vm.has_advance() {
                             e.advance_wants_time = true;
+                            e.needs_settle_advance = true;
                         }
                     }
                     if !failed {
@@ -6271,6 +6297,7 @@ impl Scene3dTable {
                     e.waiting_models.clear();
                     e.waiting_materials.clear();
                     e.advance_wants_time = false;
+                    e.needs_settle_advance = false;
                     e.pixel_ratio_dirty = false;
                     e.pending_triggers.clear();
                     e.last_error = None;
@@ -6607,12 +6634,14 @@ impl Scene3dTable {
                         Ok(()) => {
                             if vm.has_advance() {
                                 e.advance_wants_time = true;
+                                e.needs_settle_advance = true;
                             }
                         }
                         Err(err) => {
                             e.last_error = Some(err);
                             e.init_failed = true;
                             e.advance_wants_time = false;
+                            e.needs_settle_advance = false;
                             e.pending_triggers.clear();
                             failed_trigger = true;
                         }
@@ -6669,6 +6698,7 @@ impl Scene3dTable {
                     failed = true;
                 } else if vm.has_advance() {
                     e.advance_wants_time = true;
+                    e.needs_settle_advance = true;
                 }
             }
             if !failed {
@@ -6930,6 +6960,7 @@ impl Scene3dTable {
                                 e.waiting_models.clear();
                                 e.waiting_materials.clear();
                                 e.advance_wants_time = has_advance;
+                                e.needs_settle_advance = has_advance;
                                 e.last_error = None;
                             }
                             Err(err) => {
@@ -6945,6 +6976,7 @@ impl Scene3dTable {
                                 e.waiting_models = wm;
                                 e.waiting_materials = wmat;
                                 e.advance_wants_time = false;
+                                e.needs_settle_advance = false;
                                 e.last_error = Some(err.clone());
                             }
                         }
@@ -6992,6 +7024,7 @@ impl Scene3dTable {
                         e.waiting_models = wm;
                         e.waiting_materials = wmat;
                         e.advance_wants_time = false;
+                        e.needs_settle_advance = false;
                         e.last_error = Some(err.clone());
                     }
                     self.stop_scene_haptics(id, haptic_owner);
@@ -7256,12 +7289,14 @@ impl Scene3dTable {
                     Ok(()) => {
                         if vm.has_advance() {
                             e.advance_wants_time = true;
+                            e.needs_settle_advance = true;
                         }
                     }
                     Err(err) => {
                         e.last_error = Some(err);
                         e.init_failed = true;
                         e.advance_wants_time = false;
+                        e.needs_settle_advance = false;
                         failed_resize = true;
                     }
                 }
@@ -7339,6 +7374,7 @@ impl Scene3dTable {
                     Ok((inv, c)) => {
                         if inv && vm.has_advance() {
                             e.advance_wants_time = true;
+                            e.needs_settle_advance = true;
                         }
                         (inv, c, false)
                     }
@@ -7346,6 +7382,7 @@ impl Scene3dTable {
                         e.last_error = Some(err);
                         e.init_failed = true;
                         e.advance_wants_time = false;
+                        e.needs_settle_advance = false;
                         (true, false, true)
                     }
                 }
@@ -7475,6 +7512,7 @@ impl Scene3dTable {
                     Ok((inv, h)) => {
                         if inv && vm.has_advance() {
                             e.advance_wants_time = true;
+                            e.needs_settle_advance = true;
                         }
                         (inv, h, false)
                     }
@@ -7482,6 +7520,7 @@ impl Scene3dTable {
                         e.last_error = Some(err);
                         e.init_failed = true;
                         e.advance_wants_time = false;
+                        e.needs_settle_advance = false;
                         (true, false, true)
                     }
                 }
@@ -7508,22 +7547,67 @@ impl Scene3dTable {
 
     /// Advance all live awake `<scene3d>` nodes with zero idle cost when static.
     pub fn advance(&mut self, dt: f32, tree: &TreeTable) -> Scene3dAdvanceStats {
-        self.advance_inner(dt, tree, true)
+        self.advance_inner_with_options(dt, tree, Scene3dAdvanceMode::Frame, true)
     }
 
-    /// Advance (or settle, when `run_frame_advance == false`) all live awake
-    /// `<scene3d>` nodes. During internal driver settle rounds, reactive
-    /// `update(self)` still runs for newly written inputs while per-frame
-    /// `advance(self, dt)` and clip clocks are NOT replayed.
+    /// Advance (or settle, according to `mode`) all live awake `<scene3d>` nodes.
     pub(crate) fn advance_inner(
         &mut self,
         dt: f32,
         tree: &TreeTable,
-        run_frame_advance: bool,
+        mode: Scene3dAdvanceMode,
+    ) -> Scene3dAdvanceStats {
+        self.advance_inner_with_options(dt, tree, mode, true)
+    }
+
+    /// Post-layout dirty settlement pass within the same scene advance; skips
+    /// `poll_audio()` so audio polling still runs at most once per scene advance.
+    pub(crate) fn settle_dirty_post_layout(&mut self, tree: &TreeTable) -> Scene3dAdvanceStats {
+        self.advance_inner_with_options(0.0, tree, Scene3dAdvanceMode::SettleDirty, false)
+    }
+
+    /// Returns `true` when any live, awake, unpaused `<scene3d>` entry with an
+    /// `advance` handler has un-settled mutations (`needs_settle_advance == true`).
+    pub fn has_dirty_settle_advance(&self, tree: &TreeTable) -> bool {
+        self.entries.iter().any(|e| {
+            if !e.alive
+                || !e.initialized
+                || e.init_failed
+                || !e.needs_settle_advance
+                || !Self::entry_is_awake(e.node, tree)
+            {
+                return false;
+            }
+            let rm_pause = self.reduced_motion
+                && e.reduce_motion_policy == Scene3dReduceMotionPolicy::Pause;
+            if e.paused || rm_pause {
+                return false;
+            }
+            #[cfg(feature = "scripting-luau")]
+            {
+                e.vm_state
+                    .as_ref()
+                    .is_some_and(luau_bindings::Scene3dVmState::has_advance)
+            }
+            #[cfg(not(feature = "scripting-luau"))]
+            {
+                false
+            }
+        })
+    }
+
+    fn advance_inner_with_options(
+        &mut self,
+        dt: f32,
+        tree: &TreeTable,
+        mode: Scene3dAdvanceMode,
+        poll_audio: bool,
     ) -> Scene3dAdvanceStats {
         if self.node_to_entry.is_empty() {
             return Scene3dAdvanceStats::default();
         }
+        #[cfg(not(feature = "scripting-luau"))]
+        let _ = poll_audio;
         let mut stats = Scene3dAdvanceStats::default();
         let len = self.entries.len();
         for i in 0..len {
@@ -7569,7 +7653,7 @@ impl Scene3dTable {
             }
 
             #[cfg(feature = "scripting-luau")]
-            if let Some(vm) = self.entries[i].vm_state.as_mut() {
+            if poll_audio && let Some(vm) = self.entries[i].vm_state.as_mut() {
                 vm.poll_audio();
             }
 
@@ -7582,7 +7666,7 @@ impl Scene3dTable {
                 } else {
                     (dt * time_scale).min(0.25)
                 };
-            if run_frame_advance {
+            if mode == Scene3dAdvanceMode::Frame {
                 self.entries[i].world.borrow_mut().last_dt = effective_dt;
             }
 
@@ -7604,12 +7688,14 @@ impl Scene3dTable {
                             Ok(()) => {
                                 if vm.has_advance() {
                                     e.advance_wants_time = true;
+                                    e.needs_settle_advance = true;
                                 }
                             }
                             Err(err) => {
                                 e.last_error = Some(err);
                                 e.init_failed = true;
                                 e.advance_wants_time = false;
+                                e.needs_settle_advance = false;
                                 failed_this_tick = true;
                             }
                         }
@@ -7641,6 +7727,7 @@ impl Scene3dTable {
                             e.last_error = Some(err);
                             e.init_failed = true;
                             e.advance_wants_time = false;
+                            e.needs_settle_advance = false;
                             e.pending_triggers.clear();
                             failed_this_tick = true;
                         }
@@ -7669,12 +7756,14 @@ impl Scene3dTable {
                                 Ok(()) => {
                                     if vm.has_advance() {
                                         e.advance_wants_time = true;
+                                        e.needs_settle_advance = true;
                                     }
                                 }
                                 Err(err) => {
                                     e.last_error = Some(err);
                                     e.init_failed = true;
                                     e.advance_wants_time = false;
+                                    e.needs_settle_advance = false;
                                     failed_this_tick = true;
                                 }
                             }
@@ -7697,68 +7786,126 @@ impl Scene3dTable {
                 continue;
             }
 
-            // 2. Per-frame `advance(self, dt)` & clip clocks (skipped during driver settle
-            //    rounds, when paused, or when reduced-motion=pause).
+            // 2. Per-frame `advance(self, dt)` & clip clocks (Frame), dirty-only
+            //    `advance(self, 0.0)` reconciliation (SettleDirty), or reactive-only
+            //    skip (ReactiveOnly).
             let mut wants_time = false;
             let mut ticked_scene = updated_this_tick;
-            if !run_frame_advance {
-                wants_time = self.effective_owes_time(id, tree);
-            } else if !paused && !rm_pause {
-                let world_rc = Rc::clone(&self.entries[i].world);
-                if effective_dt > 0.0 {
-                    let mut w = world_rc.borrow_mut();
-                    w.elapsed_time += effective_dt;
-                    if w.advance_clips(effective_dt) {
-                        ticked_scene = true;
-                    }
+            match mode {
+                Scene3dAdvanceMode::ReactiveOnly => {
+                    wants_time = self.effective_owes_time(id, tree);
                 }
-
-                #[cfg(feature = "scripting-luau")]
-                {
-                    let e = &mut self.entries[i];
-                    if e.advance_wants_time
-                        && let Some(vm) = e.vm_state.as_mut()
-                        && vm.has_advance()
+                Scene3dAdvanceMode::SettleDirty => {
+                    if !paused
+                        && !rm_pause
+                        && self.entries.get(i).is_some_and(|e| e.needs_settle_advance)
                     {
-                        match vm.call_advance(effective_dt, &e.world) {
-                            Ok(keep_running) => {
-                                e.advance_wants_time = keep_running;
-                                wants_time |= keep_running;
-                                if keep_running {
-                                    e.world.borrow_mut().dirty_render = true;
+                        if let Some(e) = self.entries.get_mut(i) {
+                            e.needs_settle_advance = false;
+                            #[cfg(feature = "scripting-luau")]
+                            if let Some(vm) = e.vm_state.as_mut()
+                                && vm.has_advance()
+                            {
+                                let prev_last_dt = {
+                                    let mut w = e.world.borrow_mut();
+                                    let prev = w.last_dt;
+                                    w.last_dt = 0.0;
+                                    prev
+                                };
+                                let call_res = vm.call_advance(0.0, &e.world);
+                                e.world.borrow_mut().last_dt = prev_last_dt;
+                                match call_res {
+                                    Ok(keep_running) => {
+                                        e.advance_wants_time = keep_running;
+                                        e.world.borrow_mut().dirty_render = true;
+                                    }
+                                    Err(err) => {
+                                        e.last_error = Some(err);
+                                        e.init_failed = true;
+                                        e.advance_wants_time = false;
+                                        e.needs_settle_advance = false;
+                                        failed_this_tick = true;
+                                    }
                                 }
-                            }
-                            Err(err) => {
-                                e.last_error = Some(err);
-                                e.init_failed = true;
-                                e.advance_wants_time = false;
-                                wants_time = false;
-                                failed_this_tick = true;
+                                ticked_scene = true;
                             }
                         }
-                        ticked_scene = true;
+                        if failed_this_tick {
+                            self.finish_entry_failure(id);
+                        } else {
+                            self.collect_entry_queues(id);
+                        }
+                    }
+                    if !failed_this_tick {
+                        wants_time = self.effective_owes_time(id, tree);
                     }
                 }
-                if failed_this_tick {
-                    self.finish_entry_failure(id);
-                } else {
-                    self.collect_entry_queues(id);
-                }
+                Scene3dAdvanceMode::Frame if !paused && !rm_pause => {
+                    let world_rc = Rc::clone(&self.entries[i].world);
+                    if effective_dt > 0.0 {
+                        let mut w = world_rc.borrow_mut();
+                        w.elapsed_time += effective_dt;
+                        if w.advance_clips(effective_dt) {
+                            ticked_scene = true;
+                        }
+                    }
 
-                if !failed_this_tick && time_scale > 0.0 {
-                    let w = self.entries[i].world.borrow();
-                    let surface_gpu = self.entries[i]
-                        .surface
-                        .last_sample_count()
-                        .map(|s| (&self.gpu, s));
-                    if w.has_playing_clips()
-                        || w.has_time_dependent_material_with_gpu(surface_gpu)
+                    #[cfg(feature = "scripting-luau")]
                     {
-                        wants_time = true;
-                        drop(w);
-                        self.entries[i].world.borrow_mut().dirty_render = true;
+                        let e = &mut self.entries[i];
+                        let should_advance = e.advance_wants_time || e.needs_settle_advance;
+                        if should_advance {
+                            e.needs_settle_advance = false;
+                            if let Some(vm) = e.vm_state.as_mut()
+                                && vm.has_advance()
+                            {
+                                match vm.call_advance(effective_dt, &e.world) {
+                                    Ok(keep_running) => {
+                                        e.advance_wants_time = keep_running;
+                                        wants_time |= keep_running;
+                                        if keep_running {
+                                            e.world.borrow_mut().dirty_render = true;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        e.last_error = Some(err);
+                                        e.init_failed = true;
+                                        e.advance_wants_time = false;
+                                        e.needs_settle_advance = false;
+                                        wants_time = false;
+                                        failed_this_tick = true;
+                                    }
+                                }
+                                ticked_scene = true;
+                            }
+                        }
+                    }
+                    #[cfg(not(feature = "scripting-luau"))]
+                    {
+                        self.entries[i].needs_settle_advance = false;
+                    }
+                    if failed_this_tick {
+                        self.finish_entry_failure(id);
+                    } else {
+                        self.collect_entry_queues(id);
+                    }
+
+                    if !failed_this_tick && time_scale > 0.0 {
+                        let w = self.entries[i].world.borrow();
+                        let surface_gpu = self.entries[i]
+                            .surface
+                            .last_sample_count()
+                            .map(|s| (&self.gpu, s));
+                        if w.has_playing_clips()
+                            || w.has_time_dependent_material_with_gpu(surface_gpu)
+                        {
+                            wants_time = true;
+                            drop(w);
+                            self.entries[i].world.borrow_mut().dirty_render = true;
+                        }
                     }
                 }
+                Scene3dAdvanceMode::Frame => {}
             }
 
             if ticked_scene {
@@ -7796,7 +7943,7 @@ impl Scene3dTable {
             return false;
         }
         #[cfg(feature = "scripting-luau")]
-        let script_wants = e.advance_wants_time
+        let script_wants = (e.advance_wants_time || e.needs_settle_advance)
             && e.vm_state
                 .as_ref()
                 .is_some_and(luau_bindings::Scene3dVmState::has_advance);
@@ -13481,8 +13628,9 @@ mod tests {
         };
         use crate::script::{PROP_CUSTOM_COLOR_VALUE, TYPE_SCRIPT_INPUT_COLOR};
 
-        // 1. Driver settle round must NOT replay Scene3D `advance`, yet MUST run reactive
-        //    `update` for newly written inputs and preserve `owes_time == true`.
+        // 1. Driver settle round runs reactive `update` and reconciles dirty Scene3D
+        //    `advance(self, 0.0)` once for newly written inputs, preserves `owes_time == true`,
+        //    and does NOT replay `advance` on subsequent clean `step_settle()`.
         {
             struct ReactDriver {
                 writes: u32,
@@ -13522,7 +13670,7 @@ mod tests {
                         end,
                         advance = function(self, dt)
                             self.advCalls += 1
-                            scene:emit("tick", self.advCalls)
+                            scene:emit("tick", self.advCalls * 100 + (if dt == 0 then 0 else 1))
                             return true
                         end,
                     }
@@ -13555,15 +13703,19 @@ mod tests {
                     ..EngineStepInput::default()
                 })
                 .expect("step");
-            let tick_events: Vec<_> = out
+            let tick_payloads: Vec<_> = out
                 .script_events
                 .iter()
                 .filter(|ev| ev.name == "tick")
+                .map(|ev| ev.payload.clone())
                 .collect();
             assert_eq!(
-                tick_events.len(),
-                1,
-                "advance must run exactly once per frame even when driver writes during settle"
+                tick_payloads,
+                vec![
+                    ScriptEventPayload::Number(101.0),
+                    ScriptEventPayload::Number(200.0),
+                ],
+                "primary frame advance(dt>0) + dirty settle advance(dt=0) must run in order"
             );
             assert!(
                 out.script_events.iter().any(
@@ -13574,6 +13726,16 @@ mod tests {
             assert!(
                 out.owes_time,
                 "settle round must preserve owes_time=true for running advance controllers"
+            );
+
+            // Subsequent clean step_settle() must NOT replay advance while preserving owes_time.
+            let clean = player.step_settle().expect("clean step_settle");
+            assert!(clean.owes_time);
+            assert_eq!(clean.advance.scene3d.scenes_advanced, 0);
+            assert!(
+                clean.script_events.is_empty(),
+                "clean step_settle must not replay advance(): {:?}",
+                clean.script_events
             );
         }
 

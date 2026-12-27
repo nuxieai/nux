@@ -1626,8 +1626,8 @@ impl EnginePlayer {
     }
 
     /// Settle pending driver writes, layout, pixel-ratio resizes, and dirty
-    /// `<canvas>` scripts (`dt = 0.0`) without re-invoking per-frame `advance(self, dt)`
-    /// callbacks on untouched scripts.
+    /// `<canvas>` / `<scene3d>` scripts (`dt = 0.0`) without re-invoking per-frame
+    /// `advance(self, dt)` callbacks on untouched scripts.
     pub fn step_settle(&mut self) -> Result<EngineStepOutput, PlayerError> {
         self.step_inner(&EngineStepInput::default(), true)
     }
@@ -1889,9 +1889,9 @@ impl EnginePlayer {
                 }
                 driver_wrote = true;
                 self.sync_assets();
-                // Settle driver writes within the same frame: dirty `<canvas>` scripts
-                // reconcile at `dt = 0.0` without replaying per-frame simulation on
-                // untouched `<canvas>` or `<scene3d>` scripts.
+                // Settle driver writes within the same frame: dirty `<canvas>` and
+                // `<scene3d>` scripts reconcile at `dt = 0.0` without replaying
+                // per-frame simulation on untouched scripts.
                 let settle = self.scene.step_settle_deferred_audio();
                 owes_time = settle.owes_time;
                 total_advance.transforms_updated = total_advance
@@ -4871,5 +4871,828 @@ mod tests {
             player.scene.videos.video(vid).expect("video").state,
             VideoPlaybackState::Playing
         );
+    }
+
+    #[cfg(feature = "scripting-luau")]
+    fn compile_scene3d_test_luau(source: &str) -> Vec<u8> {
+        use nux_luau_ast::records::parse_options::ParseOptions;
+        use nux_luau_bytecode::records::bytecode_encoder::BytecodeEncoder;
+        use nux_luau_compiler::functions::compile::compile_bytes;
+        use nux_luau_compiler::records::compile_options::CompileOptions;
+
+        struct NoopEncoder;
+        impl BytecodeEncoder for NoopEncoder {
+            fn encode(&mut self, _data: &mut [u32]) {}
+        }
+
+        nux_luau_common::set_all_flags(true);
+        let mut encoder = NoopEncoder;
+        let bytes = compile_bytes(
+            source.as_bytes(),
+            &CompileOptions::default(),
+            &ParseOptions::default(),
+            &mut encoder as *mut dyn BytecodeEncoder,
+        );
+        assert!(
+            bytes.first().copied().is_some_and(|version| version != 0),
+            "Scene3D test Luau compilation failed: {}",
+            String::from_utf8_lossy(bytes.get(1..).unwrap_or(&[]))
+        );
+        bytes
+    }
+
+    #[cfg(feature = "scripting-luau")]
+    #[test]
+    fn scene3d_fresh_mount_reconciles_camera_and_entity_transforms_before_frame_0_draw() {
+        use crate::id::Scene3dId;
+        use crate::scene3d::{
+            CameraProjection, PROP_SCENE3D_SCRIPT_ASSET_ID, ScriptEventPayload, TYPE_SCENE3D,
+        };
+        use crate::script::{
+            PROP_COMPONENT_NAME, PROP_CUSTOM_NUMBER_VALUE, TYPE_SCRIPT_INPUT_NUMBER,
+        };
+        use nux_kernels::css_layout::keys as css_keys;
+
+        // Script leaves camera at engine default (0, 1.5, 4.0) / FOV 40 and entity at origin
+        // during factory, reconciling both ONLY inside `advance(self, dt)`.
+        let luau = r#"
+            return function(scene)
+                local crate = scene:spawn(Mesh3D.box(1, 1, 1))
+                return {
+                    stage = 0,
+                    advance = function(self, dt)
+                        scene.camera:setPosition(vector.create(0, 3.0, 9.0))
+                        scene.camera:lookAt(vector.create(0, 0, 0))
+                        scene.camera:perspective(58, 0.1, 100)
+                        crate:setPosition(self.stage * 2.0, 1.25, -3.5)
+                        scene:emit("settled", if dt == 0 and scene.dt == 0 then 1 else 0)
+                        return false
+                    end,
+                }
+            end
+        "#;
+
+        struct MountDriver {
+            mounted: bool,
+        }
+        impl EngineDriver for MountDriver {
+            fn drive(
+                &mut self,
+                round: EngineDriverRound<'_>,
+                writer: &mut EngineWriter<'_>,
+            ) -> Result<(), String> {
+                if round.index > 0 || self.mounted {
+                    return Ok(());
+                }
+                self.mounted = true;
+                let mut b = NxcbBuilder::new();
+                b.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                    .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+                    .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+                    .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 320.0)
+                    .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+                    .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 320.0)
+                    .create(12, TYPE_SCENE3D, Some(ObjectRef::Id(10)), None)
+                    .set_unsigned(ObjectRef::Id(12), PROP_SCENE3D_SCRIPT_ASSET_ID, 1)
+                    .create(13, TYPE_SCRIPT_INPUT_NUMBER, Some(ObjectRef::Id(12)), None)
+                    .set_text(ObjectRef::Id(13), PROP_COMPONENT_NAME, "stage")
+                    .set_number(ObjectRef::Id(13), PROP_CUSTOM_NUMBER_VALUE, 3.0);
+                writer
+                    .apply_command_buffer(&b.finish())
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok(())
+            }
+        }
+
+        let mut file = EngineFile::new_empty(320.0, 320.0).expect("file");
+        file.register_script_with_id(1, "frame0.luau", compile_scene3d_test_luau(luau));
+        let mut player = file.instantiate(0).expect("player");
+        player.set_driver(Some(Box::new(MountDriver { mounted: false })));
+
+        // Frame 0: driver mounts <scene3d> -> settle round reconciles advance(0.0) BEFORE draw!
+        let s0 = player.step(&EngineStepInput::default()).expect("frame 0");
+        assert!(s0.driver_wrote);
+        assert!(s0.settled);
+        assert!(
+            !s0.owes_time,
+            "advance(0.0) returning false must settle idle on Frame 0"
+        );
+        assert_eq!(s0.advance.scene3d.scenes_advanced, 1);
+        assert!(
+            s0.script_events
+                .iter()
+                .any(|e| e.name == "settled" && e.payload == ScriptEventPayload::Number(1.0)),
+            "expected dt==0 && scene.dt==0 settle event on Frame 0: {:?}",
+            s0.script_events
+        );
+
+        let s3_node = player
+            .scene
+            .resolve_ref(ObjectRef::Id(12))
+            .expect("scene3d node");
+        let s3_id = Scene3dId(player.scene.tree.payload(s3_node));
+        {
+            let entry = player.scene.scene3d.entry(s3_id).expect("entry");
+            assert!(entry.last_error.is_none());
+            let w = entry.world.borrow();
+            assert_eq!(w.elapsed_time, 0.0, "settle advance must not increment elapsed_time");
+            assert!(
+                (w.camera.position[0] - 0.0).abs() < 1e-4
+                    && (w.camera.position[1] - 3.0).abs() < 1e-4
+                    && (w.camera.position[2] - 9.0).abs() < 1e-4,
+                "Frame 0 camera must be reconciled (not default 0,1.5,4): {:?}",
+                w.camera.position
+            );
+            match w.camera.projection {
+                CameraProjection::Perspective { fov_deg, .. } => {
+                    assert!(
+                        (fov_deg - 58.0).abs() < 1e-4,
+                        "Frame 0 camera FOV must be 58 (not default 40): {fov_deg}"
+                    );
+                }
+                other => panic!("expected perspective camera, got {other:?}"),
+            }
+            assert!(
+                (w.local_pos[0][0] - 6.0).abs() < 1e-4
+                    && (w.local_pos[0][1] - 1.25).abs() < 1e-4
+                    && (w.local_pos[0][2] - (-3.5)).abs() < 1e-4,
+                "Frame 0 entity local_pos must be reconciled: {:?}",
+                w.local_pos[0]
+            );
+            let wm = w.world_matrix[0];
+            assert!(
+                (wm[12] - 6.0).abs() < 1e-4
+                    && (wm[13] - 1.25).abs() < 1e-4
+                    && (wm[14] - (-3.5)).abs() < 1e-4,
+                "Frame 0 entity world_matrix must be updated before draw: {:?}",
+                [wm[12], wm[13], wm[14]]
+            );
+        }
+
+        // Subsequent clean step_settle() must not replay advance().
+        let s_clean = player.step_settle().expect("clean step_settle");
+        assert!(!s_clean.owes_time);
+        assert_eq!(s_clean.advance.scene3d.scenes_advanced, 0);
+        assert!(s_clean.script_events.is_empty());
+    }
+
+    #[cfg(feature = "scripting-luau")]
+    #[test]
+    fn scene3d_tap_input_mutation_and_layout_resize_settle_at_zero_dt_without_double_ticking_sibling()
+    {
+        use crate::id::Scene3dId;
+        use crate::scene3d::{
+            CameraProjection, PROP_SCENE3D_SCRIPT_ASSET_ID, ScriptEventPayload, TYPE_SCENE3D,
+        };
+        use crate::script::{
+            PROP_COMPONENT_NAME, PROP_CUSTOM_NUMBER_VALUE, TYPE_SCRIPT_INPUT_NUMBER,
+        };
+        use nux_kernels::css_layout::keys as css_keys;
+
+        // Target <scene3d> implements ONLY advance(self, dt) (no resize/update) and derives
+        // FOV from `scene.height` and entity X from `self.stage`.
+        let target_luau = r#"
+            return function(scene)
+                local e = scene:spawn(Mesh3D.box(1, 1, 1))
+                return {
+                    stage = 1,
+                    advance = function(self, dt)
+                        local fov = 30 + scene.height * 0.1
+                        scene.camera:perspective(fov, 0.1, 100)
+                        e:setPosition(self.stage * 5.0, scene.dt, 0)
+                        scene:emit("target_adv", if dt == 0 and scene.dt == 0 then 0 else 1)
+                        return false
+                    end,
+                }
+            end
+        "#;
+
+        // Untouched sibling <scene3d> ticks continuously and must NOT double-tick during settle.
+        let sibling_luau = r#"
+            return function(scene)
+                local e = scene:spawn(Mesh3D.box(1, 1, 1))
+                local ticks = 0
+                return {
+                    advance = function(self, dt)
+                        ticks = ticks + 1
+                        e:setPosition(ticks, 0, 0)
+                        scene:emit("sibling_tick", ticks)
+                        return true
+                    end,
+                }
+            end
+        "#;
+
+        struct TapDriver {
+            mounted: bool,
+        }
+        impl EngineDriver for TapDriver {
+            fn drive(
+                &mut self,
+                round: EngineDriverRound<'_>,
+                writer: &mut EngineWriter<'_>,
+            ) -> Result<(), String> {
+                if !self.mounted && round.index == 0 {
+                    self.mounted = true;
+                    let mut b = NxcbBuilder::new();
+                    // Root column container (5) stacking button (10), target (20), sibling (30).
+                    b.create(5, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                        .create(6, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(5)), None)
+                        .set_unsigned(ObjectRef::Id(6), css_keys::WIDTH_KIND, 1)
+                        .set_number(ObjectRef::Id(6), css_keys::WIDTH_KIND + 1, 320.0)
+                        .set_unsigned(ObjectRef::Id(6), css_keys::HEIGHT_KIND, 1)
+                        .set_number(ObjectRef::Id(6), css_keys::HEIGHT_KIND + 1, 520.0)
+                        .set_unsigned(ObjectRef::Id(6), css_keys::FLEX_DIRECTION, 2)
+                        // Pressable button (10)
+                        .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(5)), None)
+                        .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+                        .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+                        .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 100.0)
+                        .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+                        .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 60.0)
+                        .set_unsigned(ObjectRef::Id(11), css_keys::PRESSABLE, 1)
+                        // Target <scene3d> box (20, css 21, scene3d 22, input 23)
+                        .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(5)), None)
+                        .create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+                        .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+                        .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 320.0)
+                        .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+                        .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 320.0)
+                        .create(22, TYPE_SCENE3D, Some(ObjectRef::Id(20)), None)
+                        .set_unsigned(ObjectRef::Id(22), PROP_SCENE3D_SCRIPT_ASSET_ID, 1)
+                        .create(23, TYPE_SCRIPT_INPUT_NUMBER, Some(ObjectRef::Id(22)), None)
+                        .set_text(ObjectRef::Id(23), PROP_COMPONENT_NAME, "stage")
+                        .set_number(ObjectRef::Id(23), PROP_CUSTOM_NUMBER_VALUE, 1.0)
+                        // Untouched animating sibling <scene3d> box (30, css 31, scene3d 32)
+                        .create(30, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(5)), None)
+                        .create(31, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(30)), None)
+                        .set_unsigned(ObjectRef::Id(31), css_keys::WIDTH_KIND, 1)
+                        .set_number(ObjectRef::Id(31), css_keys::WIDTH_KIND + 1, 120.0)
+                        .set_unsigned(ObjectRef::Id(31), css_keys::HEIGHT_KIND, 1)
+                        .set_number(ObjectRef::Id(31), css_keys::HEIGHT_KIND + 1, 120.0)
+                        .create(32, TYPE_SCENE3D, Some(ObjectRef::Id(30)), None)
+                        .set_unsigned(ObjectRef::Id(32), PROP_SCENE3D_SCRIPT_ASSET_ID, 2);
+                    writer
+                        .apply_command_buffer(&b.finish())
+                        .map_err(|e| format!("{e:?}"))?;
+                    return Ok(());
+                }
+                if round.events.iter().any(|ev| {
+                    matches!(ev, EnginePlayerEvent::Press(p) if p.object == Some(ObjectRef::Id(10)))
+                }) {
+                    // Mutate target input AND resize target layout box height 320 -> 180.
+                    let mut b = NxcbBuilder::new();
+                    b.set_number(ObjectRef::Id(23), PROP_CUSTOM_NUMBER_VALUE, 4.0)
+                        .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 180.0);
+                    writer
+                        .apply_command_buffer(&b.finish())
+                        .map_err(|e| format!("{e:?}"))?;
+                }
+                Ok(())
+            }
+        }
+
+        let mut file = EngineFile::new_empty(320.0, 520.0).expect("file");
+        file.register_script_with_id(1, "target.luau", compile_scene3d_test_luau(target_luau));
+        file.register_script_with_id(2, "sibling.luau", compile_scene3d_test_luau(sibling_luau));
+        let mut player = file.instantiate(0).expect("player");
+        player.set_driver(Some(Box::new(TapDriver { mounted: false })));
+
+        // Frame 0: mount both scenes; both settle once at dt=0.0.
+        let s0 = player.step(&EngineStepInput::default()).expect("frame 0");
+        assert!(s0.owes_time, "animating sibling keeps owes_time true");
+        let target_id = Scene3dId(
+            player
+                .scene
+                .tree
+                .payload(player.scene.resolve_ref(ObjectRef::Id(22)).unwrap()),
+        );
+        let sibling_id = Scene3dId(
+            player
+                .scene
+                .tree
+                .payload(player.scene.resolve_ref(ObjectRef::Id(32)).unwrap()),
+        );
+        {
+            let tw = player.scene.scene3d.entry(target_id).unwrap().world.borrow();
+            assert!((tw.local_pos[0][0] - 5.0).abs() < 1e-4);
+            assert!(matches!(
+                tw.camera.projection,
+                CameraProjection::Perspective { fov_deg, .. } if (fov_deg - 62.0).abs() < 1e-4
+            ));
+            let sw = player.scene.scene3d.entry(sibling_id).unwrap().world.borrow();
+            assert!((sw.local_pos[0][0] - 1.0).abs() < 1e-4);
+        }
+
+        // Frame N (dt = 1/60): tap button (10) at its solved bounds center -> driver updates
+        // target stage=4 + height=180.
+        let btn_node = player.scene.resolve_ref(ObjectRef::Id(10)).unwrap();
+        let btn_bounds = player
+            .scene
+            .node_world_bounds(btn_node.0)
+            .expect("button bounds");
+        let tap_x = (btn_bounds.min_x + btn_bounds.max_x) * 0.5;
+        let tap_y = (btn_bounds.min_y + btn_bounds.max_y) * 0.5;
+        let dt = 1.0 / 60.0;
+        let s_tap = player
+            .step(&EngineStepInput {
+                dt,
+                pointer_events: vec![
+                    EnginePointerEvent::Down {
+                        x: tap_x,
+                        y: tap_y,
+                        pointer_id: 1,
+                    },
+                    EnginePointerEvent::Up {
+                        x: tap_x,
+                        y: tap_y,
+                        pointer_id: 1,
+                    },
+                ],
+                ..EngineStepInput::default()
+            })
+            .expect("frame N tap");
+        assert!(
+            s_tap.driver_wrote,
+            "expected driver write on tap at ({tap_x}, {tap_y}) bounds={btn_bounds:?} presses={:?}",
+            s_tap.presses
+        );
+        assert!(s_tap.owes_time, "untouched animating sibling retains owes_time");
+        assert!(
+            s_tap
+                .script_events
+                .iter()
+                .any(|e| e.name == "target_adv" && e.payload == ScriptEventPayload::Number(0.0)),
+            "target must settle at dt=0 && scene.dt=0 on Frame N: {:?}",
+            s_tap.script_events
+        );
+        let sibling_ticks: Vec<_> = s_tap
+            .script_events
+            .iter()
+            .filter(|e| e.name == "sibling_tick")
+            .map(|e| e.payload.clone())
+            .collect();
+        assert_eq!(
+            sibling_ticks,
+            vec![ScriptEventPayload::Number(2.0)],
+            "untouched sibling must tick ONCE on Frame N (zero double-tick)"
+        );
+        {
+            let tw = player.scene.scene3d.entry(target_id).unwrap().world.borrow();
+            assert!(
+                (tw.local_pos[0][0] - 20.0).abs() < 1e-4
+                    && (tw.world_matrix[0][12] - 20.0).abs() < 1e-4,
+                "target entity must reflect stage=4 immediately on Frame N: pos={:?} wm={:?}",
+                tw.local_pos[0],
+                tw.world_matrix[0][12]
+            );
+            assert!(
+                (tw.local_pos[0][1] - 0.0).abs() < 1e-6,
+                "scene.dt inside settle advance(0.0) must be 0.0, got {}",
+                tw.local_pos[0][1]
+            );
+            assert!(
+                (tw.last_dt - dt).abs() < 1e-5,
+                "presentation frame last_dt must be preserved after intra-frame settle, got {}",
+                tw.last_dt
+            );
+            assert!(
+                matches!(
+                    tw.camera.projection,
+                    CameraProjection::Perspective { fov_deg, .. } if (fov_deg - 48.0).abs() < 1e-4
+                ),
+                "target camera FOV must settle to 48.0 (30 + 180*0.1) BEFORE draw, got {:?}",
+                tw.camera.projection
+            );
+            let sw = player.scene.scene3d.entry(sibling_id).unwrap().world.borrow();
+            assert!((sw.local_pos[0][0] - 2.0).abs() < 1e-4);
+            assert!((sw.elapsed_time - dt).abs() < 1e-5);
+        }
+
+        // Clean step_settle() must NOT replay advance() on either <scene3d>, while keeping owes_time.
+        let s_clean = player.step_settle().expect("clean step_settle");
+        assert!(s_clean.owes_time);
+        assert_eq!(s_clean.advance.scene3d.scenes_advanced, 0);
+        assert!(s_clean.script_events.is_empty());
+    }
+
+    #[cfg(feature = "scripting-luau")]
+    #[test]
+    fn scene3d_post_layout_motion_resize_on_normal_frame_settles_at_zero_dt_without_double_ticking_sibling()
+    {
+        use crate::id::Scene3dId;
+        use crate::motion::{
+            PROP_PROP_TRANSITION_DURATION, PROP_PROP_TRANSITION_KEY, TYPE_PROPERTY_TRANSITION,
+        };
+        use crate::scene3d::{CameraProjection, PROP_SCENE3D_SCRIPT_ASSET_ID, TYPE_SCENE3D};
+        use nux_kernels::css_layout::keys as css_keys;
+
+        // Target <scene3d> has NO resize handler; it computes camera FOV from `scene.height`
+        // inside `advance(self, dt)` and records `(scene.height, scene.dt)` on entity pos.
+        let target_luau = r#"
+            return function(scene)
+                local e = scene:spawn(Mesh3D.box(1, 1, 1))
+                return {
+                    advance = function(self, dt)
+                        scene.camera:perspective(20 + scene.height * 0.1, 0.1, 100)
+                        e:setPosition(scene.height, scene.dt, 0)
+                        return false
+                    end,
+                }
+            end
+        "#;
+
+        let sibling_luau = r#"
+            return function(scene)
+                local e = scene:spawn(Mesh3D.box(1, 1, 1))
+                local ticks = 0
+                return {
+                    advance = function(self, dt)
+                        ticks = ticks + 1
+                        e:setPosition(ticks, 0, 0)
+                        return true
+                    end,
+                }
+            end
+        "#;
+
+        let mut file = EngineFile::new_empty(320.0, 500.0).expect("file");
+        file.register_script_with_id(1, "post_layout.luau", compile_scene3d_test_luau(target_luau));
+        file.register_script_with_id(2, "sib.luau", compile_scene3d_test_luau(sibling_luau));
+        let mut player = file.instantiate(0).expect("player");
+
+        let mut b = NxcbBuilder::new();
+        b.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 320.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 320.0)
+            // PropertyTransition animates CSS height during `motions.advance(dt)` so layout
+            // shrinks AFTER primary `scene3d.advance_inner(dt, Frame)` already ran!
+            .create(12, TYPE_PROPERTY_TRANSITION, Some(ObjectRef::Id(11)), None)
+            .set_unsigned(
+                ObjectRef::Id(12),
+                PROP_PROP_TRANSITION_KEY,
+                u32::from(css_keys::HEIGHT_KIND + 1),
+            )
+            .set_number(ObjectRef::Id(12), PROP_PROP_TRANSITION_DURATION, 0.1)
+            .create(13, TYPE_SCENE3D, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(13), PROP_SCENE3D_SCRIPT_ASSET_ID, 1)
+            .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(22, TYPE_SCENE3D, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(22), PROP_SCENE3D_SCRIPT_ASSET_ID, 2);
+        player
+            .scene
+            .apply_command_buffer(&b.finish())
+            .expect("apply init");
+        let _ = player.step(&EngineStepInput::default()).expect("frame 0");
+
+        let target_id = Scene3dId(
+            player
+                .scene
+                .tree
+                .payload(player.scene.resolve_ref(ObjectRef::Id(13)).unwrap()),
+        );
+        let sibling_id = Scene3dId(
+            player
+                .scene
+                .tree
+                .payload(player.scene.resolve_ref(ObjectRef::Id(22)).unwrap()),
+        );
+
+        // Trigger the 0.1s CSS height transition via `set_driver_number`: 320.0 -> 160.0.
+        assert!(
+            player
+                .scene
+                .set_driver_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 160.0)
+        );
+
+        // Normal frame at dt = 0.05 (halfway through transition): motion writes interpolated
+        // height -> post-layout Taffy solve resizes <scene3d> -> `settle_dirty_post_layout`
+        // reconciles camera FOV + entity pose on THIS SAME FRAME without double-ticking sibling!
+        let dt = 0.05;
+        let out = player
+            .step(&EngineStepInput {
+                dt,
+                ..EngineStepInput::default()
+            })
+            .expect("frame 1 normal step");
+        assert!(out.owes_time);
+
+        let tw = player.scene.scene3d.entry(target_id).unwrap().world.borrow();
+        let solved_h = tw.height;
+        assert!(
+            solved_h < 300.0 && solved_h > 170.0,
+            "expected mid-transition solved height between 170 and 300, got {solved_h}"
+        );
+        let expected_fov = 20.0 + solved_h * 0.1;
+        assert!(
+            matches!(
+                tw.camera.projection,
+                CameraProjection::Perspective { fov_deg, .. } if (fov_deg - expected_fov).abs() < 1e-3
+            ),
+            "post-layout resized <scene3d> must settle camera FOV to {expected_fov} BEFORE draw, got {:?}",
+            tw.camera.projection
+        );
+        assert!(
+            (tw.local_pos[0][0] - solved_h).abs() < 1e-3
+                && (tw.world_matrix[0][12] - solved_h).abs() < 1e-3,
+            "post-layout settle must update entity pos/world_matrix to {solved_h}: {:?}",
+            tw.local_pos[0]
+        );
+        assert!(
+            tw.local_pos[0][1].abs() < 1e-6,
+            "post-layout settle advance must pass scene.dt == 0.0, got {}",
+            tw.local_pos[0][1]
+        );
+        assert!(
+            (tw.elapsed_time - dt).abs() < 1e-5,
+            "post-layout settle must not advance elapsed_time twice: {}",
+            tw.elapsed_time
+        );
+        assert!(
+            (tw.last_dt - dt).abs() < 1e-5,
+            "presentation frame last_dt must remain {dt} after post-layout settle, got {}",
+            tw.last_dt
+        );
+
+        let sw = player.scene.scene3d.entry(sibling_id).unwrap().world.borrow();
+        assert!(
+            (sw.local_pos[0][0] - 2.0).abs() < 1e-4,
+            "untouched sibling must stay at ticks=2 (no post-layout double-tick), got {}",
+            sw.local_pos[0][0]
+        );
+        assert!((sw.elapsed_time - dt).abs() < 1e-5);
+    }
+
+    #[cfg(feature = "scripting-luau")]
+    #[test]
+    fn scene3d_sleeping_mutation_and_resize_defer_until_wake_and_settle_on_wake_frame() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use crate::id::Scene3dId;
+        use crate::scene3d::{CameraProjection, PROP_SCENE3D_SCRIPT_ASSET_ID, TYPE_SCENE3D};
+        use crate::script::{
+            PROP_COMPONENT_NAME, PROP_CUSTOM_NUMBER_VALUE, TYPE_SCRIPT_INPUT_NUMBER,
+        };
+        use nux_kernels::css_layout::keys as css_keys;
+
+        let luau = r#"
+            return function(scene)
+                local e = scene:spawn(Mesh3D.box(1, 1, 1))
+                return {
+                    stage = 1,
+                    advance = function(self, dt)
+                        scene.camera:perspective(25 + scene.height * 0.1, 0.1, 100)
+                        e:setPosition(self.stage, scene.height, 0)
+                        return false
+                    end,
+                }
+            end
+        "#;
+
+        #[derive(Clone, Copy)]
+        enum Phase {
+            Init,
+            SleepAndMutate,
+            Wake,
+            Idle,
+        }
+        let phase = Rc::new(Cell::new(Phase::Init));
+
+        struct SleepWakeDriver(Rc<Cell<Phase>>);
+        impl EngineDriver for SleepWakeDriver {
+            fn drive(
+                &mut self,
+                round: EngineDriverRound<'_>,
+                writer: &mut EngineWriter<'_>,
+            ) -> Result<(), String> {
+                if round.index > 0 {
+                    return Ok(());
+                }
+                match self.0.replace(Phase::Idle) {
+                    Phase::Init => {
+                        let mut b = NxcbBuilder::new();
+                        b.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+                            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+                            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 300.0)
+                            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+                            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 300.0)
+                            .create(12, TYPE_SCENE3D, Some(ObjectRef::Id(10)), None)
+                            .set_unsigned(ObjectRef::Id(12), PROP_SCENE3D_SCRIPT_ASSET_ID, 1)
+                            .create(13, TYPE_SCRIPT_INPUT_NUMBER, Some(ObjectRef::Id(12)), None)
+                            .set_text(ObjectRef::Id(13), PROP_COMPONENT_NAME, "stage")
+                            .set_number(ObjectRef::Id(13), PROP_CUSTOM_NUMBER_VALUE, 1.0);
+                        writer
+                            .apply_command_buffer(&b.finish())
+                            .map_err(|e| format!("{e:?}"))?;
+                    }
+                    Phase::SleepAndMutate => {
+                        let mut b = NxcbBuilder::new();
+                        b.sleep(true, &[ObjectRef::Id(10)])
+                            .set_number(ObjectRef::Id(13), PROP_CUSTOM_NUMBER_VALUE, 7.0)
+                            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 180.0);
+                        writer
+                            .apply_command_buffer(&b.finish())
+                            .map_err(|e| format!("{e:?}"))?;
+                    }
+                    Phase::Wake => {
+                        let mut b = NxcbBuilder::new();
+                        b.sleep(false, &[ObjectRef::Id(10)]);
+                        writer
+                            .apply_command_buffer(&b.finish())
+                            .map_err(|e| format!("{e:?}"))?;
+                    }
+                    Phase::Idle => {}
+                }
+                Ok(())
+            }
+        }
+
+        let mut file = EngineFile::new_empty(300.0, 300.0).expect("file");
+        file.register_script_with_id(1, "sleep_s3d.luau", compile_scene3d_test_luau(luau));
+        let mut player = file.instantiate(0).expect("player");
+        player.set_driver(Some(Box::new(SleepWakeDriver(Rc::clone(&phase)))));
+
+        // Frame 0: settles stage=1, height=300.
+        let s0 = player.step(&EngineStepInput::default()).expect("frame 0");
+        assert!(!s0.owes_time);
+        let s3_id = Scene3dId(
+            player
+                .scene
+                .tree
+                .payload(player.scene.resolve_ref(ObjectRef::Id(12)).unwrap()),
+        );
+        {
+            let w = player.scene.scene3d.entry(s3_id).unwrap().world.borrow();
+            assert!((w.local_pos[0][0] - 1.0).abs() < 1e-4);
+            assert!((w.local_pos[0][1] - 300.0).abs() < 1e-4);
+        }
+
+        // Sleep + mutate stage -> 7 and height -> 180: must defer while asleep!
+        phase.set(Phase::SleepAndMutate);
+        let s1 = player.step_settle().expect("sleep and mutate");
+        assert!(!s1.owes_time);
+        assert_eq!(s1.advance.scene3d.scenes_advanced, 0);
+        {
+            let w = player.scene.scene3d.entry(s3_id).unwrap().world.borrow();
+            assert!(
+                (w.local_pos[0][0] - 1.0).abs() < 1e-4 && (w.local_pos[0][1] - 300.0).abs() < 1e-4,
+                "sleeping <scene3d> must defer advance(0.0) until wake: {:?}",
+                w.local_pos[0]
+            );
+        }
+
+        // Wake: deferred mutation and resize settle immediately on the wake frame!
+        phase.set(Phase::Wake);
+        let s2 = player.step_settle().expect("wake");
+        assert!(!s2.owes_time);
+        assert_eq!(s2.advance.scene3d.scenes_advanced, 1);
+        {
+            let w = player.scene.scene3d.entry(s3_id).unwrap().world.borrow();
+            assert!(
+                (w.local_pos[0][0] - 7.0).abs() < 1e-4
+                    && (w.local_pos[0][1] - 180.0).abs() < 1e-4
+                    && (w.world_matrix[0][12] - 7.0).abs() < 1e-4,
+                "woken <scene3d> must settle stage=7, height=180 on wake frame: {:?}",
+                w.local_pos[0]
+            );
+            assert!(
+                matches!(
+                    w.camera.projection,
+                    CameraProjection::Perspective { fov_deg, .. } if (fov_deg - 43.0).abs() < 1e-4
+                ),
+                "woken <scene3d> camera FOV must settle to 43.0 (25 + 180*0.1): {:?}",
+                w.camera.projection
+            );
+        }
+    }
+
+    #[cfg(feature = "scripting-luau")]
+    #[test]
+    fn scene3d_settle_dirty_event_ping_pong_terminates_at_max_driver_rounds() {
+        use crate::id::Scene3dId;
+        use crate::scene3d::{PROP_SCENE3D_SCRIPT_ASSET_ID, TYPE_SCENE3D};
+        use crate::script::{
+            PROP_COMPONENT_NAME, PROP_CUSTOM_NUMBER_VALUE, TYPE_SCRIPT_INPUT_NUMBER,
+        };
+        use nux_kernels::css_layout::keys as css_keys;
+
+        let luau = format!(
+            r#"
+            return function(scene)
+                local e = scene:spawn(Mesh3D.box(1, 1, 1))
+                return {{
+                    stage = 0,
+                    advance = function(self, dt)
+                        e:setPosition(self.stage, dt, 0)
+                        if self.stage <= {max_rounds} then
+                            scene:emit("ping", self.stage)
+                        end
+                        return false
+                    end,
+                }}
+            end
+        "#,
+            max_rounds = MAX_DRIVER_ROUNDS
+        );
+
+        struct PingPongDriver {
+            mounted: bool,
+            next_val: f32,
+        }
+        impl EngineDriver for PingPongDriver {
+            fn drive(
+                &mut self,
+                round: EngineDriverRound<'_>,
+                writer: &mut EngineWriter<'_>,
+            ) -> Result<(), String> {
+                if !self.mounted {
+                    self.mounted = true;
+                    let mut b = NxcbBuilder::new();
+                    b.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                        .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+                        .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+                        .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+                        .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+                        .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 200.0)
+                        .create(12, TYPE_SCENE3D, Some(ObjectRef::Id(10)), None)
+                        .set_unsigned(ObjectRef::Id(12), PROP_SCENE3D_SCRIPT_ASSET_ID, 1)
+                        .create(13, TYPE_SCRIPT_INPUT_NUMBER, Some(ObjectRef::Id(12)), None)
+                        .set_text(ObjectRef::Id(13), PROP_COMPONENT_NAME, "stage")
+                        .set_number(ObjectRef::Id(13), PROP_CUSTOM_NUMBER_VALUE, 1.0);
+                    writer
+                        .apply_command_buffer(&b.finish())
+                        .map_err(|e| format!("{e:?}"))?;
+                    return Ok(());
+                }
+                if round.events.iter().any(|ev| {
+                    matches!(ev, EnginePlayerEvent::ScriptEvent(se) if se.name == "ping")
+                }) {
+                    self.next_val += 1.0;
+                    let mut b = NxcbBuilder::new();
+                    b.set_number(ObjectRef::Id(13), PROP_CUSTOM_NUMBER_VALUE, self.next_val);
+                    writer
+                        .apply_command_buffer(&b.finish())
+                        .map_err(|e| format!("{e:?}"))?;
+                }
+                Ok(())
+            }
+        }
+
+        let mut file = EngineFile::new_empty(200.0, 200.0).expect("file");
+        file.register_script_with_id(1, "ping3d.luau", compile_scene3d_test_luau(&luau));
+        let mut player = file.instantiate(0).expect("player");
+        player.set_driver(Some(Box::new(PingPongDriver {
+            mounted: false,
+            next_val: 1.0,
+        })));
+
+        let out = player.step(&EngineStepInput::default()).expect("bounded step");
+        assert!(!out.settled, "ping-pong must cut off at MAX_DRIVER_ROUNDS");
+        assert_eq!(out.rounds_run, MAX_DRIVER_ROUNDS);
+        assert!(
+            out.owes_time && out.advance.owes_time,
+            "deferred events at MAX_DRIVER_ROUNDS must keep owes_time true"
+        );
+        assert_eq!(out.advance.scene3d.scenes_advanced, MAX_DRIVER_ROUNDS);
+
+        let s3_id = Scene3dId(
+            player
+                .scene
+                .tree
+                .payload(player.scene.resolve_ref(ObjectRef::Id(12)).unwrap()),
+        );
+        {
+            let w = player.scene.scene3d.entry(s3_id).unwrap().world.borrow();
+            assert!((w.local_pos[0][0] - (MAX_DRIVER_ROUNDS as f32)).abs() < 1e-4);
+            assert_eq!(w.local_pos[0][1], 0.0, "all settle advances must run at dt=0.0");
+            assert_eq!(w.elapsed_time, 0.0);
+        }
+
+        // Next step delivers the deferred round-MAX_DRIVER_ROUNDS ping, advances stage to
+        // MAX_DRIVER_ROUNDS + 1 (which stops emitting), settles at dt=0.0, and goes idle!
+        let next = player.step_settle().expect("deliver deferred ping");
+        assert!(next.settled);
+        assert!(next.driver_wrote);
+        assert!(!next.owes_time);
+        assert_eq!(next.advance.scene3d.scenes_advanced, 1);
+        {
+            let w = player.scene.scene3d.entry(s3_id).unwrap().world.borrow();
+            assert!(
+                (w.local_pos[0][0] - ((MAX_DRIVER_ROUNDS + 1) as f32)).abs() < 1e-4,
+                "deferred ping must update stage to {} on next step, got {}",
+                MAX_DRIVER_ROUNDS + 1,
+                w.local_pos[0][0]
+            );
+        }
     }
 }
