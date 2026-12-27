@@ -21,6 +21,6 @@ pub(crate) const EVENT_SIDES: &[(&str, Side)] = &[(CLIENT, Side::Client), (SERVE
 
 pub(crate) const WORDS: &[Word] = &[
     word(CLIENT, Place::Signature, "The person's device: an `event client` originates on the device (host externs declare `needs device` or `needs ui`).", CONNECTOR),
-    word(SERVER, Place::Signature, "The server: an `event server` originates on the server, and `send server` / `source server` declare server-side step blocks (plain cloud externs declare `needs cloud`).", CONNECTOR),
+    word(SERVER, Place::Signature, "The server: `event server` originates on the server, and `send server` / `source server` declare server step blocks.", CONNECTOR),
     word(WEB, Place::Signature, "Hosted web: an `event web` starts the Experience when someone opens its hosted web URL.", WEB_SURFACE),
 ];

@@ -129,8 +129,8 @@ pub(crate) const WORDS: &[Word] = &[
         NAVIGATED,
     ),
     word(SHAPE, Place::Top, "Declares a shape: a record whose fields are the `name: type` lines beneath it.", STREAK),
-    word(RESOURCE, Place::Top, "Declares a value a host hands in about the person with its required capabilities: `resource year: Year  needs cloud` or `resource device: Device  needs device`.", HOST),
-    word(SEND, Place::Top, "Declares a call a host performs: `send log(name: string, props?)  needs cloud`; a call hands `props` a shape. A `: Type` after it is its answer, and an indented body under `send server` runs server steps.", HOST),
+    word(RESOURCE, Place::Top, "Declares a value a host hands in with its `needs` capability: `resource year: Year  needs cloud` or `needs device`.", HOST),
+    word(SEND, Place::Top, "Declares a host call: `send log(name: string, props?)  needs cloud`; `: Type` gives its answer, and `send server` takes steps.", HOST),
     word(SOURCE, Place::Top, "Declares what a host answers: `source check(code): Answer  needs cloud`; a read hands `code` a shape. Leave `: Answer` out and each read writes it.", HOST),
     word(FN, Place::Top, "Declares a function: its parameters and type, then `=` and the value it works out.", STREAK),
     word(
