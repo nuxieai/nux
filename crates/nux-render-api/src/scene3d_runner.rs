@@ -677,6 +677,13 @@ pub struct Material3dPrewarmSpec<'a> {
     pub provenance: Option<&'a GpuCanvasShaderProvenance>,
     pub blend_mode: Scene3dBlendMode,
     pub double_sided: bool,
+    /// When `true`, prewarm the 2-vertex-buffer `vs_main_instanced` pipeline
+    /// used by `InstanceBatch3D` draws; when `false`, prewarm `vs_main`.
+    pub instanced: bool,
+    /// When `true`, marks this variant as speculative (dynamic `AlphaBlend`,
+    /// secondary `instanced`, or deferred route) so bounded caches never evict
+    /// active Frame-0 PSOs to admit it.
+    pub speculative: bool,
     /// Target MSAA sample count (`1` or `4`) to prewarm for this material;
     /// clamped cleanly to the ORE device's confirmed `maxSamples`.
     pub sample_count: u32,
@@ -846,10 +853,11 @@ impl Scene3dGpuCache {
     }
 
     /// Enqueues asynchronous background compilation for registered `Material3d`
-    /// shader modules (and their canonical non-instanced PSO) when `ore` supports
-    /// background prewarming (e.g. Apple Metal `ContextMetal`). Returns a
-    /// per-spec admission vector (`true` when admitted or non-retryable, `false`
-    /// when declined by bounded cache capacity so callers may retry later).
+    /// shader modules and their requested non-instanced or instanced PSO
+    /// variants when `ore` supports background prewarming (e.g. Apple Metal
+    /// `ContextMetal`). Returns a per-spec admission vector (`true` when
+    /// admitted or non-retryable, `false` when declined by bounded cache
+    /// capacity so callers may retry later).
     pub fn prewarm_custom_materials(
         &self,
         ore: &OreContextHandle,
@@ -885,6 +893,17 @@ impl Scene3dGpuCache {
             step_mode: VertexStepMode::vertex,
             attributes: v_attrs,
         };
+        let i_attrs: Vec<(u32, u32, VertexFormat)> = instance_vertex_attributes()
+            .into_iter()
+            .map(|a| (a.shaderSlot, a.offset, a.format))
+            .collect();
+        let inst_vb_hint = ShaderPrewarmVertexBufferHint {
+            stride: SCENE3D_INSTANCE_STRIDE,
+            step_mode: VertexStepMode::instance,
+            attributes: i_attrs,
+        };
+        let mut decoded_cache: CompactU64HashMap<u32, Option<GpuCanvasShaderArtifact>> =
+            CompactU64HashMap::new();
         let mut admitted = Vec::with_capacity(specs.len());
         for spec in specs {
             let sample_count = if spec.sample_count >= SCENE3D_MSAA_SAMPLES
@@ -894,17 +913,22 @@ impl Scene3dGpuCache {
             } else {
                 1
             };
-            let Ok(artifact) = decode_hook_artifact(
-                spec.asset_id,
-                spec.artifact_bytes,
-                spec.provenance.cloned(),
-                profile,
-            ) else {
+            if !decoded_cache.contains_key(&spec.asset_id) {
+                let decoded = decode_hook_artifact(
+                    spec.asset_id,
+                    spec.artifact_bytes,
+                    spec.provenance.cloned(),
+                    profile,
+                )
+                .ok();
+                decoded_cache.insert(spec.asset_id, decoded);
+            }
+            let Some(artifact) = decoded_cache.get(&spec.asset_id).and_then(Option::as_ref) else {
                 // Corrupt or unsupported artifacts are not retryable.
                 admitted.push(true);
                 continue;
             };
-            let source_bytes: &[u8] = match &artifact {
+            let source_bytes: &[u8] = match artifact {
                 GpuCanvasShaderArtifact::TrustedAppleMetal(s) => s.source().as_bytes(),
                 GpuCanvasShaderArtifact::WebGpu(s) => s.source.as_bytes(),
                 GpuCanvasShaderArtifact::TrustedVulkanSpirV(s) => s.code(),
@@ -913,19 +937,32 @@ impl Scene3dGpuCache {
                     continue;
                 }
             };
-            let vs_entry = artifact
-                .entries()
-                .iter()
-                .find(|e| {
-                    e.stage == GpuCanvasShaderStage::Vertex && e.logical_entry_point == "vs_main"
-                })
-                .or_else(|| {
-                    artifact
-                        .entries()
-                        .iter()
-                        .find(|e| e.stage == GpuCanvasShaderStage::Vertex)
-                })
-                .map(|e| e.physical_entry_point.clone());
+            let vs_entry = if spec.instanced {
+                let Some(entry) = artifact.entries().iter().find(|e| {
+                    e.stage == GpuCanvasShaderStage::Vertex
+                        && e.logical_entry_point == "vs_main_instanced"
+                }) else {
+                    // Shader has no instanced entry point; nothing to prewarm.
+                    admitted.push(true);
+                    continue;
+                };
+                Some(entry.physical_entry_point.clone())
+            } else {
+                artifact
+                    .entries()
+                    .iter()
+                    .find(|e| {
+                        e.stage == GpuCanvasShaderStage::Vertex
+                            && e.logical_entry_point == "vs_main"
+                    })
+                    .or_else(|| {
+                        artifact
+                            .entries()
+                            .iter()
+                            .find(|e| e.stage == GpuCanvasShaderStage::Vertex)
+                    })
+                    .map(|e| e.physical_entry_point.clone())
+            };
             let fs_entry = artifact
                 .entries()
                 .iter()
@@ -939,12 +976,17 @@ impl Scene3dGpuCache {
                         .find(|e| e.stage == GpuCanvasShaderStage::Fragment)
                 })
                 .map(|e| e.physical_entry_point.clone());
+            let vertex_buffers = if spec.instanced {
+                vec![vb_hint.clone(), inst_vb_hint.clone()]
+            } else {
+                vec![vb_hint.clone()]
+            };
             let pipeline_hint = vs_entry.map(|vertex_entry| {
                 let transparent = spec.blend_mode.is_transparent();
                 ShaderPrewarmPipelineHint {
                     vertex_entry,
                     fragment_entry: fs_entry,
-                    vertex_buffers: vec![vb_hint.clone()],
+                    vertex_buffers,
                     color_targets: vec![ColorTargetState {
                         format: target_format,
                         blendEnabled: transparent,
@@ -954,6 +996,7 @@ impl Scene3dGpuCache {
                     depth_format: TextureFormat::depth32float,
                     sample_count,
                     label: Some("nuxie.scene3d.material".to_owned()),
+                    speculative: spec.speculative,
                 }
             });
             let (ok, still_has_capacity) = {
@@ -963,7 +1006,7 @@ impl Scene3dGpuCache {
                 (ok, cap)
             };
             admitted.push(ok);
-            if !still_has_capacity {
+            if !still_has_capacity || (!ok && spec.speculative) {
                 admitted.resize(specs.len(), false);
                 break;
             }
@@ -4498,7 +4541,7 @@ mod tests {
         struct PrewarmSpyOre {
             base: Context,
             supports: bool,
-            enqueued: Vec<(usize, Option<String>, u32, bool)>,
+            enqueued: Vec<(usize, Option<String>, usize, u32, bool)>,
         }
         impl ContextApi for PrewarmSpyOre {
             fn contextBase(&self) -> &Context {
@@ -4582,6 +4625,7 @@ mod tests {
                 self.enqueued.push((
                     code.len(),
                     hint.map(|h| h.vertex_entry.clone()),
+                    hint.map_or(0, |h| h.vertex_buffers.len()),
                     hint.map_or(0, |h| h.sample_count),
                     hint.is_some_and(|h| h.color_targets[0].blendEnabled),
                 ));
@@ -4590,14 +4634,38 @@ mod tests {
         }
 
         let cache = Scene3dGpuCache::new();
-        let specs = [Material3dPrewarmSpec {
-            asset_id: 7,
-            artifact_bytes: nux_model3d::RAW_SCENE3D_PBR_RSTB,
-            provenance: None,
-            blend_mode: Scene3dBlendMode::AlphaBlend,
-            double_sided: true,
-            sample_count: 4,
-        }];
+        let specs = [
+            Material3dPrewarmSpec {
+                asset_id: 7,
+                artifact_bytes: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                provenance: None,
+                blend_mode: Scene3dBlendMode::AlphaBlend,
+                double_sided: true,
+                instanced: false,
+                speculative: false,
+                sample_count: 4,
+            },
+            Material3dPrewarmSpec {
+                asset_id: 7,
+                artifact_bytes: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                provenance: None,
+                blend_mode: Scene3dBlendMode::AlphaBlend,
+                double_sided: false,
+                instanced: true,
+                speculative: true,
+                sample_count: 4,
+            },
+            Material3dPrewarmSpec {
+                asset_id: 8,
+                artifact_bytes: nux_model3d::RAW_MODEL3D_PBR_RSTB,
+                provenance: None,
+                blend_mode: Scene3dBlendMode::Opaque,
+                double_sided: false,
+                instanced: true,
+                speculative: true,
+                sample_count: 4,
+            },
+        ];
         let spy_off = Rc::new(RefCell::new(PrewarmSpyOre {
             base: nux_ore_metal::new_context_backend_base(Features::default(), None),
             supports: false,
@@ -4605,7 +4673,7 @@ mod tests {
         }));
         let ore_off: OreContextHandle = spy_off.clone();
         let admitted_off = cache.prewarm_custom_materials(&ore_off, &specs);
-        assert_eq!(admitted_off, vec![false]);
+        assert_eq!(admitted_off, vec![false, false, false]);
         assert!(
             spy_off.borrow().enqueued.is_empty(),
             "backends with supportsShaderPrewarm == false must not enqueue prewarm jobs"
@@ -4620,13 +4688,22 @@ mod tests {
         }));
         let ore_on: OreContextHandle = spy_on.clone();
         let admitted_on = cache.prewarm_custom_materials(&ore_on, &specs);
-        assert_eq!(admitted_on, vec![true]);
-        assert_eq!(spy_on.borrow().enqueued.len(), 1);
-        let (code_len, vs_entry, samples, blend_enabled) = &spy_on.borrow().enqueued[0];
-        assert!(*code_len > 0);
-        assert_eq!(vs_entry.as_deref(), Some("vs_main"));
-        assert_eq!(*samples, 4);
-        assert!(*blend_enabled);
+        assert_eq!(admitted_on, vec![true, true, true]);
+        // Spec 0 -> non-instanced (vs_main, 1 VB); Spec 1 -> instanced (vs_main_instanced, 2 VBs);
+        // Spec 2 -> model3d_pbr lacks vs_main_instanced so skipped cleanly (non-retryable).
+        assert_eq!(spy_on.borrow().enqueued.len(), 2);
+        let (code_len0, vs_entry0, vb_count0, samples0, blend0) = &spy_on.borrow().enqueued[0];
+        assert!(*code_len0 > 0);
+        assert_eq!(vs_entry0.as_deref(), Some("vs_main"));
+        assert_eq!(*vb_count0, 1);
+        assert_eq!(*samples0, 4);
+        assert!(*blend0);
+        let (code_len1, vs_entry1, vb_count1, samples1, blend1) = &spy_on.borrow().enqueued[1];
+        assert_eq!(*code_len1, *code_len0);
+        assert_eq!(vs_entry1.as_deref(), Some("vs_main_instanced"));
+        assert_eq!(*vb_count1, 2);
+        assert_eq!(*samples1, 4);
+        assert!(*blend1);
     }
 
     #[test]

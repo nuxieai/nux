@@ -73,6 +73,11 @@ pub struct ShaderPrewarmPipelineHint {
     pub depth_format: TextureFormat,
     pub sample_count: u32,
     pub label: Option<String>,
+    /// `true` for speculative / secondary variants (e.g. dynamic `AlphaBlend`,
+    /// unbound `vs_main_instanced`, deferred routes) that must never evict
+    /// higher-priority active mounted shader libraries or PSOs when the
+    /// bounded prewarm cache is at capacity.
+    pub speculative: bool,
 }
 
 pub const kGpuProfileReportFrames: u32 = 120;
@@ -538,6 +543,12 @@ pub trait ContextApi {
     /// them under cache pressure.
     fn hasShaderPrewarmCapacity(&self) -> bool {
         self.supportsShaderPrewarm()
+    }
+    /// Returns `true` when the backend's bounded background prewarm queue can
+    /// accept additional speculative (non-active) shader/PSO hints without
+    /// evicting higher-priority active entries.
+    fn hasSpeculativeShaderPrewarmCapacity(&self) -> bool {
+        self.hasShaderPrewarmCapacity()
     }
     /// Schedules asynchronous background pre-compilation of raw backend shader
     /// source bytes (and an optional canonical render pipeline hint) when

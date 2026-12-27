@@ -1168,6 +1168,10 @@ pub struct Scene3dWorld {
     pub input_video_tokens: SharedStringMap<u64>,
     pub next_crossfade_snapshot_id: u64,
     pub total_crossfade_snapshot_bytes: usize,
+    /// Monotonic revision bumped whenever entity/batch material bindings or
+    /// material slot liveness/generations change so `prewarm_registered_materials`
+    /// can reuse cached usage bitsets in O(1) without rescanning entities.
+    pub material_binding_revision: u64,
 
     // Shared immutable view of registered models/shaders/images for O(1) lookup from Luau
     pub registry: Rc<RefCell<Scene3dAssetRegistry>>,
@@ -1254,6 +1258,7 @@ impl Scene3dWorld {
             input_video_tokens: SharedStringMap::new(),
             next_crossfade_snapshot_id: 1,
             total_crossfade_snapshot_bytes: 0,
+            material_binding_revision: 0,
             registry,
         }
     }
@@ -1420,6 +1425,7 @@ impl Scene3dWorld {
             self.default_material[i] = None;
             self.slot_materials[i].clear();
             self.named_slot_materials[i].clear();
+            self.material_binding_revision = self.material_binding_revision.wrapping_add(1);
             self.tint[i] = [1.0; 4];
             self.anim_state[i] = None;
             self.deform_fallback_draws[i].clear();
@@ -1473,6 +1479,7 @@ impl Scene3dWorld {
         self.parent[i] = u32::MAX;
         self.slot_materials[i].clear();
         self.named_slot_materials[i].clear();
+        self.material_binding_revision = self.material_binding_revision.wrapping_add(1);
         self.clear_entity_crossfade(i);
         self.anim_state[i] = None;
         self.anim_bounds_dirty[i] = false;
@@ -1792,6 +1799,7 @@ impl Scene3dWorld {
             idx
         };
         self.total_batch_instances += max_count;
+        self.material_binding_revision = self.material_binding_revision.wrapping_add(1);
         self.dirty_render = true;
         Ok(Batch3dHandle {
             slot,
@@ -1816,6 +1824,7 @@ impl Scene3dWorld {
         if was_uploaded && gpu_batch_id != 0 {
             self.evicted_gpu_batch_ids.push(gpu_batch_id);
         }
+        self.material_binding_revision = self.material_binding_revision.wrapping_add(1);
         self.dirty_render = true;
     }
 
@@ -1898,6 +1907,7 @@ impl Scene3dWorld {
             idx
         };
         self.live_material_count += 1;
+        self.material_binding_revision = self.material_binding_revision.wrapping_add(1);
         self.dirty_render = true;
         Ok(Material3dHandle {
             slot,
@@ -1918,6 +1928,7 @@ impl Scene3dWorld {
         m.uses_time = false;
         self.live_material_count = self.live_material_count.saturating_sub(1);
         self.free_materials.push(h.slot);
+        self.material_binding_revision = self.material_binding_revision.wrapping_add(1);
         self.dirty_render = true;
     }
 
@@ -1952,6 +1963,7 @@ impl Scene3dWorld {
             idx
         };
         self.live_material_count += 1;
+        self.material_binding_revision = self.material_binding_revision.wrapping_add(1);
         self.dirty_render = true;
         Ok(Material3dHandle {
             slot,
@@ -3849,6 +3861,111 @@ struct Scene3dEventSlotEntry {
     payload_kind: u8,
 }
 
+#[derive(Default)]
+struct CachedPrewarmBindingMasks {
+    valid: bool,
+    binding_rev: u64,
+    alive_len: usize,
+    batches_len: usize,
+    materials_len: usize,
+    batch_mask: u128,
+    batch_overflow: CompactFastU64HashSet<u64>,
+    entity_mask: u128,
+    entity_overflow: CompactFastU64HashSet<u64>,
+}
+
+impl CachedPrewarmBindingMasks {
+    #[inline]
+    fn contains_batch(&self, slot: usize) -> bool {
+        if let Some(bit) = u32::try_from(slot).ok().and_then(|s| 1u128.checked_shl(s)) {
+            (self.batch_mask & bit) != 0
+        } else {
+            self.batch_overflow.contains(&(slot as u64))
+        }
+    }
+
+    #[inline]
+    fn contains_entity(&self, slot: usize) -> bool {
+        if let Some(bit) = u32::try_from(slot).ok().and_then(|s| 1u128.checked_shl(s)) {
+            (self.entity_mask & bit) != 0
+        } else {
+            self.entity_overflow.contains(&(slot as u64))
+        }
+    }
+
+    fn refresh_if_needed(&mut self, w: &Scene3dWorld) {
+        if self.valid
+            && self.binding_rev == w.material_binding_revision
+            && self.alive_len == w.alive.len()
+            && self.batches_len == w.batches.len()
+            && self.materials_len == w.materials.len()
+        {
+            return;
+        }
+        self.batch_mask = 0;
+        self.batch_overflow.clear();
+        self.entity_mask = 0;
+        self.entity_overflow.clear();
+
+        for b in &w.batches {
+            if !b.alive {
+                continue;
+            }
+            let Some(h) = b.material else {
+                continue;
+            };
+            if !w.material_renderable(h) {
+                continue;
+            }
+            let slot = h.slot as usize;
+            if let Some(bit) = u32::try_from(slot).ok().and_then(|s| 1u128.checked_shl(s)) {
+                self.batch_mask |= bit;
+            } else {
+                self.batch_overflow.insert(slot as u64);
+            }
+        }
+        let has_any_batch_binding = self.batch_mask != 0 || !self.batch_overflow.is_empty();
+        if has_any_batch_binding {
+            let entity_mask = &mut self.entity_mask;
+            let entity_overflow = &mut self.entity_overflow;
+            let mut mark_entity_handle = |h: Material3dHandle| {
+                if !w.material_renderable(h) {
+                    return;
+                }
+                let slot = h.slot as usize;
+                if let Some(bit) = u32::try_from(slot).ok().and_then(|s| 1u128.checked_shl(s)) {
+                    *entity_mask |= bit;
+                } else {
+                    entity_overflow.insert(slot as u64);
+                }
+            };
+            for (i, &alive) in w.alive.iter().enumerate() {
+                if !alive {
+                    continue;
+                }
+                if let Some(&Some(h)) = w.default_material.get(i) {
+                    mark_entity_handle(h);
+                }
+                if let Some(slots) = w.slot_materials.get(i) {
+                    for (_, &h) in slots.iter() {
+                        mark_entity_handle(h);
+                    }
+                }
+                if let Some(named) = w.named_slot_materials.get(i) {
+                    for (_, &(_, h)) in named.iter() {
+                        mark_entity_handle(h);
+                    }
+                }
+            }
+        }
+        self.binding_rev = w.material_binding_revision;
+        self.alive_len = w.alive.len();
+        self.batches_len = w.batches.len();
+        self.materials_len = w.materials.len();
+        self.valid = true;
+    }
+}
+
 pub struct Scene3dEntry {
     pub alive: bool,
     pub node: NodeIdx,
@@ -3884,6 +4001,7 @@ pub struct Scene3dEntry {
     #[cfg(feature = "scripting-luau")]
     vm_state: Option<luau_bindings::Scene3dVmState>,
     pub surface: Scene3dSurfaceState,
+    cached_prewarm_masks: CachedPrewarmBindingMasks,
     pub draw_count: u64,
     pub last_error: Option<ScriptError>,
 }
@@ -3931,11 +4049,14 @@ pub struct Scene3dTable {
     event_slots: Vec<Scene3dEventSlotEntry>,
     free_event_slots: Vec<u32>,
     gpu: Scene3dGpuCache,
-    /// Packed `(u64::from(asset_id) << 12) | (u64::from(blend_mode as u8) << 4) | u64::from(sample_count.min(15))`
-    /// keys admitted to background prewarm on `last_prewarm_ore`, so multiple
-    /// materials sharing one shader with distinct blend modes or budget-selected
-    /// MSAA sample counts each warm their respective PSO once.
+    /// Packed `(u64::from(asset_id) << 12) | (u64::from(instanced) << 8) | (u64::from(blend_mode as u8) << 4) | u64::from(sample_count.min(15))`
+    /// keys admitted to background prewarm (at either Speculative or Active
+    /// priority) on `last_prewarm_ore`.
     prewarmed_materials: CompactFastU64HashSet<u64>,
+    /// Subset of `prewarmed_materials` already admitted/promoted at `Active`
+    /// priority, so speculative variants are promoted on first active use
+    /// without re-compiling or being evicted by subsequent speculative work.
+    prewarmed_active_materials: CompactFastU64HashSet<u64>,
     /// `true` once every registered shader's canonical `(default_blend, device_msaa)`
     /// variant has been admitted on `last_prewarm_ore` (O(1) steady-state skip).
     deferred_prewarm_done: bool,
@@ -4012,6 +4133,7 @@ impl Scene3dTable {
             free_event_slots: Vec::new(),
             gpu: Scene3dGpuCache::new_with_shared_assets(shared_assets),
             prewarmed_materials: CompactFastU64HashSet::new(),
+            prewarmed_active_materials: CompactFastU64HashSet::new(),
             deferred_prewarm_done: false,
             last_prewarm_ore: None,
             step_budget: Rc::new(Cell::new(DEFAULT_SCRIPT_STEP_BUDGET)),
@@ -4920,6 +5042,7 @@ impl Scene3dTable {
             if !e.alive {
                 continue;
             }
+            e.cached_prewarm_masks.valid = false;
             affected = true;
             {
                 let mut w = e.world.borrow_mut();
@@ -4959,6 +5082,8 @@ impl Scene3dTable {
                             rebound.insert(mname, (next_idx, handle));
                         }
                         w.named_slot_materials[idx] = rebound;
+                        w.material_binding_revision =
+                            w.material_binding_revision.wrapping_add(1);
                     }
                     let mut drop_crossfade = false;
                     if let Some(anim) = w.anim_state[idx].as_mut() {
@@ -5129,11 +5254,26 @@ impl Scene3dTable {
         affected
     }
 
+    #[inline]
+    fn pack_prewarm_key(aid: u32, bm: Scene3dBlendMode, instanced: bool, samples: u32) -> u64 {
+        (u64::from(aid) << 12)
+            | (u64::from(instanced) << 8)
+            | (u64::from(bm as u8) << 4)
+            | u64::from(samples.min(15))
+    }
+
     /// Enqueues asynchronous background compilation for registered `Material3d`
-    /// shader assets not yet prewarmed on the active GPU context (mounted scene
-    /// materials first, followed by deferred route materials), eliminating cold
-    /// mid-transition shader compilation stalls on Apple Metal without blocking
-    /// Frame 0. No-op on backends without background shader prewarm.
+    /// shader assets not yet prewarmed on the active GPU context, ordered by:
+    /// 1. Active `(blend_mode, instanced)` variants for live mounted `<scene3d>`
+    ///    materials so Frame-0 draws compile first across background workers.
+    /// 2. Dynamic `AlphaBlend` and instanced (`vs_main_instanced`) readiness
+    ///    variants for live mounted materials so mid-animation
+    ///    `setAlphaMode("blend")` switches and deferred `InstanceBatch3D` draws
+    ///    hit the warm PSO cache with zero synchronous compiles.
+    /// 3. Canonical `(default_blend_mode, instanced=false, device_msaa)`
+    ///    variants for deferred route shaders.
+    ///
+    /// No-op on backends without background shader prewarm.
     pub fn prewarm_registered_materials(&mut self, factory: &mut dyn Factory) {
         let reg = self.registry.borrow();
         if reg.shaders_by_id.is_empty() {
@@ -5155,40 +5295,58 @@ impl Scene3dTable {
             .is_some_and(|w| w.upgrade().is_some() && std::rc::Weak::ptr_eq(w, &identity_ore));
         if !same_ore {
             self.prewarmed_materials.clear();
+            self.prewarmed_active_materials.clear();
             self.deferred_prewarm_done = false;
             self.last_prewarm_ore = Some(identity_ore);
         }
-        if !target_ore.borrow().hasShaderPrewarmCapacity() {
+        let (has_active_capacity, allow_speculative, device_msaa) = {
+            let ctx = target_ore.borrow();
+            let msaa = if ctx.features().maxSamples >= 4 {
+                4u32
+            } else {
+                1u32
+            };
+            (
+                ctx.hasShaderPrewarmCapacity(),
+                ctx.hasSpeculativeShaderPrewarmCapacity(),
+                msaa,
+            )
+        };
+        if !has_active_capacity {
             return;
         }
-        let device_msaa = if target_ore.borrow().features().maxSamples >= 4 {
-            4u32
-        } else {
-            1u32
-        };
-        let pack_prewarm_key = |aid: u32, bm: Scene3dBlendMode, samples: u32| -> u64 {
-            (u64::from(aid) << 12) | (u64::from(bm as u8) << 4) | u64::from(samples.min(15))
-        };
 
-        // 1. Prioritize live mounted `<scene3d>` materials so active Frame-0
-        //    shaders compile first (and in parallel across background workers),
-        //    using each surface's budget-selected `last_sample_count` when known.
-        let mut ordered_specs: Vec<(u32, Scene3dBlendMode, bool, u32)> = Vec::new();
+        /// `(asset_id, blend_mode, double_sided, instanced, speculative, sample_count)`
+        type PrewarmCandidate = (u32, Scene3dBlendMode, bool, bool, bool, u32);
+        let mut ordered_specs: Vec<PrewarmCandidate> = Vec::new();
+        let mut secondary_alpha_specs: Vec<PrewarmCandidate> = Vec::new();
+        let mut secondary_inst_specs: Vec<PrewarmCandidate> = Vec::new();
         let mut seen_keys: CompactFastU64HashSet<u64> = CompactFastU64HashSet::new();
-        for entry in &self.entries {
+
+        // 1. Prioritize exact active `(blend_mode, instanced)` variants for live
+        //    mounted `<scene3d>` materials, while queuing dynamic `AlphaBlend`
+        //    and speculative `vs_main_instanced` variants in strictly lower
+        //    priority tiers so Frame-0 active draws compile first.
+        for entry in &mut self.entries {
             if !entry.alive {
                 continue;
             }
             let Ok(w) = entry.world.try_borrow() else {
                 continue;
             };
+            if w.materials.is_empty() {
+                continue;
+            }
             let target_samples = entry
                 .surface
                 .last_sample_count()
                 .unwrap_or(device_msaa)
                 .min(device_msaa)
                 .max(1);
-            for m in &w.materials {
+
+            entry.cached_prewarm_masks.refresh_if_needed(&w);
+
+            for (slot, m) in w.materials.iter().enumerate() {
                 if !m.alive || m.shader_asset_id == u32::MAX {
                     continue;
                 }
@@ -5202,19 +5360,122 @@ impl Scene3dTable {
                 let double_sided = m
                     .double_sided_override
                     .unwrap_or(m.shader_flags.double_sided);
-                let key = pack_prewarm_key(aid, blend_mode, target_samples);
-                if !self.prewarmed_materials.contains(&key) && seen_keys.insert(key) {
-                    ordered_specs.push((aid, blend_mode, double_sided, target_samples));
+                let in_batch = entry.cached_prewarm_masks.contains_batch(slot);
+                let in_entity = entry.cached_prewarm_masks.contains_entity(slot);
+                let want_instanced_active = in_batch && m.supports_instancing;
+                let want_non_instanced_active = in_entity || !want_instanced_active;
+
+                if want_non_instanced_active {
+                    let key = Self::pack_prewarm_key(aid, blend_mode, false, target_samples);
+                    if !self.prewarmed_active_materials.contains(&key) && seen_keys.insert(key) {
+                        ordered_specs.push((
+                            aid,
+                            blend_mode,
+                            double_sided,
+                            false,
+                            false,
+                            target_samples,
+                        ));
+                    }
+                }
+                if want_instanced_active {
+                    let key = Self::pack_prewarm_key(aid, blend_mode, true, target_samples);
+                    if !self.prewarmed_active_materials.contains(&key) && seen_keys.insert(key) {
+                        ordered_specs.push((
+                            aid,
+                            blend_mode,
+                            double_sided,
+                            true,
+                            false,
+                            target_samples,
+                        ));
+                    }
+                }
+
+                if !allow_speculative {
+                    continue;
+                }
+
+                // Tier 2a: Prewarm `AlphaBlend` for active mounted materials so
+                // dynamic `setAlphaMode("blend")` switches hit the warm cache.
+                if blend_mode != Scene3dBlendMode::AlphaBlend {
+                    if want_non_instanced_active {
+                        let key = Self::pack_prewarm_key(
+                            aid,
+                            Scene3dBlendMode::AlphaBlend,
+                            false,
+                            target_samples,
+                        );
+                        if !self.prewarmed_materials.contains(&key) {
+                            secondary_alpha_specs.push((
+                                aid,
+                                Scene3dBlendMode::AlphaBlend,
+                                double_sided,
+                                false,
+                                true,
+                                target_samples,
+                            ));
+                        }
+                    }
+                    if want_instanced_active {
+                        let key = Self::pack_prewarm_key(
+                            aid,
+                            Scene3dBlendMode::AlphaBlend,
+                            true,
+                            target_samples,
+                        );
+                        if !self.prewarmed_materials.contains(&key) {
+                            secondary_alpha_specs.push((
+                                aid,
+                                Scene3dBlendMode::AlphaBlend,
+                                double_sided,
+                                true,
+                                true,
+                                target_samples,
+                            ));
+                        }
+                    }
+                }
+
+                // Tier 2b: Prewarm `vs_main_instanced` for mounted materials
+                // whose shader supports instancing even if not yet bound to an
+                // `InstanceBatch3D` on Frame 0.
+                if m.supports_instancing && !want_instanced_active {
+                    let key = Self::pack_prewarm_key(aid, blend_mode, true, target_samples);
+                    if !self.prewarmed_materials.contains(&key) {
+                        secondary_inst_specs.push((
+                            aid,
+                            blend_mode,
+                            double_sided,
+                            true,
+                            true,
+                            target_samples,
+                        ));
+                    }
                 }
             }
         }
 
-        // 2. Append canonical `(default_blend_mode, device_msaa)` variants for
-        //    all registered `Material3d` shaders (deduplicated strictly by
-        //    packed variant key, so mounted overrides never hide canonical
-        //    defaults for other routes). Skipped in O(1) once all canonical
-        //    variants have been admitted.
-        let check_deferred = !self.deferred_prewarm_done;
+        // Append Tier 2a (dynamic AlphaBlend) then Tier 2b (secondary instanced),
+        // deduplicating against Tier 1 `seen_keys` so active variants stay first.
+        for candidate in secondary_alpha_specs
+            .into_iter()
+            .chain(secondary_inst_specs)
+        {
+            let (aid, blend_mode, _, instanced, _, target_samples) = candidate;
+            let key = Self::pack_prewarm_key(aid, blend_mode, instanced, target_samples);
+            if !self.prewarmed_materials.contains(&key) && seen_keys.insert(key) {
+                ordered_specs.push(candidate);
+            }
+        }
+
+        // 3. Append canonical `(default_blend_mode, instanced=false, device_msaa)`
+        //    variants for all registered `Material3d` shaders (deduplicated
+        //    strictly by packed variant key, so mounted overrides never hide
+        //    canonical defaults for other routes). Skipped in O(1) once all
+        //    canonical variants have been admitted or while speculative capacity
+        //    is blocked by higher-priority active entries.
+        let check_deferred = allow_speculative && !self.deferred_prewarm_done;
         if check_deferred {
             let mut deferred_ids: Vec<u32> = reg.shaders_by_id.keys().collect();
             deferred_ids.sort_unstable();
@@ -5222,9 +5483,16 @@ impl Scene3dTable {
                 if let Some(sh) = reg.shaders_by_id.get(&aid) {
                     let flags = sh.interface.material_flags;
                     let blend_mode = Scene3dBlendMode::from_alpha_mode(flags.alpha_mode);
-                    let key = pack_prewarm_key(aid, blend_mode, device_msaa);
+                    let key = Self::pack_prewarm_key(aid, blend_mode, false, device_msaa);
                     if !self.prewarmed_materials.contains(&key) && seen_keys.insert(key) {
-                        ordered_specs.push((aid, blend_mode, flags.double_sided, device_msaa));
+                        ordered_specs.push((
+                            aid,
+                            blend_mode,
+                            flags.double_sided,
+                            false,
+                            true,
+                            device_msaa,
+                        ));
                     }
                 }
             }
@@ -5233,26 +5501,35 @@ impl Scene3dTable {
         if !ordered_specs.is_empty() {
             let specs: Vec<Material3dPrewarmSpec<'_>> = ordered_specs
                 .iter()
-                .filter_map(|&(aid, blend_mode, double_sided, sample_count)| {
-                    let sh = reg.shaders_by_id.get(&aid)?;
-                    Some(Material3dPrewarmSpec {
-                        asset_id: aid,
-                        artifact_bytes: &sh.artifact_bytes,
-                        provenance: sh.provenance.as_ref(),
-                        blend_mode,
-                        double_sided,
-                        sample_count,
-                    })
-                })
+                .filter_map(
+                    |&(aid, blend_mode, double_sided, instanced, speculative, sample_count)| {
+                        let sh = reg.shaders_by_id.get(&aid)?;
+                        Some(Material3dPrewarmSpec {
+                            asset_id: aid,
+                            artifact_bytes: &sh.artifact_bytes,
+                            provenance: sh.provenance.as_ref(),
+                            blend_mode,
+                            double_sided,
+                            instanced,
+                            speculative,
+                            sample_count,
+                        })
+                    },
+                )
                 .collect();
             let admitted = self.gpu.prewarm_custom_materials(&target_ore, &specs);
             for (spec, was_admitted) in specs.iter().zip(admitted) {
                 if was_admitted {
-                    self.prewarmed_materials.insert(pack_prewarm_key(
+                    let key = Self::pack_prewarm_key(
                         spec.asset_id,
                         spec.blend_mode,
+                        spec.instanced,
                         spec.sample_count,
-                    ));
+                    );
+                    self.prewarmed_materials.insert(key);
+                    if !spec.speculative {
+                        self.prewarmed_active_materials.insert(key);
+                    }
                 }
             }
         }
@@ -5262,7 +5539,7 @@ impl Scene3dTable {
                 let default_bm =
                     Scene3dBlendMode::from_alpha_mode(sh.interface.material_flags.alpha_mode);
                 self.prewarmed_materials
-                    .contains(&pack_prewarm_key(aid, default_bm, device_msaa))
+                    .contains(&Self::pack_prewarm_key(aid, default_bm, false, device_msaa))
             });
         }
     }
@@ -5317,9 +5594,12 @@ impl Scene3dTable {
             Scene3dBlendMode::AlphaBlend,
             Scene3dBlendMode::Additive,
         ] {
-            for samples in [1u32, 2u32, 4u32] {
-                let key = (u64::from(aid) << 12) | (u64::from(bm as u8) << 4) | u64::from(samples);
-                self.prewarmed_materials.remove(&key);
+            for instanced in [false, true] {
+                for samples in [1u32, 2u32, 4u32] {
+                    let key = Self::pack_prewarm_key(aid, bm, instanced, samples);
+                    self.prewarmed_materials.remove(&key);
+                    self.prewarmed_active_materials.remove(&key);
+                }
             }
         }
         let mut affected = false;
@@ -5328,6 +5608,7 @@ impl Scene3dTable {
             if !e.alive {
                 continue;
             }
+            e.cached_prewarm_masks.valid = false;
             affected = true;
             {
                 let mut w = e.world.borrow_mut();
@@ -5760,6 +6041,7 @@ impl Scene3dTable {
             #[cfg(feature = "scripting-luau")]
             vm_state: None,
             surface: Scene3dSurfaceState::default(),
+            cached_prewarm_masks: CachedPrewarmBindingMasks::default(),
             draw_count: 0,
             last_error: None,
         };
@@ -20540,15 +20822,17 @@ end
             SamplerDesc, ShaderModuleDesc, TextureDesc, TextureViewDesc,
         };
         use nux_render_api::{
-            ColorInt, NullFactory, OreContextHandle, RenderBuffer, RenderBufferFlags,
-            RenderBufferType, RenderImage, RenderPaint, RenderPath, RenderShader, ShaderGeometryKind,
-            ShaderInterface, ShaderReadFlags,
+            ColorInt, GpuCanvasShaderProvenance, NullFactory, OreContextHandle, RenderBuffer,
+            RenderBufferFlags, RenderBufferType, RenderImage, RenderPaint, RenderPath,
+            RenderShader, ShaderGeometryKind, ShaderInterface, ShaderReadFlags,
         };
         use std::ffi::c_void;
 
         struct PrewarmStubOre {
             base: Context,
-            calls: Rc<RefCell<Vec<usize>>>,
+            target: ShaderTarget,
+            /// Recorded `(blend_enabled, instanced)` pairs per admitted prewarm hint.
+            calls: Rc<RefCell<Vec<(bool, bool)>>>,
             admit_limit: Rc<Cell<usize>>,
         }
         impl ContextApi for PrewarmStubOre {
@@ -20622,7 +20906,7 @@ end
                 None
             }
             fn shaderTarget(&self) -> ShaderTarget {
-                ShaderTarget::wgsl
+                self.target
             }
             fn supportsShaderPrewarm(&self) -> bool {
                 true
@@ -20638,7 +20922,8 @@ end
                 }
                 self.admit_limit.set(remaining - 1);
                 let blend_enabled = hint.is_some_and(|h| h.color_targets[0].blendEnabled);
-                self.calls.borrow_mut().push(usize::from(blend_enabled));
+                let instanced = hint.is_some_and(|h| h.vertex_buffers.len() == 2);
+                self.calls.borrow_mut().push((blend_enabled, instanced));
                 true
             }
         }
@@ -20701,11 +20986,57 @@ end
             }
         }
 
+        // Match the active platform's sliced `scene3d_pbr_shader_rstb()` profile so
+        // this test succeeds on default macOS/Linux/Wasm (WGSL), iOS (AppleMetal),
+        // and Android (AndroidVulkan) builds alike.
+        const SCENE3D_PBR_APPLE_METAL_SHA256: [u8; 32] = [
+            0xbb, 0xf4, 0x32, 0x4f, 0xcf, 0xbd, 0x55, 0x19, 0x6c, 0x8b, 0x3a, 0x01, 0x5a, 0x4d,
+            0x44, 0x2a, 0x06, 0x07, 0xb2, 0xc8, 0x83, 0x67, 0xd9, 0x4f, 0x9f, 0x6a, 0x6f, 0xa7,
+            0x20, 0x59, 0xc8, 0xb0,
+        ];
+        const SCENE3D_PBR_ANDROID_VULKAN_SHA256: [u8; 32] = [
+            0x94, 0x32, 0x39, 0x59, 0x39, 0x26, 0x60, 0x76, 0x94, 0x72, 0xb3, 0x52, 0x33, 0xf2,
+            0xc5, 0x02, 0x33, 0xb9, 0x38, 0xcb, 0x15, 0xf9, 0x78, 0x24, 0xf6, 0xcc, 0xdb, 0xf4,
+            0xe6, 0xe8, 0xfe, 0xb9,
+        ];
+        let rstb = scene3d_pbr_shader_rstb();
+        let (target_profile, provenance) = if cfg!(target_os = "ios")
+            && !cfg!(any(
+                feature = "builtin-shaders-all",
+                feature = "builtin-shaders-wgsl",
+                feature = "builtin-shaders-spirv"
+            )) {
+            #[allow(unsafe_code)]
+            let prov = unsafe {
+                GpuCanvasShaderProvenance::for_verified_artifact_digest_unchecked(
+                    rstb.len() as u64,
+                    SCENE3D_PBR_APPLE_METAL_SHA256,
+                )
+            };
+            (ShaderTarget::msl, Some(prov))
+        } else if cfg!(target_os = "android")
+            && !cfg!(any(
+                feature = "builtin-shaders-all",
+                feature = "builtin-shaders-wgsl"
+            ))
+        {
+            #[allow(unsafe_code)]
+            let prov = unsafe {
+                GpuCanvasShaderProvenance::for_verified_artifact_digest_unchecked(
+                    rstb.len() as u64,
+                    SCENE3D_PBR_ANDROID_VULKAN_SHA256,
+                )
+            };
+            (ShaderTarget::spirv, Some(prov))
+        } else {
+            (ShaderTarget::wgsl, None)
+        };
+
         let make_mat_asset = |id: u32, name: &str, alpha_mode: u8| RegisteredShaderAsset {
             asset_id: id,
             name: name.to_owned(),
-            artifact_bytes: std::sync::Arc::from(scene3d_pbr_shader_rstb()),
-            provenance: None,
+            artifact_bytes: std::sync::Arc::from(rstb),
+            provenance: provenance.clone(),
             interface: ShaderInterface {
                 hook_kind: ShaderHookKind::Material3d,
                 geometry: ShaderGeometryKind::Quad,
@@ -20764,6 +21095,7 @@ end
         feats1.maxSamples = 1;
         let ore1: OreContextHandle = Rc::new(RefCell::new(PrewarmStubOre {
             base: nux_ore_metal::new_context_backend_base(feats1, None),
+            target: target_profile,
             calls: Rc::clone(&calls1),
             admit_limit: Rc::clone(&limit1),
         }));
@@ -20771,42 +21103,49 @@ end
             inner: NullFactory,
             ore: Rc::clone(&ore1),
         };
-        let pack_key = |aid: u32, bm: Scene3dBlendMode, samples: u32| {
-            (u64::from(aid) << 12) | (u64::from(bm as u8) << 4) | u64::from(samples.min(15))
+        let pack_key = |aid: u32, bm: Scene3dBlendMode, instanced: bool, samples: u32| {
+            Scene3dTable::pack_prewarm_key(aid, bm, instanced, samples)
         };
-        // First call: only mounted asset 20 fits; deferred asset 10 is declined and NOT marked prewarmed.
+        // First call: only mounted active asset 20 (AlphaBlend, non-instanced) fits;
+        // secondary instanced + deferred asset 10 are declined and NOT marked prewarmed.
         tbl.prewarm_registered_materials(&mut fac1);
         assert_eq!(
             *calls1.borrow(),
-            vec![1],
-            "mounted Material3d asset (blend=1) must enqueue first when capacity admits 1"
+            vec![(true, false)],
+            "mounted active Material3d asset (blend=true, instanced=false) must enqueue first"
         );
         assert!(
             tbl.prewarmed_materials
-                .contains(&pack_key(20, Scene3dBlendMode::AlphaBlend, 1))
+                .contains(&pack_key(20, Scene3dBlendMode::AlphaBlend, false, 1))
         );
         assert!(!tbl.deferred_prewarm_done);
 
-        // Once capacity opens up, the next frame retries and admits deferred asset 10.
+        // Once capacity opens up, the next frame retries and admits secondary instanced
+        // for mounted asset 20 followed by deferred canonical asset 10.
         limit1.set(usize::MAX);
         tbl.prewarm_registered_materials(&mut fac1);
         assert_eq!(
             *calls1.borrow(),
-            vec![1, 0],
-            "declined deferred Material3d asset must be retried on a subsequent frame"
+            vec![(true, false), (true, true), (false, false)],
+            "secondary instanced mounted variant then deferred canonical asset must be admitted"
         );
         assert!(
             tbl.prewarmed_materials
-                .contains(&pack_key(10, Scene3dBlendMode::Opaque, 1))
+                .contains(&pack_key(20, Scene3dBlendMode::AlphaBlend, true, 1))
+        );
+        assert!(
+            tbl.prewarmed_materials
+                .contains(&pack_key(10, Scene3dBlendMode::Opaque, false, 1))
         );
         assert!(tbl.deferred_prewarm_done);
 
         // Second call on same ORE context is a zero-work no-op.
         tbl.prewarm_registered_materials(&mut fac1);
-        assert_eq!(calls1.borrow().len(), 2);
+        assert_eq!(calls1.borrow().len(), 3);
 
         // Creating a second material sharing mounted shader asset 20 with a
-        // different blend mode (Opaque) enqueues that distinct PSO variant.
+        // different blend mode (Opaque) enqueues both its active non-instanced
+        // and secondary instanced Opaque PSO variants (AlphaBlend already warm).
         {
             let mut w = tbl.entry(sid).unwrap().world.borrow_mut();
             w.materials.push(MaterialInstanceEntry {
@@ -20831,12 +21170,22 @@ end
         tbl.prewarm_registered_materials(&mut fac1);
         assert_eq!(
             *calls1.borrow(),
-            vec![1, 0, 0],
-            "distinct blend mode sharing shader asset 20 must enqueue its own PSO hint"
+            vec![
+                (true, false),
+                (true, true),
+                (false, false),
+                (false, false),
+                (false, true),
+            ],
+            "distinct blend mode sharing shader asset 20 must enqueue active + instanced PSO hints"
         );
         assert!(
             tbl.prewarmed_materials
-                .contains(&pack_key(20, Scene3dBlendMode::Opaque, 1))
+                .contains(&pack_key(20, Scene3dBlendMode::Opaque, false, 1))
+        );
+        assert!(
+            tbl.prewarmed_materials
+                .contains(&pack_key(20, Scene3dBlendMode::Opaque, true, 1))
         );
 
         // Updating asset 10 invalidates ONLY asset 10 and re-warms it on next call.
@@ -20848,19 +21197,20 @@ end
         assert!(!tbl.deferred_prewarm_done);
         assert!(
             !tbl.prewarmed_materials
-                .contains(&pack_key(10, Scene3dBlendMode::Opaque, 1))
+                .contains(&pack_key(10, Scene3dBlendMode::Opaque, false, 1))
         );
         assert!(
             tbl.prewarmed_materials
-                .contains(&pack_key(20, Scene3dBlendMode::AlphaBlend, 1))
+                .contains(&pack_key(20, Scene3dBlendMode::AlphaBlend, false, 1))
         );
         tbl.prewarm_registered_materials(&mut fac1);
-        assert_eq!(*calls1.borrow(), vec![1, 0, 0, 0]);
+        assert_eq!(calls1.borrow().len(), 6);
+        assert_eq!(*calls1.borrow().last().unwrap(), (false, false));
         assert!(tbl.deferred_prewarm_done);
 
         // Mounting an opaque asset (30) with an AlphaBlend override must enqueue
-        // the mounted AlphaBlend variant first AND still warm its canonical
-        // Opaque deferred variant, reaching `deferred_prewarm_done == true`.
+        // the mounted AlphaBlend (non-instanced, then instanced) variants first
+        // AND still warm its canonical Opaque deferred variant.
         tbl.sync_shader_asset(make_mat_asset(
             30,
             "overridden_c.wgsl",
@@ -20887,26 +21237,36 @@ end
                 supports_instancing: true,
             });
         }
+        let before_30 = calls1.borrow().len();
         tbl.prewarm_registered_materials(&mut fac1);
-        assert_eq!(*calls1.borrow(), vec![1, 0, 0, 0, 1, 0]);
-        assert!(
-            tbl.prewarmed_materials
-                .contains(&pack_key(30, Scene3dBlendMode::AlphaBlend, 1))
+        assert_eq!(
+            &calls1.borrow()[before_30..],
+            &[(true, false), (true, true), (false, false)]
         );
         assert!(
             tbl.prewarmed_materials
-                .contains(&pack_key(30, Scene3dBlendMode::Opaque, 1))
+                .contains(&pack_key(30, Scene3dBlendMode::AlphaBlend, false, 1))
+        );
+        assert!(
+            tbl.prewarmed_materials
+                .contains(&pack_key(30, Scene3dBlendMode::AlphaBlend, true, 1))
+        );
+        assert!(
+            tbl.prewarmed_materials
+                .contains(&pack_key(30, Scene3dBlendMode::Opaque, false, 1))
         );
         assert!(tbl.deferred_prewarm_done);
 
         // Switching to a new 4x-MSAA-capable ORE context resets memoization and
-        // warms mounted variants first, then deferred canonical 4x variants.
+        // warms mounted active variants (Tier 1), then mounted secondary instanced
+        // variants (Tier 2), then deferred canonical 4x variants (Tier 3).
         let calls2 = Rc::new(RefCell::new(Vec::new()));
         let limit2 = Rc::new(Cell::new(usize::MAX));
         let mut feats4 = Features::default();
         feats4.maxSamples = 4;
         let ore2: OreContextHandle = Rc::new(RefCell::new(PrewarmStubOre {
             base: nux_ore_metal::new_context_backend_base(feats4, None),
+            target: target_profile,
             calls: Rc::clone(&calls2),
             admit_limit: Rc::clone(&limit2),
         }));
@@ -20915,9 +21275,22 @@ end
             ore: Rc::clone(&ore2),
         };
         tbl.prewarm_registered_materials(&mut fac2);
-        // Mounted: (20, Blend, 4), (20, Opaque, 4), (30, Blend, 4);
-        // Deferred canonical: (10, Opaque, 4), (30, Opaque, 4).
-        assert_eq!(*calls2.borrow(), vec![1, 0, 1, 0, 0]);
+        // Tier 1 (mounted active): (20, Blend, false), (20, Opaque, false), (30, Blend, false)
+        // Tier 2 (secondary instanced): (20, Blend, true), (20, Opaque, true), (30, Blend, true)
+        // Tier 3 (deferred canonical): (10, Opaque, false), (30, Opaque, false)
+        assert_eq!(
+            *calls2.borrow(),
+            vec![
+                (true, false),
+                (false, false),
+                (true, false),
+                (true, true),
+                (false, true),
+                (true, true),
+                (false, false),
+                (false, false),
+            ]
+        );
         assert!(tbl.deferred_prewarm_done);
 
         // Ephemeral wrapper returning a stable `inlineReplayContext()` must NOT
@@ -21004,6 +21377,9 @@ end
             fn hasShaderPrewarmCapacity(&self) -> bool {
                 self.inner.borrow().hasShaderPrewarmCapacity()
             }
+            fn hasSpeculativeShaderPrewarmCapacity(&self) -> bool {
+                self.inner.borrow().hasSpeculativeShaderPrewarmCapacity()
+            }
             fn prewarmShaderSource(
                 &mut self,
                 code: &[u8],
@@ -21081,8 +21457,777 @@ end
         tbl.prewarm_registered_materials(&mut fac_ephemeral);
         assert_eq!(
             calls2.borrow().len(),
-            5,
+            8,
             "ephemeral wrapper over the same underlying ORE context must not re-prewarm"
+        );
+    }
+
+    #[test]
+    fn prewarm_registered_materials_warms_instanced_batches_and_dynamic_alpha_blend_priority() {
+        use nux_ore_metal::context::{
+            Context, ContextApi, FrameDescriptor, ShaderPrewarmPipelineHint, ShaderTarget,
+        };
+        use nux_ore_metal::gpu_resource::AnyResourceHandle;
+        use nux_ore_metal::render_pass::RenderPassApi;
+        use nux_ore_metal::types::{
+            BindGroupDesc, BindGroupLayoutDesc, BlendFactor, BufferDesc, Features, PipelineDesc,
+            RenderPassDesc, SamplerDesc, ShaderModuleDesc, TextureDesc, TextureViewDesc,
+        };
+        use nux_render_api::{
+            ColorInt, GpuCanvasShaderProvenance, NullFactory, OreContextHandle, RenderBuffer,
+            RenderBufferFlags, RenderBufferType, RenderImage, RenderPaint, RenderPath,
+            RenderShader, ShaderGeometryKind, ShaderInterface, ShaderReadFlags,
+        };
+        use std::ffi::c_void;
+
+        struct RecordingOre {
+            base: Context,
+            target: ShaderTarget,
+            /// `(blend_mode_tag, vertex_entry, vb_count, speculative)`
+            enqueued: Rc<RefCell<Vec<(&'static str, String, usize, bool)>>>,
+        }
+        impl ContextApi for RecordingOre {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn features(&self) -> Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, m: &str) {
+                self.base.setLastError(m);
+            }
+            fn makeBuffer(&mut self, _: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTexture(&mut self, _: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTextureViewImpl(&mut self, _: &TextureViewDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeShaderModule(&mut self, _: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                _: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makePipeline(
+                &mut self,
+                _: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroup(&mut self, _: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                None
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            #[allow(unsafe_code)]
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                None
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                self.target
+            }
+            fn supportsShaderPrewarm(&self) -> bool {
+                true
+            }
+            fn prewarmShaderSource(
+                &mut self,
+                _code: &[u8],
+                hint: Option<&ShaderPrewarmPipelineHint>,
+            ) -> bool {
+                let h = hint.expect("scene3d material prewarm provides pipeline hint");
+                let ct = h.color_targets[0];
+                let bm = if !ct.blendEnabled {
+                    "opaque"
+                } else if ct.blend.dstColor == BlendFactor::one {
+                    "additive"
+                } else {
+                    "blend"
+                };
+                let ep_kind = if h.vertex_entry.starts_with("vs_main_instanced") {
+                    "vs_main_instanced"
+                } else {
+                    "vs_main"
+                };
+                self.enqueued.borrow_mut().push((
+                    bm,
+                    ep_kind.to_owned(),
+                    h.vertex_buffers.len(),
+                    h.speculative,
+                ));
+                true
+            }
+        }
+        struct OreFactory {
+            inner: NullFactory,
+            ore: OreContextHandle,
+        }
+        impl Factory for OreFactory {
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                Some(Rc::clone(&self.ore))
+            }
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, c, st)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, c, st)
+            }
+            fn make_render_path(
+                &mut self,
+                p: nux_render_api::RawPath,
+                fr: nux_render_api::FillRule,
+            ) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(p, fr)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                b: &[u8],
+            ) -> Result<Box<dyn RenderImage>, nux_render_api::ImageDecodeError> {
+                self.inner.decode_image(b)
+            }
+        }
+
+        // Match the active platform's sliced `scene3d_pbr_shader_rstb()` profile so
+        // this test succeeds on default macOS/Linux/Wasm (WGSL), iOS (AppleMetal),
+        // and Android (AndroidVulkan) builds alike.
+        const SCENE3D_PBR_APPLE_METAL_SHA256: [u8; 32] = [
+            0xbb, 0xf4, 0x32, 0x4f, 0xcf, 0xbd, 0x55, 0x19, 0x6c, 0x8b, 0x3a, 0x01, 0x5a, 0x4d,
+            0x44, 0x2a, 0x06, 0x07, 0xb2, 0xc8, 0x83, 0x67, 0xd9, 0x4f, 0x9f, 0x6a, 0x6f, 0xa7,
+            0x20, 0x59, 0xc8, 0xb0,
+        ];
+        const SCENE3D_PBR_ANDROID_VULKAN_SHA256: [u8; 32] = [
+            0x94, 0x32, 0x39, 0x59, 0x39, 0x26, 0x60, 0x76, 0x94, 0x72, 0xb3, 0x52, 0x33, 0xf2,
+            0xc5, 0x02, 0x33, 0xb9, 0x38, 0xcb, 0x15, 0xf9, 0x78, 0x24, 0xf6, 0xcc, 0xdb, 0xf4,
+            0xe6, 0xe8, 0xfe, 0xb9,
+        ];
+        let rstb = scene3d_pbr_shader_rstb();
+        let (target_profile, provenance) = if cfg!(target_os = "ios")
+            && !cfg!(any(
+                feature = "builtin-shaders-all",
+                feature = "builtin-shaders-wgsl",
+                feature = "builtin-shaders-spirv"
+            )) {
+            #[allow(unsafe_code)]
+            let prov = unsafe {
+                GpuCanvasShaderProvenance::for_verified_artifact_digest_unchecked(
+                    rstb.len() as u64,
+                    SCENE3D_PBR_APPLE_METAL_SHA256,
+                )
+            };
+            (ShaderTarget::msl, Some(prov))
+        } else if cfg!(target_os = "android")
+            && !cfg!(any(
+                feature = "builtin-shaders-all",
+                feature = "builtin-shaders-wgsl"
+            ))
+        {
+            #[allow(unsafe_code)]
+            let prov = unsafe {
+                GpuCanvasShaderProvenance::for_verified_artifact_digest_unchecked(
+                    rstb.len() as u64,
+                    SCENE3D_PBR_ANDROID_VULKAN_SHA256,
+                )
+            };
+            (ShaderTarget::spirv, Some(prov))
+        } else {
+            (ShaderTarget::wgsl, None)
+        };
+
+        let make_mat_asset = |id: u32, name: &str, alpha_mode: u8| RegisteredShaderAsset {
+            asset_id: id,
+            name: name.to_owned(),
+            artifact_bytes: std::sync::Arc::from(rstb),
+            provenance: provenance.clone(),
+            interface: ShaderInterface {
+                hook_kind: ShaderHookKind::Material3d,
+                geometry: ShaderGeometryKind::Quad,
+                reads: ShaderReadFlags::default(),
+                ubo_size: 0,
+                fields: Vec::new(),
+                textures: Vec::new(),
+                passes: Vec::new(),
+                material_flags: Material3dFlags {
+                    alpha_mode,
+                    ..Material3dFlags::default()
+                },
+            },
+        };
+
+        let mut tbl = Scene3dTable::new();
+        tbl.sync_shader_asset(make_mat_asset(
+            1,
+            "moon.wgsl",
+            Material3dFlags::ALPHA_OPAQUE,
+        ));
+        tbl.sync_shader_asset(make_mat_asset(
+            2,
+            "crown.wgsl",
+            Material3dFlags::ALPHA_OPAQUE,
+        ));
+        tbl.sync_shader_asset(make_mat_asset(
+            3,
+            "haze.wgsl",
+            Material3dFlags::ALPHA_ADD,
+        ));
+
+        let sid = tbl.alloc_scene3d(NodeIdx(1), None);
+        {
+            let mut w = tbl.entry(sid).unwrap().world.borrow_mut();
+            // Slot 0: entity-bound opaque material (like `movingMoon`).
+            w.materials.push(MaterialInstanceEntry {
+                generation: 1,
+                alive: true,
+                shader_asset_id: 1,
+                shader_ref: ScriptAssetRef::Id(1),
+                uniform_values: SharedStringMap::new(),
+                ubo_bytes: Vec::new(),
+                alpha_mode_override: None,
+                double_sided_override: None,
+                image_bindings: SharedU64Map::new(),
+                video_bindings: SharedU64Map::new(),
+                shader_flags: Material3dFlags {
+                    alpha_mode: Material3dFlags::ALPHA_OPAQUE,
+                    ..Material3dFlags::default()
+                },
+                uses_time: false,
+                supports_instancing: true,
+            });
+            let moon_handle = Material3dHandle {
+                slot: 0,
+                generation: 1,
+            };
+            w.alive.push(true);
+            w.default_material.push(Some(moon_handle));
+            w.slot_materials.push(SharedU64Map::new());
+            w.named_slot_materials.push(SharedStringMap::new());
+
+            // Slot 1: batch-bound opaque material initially hidden / 0 instances (like `crown`).
+            w.materials.push(MaterialInstanceEntry {
+                generation: 1,
+                alive: true,
+                shader_asset_id: 2,
+                shader_ref: ScriptAssetRef::Id(2),
+                uniform_values: SharedStringMap::new(),
+                ubo_bytes: Vec::new(),
+                alpha_mode_override: None,
+                double_sided_override: None,
+                image_bindings: SharedU64Map::new(),
+                video_bindings: SharedU64Map::new(),
+                shader_flags: Material3dFlags {
+                    alpha_mode: Material3dFlags::ALPHA_OPAQUE,
+                    ..Material3dFlags::default()
+                },
+                uses_time: false,
+                supports_instancing: true,
+            });
+            w.batches.push(InstanceBatchEntry {
+                generation: 1,
+                alive: true,
+                visible: false,
+                cast_shadow: false,
+                source: EntityGeometrySource::Empty,
+                material: Some(Material3dHandle {
+                    slot: 1,
+                    generation: 1,
+                }),
+                max_count: 8,
+                active_count: 0,
+                data: Vec::new(),
+                dirty: false,
+                gpu_batch_id: 1,
+                gpu_uploaded: false,
+                revision: 1,
+            });
+
+            // Slot 2: batch-bound additive material (like `hazeLights`).
+            w.materials.push(MaterialInstanceEntry {
+                generation: 1,
+                alive: true,
+                shader_asset_id: 3,
+                shader_ref: ScriptAssetRef::Id(3),
+                uniform_values: SharedStringMap::new(),
+                ubo_bytes: Vec::new(),
+                alpha_mode_override: None,
+                double_sided_override: None,
+                image_bindings: SharedU64Map::new(),
+                video_bindings: SharedU64Map::new(),
+                shader_flags: Material3dFlags {
+                    alpha_mode: Material3dFlags::ALPHA_ADD,
+                    ..Material3dFlags::default()
+                },
+                uses_time: false,
+                supports_instancing: true,
+            });
+            w.batches.push(InstanceBatchEntry {
+                generation: 1,
+                alive: true,
+                visible: true,
+                cast_shadow: false,
+                source: EntityGeometrySource::Empty,
+                material: Some(Material3dHandle {
+                    slot: 2,
+                    generation: 1,
+                }),
+                max_count: 16,
+                active_count: 16,
+                data: Vec::new(),
+                dirty: false,
+                gpu_batch_id: 2,
+                gpu_uploaded: false,
+                revision: 1,
+            });
+        }
+
+        let enqueued = Rc::new(RefCell::new(Vec::new()));
+        let mut feats = Features::default();
+        feats.maxSamples = 4;
+        let ore: OreContextHandle = Rc::new(RefCell::new(RecordingOre {
+            base: nux_ore_metal::new_context_backend_base(feats, None),
+            target: target_profile,
+            enqueued: Rc::clone(&enqueued),
+        }));
+        let mut fac = OreFactory {
+            inner: NullFactory,
+            ore,
+        };
+        tbl.prewarm_registered_materials(&mut fac);
+
+        let recorded = enqueued.borrow();
+        let summary: Vec<(&str, &str, usize, bool)> = recorded
+            .iter()
+            .map(|(bm, ep, vbs, spec)| (*bm, ep.as_str(), *vbs, *spec))
+            .collect();
+        // Tier 1 (Frame-0 exact active, speculative=false):
+        //   moon: (opaque, vs_main, 1), crown: (opaque, vs_main_instanced, 2),
+        //   haze: (additive, vs_main_instanced, 2)
+        // Tier 2a (dynamic AlphaBlend for active usages, speculative=true):
+        //   moon: (blend, vs_main, 1), crown: (blend, vs_main_instanced, 2),
+        //   haze: (blend, vs_main_instanced, 2)
+        // Tier 2b (secondary instanced for entity-only moon, speculative=true):
+        //   moon: (opaque, vs_main_instanced, 2)
+        // Tier 3 (deferred canonical non-instanced defaults for batch-only crown & haze, speculative=true):
+        //   crown: (opaque, vs_main, 1), haze: (additive, vs_main, 1)
+        assert_eq!(
+            summary,
+            vec![
+                ("opaque", "vs_main", 1, false),
+                ("opaque", "vs_main_instanced", 2, false),
+                ("additive", "vs_main_instanced", 2, false),
+                ("blend", "vs_main", 1, true),
+                ("blend", "vs_main_instanced", 2, true),
+                ("blend", "vs_main_instanced", 2, true),
+                ("opaque", "vs_main_instanced", 2, true),
+                ("opaque", "vs_main", 1, true),
+                ("additive", "vs_main", 1, true),
+            ]
+        );
+        // Steady-state warm frame reuses cached O(1) binding masks with zero new enqueues.
+        let count_after_warm = recorded.len();
+        drop(recorded);
+        assert!(tbl.entry(sid).unwrap().cached_prewarm_masks.valid);
+        assert!(tbl.entry(sid).unwrap().cached_prewarm_masks.contains_batch(1));
+        assert!(tbl.entry(sid).unwrap().cached_prewarm_masks.contains_batch(2));
+        assert!(tbl.entry(sid).unwrap().cached_prewarm_masks.contains_entity(0));
+        tbl.prewarm_registered_materials(&mut fac);
+        assert_eq!(enqueued.borrow().len(), count_after_warm);
+
+        // Destroying batch 1 bumps `material_binding_revision` and updates cached masks on next pass.
+        tbl.entry(sid)
+            .unwrap()
+            .world
+            .borrow_mut()
+            .destroy_batch(Batch3dHandle {
+                slot: 0,
+                generation: 1,
+            });
+        tbl.prewarm_registered_materials(&mut fac);
+        assert!(!tbl.entry(sid).unwrap().cached_prewarm_masks.contains_batch(1));
+        assert!(tbl.entry(sid).unwrap().cached_prewarm_masks.contains_batch(2));
+
+        // Switching moon (slot 0) from Opaque -> AlphaBlend promotes its
+        // previously speculative `(blend, vs_main, 1)` entry to Active
+        // (`speculative == false`) on the first active frame, then stops.
+        let before_promote = enqueued.borrow().len();
+        tbl.entry(sid).unwrap().world.borrow_mut().materials[0].alpha_mode_override =
+            Some(Material3dFlags::ALPHA_BLEND);
+        tbl.prewarm_registered_materials(&mut fac);
+        {
+            let recorded = enqueued.borrow();
+            let promoted: Vec<(&str, &str, usize, bool)> = recorded[before_promote..]
+                .iter()
+                .map(|(bm, ep, vbs, spec)| (*bm, ep.as_str(), *vbs, *spec))
+                .collect();
+            assert!(
+                promoted.contains(&("blend", "vs_main", 1, false)),
+                "previously speculative AlphaBlend variant must be promoted to Active on setAlphaMode(\"blend\")"
+            );
+        }
+        let after_promote = enqueued.borrow().len();
+        tbl.prewarm_registered_materials(&mut fac);
+        assert_eq!(
+            enqueued.borrow().len(),
+            after_promote,
+            "promoted Active variant must not re-enqueue on subsequent frames"
+        );
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn mid_animation_set_alpha_mode_blend_hits_warm_metal_pso_cache_with_zero_sync_compiles() {
+        use nux_ore_metal::metal::context::ContextMetal;
+        use nux_render_api::{
+            ColorInt, CustomMaterialPrepareSpec, CustomMaterialVariantSpec,
+            GpuCanvasShaderProvenance, NullFactory, OreContextHandle, RenderBuffer,
+            RenderBufferFlags, RenderBufferType, RenderImage, RenderPaint, RenderPath,
+            RenderShader, ShaderGeometryKind, ShaderInterface, ShaderReadFlags,
+        };
+
+        let Some(metal_ctx) = ContextMetal::make_system_default() else {
+            return;
+        };
+        let metal_rc: Rc<RefCell<ContextMetal>> = Rc::new(RefCell::new(*metal_ctx));
+        let ore_handle: OreContextHandle = metal_rc.clone();
+
+        struct LiveMetalFactory {
+            inner: NullFactory,
+            ore: OreContextHandle,
+        }
+        impl Factory for LiveMetalFactory {
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                Some(Rc::clone(&self.ore))
+            }
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, c, st)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, c, st)
+            }
+            fn make_render_path(
+                &mut self,
+                p: nux_render_api::RawPath,
+                fr: nux_render_api::FillRule,
+            ) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(p, fr)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                b: &[u8],
+            ) -> Result<Box<dyn RenderImage>, nux_render_api::ImageDecodeError> {
+                self.inner.decode_image(b)
+            }
+        }
+
+        let rstb = scene3d_pbr_shader_rstb();
+        // Match the repository-embedded `scene3d_pbr.rstb` canonical SHA-256 digest
+        // (`All` slice on macOS, `AppleMetal` slice on iOS) so `ContextMetal`
+        // executes the genuine Apple Metal MSL path end-to-end.
+        const SCENE3D_PBR_ALL_SHA256: [u8; 32] = [
+            0x6a, 0xb0, 0x50, 0x34, 0xfd, 0xf0, 0x30, 0x07, 0xd9, 0xc9, 0x24, 0x49, 0xa9, 0xaf,
+            0x2d, 0xa4, 0x1a, 0x71, 0x86, 0xca, 0x8a, 0xba, 0x22, 0xd3, 0xce, 0xdb, 0xcd, 0x95,
+            0x4b, 0x13, 0x8c, 0x74,
+        ];
+        const SCENE3D_PBR_APPLE_METAL_SHA256: [u8; 32] = [
+            0xbb, 0xf4, 0x32, 0x4f, 0xcf, 0xbd, 0x55, 0x19, 0x6c, 0x8b, 0x3a, 0x01, 0x5a, 0x4d,
+            0x44, 0x2a, 0x06, 0x07, 0xb2, 0xc8, 0x83, 0x67, 0xd9, 0x4f, 0x9f, 0x6a, 0x6f, 0xa7,
+            0x20, 0x59, 0xc8, 0xb0,
+        ];
+        #[allow(unsafe_code)]
+        let provenance = unsafe {
+            let digest = if cfg!(target_os = "ios")
+                && !cfg!(any(
+                    feature = "builtin-shaders-all",
+                    feature = "builtin-shaders-wgsl",
+                    feature = "builtin-shaders-spirv"
+                )) {
+                SCENE3D_PBR_APPLE_METAL_SHA256
+            } else {
+                SCENE3D_PBR_ALL_SHA256
+            };
+            GpuCanvasShaderProvenance::for_verified_artifact_digest_unchecked(
+                rstb.len() as u64,
+                digest,
+            )
+        };
+
+        let mut tbl = Scene3dTable::new();
+        tbl.sync_shader_asset(RegisteredShaderAsset {
+            asset_id: 42,
+            name: "moving_moon.wgsl".to_owned(),
+            artifact_bytes: std::sync::Arc::from(rstb),
+            provenance: Some(provenance.clone()),
+            interface: ShaderInterface {
+                hook_kind: ShaderHookKind::Material3d,
+                geometry: ShaderGeometryKind::Quad,
+                reads: ShaderReadFlags::default(),
+                ubo_size: 0,
+                fields: Vec::new(),
+                textures: Vec::new(),
+                passes: Vec::new(),
+                material_flags: Material3dFlags {
+                    alpha_mode: Material3dFlags::ALPHA_OPAQUE,
+                    ..Material3dFlags::default()
+                },
+            },
+        });
+
+        let sid = tbl.alloc_scene3d(NodeIdx(1), None);
+        {
+            let mut w = tbl.entry(sid).unwrap().world.borrow_mut();
+            // Slot 0: entity-bound `movingMoon` starting Opaque.
+            w.materials.push(MaterialInstanceEntry {
+                generation: 1,
+                alive: true,
+                shader_asset_id: 42,
+                shader_ref: ScriptAssetRef::Id(42),
+                uniform_values: SharedStringMap::new(),
+                ubo_bytes: Vec::new(),
+                alpha_mode_override: None,
+                double_sided_override: None,
+                image_bindings: SharedU64Map::new(),
+                video_bindings: SharedU64Map::new(),
+                shader_flags: Material3dFlags {
+                    alpha_mode: Material3dFlags::ALPHA_OPAQUE,
+                    ..Material3dFlags::default()
+                },
+                uses_time: false,
+                supports_instancing: true,
+            });
+            w.alive.push(true);
+            w.default_material.push(Some(Material3dHandle {
+                slot: 0,
+                generation: 1,
+            }));
+            w.slot_materials.push(SharedU64Map::new());
+            w.named_slot_materials.push(SharedStringMap::new());
+
+            // Slot 1: batch-bound instanced material starting Opaque with 0 active instances.
+            w.materials.push(MaterialInstanceEntry {
+                generation: 1,
+                alive: true,
+                shader_asset_id: 42,
+                shader_ref: ScriptAssetRef::Id(42),
+                uniform_values: SharedStringMap::new(),
+                ubo_bytes: Vec::new(),
+                alpha_mode_override: None,
+                double_sided_override: None,
+                image_bindings: SharedU64Map::new(),
+                video_bindings: SharedU64Map::new(),
+                shader_flags: Material3dFlags {
+                    alpha_mode: Material3dFlags::ALPHA_OPAQUE,
+                    ..Material3dFlags::default()
+                },
+                uses_time: false,
+                supports_instancing: true,
+            });
+            w.batches.push(InstanceBatchEntry {
+                generation: 1,
+                alive: true,
+                visible: false,
+                cast_shadow: false,
+                source: EntityGeometrySource::Empty,
+                material: Some(Material3dHandle {
+                    slot: 1,
+                    generation: 1,
+                }),
+                max_count: 16,
+                active_count: 0,
+                data: Vec::new(),
+                dirty: false,
+                gpu_batch_id: 1,
+                gpu_uploaded: false,
+                revision: 1,
+            });
+        }
+
+        let mut fac = LiveMetalFactory {
+            inner: NullFactory,
+            ore: Rc::clone(&ore_handle),
+        };
+        let target_samples = if metal_rc.borrow().features().maxSamples >= 4 {
+            4u32
+        } else {
+            1u32
+        };
+
+        // 1. Startup off-thread prewarm runs before Frame 0.
+        tbl.prewarm_registered_materials(&mut fac);
+        metal_rc.borrow().wait_for_shader_prewarm_idle();
+        let compiles_after_prewarm = metal_rc.borrow().pso_compile_count();
+        assert_eq!(
+            compiles_after_prewarm, 4,
+            "background prewarm must compile exactly 4 PSOs: (Opaque, AlphaBlend) x (non-instanced, instanced)"
+        );
+
+        // 2. Frame-0 render compiles 0 synchronous PSOs (both non-instanced + instanced hit warm cache).
+        let frame0_invalidated = tbl.gpu.prepare_custom_materials_for_samples(
+            &mut fac,
+            &[CustomMaterialPrepareSpec {
+                asset_id: 42,
+                artifact_bytes: rstb,
+                provenance: Some(&provenance),
+                required_variants: vec![
+                    CustomMaterialVariantSpec {
+                        blend_mode: Scene3dBlendMode::Opaque,
+                        double_sided: false,
+                        mirrored: false,
+                        instanced: false,
+                    },
+                    CustomMaterialVariantSpec {
+                        blend_mode: Scene3dBlendMode::Opaque,
+                        double_sided: false,
+                        mirrored: false,
+                        instanced: true,
+                    },
+                ],
+            }],
+            target_samples,
+        );
+        assert!(!frame0_invalidated);
+        assert_eq!(
+            metal_rc.borrow().pso_compile_count(),
+            compiles_after_prewarm,
+            "Frame-0 Opaque non-instanced + instanced draws must incur 0 sync Metal PSO compiles"
+        );
+
+        // 3. Mid-animation `setAlphaMode("blend")` on BOTH entity (`movingMoon`)
+        //    and instanced batch (`crown`/`splatter`), including double-sided and
+        //    mirrored winding permutations, must incur 0 synchronous Metal PSO compiles!
+        {
+            let mut w = tbl.entry(sid).unwrap().world.borrow_mut();
+            w.materials[0].alpha_mode_override = Some(Material3dFlags::ALPHA_BLEND);
+            w.materials[1].alpha_mode_override = Some(Material3dFlags::ALPHA_BLEND);
+        }
+        tbl.prewarm_registered_materials(&mut fac);
+        let mid_anim_invalidated = tbl.gpu.prepare_custom_materials_for_samples(
+            &mut fac,
+            &[CustomMaterialPrepareSpec {
+                asset_id: 42,
+                artifact_bytes: rstb,
+                provenance: Some(&provenance),
+                required_variants: vec![
+                    CustomMaterialVariantSpec {
+                        blend_mode: Scene3dBlendMode::AlphaBlend,
+                        double_sided: false,
+                        mirrored: false,
+                        instanced: false,
+                    },
+                    CustomMaterialVariantSpec {
+                        blend_mode: Scene3dBlendMode::AlphaBlend,
+                        double_sided: true,
+                        mirrored: true,
+                        instanced: false,
+                    },
+                    CustomMaterialVariantSpec {
+                        blend_mode: Scene3dBlendMode::AlphaBlend,
+                        double_sided: false,
+                        mirrored: false,
+                        instanced: true,
+                    },
+                    CustomMaterialVariantSpec {
+                        blend_mode: Scene3dBlendMode::AlphaBlend,
+                        double_sided: true,
+                        mirrored: true,
+                        instanced: true,
+                    },
+                ],
+            }],
+            target_samples,
+        );
+        assert!(!mid_anim_invalidated);
+        assert_eq!(
+            metal_rc.borrow().pso_compile_count(),
+            compiles_after_prewarm,
+            "mid-animation setAlphaMode(\"blend\") must hit warm Metal PSO cache with 0 sync compiles"
         );
     }
 }
