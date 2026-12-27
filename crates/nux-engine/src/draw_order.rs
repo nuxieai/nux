@@ -2424,6 +2424,9 @@ enum CaptureKind {
 
 struct CoalescedBackdrop {
     canvas: RenderCanvasHandle,
+    /// Active top-left pixel dimensions `(active_w, active_h)` inside `canvas`,
+    /// which may be smaller than `canvas`'s bucketed backing texture.
+    active_dims: (u32, u32),
     /// Snapped ROI bounds `[px0, py0, px1, py1]` in the source capture's device pixels.
     capture_px_rect: [f32; 4],
     /// Capture transform of the source Backdrop Root canvas.
@@ -5109,6 +5112,10 @@ impl DrawOrder {
         if cap_w == 0 || cap_h == 0 {
             return;
         }
+        let (act_w, act_h) = effect_stack
+            .get(root_idx)
+            .and_then(|c| c.bucket_clip_px)
+            .map_or((cap_w, cap_h), |(aw, ah)| (aw.min(cap_w), ah.min(cap_h)));
         let root_xform = effect_stack[root_idx].capture_xform;
         let root_scale =
             (effect_stack[root_idx].capture_scale_x + effect_stack[root_idx].capture_scale_y) * 0.5;
@@ -5132,6 +5139,8 @@ impl DrawOrder {
                 blur_pt,
                 min_decimation_k,
                 root_xform,
+                act_w,
+                act_h,
                 cap_w,
                 cap_h,
                 root_scale,
@@ -5158,7 +5167,7 @@ impl DrawOrder {
 
         let mut produced: Vec<(NodeIdx, CoalescedBackdrop)> = Vec::with_capacity(jobs.len());
         for (bnode, bfid, px_rect, roi_uv, out_w, out_h, flight_bb) in jobs {
-            if let Some(blur_canvas) = filters.execute_backdrop_filter(
+            if let Some(blur_out) = filters.execute_backdrop_filter(
                 bfid,
                 &root_canvas,
                 out_w,
@@ -5172,7 +5181,8 @@ impl DrawOrder {
                 produced.push((
                     bnode,
                     CoalescedBackdrop {
-                        canvas: blur_canvas,
+                        canvas: blur_out.canvas,
+                        active_dims: (blur_out.active_width, blur_out.active_height),
                         capture_px_rect: px_rect,
                         source_capture_xform: root_xform,
                     },
@@ -5563,11 +5573,11 @@ impl DrawOrder {
         self.begin_offscreen_capture(host, w, h, world, target_w, target_h)
     }
 
-    /// Acquires a pooled offscreen canvas for `PushIsolation` captures via
-    /// [`OffscreenTargetPool::acquire_for_isolation`]: exact-sized on static
-    /// allocations, slack-reused on shrinking bounds, and 64px-bucketed on
-    /// active upward growth so translating/viewport-clamped containers do not
-    /// reallocate GPU textures every frame.
+    /// Acquires a pooled offscreen canvas for `PushIsolation` and `PushFilter`
+    /// captures via [`OffscreenTargetPool::acquire_for_isolation`]: exact-sized
+    /// on static allocations, slack-reused on shrinking bounds, and 64px-bucketed
+    /// on active upward growth so translating/viewport-clamped/resizing containers
+    /// do not reallocate GPU textures every frame.
     ///
     /// Preserves exact pixel density (`sx = exact_w / w`, `sy = exact_h / h`) and
     /// clips the capture renderer to `[0..exact_w, 0..exact_h]` whenever the
@@ -5634,6 +5644,56 @@ impl DrawOrder {
             (host, canvas, cap_renderer, capture_xform, sx, sy),
             bucket_clip_px,
         ))
+    }
+
+    /// Acquires a pooled offscreen canvas for `PushShaderEffect` captures via
+    /// [`OffscreenTargetPool::acquire_for_shader_effect`].
+    ///
+    /// User-authored `shader-effect` shaders sample `nux_layer` across full
+    /// normalized `[0..1, 0..1]` UV coordinates, so the capture transform scales
+    /// the subtree edge-to-edge across the entire `(actual_w, actual_h)` backing
+    /// canvas (capped at `<= min(128px, 1.5x)` slack so bilinear sampling stays
+    /// cleanly below the `2x` Nyquist limit with zero border bleed or UV shift).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn begin_bucketed_shader_effect_capture(
+        &mut self,
+        host: DeferredCanvasHostHandle,
+        w: f32,
+        h: f32,
+        world: Mat2D,
+        target_w: u32,
+        target_h: u32,
+        max_dim: u32,
+        max_capture_bytes: u64,
+    ) -> Option<OffscreenCaptureTarget> {
+        let (canvas, actual_w, actual_h) = self.target_pool.acquire_for_shader_effect(
+            &mut *host.borrow_mut(),
+            target_w,
+            target_h,
+            max_dim,
+            max_capture_bytes,
+        )?;
+        let mut cap_renderer = host
+            .borrow_mut()
+            .begin_canvas_content(canvas.clone(), 0x0000_0000)?;
+        let sx = actual_w as f32 / w;
+        let sy = actual_h as f32 / h;
+        let inv_world = RenderMat2D(*world.values())
+            .invert()
+            .unwrap_or(RenderMat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+        let inv_mat = Mat2D::new(
+            inv_world.0[0],
+            inv_world.0[1],
+            inv_world.0[2],
+            inv_world.0[3],
+            inv_world.0[4],
+            inv_world.0[5],
+        );
+        #[allow(clippy::arithmetic_side_effects)]
+        let capture_xform = Mat2D::from_scale(sx, sy) * inv_mat;
+        cap_renderer.transform(RenderMat2D(*capture_xform.values()));
+        Some((host, canvas, cap_renderer, capture_xform, sx, sy))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5775,8 +5835,19 @@ impl DrawOrder {
                                 let total_bytes = shaders
                                     .effect_total_target_bytes(shader_id, w, h, target_w, target_h);
                                 if total_bytes <= crate::shader::MAX_SHADER_AGGREGATE_TARGET_BYTES {
-                                    capture_target = self.begin_offscreen_capture(
-                                        host, w, h, world, target_w, target_h,
+                                    let pass_bytes = shaders
+                                        .effect_total_target_bytes(shader_id, w, h, 0, 0);
+                                    let max_capture_bytes = crate::shader::MAX_SHADER_AGGREGATE_TARGET_BYTES
+                                        .saturating_sub(pass_bytes);
+                                    capture_target = self.begin_bucketed_shader_effect_capture(
+                                        host,
+                                        w,
+                                        h,
+                                        world,
+                                        target_w,
+                                        target_h,
+                                        max_dim,
+                                        max_capture_bytes,
                                     );
                                 }
                             }
@@ -5972,6 +6043,7 @@ impl DrawOrder {
                 let (world_opacity, composite_opacity, _) =
                     compute_group_opacity(tree, transforms, layout, flights, effect_stack, node);
                 let mut capture_target = None;
+                let mut bucket_clip_px = None;
                 let dpi = self.pixel_ratio.max(1.0);
                 let top_cap = top_active_capture(effect_stack);
                 let next_backdrop_depth =
@@ -6030,9 +6102,13 @@ impl DrawOrder {
                         w = (max_x - min_x).max(0.0);
                         h = (max_y - min_y).max(0.0);
                         world = transforms.world(node) * Mat2D::from_translate(min_x, min_y);
-                        if w > 0.0 && h > 0.0 {
-                            capture_target =
-                                self.begin_clamped_offscreen_capture(host, w, h, world);
+                        if w > 0.0
+                            && h > 0.0
+                            && let Some((cap, clip_px)) =
+                                self.begin_bucketed_isolation_capture(host, factory, w, h, world)
+                        {
+                            capture_target = Some(cap);
+                            bucket_clip_px = clip_px;
                         }
                     }
                 }
@@ -6050,6 +6126,9 @@ impl DrawOrder {
                     composite_opacity,
                     world_opacity,
                 );
+                if let Some(pushed) = effect_stack.last_mut() {
+                    pushed.bucket_clip_px = bucket_clip_px;
+                }
                 return;
             }
             DrawOp::PopFilter { node, filter_id } => {
@@ -6067,9 +6146,10 @@ impl DrawOrder {
                         top_active_capture(effect_stack).and_then(|c| c.host.clone());
                     let renderer = active_renderer(effect_stack, root_renderer);
                     let flight_blur = flights.render_override(node).and_then(|o| o.filter_blur);
-                    if let Some(filtered_canvas) = filters.execute_element_filter(
+                    if let Some(filtered) = filters.execute_element_filter(
                         filter_id,
                         source_canvas,
+                        capture.bucket_clip_px,
                         capture.capture_scale_x,
                         capture.capture_scale_y,
                         flight_blur,
@@ -6081,7 +6161,13 @@ impl DrawOrder {
                             // filter pass before the outer canvas samples its output.
                             outer_host.borrow_mut().flush_interleaved_ore();
                         }
-                        composite_captured_canvas(&capture, &filtered_canvas, renderer, factory);
+                        composite_captured_canvas_subrect(
+                            &capture,
+                            &filtered.canvas,
+                            Some((filtered.active_width, filtered.active_height)),
+                            renderer,
+                            factory,
+                        );
                         stats.filters_applied = stats.filters_applied.saturating_add(1);
                     } else {
                         // Graceful degradation when ORE is absent (headless/recording) or fails:
@@ -6561,21 +6647,22 @@ impl DrawOrder {
                             .as_ref()
                             .and_then(|h| h.borrow_mut().content_canvas_image(&backdrop.canvas))
                             .unwrap_or_else(|| backdrop.canvas.borrow().render_image());
-                        let iw = img.width().max(1) as f32;
-                        let ih = img.height().max(1) as f32;
                         let [px0, py0, px1, py1] = backdrop.capture_px_rect;
-                        let sx = (px1 - px0) / iw;
-                        let sy = (py1 - py0) / ih;
-                        let img_world =
-                            inv_cap * Mat2D::from_translate(px0, py0) * Mat2D::from_scale(sx, sy);
+                        #[allow(clippy::arithmetic_side_effects)]
+                        let img_origin_local =
+                            inv_world * inv_cap * Mat2D::from_translate(px0, py0);
                         renderer.save();
                         renderer.transform(RenderMat2D(*world.values()));
                         renderer.clip_path(render_path);
-                        renderer.transform(RenderMat2D(*(inv_world * img_world).values()));
-                        renderer.draw_image(
-                            Some(img.as_ref()),
-                            ImageSampler::LINEAR_CLAMP,
-                            BlendMode::SrcOver,
+                        draw_subrect_image(
+                            factory,
+                            renderer,
+                            img.as_ref(),
+                            backdrop.active_dims.0,
+                            backdrop.active_dims.1,
+                            px1 - px0,
+                            py1 - py0,
+                            img_origin_local,
                             opacity,
                         );
                         renderer.restore();
@@ -9342,10 +9429,13 @@ pub(crate) fn draw_subrect_image(
     renderer.restore();
 }
 
-/// Composites a captured offscreen canvas onto `renderer` with `capture.opacity`.
-fn composite_captured_canvas(
+/// Composites a captured offscreen canvas onto `renderer` with `capture.opacity`,
+/// sampling strictly `[0..active_w, 0..active_h]` when `active_px` is smaller than
+/// `canvas`'s backing texture dimensions.
+fn composite_captured_canvas_subrect(
     capture: &ActiveOffscreenCapture,
     canvas: &RenderCanvasHandle,
+    active_px: Option<(u32, u32)>,
     renderer: &mut dyn Renderer,
     factory: &mut dyn Factory,
 ) {
@@ -9354,7 +9444,7 @@ fn composite_captured_canvas(
         .as_ref()
         .and_then(|h| h.borrow_mut().content_canvas_image(canvas))
         .unwrap_or_else(|| canvas.borrow().render_image());
-    if let Some((active_w, active_h)) = capture.bucket_clip_px {
+    if let Some((active_w, active_h)) = active_px {
         draw_subrect_image(
             factory,
             renderer,
@@ -9383,6 +9473,16 @@ fn composite_captured_canvas(
         capture.opacity,
     );
     renderer.restore();
+}
+
+/// Composites a captured offscreen canvas onto `renderer` with `capture.opacity`.
+fn composite_captured_canvas(
+    capture: &ActiveOffscreenCapture,
+    canvas: &RenderCanvasHandle,
+    renderer: &mut dyn Renderer,
+    factory: &mut dyn Factory,
+) {
+    composite_captured_canvas_subrect(capture, canvas, capture.bucket_clip_px, renderer, factory);
 }
 
 /// Resolves whether a `Shape` with an awake `ShaderPaint` draws as a stroke
@@ -10710,7 +10810,9 @@ fn backdrop_box_capture_rect(
 }
 
 /// Computes the `2^k` device-pixel grid-snapped ROI (`halo = ceil(blur_px * 1.5)`)
-/// inside `capture (cap_w, cap_h)` so scrolling glass elements have zero sub-pixel shimmer.
+/// inside the active region `(act_w, act_h)` of a capture whose backing texture
+/// has dimensions `(cap_w, cap_h)`, so scrolling glass elements have zero sub-pixel
+/// shimmer and never sample into bucketed spare capacity.
 #[allow(clippy::too_many_arguments)]
 fn compute_backdrop_capture_roi(
     transforms: &TransformTable,
@@ -10720,25 +10822,29 @@ fn compute_backdrop_capture_roi(
     blur_pt: f32,
     min_decimation_k: u32,
     capture_xform: Mat2D,
+    act_w: u32,
+    act_h: u32,
     cap_w: u32,
     cap_h: u32,
     capture_scale: f32,
 ) -> Option<([f32; 4], [f32; 4], u32, u32)> {
     let [raw_x0, raw_y0, raw_x1, raw_y1] =
         backdrop_box_capture_rect(transforms, layout, node, box_id, capture_xform)?;
+    let aw = act_w.min(cap_w) as f32;
+    let ah = act_h.min(cap_h) as f32;
     let cw = cap_w as f32;
     let ch = cap_h as f32;
-    if raw_x1 <= 0.0 || raw_y1 <= 0.0 || raw_x0 >= cw || raw_y0 >= ch {
+    if raw_x1 <= 0.0 || raw_y1 <= 0.0 || raw_x0 >= aw || raw_y0 >= ah {
         return None;
     }
     let blur_px = blur_pt * capture_scale.max(0.01);
     let schedule = nux_render_api::plan_gaussian_schedule(blur_px, min_decimation_k);
     let halo_px = (blur_px * 1.5).ceil();
     let step = (1u32 << schedule.decimation_k) as f32;
-    let px0 = (((raw_x0 - halo_px) / step).floor() * step).clamp(0.0, cw);
-    let py0 = (((raw_y0 - halo_px) / step).floor() * step).clamp(0.0, ch);
-    let px1 = (((raw_x1 + halo_px) / step).ceil() * step).clamp(0.0, cw);
-    let py1 = (((raw_y1 + halo_px) / step).ceil() * step).clamp(0.0, ch);
+    let px0 = (((raw_x0 - halo_px) / step).floor() * step).clamp(0.0, aw);
+    let py0 = (((raw_y0 - halo_px) / step).floor() * step).clamp(0.0, ah);
+    let px1 = (((raw_x1 + halo_px) / step).ceil() * step).clamp(0.0, aw);
+    let py1 = (((raw_y1 + halo_px) / step).ceil() * step).clamp(0.0, ah);
     let rw = px1 - px0;
     let rh = py1 - py0;
     if rw < 1.0 || rh < 1.0 {
@@ -10800,6 +10906,9 @@ fn collect_coalesced_backdrop_batch(
     if cap_w == 0 || cap_h == 0 {
         return None;
     }
+    let (act_w, act_h) = root
+        .bucket_clip_px
+        .map_or((cap_w, cap_h), |(aw, ah)| (aw.min(cap_w), ah.min(cap_h)));
     let scale = (root.capture_scale_x + root.capture_scale_y) * 0.5;
     let min_decimation_k = if factory.gpu_canvas_shader_profile()
         == nux_render_api::GpuCanvasShaderProfile::TrustedVulkanSpirV
@@ -10821,6 +10930,8 @@ fn collect_coalesced_backdrop_batch(
         first_blur_pt,
         min_decimation_k,
         root.capture_xform,
+        act_w,
+        act_h,
         cap_w,
         cap_h,
         scale,
@@ -10875,6 +10986,8 @@ fn collect_coalesced_backdrop_batch(
                 next_blur_pt,
                 min_decimation_k,
                 root.capture_xform,
+                act_w,
+                act_h,
                 cap_w,
                 cap_h,
                 scale,

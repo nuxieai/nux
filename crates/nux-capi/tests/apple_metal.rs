@@ -2338,3 +2338,475 @@ fn scene3d_3x_iphone_pro_max_keeps_4x_msaa_and_directional_shadows_with_memoryle
         assert_eq!(unsafe { nux_renderer_free(renderer) }, NuxStatus::Ok);
     });
 }
+
+#[cfg(feature = "apple-authored-msl")]
+#[test]
+fn bucketed_filter_backdrop_and_shader_effect_targets_prevent_bleed_and_match_exact_pixels_on_metal()
+{
+    use primer_folder::{ShaderGeometryKind, ShaderHookKind, compile_hook_shader_asset};
+    use runtime_test_support::nxcb_wire::{WireCommandBuffer, WireObjectRef};
+
+    const LAYOUT_COMPONENT: u16 = 409;
+    const LAYOUT_CSS_STYLE: u16 = 61000;
+    const DISPLAY: u16 = 61000;
+    const POSITION: u16 = 61002;
+    const WIDTH_KIND: u16 = 61021;
+    const HEIGHT_KIND: u16 = 61024;
+    const INSET_TOP_KIND: u16 = 61051;
+    const INSET_LEFT_KIND: u16 = 61060;
+    const FILL: u16 = 20;
+    const SOLID_COLOR: u16 = 18;
+    const SOLID_COLOR_VALUE: u16 = 37;
+    const TYPE_BOX_FILTER: u16 = 61006;
+    const PROP_FILTER_BLUR: u16 = 61120;
+    const PROP_FILTER_SATURATE: u16 = 61123;
+    const PROP_FILTER_DROP_SHADOW_OFFSET_X: u16 = 61128;
+    const PROP_FILTER_DROP_SHADOW_OFFSET_Y: u16 = 61129;
+    const PROP_FILTER_DROP_SHADOW_BLUR: u16 = 61130;
+    const PROP_FILTER_DROP_SHADOW_COLOR: u16 = 61131;
+    const PROP_BACKDROP_BLUR: u16 = 61132;
+    const TYPE_SHADER_EFFECT: u16 = 63001;
+    const PROP_SHADER_EFFECT_ASSET_ID: u16 = 63010;
+
+    const INVERT_EFFECT_WGSL: &str = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let c = textureSample(nux_layer, nux_sampler, in.uv);
+    return vec4<f32>((1.0 - c.rgb) * c.a, c.a);
+}
+"#;
+    let invert_rstb = compile_hook_shader_asset(
+        INVERT_EFFECT_WGSL,
+        ShaderHookKind::LayerEffect,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("compile invert.wgsl");
+
+    const CANVAS_W: u32 = 256;
+    const CANVAS_H: u32 = 192;
+
+    let max_pixel_diff =
+        |a: &[u8], a_stride: usize, b: &[u8], b_stride: usize| -> (u8, usize, usize) {
+            let mut max_d = 0u8;
+            let mut max_x = 0usize;
+            let mut max_y = 0usize;
+            for y in 0..CANVAS_H as usize {
+                for x in 0..CANVAS_W as usize {
+                    let ao = y * a_stride + x * 4;
+                    let bo = y * b_stride + x * 4;
+                    for c in 0..4 {
+                        let d = a[ao + c].abs_diff(b[bo + c]);
+                        if d > max_d {
+                            max_d = d;
+                            max_x = x;
+                            max_y = y;
+                        }
+                    }
+                }
+            }
+            (max_d, max_x, max_y)
+        };
+
+    let make_player = |register_shader: bool| -> (
+        *mut NuxRenderer,
+        *mut NuxFile,
+        *mut NuxArtboardInstance,
+        *mut NuxPlayer,
+    ) {
+        let r = renderer(CANVAS_W, CANVAS_H);
+        let mut file = ptr::null_mut();
+        let mut result = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_file_new_empty_metal(
+                    r,
+                    CANVAS_W as f32,
+                    CANVAS_H as f32,
+                    &raw mut file,
+                    &raw mut result,
+                )
+            },
+            NuxStatus::Ok
+        );
+        unsafe { assert_result(result, NuxStatus::Ok) };
+        if register_shader {
+            let name = "shaders/invert.wgsl";
+            let view = NuxStringView {
+                data: name.as_ptr().cast(),
+                len: name.len(),
+            };
+            assert_eq!(
+                unsafe {
+                    nux_file_register_shader_with_trusted_native_shaders(
+                        file,
+                        view,
+                        invert_rstb.as_ptr(),
+                        invert_rstb.len(),
+                    )
+                },
+                NuxStatus::Ok
+            );
+        }
+        let mut artboard = ptr::null_mut();
+        let mut player = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_artboard_instance_new(file, 0, &raw mut artboard) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            unsafe { nux_player_new_static(artboard, &raw mut player) },
+            NuxStatus::Ok
+        );
+        (r, file, artboard, player)
+    };
+
+    let free_player =
+        |r: *mut NuxRenderer, file: *mut NuxFile, ab: *mut NuxArtboardInstance, p: *mut NuxPlayer| {
+            assert_eq!(unsafe { nux_player_free(p) }, NuxStatus::Ok);
+            assert_eq!(unsafe { nux_artboard_instance_free(ab) }, NuxStatus::Ok);
+            assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
+            assert_eq!(unsafe { nux_renderer_free(r) }, NuxStatus::Ok);
+        };
+
+    autoreleasepool(|_| {
+        // --- Case 1: Element `filter="blur(2px)"` animating +1px/frame after oversized bright magenta frame ---
+        let build_blur_scene = |w: f32, h: f32, color: u32| -> Vec<u8> {
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            b.create(1, LAYOUT_COMPONENT, Some(WireObjectRef::Loaded(0)), None)
+                .create(2, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(1)), None)
+                .set_unsigned(WireObjectRef::Id(2), DISPLAY, 1)
+                .set_unsigned(WireObjectRef::Id(2), WIDTH_KIND, 1)
+                .set_number(WireObjectRef::Id(2), WIDTH_KIND + 1, CANVAS_W as f32)
+                .set_unsigned(WireObjectRef::Id(2), HEIGHT_KIND, 1)
+                .set_number(WireObjectRef::Id(2), HEIGHT_KIND + 1, CANVAS_H as f32)
+                .create(3, FILL, Some(WireObjectRef::Id(1)), None)
+                .create(4, SOLID_COLOR, Some(WireObjectRef::Id(3)), None)
+                .set_color(WireObjectRef::Id(4), SOLID_COLOR_VALUE, 0xFF10_1010)
+                .create(
+                    10,
+                    LAYOUT_COMPONENT,
+                    Some(WireObjectRef::Loaded(0)),
+                    Some(WireObjectRef::Id(1)),
+                )
+                .create(11, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(10)), None)
+                .set_unsigned(WireObjectRef::Id(11), DISPLAY, 1)
+                .set_unsigned(WireObjectRef::Id(11), POSITION, 2)
+                .set_unsigned(WireObjectRef::Id(11), INSET_LEFT_KIND, 1)
+                .set_number(WireObjectRef::Id(11), INSET_LEFT_KIND + 1, 20.0)
+                .set_unsigned(WireObjectRef::Id(11), INSET_TOP_KIND, 1)
+                .set_number(WireObjectRef::Id(11), INSET_TOP_KIND + 1, 20.0)
+                .set_unsigned(WireObjectRef::Id(11), WIDTH_KIND, 1)
+                .set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, w)
+                .set_unsigned(WireObjectRef::Id(11), HEIGHT_KIND, 1)
+                .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, h)
+                .create(12, FILL, Some(WireObjectRef::Id(10)), None)
+                .create(13, SOLID_COLOR, Some(WireObjectRef::Id(12)), None)
+                .set_color(WireObjectRef::Id(13), SOLID_COLOR_VALUE, color)
+                .create(14, TYPE_BOX_FILTER, Some(WireObjectRef::Id(10)), None)
+                .set_number(WireObjectRef::Id(14), PROP_FILTER_BLUR, 2.0);
+            b.finish()
+        };
+        let (r_anim, f_anim, ab_anim, p_anim) = make_player(false);
+        apply_nxcb_batch(p_anim, build_blur_scene(180.0, 120.0, 0xFFFF_00FF));
+        let _ = render_rect_layout_scale_readback(r_anim, p_anim, CANVAS_W, CANVAS_H, 1.0);
+        let mut blur_anim_px = Vec::new();
+        let mut blur_anim_stride = 0usize;
+        for step in 0..30u32 {
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            b.set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, 100.0 + step as f32)
+                .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, 90.0)
+                .set_color(WireObjectRef::Id(13), SOLID_COLOR_VALUE, 0xFF00_DC00);
+            apply_nxcb_batch(p_anim, b.finish());
+            let (px, st) =
+                render_rect_layout_scale_readback(r_anim, p_anim, CANVAS_W, CANVAS_H, 1.0);
+            blur_anim_px = px;
+            blur_anim_stride = st;
+        }
+        let (r_ref, f_ref, ab_ref, p_ref) = make_player(false);
+        apply_nxcb_batch(p_ref, build_blur_scene(129.0, 90.0, 0xFF00_DC00));
+        let (blur_ref_px, blur_ref_stride) =
+            render_rect_layout_scale_readback(r_ref, p_ref, CANVAS_W, CANVAS_H, 1.0);
+        let (diff, dx, dy) =
+            max_pixel_diff(&blur_anim_px, blur_anim_stride, &blur_ref_px, blur_ref_stride);
+        assert!(
+            diff <= 1,
+            "bucketed element blur(2px) diverged from exact cold render: max_diff={diff} at ({dx},{dy})"
+        );
+        free_player(r_anim, f_anim, ab_anim, p_anim);
+        free_player(r_ref, f_ref, ab_ref, p_ref);
+
+        // --- Case 2: Element `drop-shadow(-6px, -6px, 4px, #FF0000) saturate(1.2)` (negative offset!) ---
+        let build_ds_scene = |w: f32, h: f32, color: u32| -> Vec<u8> {
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            b.create(1, LAYOUT_COMPONENT, Some(WireObjectRef::Loaded(0)), None)
+                .create(2, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(1)), None)
+                .set_unsigned(WireObjectRef::Id(2), DISPLAY, 1)
+                .set_unsigned(WireObjectRef::Id(2), WIDTH_KIND, 1)
+                .set_number(WireObjectRef::Id(2), WIDTH_KIND + 1, CANVAS_W as f32)
+                .set_unsigned(WireObjectRef::Id(2), HEIGHT_KIND, 1)
+                .set_number(WireObjectRef::Id(2), HEIGHT_KIND + 1, CANVAS_H as f32)
+                .create(3, FILL, Some(WireObjectRef::Id(1)), None)
+                .create(4, SOLID_COLOR, Some(WireObjectRef::Id(3)), None)
+                .set_color(WireObjectRef::Id(4), SOLID_COLOR_VALUE, 0xFF10_1010)
+                .create(
+                    10,
+                    LAYOUT_COMPONENT,
+                    Some(WireObjectRef::Loaded(0)),
+                    Some(WireObjectRef::Id(1)),
+                )
+                .create(11, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(10)), None)
+                .set_unsigned(WireObjectRef::Id(11), DISPLAY, 1)
+                .set_unsigned(WireObjectRef::Id(11), POSITION, 2)
+                .set_unsigned(WireObjectRef::Id(11), INSET_LEFT_KIND, 1)
+                .set_number(WireObjectRef::Id(11), INSET_LEFT_KIND + 1, 28.0)
+                .set_unsigned(WireObjectRef::Id(11), INSET_TOP_KIND, 1)
+                .set_number(WireObjectRef::Id(11), INSET_TOP_KIND + 1, 28.0)
+                .set_unsigned(WireObjectRef::Id(11), WIDTH_KIND, 1)
+                .set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, w)
+                .set_unsigned(WireObjectRef::Id(11), HEIGHT_KIND, 1)
+                .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, h)
+                .create(12, FILL, Some(WireObjectRef::Id(10)), None)
+                .create(13, SOLID_COLOR, Some(WireObjectRef::Id(12)), None)
+                .set_color(WireObjectRef::Id(13), SOLID_COLOR_VALUE, color)
+                .create(14, TYPE_BOX_FILTER, Some(WireObjectRef::Id(10)), None)
+                .set_number(WireObjectRef::Id(14), PROP_FILTER_DROP_SHADOW_OFFSET_X, -6.0)
+                .set_number(WireObjectRef::Id(14), PROP_FILTER_DROP_SHADOW_OFFSET_Y, -6.0)
+                .set_number(WireObjectRef::Id(14), PROP_FILTER_DROP_SHADOW_BLUR, 4.0)
+                .set_color(WireObjectRef::Id(14), PROP_FILTER_DROP_SHADOW_COLOR, 0xFFFF_0000)
+                .set_number(WireObjectRef::Id(14), PROP_FILTER_SATURATE, 1.2);
+            b.finish()
+        };
+        let (r_anim, f_anim, ab_anim, p_anim) = make_player(false);
+        apply_nxcb_batch(p_anim, build_ds_scene(170.0, 120.0, 0xFF00_FFFF));
+        let _ = render_rect_layout_scale_readback(r_anim, p_anim, CANVAS_W, CANVAS_H, 1.0);
+        let mut ds_anim_px = Vec::new();
+        let mut ds_anim_stride = 0usize;
+        for step in 0..20u32 {
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            b.set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, 100.0 + step as f32)
+                .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, 80.0 + step as f32)
+                .set_color(WireObjectRef::Id(13), SOLID_COLOR_VALUE, 0xFF00_DC00);
+            apply_nxcb_batch(p_anim, b.finish());
+            let (px, st) =
+                render_rect_layout_scale_readback(r_anim, p_anim, CANVAS_W, CANVAS_H, 1.0);
+            ds_anim_px = px;
+            ds_anim_stride = st;
+        }
+        let (r_ref, f_ref, ab_ref, p_ref) = make_player(false);
+        apply_nxcb_batch(p_ref, build_ds_scene(119.0, 99.0, 0xFF00_DC00));
+        let (ds_ref_px, ds_ref_stride) =
+            render_rect_layout_scale_readback(r_ref, p_ref, CANVAS_W, CANVAS_H, 1.0);
+        let (diff, dx, dy) =
+            max_pixel_diff(&ds_anim_px, ds_anim_stride, &ds_ref_px, ds_ref_stride);
+        assert!(
+            diff <= 1,
+            "bucketed negative-offset drop-shadow diverged from exact cold render: max_diff={diff} at ({dx},{dy})"
+        );
+        free_player(r_anim, f_anim, ab_anim, p_anim);
+        free_player(r_ref, f_ref, ab_ref, p_ref);
+
+        // --- Case 3: `backdrop-filter="blur(16px)"` oscillating over bright yellow spare-capacity strip ---
+        let build_bf_scene = |w: f32, h: f32| -> Vec<u8> {
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            b.create(1, LAYOUT_COMPONENT, Some(WireObjectRef::Loaded(0)), None)
+                .create(2, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(1)), None)
+                .set_unsigned(WireObjectRef::Id(2), DISPLAY, 1)
+                .set_unsigned(WireObjectRef::Id(2), WIDTH_KIND, 1)
+                .set_number(WireObjectRef::Id(2), WIDTH_KIND + 1, CANVAS_W as f32)
+                .set_unsigned(WireObjectRef::Id(2), HEIGHT_KIND, 1)
+                .set_number(WireObjectRef::Id(2), HEIGHT_KIND + 1, CANVAS_H as f32)
+                .create(3, FILL, Some(WireObjectRef::Id(1)), None)
+                .create(4, SOLID_COLOR, Some(WireObjectRef::Id(3)), None)
+                .set_color(WireObjectRef::Id(4), SOLID_COLOR_VALUE, 0xFF14_14F0)
+                // Left red band (x=0..80)
+                .create(
+                    5,
+                    LAYOUT_COMPONENT,
+                    Some(WireObjectRef::Loaded(0)),
+                    Some(WireObjectRef::Id(1)),
+                )
+                .create(6, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(5)), None)
+                .set_unsigned(WireObjectRef::Id(6), DISPLAY, 1)
+                .set_unsigned(WireObjectRef::Id(6), POSITION, 2)
+                .set_unsigned(WireObjectRef::Id(6), INSET_LEFT_KIND, 1)
+                .set_number(WireObjectRef::Id(6), INSET_LEFT_KIND + 1, 0.0)
+                .set_unsigned(WireObjectRef::Id(6), INSET_TOP_KIND, 1)
+                .set_number(WireObjectRef::Id(6), INSET_TOP_KIND + 1, 0.0)
+                .set_unsigned(WireObjectRef::Id(6), WIDTH_KIND, 1)
+                .set_number(WireObjectRef::Id(6), WIDTH_KIND + 1, 80.0)
+                .set_unsigned(WireObjectRef::Id(6), HEIGHT_KIND, 1)
+                .set_number(WireObjectRef::Id(6), HEIGHT_KIND + 1, CANVAS_H as f32)
+                .create(7, FILL, Some(WireObjectRef::Id(5)), None)
+                .create(8, SOLID_COLOR, Some(WireObjectRef::Id(7)), None)
+                .set_color(WireObjectRef::Id(8), SOLID_COLOR_VALUE, 0xFFF0_1414)
+                // Bright yellow strip at x=190..256 (covered only on oversized frame 0!)
+                .create(
+                    10,
+                    LAYOUT_COMPONENT,
+                    Some(WireObjectRef::Loaded(0)),
+                    Some(WireObjectRef::Id(1)),
+                )
+                .create(11, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(10)), None)
+                .set_unsigned(WireObjectRef::Id(11), DISPLAY, 1)
+                .set_unsigned(WireObjectRef::Id(11), POSITION, 2)
+                .set_unsigned(WireObjectRef::Id(11), INSET_LEFT_KIND, 1)
+                .set_number(WireObjectRef::Id(11), INSET_LEFT_KIND + 1, 190.0)
+                .set_unsigned(WireObjectRef::Id(11), INSET_TOP_KIND, 1)
+                .set_number(WireObjectRef::Id(11), INSET_TOP_KIND + 1, 0.0)
+                .set_unsigned(WireObjectRef::Id(11), WIDTH_KIND, 1)
+                .set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, 66.0)
+                .set_unsigned(WireObjectRef::Id(11), HEIGHT_KIND, 1)
+                .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, CANVAS_H as f32)
+                .create(12, FILL, Some(WireObjectRef::Id(10)), None)
+                .create(13, SOLID_COLOR, Some(WireObjectRef::Id(12)), None)
+                .set_color(WireObjectRef::Id(13), SOLID_COLOR_VALUE, 0xFFFF_FF00)
+                // Glass overlay with `backdrop-filter="blur(16px)"`
+                .create(
+                    20,
+                    LAYOUT_COMPONENT,
+                    Some(WireObjectRef::Loaded(0)),
+                    Some(WireObjectRef::Id(1)),
+                )
+                .create(21, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(20)), None)
+                .set_unsigned(WireObjectRef::Id(21), DISPLAY, 1)
+                .set_unsigned(WireObjectRef::Id(21), POSITION, 2)
+                .set_unsigned(WireObjectRef::Id(21), INSET_LEFT_KIND, 1)
+                .set_number(WireObjectRef::Id(21), INSET_LEFT_KIND + 1, 20.0)
+                .set_unsigned(WireObjectRef::Id(21), INSET_TOP_KIND, 1)
+                .set_number(WireObjectRef::Id(21), INSET_TOP_KIND + 1, 20.0)
+                .set_unsigned(WireObjectRef::Id(21), WIDTH_KIND, 1)
+                .set_number(WireObjectRef::Id(21), WIDTH_KIND + 1, w)
+                .set_unsigned(WireObjectRef::Id(21), HEIGHT_KIND, 1)
+                .set_number(WireObjectRef::Id(21), HEIGHT_KIND + 1, h)
+                .create(24, TYPE_BOX_FILTER, Some(WireObjectRef::Id(20)), None)
+                .set_number(WireObjectRef::Id(24), PROP_BACKDROP_BLUR, 16.0);
+            b.finish()
+        };
+        let (r_anim, f_anim, ab_anim, p_anim) = make_player(false);
+        apply_nxcb_batch(p_anim, build_bf_scene(210.0, 140.0));
+        let _ = render_rect_layout_scale_readback(r_anim, p_anim, CANVAS_W, CANVAS_H, 1.0);
+        for step in 0..20u32 {
+            let w = 100.0 + ((step * 3) % 35) as f32;
+            let h = 72.0 + ((step * 2) % 24) as f32;
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            b.set_number(WireObjectRef::Id(21), WIDTH_KIND + 1, w)
+                .set_number(WireObjectRef::Id(21), HEIGHT_KIND + 1, h);
+            apply_nxcb_batch(p_anim, b.finish());
+            let _ = render_rect_layout_scale_readback(r_anim, p_anim, CANVAS_W, CANVAS_H, 1.0);
+        }
+        let mut b_final = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+        b_final
+            .set_number(WireObjectRef::Id(21), WIDTH_KIND + 1, 132.0)
+            .set_number(WireObjectRef::Id(21), HEIGHT_KIND + 1, 86.0);
+        apply_nxcb_batch(p_anim, b_final.finish());
+        let (bf_anim_px, bf_anim_stride) =
+            render_rect_layout_scale_readback(r_anim, p_anim, CANVAS_W, CANVAS_H, 1.0);
+        let (r_ref, f_ref, ab_ref, p_ref) = make_player(false);
+        apply_nxcb_batch(p_ref, build_bf_scene(132.0, 86.0));
+        let (bf_ref_px, bf_ref_stride) =
+            render_rect_layout_scale_readback(r_ref, p_ref, CANVAS_W, CANVAS_H, 1.0);
+        let (diff, dx, dy) =
+            max_pixel_diff(&bf_anim_px, bf_anim_stride, &bf_ref_px, bf_ref_stride);
+        assert!(
+            diff <= 1,
+            "bucketed backdrop-filter blur(16px) diverged from exact cold render: max_diff={diff} at ({dx},{dy})"
+        );
+        free_player(r_anim, f_anim, ab_anim, p_anim);
+        free_player(r_ref, f_ref, ab_ref, p_ref);
+
+        // --- Case 4: `PushShaderEffect` (`invert.wgsl`) resizing +1px/frame across 30 frames ---
+        let build_se_scene = |w: f32, h: f32, color: u32| -> Vec<u8> {
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            b.create(1, LAYOUT_COMPONENT, Some(WireObjectRef::Loaded(0)), None)
+                .create(2, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(1)), None)
+                .set_unsigned(WireObjectRef::Id(2), DISPLAY, 1)
+                .set_unsigned(WireObjectRef::Id(2), WIDTH_KIND, 1)
+                .set_number(WireObjectRef::Id(2), WIDTH_KIND + 1, CANVAS_W as f32)
+                .set_unsigned(WireObjectRef::Id(2), HEIGHT_KIND, 1)
+                .set_number(WireObjectRef::Id(2), HEIGHT_KIND + 1, CANVAS_H as f32)
+                .create(3, FILL, Some(WireObjectRef::Id(1)), None)
+                .create(4, SOLID_COLOR, Some(WireObjectRef::Id(3)), None)
+                .set_color(WireObjectRef::Id(4), SOLID_COLOR_VALUE, 0xFF10_1010)
+                .create(
+                    10,
+                    LAYOUT_COMPONENT,
+                    Some(WireObjectRef::Loaded(0)),
+                    Some(WireObjectRef::Id(1)),
+                )
+                .create(11, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(10)), None)
+                .set_unsigned(WireObjectRef::Id(11), DISPLAY, 1)
+                .set_unsigned(WireObjectRef::Id(11), POSITION, 2)
+                .set_unsigned(WireObjectRef::Id(11), INSET_LEFT_KIND, 1)
+                .set_number(WireObjectRef::Id(11), INSET_LEFT_KIND + 1, 20.0)
+                .set_unsigned(WireObjectRef::Id(11), INSET_TOP_KIND, 1)
+                .set_number(WireObjectRef::Id(11), INSET_TOP_KIND + 1, 20.0)
+                .set_unsigned(WireObjectRef::Id(11), WIDTH_KIND, 1)
+                .set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, w)
+                .set_unsigned(WireObjectRef::Id(11), HEIGHT_KIND, 1)
+                .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, h)
+                .create(12, FILL, Some(WireObjectRef::Id(10)), None)
+                .create(13, SOLID_COLOR, Some(WireObjectRef::Id(12)), None)
+                .set_color(WireObjectRef::Id(13), SOLID_COLOR_VALUE, color)
+                .create(14, TYPE_SHADER_EFFECT, Some(WireObjectRef::Id(10)), None)
+                .set_asset(
+                    WireObjectRef::Id(14),
+                    PROP_SHADER_EFFECT_ASSET_ID,
+                    "shaders/invert.wgsl",
+                );
+            b.finish()
+        };
+        let (r_anim, f_anim, ab_anim, p_anim) = make_player(true);
+        apply_nxcb_batch(p_anim, build_se_scene(180.0, 120.0, 0xFFFF_FF00));
+        let _ = render_rect_layout_scale_readback(r_anim, p_anim, CANVAS_W, CANVAS_H, 1.0);
+        let mut se_anim_px = Vec::new();
+        let mut se_anim_stride = 0usize;
+        for step in 0..30u32 {
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            b.set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, 100.0 + step as f32)
+                .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, 90.0)
+                .set_color(WireObjectRef::Id(13), SOLID_COLOR_VALUE, 0xFF00_50F0);
+            apply_nxcb_batch(p_anim, b.finish());
+            let (px, st) =
+                render_rect_layout_scale_readback(r_anim, p_anim, CANVAS_W, CANVAS_H, 1.0);
+            se_anim_px = px;
+            se_anim_stride = st;
+        }
+        let (r_ref, f_ref, ab_ref, p_ref) = make_player(true);
+        apply_nxcb_batch(p_ref, build_se_scene(129.0, 90.0, 0xFF00_50F0));
+        let (se_ref_px, se_ref_stride) =
+            render_rect_layout_scale_readback(r_ref, p_ref, CANVAS_W, CANVAS_H, 1.0);
+        let (diff, dx, dy) =
+            max_pixel_diff(&se_anim_px, se_anim_stride, &se_ref_px, se_ref_stride);
+        // Rive's GPU renderer applies +/-1 LSB dithering on RGBA8 writes, so two independent
+        // renders (animated mesh composite vs fresh draw_image) can differ by at most 2 LSBs.
+        assert!(
+            diff <= 2,
+            "bucketed PushShaderEffect diverged from exact cold render: max_diff={diff} at ({dx},{dy}) anim={:?} ref={:?}",
+            &se_anim_px[dy * se_anim_stride + dx * 4..dy * se_anim_stride + dx * 4 + 4],
+            &se_ref_px[dy * se_ref_stride + dx * 4..dy * se_ref_stride + dx * 4 + 4],
+        );
+        // Explicitly verify zero right/bottom edge bleed from Frame 0's bright yellow box
+        // (inverted yellow = BGRA [255, 0, 0, 255]) or transparent padding at x=148 / y=109,
+        // and clean background `[16, 16, 16, 255]` immediately outside at x=149 / y=110.
+        let sample_bgra = |buf: &[u8], st: usize, x: usize, y: usize| -> [u8; 4] {
+            let o = y * st + x * 4;
+            [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]
+        };
+        for (px, py) in [(148usize, 60usize), (80usize, 109usize), (148usize, 109usize)] {
+            let c = sample_bgra(&se_anim_px, se_anim_stride, px, py);
+            assert!(
+                c[0].abs_diff(15) <= 2 && c[1].abs_diff(175) <= 2 && c[2] >= 253 && c[3] == 255,
+                "PushShaderEffect edge pixel ({px},{py}) bled outside active sub-rect: got BGRA {c:?}"
+            );
+        }
+        for (px, py) in [(149usize, 60usize), (80usize, 110usize), (155usize, 60usize)] {
+            let c = sample_bgra(&se_anim_px, se_anim_stride, px, py);
+            assert!(
+                c[0].abs_diff(16) <= 1 && c[1].abs_diff(16) <= 1 && c[2].abs_diff(16) <= 1 && c[3] == 255,
+                "PushShaderEffect outside pixel ({px},{py}) expected clean background [16,16,16,255], got BGRA {c:?}"
+            );
+        }
+        free_player(r_anim, f_anim, ab_anim, p_anim);
+        free_player(r_ref, f_ref, ab_ref, p_ref);
+    });
+}

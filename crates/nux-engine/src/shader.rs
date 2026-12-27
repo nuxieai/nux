@@ -2527,11 +2527,12 @@ impl ShaderTable {
                     used_cached_render = true;
                     new_cache_entry = candidate_key;
                 } else {
-                    let allow_capacity_reuse = role == ShaderNodeRole::Surface
-                        && resolution_scale >= 1.0
-                        && !is_stateful_feedback
-                        && asset.interface.passes.is_empty()
-                        && !depth_enabled;
+                    let allow_capacity_reuse =
+                        matches!(role, ShaderNodeRole::Surface | ShaderNodeRole::Effect)
+                            && (role == ShaderNodeRole::Effect || resolution_scale >= 1.0)
+                            && !is_stateful_feedback
+                            && asset.interface.passes.is_empty()
+                            && !depth_enabled;
                     let params = ShaderHookPassParams {
                         asset_id,
                         artifact_bytes: &asset.artifact_bytes,
