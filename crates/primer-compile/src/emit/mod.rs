@@ -4720,9 +4720,9 @@ fn covered(program: &Checked) {
         for FieldDecl { span: _, name: _, ty: _, label: _, rules: _ } in props {} // unmetered: as above; `other_components`, and a prop carries no rule
         for StateDecl { span: _, name: _, ty: _, value: _, persist: _ } in states {} // unmetered: as above; slots and own slots, a root slot marked saved
         for DeriveDecl { span: _, name: _, ty: _, value: _, server: _ } in derives {} // unmetered: as above; root derive rows, else worked out in place
-        for ActionDecl { span: _, name: _, receives: _, steps: _, writes: _, home: _ } in actions {} // unmetered: as above; `action_rows`, `other_components`
-        for crate::checked::HearingDecl { span: _, event: _, host: _, side: _, values: _, limit: _, action: _, navigate: _, within: _, otherwise: _ } in hearings {} // unmetered: as above; `hearing_rows`, the host's name, the side, the limit, the action, the router's `navigate` entry, and optional `within`/`else` owed delivery; the values are the action's to take
-        for TaskDecl { span: _, name: _, when: _, key: _, schedule: _, action: _, only_here: _, phone: _, starts: _, once: _, waits: _, open: _, within: _, otherwise: _, needs_cloud: _ } in tasks {} // unmetered: as above; `task_rows`, the mark from `phone`, the waiting condition from `waits` and `open`, `within`/`else`, `rest_rows` from `starts` and `once`; `only_here` and `needs_cloud` are checker-side
+        for ActionDecl { span: _, name: _, receives: _, steps: _, writes: _, home: _, needs: _ } in actions {} // unmetered: as above; `action_rows`, `other_components`, test `provide` metadata
+        for crate::checked::HearingDecl { span: _, event: _, host: _, side: _, values: _, limit: _, action: _, navigate: _, within: _, otherwise: _, needs: _ } in hearings {} // unmetered: as above; `hearing_rows`, the host's name, the side, the limit, the action, the router's `navigate` entry, optional `within`/`else` owed delivery, and test `provide` metadata; the values are the action's to take
+        for TaskDecl { span: _, name: _, when: _, key: _, schedule: _, action: _, only_here: _, phone: _, starts: _, once: _, waits: _, open: _, within: _, otherwise: _, needs_cloud: _, needs: _ } in tasks {} // unmetered: as above; `task_rows`, the mark from `phone`, the waiting condition from `waits` and `open`, `within`/`else`, `rest_rows` from `starts` and `once`; `only_here`, `needs_cloud`, and `needs` are checker/test-side
         covered_view(view);
         covered_tests(tests);
     }

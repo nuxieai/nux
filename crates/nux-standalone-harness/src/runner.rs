@@ -5,11 +5,11 @@ use core::fmt;
 
 use nux_client_host::{CATCH_UP_LIMIT, CatchUp, Device, device_resource};
 use nux_machine::{
-    CommandValue, Declined, Effect, Ending, Environment, Event, EventKind, Failure as MachineFailure,
-    FailureCode, Heard, Held as MachineHeld, HeldAnswer, Instance, Key, Known, KnownFact, KnownItem,
-    Marks, Moment, OnStack, Place as Placed, Record, RecordId, Reply, ResourceState, Saved, Sent,
-    Shown as MachineShown, Side, Step, SwipeDoes, Trigger, View, begin, begin_at_rest, noted, page,
-    rested, step, swipe_would,
+    CommandValue, Declined, Effect, Ending, Environment, Event, EventKind, FactKnown,
+    Failure as MachineFailure, FailureCode, Heard, Held as MachineHeld, HeldAnswer, Instance, Key,
+    Known, KnownFact, KnownItem, Marks, Moment, OnStack, Place as Placed, Record, RecordId, Reply,
+    ResourceState, Saved, Sent, Shown as MachineShown, Side, Step, SwipeDoes, Trigger, View, begin,
+    begin_at_rest, noted, page, rested, step, swipe_would,
 };
 use primer_compile::syntax::Span;
 use primer_compile::{
@@ -925,13 +925,19 @@ struct StandaloneSession<'a> {
     scroll_snap_indices: Vec<((Instance, Vec<Step>, ObjectId), u32)>,
     /// Optional explicit capability override configured by `provide ...` steps.
     provided_capabilities: Option<std::collections::BTreeSet<String>>,
-    /// Reasons an event could not start due to `provide` restrictions (reported
-    /// if a later `expect` asserts the Experience started).
+    /// Reasons an event or task could not start due to `provide` restrictions
+    /// (reported if a later `expect` asserts the Experience started).
     provided_declined: Vec<String>,
+    /// Canonical capability names required by each root `on` hearing (by host
+    /// event name), from `CompiledTest::hearing_needs`.
+    hearing_needs: &'a [(String, Vec<String>)],
+    /// Canonical capability names required by each root `task` (by task name),
+    /// from `CompiledTest::task_needs`.
+    task_needs: &'a [(String, Vec<String>)],
 }
 
 impl<'a> StandaloneSession<'a> {
-    fn new(plan: &'a Plan, names: &'a SceneNames, test: &CompiledTest) -> Option<Self> {
+    fn new(plan: &'a Plan, names: &'a SceneNames, test: &'a CompiledTest) -> Option<Self> {
         let known = Known::start(plan.tables())?;
         let counts = nux_machine::Counts::new(plan);
         let marks = Marks::new(plan);
@@ -971,7 +977,34 @@ impl<'a> StandaloneSession<'a> {
             scroll_snap_indices: Vec::new(),
             provided_capabilities: None,
             provided_declined: Vec::new(),
+            hearing_needs: &test.hearing_needs,
+            task_needs: &test.task_needs,
         })
+    }
+
+    fn hearing_required(&self, host: &str) -> &'a [String] {
+        self.hearing_needs
+            .iter()
+            .find(|(name, _)| name == host)
+            .map_or(&[], |(_, caps)| caps.as_slice())
+    }
+
+    fn task_required(&self, name: &str) -> &'a [String] {
+        self.task_needs
+            .iter()
+            .find(|(task, _)| task == name)
+            .map_or(&[], |(_, caps)| caps.as_slice())
+    }
+
+    fn missing_provided(&self, required: &[String]) -> Vec<String> {
+        let Some(caps) = &self.provided_capabilities else {
+            return Vec::new();
+        };
+        required
+            .iter()
+            .filter(|cap| !caps.contains(cap.as_str()))
+            .cloned()
+            .collect()
     }
 
     fn record(&self) -> Option<&Record> {
@@ -1285,6 +1318,51 @@ impl<'a> StandaloneSession<'a> {
             None,
         ) {
             Ok((begun, marks)) => {
+                if self.provided_capabilities.is_some()
+                    && let EventKind::Start { entry, .. } = &begun.event.kind
+                {
+                    let t = self.plan.tables();
+                    let prev_held = &self.device.marks().held;
+                    let blocked: Option<(String, Vec<String>)> =
+                        match t.entries.get(entry.index()).map(|r| r.on) {
+                            Some(primer_plan::On::Rest(Some(task_id))) => {
+                                let task_name = t
+                                    .tasks
+                                    .get(task_id.index())
+                                    .and_then(|row| t.string(row.name))
+                                    .unwrap_or("?");
+                                let missing = self.missing_provided(self.task_required(task_name));
+                                (!missing.is_empty()).then(|| (task_name.to_owned(), missing))
+                            }
+                            Some(primer_plan::On::Rest(None)) => t
+                                .tasks
+                                .iter()
+                                .enumerate()
+                                .filter(|(idx, row)| {
+                                    row.starts == Some(*entry)
+                                        && marks.held.get(*idx) == Some(&true)
+                                        && prev_held.get(*idx) != Some(&true)
+                                })
+                                .find_map(|(_, row)| {
+                                    let task_name = t.string(row.name).unwrap_or("?");
+                                    let missing =
+                                        self.missing_provided(self.task_required(task_name));
+                                    (!missing.is_empty()).then(|| (task_name.to_owned(), missing))
+                                }),
+                            _ => None,
+                        };
+                    if let Some((task_name, missing)) = blocked {
+                        let list = missing
+                            .iter()
+                            .map(|cap| format!("`{cap}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        self.provided_declined.push(format!(
+                            "task `{task_name}` requires {list}, which is not provided by the active `provide` override"
+                        ));
+                        return Ok(());
+                    }
+                }
                 *self.device.marks_mut() = marks;
                 self.finish_begun(begun)?;
             }
@@ -1340,23 +1418,57 @@ impl<'a> StandaloneSession<'a> {
                 continue;
             };
             let entry = EntryId(entry_u32);
-            if let Some(caps) = &self.provided_capabilities
-                && !caps.contains("ui")
-                && let Some(row) = t.entries.get(idx)
-                && matches!(&row.on, primer_plan::On::Event(ev) if t.string(*ev) == Some(name))
-                && row.within.is_none()
-                && t.actions.get(row.action.index()).is_some_and(primer_plan::ActionRow::needs_client)
-            {
-                self.provided_declined.push(format!(
-                    "event `{name}` requires `ui`, which is not provided by the active `provide` override"
-                ));
-                return Ok(());
+            let Some(row) = t.entries.get(idx) else {
+                continue;
+            };
+            let matches_event =
+                matches!(&row.on, primer_plan::On::Event(ev) if t.string(*ev) == Some(name));
+            let required = if matches_event {
+                self.hearing_required(name)
+            } else {
+                &[]
+            };
+            if matches_event && self.provided_capabilities.is_some() {
+                let missing = self.missing_provided(required);
+                if !missing.is_empty() && !(row.within.is_some() && missing.as_slice() == ["ui"]) {
+                    let list = missing
+                        .iter()
+                        .map(|cap| format!("`{cap}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.provided_declined.push(format!(
+                        "event `{name}` requires {list}, which is not provided by the active `provide` override"
+                    ));
+                    return Ok(());
+                }
             }
+            // When `provide` explicitly satisfies a non-UI client hearing
+            // (for example, `provide device` for an action declaring `needs device`
+            // without `ui`), `nux-machine::begin` still checks `here == true` for
+            // any `Home::Client` action. Temporarily pass `here = true` to `begin`
+            // and restore the real `here` value on the new record before executing
+            // `EventKind::Start`.
+            let allow_non_ui_client = matches_event
+                && self.provided_capabilities.is_some()
+                && !required.iter().any(|c| c == "ui")
+                && self.device.known().here.value != Value::Bool(true);
+            let begin_known = if allow_non_ui_client {
+                let mut k = self.device.known().clone();
+                k.here = FactKnown {
+                    value: Value::Bool(true),
+                    changed: Some(self.clock),
+                    became_true: Some(self.clock),
+                };
+                Some(k)
+            } else {
+                None
+            };
+            let known_ref = begin_known.as_ref().unwrap_or_else(|| self.device.known());
             let id = self.device.start_id(RecordId(7));
             match begin(
                 self.plan,
                 &self.device.disk.counts,
-                self.device.known(),
+                known_ref,
                 &self.held_answers,
                 entry,
                 &trigger,
@@ -1365,7 +1477,14 @@ impl<'a> StandaloneSession<'a> {
                 id,
                 None,
             ) {
-                Ok(begun) => {
+                Ok(mut begun) => {
+                    if allow_non_ui_client {
+                        let mut saved = begun.record.save();
+                        saved.known.here = self.device.known().here.clone();
+                        if let Ok(loaded) = Record::load(self.plan, saved) {
+                            begun.record = loaded;
+                        }
+                    }
                     self.finish_begun(begun)?;
                     return Ok(());
                 }
@@ -3170,13 +3289,46 @@ fn run_one(
         };
     };
 
+    let leading_provide = test
+        .steps
+        .iter()
+        .enumerate()
+        .take_while(|(_, step)| {
+            matches!(
+                step.act,
+                Act::Size { .. }
+                    | Act::Scheme { .. }
+                    | Act::Motion { .. }
+                    | Act::TextSize(_)
+                    | Act::On(0)
+                    | Act::Provide(_)
+            )
+        })
+        .find_map(|(idx, step)| match &step.act {
+            Act::Provide(caps) => Some((idx, caps.as_slice())),
+            _ => None,
+        });
+    let initially_open = match leading_provide {
+        Some((_, caps)) => {
+            let set: std::collections::BTreeSet<String> = caps.iter().cloned().collect();
+            let has_ui = set.contains("ui");
+            session.provided_capabilities = Some(set);
+            if !has_ui {
+                session.device.set_open(false);
+            }
+            has_ui
+        }
+        None => true,
+    };
+    let leading_provide_idx = leading_provide.map(|(idx, _)| idx);
+
     let mut times = NextTimes::at_start(test);
     let mut initial_items = vec![
         KnownItem::Fact {
             fact: KnownFact::Here,
-            value: Value::Bool(true),
+            value: Value::Bool(initially_open),
             changed: Moment(0),
-            became_true: Some(Moment(0)),
+            became_true: initially_open.then_some(Moment(0)),
         },
         KnownItem::Fact {
             fact: KnownFact::Clear,
@@ -3232,7 +3384,10 @@ fn run_one(
     let mut looked = Looked::default();
     let mut needs_screen: Vec<NeedsScreen> = Vec::new();
 
-    for written in &test.steps {
+    for (step_idx, written) in test.steps.iter().enumerate() {
+        if Some(step_idx) == leading_provide_idx {
+            continue;
+        }
         let span = written.span;
         let act = &written.act;
         if let Some(screen_step) = needs_screen_step(&session, act) {
@@ -3589,7 +3744,15 @@ fn run_one(
                 let has_ui = set.contains("ui");
                 session.provided_capabilities = Some(set);
                 if has_ui {
-                    session.app_opens(&mut times)
+                    if session.device.is_open() {
+                        if !session.device.running() {
+                            session.try_begin_at_rest()
+                        } else {
+                            Ok(())
+                        }
+                    } else {
+                        session.app_opens(&mut times)
+                    }
                 } else {
                     session.app_closes()
                 }

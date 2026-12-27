@@ -293,6 +293,16 @@ impl CoreNeeds {
         }
         out
     }
+
+    /// Returns canonical string names of all core capabilities in `self`
+    /// unioned with static domain capability IDs, sorted and deduplicated.
+    pub fn canonical_names(self, domain: &BTreeSet<String>) -> Vec<String> {
+        let mut out = domain.clone();
+        for cap in self.iter() {
+            out.insert(cap.as_str().to_owned());
+        }
+        out.into_iter().collect()
+    }
 }
 
 /// Whether a raw syntax `NeedsClause` lists the core `cloud` capability.

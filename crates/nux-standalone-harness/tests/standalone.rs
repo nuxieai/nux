@@ -516,3 +516,188 @@ test \"provide none fails expect route home\"
     let neg_tested = test_folder(&neg_built, &neg_files, "provide-neg");
     assert!(!passed(&neg_tested), "provide none must not satisfy expect route home");
 }
+
+#[test]
+fn provide_enforces_exact_capabilities_for_device_and_hearing_needs() {
+    // 1. `action check  needs device`: allowed under `provide device` (with
+    //    `app.open == false`), blocked under `provide ui` (missing `device`).
+    let device_main = "\
+use app from \"nux/app\"
+
+event client ping()
+
+component App
+  state ran: boolean = false
+  state saw_open: boolean = true
+
+  on ping
+    check
+
+  action check  needs device
+    saw_open = app.open
+    ran = true
+";
+    let device_pass = "\
+test \"provide device runs device-only action with app.open false\"
+  provide device
+  event ping
+  expect state ran == true
+  expect state saw_open == false
+";
+    let pass_files = [("main.pr", device_main), ("main.test.pr", device_pass)];
+    let Compiled::Built(pass_built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &pass_files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("device provide program compiles");
+    };
+    let tested = test_folder(&pass_built, &pass_files, "provide-device-pass");
+    let failures: Vec<String> = tested
+        .iter()
+        .filter_map(|t| t.failure.as_ref().map(ToString::to_string))
+        .collect();
+    assert!(passed(&tested), "provide-device-pass failures:\n{}", failures.join("\n\n"));
+
+    let device_blocked = "\
+test \"provide ui blocks device-only action\"
+  provide ui
+  event ping
+  expect state ran == true
+";
+    let blocked_files = [("main.pr", device_main), ("main.test.pr", device_blocked)];
+    let Compiled::Built(blocked_built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &blocked_files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("device blocked program compiles");
+    };
+    let blocked_tested = test_folder(&blocked_built, &blocked_files, "provide-device-blocked");
+    assert!(!passed(&blocked_tested), "provide ui must block action declaring needs device");
+
+    // 2. `on started  needs ui` on a state-only action: blocked under
+    //    `provide none`, allowed under `provide ui`.
+    let hearing_main = "\
+event client started()
+
+component App
+  state marked: boolean = false
+
+  on started  needs ui
+    mark
+
+  action mark
+    marked = true
+";
+    let hearing_pass = "\
+test \"provide ui allows hearing with needs ui\"
+  provide ui
+  event started
+  expect state marked == true
+";
+    let h_pass_files = [("main.pr", hearing_main), ("main.test.pr", hearing_pass)];
+    let Compiled::Built(h_pass_built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &h_pass_files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("hearing provide program compiles");
+    };
+    let h_pass = test_folder(&h_pass_built, &h_pass_files, "provide-hearing-pass");
+    let h_failures: Vec<String> = h_pass
+        .iter()
+        .filter_map(|t| t.failure.as_ref().map(ToString::to_string))
+        .collect();
+    assert!(passed(&h_pass), "provide-hearing-pass failures:\n{}", h_failures.join("\n\n"));
+
+    let hearing_blocked = "\
+test \"provide none blocks hearing with needs ui even on state-only action\"
+  provide none
+  event started
+  expect state marked == true
+";
+    let h_blocked_files = [("main.pr", hearing_main), ("main.test.pr", hearing_blocked)];
+    let Compiled::Built(h_blocked_built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &h_blocked_files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("hearing blocked program compiles");
+    };
+    let h_blocked = test_folder(&h_blocked_built, &h_blocked_files, "provide-hearing-blocked");
+    assert!(!passed(&h_blocked), "provide none must block `on started  needs ui`");
+}
+
+#[test]
+fn leading_provide_none_blocks_at_rest_ui_task_until_provide_ui() {
+    let main = "\
+routes nav
+  home \"/\"
+
+component App
+  task greet  needs ui
+    change(open)
+
+  action open
+    nav = push(nav, path(\"home\"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hello\" id=\"hello\"
+";
+    let test_blocks = "\
+test \"leading provide none suppresses at-rest ui task until provide ui\"
+  provide none
+  expect route none
+  provide ui
+  expect route home
+  expect text \"hello\" == \"Hello\"
+";
+    let files = [("main.pr", main), ("main.test.pr", test_blocks)];
+    let Compiled::Built(built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("at-rest provide program compiles");
+    };
+    let tested = test_folder(&built, &files, "provide-at-rest");
+    let failures: Vec<String> = tested
+        .iter()
+        .filter_map(|t| t.failure.as_ref().map(ToString::to_string))
+        .collect();
+    assert!(passed(&tested), "provide-at-rest failures:\n{}", failures.join("\n\n"));
+
+    let neg = "\
+test \"leading provide none must not start at-rest task\"
+  provide none
+  expect route home
+";
+    let neg_files = [("main.pr", main), ("main.test.pr", neg)];
+    let Compiled::Built(neg_built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &neg_files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("at-rest neg program compiles");
+    };
+    let neg_tested = test_folder(&neg_built, &neg_files, "provide-at-rest-neg");
+    assert!(!passed(&neg_tested), "leading provide none must prevent at-rest task startup");
+}

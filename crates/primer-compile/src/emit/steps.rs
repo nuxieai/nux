@@ -616,6 +616,8 @@ impl<'p> Emit<'p> {
             unnamed: false,
             settings: crate::checked::TestSettings::default(),
             duration_ms: None,
+            hearing_needs: Vec::new(),
+            task_needs: Vec::new(),
         })
     }
 }

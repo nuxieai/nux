@@ -727,7 +727,12 @@ fn collect_here_in_declaration(
                             collect_here_in_expr(key, handled, scope, out);
                         }
                     }
-                    Member::Asked(asked) => collect_here_in_expr(&asked.call, handled, scope, out),
+                    Member::Asked(asked) => {
+                        collect_here_in_expr(&asked.call, handled, scope, out);
+                        if let Some(when) = &asked.when {
+                            collect_here_in_expr(when, handled, scope, out);
+                        }
+                    }
                     Member::Animator(anim) => {
                         for layer in &anim.layers {
                             collect_here_in_attributes(&layer.attributes, handled, scope, out);
@@ -780,6 +785,20 @@ fn collect_here_in_declaration(
                     .map(|p| scope.enter_name(&p.name.text))
                     .collect();
                 collect_here_in_steps(&body.steps, handled, scope, out);
+                if let Some(answer) = &body.answer {
+                    let entered_lets: Vec<bool> = body
+                        .steps
+                        .iter()
+                        .filter_map(|step| match step {
+                            Step::Let { name, .. } => Some(scope.enter_name(&name.text)),
+                            _ => None,
+                        })
+                        .collect();
+                    collect_here_in_expr(answer, handled, scope, out);
+                    for entered in entered_lets.into_iter().rev() {
+                        scope.exit_name(entered);
+                    }
+                }
                 for entered in entered_params.into_iter().rev() {
                     scope.exit_name(entered);
                 }
@@ -1429,5 +1448,46 @@ component App
         assert!(report.files.is_empty());
         assert_eq!(report.reviews.len(), 1);
         assert_eq!(report.reviews[0].code, "capabilities-v1.timed_task_disambiguation");
+    }
+
+    #[test]
+    fn migrates_here_in_resource_when_clauses() {
+        let codemod = find_codemod("capabilities-v1").expect("registered");
+        let src = "\
+source lookup(): string
+
+component App
+  resource beta = lookup() when here
+";
+        let report = run_codemod(
+            codemod,
+            &[("main.pr".to_owned(), src.to_owned())],
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("idempotent");
+        assert!(report.reviews.is_empty(), "{:?}", report.reviews);
+        let after = &report.files[0].after;
+        assert!(after.contains("use app from \"nux/app\""), "{after}");
+        assert!(after.contains("resource beta = lookup() when app.open"), "{after}");
+
+        let aliased = "\
+use app as presence from \"nux/app\"
+source lookup(): string
+
+component App
+  resource beta = lookup() when here
+";
+        let aliased_report = run_codemod(
+            codemod,
+            &[("main.pr".to_owned(), aliased.to_owned())],
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("aliased idempotent");
+        assert!(aliased_report.reviews.is_empty(), "{:?}", aliased_report.reviews);
+        assert!(
+            aliased_report.files[0].after.contains("resource beta = lookup() when presence.open"),
+            "{}",
+            aliased_report.files[0].after
+        );
     }
 }

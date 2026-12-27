@@ -93,6 +93,9 @@ pub struct ActionDecl {
     /// line, by position, ascending.
     pub writes: Vec<usize>,
     pub home: Home,
+    /// Canonical sorted capability names (`ui`, `device`, `cloud`, `host_ui`,
+    /// `draft`, and static domain capability IDs) required by this action.
+    pub needs: Vec<String>,
 }
 
 /// One line of an action, with what is indented under it.

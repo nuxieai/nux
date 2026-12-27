@@ -7844,13 +7844,22 @@ fn assemble_component(meter: &Meter, info: ComponentInfo<'_>) -> out::ComponentD
         .collect();
     let actions = meter
         .each(info.action_syntax.iter().zip(info.receives).zip(info.actions))
-        .map(|((syntax, receives), work)| out::ActionDecl {
-            span: syntax.span,
-            name: syntax.name.clone(),
-            receives,
-            steps: work.steps,
-            writes: work.writes,
-            home: work.home,
+        .map(|((syntax, receives), work)| {
+            let mut effective_core = work.core_needs;
+            if work.handing.presents() {
+                effective_core.ui = true;
+            }
+            meter.charge(work.domain_needs.len());
+            let needs = effective_core.canonical_names(&work.domain_needs);
+            out::ActionDecl {
+                span: syntax.span,
+                name: syntax.name.clone(),
+                receives,
+                steps: work.steps,
+                writes: work.writes,
+                home: work.home,
+                needs,
+            }
         })
         .collect();
     out::ComponentDecl {
