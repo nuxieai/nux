@@ -271,12 +271,15 @@ impl ScriptedPath {
         }
     }
 
-    pub(super) fn render_path(&mut self, factory: &mut dyn RenderFactory) -> &dyn RenderPath {
+    pub(super) fn render_path(
+        &mut self,
+        factory: &mut dyn RenderFactory,
+        render_frame_id: u64,
+    ) -> &dyn RenderPath {
         if self.dirty {
             self.dirty = false;
             // Pinned lua_path.cpp replaces a path rebuilt in the same frame:
             // the renderer may retain the first backend path until submission.
-            let render_frame_id = 0u64;
             let same_frame_rebuild =
                 self.render_path.is_some() && self.render_frame_id == render_frame_id;
             self.render_frame_id = render_frame_id;
@@ -294,6 +297,11 @@ impl ScriptedPath {
             self.render_path
                 .insert(path)
                 .add_untrusted_raw_path(&to_render_raw_path(&self.raw_path));
+        } else {
+            // Record the latest frame that drew/clipped this cached backend
+            // path so a mutation later in the *same* frame allocates a fresh
+            // RenderPath instead of rewinding an in-flight draw.
+            self.render_frame_id = render_frame_id;
         }
         match &mut self.render_path {
             Some(path) => &**path,

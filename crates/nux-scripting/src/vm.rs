@@ -2476,6 +2476,16 @@ impl ScriptVm {
         self.renderer_bindings.deferred_canvas_host()
     }
 
+    /// Advance the VM's monotonic render-frame counter once per top-level frame.
+    pub fn advance_render_frame(&self) -> u64 {
+        self.renderer_bindings.advance_render_frame()
+    }
+
+    /// Current render-frame counter observed by `Path` rebuilds and `Paint` reuse.
+    pub fn render_frame_id(&self) -> u64 {
+        self.renderer_bindings.render_frame_id()
+    }
+
     pub fn instantiate_script_with_factory(
         &mut self,
         name: &str,

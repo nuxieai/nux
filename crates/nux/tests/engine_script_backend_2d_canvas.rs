@@ -3646,3 +3646,186 @@ fn late_audio_processor_installer_register_module_syncs_into_already_booted_canv
         "already-booted canvas VM must see module registered via ExternalAudioProcessorInstaller"
     );
 }
+
+#[test]
+fn engine_player_cross_frame_path_reuse_and_nested_component_same_frame_safety() {
+    use nux::engine::id::ObjectRef;
+
+    let child_bytes = compile_luau_envelope(
+        br#"
+return function()
+    local cp = Path.new()
+    return {
+        draw = function(self, renderer)
+            cp:reset()
+            cp:moveTo(Vector.xy(0, 0))
+            cp:lineTo(Vector.xy(5, 5))
+            cp:close()
+            renderer:drawPath(cp, Paint.with({ style = "fill", color = 0xff00ff00 }))
+        end,
+    }
+end
+"#,
+    );
+    let outer_bytes = compile_luau_envelope(
+        br#"
+return function()
+    local inst = nil
+    local p = Path.new()
+    local frame = 0
+    return {
+        card = late(),
+        init = function(self)
+            if self.card ~= nil then
+                inst = self.card:instance()
+            end
+            return true
+        end,
+        draw = function(self, renderer)
+            frame += 1
+            -- First draw on `p`
+            p:reset()
+            p:moveTo(Vector.xy(frame, 0))
+            p:lineTo(Vector.xy(frame + 10, 0))
+            p:close()
+            renderer:drawPath(p, Paint.with({ style = "stroke", thickness = 2, color = 0xffff0000 }))
+            if frame == 1 then
+                -- Draw nested component inside the same frame: MUST NOT advance render_frame_id!
+                if inst ~= nil then
+                    inst:draw(renderer)
+                end
+                -- Same-frame reset + draw on `p` after nested draw must still allocate a fresh RenderPath!
+                p:reset()
+                p:moveTo(Vector.xy(80, 80))
+                p:lineTo(Vector.xy(90, 80))
+                p:close()
+                renderer:drawPath(p, Paint.with({ style = "stroke", thickness = 2, color = 0xffff0000 }))
+            end
+        end,
+    }
+end
+"#,
+    );
+
+    let recording = PersistentFactory::new(RecordingFactory::new());
+    let factory_ctx = recording.persistent_context().expect("persistent context");
+    let factory: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(factory_ctx)));
+    let host = Rc::new(RefCell::new(EngineScriptHost::new()));
+    {
+        let mut f = factory.borrow_mut();
+        host.borrow_mut()
+            .register_script("child.luau", &child_bytes, f.as_mut())
+            .expect("register child");
+        host.borrow_mut()
+            .register_script("outer.luau", &outer_bytes, f.as_mut())
+            .expect("register outer");
+    }
+
+    let mut file = EngineFile::new_empty(200.0, 100.0).expect("file");
+    file.register_script("child.luau", child_bytes);
+    file.register_script("outer.luau", outer_bytes);
+
+    let mut child_b = NxcbBuilder::new();
+    child_b
+        .create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(2, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+        .set_unsigned(ObjectRef::Id(2), WIDTH_KIND, 1)
+        .set_number(ObjectRef::Id(2), WIDTH_KIND + 1, 50.0)
+        .set_unsigned(ObjectRef::Id(2), HEIGHT_KIND, 1)
+        .set_number(ObjectRef::Id(2), HEIGHT_KIND + 1, 50.0)
+        .create(3, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+        .set_asset(
+            ObjectRef::Id(3),
+            PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            "child.luau",
+        );
+    let card_idx = file.add_empty_artboard("Card", 50.0, 50.0).expect("card");
+    assert!(file.commit_artboard_batches(card_idx, vec![child_b.finish()]));
+
+    let backend = Box::new(EngineScriptBackend::new(
+        Rc::clone(&host),
+        Rc::clone(&factory),
+    ));
+    let mut player = file
+        .instantiate_with_script_backend(0, Some(backend))
+        .expect("instantiate");
+
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(2, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+        .set_unsigned(ObjectRef::Id(2), WIDTH_KIND, 1)
+        .set_number(ObjectRef::Id(2), WIDTH_KIND + 1, 200.0)
+        .set_unsigned(ObjectRef::Id(2), HEIGHT_KIND, 1)
+        .set_number(ObjectRef::Id(2), HEIGHT_KIND + 1, 100.0)
+        .create(3, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(1)), None)
+        .set_asset(
+            ObjectRef::Id(3),
+            PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            "outer.luau",
+        )
+        .create(
+            4,
+            nux::engine::script::TYPE_SCRIPT_INPUT_ARTBOARD,
+            Some(ObjectRef::Id(3)),
+            None,
+        )
+        .set_text(ObjectRef::Id(4), PROP_COMPONENT_NAME, "card")
+        .set_asset(
+            ObjectRef::Id(4),
+            nux::engine::script::PROP_SCRIPT_INPUT_ARTBOARD_ID,
+            "Card",
+        );
+    player
+        .scene
+        .apply_command_buffer(&b.finish())
+        .expect("apply");
+    player.step(&EngineStepInput::default()).expect("step");
+
+    // Frame 1: outer #1 (new path) -> nested child (new path) -> outer #2 same frame (MUST allocate fresh path!)
+    let mut r1 = recording.borrow().make_renderer();
+    {
+        let mut f = factory.borrow_mut();
+        player.draw(&mut r1, f.as_mut());
+    }
+    let after_f1 = recording.borrow().stream();
+    let f1_empty_paths = after_f1
+        .lines()
+        .filter(|l| l.starts_with("makeEmptyRenderPath "))
+        .count();
+    let f1_paints = after_f1
+        .lines()
+        .filter(|l| l.starts_with("makeRenderPaint "))
+        .count();
+    assert_eq!(
+        f1_empty_paths, 3,
+        "Frame 1 must allocate 3 paths (outer#1, child, outer#2 after nested draw):\n{after_f1}"
+    );
+    assert_eq!(
+        f1_paints, 2,
+        "Frame 1 Paint.with must deduplicate the two identical stroke paints into 1 + 1 child fill = 2:\n{after_f1}"
+    );
+
+    // Frame 2 & Frame 3: cross-frame Path:reset() must reuse the backend path (0 new makeEmptyRenderPath, 0 new makeRenderPaint!)
+    for _ in 0..2 {
+        let mut r = recording.borrow().make_renderer();
+        let mut f = factory.borrow_mut();
+        player.draw(&mut r, f.as_mut());
+    }
+    let after_f3 = recording.borrow().stream();
+    let f3_empty_paths = after_f3
+        .lines()
+        .filter(|l| l.starts_with("makeEmptyRenderPath "))
+        .count();
+    let f3_paints = after_f3
+        .lines()
+        .filter(|l| l.starts_with("makeRenderPaint "))
+        .count();
+    assert_eq!(
+        f3_empty_paths, 3,
+        "Frames 2-3 must reuse outer's backend path via rewind() (0 new makeEmptyRenderPath):\n{after_f3}"
+    );
+    assert_eq!(
+        f3_paints, 2,
+        "Frames 2-3 must hit Paint.with cache (0 new makeRenderPaint):\n{after_f3}"
+    );
+}

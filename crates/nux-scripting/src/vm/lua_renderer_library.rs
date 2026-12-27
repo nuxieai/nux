@@ -10,6 +10,7 @@ use std::{
 
 use super::command_server::PersistentRenderContext;
 use super::lua_canvas::ScriptedCanvas;
+use super::lua_paint::PaintCache;
 use super::view_model::ScriptViewModelFrameContext;
 
 #[derive(Clone, Default)]
@@ -18,6 +19,7 @@ pub(crate) struct RendererBindings {
     routing: Rc<RefCell<ScriptingRouting>>,
     open_canvas_frames: Rc<RefCell<OpenCanvasFrames>>,
     fast: Rc<BindingsFastState>,
+    paint_cache: Rc<RefCell<PaintCache>>,
 }
 
 struct BindingsFastState {
@@ -25,6 +27,9 @@ struct BindingsFastState {
     has_routing_context: Cell<bool>,
     open_canvas_frame_count: Cell<usize>,
     next_open_canvas_frame_token: Cell<u64>,
+    render_frame_id: Cell<u64>,
+    factory_epoch: Cell<u64>,
+    next_factory_epoch: Cell<u64>,
 }
 
 impl Default for BindingsFastState {
@@ -34,6 +39,9 @@ impl Default for BindingsFastState {
             has_routing_context: Cell::new(false),
             open_canvas_frame_count: Cell::new(0),
             next_open_canvas_frame_token: Cell::new(1),
+            render_frame_id: Cell::new(0),
+            factory_epoch: Cell::new(0),
+            next_factory_epoch: Cell::new(1),
         }
     }
 }
@@ -69,15 +77,44 @@ impl RendererBindings {
             routing: Rc::default(),
             open_canvas_frames: Rc::default(),
             fast: Rc::default(),
+            paint_cache: Rc::default(),
         }
     }
 
     pub(crate) fn bootstrap_render_context(&self, factory: &mut dyn RenderFactory) -> Result<()> {
-        let result = self.render_context.install(factory);
-        if result.is_ok() {
-            self.fast.has_persistent_context.set(true);
+        let changed = self.render_context.install(factory)?;
+        self.fast.has_persistent_context.set(true);
+        if changed {
+            let epoch = self.fast.next_factory_epoch.get();
+            self.fast.next_factory_epoch.set(epoch.wrapping_add(1).max(1));
+            self.fast.factory_epoch.set(epoch);
+            if let Ok(mut cache) = self.paint_cache.try_borrow_mut() {
+                cache.clear();
+            }
         }
-        result
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn render_frame_id(&self) -> u64 {
+        self.fast.render_frame_id.get()
+    }
+
+    #[inline]
+    pub(crate) fn advance_render_frame(&self) -> u64 {
+        let next = self.fast.render_frame_id.get().wrapping_add(1);
+        self.fast.render_frame_id.set(next);
+        next
+    }
+
+    #[inline]
+    pub(crate) fn factory_epoch(&self) -> u64 {
+        self.fast.factory_epoch.get()
+    }
+
+    #[inline]
+    pub(super) fn paint_cache(&self) -> &Rc<RefCell<PaintCache>> {
+        &self.paint_cache
     }
 
     pub(crate) fn register_open_canvas_frame(&self, canvas: Rc<RefCell<ScriptedCanvas>>) {
@@ -240,8 +277,20 @@ impl RendererBindings {
     }
     pub(crate) fn route_to_import_factory(&self, factory: &mut dyn RenderFactory) {
         let installed = factory.persistent_context().is_some();
-        self.render_context.adopt(factory);
+        let changed = self.render_context.adopt(factory);
         self.fast.has_persistent_context.set(installed);
+        if changed {
+            if installed {
+                let epoch = self.fast.next_factory_epoch.get();
+                self.fast.next_factory_epoch.set(epoch.wrapping_add(1).max(1));
+                self.fast.factory_epoch.set(epoch);
+            } else {
+                self.fast.factory_epoch.set(0);
+            }
+            if let Ok(mut cache) = self.paint_cache.try_borrow_mut() {
+                cache.clear();
+            }
+        }
         if self.render_context_is_late_bound()
             && let Some(context) = factory.render_context()
         {
