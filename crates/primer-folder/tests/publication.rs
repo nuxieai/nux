@@ -1606,11 +1606,9 @@ fn bundle_manifest_v2_publishes_external_metadata_and_template_capabilities() {
     let drafts_lib = r#"shape Scope
   head: number
 
-// @capability drafts.read effect=read draft_required=false
-resource client scope: Scope
+resource scope: Scope  needs drafts.read
 
-// @capability sibling.<alias>.<op> effect=read draft_required=false
-source client query_sibling(head: number, alias: string, op: string): string
+source query_sibling(head: number, alias: string, op: string): string  needs sibling.<alias>.<op>
 "#;
     let main = r#"use scope, query_sibling from "workspace/drafts"
 

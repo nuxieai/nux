@@ -50,6 +50,10 @@ pub(crate) const FN: &str = "fn";
 /// `export operation summarize(id: string): Summary`: a bounded exported operation.
 pub(crate) const OPERATION: &str = "operation";
 
+/// `needs drafts.read, draft`: declares capabilities required by a host
+/// extern, tag, or `export operation`.
+pub(crate) const NEEDS: &str = "needs";
+
 pub(crate) const DERIVE: &str = "derive";
 
 /// `style Card`: a reused look, which an element takes with [`CLASS`].
@@ -133,6 +137,12 @@ pub(crate) const WORDS: &[Word] = &[
         Place::Top,
         "Declares a bounded exported operation: `export operation summarize(id: string): Summary`.",
         EXPORTED_OPERATION,
+    ),
+    word(
+        NEEDS,
+        Place::Top,
+        "Declares capabilities required by a host `resource`, `source`, `send`, `tag`, or `export operation`: `source diff(head: number): Summary  needs drafts.read`.",
+        NEEDS_EXAMPLE,
     ),
     word(DERIVE, Place::Top, "Declares a value worked out from others, which any component of the file can read and nothing writes.", STREAK),
     word(STYLE, Place::Top, "Declares a look an element takes with `class=`: style properties beneath it, as in CSS, such as `padding=16`.", PLANS),

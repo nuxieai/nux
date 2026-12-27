@@ -25,7 +25,6 @@ use primer_plan::{
     is_valid_operation_name, is_valid_operation_path,
 };
 
-use crate::capabilities::CapabilityEffect;
 use crate::checked::{self as out, Call, Expr, ExprKind, Field, FieldDecl, Read, ShapeId, Ty};
 use crate::hashed::HashSet;
 use crate::refusals as ids;
@@ -78,6 +77,8 @@ pub(super) struct OperationInfo<'a> {
     pub(super) syntax: &'a syn::Operation,
     pub(super) signature: Signature<'a>,
     pub(super) returns: Ty,
+    pub(super) needs: Option<crate::DeclaredNeeds>,
+    pub(super) inferred_draft: bool,
     pub(super) mode: OperationMode,
     pub(super) extern_calls: Vec<(Span, usize, Vec<out::Argument>)>,
     pub(super) descriptor: Option<OperationDescriptor>,
@@ -86,6 +87,7 @@ pub(super) struct OperationInfo<'a> {
 
 struct OpCheckStats {
     mode: OperationMode,
+    inferred_draft: bool,
     extern_calls: Vec<(Span, usize, Vec<out::Argument>)>,
     local_names: Vec<String>,
 }
@@ -1752,8 +1754,18 @@ impl<'a> Checker<'a> {
                 local_names.push(param.name.text.clone());
             }
 
+            let declared_draft = self
+                .operations
+                .get(index)
+                .and_then(|info| info.needs.as_ref())
+                .is_some_and(|n| n.requires_draft());
             let mut stats = OpCheckStats {
-                mode: OperationMode::Read,
+                mode: if declared_draft {
+                    OperationMode::StageDraft
+                } else {
+                    OperationMode::Read
+                },
+                inferred_draft: false,
                 extern_calls: Vec::new(),
                 local_names,
             };
@@ -1860,6 +1872,7 @@ impl<'a> Checker<'a> {
                 steps: lowered_steps,
             };
             if let Some(info) = self.operations.get_mut(index) {
+                info.inferred_draft = stats.inferred_draft;
                 info.mode = stats.mode;
                 info.extern_calls = stats.extern_calls;
                 info.descriptor = Some(descriptor);
@@ -2295,18 +2308,20 @@ impl<'a> Checker<'a> {
                                     );
                                     continue;
                                 }
-                                let effect = self
+                                let forbidden_core = self
                                     .externs
                                     .get(ext_idx)
-                                    .and_then(|e| e.capability.as_ref())
-                                    .and_then(|c| c.effect);
+                                    .and_then(|e| e.needs.as_ref())
+                                    .and_then(|n| n.forbidden_operation_core())
+                                    .map(|(_, cap)| cap);
                                 let is_source = self
                                     .externs
                                     .get(ext_idx)
                                     .is_some_and(|e| e.source);
-                                if effect == Some(CapabilityEffect::HostUi) {
+                                if let Some(cap) = forbidden_core {
                                     let message = format!(
-                                        "`{callee}` has `effect=host_ui` and cannot be invoked inside an `export operation`"
+                                        "`{callee}` needs `{}` and cannot be invoked inside an `export operation`",
+                                        cap.as_str()
                                     );
                                     self.refuse(
                                         cx.file(),
@@ -2324,9 +2339,19 @@ impl<'a> Checker<'a> {
                                     }
                                     continue;
                                 }
-                                if effect == Some(CapabilityEffect::StageDraft)
-                                    || (!is_source && effect.is_none())
+                                let requires_draft = self
+                                    .externs
+                                    .get(ext_idx)
+                                    .and_then(|e| e.needs.as_ref())
+                                    .is_some_and(|n| n.requires_draft_effect());
+                                if requires_draft
+                                    || (!is_source
+                                        && self
+                                            .externs
+                                            .get(ext_idx)
+                                            .is_some_and(|e| e.needs.is_none()))
                                 {
+                                    stats.inferred_draft = true;
                                     stats.mode = OperationMode::StageDraft;
                                 }
 
@@ -2789,7 +2814,7 @@ impl<'a> Checker<'a> {
         let mut out = String::new();
         for comment in self.meter.each(&syntax.comments) {
             let trimmed = comment.text.trim();
-            if trimmed.is_empty() || trimmed.starts_with("@capability") {
+            if trimmed.is_empty() {
                 continue;
             }
             if !out.is_empty() {

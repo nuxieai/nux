@@ -29,8 +29,7 @@ component App
         &[File {
             path: "acme/ops",
             text: "\
-// @capability ops.ping effect=read draft_required=false
-send client ping()
+send ping()  needs ops.ping
 ",
         }],
         crate::CatalogSpec::SANDBOXED,

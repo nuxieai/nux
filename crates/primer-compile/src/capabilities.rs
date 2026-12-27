@@ -1,24 +1,29 @@
-//! Metadata-driven static capability annotations for Primer library declarations.
+//! First-class static capability model for Primer `needs` clauses.
 //!
-//! Any library `.pr` file (built-in or host-supplied external package) may
-//! annotate a `resource`, `source`, or `send` declaration with a leading doc
-//! comment of the form:
+//! Host externs (`resource`, `source`, `send`), library `tag`s, and
+//! `export operation`s declare their capability footprint directly in Primer
+//! syntax using brace-free `needs` clauses:
 //!
 //! ```primer
-//! // @capability drafts.read effect=read draft_required=false
-//! source client diff(head: number): DraftChangeSummary
-//!
-//! // @capability sibling.<alias>.<operation> effect=stage_draft draft_required=true
-//! send client runOp(alias: string, operation: string, input_json: string, expected_head: number): ToolOpResult
+//! source diff(head: number): DraftChangeSummary  needs drafts.read
+//! send openReview(): HostUiAck  needs drafts.review_ui, host_ui
+//! send runOp(alias: string, operation: string, input_json: string, expected_head: number): ToolOpResult
+//!   needs sibling.<alias>.<operation>, draft
 //! ```
 //!
-//! The compiler parses and validates these annotations statically, resolves
-//! `<param>` placeholders from string-literal call arguments, derives the
-//! deduplicated sorted capability inventory for the compiled program, and
-//! enforces `used_capabilities ⊆ [capabilities].required` whenever declared
-//! capabilities or a fail-closed [`crate::CatalogSpec`] require it.
+//! Capabilities fall into two cleanly separated classes:
+//! - [`CoreCapability`]: built-in execution/effect capabilities (`ui`,
+//!   `device`, `cloud`, `host_ui`, `draft`) checked against the runtime context
+//!   and used to derive `OperationMode` (`read` vs `stage_draft`). These never
+//!   leak into domain manifest allowlists (`[capabilities].required`).
+//! - [`CapabilityPattern`]: dotted domain capability identifiers or `<param>`
+//!   templates (`drafts.read`, `experiments.stage`, `nux/app.camera`,
+//!   `sibling.<alias>.<operation>`) resolved statically at call sites and
+//!   checked against `[capabilities].required`.
 
-use crate::syntax::{Comment, Span};
+use std::collections::BTreeSet;
+
+use crate::syntax::{NeedsClause, Side, Span};
 
 /// Maximum length in bytes of a canonical capability identifier.
 pub const MAX_CAPABILITY_ID_BYTES: usize = 128;
@@ -35,33 +40,41 @@ pub const MAX_REQUIRED_CAPABILITIES: usize = 256;
 /// import (aligned with `nux_bundle_verify::manifest::MAX_MANIFEST_LIBRARIES`).
 pub const MAX_IMPORTED_LIBRARIES: usize = 1024;
 
-/// Effect class declared by a library extern's `@capability` metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CapabilityEffect {
-    /// Side-effect-free read of host state.
-    Read,
-    /// Stages a mutation inside an active Draft without directly mutating Live.
-    StageDraft,
-    /// Triggers a trusted host UI action (such as opening review or preview).
+/// Built-in execution/effect capabilities recognized natively by Primer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CoreCapability {
+    /// Active foreground view / navigation / haptic surface.
+    Ui,
+    /// Customer device-local state, store, and OS APIs.
+    Device,
+    /// Connected server / cloud execution (absent in standalone mode).
+    Cloud,
+    /// Trusted Workspace shell UI intent (forbidden in headless `export operation`).
     HostUi,
+    /// Active mutable Draft scope (marks an `export operation` as `stage_draft`).
+    Draft,
 }
 
-impl CapabilityEffect {
-    /// Canonical string spelling used in `@capability` annotations and manifests.
+impl CoreCapability {
+    /// Canonical spelling written in Primer `needs` clauses.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Read => "read",
-            Self::StageDraft => "stage_draft",
+            Self::Ui => "ui",
+            Self::Device => "device",
+            Self::Cloud => "cloud",
             Self::HostUi => "host_ui",
+            Self::Draft => "draft",
         }
     }
 
-    /// Parses a canonical effect string (`read`, `stage_draft`, or `host_ui`).
+    /// Parses a built-in core capability name.
     pub fn parse(value: &str) -> Option<Self> {
         match value {
-            "read" => Some(Self::Read),
-            "stage_draft" => Some(Self::StageDraft),
+            "ui" => Some(Self::Ui),
+            "device" => Some(Self::Device),
+            "cloud" => Some(Self::Cloud),
             "host_ui" => Some(Self::HostUi),
+            "draft" => Some(Self::Draft),
             _ => None,
         }
     }
@@ -75,22 +88,17 @@ pub enum CapabilitySegment {
     Param(String),
 }
 
-/// Parsed `@capability` metadata attached to a library `resource`, `source`, or `send`.
+/// One validated domain capability pattern declared in a `needs` clause.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CapabilityAnnotation {
-    /// Span of the `@capability` comment line in the library source file.
+pub struct CapabilityPattern {
     pub span: Span,
     /// Pattern as written (e.g. `"drafts.read"` or `"sibling.<alias>.<operation>"`).
     pub pattern: String,
     /// Parsed literal/placeholder segments.
     pub segments: Vec<CapabilitySegment>,
-    /// Optional declared effect class (`effect=read|stage_draft|host_ui`).
-    pub effect: Option<CapabilityEffect>,
-    /// Optional draft requirement flag (`draft_required=true|false`).
-    pub draft_required: Option<bool>,
 }
 
-impl CapabilityAnnotation {
+impl CapabilityPattern {
     /// Returns the static capability ID when the pattern has no `<param>` placeholders.
     pub fn static_id(&self) -> Option<&str> {
         match self.segments.as_slice() {
@@ -107,7 +115,121 @@ impl CapabilityAnnotation {
     }
 }
 
-/// Validates a concrete capability identifier (e.g. `"nux/app.camera"`,
+/// Validated `needs` capabilities attached to a `resource`, `source`, `send`,
+/// `tag`, or `export operation`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeclaredNeeds {
+    /// Span of the entire `needs` clause.
+    pub span: Span,
+    /// Built-in core capabilities (`ui`, `device`, `cloud`, `host_ui`, `draft`),
+    /// each paired with its source span.
+    pub core: Vec<(Span, CoreCapability)>,
+    /// Dotted domain capabilities or `<param>` templates.
+    pub domain: Vec<CapabilityPattern>,
+}
+
+impl DeclaredNeeds {
+    /// Whether this `needs` clause declares `cap`.
+    pub fn has_core(&self, cap: CoreCapability) -> bool {
+        self.core.iter().any(|(_, c)| *c == cap)
+    }
+
+    /// Span of core capability `cap` if declared.
+    pub fn core_span(&self, cap: CoreCapability) -> Option<Span> {
+        self.core.iter().find(|(_, c)| *c == cap).map(|(s, _)| *s)
+    }
+
+    /// Whether this declaration triggers a host shell UI intent (`needs host_ui`).
+    pub fn is_host_ui(&self) -> bool {
+        self.has_core(CoreCapability::HostUi)
+    }
+
+    /// Whether this declaration requires an active Draft scope (`needs draft`).
+    pub fn requires_draft(&self) -> bool {
+        self.has_core(CoreCapability::Draft)
+    }
+
+    /// Whether this declaration requires the cloud/server runtime (`needs cloud`).
+    pub fn is_cloud(&self) -> bool {
+        self.has_core(CoreCapability::Cloud)
+    }
+
+    /// First domain pattern using a `<param>` placeholder, if any.
+    pub fn first_param_pattern(&self) -> Option<&CapabilityPattern> {
+        self.domain.iter().find(|pat| pat.has_params())
+    }
+
+    /// First core capability forbidden inside a headless `export operation`
+    /// (`host_ui`, `ui`, or `device`), with its source span.
+    pub fn forbidden_operation_core(&self) -> Option<(Span, CoreCapability)> {
+        [CoreCapability::HostUi, CoreCapability::Ui, CoreCapability::Device]
+            .into_iter()
+            .find_map(|cap| self.core_span(cap).map(|span| (span, cap)))
+    }
+
+    /// Whether this declaration stages mutations into a Draft (`needs draft` or
+    /// any domain pattern ending in `.stage`).
+    pub fn requires_draft_effect(&self) -> bool {
+        self.requires_draft()
+            || self.domain.iter().any(|pat| pat.pattern.ends_with(".stage"))
+    }
+
+    /// Validates that an explicit `client`/`server` side does not contradict
+    /// core placement capabilities (`cloud` vs `ui`/`device`/`host_ui`).
+    pub fn validate_side_consistency(&self, place: Side) -> Option<(Span, String)> {
+        match place {
+            Side::Client | Side::Web => {
+                let span = self.core_span(CoreCapability::Cloud)?;
+                Some((
+                    span,
+                    "`needs cloud` cannot be declared on a `client` declaration; drop `client` or use `server`"
+                        .to_owned(),
+                ))
+            }
+            Side::Server => {
+                let (span, cap) = [
+                    CoreCapability::Ui,
+                    CoreCapability::Device,
+                    CoreCapability::HostUi,
+                ]
+                .into_iter()
+                .find_map(|cap| self.core_span(cap).map(|span| (span, cap)))?;
+                Some((
+                    span,
+                    format!(
+                        "`needs {}` cannot be declared on a `server` declaration",
+                        cap.as_str()
+                    ),
+                ))
+            }
+        }
+    }
+}
+
+/// Whether a raw syntax `NeedsClause` lists the core `cloud` capability.
+pub(crate) fn clause_has_cloud(clause: &NeedsClause) -> bool {
+    clause
+        .items
+        .iter()
+        .any(|item| item.pattern == CoreCapability::Cloud.as_str())
+}
+
+/// Formats a non-empty list of capability names as a `needs a, b` clause
+/// (with an optional leading `"  "` when inserted onto a header line).
+pub(crate) fn format_needs_list(prefix: &str, items: &[String]) -> String {
+    format!("{prefix}{} {}", crate::words::NEEDS, items.join(", "))
+}
+
+/// Formats a list of backtick-quoted capability names for diagnostic messages.
+pub(crate) fn format_quoted_caps(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|cap| format!("`{cap}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Validates a concrete domain capability identifier (e.g. `"nux/app.camera"`,
 /// `"drafts.read"`, `"experiments.stage"`, `"sibling.offer_review.summarize"`).
 ///
 /// Rules:
@@ -133,7 +255,9 @@ pub fn is_valid_capability_id(id: &str) -> bool {
     let mut has_dot = false;
     let mut prev = 0u8;
     for &b in bytes {
-        let ok = b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'/');
+        let ok = b.is_ascii_lowercase()
+            || b.is_ascii_digit()
+            || matches!(b, b'_' | b'-' | b'.' | b'/');
         if !ok {
             return false;
         }
@@ -156,8 +280,7 @@ pub fn is_valid_capability_id(id: &str) -> bool {
 /// `sibling.<alias>.<operation>`).
 ///
 /// Rules: 1–64 bytes, ASCII lowercase letter/digit/underscore/hyphen, starting
-/// with an ASCII lowercase letter or digit (matching `WORKSPACE_TOOL_IDENTIFIER_REGEX`
-/// and kebab-case handles while forbidding `.` and `/` injection).
+/// with an ASCII lowercase letter or digit (forbidding `.` and `/` injection).
 pub fn is_valid_capability_segment(segment: &str) -> bool {
     let bytes = segment.as_bytes();
     let Some(&first) = bytes.first() else {
@@ -187,8 +310,8 @@ fn is_valid_param_placeholder(name: &str) -> bool {
         .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Parses a capability pattern (static ID or template containing `<param>`
-/// placeholders) into ordered [`CapabilitySegment`]s.
+/// Parses a domain capability pattern (static ID or template containing
+/// `<param>` placeholders) into ordered [`CapabilitySegment`]s.
 pub fn parse_capability_pattern(pattern: &str) -> Result<Vec<CapabilitySegment>, String> {
     if pattern.is_empty() || pattern.len() > MAX_CAPABILITY_ID_BYTES {
         return Err(format!(
@@ -198,7 +321,7 @@ pub fn parse_capability_pattern(pattern: &str) -> Result<Vec<CapabilitySegment>,
     if !pattern.contains('<') && !pattern.contains('>') {
         if !is_valid_capability_id(pattern) {
             return Err(format!(
-                "invalid capability identifier `{pattern}` (expected lowercase dotted id like `drafts.read` or `nux/app.camera`)"
+                "invalid capability identifier `{pattern}` (expected a core capability like `ui`, `device`, `cloud`, `host_ui`, `draft`, or a lowercase dotted id like `drafts.read`)"
             ));
         }
         return Ok(vec![CapabilitySegment::Literal(pattern.to_owned())]);
@@ -256,118 +379,62 @@ pub fn parse_capability_pattern(pattern: &str) -> Result<Vec<CapabilitySegment>,
     Ok(segments)
 }
 
-/// Parses `@capability` metadata comments attached to a library declaration.
-///
-/// Non-`@capability` comments are ignored. Returns `Err((span, message))` if
-/// more than one `@capability` comment is attached to the same declaration or
-/// if the annotation syntax is malformed.
-pub fn parse_capability_annotations(
-    comments: &[Comment],
-) -> Result<Option<CapabilityAnnotation>, (Span, String)> {
-    let mut found: Option<CapabilityAnnotation> = None;
-    for comment in comments {
-        let trimmed = comment.text.trim();
-        let Some(after_tag) = trimmed.strip_prefix("@capability") else {
-            continue;
-        };
-        if !after_tag.is_empty() && !after_tag.starts_with(char::is_whitespace) {
-            continue;
-        }
-        if found.is_some() {
-            return Err((
-                comment.span,
-                "a declaration may carry at most one `@capability` annotation".to_owned(),
-            ));
-        }
-        let body = after_tag.trim();
-        let mut tokens = body.split_whitespace();
-        let Some(pattern) = tokens.next() else {
-            return Err((
-                comment.span,
-                "`@capability` requires a capability identifier or template (for example `// @capability drafts.read effect=read`)".to_owned(),
-            ));
-        };
-        let segments = parse_capability_pattern(pattern).map_err(|msg| (comment.span, msg))?;
-        let mut effect: Option<CapabilityEffect> = None;
-        let mut draft_required: Option<bool> = None;
-        for token in tokens {
-            let Some((key, val)) = token.split_once('=') else {
-                return Err((
-                    comment.span,
-                    format!(
-                        "unexpected token `{token}` in `@capability` annotation (expected `effect=...` or `draft_required=...`)"
-                    ),
-                ));
-            };
-            match key {
-                "effect" => {
-                    if effect.is_some() {
-                        return Err((
-                            comment.span,
-                            "duplicate `effect=` key in `@capability` annotation".to_owned(),
-                        ));
-                    }
-                    let Some(parsed) = CapabilityEffect::parse(val) else {
-                        return Err((
-                            comment.span,
-                            format!(
-                                "invalid `@capability` effect `{val}` (expected `read`, `stage_draft`, or `host_ui`)"
-                            ),
-                        ));
-                    };
-                    effect = Some(parsed);
-                }
-                "draft_required" => {
-                    if draft_required.is_some() {
-                        return Err((
-                            comment.span,
-                            "duplicate `draft_required=` key in `@capability` annotation".to_owned(),
-                        ));
-                    }
-                    let parsed = match val {
-                        "true" => true,
-                        "false" => false,
-                        _ => {
-                            return Err((
-                                comment.span,
-                                format!(
-                                    "invalid `@capability` draft_required value `{val}` (expected `true` or `false`)"
-                                ),
-                            ));
-                        }
-                    };
-                    draft_required = Some(parsed);
-                }
-                other => {
-                    return Err((
-                        comment.span,
-                        format!(
-                            "unknown `@capability` metadata key `{other}` (expected `effect` or `draft_required`)"
-                        ),
-                    ));
-                }
-            }
-        }
-        found = Some(CapabilityAnnotation {
-            span: comment.span,
-            pattern: pattern.to_owned(),
-            segments,
-            effect,
-            draft_required,
-        });
+/// Validates a parsed AST [`NeedsClause`] into structured [`DeclaredNeeds`].
+pub fn parse_needs_clause(clause: &NeedsClause) -> Result<Option<DeclaredNeeds>, (Span, String)> {
+    let Some(clause_span) = clause.span else {
+        return Ok(None);
+    };
+    if clause.items.is_empty() {
+        return Err((
+            clause_span,
+            "`needs` requires at least one capability (for example `needs drafts.read` or `needs experiments.stage, draft`)"
+                .to_owned(),
+        ));
     }
-    Ok(found)
+
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut core = Vec::new();
+    let mut domain = Vec::new();
+
+    for item in &clause.items {
+        if !seen.insert(item.pattern.as_str()) {
+            return Err((
+                item.span,
+                format!("duplicate capability `{}` in `needs` clause", item.pattern),
+            ));
+        }
+        if let Some(built_in) = CoreCapability::parse(&item.pattern) {
+            core.push((item.span, built_in));
+        } else {
+            let segments =
+                parse_capability_pattern(&item.pattern).map_err(|msg| (item.span, msg))?;
+            domain.push(CapabilityPattern {
+                span: item.span,
+                pattern: item.pattern.clone(),
+                segments,
+            });
+        }
+    }
+
+    Ok(Some(DeclaredNeeds { span: clause_span, core, domain }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::syntax::Pos;
+    use crate::syntax::{Need, Pos};
 
-    fn comment(text: &str) -> Comment {
-        Comment {
-            span: Span::new(Pos::new(1, 1), Pos::new(1, 10)),
-            text: text.to_owned(),
+    fn sp() -> Span {
+        Span::new(Pos::new(1, 1), Pos::new(1, 10))
+    }
+
+    fn clause(items: &[&str]) -> NeedsClause {
+        NeedsClause {
+            span: Some(sp()),
+            items: items
+                .iter()
+                .map(|p| Need { span: sp(), pattern: (*p).to_owned() })
+                .collect(),
         }
     }
 
@@ -393,51 +460,38 @@ mod tests {
     }
 
     #[test]
-    fn parses_static_and_template_annotations() {
-        let static_ann = parse_capability_annotations(&[
-            comment(" Leading description"),
-            comment(" @capability drafts.read effect=read draft_required=false"),
-        ])
+    fn parses_core_domain_and_template_needs() {
+        let parsed = parse_needs_clause(&clause(&[
+            "sibling.<alias>.<operation>",
+            "draft",
+        ]))
         .ok()
         .flatten();
-        assert!(static_ann.is_some());
-        if let Some(ann) = static_ann {
-            assert_eq!(ann.static_id(), Some("drafts.read"));
-            assert_eq!(ann.effect, Some(CapabilityEffect::Read));
-            assert_eq!(ann.draft_required, Some(false));
-        }
-
-        let tpl_ann = parse_capability_annotations(&[comment(
-            " @capability sibling.<alias>.<operation> effect=stage_draft draft_required=true",
-        )])
-        .ok()
-        .flatten();
-        assert!(tpl_ann.is_some());
-        if let Some(ann) = tpl_ann {
-            assert!(ann.has_params());
-            assert_eq!(
-                ann.segments,
-                vec![
-                    CapabilitySegment::Literal("sibling.".to_owned()),
-                    CapabilitySegment::Param("alias".to_owned()),
-                    CapabilitySegment::Literal(".".to_owned()),
-                    CapabilitySegment::Param("operation".to_owned()),
-                ]
-            );
-            assert_eq!(ann.effect, Some(CapabilityEffect::StageDraft));
-            assert_eq!(ann.draft_required, Some(true));
+        assert!(parsed.is_some());
+        if let Some(needs) = parsed {
+            assert!(needs.requires_draft());
+            assert!(!needs.is_host_ui());
+            assert_eq!(needs.domain.len(), 1);
+            if let Some(pat) = needs.domain.first() {
+                assert!(pat.has_params());
+                assert_eq!(
+                    pat.segments,
+                    vec![
+                        CapabilitySegment::Literal("sibling.".to_owned()),
+                        CapabilitySegment::Param("alias".to_owned()),
+                        CapabilitySegment::Literal(".".to_owned()),
+                        CapabilitySegment::Param("operation".to_owned()),
+                    ]
+                );
+            }
         }
     }
 
     #[test]
-    fn rejects_malformed_and_duplicate_annotations() {
-        assert!(parse_capability_annotations(&[comment(" @capability")]).is_err());
-        assert!(parse_capability_annotations(&[comment(" @capability Bad.Id")]).is_err());
-        assert!(parse_capability_annotations(&[comment(" @capability drafts.read effect=bogus")]).is_err());
-        assert!(parse_capability_annotations(&[comment(" @capability drafts.read unknown=1")]).is_err());
-        assert!(parse_capability_annotations(&[
-            comment(" @capability drafts.read"),
-            comment(" @capability drafts.write"),
-        ]).is_err());
+    fn rejects_malformed_and_duplicate_needs() {
+        assert!(parse_needs_clause(&clause(&["Bad.Id"])).is_err());
+        assert!(parse_needs_clause(&clause(&["bogus"])).is_err());
+        assert!(parse_needs_clause(&clause(&["drafts.read", "drafts.read"])).is_err());
+        assert!(parse_needs_clause(&clause(&["draft", "draft"])).is_err());
     }
 }

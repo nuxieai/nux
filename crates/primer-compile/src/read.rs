@@ -25,7 +25,7 @@ use crate::refusals::{
 };
 use crate::syntax::{
     Action, Animator, AnimatorLine, AnimatorLineKind, Asked, Attribute, BlendEntry, Broken, Case, Comment, Component, Declaration, Derive, Does, Duration, Element,
-    Event, FailsCode, Expr, ExprKind, Field, File, Font, FontFace, Frame, FrameAt, Function, Goal, GoalLimit, GoalLimitKind, GoalTarget, Haptic, HapticBody, HapticTrack, Heading, HeadingAttribute, HeadingValue, Keyframes, Hearing, Layer, Limit, Made, Member, Mode, Move, ModeAt, Mutation, Name, Node, Nodes, Operation, OperationCase, OperationStep, OperationSteps, Parsed, Person, PersonGiven, Pos, Preference, Refused, Resource, RouteSurface, RouteTable, Preview,
+    Event, FailsCode, Expr, ExprKind, Field, File, Font, FontFace, Frame, FrameAt, Function, Goal, GoalLimit, GoalLimitKind, GoalTarget, Haptic, HapticBody, HapticTrack, Heading, HeadingAttribute, HeadingValue, Keyframes, Hearing, Layer, Limit, Made, Member, Mode, Move, ModeAt, Mutation, Name, NeedsClause, Node, Nodes, Operation, OperationCase, OperationStep, OperationSteps, Parsed, Person, PersonGiven, Pos, Preference, Refused, Resource, RouteSurface, RouteTable, Preview,
      Runs, Schedule, Send, SendBody, Shape, Span, State, Step, StepPacing, StepPacingKind, Steps, Style, StylePart, TableRow, Tag, TagEvent, Take, Task, Test, TestStep, Text, Theme, ThemeToken,
     StepCase, ThenAt, Typed, Unit, Use, UseName, NodeCase, Chooses, Chooser, CaseWritten, CaseLines, Binds, Operator,
 };
@@ -1929,9 +1929,7 @@ impl Reader<'_> {
             words::SEND | words::SOURCE => {
                 let source = word == words::SOURCE;
                 cursor.expect_word(words::sent_word(source))?;
-                let place = if source {
-                    Some(cursor.side()?)
-                } else if cursor.name_follows() && words::SIDES.iter().any(|(side, _)| cursor.is_word(side)) {
+                let place = if cursor.name_follows() && words::SIDES.iter().any(|(side, _)| cursor.is_word(side)) {
                     Some(cursor.side()?)
                 } else {
                     None
@@ -1939,11 +1937,12 @@ impl Reader<'_> {
                 let name = cursor.name(if source { "the source's name" } else { "the send's name" })?;
                 let parameters = cursor.parameters((&line.text, line.start))?;
                 let answer = if cursor.eat(words::COLON) { Some(cursor.a_type()?) } else { None };
+                let needs = cursor.needs_clause()?;
                 cursor.finish()?;
                 // Steps may be written beneath any send, and beneath a
                 // source; the checker says where they are taken.
                 let body = if line.children.is_empty() { None } else { Some(self.send_body(line, answer.is_some())) };
-                Declaration::Send(Send { span, source, place, name, parameters, answer, body, comments: noted(line) })
+                Declaration::Send(Send { span, source, place, name, parameters, answer, body, needs, comments: noted(line) })
             }
             _ => return Ok(None),
         }))
@@ -1970,19 +1969,37 @@ impl Reader<'_> {
         SendBody { span, steps, answer }
     }
 
-    /// `export operation name(params...): ReturnType` and its bounded steps.
+    /// `export operation name(params...): ReturnType [needs ...]` and its bounded steps.
     fn operation(&mut self, mut cursor: Cursor, line: &Line) -> Read<Operation> {
         cursor.expect_word(words::OPERATION)?;
         let name = cursor.name("the operation's name")?;
         let parameters = cursor.parameters((&line.text, line.start))?;
         cursor.expect(words::COLON)?;
         let returns = cursor.a_type()?;
+        let mut needs = cursor.needs_clause()?;
         cursor.finish()?;
         if line.children.is_empty() {
             return Err(cursor.expected(SYNTAX_NOTHING_BENEATH, "the operation's steps indented beneath it"));
         }
-        let steps = self.operation_steps(&line.children);
-        Ok(Operation { span: line.block(), name, parameters, returns, steps, comments: noted(line) })
+        let mut step_lines = line.children.as_slice();
+        if let Some((first_child, rest)) = step_lines.split_first()
+            && first_word(first_child).as_deref() == Some(words::NEEDS)
+        {
+            if !needs.is_empty() {
+                return Err(Refused::new(
+                    SYNTAX_TWICE,
+                    first_child.own(),
+                    format!("`{}` is written twice: put it either on the header line or indented beneath it", words::NEEDS),
+                ));
+            }
+            needs = read_indented_needs(first_child)?;
+            step_lines = rest;
+        }
+        if step_lines.is_empty() {
+            return Err(cursor.expected(SYNTAX_NOTHING_BENEATH, "the operation's steps indented beneath it"));
+        }
+        let steps = self.operation_steps(step_lines);
+        Ok(Operation { span: line.block(), name, parameters, returns, needs, steps, comments: noted(line) })
     }
 
     fn operation_steps(&mut self, lines: &[Line]) -> Vec<OperationStep> {
@@ -2386,11 +2403,28 @@ impl Reader<'_> {
         cursor.expect_word(words::TAG)?;
         let word = cursor.since(at);
         let name = cursor.name("the tag's name")?;
-        let attributes = cursor.attributes()?;
+        let attributes = cursor.tag_attributes()?;
+        let mut needs = cursor.needs_clause()?;
+        cursor.finish()?;
         let mut field_lines = Vec::new();
         let mut events = Vec::new();
         for child in &line.children {
-            if !written_as_field(child) && first_word(child).as_deref() == Some(words::EVENT) {
+            if !written_as_field(child) && first_word(child).as_deref() == Some(words::NEEDS) {
+                let read = (|| -> Read<NeedsClause> {
+                    if !needs.is_empty() {
+                        return Err(Refused::new(
+                            SYNTAX_TWICE,
+                            child.own(),
+                            format!("`{}` is written twice on this tag", words::NEEDS),
+                        ));
+                    }
+                    read_indented_needs(child)
+                })();
+                match self.item(child, read) {
+                    Ok(clause) => needs = clause,
+                    Err(_) => self.lost.push(broken_first(child, true)),
+                }
+            } else if !written_as_field(child) && first_word(child).as_deref() == Some(words::EVENT) {
                 let read = (|| -> Read<TagEvent> {
                     let mut c = start(child)?;
                     c.expect_word(words::EVENT)?;
@@ -2414,7 +2448,7 @@ impl Reader<'_> {
             }
         }
         let fields = self.fields(&field_lines, true);
-        Ok(Tag { span: line.block(), word, name, attributes, fields, events, comments: noted(line) })
+        Ok(Tag { span: line.block(), word, name, attributes, fields, events, needs, comments: noted(line) })
     }
 
     /// A frame of a `keyframes` block: its head, `from`, `to`, a percent
@@ -3944,8 +3978,44 @@ fn asked(mut cursor: Cursor, line: &Line) -> Read<Asked> {
     Ok(Asked { span: line.block(), name, is, call, when, transient, persist, comments: noted(line) })
 }
 
-/// `resource [side] name: Type`: a value a host hands in, at the top of a
-/// file or, refused by the checker, in a component.
+/// Reads an indented `needs` line (`needs a, b`) or block (`needs` with one
+/// or more indented capability lines beneath it).
+impl Beneath for NeedsClause {
+    fn owns_beneath(&self) -> bool {
+        self.span
+            .is_some_and(|s| s.start.line != s.end.line)
+    }
+}
+
+fn read_indented_needs(line: &Line) -> Read<NeedsClause> {
+    let mut cursor = start(line)?;
+    let clause_start = cursor.here();
+    cursor.expect_word(words::NEEDS)?;
+    if !cursor.done() {
+        let items = cursor.needs_items()?;
+        cursor.finish()?;
+        childless(line, &format!("a `{}` line", words::NEEDS))?;
+        let end = items.last().map_or(line.end, |item| item.span.end);
+        return Ok(NeedsClause { span: Some(Span::new(clause_start, end)), items });
+    }
+    if line.children.is_empty() {
+        return Err(cursor.expected(
+            SYNTAX_NOTHING_BENEATH,
+            &format!("at least one capability listed after `{}` or indented beneath it", words::NEEDS),
+        ));
+    }
+    let mut items = Vec::new();
+    for child in &line.children {
+        childless(child, &format!("a capability under `{}`", words::NEEDS))?;
+        let mut child_cursor = start(child)?;
+        items.extend(child_cursor.needs_items()?);
+        child_cursor.finish()?;
+    }
+    Ok(NeedsClause { span: Some(line.block()), items })
+}
+
+/// `resource [side] name: Type [needs ...]`: a value a host hands in, at the
+/// top of a file or, refused by the checker, in a component.
 fn handed_in(mut cursor: Cursor, line: &Line) -> Read<Resource> {
     cursor.expect_word(words::RESOURCE)?;
     persist_before_name(&cursor, PERSIST_RESOURCE)?;
@@ -3958,9 +4028,10 @@ fn handed_in(mut cursor: Cursor, line: &Line) -> Read<Resource> {
     // `persist`, which only a state takes: read, for the checker to refuse.
     let (transient, persist) = last_words(&mut cursor)?;
     persist_last(&cursor, &persist, PERSIST_RESOURCE)?;
+    let needs = cursor.needs_clause()?;
     cursor.finish()?;
     childless(line, &format!("a `{}`", words::RESOURCE))?;
-    Ok(Resource { span: line.block(), place, name, is, transient, persist, comments: noted(line) })
+    Ok(Resource { span: line.block(), place, name, is, transient, persist, needs, comments: noted(line) })
 }
 
 /// The words last on a `resource`'s line, in any order: `transient`, once,

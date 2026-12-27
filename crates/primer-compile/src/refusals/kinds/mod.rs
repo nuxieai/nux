@@ -259,6 +259,7 @@ mod once_task_per;
 mod operation_body;
 mod operation_declaration;
 mod operation_host_ui;
+mod operation_needs;
 mod option_fallback;
 mod option_nested;
 mod option_question_dot;
@@ -801,6 +802,7 @@ pub mod public {
     pub use super::operation_body::OPERATION_BODY;
     pub use super::operation_declaration::OPERATION_DECLARATION;
     pub use super::operation_host_ui::OPERATION_HOST_UI;
+    pub use super::operation_needs::OPERATION_NEEDS;
     pub use super::option_fallback::OPTION_FALLBACK;
     pub use super::option_nested::OPTION_NESTED;
     pub use super::option_question_dot::OPTION_QUESTION_DOT;
@@ -1344,6 +1346,7 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(operation_body::ORDER), operation_body::OPERATION_BODY),
     (Some(operation_declaration::ORDER), operation_declaration::OPERATION_DECLARATION),
     (Some(operation_host_ui::ORDER), operation_host_ui::OPERATION_HOST_UI),
+    (Some(operation_needs::ORDER), operation_needs::OPERATION_NEEDS),
     (Some(option_fallback::ORDER), option_fallback::OPTION_FALLBACK),
     (Some(option_nested::ORDER), option_nested::OPTION_NESTED),
     (Some(option_question_dot::ORDER), option_question_dot::OPTION_QUESTION_DOT),
@@ -1972,6 +1975,7 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/operation_body.rs", operation_body::OPERATION_BODY),
     ("src/refusals/kinds/operation_declaration.rs", operation_declaration::OPERATION_DECLARATION),
     ("src/refusals/kinds/operation_host_ui.rs", operation_host_ui::OPERATION_HOST_UI),
+    ("src/refusals/kinds/operation_needs.rs", operation_needs::OPERATION_NEEDS),
     ("src/refusals/kinds/option_fallback.rs", option_fallback::OPTION_FALLBACK),
     ("src/refusals/kinds/option_nested.rs", option_nested::OPTION_NESTED),
     ("src/refusals/kinds/option_question_dot.rs", option_question_dot::OPTION_QUESTION_DOT),
@@ -2984,6 +2988,7 @@ const _: () = {
     let _: u32 = operation_body::ORDER;
     let _: u32 = operation_declaration::ORDER;
     let _: u32 = operation_host_ui::ORDER;
+    let _: u32 = operation_needs::ORDER;
     let _: u32 = option_fallback::ORDER;
     let _: &[&str] = option_fallback::WRITTEN;
     let _: u32 = option_nested::ORDER;

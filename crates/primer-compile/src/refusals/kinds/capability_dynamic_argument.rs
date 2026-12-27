@@ -5,13 +5,13 @@ use super::super::helpers::*;
 
 pub(crate) const ORDER: u32 = 492;
 
-/// A call to a library extern with a parameterized `@capability` template
+/// A call to a library extern with a parameterized `needs` template
 /// (such as `sibling.<alias>.<operation>`) where a placeholder parameter was
 /// not passed as a valid static string literal.
 pub const CAPABILITY_DYNAMIC_ARGUMENT: Kind = Kind {
     id: "capability.dynamic_argument",
     unit: Unit::Place,
-    rule: "Parameters referenced in a library extern's `@capability` template must be passed as valid lowercase string literals so required capabilities can be derived statically.",
+    rule: "Parameters referenced in a library extern's `needs` capability template must be passed as valid lowercase string literals so required capabilities can be derived statically.",
     fix: "Pass a plain quoted lowercase identifier literal (such as `\"offer_review\"`) for this capability parameter.",
     wrong: wrong_with_catalog(
         main!("\
@@ -30,8 +30,7 @@ component App
         &[File {
             path: "acme/tools",
             text: "\
-// @capability sibling.<alias>.<op> effect=stage_draft draft_required=true
-send client run_op(alias: string, op: string)
+send run_op(alias: string, op: string)  needs sibling.<alias>.<op>, draft
 ",
         }],
         crate::CatalogSpec::SANDBOXED,

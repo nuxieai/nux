@@ -92,8 +92,8 @@ pub(super) struct TagInfo<'a> {
     pub(super) widget_props_by_name: HashMap<&'a str, usize>,
     /// Typed event declarations for `TagKind::Widget` (resolved in [`Checker::resolve_library_widgets`]).
     pub(super) widget_events: Vec<WidgetEvent<'a>>,
-    /// Parsed `// @capability` annotation on a library `tag` declaration.
-    pub(super) capability: Option<crate::capabilities::CapabilityAnnotation>,
+    /// Parsed `needs` capabilities declared on a library `tag`.
+    pub(super) needs: Option<crate::capabilities::DeclaredNeeds>,
 }
 
 impl<'a> TagInfo<'a> {
@@ -421,7 +421,7 @@ impl<'a> Checker<'a> {
                     widget_props: Vec::new(),
                     widget_props_by_name: HashMap::new(),
                     widget_events: Vec::new(),
-                    capability: None,
+                    needs: None,
                 });
                 return Item::Tag(id);
             }
@@ -469,7 +469,7 @@ impl<'a> Checker<'a> {
             widget_props: Vec::new(),
             widget_props_by_name: HashMap::new(),
             widget_events: Vec::new(),
-            capability: None,
+            needs: None,
         });
         Item::Tag(id)
     }

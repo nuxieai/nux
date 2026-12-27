@@ -111,6 +111,17 @@ pub struct ComponentId(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TokenId(pub usize);
 
+/// One capability listed in an `export operation`'s `needs` clause that no
+/// extern call or library resource read inside the operation uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnusedOperationNeed {
+    pub file: FileId,
+    pub span: Span,
+    pub operation: String,
+    pub capability: String,
+    pub edit: Option<crate::refusals::Edit>,
+}
+
 /// Style source body + resolved base index captured for incremental lowering probes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProbeStyle {
@@ -163,8 +174,8 @@ pub struct Checked {
     pub targets: Vec<String>,
     /// Deterministic, deduplicated, sorted capability identifiers statically
     /// derived from all production library externs and resources used by this
-    /// program (covering built-in `nux/*` capabilities and `@capability`
-    /// metadata on external library packages).
+    /// program (covering built-in `nux/*` capabilities and `needs` clauses
+    /// on external library packages).
     pub required_capabilities: Vec<String>,
     /// Deterministic, deduplicated, sorted tag names of external-library host
     /// widgets (`tag <name> host="..."`) instantiated in production views.
@@ -172,6 +183,9 @@ pub struct Checked {
     /// Compiled bounded `export operation` descriptors and step programs
     /// (`nux.operations.v1`), empty when no operations are declared.
     pub compiled_operations: primer_plan::CompiledOperations,
+    /// Unused capabilities declared in `export operation ... needs ...` clauses
+    /// (surfaced by warning `operation.unused_need`).
+    pub operation_unused_needs: Vec<UnusedOperationNeed>,
     /// The steps of each `send server` that has lines beneath it, in the
     /// order the sends are declared: what the server program is written
     /// from ([`StepsDecl`]).

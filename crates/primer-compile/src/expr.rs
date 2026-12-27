@@ -12,7 +12,7 @@
 //! line of `name=value` pairs is read without separators.
 
 use crate::syntax::{
-    Argument, Attribute, Case, CaseMark, CaseWritten, Chooser, Comment, Duration, Expr, ExprKind, Field, Name, Operator, Parameter, Pattern, Pos, Refused, Rule,
+    Argument, Attribute, Case, CaseMark, CaseWritten, Chooser, Comment, Duration, Expr, ExprKind, Field, Name, Need, NeedsClause, Operator, Parameter, Pattern, Pos, Refused, Rule,
     SideAt, Span, TemplatePart, Text, TimeOfDay, Type, TypeKind, along,
 };
 use crate::foreign::Side;
@@ -662,6 +662,83 @@ impl Cursor {
             attributes.push(self.attribute()?);
         }
         Ok(attributes)
+    }
+
+    /// `name=value` pairs on a `tag` header line, stopping before a trailing
+    /// `needs` capability clause (while still allowing a `needs=...` attribute).
+    pub fn tag_attributes(&mut self) -> Read<Vec<Attribute>> {
+        let mut attributes = Vec::new();
+        while !self.done() {
+            if self.is_word(words::NEEDS) && !self.at_attribute() {
+                break;
+            }
+            if !self.at_attribute() {
+                return Err(self.expected(SYNTAX_EXPECTED, &format!("an attribute, as `name{}value`", words::EQUALS)));
+            }
+            attributes.push(self.attribute()?);
+        }
+        Ok(attributes)
+    }
+
+    /// Reads an optional trailing `needs <cap>, <cap>...` clause.
+    pub fn needs_clause(&mut self) -> Read<NeedsClause> {
+        let start = self.here();
+        if !self.eat_word(words::NEEDS) {
+            return Ok(NeedsClause::default());
+        }
+        let items = self.needs_items()?;
+        let end = items.last().map_or(self.last, |item| item.span.end);
+        Ok(NeedsClause { span: Some(Span::new(start, end)), items })
+    }
+
+    /// Reads one or more comma-separated capability patterns (`drafts.read`,
+    /// `sibling.<alias>.<operation>`, `draft`, `host_ui`, ...).
+    pub fn needs_items(&mut self) -> Read<Vec<Need>> {
+        let mut items = vec![self.need_pattern()?];
+        while self.eat(words::COMMA) {
+            items.push(self.need_pattern()?);
+        }
+        Ok(items)
+    }
+
+    /// Reads one contiguous capability pattern token run (`Name`, `.`, `/`,
+    /// `<`, `>` with no whitespace inside).
+    pub fn need_pattern(&mut self) -> Read<Need> {
+        let Some(first) = self.tokens.get(self.index) else {
+            return Err(self.expected(SYNTAX_EXPECTED, "a capability name (for example `drafts.read` or `draft`)"));
+        };
+        let Token::Name(head) = &first.token else {
+            return Err(self.expected(SYNTAX_EXPECTED, "a capability name (for example `drafts.read` or `draft`)"));
+        };
+        let start = first.start;
+        let mut end = first.end;
+        let mut pattern = head.clone();
+        self.advance();
+
+        while let Some(next) = self.tokens.get(self.index) {
+            if next.spaced {
+                break;
+            }
+            match &next.token {
+                Token::Name(part) => {
+                    pattern.push_str(part);
+                    end = next.end;
+                    self.advance();
+                }
+                Token::Mark(mark)
+                    if *mark == words::DOT
+                        || *mark == words::ENUM_OPEN
+                        || *mark == words::ENUM_CLOSE
+                        || *mark == "/" =>
+                {
+                    pattern.push_str(mark);
+                    end = next.end;
+                    self.advance();
+                }
+                _ => break,
+            }
+        }
+        Ok(Need { span: Span::new(start, end), pattern })
     }
 
     /// `name=value` pairs on a test or take step, stopping before

@@ -215,3 +215,122 @@ fn nux_fix_no_warnings_still_refuses_emission_errors() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn capabilities_v1_and_nux_fix_upgrade_library_and_export_operations_end_to_end() {
+    let dir = temp_dir("capabilities-v1-e2e");
+    let lib_dir = dir.join("packages/drafts");
+    let app_dir = dir.join("tool");
+    fs::create_dir_all(&lib_dir).expect("mkdir lib");
+    fs::create_dir_all(&app_dir).expect("mkdir tool");
+
+    fs::write(
+        lib_dir.join("nux.toml"),
+        "[lib]\nname = \"acme/drafts\"\nversion = \"1.0.0\"\nhost = \"acme/workspace@1\"\n",
+    )
+    .expect("write lib toml");
+    fs::write(
+        lib_dir.join("main.pr"),
+        "\
+shape Scope
+  head: number
+
+// Active workspace scope.
+// @capability drafts.read effect=read draft_required=false
+resource client scope: Scope
+
+// Stages a bump into the active draft.
+// @capability drafts.stage effect=stage_draft draft_required=true
+send client bump(head: number): Scope
+",
+    )
+    .expect("write lib pr");
+
+    fs::write(
+        app_dir.join("nux.toml"),
+        "\
+[app]
+name = \"cap-tool\"
+version = \"1.0.0\"
+host = \"acme/workspace@1\"
+catalog = \"sandboxed\"
+
+[capabilities]
+required = [\"drafts.read\", \"drafts.stage\"]
+
+[dependencies]
+\"acme/drafts\" = { path = \"../packages/drafts\" }
+",
+    )
+    .expect("write app toml");
+    fs::write(
+        app_dir.join("main.pr"),
+        "\
+use Scope, scope, bump from \"acme/drafts\"
+
+shape Out
+  ok: boolean
+
+export operation apply_bump(): Scope
+  let next = bump(head=scope.head)
+  next
+
+export operation pure_check(): Out
+  needs
+    drafts.read
+  Out(ok=true)
+
+event client started()
+
+component App
+  on started
+    done
+  action done
+    exit
+",
+    )
+    .expect("write app pr");
+
+    // 1. Migrate legacy `// @capability` comments in the library package.
+    let (mig_code, mig_out) = invoke(&[
+        "migrate",
+        "capabilities-v1",
+        lib_dir.to_str().expect("path"),
+        "--verify",
+        "--write",
+    ]);
+    assert_eq!(mig_code, CLEAN, "migrate failed:\n{mig_out}");
+    let migrated_lib = fs::read_to_string(lib_dir.join("main.pr")).expect("read lib");
+    assert!(
+        migrated_lib.contains("// Active workspace scope.\nresource scope: Scope  needs drafts.read"),
+        "expected preserved doc comment and needs clause:\n{migrated_lib}"
+    );
+    assert!(
+        migrated_lib.contains("// Stages a bump into the active draft.\nsend bump(head: number): Scope  needs drafts.stage, draft"),
+        "expected preserved doc comment and needs clause:\n{migrated_lib}"
+    );
+    assert!(!migrated_lib.contains("@capability"), "{migrated_lib}");
+
+    // 2. `nux fix --write` on the tool auto-populates missing `needs` on `apply_bump`
+    //    AND prunes the unused indented `needs` block on `pure_check`.
+    let app_str = app_dir.to_str().expect("path");
+    let (fix_code, fix_out) = invoke(&["fix", app_str, "--write", "--json"]);
+    assert_eq!(fix_code, CLEAN, "nux fix failed:\n{fix_out}");
+    let fixed_app = fs::read_to_string(app_dir.join("main.pr")).expect("read app");
+    assert!(
+        fixed_app.contains("export operation apply_bump(): Scope  needs drafts.read, drafts.stage, draft"),
+        "expected populated needs on apply_bump:\n{fixed_app}"
+    );
+    assert!(
+        fixed_app.contains("export operation pure_check(): Out\n  Out(ok=true)"),
+        "expected cleanly deleted indented needs block on pure_check:\n{fixed_app}"
+    );
+
+    // 3. Final `nux check` passes clean with zero refusals and zero warnings.
+    let (check_code, check_out) = invoke(&["check", app_str, "--json"]);
+    assert_eq!(check_code, CLEAN, "post-fix check failed:\n{check_out}");
+    let check_json: serde_json::Value = serde_json::from_str(&check_out).expect("json");
+    assert_eq!(check_json["warnings"].as_array().map(Vec::len), Some(0), "{check_out}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -611,8 +611,7 @@ fn sandboxed_catalog_enforces_capabilities_required_in_nux_toml_and_manifest() {
         r#"shape Result
   ok: boolean
 
-// @capability ops.read effect=read draft_required=false
-source client status(): Result
+source status(): Result  needs ops.read
 "#,
     );
     dir.write(
