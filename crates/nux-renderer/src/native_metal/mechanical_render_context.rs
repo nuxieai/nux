@@ -23,7 +23,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue, MTLDevice, MTLPixelFormat,
-    MTLTexture,
+    MTLResource, MTLTexture, MTLTextureType, MTLTextureUsage,
 };
 
 use crate::mechanical_metal_implementation as mechanical_metal;
@@ -232,6 +232,52 @@ impl MechanicalRenderTargetOwner {
         let native = unsafe { Retained::retain(core::ptr::from_ref(native).cast_mut()) }?;
         Some(unsafe { Retained::cast_unchecked::<ProtocolObject<dyn MTLTexture>>(native) })
     }
+
+    fn target_texture_ptr(&self) -> Option<*const ProtocolObject<dyn MTLTexture>> {
+        let native = self.metal.m_targetTexture.as_ref()?.native_object()?;
+        Some(core::ptr::from_ref(native).cast())
+    }
+
+    #[cfg(test)]
+    fn test_identity(&self) -> RenderTargetTestIdentity {
+        let ptr = |handle: &Option<mechanical_metal::source_execution::OwnedMetalHandle>| {
+            handle
+                .as_ref()
+                .and_then(|owned| owned.native_object())
+                .map(|obj| core::ptr::from_ref(obj) as usize)
+        };
+        RenderTargetTestIdentity {
+            owner_ptr: core::ptr::from_ref(self) as usize,
+            format: self.metal.format(),
+            width: self.metal.base.width(),
+            height: self.metal.base.height(),
+            coverage_pls: ptr(&self.metal.m_coverageMemorylessTexture),
+            clip_pls: ptr(&self.metal.m_clipMemorylessTexture),
+            scratch_pls: ptr(&self.metal.m_scratchColorMemorylessTexture),
+            depth_stencil: ptr(&self.metal.m_depthStencilTexture),
+            dst_color: ptr(&self.metal.m_dstColorTexture),
+            color_atomic: ptr(&self.metal.m_colorAtomicBuffer),
+            coverage_atomic: ptr(&self.metal.m_coverageAtomicBuffer),
+            clip_atomic: ptr(&self.metal.m_clipAtomicBuffer),
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RenderTargetTestIdentity {
+    owner_ptr: usize,
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+    coverage_pls: Option<usize>,
+    clip_pls: Option<usize>,
+    scratch_pls: Option<usize>,
+    depth_stencil: Option<usize>,
+    dst_color: Option<usize>,
+    color_atomic: Option<usize>,
+    coverage_atomic: Option<usize>,
+    clip_atomic: Option<usize>,
 }
 
 impl Drop for MechanicalRenderTargetOwner {
@@ -2705,6 +2751,545 @@ mod committed_frame_guard_tests {
         factory.wait_for_gpu().expect("drain after adopted image drop");
         assert!(!factory.has_async_gpu_error());
     }
+
+    #[test]
+    fn replace_target_reuses_render_target_and_allocates_zero_pls_textures_across_drawable_frames() {
+        use objc2::rc::autoreleasepool;
+        use objc2_core_foundation::CGSize;
+        use objc2_metal::{MTLBuffer, MTLDevice, MTLPixelFormat, MTLResourceOptions};
+        use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+
+        let factory = NativeMetalFactory::new(32, 32).expect("native Metal test factory");
+        let layer = CAMetalLayer::new();
+        layer.setDevice(Some(&factory.retained_metal_device()));
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        layer.setFramebufferOnly(false);
+        layer.setDrawableSize(CGSize::new(32.0, 32.0));
+        layer.setMaximumDrawableCount(3);
+
+        let mechanical = factory.mechanical_context().expect("mechanical context");
+        let initial_identity = mechanical
+            .borrow()
+            .target_identity_for_test()
+            .expect("initial render target");
+
+        // Warm frame 0 so any one-time lazy context textures (gradient/tess/etc.)
+        // are already initialized before measuring steady-state drawable swaps.
+        autoreleasepool(|_| {
+            let drawable = layer.nextDrawable().expect("warmup drawable");
+            let frame = factory
+                .begin_drawable_frame(&drawable, 0xff10_2030)
+                .expect("warmup frame");
+            frame.finish().expect("warmup finish");
+        });
+        factory.wait_for_gpu().expect("drain warmup frame");
+
+        let allocs_before = mechanical.borrow().texture_allocation_count_for_test();
+        let slots_before = mechanical.borrow().registry_slot_count_for_test();
+        let warm_identity = mechanical
+            .borrow()
+            .target_identity_for_test()
+            .expect("warm render target");
+
+        let frame_count = 12_usize;
+        let stride = 256_usize;
+        let readback_buf = factory
+            .retained_metal_device()
+            .newBufferWithLength_options(stride * 32, MTLResourceOptions::StorageModeShared)
+            .expect("readback buffer");
+
+        let mut begin_reused_count = 0_usize;
+        let mut finish_reused_count = 0_usize;
+
+        for frame_idx in 0..frame_count {
+            let color = if frame_idx % 2 == 0 {
+                0xff20_4060
+            } else {
+                0xff60_3020
+            };
+            autoreleasepool(|_| {
+                let drawable = layer
+                    .nextDrawable()
+                    .expect("CAMetalLayer must not starve its 3-drawable pool");
+                let frame = factory
+                    .begin_drawable_frame(&drawable, color)
+                    .expect("begin drawable frame");
+                if mechanical.borrow().target_identity_for_test() == Some(warm_identity) {
+                    begin_reused_count += 1;
+                }
+                if frame_idx == 0 || frame_idx + 1 == frame_count {
+                    let readback = crate::native_metal::NativeMetalReadback::new(
+                        &drawable.texture(),
+                        &readback_buf,
+                        stride,
+                    )
+                    .expect("valid readback");
+                    frame
+                        .finish_with_readback(Some(&readback))
+                        .expect("finish with readback");
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            readback_buf.contents().as_ptr().cast::<u8>(),
+                            stride * 32,
+                        )
+                    };
+                    let px = &bytes[16 * stride + 16 * 4..16 * stride + 16 * 4 + 4];
+                    let expected = if frame_idx % 2 == 0 {
+                        [0x60_u8, 0x40, 0x20, 0xff]
+                    } else {
+                        [0x20_u8, 0x30, 0x60, 0xff]
+                    };
+                    assert_eq!(px, &expected, "frame {frame_idx} readback pixel mismatch");
+                } else {
+                    frame.finish().expect("finish pipelined drawable frame");
+                }
+                if mechanical.borrow().target_identity_for_test() == Some(warm_identity) {
+                    finish_reused_count += 1;
+                }
+            });
+        }
+        factory.wait_for_gpu().expect("drain steady-state frames");
+
+        let allocs_after = mechanical.borrow().texture_allocation_count_for_test();
+        let slots_after = mechanical.borrow().registry_slot_count_for_test();
+        let delta_allocs = allocs_after - allocs_before;
+        eprintln!(
+            "steady_state_drawable_frames={frame_count} texture_allocs_delta={delta_allocs} begin_reused={begin_reused_count}/{frame_count} finish_reused={finish_reused_count}/{frame_count} registry_slots_before={slots_before} registry_slots_after={slots_after}"
+        );
+        assert_eq!(
+            warm_identity, initial_identity,
+            "warmup frame 0 must also reuse the initial RenderTargetMetal"
+        );
+        assert_eq!(
+            begin_reused_count, frame_count,
+            "every frame begin must reuse the exact RenderTargetMetal and PLS textures"
+        );
+        assert_eq!(
+            finish_reused_count, frame_count,
+            "every frame finish restore must reuse the exact RenderTargetMetal and PLS textures"
+        );
+        assert_eq!(
+            delta_allocs, 0,
+            "steady-state drawable frames must allocate 0 auxiliary Metal textures (got {delta_allocs} across {frame_count} frames)"
+        );
+        assert!(
+            slots_after <= slots_before + 4,
+            "Objc2MetalExecution registry must reclaim target aliases instead of growing with frame count (before={slots_before}, after={slots_after})"
+        );
+    }
+
+    #[test]
+    fn replace_target_recreates_render_target_on_resize_or_pixel_format_change() {
+        use objc2_metal::{MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTextureDescriptor, MTLTextureUsage};
+
+        let mut factory = NativeMetalFactory::new(16, 16).expect("native Metal test factory");
+        let device = factory.retained_metal_device();
+        let mechanical = factory.mechanical_context().expect("mechanical context");
+        let supports_raster_ordering = mechanical
+            .borrow()
+            .source_capabilities()
+            .supports_raster_ordering;
+
+        let make_rt_texture = |width: u32, height: u32, format: MTLPixelFormat| {
+            let descriptor = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    format,
+                    width as usize,
+                    height as usize,
+                    false,
+                )
+            };
+            descriptor.setStorageMode(MTLStorageMode::Shared);
+            descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+            device
+                .newTextureWithDescriptor(&descriptor)
+                .expect("allocate test target texture")
+        };
+
+        let initial_id = mechanical
+            .borrow()
+            .target_identity_for_test()
+            .expect("initial target");
+        let allocs_start = mechanical.borrow().texture_allocation_count_for_test();
+
+        // 1. Same (width, height, format) with a different texture reuses RenderTargetMetal.
+        let same_fmt_tex = make_rt_texture(16, 16, MTLPixelFormat::BGRA8Unorm);
+        mechanical
+            .borrow_mut()
+            .replace_target(same_fmt_tex.clone(), 16, 16)
+            .expect("same-spec replace_target");
+        assert_eq!(
+            mechanical.borrow().target_identity_for_test(),
+            Some(initial_id)
+        );
+        assert_eq!(
+            mechanical.borrow().texture_allocation_count_for_test(),
+            allocs_start
+        );
+
+        // 2. Identical texture pointer is an allocation-free no-op.
+        mechanical
+            .borrow_mut()
+            .replace_target(same_fmt_tex, 16, 16)
+            .expect("identical-texture replace_target");
+        assert_eq!(
+            mechanical.borrow().target_identity_for_test(),
+            Some(initial_id)
+        );
+        assert_eq!(
+            mechanical.borrow().texture_allocation_count_for_test(),
+            allocs_start
+        );
+
+        // 3. Invalid inputs fail closed without replacing or mutating the installed target.
+        let wrong_size_tex = make_rt_texture(24, 16, MTLPixelFormat::BGRA8Unorm);
+        assert!(mechanical
+            .borrow_mut()
+            .replace_target(wrong_size_tex, 16, 16)
+            .is_err());
+        let unsupported_fmt_tex = make_rt_texture(16, 16, MTLPixelFormat::R8Unorm);
+        assert!(mechanical
+            .borrow_mut()
+            .replace_target(unsupported_fmt_tex, 16, 16)
+            .is_err());
+        let non_rt_descriptor = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                MTLPixelFormat::BGRA8Unorm,
+                16,
+                16,
+                false,
+            )
+        };
+        non_rt_descriptor.setStorageMode(MTLStorageMode::Shared);
+        non_rt_descriptor.setUsage(MTLTextureUsage::ShaderRead);
+        let non_rt_tex = device
+            .newTextureWithDescriptor(&non_rt_descriptor)
+            .expect("non-RT texture");
+        assert!(mechanical
+            .borrow_mut()
+            .replace_target(non_rt_tex, 16, 16)
+            .is_err());
+        assert_eq!(
+            mechanical.borrow().target_identity_for_test(),
+            Some(initial_id),
+            "rejected replace_target calls must leave existing RenderTargetMetal intact"
+        );
+        assert_eq!(
+            mechanical.borrow().texture_allocation_count_for_test(),
+            allocs_start
+        );
+
+        // 4. Resize recreates RenderTargetMetal with the new dimensions and renders cleanly.
+        factory.resize(40, 24).expect("resize factory");
+        let resized_id = mechanical
+            .borrow()
+            .target_identity_for_test()
+            .expect("resized target");
+        assert_ne!(
+            resized_id.owner_ptr, initial_id.owner_ptr,
+            "resize must recreate RenderTargetMetal"
+        );
+        assert_eq!((resized_id.width, resized_id.height), (40, 24));
+        if supports_raster_ordering {
+            assert_eq!(
+                mechanical.borrow().texture_allocation_count_for_test() - allocs_start,
+                3,
+                "resize must allocate 3 new memoryless PLS textures"
+            );
+            assert_ne!(resized_id.coverage_pls, initial_id.coverage_pls);
+            assert_ne!(resized_id.clip_pls, initial_id.clip_pls);
+            assert_ne!(resized_id.scratch_pls, initial_id.scratch_pls);
+        }
+        let frame = factory.begin_frame(0xff33_6699).expect("resized frame");
+        let pixels = frame.finish().expect("resized readback");
+        assert_eq!(pixels.len(), 40 * 24 * 4);
+        assert_eq!(&pixels[0..4], &[0x33, 0x66, 0x99, 0xff]);
+
+        // 5. Pixel format change recreates RenderTargetMetal; subsequent swaps in the new format reuse it.
+        let allocs_before_fmt = mechanical.borrow().texture_allocation_count_for_test();
+        let rgba8_a = make_rt_texture(40, 24, MTLPixelFormat::RGBA8Unorm);
+        let rgba8_b = make_rt_texture(40, 24, MTLPixelFormat::RGBA8Unorm);
+        mechanical
+            .borrow_mut()
+            .replace_target(rgba8_a, 40, 24)
+            .expect("switch to RGBA8Unorm");
+        let rgba8_id = mechanical
+            .borrow()
+            .target_identity_for_test()
+            .expect("RGBA8 target");
+        assert_ne!(
+            rgba8_id.owner_ptr, resized_id.owner_ptr,
+            "format change must recreate RenderTargetMetal"
+        );
+        assert_eq!(rgba8_id.format, super::PixelFormat::RGBA8Unorm);
+        let allocs_after_fmt = mechanical.borrow().texture_allocation_count_for_test();
+        if supports_raster_ordering {
+            assert_eq!(allocs_after_fmt - allocs_before_fmt, 3);
+        }
+        mechanical
+            .borrow_mut()
+            .replace_target(rgba8_b, 40, 24)
+            .expect("reuse RGBA8Unorm RenderTargetMetal");
+        assert_eq!(
+            mechanical.borrow().target_identity_for_test(),
+            Some(rgba8_id),
+            "second RGBA8Unorm swap must reuse the RGBA8Unorm RenderTargetMetal"
+        );
+        assert_eq!(
+            mechanical.borrow().texture_allocation_count_for_test(),
+            allocs_after_fmt
+        );
+
+        // 6. Atomic-mode lazy storage buffers are also preserved across same-spec swaps.
+        let mut atomic_factory = NativeMetalFactory::new_with_context_options(
+            16,
+            16,
+            crate::NativeMetalContextOptions {
+                disable_framebuffer_reads: true,
+                ..Default::default()
+            },
+        )
+        .expect("atomic Metal test factory");
+        let atomic_mechanical = atomic_factory
+            .mechanical_context()
+            .expect("atomic mechanical context");
+        {
+            use nux_render_api::{Factory, FillRule, RawPath, RenderPaintStyle, Renderer};
+            let mut raw = RawPath::new();
+            raw.move_to(0.0, 0.0);
+            raw.line_to(16.0, 0.0);
+            raw.line_to(16.0, 16.0);
+            raw.line_to(0.0, 16.0);
+            raw.close();
+            let path = atomic_factory.make_render_path(raw, FillRule::NonZero);
+            let mut paint = atomic_factory.make_render_paint();
+            paint.style(RenderPaintStyle::Fill);
+            paint.color(0xff20_9040);
+            let mut atomic_frame0 = atomic_factory
+                .begin_frame(0xff10_2030)
+                .expect("atomic frame 0");
+            atomic_frame0.draw_path(path.as_ref(), paint.as_ref());
+            let _ = atomic_frame0.finish().expect("atomic frame 0 finish");
+        }
+        let atomic_id_after_f0 = atomic_mechanical
+            .borrow()
+            .target_identity_for_test()
+            .expect("atomic target after frame 0");
+        assert!(
+            atomic_id_after_f0.coverage_atomic.is_some() && atomic_id_after_f0.clip_atomic.is_some(),
+            "atomic frame 0 must realize lazy coverage/clip atomic buffers"
+        );
+        let atomic_allocs_after_f0 = atomic_mechanical.borrow().texture_allocation_count_for_test();
+        let atomic_swap_tex = make_rt_texture(16, 16, MTLPixelFormat::BGRA8Unorm);
+        atomic_mechanical
+            .borrow_mut()
+            .replace_target(atomic_swap_tex, 16, 16)
+            .expect("atomic same-spec swap");
+        assert_eq!(
+            atomic_mechanical.borrow().target_identity_for_test(),
+            Some(atomic_id_after_f0),
+            "atomic swap must preserve RenderTargetMetal and its lazy atomic buffers"
+        );
+        assert_eq!(
+            atomic_mechanical.borrow().texture_allocation_count_for_test(),
+            atomic_allocs_after_f0
+        );
+    }
+
+    #[test]
+    fn drawable_and_replaced_target_textures_are_released_cleanly_without_leaks() {
+        use objc2::rc::{Weak, autoreleasepool};
+        use objc2_core_foundation::CGSize;
+        use objc2_metal::{MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTextureDescriptor, MTLTextureUsage};
+        use objc2_quartz_core::CAMetalLayer;
+
+        let factory = NativeMetalFactory::new(16, 16).expect("native Metal test factory");
+        let device = factory.retained_metal_device();
+        let mechanical = factory.mechanical_context().expect("mechanical context");
+        let restore_texture = factory.target_texture.borrow().clone();
+
+        let make_rt_texture = || {
+            let descriptor = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    MTLPixelFormat::BGRA8Unorm,
+                    16,
+                    16,
+                    false,
+                )
+            };
+            descriptor.setStorageMode(MTLStorageMode::Shared);
+            descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+            device
+                .newTextureWithDescriptor(&descriptor)
+                .expect("allocate test target texture")
+        };
+
+        // 1. Direct in-place swap releases the previous texture immediately.
+        let weak_first = autoreleasepool(|_| {
+            let first = make_rt_texture();
+            let second = make_rt_texture();
+            let weak = Weak::new(&*first);
+            mechanical
+                .borrow_mut()
+                .replace_target(first, 16, 16)
+                .expect("install first texture");
+            assert!(weak.load().is_some(), "installed texture must remain live");
+            mechanical
+                .borrow_mut()
+                .replace_target(second, 16, 16)
+                .expect("swap to second texture in-place");
+            weak
+        });
+        assert!(
+            weak_first.load().is_none(),
+            "in-place set_target_texture swap must immediately release the previous MTLTexture"
+        );
+
+        // 2. clear_target_texture detaches m_targetTexture immediately without destroying PLS storage.
+        let id_before_clear = mechanical
+            .borrow()
+            .target_identity_for_test()
+            .expect("target before clear");
+        let allocs_before_clear = mechanical.borrow().texture_allocation_count_for_test();
+        let weak_detached = autoreleasepool(|_| {
+            let temp = make_rt_texture();
+            let weak = Weak::new(&*temp);
+            mechanical
+                .borrow_mut()
+                .replace_target(temp, 16, 16)
+                .expect("install temp texture");
+            mechanical.borrow_mut().clear_target_texture();
+            weak
+        });
+        assert!(
+            weak_detached.load().is_none(),
+            "clear_target_texture must immediately release m_targetTexture"
+        );
+        assert_eq!(
+            mechanical.borrow().target_identity_for_test(),
+            Some(id_before_clear),
+            "clear_target_texture must keep the RenderTargetMetal and PLS storage alive"
+        );
+        mechanical
+            .borrow_mut()
+            .replace_target(restore_texture, 16, 16)
+            .expect("reattach restore texture");
+        assert_eq!(
+            mechanical.borrow().texture_allocation_count_for_test(),
+            allocs_before_clear,
+            "reattaching after clear_target_texture must allocate 0 textures"
+        );
+
+        let layer = CAMetalLayer::new();
+        layer.setDevice(Some(&device));
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        layer.setFramebufferOnly(false);
+        layer.setDrawableSize(CGSize::new(16.0, 16.0));
+        layer.setMaximumDrawableCount(3);
+
+        // 3. Normal drawable present detaches the target texture immediately on finish
+        //    (before GPU wait) and releases both the drawable and target texture cleanly.
+        let (weak_drawable, weak_standalone_tex) = autoreleasepool(|_| {
+            let drawable = layer.nextDrawable().expect("present drawable");
+            let standalone = make_rt_texture();
+            let weak_d = Weak::new(&*drawable);
+            let weak_s = Weak::new(&*standalone);
+            let frame = factory
+                .begin_drawable_frame_parts(drawable.as_ref(), standalone, 0xff11_2233, false)
+                .expect("begin present frame");
+            drop(drawable);
+            frame.finish().expect("finish present frame");
+            assert!(
+                mechanical
+                    .borrow()
+                    .target_matches(&factory.target_texture.borrow(), 16, 16),
+                "finish must restore offscreen target_texture immediately before GPU wait"
+            );
+            factory.wait_for_gpu().expect("wait for present");
+            (weak_d, weak_s)
+        });
+        assert!(
+            weak_standalone_tex.load().is_none(),
+            "finished drawable frame must not retain the previous target MTLTexture"
+        );
+        assert!(
+            weak_drawable.load().is_none(),
+            "finished drawable frame must not retain CAMetalDrawable"
+        );
+
+        // 4. Direct CAMetalDrawable frame releases the CAMetalDrawable cleanly after present.
+        let weak_layer_drawable = autoreleasepool(|_| {
+            let drawable = layer.nextDrawable().expect("direct layer drawable");
+            let weak_d = Weak::new(&*drawable);
+            let frame = factory
+                .begin_drawable_frame(&drawable, 0xff22_3344)
+                .expect("begin direct drawable frame");
+            drop(drawable);
+            frame.finish().expect("finish direct drawable frame");
+            assert!(
+                mechanical
+                    .borrow()
+                    .target_matches(&factory.target_texture.borrow(), 16, 16),
+                "finish must restore offscreen target_texture immediately"
+            );
+            factory.wait_for_gpu().expect("wait for direct present");
+            weak_d
+        });
+        assert!(
+            weak_layer_drawable.load().is_none(),
+            "direct CAMetalDrawable frame must not retain CAMetalDrawable past present"
+        );
+
+        // 5. Abandoned/dropped drawable frame releases both drawable and texture immediately.
+        let (weak_abandoned_d, weak_abandoned_s) = autoreleasepool(|_| {
+            let drawable = layer.nextDrawable().expect("abandoned drawable");
+            let standalone = make_rt_texture();
+            let weak_d = Weak::new(&*drawable);
+            let weak_s = Weak::new(&*standalone);
+            let frame = factory
+                .begin_drawable_frame_parts(drawable.as_ref(), standalone, 0xff44_5566, false)
+                .expect("begin abandoned frame");
+            drop(drawable);
+            drop(frame);
+            (weak_d, weak_s)
+        });
+        assert!(
+            weak_abandoned_s.load().is_none(),
+            "dropped drawable frame must immediately release target MTLTexture"
+        );
+        assert!(
+            weak_abandoned_d.load().is_none(),
+            "dropped drawable frame must immediately release CAMetalDrawable"
+        );
+
+        // 6. Failed finish_present (detached queue) releases both drawable and texture immediately.
+        let saved_queue = factory.retained_metal_queue();
+        factory.set_metal_command_queue(None);
+        let (weak_failed_d, weak_failed_s) = autoreleasepool(|_| {
+            let drawable = layer.nextDrawable().expect("error-path drawable");
+            let standalone = make_rt_texture();
+            let weak_d = Weak::new(&*drawable);
+            let weak_s = Weak::new(&*standalone);
+            let frame = factory
+                .begin_drawable_frame_parts(drawable.as_ref(), standalone, 0xff77_8899, false)
+                .expect("begin error-path frame");
+            drop(drawable);
+            assert!(
+                frame.finish().is_err(),
+                "finish without a command queue must return Err"
+            );
+            (weak_d, weak_s)
+        });
+        factory.set_metal_command_queue(saved_queue);
+        assert!(
+            weak_failed_s.load().is_none(),
+            "failed drawable frame must immediately release target MTLTexture"
+        );
+        assert!(
+            weak_failed_d.load().is_none(),
+            "failed drawable frame must immediately release CAMetalDrawable"
+        );
+    }
 }
 
 /// Uncommitted per-frame shared Metal command buffer coalescing ORE passes,
@@ -3244,11 +3829,13 @@ impl MechanicalRenderContext {
     ) -> bool {
         self.width == width
             && self.height == height
-            && self
-                .target
-                .as_ref()
-                .and_then(|target| target.retained_target_texture())
-                .is_some_and(|current| Retained::as_ptr(&current) == std::ptr::from_ref(texture))
+            && self.target.as_ref().is_some_and(|target| {
+                target.metal.base.width() == width
+                    && target.metal.base.height() == height
+                    && target
+                        .target_texture_ptr()
+                        .is_some_and(|current| current == core::ptr::from_ref(texture))
+            })
     }
 
     pub(super) fn dimensions(&self) -> (u32, u32) {
@@ -3338,9 +3925,45 @@ impl MechanicalRenderContext {
             .snapshot_execution_inventory()
     }
 
-    /// Replace only the target generation. The pinned RenderContext, source
-    /// factory, rings, caches, and command queue remain installed for the
-    /// lifetime of this product context.
+    #[cfg(test)]
+    pub(super) fn target_identity_for_test(&self) -> Option<RenderTargetTestIdentity> {
+        self.target.as_ref().map(|target| target.test_identity())
+    }
+
+    #[cfg(test)]
+    pub(super) fn texture_allocation_count_for_test(&self) -> usize {
+        unsafe { metal_impl_ref(self.render_context.as_ref().get_ref()) }
+            .execution
+            .texture_allocation_count()
+    }
+
+    #[cfg(test)]
+    pub(super) fn registry_slot_count_for_test(&self) -> usize {
+        unsafe { metal_impl_ref(self.render_context.as_ref().get_ref()) }
+            .execution
+            .registry_slot_count()
+    }
+
+    /// Detaches the external target texture (`setTargetTexture(nil)`) without
+    /// destroying the `RenderTargetMetal` or its auxiliary PLS storage.
+    pub(super) fn clear_target_texture(&mut self) {
+        if self.active_frame {
+            return;
+        }
+        if let Some(target) = self.target.as_mut() {
+            let implementation = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
+            let implementation_metal = unsafe { metal_impl_mut(implementation) };
+            target
+                .metal
+                .set_target_texture(&mut implementation_metal.execution, None);
+        }
+    }
+
+    /// Replace the external target texture. Reuses the existing
+    /// `RenderTargetMetal` (and its memoryless PLS / depth / atomic storage)
+    /// in place via `RenderTargetMetal::set_target_texture` whenever
+    /// `(width, height, format)` match, recreating `RenderTargetMetal` only
+    /// when no target is installed yet or when dimensions or format change.
     pub(super) fn replace_target(
         &mut self,
         texture: Retained<ProtocolObject<dyn MTLTexture>>,
@@ -3352,14 +3975,69 @@ impl MechanicalRenderContext {
                 "cannot replace a mechanical target during an active frame".into(),
             ));
         }
+        if width == 0 || height == 0 {
+            return Err(RendererError::NativeMetal(
+                "mechanical Metal target dimensions must be nonzero".into(),
+            ));
+        }
+        if texture.width() != width as usize || texture.height() != height as usize {
+            return Err(RendererError::NativeMetal(format!(
+                "mechanical Metal target texture is {}x{}, expected {width}x{height}",
+                texture.width(),
+                texture.height(),
+            )));
+        }
+        if !texture.usage().contains(MTLTextureUsage::RenderTarget) {
+            return Err(RendererError::NativeMetal(
+                "mechanical Metal target texture is missing RenderTarget usage".into(),
+            ));
+        }
+        if texture.textureType() != MTLTextureType::Type2D || texture.sampleCount() != 1 {
+            return Err(RendererError::NativeMetal(
+                "mechanical Metal target texture must be a 2D single-sample texture".into(),
+            ));
+        }
         let format = target_pixel_format(texture.pixelFormat()).ok_or_else(|| {
             RendererError::NativeMetal("unsupported mechanical Metal target format".into())
         })?;
         let implementation = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
         let implementation_metal = unsafe { metal_impl_mut(implementation) };
-        let texture_handle = implementation_metal
+        if !implementation_metal
             .execution
-            .insert_texture(texture.clone());
+            .device_matches(&texture.device())
+        {
+            return Err(RendererError::NativeMetal(
+                "mechanical Metal target texture belongs to a different MTLDevice".into(),
+            ));
+        }
+
+        if let Some(target) = self.target.as_mut() {
+            if target.metal.base.width() == width
+                && target.metal.base.height() == height
+                && target.metal.format() == format
+            {
+                let same_texture = target
+                    .metal
+                    .target_handle()
+                    .is_some_and(|handle| handle != Handle::NIL)
+                    && target
+                        .target_texture_ptr()
+                        .is_some_and(|current| current == core::ptr::from_ref(&*texture));
+                if !same_texture {
+                    let texture_handle = implementation_metal.execution.insert_texture(texture);
+                    target.metal.set_target_texture(
+                        &mut implementation_metal.execution,
+                        Some(texture_handle),
+                    );
+                    implementation_metal.execution.retire_handle(texture_handle);
+                }
+                self.width = width;
+                self.height = height;
+                return Ok(());
+            }
+        }
+
+        let texture_handle = implementation_metal.execution.insert_texture(texture);
         let target_metal = implementation_metal.metal.make_render_target(
             &mut implementation_metal.execution,
             format,
