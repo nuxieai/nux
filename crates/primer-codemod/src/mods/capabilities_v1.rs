@@ -67,7 +67,7 @@ impl Codemod for CapabilitiesV1 {
                 Declaration::Resource(res) => {
                     rewrite_legacy_core_caps(&res.needs, &mut edits);
                     if res.needs.is_empty()
-                        && let Some(parsed_cap) = parse_legacy_capability_comment(
+                        && let Some(mut parsed_cap) = parse_legacy_capability_comment(
                             &res.comments,
                             false,
                             ctx.path,
@@ -83,6 +83,11 @@ impl Codemod for CapabilitiesV1 {
                                 )
                                 .with_label("capabilities-v1.drop-side"),
                             );
+                            if place.side == Side::Server
+                                && !parsed_cap.needs.iter().any(|c| c == "server")
+                            {
+                                parsed_cap.needs.insert(0, "server".to_owned());
+                            }
                         }
                         let suffix = format!("  needs {}", parsed_cap.needs.join(", "));
                         if let Some(edit) =
@@ -120,7 +125,7 @@ impl Codemod for CapabilitiesV1 {
                 Declaration::Send(send) => {
                     rewrite_legacy_core_caps(&send.needs, &mut edits);
                     if send.needs.is_empty()
-                        && let Some(parsed_cap) = parse_legacy_capability_comment(
+                        && let Some(mut parsed_cap) = parse_legacy_capability_comment(
                             &send.comments,
                             !send.source,
                             ctx.path,
@@ -136,6 +141,11 @@ impl Codemod for CapabilitiesV1 {
                                 )
                                 .with_label("capabilities-v1.drop-side"),
                             );
+                            if place.side == Side::Server
+                                && !parsed_cap.needs.iter().any(|c| c == "server")
+                            {
+                                parsed_cap.needs.insert(0, "server".to_owned());
+                            }
                         }
                         let header_end_line = send_header_end_line(ctx.source, send);
                         let suffix = format!("  needs {}", parsed_cap.needs.join(", "));
@@ -1301,7 +1311,12 @@ fn parse_legacy_capability_comment(
             });
             return None;
         };
-        let mut needs = vec![pattern.to_owned()];
+        let normalized_pattern = match pattern {
+            "device" => "client",
+            "cloud" => "server",
+            other => other,
+        };
+        let mut needs = vec![normalized_pattern.to_owned()];
         let mut saw_effect = false;
         let mut add_host_ui = false;
         let mut add_draft = false;
@@ -1842,6 +1857,44 @@ component App
 
 test \"migrates provide\"
   provide ui, client, server
+"
+        );
+    }
+
+    #[test]
+    fn preserves_server_placement_when_migrating_legacy_capability_comments() {
+        let codemod = find_codemod("capabilities-v1").expect("registered");
+        let src = "\
+// @capability orders.read effect=read
+source server order(id: string): string
+
+// @capability orders.write effect=stage_draft
+send server create_order(id: string): string
+
+// @capability orders.state effect=read
+resource server latest_order: string
+
+// @capability drafts.read effect=read
+source client diff(head: number): string
+";
+        let report = run_codemod(
+            codemod,
+            &[("main.pr".to_owned(), src.to_owned())],
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("idempotent");
+        assert!(report.reviews.is_empty(), "{:?}", report.reviews);
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(
+            report.files[0].after,
+            "\
+source order(id: string): string  needs server, orders.read
+
+send create_order(id: string): string  needs server, orders.write, draft
+
+resource latest_order: string  needs server, orders.state
+
+source diff(head: number): string  needs drafts.read
 "
         );
     }
