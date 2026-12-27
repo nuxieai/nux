@@ -1974,9 +1974,11 @@ fn lifecycle_holds(saved: &Saved, shows: bool, router: bool) -> bool {
 /// record whose entry is an `on rest` row and on which no task action has run
 /// yet (`say_started` clears it as soon as a task's action or executing `else`
 /// runs). A task with `within` may fire into an owed obligation or expire
-/// without an executing `else` while `started` remains unsaid; in that case no
-/// route has been shown and no task-caused send has been made either (an
-/// `on rest` entry's own `do` may still emit non-task sends with `cause: None`).
+/// without an executing `else` while `started` remains unsaid (and a later
+/// version move may remove `within` while preserving scheduling history), so
+/// `unsaid` is independent of `task.fired` and requires only that no route has
+/// been shown and no task-caused send has been made (an `on rest` entry's own
+/// `do` may still emit non-task sends with `cause: None`).
 fn unsaid_holds(t: &Tables, saved: &Saved) -> bool {
     if !saved.unsaid {
         return true;
@@ -1989,11 +1991,6 @@ fn unsaid_holds(t: &Tables, saved: &Saved) -> bool {
         && saved.first_shown.is_none()
         && !saved.sends.iter().any(|sent| sent.cause.is_some())
         && !saved.held_exposures.iter().any(|held| held.cause.is_some())
-        && saved
-            .tasks
-            .iter()
-            .zip(&t.tasks)
-            .all(|(task, row)| task.fired.is_none() || row.within.is_some())
 }
 
 /// Whether a saved record's ending is one a step of its plan could leave:

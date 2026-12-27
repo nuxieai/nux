@@ -1861,22 +1861,56 @@ fn unsaid_rest_entry_allows_non_task_send_and_preserves_unsaid_when_move_drops_w
         "owed task cause `due` past task `fired` must be rejected on load"
     );
 
-    // Move to v2 which removes `within`: must preserve `unsaid = true` so the next firing emits `Started`.
+    // Move to v2 which removes `within`: must preserve `unsaid = true` AND keep
+    // the original `Every(10_000)` beat schedule (next beat at 20_000, not shifted to 22_000).
     let (v2, _) = make_plan(2, false);
     let moved = nux_machine::move_record(&v1, &v2, &s10.record, Moment(12_000)).expect("move removing within must succeed");
     assert!(moved.record.is_unsaid(), "unsaid must survive move that drops unexecuted owed task");
     assert!(moved.record.owed().tasks.is_empty());
-    let next_beat = deliver(&v2, &moved.record, 22_000, Side::Server, EventKind::Wake);
+    assert_eq!(moved.record.wake(), Some(Moment(20_000)), "removing within must not shift repeating schedule");
+    let next_beat = deliver(&v2, &moved.record, 20_000, Side::Server, EventKind::Wake);
     let handoff = next_beat.record.clone().give(&v2).unwrap();
     let arrived = deliver(
         &v2,
         &handoff,
-        22_500,
+        20_500,
         Side::Client,
-        EventKind::Arrive { items: here_and_clear_items(22_500), given: Vec::new() },
+        EventKind::Arrive { items: here_and_clear_items(20_500), given: Vec::new() },
     );
     assert!(!arrived.record.is_unsaid());
     assert!(arrived.effects.iter().any(|e| matches!(e, Effect::Note { kind: nux_machine::NoteKind::Started, .. })));
+
+    // Also verify an expired `After` task on an unsaid rest record stays `Spent` (not resurrected)
+    // when a second task keeps the record alive and a move removes `within`.
+    let make_after_plan = |version: u32, with_within: bool| {
+        let mut b = Builder::new("app", "rest-spent-move", version);
+        b.needs_server(true);
+        let comp = b.component("Offer");
+        let offer = b.route("offer", comp, Presentation::Push);
+        let noop = b.action("noop", &[], &[], |_| {});
+        let show = b.action("show", &[], &[], |e| { e.go(offer, false); });
+        let once_task = b.task("once_offer", |e| { e.boolean(true); }, TaskSchedule::After(1_000), show);
+        if with_within {
+            b.task_within(once_task, 2_000);
+        }
+        let keeper = b.task("keeper", |e| { e.boolean(true); }, TaskSchedule::After(50_000), noop);
+        let rest_entry = b.entry(noop, &[]);
+        b.entry_on(rest_entry, primer_plan::Place::Server, primer_plan::On::Rest(None));
+        b.task_starts(once_task, rest_entry);
+        b.task_starts(keeper, rest_entry);
+        (Plan::load(b.finish(), &Provides::nothing()).unwrap(), rest_entry)
+    };
+    let (a1, a_rest) = make_after_plan(1, true);
+    let a_s0 = deliver(&a1, &Record::new(&a1, RecordId(27)).unwrap(), 0, Side::Server, EventKind::Start { entry: a_rest, fields: vec![] });
+    let a_s1 = deliver(&a1, &a_s0.record, 1_000, Side::Server, EventKind::Wake);
+    let a_s3 = deliver(&a1, &a_s1.record, 3_000, Side::Server, EventKind::Wake);
+    assert!(a_s3.record.is_unsaid());
+    assert!(a_s3.record.owed().tasks.is_empty());
+    assert_eq!(a_s3.record.tasks()[0].state, nux_machine::TaskState::Spent);
+    let (a2, _) = make_after_plan(2, false);
+    let a_moved = nux_machine::move_record(&a1, &a2, &a_s3.record, Moment(4_000)).expect("move must succeed");
+    assert!(a_moved.record.is_unsaid());
+    assert_eq!(a_moved.record.tasks()[0].state, nux_machine::TaskState::Spent, "expired After task must stay Spent after removing within");
 }
 
 #[test]
