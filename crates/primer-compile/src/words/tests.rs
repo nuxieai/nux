@@ -243,7 +243,7 @@ fn a_word_written_otherwise_changes_the_program() {
 /// The words a request is written with, on a line that runs one.
 const REQUESTS: &[&str] = &[EXIT];
 /// The words a value is written with that no library declares.
-const VALUE_NAMES: &[&str] = &[EXIT, SINCE, HERE];
+const VALUE_NAMES: &[&str] = &[EXIT, SINCE];
 /// The value words that are words only when called: a declared name
 /// may share their spelling.
 const CALLED_NAMES: &[&str] = &[PENDING, FAILED, FAILURE, CURRENT, VALID, PROBLEM];

@@ -1,7 +1,7 @@
 == 367 owns-map (main.pr)
 
-main.pr:51:10 name.unknown
-  51 |       if owns["annual"] or monthly_product.owned
+main.pr:52:10 name.unknown
+  52 |       if owns["annual"] or monthly_product.owned
      |          ^^^^
   nothing in reach is named `owns`
   fix: Declare `state owns = …` in this component, declare `derive owns = …` at the top of another file and bring it with `use`, or read a name in reach.

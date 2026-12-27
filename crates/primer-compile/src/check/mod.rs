@@ -5500,7 +5500,7 @@ impl<'a> Checker<'a> {
                 out::Read::Fact(fact) => Self::walked(Walked::Fact(fact.0), walk),
                 // A count is the server's.
                 out::Read::Asked(index) if self.is_count_read(component, *index) => false,
-                out::Read::Prop(_) | out::Read::State(_) | out::Read::Here | out::Read::Mutation(_) | out::Read::Asked(_) | out::Read::Let(_) => true,
+                out::Read::Prop(_) | out::Read::State(_) | out::Read::AppOpen | out::Read::Mutation(_) | out::Read::Asked(_) | out::Read::Let(_) => true,
             },
             out::ExprKind::Field { of, .. }
             | out::ExprKind::Unwrap(of)
@@ -5818,7 +5818,7 @@ impl<'a> Checker<'a> {
             }
             out::ExprKind::List(items) => any(self, &mut self.meter.each(items.iter()), walk),
             out::ExprKind::Read(read) => match read {
-                out::Read::Resource(_) | out::Read::Here => V::of(true),
+                out::Read::Resource(_) | out::Read::AppOpen => V::of(true),
                 // A count is a fact the host hands in.
                 out::Read::Asked(index) if self.is_count_read(component, *index) => V::of(true),
                 out::Read::Derive(index) => Self::walked(Walked::Derive(*index), walk),
@@ -5929,7 +5929,7 @@ impl<'a> Checker<'a> {
                 | out::Read::Fact(_)
                 | out::Read::Resource(_)
                 | out::Read::Value { .. }
-                | out::Read::Here
+                | out::Read::AppOpen
                 | out::Read::Mutation(_)
                 | out::Read::Asked(_)
                 | out::Read::Let(_) => false,
@@ -6014,7 +6014,7 @@ impl<'a> Checker<'a> {
                 | out::Read::Parameter(_)
                 | out::Read::Prop(_)
                 | out::Read::State(_)
-                | out::Read::Here
+                | out::Read::AppOpen
                 | out::Read::Mutation(_)
                 | out::Read::Let(_) => None,
                 out::Read::Matched(id) => through(self.walked_matched(*id, walk)),
@@ -6124,7 +6124,7 @@ impl<'a> Checker<'a> {
                 out::Read::Fact(fact) => through(Self::walked(Walked::Fact(fact.0), walk)),
                 out::Read::Asked(index) => through(Self::walked(Walked::Read(*index), walk)),
                 out::Read::Matched(id) => through(self.walked_matched(*id, walk)),
-                out::Read::Prop(_) | out::Read::Parameter(_) | out::Read::Value { .. } | out::Read::Here | out::Read::Mutation(_) | out::Read::Let(_) => None,
+                out::Read::Prop(_) | out::Read::Parameter(_) | out::Read::Value { .. } | out::Read::AppOpen | out::Read::Mutation(_) | out::Read::Let(_) => None,
                 out::Read::Resource(_) => None,
             },
             // A field of the state's shape read straight from it is noted,

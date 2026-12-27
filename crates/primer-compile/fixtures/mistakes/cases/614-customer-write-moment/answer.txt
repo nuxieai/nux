@@ -1,7 +1,7 @@
 == 614 customer-write-moment (main.pr)
 
-main.pr:97:21 call.shape_needed
-  97 |     update_customer(last_seen)
+main.pr:98:21 call.shape_needed
+  98 |     update_customer(last_seen)
      |                     ^^^^^^^^^
   `update_customer(last_seen)`: `attributes` takes a value of a shape you declare. Write `shape UpdateCustomer` with the line `last_seen: option<moment>` beneath it, and `update_customer(UpdateCustomer(last_seen=last_seen))`.
   fix: Declare a shape for the values and hand one.

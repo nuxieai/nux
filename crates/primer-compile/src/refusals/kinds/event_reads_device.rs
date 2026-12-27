@@ -11,7 +11,7 @@ pub const EVENT_READS_DEVICE: Kind = Kind {
     id: "event.reads_device",
     unit: Unit::Place,
     rule: "An event the server receives is run on the server, and the server is never told what only her device knows: a `resource client`, such as `device`, or a read of a `source client`, such as `product`. What its `on` line runs reads none of these.",
-    fix: "Set a state in the action, and read it where her device runs: `asked = true` in the action, `task check  when asked and here` with `change(open)`, and `if not pro.owned` in `open`.",
+    fix: "Set a state in the action, and read it where her device runs: `asked = true` in the action, `task check  when asked  needs ui` with `change(open)`, and `if not pro.owned` in `open`.",
     wrong: wrong(main!("\
 use product from \"nux/store\"
 
@@ -25,7 +25,7 @@ component App
   state asked = false
   on lapsed
     begin
-  task check  when asked and here
+  task check  when asked  needs ui
     change(open)
   action begin
     if not pro.owned
@@ -52,7 +52,7 @@ component App
   state asked = false
   on lapsed
     begin
-  task check  when asked and here
+  task check  when asked  needs ui
     change(open)
   action begin
     asked = true

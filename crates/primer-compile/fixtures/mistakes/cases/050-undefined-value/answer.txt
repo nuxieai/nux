@@ -1,7 +1,7 @@
 == 050 undefined-value (main.pr)
 
-main.pr:51:31 foreign.strict_not_equals
-  51 |       if annual_product.owned !== undefined
+main.pr:52:31 foreign.strict_not_equals
+  52 |       if annual_product.owned !== undefined
      |                               ^^^
   Nux has no `!==`; `!=` asks whether two values of one type differ
   fix: Write `!=` in place of `!==`.

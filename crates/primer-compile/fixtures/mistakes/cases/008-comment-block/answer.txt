@@ -1,7 +1,7 @@
 == 008 comment-block (main.pr)
 
-main.pr:27:3 foreign.slash_star_comment
-  27 |   /* the plan she picked */
+main.pr:28:3 foreign.slash_star_comment
+  28 |   /* the plan she picked */
      |   ^^^^^^^^^^^^^^^^^^^^^^^^^
   Nux has no `/* */` comment; a comment is a line of its own that starts with `//`
   write: // the plan she picked

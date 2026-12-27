@@ -1,7 +1,7 @@
 == 371 track-props-text (main.pr)
 
-main.pr:86:25 call.shape_needed
-  86 |     track("left", props="annual")
+main.pr:87:25 call.shape_needed
+  87 |     track("left", props="annual")
      |                         ^^^^^^^^
   `track("left", props="annual")`: `props` takes a value of a shape you declare. Write `shape Left` with the line `plan: string` beneath it, and `track("left", props=Left(plan="annual"))`.
   fix: Declare a shape for the values and hand one.

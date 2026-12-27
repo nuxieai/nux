@@ -1,7 +1,7 @@
 == 389 nested-arrays-answered-by-a-source (main.pr)
 
-main.pr:31:3 limit.type_nesting
-  31 |   resource screens = layout()
+main.pr:32:3 limit.type_nesting
+  32 |   resource screens = layout()
      |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^
   this type is 33 levels deep as the answer of `layout`, and a value is at most 32 levels deep; an answer is held as an `option` until it comes, which is 1 of them
   fix: Take levels out: drop an `option` or a shape that wraps one value.

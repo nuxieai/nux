@@ -1,7 +1,7 @@
 == 282 sheet-no-swipe (main.pr)
 
-main.pr:145:91 swipe.missing
-  145 |         Offer(product=offer_product, busy=pending(bought), buy=buy_offer, close=decline)  presentation="sheet"
+main.pr:146:91 swipe.missing
+  146 |         Offer(product=offer_product, busy=pending(bought), buy=buy_offer, close=decline)  presentation="sheet"
       |                                                                                           ^^^^^^^^^^^^^^^^^^^^
   A sheet's row says what a swipe down does: it presses a control, or the sheet cannot be swiped away.
   fix: Write `swipe="close"`, the `id` of the control whose `press` closes it; or `swipe=none`.

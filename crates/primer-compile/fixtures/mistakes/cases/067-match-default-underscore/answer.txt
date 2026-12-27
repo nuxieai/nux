@@ -1,7 +1,7 @@
 == 067 match-default-underscore (main.pr)
 
-main.pr:38:11 match.subject
-  38 |     match headline
+main.pr:39:11 match.subject
+  39 |     match headline
      |           ^^^^^^^^
   a `match` takes a value that may be `none`, and `headline` is an `enum<"calm", "sleep">`
   fix: Choose by comparing the value: `if` and `else if` lines in an action or a view, and `?` and `:` inside a value.

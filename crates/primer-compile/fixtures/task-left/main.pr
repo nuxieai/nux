@@ -1,4 +1,5 @@
 use Welcome from "welcome"
+use app from "nux/app"
 
 routes nav
   welcome "/"
@@ -6,13 +7,13 @@ routes nav
 component Left
   state missed = false
 
-  task gone  when not here
+  task gone  when not app.open
     change(note)
 
-  task wait  when missed and not here
+  task wait  when missed and not app.open
     after(7d, stop)
 
-  task greet  when missed and here
+  task greet  when missed  needs ui
     change(welcome_back)
 
   action note

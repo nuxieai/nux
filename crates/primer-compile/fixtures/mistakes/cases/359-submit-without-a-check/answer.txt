@@ -1,7 +1,7 @@
 == 359 submit-without-a-check (main.pr)
 
-main.pr:139:5 submit.unchecked
-  139 |     submit(feedback)
+main.pr:140:5 submit.unchecked
+  140 |     submit(feedback)
       |     ^^^^^^^^^^^^^^^^
   `Feedback` has rules, and `submit(feedback)` is not beneath a check of `feedback` in this action. Write `if valid(feedback)` on the line above, with `submit(feedback)` indented beneath it.
   fix: Write `if valid(answers)` on the line above, with `submit(answers)` indented beneath it.

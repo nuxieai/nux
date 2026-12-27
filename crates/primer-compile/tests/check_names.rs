@@ -81,7 +81,7 @@ const DECLARED: [Kind; 13] = [
 ];
 
 /// The words that mean themselves where a value or a line is written.
-const VALUE_WORDS: [&str; 2] = ["exit", "here"];
+const VALUE_WORDS: [&str; 1] = ["exit"];
 
 /// The words that mean themselves where a type is written, each one a
 /// prop's type may be. `map` and `enum` are written with what they hold
@@ -197,7 +197,7 @@ fn is_request(kind: Kind) -> bool {
 fn takes(site: Site, kind: Kind) -> bool {
     use Kind::*;
     match site {
-        Site::Read => matches!(kind, Prop | State | Derive | Parameter | Fact | Resource | Mutation | Word("here")),
+        Site::Read => matches!(kind, Prop | State | Derive | Parameter | Fact | Resource | Mutation),
         Site::Call => matches!(kind, Function | Shape),
         Site::Line => matches!(kind, Action | Prop | Told) || is_request(kind),
         Site::Assign => kind == State,
@@ -208,17 +208,17 @@ fn takes(site: Site, kind: Kind) -> bool {
         Site::Pending => kind == Mutation,
         Site::Type => kind == Shape || matches!(kind, Word(word) if TYPE_WORDS.contains(&word)),
         // A boolean is wanted.
-        Site::When => matches!(kind, Prop | State | Derive | Fact | Resource | Word("here")),
+        Site::When => matches!(kind, Prop | State | Derive | Fact | Resource),
     }
 }
 
 /// Whether a place takes a word of its namespace, and so reads a word as
 /// one before any declared name.
 fn reads_words(site: Site) -> bool {
-    // A call reads the words of its namespace first (`exit()` is the
-    // request, refused as one), though it takes none of them, and so does
-    // a task's schedule (`change(exit)` is the request, refused as one).
-    site == Site::Call || site == Site::Schedule || words().any(|word| takes(site, Kind::Word(word)))
+    // A read, a `when`, a call and a task's schedule all read the words of
+    // their namespace first (`exit` / `exit()` / `change(exit)` are the
+    // request, refused as one), though they take none of them.
+    matches!(site, Site::Read | Site::When | Site::Call | Site::Schedule) || words().any(|word| takes(site, Kind::Word(word)))
 }
 
 /// A word a library the compiler ships declares at its top, with the
@@ -502,7 +502,7 @@ fn program(cell: Cell) -> Program {
         Site::Assign => parts.members.push(action(format!("{written} = true"))),
         Site::Into => parts.members.push(action(format!("send {written} = ping()"))),
         Site::Fill => fill = written,
-        Site::Schedule => parts.members.push(format!("  task w  when here\n    change({written})\n")),
+        Site::Schedule => parts.members.push(format!("  task w  when done\n    change({written})\n")),
         // An action prop is never an option.
         Site::Type if means == Kind::Word("action") => parts.props.push(format!("    s: {written}")),
         Site::Type => parts.props.push(format!("    s: option<{written}>")),

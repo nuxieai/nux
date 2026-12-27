@@ -1,7 +1,7 @@
 == 084 outcome-on-prefix (main.pr)
 
-main.pr:63:5 send.no_mutation
-  63 |     purchase(chosen, onCompleted=finish, onFailed=purchased)
+main.pr:64:5 send.no_mutation
+  64 |     purchase(chosen, onCompleted=finish, onFailed=purchased)
      |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   `purchase` has an answer type, so its answer lands in a mutation: `send name = purchase(…)`
   fix: Declare `mutation name: Answer` in the root and write `send name = call(…)`.

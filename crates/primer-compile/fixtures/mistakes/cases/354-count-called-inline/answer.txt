@@ -1,7 +1,7 @@
 == 354 count-called-inline (main.pr)
 
-main.pr:128:8 name.wrong_role
-  128 |     if count("offer_shown") < 3
+main.pr:129:8 name.wrong_role
+  129 |     if count("offer_shown") < 3
       |        ^^^^^^^^^^^^^^^^^^^^
   `count` is a `source`. A `resource` of the root asks a source and holds its answer
   fix: Read it in the root, `resource offer_shown = count("offer_shown")`, and write `offer_shown` here.

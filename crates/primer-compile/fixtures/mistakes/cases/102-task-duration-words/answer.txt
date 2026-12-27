@@ -1,7 +1,7 @@
 == 102 task-duration-words (main.pr)
 
-main.pr:119:11 syntax.expected
-  119 |     after(6 hours, give_up)
+main.pr:120:11 syntax.expected
+  120 |     after(6 hours, give_up)
       |           ^
   expected a length of time, `6h`, or `next` and a time of day, `next 18:00`, found a number
   fix: Write what the form takes at this place.

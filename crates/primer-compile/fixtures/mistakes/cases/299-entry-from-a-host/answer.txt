@@ -1,7 +1,7 @@
 == 299 entry-from-a-host (main.pr)
 
-main.pr:22:17 entry.value
-  22 |   resource who: Customer = customer()
+main.pr:23:17 entry.value
+  23 |   resource who: Customer = customer()
      |                 ^^^^^^^^
   An entry is read by its `id`, `name` and `params`, and handed on as an `Entry`. It is not joined into text, saved or sent.
   fix: Hand the value the host needs: `e.name`, `e.params.id`.

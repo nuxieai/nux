@@ -1,7 +1,7 @@
 == 418 match-on-enum (main.pr)
 
-main.pr:40:11 match.subject
-  40 |     match plan
+main.pr:41:11 match.subject
+  41 |     match plan
      |           ^^^^
   a `match` takes a value that may be `none`, and `plan` is an `enum<"annual", "monthly", "annual_offer">`
   write: plan == "annual" ? annual_product : plan == "monthly" ? monthly_product : offer_product

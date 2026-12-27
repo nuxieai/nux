@@ -194,7 +194,7 @@ impl Expr {
                 | Reading::Parameter(_)
                 | Reading::Fact(_)
                 | Reading::Resource(_)
-                | Reading::Here
+                | Reading::AppOpen
                 | Reading::Mutation(_)
                 | Reading::Asked(_)
                 | Reading::Let(_) => u32::MAX,

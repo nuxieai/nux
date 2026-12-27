@@ -1,7 +1,7 @@
 == 077 return-in-derive (main.pr)
 
-main.pr:37:33 syntax.after_end
-  37 |   derive headline_text = return headline == "calm" ? "Ten quiet minutes,\nevery day." : "Fall asleep\nin ten minutes."
+main.pr:38:33 syntax.after_end
+  38 |   derive headline_text = return headline == "calm" ? "Ten quiet minutes,\nevery day." : "Fall asleep\nin ten minutes."
      |                                 ^^^^^^^^
   expected the end of the line, found `headline`
   fix: Remove what follows, or put it on a line of its own.

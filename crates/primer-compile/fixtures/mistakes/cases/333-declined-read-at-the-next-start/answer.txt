@@ -1,7 +1,7 @@
 == 333 declined-read-at-the-next-start (main.pr)
 
-main.pr:54:15 persist.missing
-  54 |       else if declined
+main.pr:55:15 persist.missing
+  55 |       else if declined
      |               ^^^^^^^^
   `start` reads `declined`, and `start` can run when this Experience is already alive; `declined` has no `persist`, so it is back at its starting value by then
   fix: Write `persist` last on `state declined`. To start over each time, keep `persist` and set `declined` back in the action that closes the component.

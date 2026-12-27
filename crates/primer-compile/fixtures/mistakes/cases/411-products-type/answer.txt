@@ -1,7 +1,7 @@
 == 411 products-type (main.pr)
 
-main.pr:33:24 type.unknown
-  33 |   state picked: option<Products> = none
+main.pr:34:24 type.unknown
+  34 |   state picked: option<Products> = none
      |                        ^^^^^^^^
   `Products` is not a type; `Product`, spelled near it, is a shape from `"nux/store"`, and this file does not bring it in
   fix: Write `Product` here, and add `use Product from "nux/store"` at the top of this file, after its other `use` lines.

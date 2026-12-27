@@ -461,7 +461,7 @@ component App
     arm
   action arm
     ready = true
-  task show  when ready and here
+  task show  when ready  needs ui
     change(seen)
   action seen
     ready = false
@@ -533,9 +533,11 @@ fn starting_sides(plan: &Plan) -> Vec<(String, Option<(On, Place)>)> {
 #[test]
 fn a_task_that_can_run_while_she_is_away_starts_on_the_server() {
     let left = "\
+use app from \"nux/app\"
+
 component App
   state times = 0  persist
-  task left  when not here
+  task left  when not app.open
     change(note)
   action note
     times = times + 1
@@ -544,6 +546,8 @@ component App
     assert_eq!(starting_sides(&plan), [("left".to_owned(), Some((On::Rest(None), Place::Server)))]);
     assert!(plan.tables().header.needs_server);
     let both = "\
+use app from \"nux/app\"
+
 event client started()
 
 component App
@@ -552,9 +556,9 @@ component App
     arm
   action arm
     ready = true
-  task show  when ready and here
+  task show  when ready  needs ui
     change(seen)
-  task lapse  when ready and not here
+  task lapse  when ready and not app.open
     change(missed)
   action seen
     ready = false
@@ -1218,8 +1222,9 @@ fn the_same_program_gives_the_same_plan() {
 fn since_reads_a_moment_and_a_fact_where_a_step_reads_once() {
     let source = "\
 use last_seen, away from \"nuxie/person\"
+use app from \"nux/app\"
 
-derive ready = here
+derive ready = app.open
 
 event client started()
 
@@ -1516,10 +1521,10 @@ const READY: &str = "  state ready = false\n";
 /// read as it is (`here`, a resource's boolean field) is a fact part.
 #[test]
 fn a_task_waits_on_what_its_program_switched_on() {
-    waits_as("", READY, "ready and here", Some("ready"));
-    waits_as("", "  state ready = false\n  state came_back = false\n", "came_back and here", Some("came_back"));
+    waits_as("use app from \"nux/app\"\n", READY, "ready and app.open", Some("ready"));
+    waits_as("use app from \"nux/app\"\n", "  state ready = false\n  state came_back = false\n", "came_back and app.open", Some("came_back"));
     let waiting = "  state ready = false\n  state waiting = false\n";
-    waits_as("use device from \"nux/app\"\n", waiting, "waiting and here and device.onLine", Some("waiting"));
+    waits_as("use app, device from \"nux/app\"\n", waiting, "waiting and app.open and device.onLine", Some("waiting"));
 }
 
 /// A task whose `when` could come true with every slot at its starting
@@ -1527,12 +1532,12 @@ fn a_task_waits_on_what_its_program_switched_on() {
 /// it true, or the state it reads starts where it helps.
 #[test]
 fn a_task_that_could_run_from_the_start_is_standing() {
-    waits_as("use device from \"nux/app\"\n", READY, "device.onLine and here", None);
-    waits_as("", READY, "here", None);
+    waits_as("use app, device from \"nux/app\"\n", READY, "device.onLine and app.open", None);
+    waits_as("use app from \"nux/app\"\n", READY, "app.open", None);
     let thanked = "  state ready = false\n  state thanked = false\n";
-    waits_as("use device from \"nux/app\"\n", thanked, "not thanked and device.onLine and here", None);
+    waits_as("use app, device from \"nux/app\"\n", thanked, "not thanked and device.onLine and app.open", None);
     // An `or`: the fact alone can make it true.
-    waits_as("", "  state ready = false\n  state a = false\n", "a or here", None);
+    waits_as("use app from \"nux/app\"\n", "  state ready = false\n  state a = false\n", "a or app.open", None);
     // State that starts true, read alone.
     waits_as("", "  state ready = false\n  state waiting = true\n", "waiting", None);
     // A `match` over a host fact whose cases can be true at start is
@@ -1544,9 +1549,9 @@ fn a_task_that_could_run_from_the_start_is_standing() {
         None,
     );
     waits_as(
-        "use last_seen from \"nuxie/person\"\n",
+        "use last_seen from \"nuxie/person\"\nuse app from \"nux/app\"\n",
         READY,
-        "match last_seen { case some(t) => since(t) >= 3d, case none => here }",
+        "match last_seen { case some(t) => since(t) >= 3d, case none => app.open }",
         None,
     );
     waits_as(
@@ -1563,19 +1568,19 @@ fn a_task_that_could_run_from_the_start_is_standing() {
     );
 }
 
-/// `not` turns round the answer that helps: `ready and not here` waits on
-/// `ready`, `here` taken false. A comparison with `false` written out is
+/// `not` turns round the answer that helps: `ready and not app.open` waits on
+/// `ready`, `app.open` taken false. A comparison with `false` written out is
 /// read the same way; a comparison of a fact with state is a fact part as
 /// a whole; an `if` over state carries the answer into its branches.
 #[test]
 fn the_answer_that_helps_follows_each_not() {
-    waits_as("", READY, "ready and not here", Some("ready"));
-    waits_as("", READY, "ready and not (not here)", Some("ready"));
-    waits_as("", READY, "ready and here == false", Some("ready"));
-    waits_as("", READY, "not (ready or here)", None);
-    waits_as("", "  state ready = false\n  state gone = true\n", "ready and not (gone and here)", Some("ready"));
+    waits_as("use app from \"nux/app\"\n", READY, "ready and not app.open", Some("ready"));
+    waits_as("use app from \"nux/app\"\n", READY, "ready and not (not app.open)", Some("ready"));
+    waits_as("use app from \"nux/app\"\n", READY, "ready and app.open == false", Some("ready"));
+    waits_as("use app from \"nux/app\"\n", READY, "not (ready or app.open)", None);
+    waits_as("use app from \"nux/app\"\n", "  state ready = false\n  state gone = true\n", "ready and not (gone and app.open)", Some("ready"));
     waits_as("resource server paid: option<boolean>\n", READY, "ready and (paid == some(true)) == ready", Some("ready"));
-    waits_as("", READY, "(ready ? here : false)", Some("(ready ? true : false)"));
+    waits_as("use app from \"nux/app\"\n", READY, "(ready ? app.open : false)", Some("(ready ? true : false)"));
 }
 
 /// A clock part is kept as written, whatever `since` is handed: of a
@@ -1585,9 +1590,9 @@ fn the_answer_that_helps_follows_each_not() {
 fn a_clock_part_is_kept_as_written() {
     let made = "  state ready = false\n  state made: option<moment> = none\n";
     waits_as(
-        "",
+        "use app from \"nux/app\"\n",
         made,
-        "ready and here and (match made { case some(made) => since(made), case none => 0s }) < 1d",
+        "ready and app.open and (match made { case some(made) => since(made), case none => 0s }) < 1d",
         Some("ready and (match made { case some(made) => since(made), case none => 0s }) < 1d"),
     );
     let seen = "resource server seen_at: moment\n";
@@ -2128,11 +2133,11 @@ fn a_clock_part_over_any_operand_is_kept_and_loads() {
     let profile = "shape Profile\n  created_at: moment\nresource server profile: Profile\n";
     let when = "ready and since(profile.created_at) < 2h";
     waits_as(profile, READY, when, Some(when));
-    let maybe = "shape Profile\n  created_at: option<moment>\nresource server profile: Profile\n";
+    let maybe = "use app from \"nux/app\"\nshape Profile\n  created_at: option<moment>\nresource server profile: Profile\n";
     let made = "  state ready = false\n  state made: option<moment> = none\n";
     let when = "ready and (match profile.created_at { case some(c) => since(c), case none => match made { case some(m) => since(m), case none => 0s } }) < 2h";
     waits_as(maybe, made, when, Some(when));
-    let when = "ready and (match (here ? made : profile.created_at) { case some(m) => since(m), case none => 0s }) < 2h";
+    let when = "ready and (match (app.open ? made : profile.created_at) { case some(m) => since(m), case none => 0s }) < 2h";
     waits_as(maybe, made, when, Some(when));
 }
 
@@ -2183,8 +2188,9 @@ fn router_waits_as(top: &str, states: &str, when: &str, waits: Option<&str>) {
 #[test]
 fn what_a_router_call_s_parts_read_is_found_for_the_waiting_condition() {
     // A fact part, given the answer that helps.
-    router_waits_as("", READY, "ready and depth(here ? back(nav) : nav) > 5", Some("ready"));
-    router_waits_as("", READY, "ready and (here ? 0 : 1) > 5", Some("ready"));
+    let app = "use app from \"nux/app\"\n";
+    router_waits_as(app, READY, "ready and depth(app.open ? back(nav) : nav) > 5", Some("ready"));
+    router_waits_as(app, READY, "ready and (app.open ? 0 : 1) > 5", Some("ready"));
     // A clock part, given the answer that helps at the start: standing.
     let made = "  state ready = false\n  state made: option<moment> = none\n";
     router_waits_as("", made, "depth((match made { case some(made) => since(made), case none => 0s }) < 1d ? back(nav) : nav) > 5", None);

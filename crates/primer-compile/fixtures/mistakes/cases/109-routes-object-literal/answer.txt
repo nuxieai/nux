@@ -1,7 +1,7 @@
 == 109 routes-object-literal (main.pr)
 
-main.pr:12:9 syntax.expected
-  12 |   thanks: "/thanks",
+main.pr:13:9 syntax.expected
+  13 |   thanks: "/thanks",
      |         ^
   expected a quoted path, found `:`
   fix: Write what the form takes at this place.

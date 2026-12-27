@@ -1,7 +1,7 @@
 == 771 fallback-plain-left-option-right (main.pr)
 
-main.pr:39:30 option.fallback
-  39 |   derive fallback_headline = headline_text ?? who.plan
+main.pr:40:30 option.fallback
+  40 |   derive fallback_headline = headline_text ?? who.plan
      |                              ^^^^^^^^^^^^^^^^^^^^^^^^^
   `??` is not read, and `headline_text` is never `none`: write `some(headline_text)` for the option
   write: derive fallback_headline = some(headline_text)

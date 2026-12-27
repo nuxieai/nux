@@ -14,7 +14,7 @@ component Beta
   on opened
     start
 
-  task welcome_vip  when vip and here
+  task welcome_vip  when vip  needs ui
     change(show_vip)
 
   action start

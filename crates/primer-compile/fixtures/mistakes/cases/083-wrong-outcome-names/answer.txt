@@ -1,7 +1,7 @@
 == 083 wrong-outcome-names (main.pr)
 
-main.pr:63:5 send.no_mutation
-  63 |     purchase(chosen, success=finish, error=purchased)
+main.pr:64:5 send.no_mutation
+  64 |     purchase(chosen, success=finish, error=purchased)
      |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   `purchase` has an answer type, so its answer lands in a mutation: `send name = purchase(…)`
   fix: Declare `mutation name: Answer` in the root and write `send name = call(…)`.

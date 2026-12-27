@@ -347,10 +347,10 @@ fn a_test_outside_a_test_file() {
     assert_eq!(said(&at_top), ["a test is written in a test file, and `main.pr` is not one"]);
 }
 
-/// A `given` sets what a host answers: never state or `here`.
+/// A `given` sets what a host answers: never component state.
 #[test]
 fn test_not_answered() {
-    refused_test(&with_step("given here = true"), "test.not_answered", "here = true");
+    refused_test(&with_step("given plan = \"monthly\""), "test.not_answered", "plan = \"monthly\"");
 }
 
 /// A root with a read of a source, `headline`, of an enum, and `glow`, of

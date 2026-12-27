@@ -1,7 +1,7 @@
 == 021 enum-braces-commas (main.pr)
 
-main.pr:21:17 foreign.open_brace
-  21 |   enum Headline { calm, sleep }
+main.pr:22:17 foreign.open_brace
+  22 |   enum Headline { calm, sleep }
      |                 ^
   Nux has no `{`; a block is the lines indented beneath the line that opens it
   fix: Remove the braces: indent the block's lines two spaces beneath its first line, and write a value that needs grouping in brackets, `(value)`.

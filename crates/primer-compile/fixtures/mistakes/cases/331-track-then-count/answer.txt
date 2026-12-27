@@ -1,7 +1,7 @@
 == 331 track-then-count (main.pr)
 
-main.pr:129:8 count.after_track
-  129 |     if shown < 3
+main.pr:130:8 count.after_track
+  130 |     if shown < 3
       |        ^^^^^
   `show_offer` reads `shown` after `track("offer_shown")`; `shown` is `count("offer_shown")` from before the action ran, so it does not hold that track
   fix: Read it first, then track: `if shown < 3`, with `track("offer_shown")` beneath it.

@@ -436,7 +436,7 @@ component App
       Card(name=\"Yearly\", on=device.onLine, press=close)
 ";
     let base_card = "\
-use device from \"nux/app\"
+use app, device from \"nux/app\"
 
 derive online = device.onLine
 
@@ -537,10 +537,10 @@ component Card
     let with_action = format!("{base_card}\npreview \"Bad\"\n  Card(name=\"Yearly\", on=true, press=close)\n");
     expect_refused("preview.action", &[("main.pr", base_main), ("card.pr", &with_action)], "preview.action");
 
-    // 8. preview.value (resource, here, non-static derive, worked expression, template)
+    // 8. preview.value (resource, app.open, non-static derive, worked expression, template)
     for (kind, value) in [
         ("resource", "device.onLine"),
-        ("here", "here"),
+        ("app.open", "app.open"),
         ("non-static derive", "online"),
         ("worked expr", "not false"),
     ] {

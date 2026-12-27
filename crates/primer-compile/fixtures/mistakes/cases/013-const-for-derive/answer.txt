@@ -1,7 +1,7 @@
 == 013 const-for-derive (main.pr)
 
-main.pr:37:3 foreign.const_keyword
-  37 |   const headline_text = headline == "calm" ? "Ten quiet minutes,\nevery day." : "Fall asleep\nin ten minutes."
+main.pr:38:3 foreign.const_keyword
+  38 |   const headline_text = headline == "calm" ? "Ten quiet minutes,\nevery day." : "Fall asleep\nin ten minutes."
      |   ^^^^^
   Nux has no `const`; a value worked out from others is a `derive`, kept up to date as they change
   fix: Write `derive headline_text = …`, in a component or at the top of a file.

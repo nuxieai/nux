@@ -1060,7 +1060,9 @@ fn every_change_of_a_router_is_one_op_of_the_plan_and_presents_as_it_says() {
 /// A program with a router whose root action `act` writes `{body}`;
 /// `late` and `tag` are known only to the person's device, and `{on}` and
 /// `{task}` are what may start an action.
-const PHONE_IN_ROUTER: &str = r#"routes nav
+const PHONE_IN_ROUTER: &str = r#"use app from "nux/app"
+
+routes nav
   a "/a/:id"
 
 event client started()
@@ -1131,9 +1133,9 @@ fn what_only_the_phone_knows_is_read_inside_a_router_function_s_parts() {
             assert!(!refusals.is_empty() && refusals.iter().all(|refusal| refusal.id == id), "{id}\n{source}\n{refusals:#?}");
         }
     }
-    // `and here`: what only her device knows is read only while she is
-    // here, so what is left is the timer nobody runs while she is away.
-    let located = program("    count = 1\n", "", "  task w  when depth(push(nav, path(\"a\", tag))) > 1 and here\n    after(1h, close)\n");
+    // `and app.open`: what only her device knows is read only while she is
+    // in the app, so what is left is the timer nobody runs while she is away.
+    let located = program("    count = 1\n", "", "  task w  when depth(push(nav, path(\"a\", tag))) > 1 and app.open\n    after(1h, close)\n");
     refused(&located, "task.device_timer", "after(1h, close)");
 }
 

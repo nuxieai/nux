@@ -6,6 +6,7 @@ use Paywall, Choice from "paywall"
 use Offer, Thanks from "screens"
 use Done from "done"
 use submit from "nuxie/responses"
+use app from "nux/app"
 
 shape Feedback
   reason: string  required
@@ -117,10 +118,10 @@ component Stillwater
   task offer_time  when offer_due
     after(next 18:00, offer_ready)
 
-  task evening_offer  when ready and here
+  task evening_offer  when ready  needs ui
     change(show_offer)
 
-  task offer_lapses  when ready and not here
+  task offer_lapses  when ready and not app.open
     after(6h, give_up)
 
   action offer_ready

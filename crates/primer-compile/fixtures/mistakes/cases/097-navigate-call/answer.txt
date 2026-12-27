@@ -1,7 +1,7 @@
 == 097 navigate-call (main.pr)
 
-main.pr:56:9 foreign.navigate
-  56 |         navigate(paywall)
+main.pr:57:9 foreign.navigate
+  57 |         navigate(paywall)
      |         ^^^^^^^^
   `navigate` is not a call in Nux; a route is presented with `nav = push(nav, path("<route>"))`
   fix: Write `nav = push(nav, path("paywall"))`.

@@ -1,7 +1,7 @@
 == 152 status-enum-not-brought (main.pr)
 
-main.pr:34:20 use.missing
-  34 |   mutation bought: Purchase  then purchased
+main.pr:35:20 use.missing
+  35 |   mutation bought: Purchase  then purchased
      |                    ^^^^^^^^
   `Purchase` is a shape from `"nux/store"`, and this file does not bring it in
   write: use Purchase from "nux/store"

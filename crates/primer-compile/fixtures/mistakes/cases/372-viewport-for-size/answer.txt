@@ -3,7 +3,7 @@
 main.test.pr:4:3 test.unknown_step
   4 |   viewport 390 844
     |   ^^^^^^^^^^^^^^^^
-  expected a step of a test: `given`, `clock`, `event`, `tap`, `type`, `slide`, `select`, `app`, `offline`, `online`, `on`, `expect`, `call`, `swipe`, `navigate`, `size`, `prefer`, `text-size`, `wait`, `press`, `flick`, `scroll`, `drag`, `pull` or `back`, or a send and `answers` or `fails` after it
+  expected a step of a test: `given`, `provide`, `clock`, `event`, `tap`, `type`, `slide`, `select`, `app`, `offline`, `online`, `on`, `expect`, `call`, `swipe`, `navigate`, `size`, `prefer`, `text-size`, `wait`, `press`, `flick`, `scroll`, `drag`, `pull` or `back`, or a send and `answers` or `fails` after it
   fix: Start the step with one of the test's words, or name a send and write `answers` or `fails` after it.
 
 test.unknown_step: Each step of a test starts with `given`, `clock`, `event`, `tap`, `type`, `app`, `offline`, `online`, `on`, `expect`, `call`, `swipe`, `size`, `prefer` or `text-size`, or answers a send the program made: `create_contact answers id="c_1"`, `create_contact fails "timeout"`.

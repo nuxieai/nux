@@ -1,20 +1,20 @@
 == 640 assigned-option-match-bare (main.pr)
 
-main.pr:38:38 option.value_needed
-  38 |   derive headline_text = headline == "calm" ? "Ten quiet minutes,\nevery day." : "Fall asleep\nin ten minutes."
+main.pr:39:38 option.value_needed
+  39 |   derive headline_text = headline == "calm" ? "Ten quiet minutes,\nevery day." : "Fall asleep\nin ten minutes."
      |                                      ^^^^^^
   this is compared with an `option<enum<"calm", "sleep">>`, which is `some(…)` or `none`, and `"calm"` is neither
   write: derive headline_text = headline == some("calm") ? "Ten quiet minutes,\nevery day." : "Fall asleep\nin ten minutes."
   fix: Write `some("calm")` in place of `"calm"`.
 
-main.pr:64:11 match.case_form
-  64 |           "calm"
+main.pr:65:11 match.case_form
+  65 |           "calm"
      |           ^^^^^^
   a `match` on an `option<enum<"calm", "sleep">>` has two cases, `case some(v)` and `case none`, and this one names `"calm"`
   fix: Write `case some(v)` in place of this case, and compare `v` with `"calm"` inside it.
 
-main.pr:66:11 match.case_form
-  66 |           "sleep"
+main.pr:67:11 match.case_form
+  67 |           "sleep"
      |           ^^^^^^^
   a `match` on an `option<enum<"calm", "sleep">>` has two cases, `case some(v)` and `case none`, and this one names `"sleep"`
   fix: Write `case some(v)` in place of this case, and compare `v` with `"sleep"` inside it.

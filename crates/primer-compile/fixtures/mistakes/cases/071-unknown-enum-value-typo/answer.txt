@@ -1,7 +1,7 @@
 == 071 unknown-enum-value-typo (main.pr)
 
-main.pr:41:31 enum.not_member
-  41 |   derive yearly = Choice(plan=anual, name="Yearly", product=annual_product)
+main.pr:42:31 enum.not_member
+  42 |   derive yearly = Choice(plan=anual, name="Yearly", product=annual_product)
      |                               ^^^^^
   this value is one of "annual", "monthly" and "annual_offer", each quoted, and `anual` is none of them
   write: derive yearly = Choice(plan="annual", name="Yearly", product=annual_product)

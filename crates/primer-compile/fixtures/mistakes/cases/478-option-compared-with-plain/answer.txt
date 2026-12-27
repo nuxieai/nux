@@ -1,7 +1,7 @@
 == 478 option-compared-with-plain (main.pr)
 
-main.pr:58:41 option.value_needed
-  58 |     if (who.plan == none or who.plan == "free") and not pro
+main.pr:59:41 option.value_needed
+  59 |     if (who.plan == none or who.plan == "free") and not pro
      |                                         ^^^^^^
   this is compared with an `option<string>`, which is `some(…)` or `none`, and `"free"` is neither
   write: if (who.plan == none or who.plan == some("free")) and not pro

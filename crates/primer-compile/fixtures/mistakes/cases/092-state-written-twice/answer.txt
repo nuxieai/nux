@@ -1,7 +1,7 @@
 == 092 state-written-twice (main.pr)
 
-main.pr:63:5 action.written_twice
-  63 |     purchase_failed = true
+main.pr:64:5 action.written_twice
+  64 |     purchase_failed = true
      |     ^^^^^^^^^^^^^^^^^^^^^^
   `purchase_failed` is written twice on one path through this action
   fix: Write it once. All writes land together, so there is no earlier and later.

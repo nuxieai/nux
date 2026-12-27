@@ -44,7 +44,7 @@ impl Expr {
                 | Read::Fact(_)
                 | Read::Resource(_)
                 | Read::Value { .. }
-                | Read::Here
+                | Read::AppOpen
                 | Read::Mutation(_)
                 | Read::Asked(_)
                 | Read::Let(_)
@@ -251,8 +251,8 @@ pub enum Read {
     /// A value of an enum, by its position in the enum's set
     /// ([`Checked::members`]).
     Value { of: EnumId, value: usize },
-    /// The core fact `here`.
-    Here,
+    /// The core fact `app.open` (`nux/app`).
+    AppOpen,
     /// A mutation of the root, by position: the answer it holds, or
     /// `none`.
     Mutation(usize),

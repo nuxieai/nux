@@ -1,7 +1,7 @@
 == 099 settimeout (main.pr)
 
-main.pr:88:5 foreign.set_timeout
-  88 |     setTimeout(show_offer, 6h)
+main.pr:89:5 foreign.set_timeout
+  89 |     setTimeout(show_offer, 6h)
      |     ^^^^^^^^^^
   Nux has no `setTimeout`; an action that runs later is run by a task in the root
   fix: Declare a task in the root: `task later  when due` with `after(6h, show_offer)` beneath it.

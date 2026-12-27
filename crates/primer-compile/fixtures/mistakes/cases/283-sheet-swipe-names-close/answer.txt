@@ -1,7 +1,7 @@
 == 283 sheet-swipe-names-close (main.pr)
 
-main.pr:155:60 swipe.unknown_control
-  155 |         Help(close=close_help)  presentation="sheet" swipe="close"
+main.pr:156:60 swipe.unknown_control
+  156 |         Help(close=close_help)  presentation="sheet" swipe="close"
       |                                                            ^^^^^^^
   `swipe=` names a control by its `id`: a swipe presses the control with that `id` on the page showing, and the row's own component has one.
   fix: `Help` has these controls: `done`. Write one of them, or give the button that closes it `id="close"`.

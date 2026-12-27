@@ -1,7 +1,7 @@
 == 247 after-action-first (main.pr)
 
-main.pr:119:11 syntax.expected
-  119 |     after(give_up, 6h)
+main.pr:120:11 syntax.expected
+  120 |     after(give_up, 6h)
       |           ^^^^^^^
   expected a length of time, `6h`, or `next` and a time of day, `next 18:00`, found `give_up`
   fix: Write what the form takes at this place.

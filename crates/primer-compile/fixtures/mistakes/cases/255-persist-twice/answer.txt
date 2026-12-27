@@ -1,7 +1,7 @@
 == 255 persist-twice (main.pr)
 
-main.pr:28:36 persist.twice
-  28 |   state offer_due = false  persist persist
+main.pr:29:36 persist.twice
+  29 |   state offer_due = false  persist persist
      |                                    ^^^^^^^
   `persist` is written more than once on `offer_due`'s line
   fix: Remove the second `persist`.

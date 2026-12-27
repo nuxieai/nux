@@ -1,7 +1,7 @@
 == 271 path-component-name (main.pr)
 
-main.pr:56:30 path.unknown
-  56 |         nav = push(nav, path("Paywall"))
+main.pr:57:30 path.unknown
+  57 |         nav = push(nav, path("Paywall"))
      |                              ^^^^^^^^^
   `path` names a route of the `routes` table.
   fix: Write one of: `paywall`, `offer`, `thanks`, `done`; or add a row for it to `routes`.

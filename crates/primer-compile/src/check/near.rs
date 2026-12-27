@@ -1288,13 +1288,12 @@ pub(super) fn takes_class(takes: Takes, class: Class, root: bool) -> bool {
     }
 }
 
-/// Whether a place takes a word of the language: `here` where a value is
-/// read and `since` where one is called for, each outside steps, which
-/// neither reaches; and a request on a line, and where something runs
-/// that takes one, in the root alone.
+/// Whether a place takes a word of the language: `since` where a value is
+/// called for (outside steps, which it does not reach), and a request on a
+/// line, and where something runs that takes one, in the root alone.
 fn takes_word(takes: Takes, word: ValueWord, root: bool, in_steps: bool) -> bool {
     match takes {
-        Takes::Read => word == ValueWord::Here && !in_steps,
+        Takes::Read => false,
         Takes::Call => word == ValueWord::Since && !in_steps,
         Takes::Line | Takes::Runs { requests: true, .. } => root && word.is_request(),
         Takes::Runs { requests: false, .. } => false,

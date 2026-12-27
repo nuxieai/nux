@@ -1,7 +1,7 @@
 == 074 lua-if-then-end (main.pr)
 
-main.pr:51:56 line.if_then
-  51 |       if annual_product.owned or monthly_product.owned then
+main.pr:52:56 line.if_then
+  52 |       if annual_product.owned or monthly_product.owned then
      |                                                        ^^^^
   an `if` line holds only its condition: what follows `then` goes on a line of its own, indented beneath the `if`, and `else` on a line of its own; `c ? a : b` chooses between two values, inside a value
   fix: Remove `then`: the lines indented beneath the `if` are what runs or shows when its condition holds.

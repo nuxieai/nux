@@ -514,7 +514,7 @@ component App
 /// root `derive` that compares `away` with a fixed length.
 fn handed(value: &str, ty: &str) -> String {
     format!(
-        "use away from \"nuxie/person\"\n\nroutes nav\n  welcome \"/\"\n\nevent client started()\n\ncomponent App\n  derive long_away = away >= 3d\n\n  on started\n    show\n\n  action show\n    nav = push(nav, path(\"welcome\"))\n\n  view\n    for e in stack(nav) key=e.id\n      Welcome(value={value})  presentation=\"sheet\" swipe=none\n\ncomponent Welcome\n  props\n    value: {ty}\n"
+        "use away from \"nuxie/person\"\nuse app from \"nux/app\"\n\nroutes nav\n  welcome \"/\"\n\nevent client started()\n\ncomponent App\n  derive long_away = away >= 3d\n\n  on started\n    show\n\n  action show\n    nav = push(nav, path(\"welcome\"))\n\n  view\n    for e in stack(nav) key=e.id\n      Welcome(value={value})  presentation=\"sheet\" swipe=none\n\ncomponent Welcome\n  props\n    value: {ty}\n"
     )
 }
 
@@ -530,8 +530,8 @@ fn a_route_hands_no_reading_of_the_clock() {
     for (value, ty) in [
         ("away", "duration"),
         ("away >= 3d", "boolean"),
-        ("match since(here) { case some(d) => d, case none => 0s }", "duration"),
-        ("(match since(here) { case some(d) => d, case none => 0s }) > 1h", "boolean"),
+        ("match since(app.open) { case some(d) => d, case none => 0s }", "duration"),
+        ("(match since(app.open) { case some(d) => d, case none => 0s }) > 1h", "boolean"),
     ] {
         let source = handed(value, ty);
         let refusals = refused_in(&[("main.pr", &source)], "since.shown", "main", &format!("{value})"), 0);
@@ -657,7 +657,7 @@ fn a_side_written_with_its_padding_or_margin_is_one_writer() {
 /// `waited`, while `when` holds.
 fn asked_with_time(ty: &str, waited: &str, when: &str) -> String {
     format!(
-        "routes nav\n  home \"/\"\n\nevent client started()\n\nshape Availability\n  taken: boolean\n\nshape Box\n  elapsed: duration\n\nsource server check_username(name: string, waited: {ty}): Availability\n\ncomponent Signup\n  state name = \"ada\"\n  resource check = check_username(name=name, waited={waited})  when {when}\n  on started\n    open\n  action open\n    nav = push(nav, path(\"home\"))\n  view\n    for e in stack(nav) key=e.id\n      Home\n\ncomponent Home\n  view\n    column\n      text \"Pick a name\"\n"
+        "use app from \"nux/app\"\nroutes nav\n  home \"/\"\n\nevent client started()\n\nshape Availability\n  taken: boolean\n\nshape Box\n  elapsed: duration\n\nsource server check_username(name: string, waited: {ty}): Availability\n\ncomponent Signup\n  state name = \"ada\"\n  resource check = check_username(name=name, waited={waited})  when {when}\n  on started\n    open\n  action open\n    nav = push(nav, path(\"home\"))\n  view\n    for e in stack(nav) key=e.id\n      Home\n\ncomponent Home\n  view\n    column\n      text \"Pick a name\"\n"
     )
 }
 
@@ -670,7 +670,7 @@ fn asked_with_time(ty: &str, waited: &str, when: &str) -> String {
 /// machine wakes at the moment the comparison turns.
 #[test]
 fn a_resource_reads_the_clock_as_a_derive_does() {
-    let away = "match since(here) { case some(d) => d, case none => 0s }";
+    let away = "match since(app.open) { case some(d) => d, case none => 0s }";
     let boxed = format!("Box(elapsed={away}).elapsed >= 1s");
     let refusals = refused_in(&[("main.pr", &asked_with_time("boolean", "true", &boxed))], "since.stale", "main", &boxed, 0);
     assert_eq!(refusals.len(), 1, "{refusals:#?}");

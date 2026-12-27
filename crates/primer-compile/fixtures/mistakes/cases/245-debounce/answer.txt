@@ -1,7 +1,7 @@
 == 245 debounce (main.pr)
 
-main.pr:88:5 foreign.debounce
-  88 |     debounce(skip_offer, 300ms)
+main.pr:89:5 foreign.debounce
+  89 |     debounce(skip_offer, 300ms)
      |     ^^^^^^^^
   Nux has no `debounce`; a pause after the last change is a task with a key
   fix: `task settle  when name != asked  key=name` with `after(300ms, skip_offer)` beneath it.

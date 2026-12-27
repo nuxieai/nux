@@ -1,11 +1,11 @@
 == 315 on-twice (main.pr)
 
-main.pr:54:3 on.twice
-  54 |   on paywall_requested
+main.pr:55:3 on.twice
+  55 |   on paywall_requested
      |   ^^^^^^^^^^^^^^^^^^^^
   `paywall_requested` is heard on an `on` line above this one, and an event is heard once
   fix: Keep one `on signed_up`, and do both things in the action beneath it.
-  main.pr:51:6 `on paywall_requested` is here first
+  main.pr:52:6 `on paywall_requested` is here first
 
 on.twice: An event is heard once.
 

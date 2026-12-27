@@ -1,7 +1,7 @@
 == 275 stack-row-markup (main.pr)
 
-main.pr:149:9 stack.row
-  149 |         text "Welcome to Stillwater Pro."
+main.pr:150:9 stack.row
+  150 |         text "Welcome to Stillwater Pro."
       |         ^^^^
   A row of the stack is one component: it is what a host pushes, or presents as a sheet or a cover.
   fix: Write a component for it, `component Done` with this view, and use it as the row: `Done()`.

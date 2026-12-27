@@ -4,7 +4,7 @@ routes nav
   welcome "/"
 
 component Hello
-  task greet  when here
+  task greet  needs ui
     change(begin)
 
   action begin

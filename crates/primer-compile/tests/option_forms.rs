@@ -623,7 +623,7 @@ fn a_line_may_not_write_a_case_name() {
 /// A word of Nux is no case name.
 #[test]
 fn a_case_name_is_no_word_of_nux() {
-    for word in ["none", "true", "here"] {
+    for word in ["none", "true", "since"] {
         let source = format!("component App\n  state picked: option<string> = none\n  derive d = match picked {{ case some({word}) => \"yes\", case none => \"no\" }}\n");
         refused_at(&source, "name.reserved", &format!("{word})"), 0);
     }
@@ -1542,7 +1542,7 @@ fn every_edit_an_option_form_offers_holds() {
         ("`?.` followed by `.` on a plain value", app(&format!("shape Outer\n  inner: User\n\n{USER}"), "  state outer = Outer(inner=User(nick=none, name=\"Ada\"))\n  derive d = outer?.inner.name\n"), "option.question_dot", Offered::Edit("outer.inner")),
         ("`??` before `[]` in a state start", app("", "  state maybe_xs: option<number[]> = none\n  state xs: number[] = maybe_xs ?? []\n"), "option.fallback", Offered::NoEdit),
         ("`??` before `[]` in an action", app("", "  state maybe_xs: option<number[]> = none\n  state xs: number[] = []\n  action act\n    xs = maybe_xs ?? []\n"), "option.fallback", Offered::Edit("match maybe_xs { case some(maybe_xs) => maybe_xs, case none => [] }")),
-        ("`??` on a field named by a word of the language", app("shape Record\n  here: option<string>\n\n", "  state r = Record(here=none)\n  derive a = r.here ?? \"home\"\n"), "option.fallback", Offered::Edit("match r.here { case some(here_value) => here_value, case none => \"home\" }")),
+        ("`??` on a field named by a word of the language", app("shape Record\n  exit: option<string>\n\n", "  state r = Record(exit=none)\n  derive a = r.exit ?? \"home\"\n"), "option.fallback", Offered::Edit("match r.exit { case some(exit_value) => exit_value, case none => \"home\" }")),
         ("`??` on a field whose name names a state", app(USER, "  state who = User(nick=none, name=\"x\")\n  state nick = \"x\"\n  derive a = who.nick ?? \"anon\"\n"), "option.fallback", Offered::Edit("match who.nick { case some(nick_value) => nick_value, case none => \"anon\" }")),
         ("`??` after `?.` when right side reads the subject", app(USER, "  state who: option<User> = none\n  derive d = who?.nick ?? (who == none ? \"no\" : \"yes\")\n"), "option.fallback", Offered::NoEdit),
         ("a list in brackets read at a place", app("", &format!("{lists}  derive second = (flag ? xs : ys)[1]\n")), "list.index", Offered::Edit("(flag ? xs : ys).at(1)")),

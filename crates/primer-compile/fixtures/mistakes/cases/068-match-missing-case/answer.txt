@@ -1,7 +1,7 @@
 == 068 match-missing-case (main.pr)
 
-main.pr:38:11 match.subject
-  38 |     match headline
+main.pr:39:11 match.subject
+  39 |     match headline
      |           ^^^^^^^^
   a `match` takes a value that may be `none`, and `headline` is an `enum<"calm", "sleep">`
   fix: Choose with `?` and `:`: `headline == "calm"` gives the value after `?` when it holds, and what follows `:` otherwise.

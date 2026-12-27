@@ -7,10 +7,10 @@ routes nav
 component Upgrade
   resource pro = product(ios="app.pro.yearly", android="pro:yearly")
 
-  task offer  when here and not pro.owned
+  task offer  when not pro.owned  needs ui
     change(show)
 
-  task done  when here and pro.owned
+  task done  when pro.owned  needs ui
     change(stop)
 
   action show

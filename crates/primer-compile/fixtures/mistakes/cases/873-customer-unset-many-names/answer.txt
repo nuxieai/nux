@@ -1,7 +1,7 @@
 == 873 customer-unset-many-names (main.pr)
 
-main.pr:97:20 call.arguments
-  97 |     unset_customer("plan", "goal")
+main.pr:98:20 call.arguments
+  98 |     unset_customer("plan", "goal")
      |                    ^^^^^^^^^^^^^^
   `unset_customer` takes one list of property names (`string[]`), not 2 separate arguments
   write: unset_customer(["plan", "goal"])

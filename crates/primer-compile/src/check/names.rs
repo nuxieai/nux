@@ -62,8 +62,6 @@ pub(super) enum ValueWord {
     Exit,
     /// `since(moment)` and `since(fact)`.
     Since,
-    /// The fact `here`.
-    Here,
 }
 
 impl ValueWord {
@@ -77,7 +75,6 @@ impl ValueWord {
         match self {
             Self::Exit => "a request",
             Self::Since => "the call that gives how long ago a moment was",
-            Self::Here => "the fact `here`",
         }
     }
 }
@@ -97,7 +94,6 @@ pub(super) const TYPE_WORDS: &[(&str, TypeWord)] = &[
 pub(super) const VALUE_WORDS: &[(&str, ValueWord)] = &[
     (words::EXIT, ValueWord::Exit),
     (words::SINCE, ValueWord::Since),
-    (words::HERE, ValueWord::Here),
 ];
 
 /// The words the reader gives a meaning where a value is written, so a

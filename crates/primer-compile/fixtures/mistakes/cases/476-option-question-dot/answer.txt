@@ -1,13 +1,13 @@
 == 476 option-question-dot (main.pr)
 
-main.pr:82:8 option.question_dot
-  82 |     if bought?.status == "completed"
+main.pr:83:8 option.question_dot
+  83 |     if bought?.status == "completed"
      |        ^^^^^^^^^^^^^^
   a field of an option is read inside `case some(…)` of a `match`, and `?.` is not read
   fix: Write `match bought { case some(bought) => some(bought.status), case none => none }` in place of `bought?.status`, or give a value in place of `none` after `case none =>`.
 
-main.pr:86:13 option.question_dot
-  86 |     else if bought?.status == "failed"
+main.pr:87:13 option.question_dot
+  87 |     else if bought?.status == "failed"
      |             ^^^^^^^^^^^^^^
   a field of an option is read inside `case some(…)` of a `match`, and `?.` is not read
   fix: Write `match bought { case some(bought) => some(bought.status), case none => none }` in place of `bought?.status`, or give a value in place of `none` after `case none =>`.

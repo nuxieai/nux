@@ -720,7 +720,7 @@ impl<'p> Emit<'p> {
                     Read::Fact(fact) => program.facts.get(fact.0).map(|fact| fact.name.text.as_str()),
                     Read::Resource(resource) => program.resources.get(resource.0).map(|resource| resource.name.text.as_str()),
                     Read::Value { .. } => None,
-                    Read::Here => Some(words::HERE),
+                    Read::AppOpen => Some("app.open"),
                     Read::Mutation(index) => members.and_then(|c| c.mutations.get(*index)).map(|mutation| mutation.name.text.as_str()),
                     Read::Asked(index) => members.and_then(|c| c.reads.get(*index)).map(|read| read.name.text.as_str()),
                     Read::Parameter(_) | Read::Let(_) | Read::Matched(_) => None,

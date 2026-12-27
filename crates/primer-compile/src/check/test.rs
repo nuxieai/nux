@@ -1391,7 +1391,7 @@ impl<'a> Checker<'a> {
     /// `prefer prefers-reduced-motion` (`test.given_preference`). True when it
     /// refused.
     fn given_connection(&mut self, file: usize, read: &Expr, written: &'a syn::Expr) -> bool {
-        let is_app = matches!(read.kind, ExprKind::Read(Read::Here))
+        let is_app = matches!(read.kind, ExprKind::Read(Read::AppOpen))
             || matches!(read.kind, ExprKind::Read(Read::Resource(res)) if self.is_app_resource(res.0));
         if is_app {
             let spelled = super::expected::spelled(written).unwrap_or_else(|| crate::library::APP.1.to_string());
@@ -1671,7 +1671,7 @@ impl<'a> Checker<'a> {
                 | Read::Fact(_)
                 | Read::Resource(_)
                 | Read::Value { .. }
-                | Read::Here
+                | Read::AppOpen
                 | Read::Mutation(_)
                 | Read::Asked(_)
                 | Read::Let(_),
@@ -1736,7 +1736,7 @@ impl<'a> Checker<'a> {
                     | Read::Parameter(_)
                     | Read::Fact(_)
                     | Read::Resource(_)
-                    | Read::Here
+                    | Read::AppOpen
                     | Read::Mutation(_)
                     | Read::Asked(_)
                     | Read::Let(_) => return None,
@@ -1822,7 +1822,7 @@ impl<'a> Checker<'a> {
                 | Read::Parameter(_)
                 | Read::Fact(_)
                 | Read::Value { .. }
-                | Read::Here
+                | Read::AppOpen
                 | Read::Mutation(_)
                 | Read::Let(_) => None,
             },
@@ -4206,7 +4206,7 @@ impl<'a> Checker<'a> {
             | Read::Parameter(_)
             | Read::Fact(_)
             | Read::Value { .. }
-            | Read::Here
+            | Read::AppOpen
             | Read::Mutation(_)
             | Read::Asked(_)
             | Read::Let(_) => return HostKeyRead::Other,

@@ -1,7 +1,7 @@
 == 561 case-arrow-before-lines (main.pr)
 
-main.pr:83:7 match.case_form
-  83 |       case some(bought) =>
+main.pr:84:7 match.case_form
+  84 |       case some(bought) =>
      |       ^^^^^^^^^^^^^^^^^^^^
   a case of a `match` on an `option<Purchase>` is written `case some(v)` or `case none`, and this one is written `case some(bought) =>`
   write: case some(bought)

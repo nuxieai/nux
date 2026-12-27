@@ -780,10 +780,10 @@ fn a_name_means_what_it_resolves_to_where_it_is_written() {
 /// takes neither kind.
 #[test]
 fn name_reserved() {
-    refused("component App\n  props\n    here: boolean\n", "name.reserved", "here");
+    refused("component App\n  props\n    since: boolean\n", "name.reserved", "since");
     refused("component App\n  action pick(exit: number)\n    exit\n", "name.reserved", "exit");
     refused("shape map\n  id: string\ncomponent App\n", "name.reserved", "map");
-    refused("fn f(here: number): number = here\ncomponent App\n", "name.reserved", "here");
+    refused("fn f(since: number): number = since\ncomponent App\n", "name.reserved", "since");
     refused("send client exit()\ncomponent App\n", "name.reserved", "exit");
     // A send with an answer type is named in a test's steps, so a word
     // that begins a step is reserved for it.
@@ -952,7 +952,7 @@ fn state_start_not_fixed() {
     refused("component App\n  derive doubled = 2\n  state copy = doubled\n", "state.start_not_fixed", "doubled\n");
     refused("component App\n  props\n    given: option<number>\n  state copy = given\n", "state.start_not_fixed", "given\n");
     refused("derive known = 1\ncomponent App\n  state copy = known\n", "state.start_not_fixed", "known\n");
-    refused("component App\n  state there = here\n", "state.start_not_fixed", "here\n");
+    refused("use app from \"nux/app\"\ncomponent App\n  state there = app.open\n", "state.start_not_fixed", "app.open\n");
     let source = "use count from \"nuxie/person\"\ncomponent App\n  resource xs = count(\"x\")\n  state bought = xs\n";
     refused(source, "state.start_not_fixed", "xs\n");
     // A component's state starts from its props, and not from its state.
@@ -1128,13 +1128,14 @@ fn since_written_as_other_languages_write_it() {
 /// clean. Where the case name hides the fact's name, no edit is given.
 #[test]
 fn since_of_a_case_name_is_handed_the_fact() {
-    let fact = "derive ready = here\n\n";
+    let app_use = "use app from \"nux/app\"\n\n";
+    let fact = "use app from \"nux/app\"\nderive ready = app.open\n\n";
     let rows = [
         (
-            "here",
-            "",
-            "match some(here) { case some(h) => since(h), case none => none }",
-            Some("match some(here) { case some(h) => since(here), case none => none }"),
+            "app.open",
+            app_use,
+            "match some(app.open) { case some(h) => since(h), case none => none }",
+            Some("match some(app.open) { case some(h) => since(app.open), case none => none }"),
         ),
         (
             "a fact",

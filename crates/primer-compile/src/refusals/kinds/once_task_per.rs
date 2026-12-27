@@ -15,7 +15,7 @@ pub const ONCE_TASK_PER: Kind = Kind {
     wrong: wrong(main!("\
 component App
   state greeted = false
-  task greet  when here
+  task greet  needs ui
     change(once(begin, per=7d))
   action begin
     greeted = true
@@ -23,7 +23,7 @@ component App
     right: main!("\
 component App
   state greeted = false
-  task greet  when here
+  task greet  needs ui
     change(once(begin))
   action begin
     greeted = true

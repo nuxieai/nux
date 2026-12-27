@@ -1,7 +1,7 @@
 == 022 enum-union-type (main.pr)
 
-main.pr:21:3 foreign.type_keyword
-  21 |   type Headline = "calm" | "sleep"
+main.pr:22:3 foreign.type_keyword
+  22 |   type Headline = "calm" | "sleep"
      |   ^^^^
   Nux has no `type` declaration; a set of text values is written where it is used, inside `enum<` and `>`, and a record of named fields is a `shape`
   fix: Write `enum<"calm", "sleep">` as the type of each place that holds one of these values, and remove this line.

@@ -1,7 +1,7 @@
 == 037 missing-use-component (main.pr)
 
-main.pr:151:9 use.missing
-  151 |         Done(close=finish)
+main.pr:152:9 use.missing
+  152 |         Done(close=finish)
       |         ^^^^
   `Done` is a component declared in `done.pr`, and this file does not bring it in
   write: use Done from "done"

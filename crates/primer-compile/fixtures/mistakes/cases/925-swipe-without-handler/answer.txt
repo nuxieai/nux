@@ -1,7 +1,7 @@
 == 925 swipe-without-handler (main.pr)
 
-main.pr:172:9 step.swipe_target
-  172 |   swipe "buy" right
+main.pr:173:9 step.swipe_target
+  173 |   swipe "buy" right
       |         ^^^^^
   `buy` has no `swiperight=`, so swiping it right runs nothing
   fix: Add `swiperight=<action>` to `buy` or remove this swipe step.

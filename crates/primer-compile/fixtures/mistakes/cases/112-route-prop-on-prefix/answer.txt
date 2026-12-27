@@ -1,7 +1,7 @@
 == 112 route-prop-on-prefix (main.pr)
 
-main.pr:150:16 props.unknown
-  150 |         Thanks(onClose=finish)  presentation="sheet" swipe="close"
+main.pr:151:16 props.unknown
+  151 |         Thanks(onClose=finish)  presentation="sheet" swipe="close"
       |                ^^^^^^^
   `Thanks` has no prop `onClose`, and `Thanks` still needs `close`
   fix: Give `Thanks` the names it declares: `close=…` in place of this one.

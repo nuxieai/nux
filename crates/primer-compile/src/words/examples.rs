@@ -1105,6 +1105,7 @@ pub(super) const EVENING: Program = Program {
             path: "main.pr",
             text: "\
 use access from \"nuxie/person\"
+use app from \"nux/app\"
 
 routes nav
   offer \"/\"
@@ -1125,10 +1126,10 @@ component Reminder
   task due  when offer_due and not pro
     after(next 18:00, mark_ready)
 
-  task show  when ready and here
+  task show  when ready  needs ui
     change(show_offer)
 
-  task lapse  when ready and not here
+  task lapse  when ready and not app.open
     after(6h, give_up)
 
   action mark_ready
@@ -1264,6 +1265,7 @@ pub(super) const NUDGE: Program = Program {
             path: "main.pr",
             text: "\
 use last_seen from \"nuxie/person\"
+use app from \"nux/app\"
 
 routes nav
   greeting \"/\"
@@ -1283,10 +1285,10 @@ component Nudge
   task gone  when finished and (match last_seen { case some(last_seen) => since(last_seen), case none => 0s }) >= 3d
     change(mark_back)
 
-  task welcome  when came_back and here
+  task welcome  when came_back  needs ui
     change(greet)
 
-  task lapse  when came_back and not here
+  task lapse  when came_back and not app.open
     after(7d, stop)
 
   task stop_waiting  when finished
@@ -1352,7 +1354,7 @@ routes nav
 component Greeting
   state greeted = false
 
-  task greet  when here
+  task greet  needs ui
     change(once(begin))
 
   action begin
@@ -1432,7 +1434,7 @@ component Weekly
   on upgrade_tapped
     show_offer
 
-  task offer  when asked and not pending(pro) and here
+  task offer  when asked and not pending(pro)  needs ui
     change(decide)
 
   task paid  when pro
@@ -1772,6 +1774,8 @@ pub(super) const STREAK: Program = Program {
         File {
             path: "main.pr",
             text: "\
+use app from \"nux/app\"
+
 routes nav
   summary \"/\"
 
@@ -1812,7 +1816,7 @@ component Streak
   derive count_text = odd ? \"An odd week\" : \"An even week\"
   derive mood_text = mood == \"calm\" ? \"Calm\" : \"Busy\"
   derive reason_text = match reason { case some(reason) => \"A reason of your own\", case none => \"No reason given\" }
-  derive away = not here
+  derive away = not app.open
   derive settled = false
 
   on session_finished
@@ -1827,7 +1831,7 @@ component Streak
     else
       mood = \"busy\"
 
-  task welcome_back  when back_soon and here
+  task welcome_back  when back_soon  needs ui
     change(greet)
 
   task remind  when back_soon  key=sessions

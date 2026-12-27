@@ -1,7 +1,7 @@
 == 091 plus-plus (main.pr)
 
-main.pr:65:10 foreign.double_plus
-  65 |     tries++
+main.pr:66:10 foreign.double_plus
+  66 |     tries++
      |          ^^
   Nux has no `++`; a state is changed by writing its new value: `n = n + 1`
   fix: Write the state's new value: `count = count + 1`.

@@ -1,7 +1,7 @@
 == 968 goal-empty-event (main.pr)
 
-main.pr:8:6 goal.event
-  8 | goal "" within 14d
+main.pr:9:6 goal.event
+  9 | goal "" within 14d
     |      ^^
   the goal's event name is empty
   fix: Write the event name in quotes, such as `goal "$purchase_completed" within 14d`.

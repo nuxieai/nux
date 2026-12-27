@@ -1,7 +1,7 @@
 == 044 double-ampersand (main.pr)
 
-main.pr:50:55 foreign.double_ampersand
-  50 |     if (who.plan == none or who.plan == some("free")) && not pro
+main.pr:51:55 foreign.double_ampersand
+  51 |     if (who.plan == none or who.plan == some("free")) && not pro
      |                                                       ^^
   Nux has no `&&`; `and` joins two conditions
   fix: Where `&&` joins two conditions, write `and` in its place: `if open and ready`. Where it gives the second value when the first holds, write `?` and `:`: `failed ? "Try again" : ""`.

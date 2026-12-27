@@ -1,7 +1,7 @@
 == 448 presentation-bare (main.pr)
 
-main.pr:146:195 value.unquoted
-  146 |         Paywall(headline=headline_text, plans=offered, selected=plan, busy=pending(bought), failed=purchase_failed, select=choose, buy=buy, restore=restore_purchases, close=close)  presentation=sheet swipe="close"
+main.pr:147:195 value.unquoted
+  147 |         Paywall(headline=headline_text, plans=offered, selected=plan, busy=pending(bought), failed=purchase_failed, select=choose, buy=buy, restore=restore_purchases, close=close)  presentation=sheet swipe="close"
       |                                                                                                                                                                                                   ^^^^^
   `presentation` takes quoted text, and `sheet` is written bare
   write: Paywall(headline=headline_text, plans=offered, selected=plan, busy=pending(bought), failed=purchase_failed, select=choose, buy=buy, restore=restore_purchases, close=close)  presentation="sheet" swipe="close"

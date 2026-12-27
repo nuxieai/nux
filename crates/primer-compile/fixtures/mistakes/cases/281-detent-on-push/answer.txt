@@ -1,7 +1,7 @@
 == 281 detent-on-push (main.pr)
 
-main.pr:149:29 detent.place
-  149 |         Done(close=finish)  detent="large"
+main.pr:150:29 detent.place
+  150 |         Done(close=finish)  detent="large"
       |                             ^^^^^^
   `detent=` is read on a sheet's row: only a sheet rests at a height.
   fix: Remove it; or, for a sheet, write `presentation="sheet"` on this row.

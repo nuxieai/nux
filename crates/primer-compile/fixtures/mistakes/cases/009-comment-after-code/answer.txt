@@ -1,7 +1,7 @@
 == 009 comment-after-code (main.pr)
 
-main.pr:28:27 comment.after_code
-  28 |   state offer_due = false // set when she closes the paywall
+main.pr:29:27 comment.after_code
+  29 |   state offer_due = false // set when she closes the paywall
      |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   a comment is a line of its own: put `//` and its text on the line above what it describes
   fix: Put the comment on a line of its own, above what it describes.

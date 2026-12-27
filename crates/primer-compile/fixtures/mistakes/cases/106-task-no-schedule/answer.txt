@@ -1,7 +1,7 @@
 == 106 task-no-schedule (main.pr)
 
-main.pr:112:8 task.schedule
-  112 |   task offer_time  when offer_due
+main.pr:113:8 task.schedule
+  113 |   task offer_time  when offer_due
       |        ^^^^^^^^^^
   expected a schedule beneath `task offer_time`: `after(…)`, `every(…)` or `change(…)`
   fix: Write one schedule line beneath the task. For two, write two tasks.

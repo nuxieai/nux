@@ -5,6 +5,7 @@ goal "$purchase_completed" within 14d
 use Paywall, Choice from "paywall"
 use Offer, Thanks from "screens"
 use Done from "done"
+use app from "nux/app"
 
 routes nav
   paywall "/paywall"
@@ -115,7 +116,7 @@ component Stillwater
   task evening_offer  when ready
     change(show_offer)
 
-  task offer_lapses  when ready and not here
+  task offer_lapses  when ready and not app.open
     after(6h, give_up)
 
   action offer_ready

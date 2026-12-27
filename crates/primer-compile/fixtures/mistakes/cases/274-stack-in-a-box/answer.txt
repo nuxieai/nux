@@ -1,7 +1,7 @@
 == 274 stack-in-a-box (main.pr)
 
-main.pr:142:7 stack.place
-  142 |       for e in stack(nav) key=e.id
+main.pr:143:7 stack.place
+  143 |       for e in stack(nav) key=e.id
       |       ^^^
   The root's view begins with the `for` over the stack, with nothing around it: a host finds each row there to show it.
   fix: Write the `for` straight under `view`, and move the `box`'s layout into the component each row shows.

@@ -1,7 +1,7 @@
 == 770 optional-parameter-without-type (main.pr)
 
-main.pr:68:17 parameter.type_missing
-  68 |   action choose(picked?)
+main.pr:69:17 parameter.type_missing
+  69 |   action choose(picked?)
      |                 ^^^^^^^
   `action choose(picked?)`: write the type, `action choose(picked: option<number>)`. Only a `source` or `send` with no steps beneath it leaves a type for the call to state.
   fix: Write the type.

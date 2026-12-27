@@ -1,7 +1,7 @@
 == 018 async-action (main.pr)
 
-main.pr:61:3 foreign.async_keyword
-  61 |   async action buy
+main.pr:62:3 foreign.async_keyword
+  62 |   async action buy
      |   ^^^^^
   Nux has no `async`; an action never waits, and the answer to a call lands in a `mutation`, whose `then` runs once it lands
   fix: Leave out `async`.

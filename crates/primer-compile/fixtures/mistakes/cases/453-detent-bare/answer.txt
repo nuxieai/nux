@@ -1,7 +1,7 @@
 == 453 detent-bare (main.pr)
 
-main.pr:148:119 value.unquoted
-  148 |         Offer(product=offer_product, busy=pending(bought), buy=buy_offer, close=decline)  presentation="sheet" detent=medium swipe="close"
+main.pr:149:119 value.unquoted
+  149 |         Offer(product=offer_product, busy=pending(bought), buy=buy_offer, close=decline)  presentation="sheet" detent=medium swipe="close"
       |                                                                                                                       ^^^^^^
   `detent` takes quoted text, and `medium` is written bare
   write: Offer(product=offer_product, busy=pending(bought), buy=buy_offer, close=decline)  presentation="sheet" detent="medium" swipe="close"

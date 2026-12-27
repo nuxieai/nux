@@ -1,7 +1,7 @@
 == 292 entry-compared (main.pr)
 
-main.pr:145:63 entry.compared
-  145 |         Offer(product=offer_product, busy=pending(bought) and e == top(nav), buy=buy_offer, close=decline)  presentation="sheet" swipe="close"
+main.pr:146:63 entry.compared
+  146 |         Offer(product=offer_product, busy=pending(bought) and e == top(nav), buy=buy_offer, close=decline)  presentation="sheet" swipe="close"
       |                                                               ^^^^^^^^^^^^^
   An entry is not compared with another: compare what identifies it.
   fix: Compare ids or names: `e.id == other.id`.

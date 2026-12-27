@@ -1,7 +1,7 @@
 == 357 detent-on-a-none-row (main.pr)
 
-main.pr:149:49 detent.place
-  149 |         Done(close=finish)  presentation="none" detent="medium"
+main.pr:150:49 detent.place
+  150 |         Done(close=finish)  presentation="none" detent="medium"
       |                                                 ^^^^^^
   `detent=` is read on a sheet's row: only a sheet rests at a height.
   fix: Remove it; or, for a sheet, write `presentation="sheet"` on this row.

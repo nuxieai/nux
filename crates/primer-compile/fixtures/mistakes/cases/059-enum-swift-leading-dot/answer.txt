@@ -1,7 +1,7 @@
 == 059 enum-swift-leading-dot (main.pr)
 
-main.pr:27:59 foreign.leading_dot
-  27 |   state plan: enum<"annual", "monthly", "annual_offer"> = .annual  persist
+main.pr:28:59 foreign.leading_dot
+  28 |   state plan: enum<"annual", "monthly", "annual_offer"> = .annual  persist
      |                                                           ^
   Nux has no `.` before an enum's value; the value is quoted text
   fix: Write the value as quoted text, `"annual"`, without the `.`.

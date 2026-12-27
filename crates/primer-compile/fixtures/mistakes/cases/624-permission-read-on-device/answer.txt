@@ -5,7 +5,7 @@ main.pr:40:30 shape.unknown_field
      |                              ^^^^^^^^^^^^^
   `Device` has no field `notifications`; the fields of `Device` are `onLine`, `prefersReducedMotion`, `platform` and `supportsHaptics`
   fix: Use a field the shape declares, or add the field to the shape.
-  nux/app.pr:1:7 `Device` is declared here
+  nux/app.pr:4:7 `Device` is declared here
 
 shape.unknown_field: A shape has only the fields it declares, whether its value is written out, `Plan(name="Pro")`, or read, `plan.name`.
 

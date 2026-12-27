@@ -1,7 +1,7 @@
 == 248 every-time-of-day (main.pr)
 
-main.pr:113:11 task.every_time
-  113 |     every(next 18:00, offer_ready)
+main.pr:114:11 task.every_time
+  114 |     every(next 18:00, offer_ready)
       |           ^^^^^^^^^^
   `every` takes a length of time, and this is a time of day
   fix: Write `every(1d, <action>)`, or `after(next 18:00, <action>)` and arm the task again each day.

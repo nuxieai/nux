@@ -1,4 +1,5 @@
 use Paywall, Offer from "screens"
+use app from "nux/app"
 
 routes nav
   paywall "/"
@@ -23,10 +24,10 @@ component Evening
   task due  when offer_due
     after(next 18:00, mark_ready)
 
-  task show  when ready and here
+  task show  when ready  needs ui
     change(show_offer)
 
-  task lapse  when ready and not here
+  task lapse  when ready and not app.open
     after(6h, give_up)
 
   action mark_ready

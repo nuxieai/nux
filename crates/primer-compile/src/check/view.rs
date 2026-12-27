@@ -7921,7 +7921,7 @@ impl<'a> Checker<'a> {
                     Read::Derive(_) => return report("a derive"),
                     Read::Fact(_) => return report("a fact"),
                     Read::Resource(_) => return report("a resource"),
-                    Read::Here => return report("`here`, which asks where the person is"),
+                    Read::AppOpen => return report("`app.open`, which asks whether the app is open"),
                     Read::Mutation(_) => return report("a mutation"),
                     Read::Asked(_) => return report("a resource that asks a source"),
                     Read::Let(_) => return report("a `let`"),

@@ -1,7 +1,7 @@
 == 088 self-dot-state (main.pr)
 
-main.pr:79:11 foreign.self_dot
-  79 |           self.purchase_failed = true
+main.pr:80:11 foreign.self_dot
+  80 |           self.purchase_failed = true
      |           ^^^^^
   Nux has no `self.`; a state of the component is named on its own
   fix: Leave out `self.`.

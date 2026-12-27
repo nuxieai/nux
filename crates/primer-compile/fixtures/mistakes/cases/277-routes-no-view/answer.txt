@@ -1,7 +1,7 @@
 == 277 routes-no-view (main.pr)
 
-main.pr:20:11 stack.not_listed
-  20 | component Stillwater
+main.pr:21:11 stack.not_listed
+  21 | component Stillwater
      |           ^^^^^^^^^^
   A route shows nothing until the root's view lists the stack and says which component each route shows.
   fix: Write, as the root's view, `for e in stack(nav) key=e.id` with the component for each route beneath it.

@@ -1,7 +1,7 @@
 == 080 try-catch (main.pr)
 
-main.pr:63:5 foreign.try_keyword
-  63 |     try
+main.pr:64:5 foreign.try_keyword
+  64 |     try
      |     ^^^
   Nux has no `try`; a call that brings no answer leaves `failed(…)` true for its mutation, and `failure(…)` says why
   fix: Leave out `try` and `catch`: send into a mutation on a line of its own, and read `failed(…)` where the failure matters.

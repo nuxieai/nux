@@ -1,7 +1,7 @@
 == 436 enum-bare-value (main.pr)
 
-main.pr:27:59 value.unquoted
-  27 |   state plan: enum<"annual", "monthly", "annual_offer"> = annual  persist
+main.pr:28:59 value.unquoted
+  28 |   state plan: enum<"annual", "monthly", "annual_offer"> = annual  persist
      |                                                           ^^^^^^
   `annual` is no name here: a value of an `enum<"annual", "monthly", "annual_offer">` is quoted text, `"annual"`
   write: state plan: enum<"annual", "monthly", "annual_offer"> = "annual"  persist

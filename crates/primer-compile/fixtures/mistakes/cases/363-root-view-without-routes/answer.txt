@@ -1,7 +1,7 @@
 == 363 root-view-without-routes (main.pr)
 
-main.pr:129:3 root.view_without_routes
-  129 |   view
+main.pr:130:3 root.view_without_routes
+  130 |   view
       |   ^^^^
   the root's `view` draws the stack, and this file has no `routes`
   fix: Add `routes` with a row for each component the view shows.

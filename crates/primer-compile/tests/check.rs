@@ -80,7 +80,7 @@ fn stillwater_checks_clean() {
     assert_eq!(root(&checked).name.text, "Stillwater");
     assert!(root(&checked).root);
     let shipped: Vec<&str> = checked.files.iter().filter(|file| file.shipped).map(|file| file.path.as_str()).collect();
-    assert_eq!(shipped, ["nux/store", "nuxie/person", "nuxie/experiments", "nux/built_in"]);
+    assert_eq!(shipped, ["nux/store", "nuxie/person", "nuxie/experiments", "nux/app", "nux/built_in"]);
 }
 
 /// Redesign section 17: each product is a read of `product`, a
@@ -174,7 +174,7 @@ fn where_each_action_may_run() {
 fn the_bytes_read() {
     let checked = stillwater();
     let handed: usize = STILLWATER.iter().map(|(path, text)| path.len() + text.len()).sum();
-    let libraries: usize = ["nux/store", "nuxie/person", "nuxie/experiments"]
+    let libraries: usize = ["nux/store", "nuxie/person", "nuxie/experiments", "nux/app"]
         .iter()
         .map(|path| path.len() + primer_compile::library(path).expect("a library").len())
         .sum();
@@ -234,7 +234,7 @@ fn an_action_that_reads_what_only_the_device_knows_runs_there() {
         format!(
             "use product from \"nux/store\"\nuse track from \"nuxie/person\"\nresource client late: boolean\nshape Late\n  late: boolean\n\
              component App\n  resource pro = product(ios=\"app.pro.yearly\", android=\"pro:yearly\")\n  state ready = false\n  state set = false\n  derive pro_owned = pro.owned\n  \
-             task w  when {when}\n    {schedule}\n  task v  when here and late\n    change(sets)\n  \
+             task w  when {when}\n    {schedule}\n  task v  when late  needs ui\n    change(sets)\n  \
              action mark\n    if pro.owned\n      ready = true\n  \
              action tell\n    track(\"x\", props=Late(late=late))\n  \
              action through\n    set = pro_owned\n  \
@@ -242,7 +242,7 @@ fn an_action_that_reads_what_only_the_device_knows_runs_there() {
              action sets\n    set = true\n"
         )
     };
-    let checked = support::clean(&[("main.pr", &program("ready and here", "change(mark)"))], "main");
+    let checked = support::clean(&[("main.pr", &program("ready  needs ui", "change(mark)"))], "main");
     let root = root(&checked);
     for name in ["mark", "tell", "through", "runs"] {
         assert_eq!(action(root, name).1.home, Home::Client, "{name}");
@@ -393,15 +393,15 @@ fn what_each_value_of_the_root_reads() {
     let begin = task("begin");
     assert_eq!(
         show(&checked, root, &begin.when),
-        "(((((state:asked and not pending(read:who)) and not pending(read:pro)) and not pending(read:annual_product)) and not pending(read:monthly_product)) and here)"
+        "(((((state:asked and not pending(read:who)) and not pending(read:pro)) and not pending(read:annual_product)) and not pending(read:monthly_product)) and app.open)"
     );
     assert!(matches!(begin.schedule, Schedule::Change));
     assert_eq!(root.actions[begin.action].name.text, "decide");
     let evening = task("evening_offer");
-    assert_eq!(show(&checked, root, &evening.when), "(state:ready and here)");
+    assert_eq!(show(&checked, root, &evening.when), "(state:ready and app.open)");
     assert!(matches!(evening.schedule, Schedule::Change));
     let lapses = task("offer_lapses");
-    assert_eq!(show(&checked, root, &lapses.when), "(state:ready and not here)");
+    assert_eq!(show(&checked, root, &lapses.when), "(state:ready and not app.open)");
     assert!(matches!(lapses.schedule, Schedule::After(length) if length.count == 6));
 }
 

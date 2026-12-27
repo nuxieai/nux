@@ -1,7 +1,7 @@
 == 409 customers-plan (main.pr)
 
-main.pr:50:8 name.unknown
-  50 |     if customers.plan == "free" and not pro
+main.pr:51:8 name.unknown
+  51 |     if customers.plan == "free" and not pro
      |        ^^^^^^^^^
   nothing in reach is named `customers`; `customer`, spelled near it, is a `source` from `"nuxie/person"`. A `resource` of the root asks a source and holds its answer
   fix: Read `who.plan` here: `who` asks `customer` in the root.

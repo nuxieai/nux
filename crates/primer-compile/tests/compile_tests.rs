@@ -845,7 +845,7 @@ const STEP_WORDS: [&str; 26] = [
 /// `here`, the values written out, `match` and its `case`, and `some`.
 /// `pending`, `failed` and `failure` are the built-ins only when called,
 /// so a send may be named one.
-const VALUE_WORDS: [&str; 9] = ["exit", "since", "here", "none", "true", "false", "match", "case", "some"];
+const VALUE_WORDS: [&str; 8] = ["exit", "since", "none", "true", "false", "match", "case", "some"];
 
 /// The words that are never a value: the reader refuses one where a send
 /// of that name is written, and the checker refuses the send's name where
@@ -1187,7 +1187,7 @@ fn a_resource_s_bodies_ask_the_host_as_a_derive_s_body_does() {
              source server check_username(name: string): Availability\n\
              component App\n  resource bought = count(\"purchase\")\n  state name = \"ada\"\n  derive d = {derive}\n  \
              resource check = check_username(name=name)  when {when}\n  \
-             task w  when here and {until}\n    change(leave)\n  \
+             task w  when {until}  needs ui\n    change(leave)\n  \
              action leave\n    exit\n"
         )
     };

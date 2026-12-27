@@ -1,7 +1,7 @@
 == 033 import-default (main.pr)
 
-main.pr:15:1 foreign.import_keyword
-  15 | import Done from "./done"
+main.pr:16:1 foreign.import_keyword
+  16 | import Done from "./done"
      | ^^^^^^
   Nux has no `import`; `use` brings in names from another file
   fix: Write `use Name from "path"`, the path from the Experience's folder, without `./` or `.pr`.

@@ -1,7 +1,7 @@
 == 090 plus-equals (main.pr)
 
-main.pr:65:11 foreign.plus_equals
-  65 |     tries += 1
+main.pr:66:11 foreign.plus_equals
+  66 |     tries += 1
      |           ^^
   Nux has no `+=`; a state is changed by writing its new value: `n = n + 1`
   fix: Write the state's new value: `count = count + 1`.

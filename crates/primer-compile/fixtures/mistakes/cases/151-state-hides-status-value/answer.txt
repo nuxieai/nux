@@ -1,7 +1,7 @@
 == 151 state-hides-status-value (main.pr)
 
-main.pr:78:17 type.mismatch
-  78 |         else if bought.status == failed
+main.pr:79:17 type.mismatch
+  79 |         else if bought.status == failed
      |                 ^^^^^^^^^^^^^^^^^^^^^^^
   `==` compares two values of one type, and these are an `enum<"completed", "canceled", "failed", "pending">` and a `boolean`
   fix: Write `"failed"` in quotes for the value: bare, `failed` is the name in reach, not the value.

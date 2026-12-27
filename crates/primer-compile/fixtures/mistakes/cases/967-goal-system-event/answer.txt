@@ -1,7 +1,7 @@
 == 967 goal-system-event (main.pr)
 
-main.pr:8:6 goal.system_event
-  8 | goal "$experiment_exposure" within 14d
+main.pr:9:6 goal.system_event
+  9 | goal "$experiment_exposure" within 14d
     |      ^^^^^^^^^^^^^^^^^^^^^^
   `$experiment_exposure` is an internal lifecycle event that Nuxie writes for itself and cannot be used as a goal
   fix: Measure an app or SDK outcome event instead, such as `goal "$purchase_completed" within 14d`.

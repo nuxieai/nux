@@ -2651,7 +2651,7 @@ impl<'a> Checker<'a> {
                     .to_owned();
                 Err(EvalError::Runtime { name, ty: Some(ty.clone()), at: span, file })
             }
-            Read::Here => {
+            Read::AppOpen => {
                 let selector = MediaSelector::Here;
                 if let Some(bound) = env.selector_values.get(&selector) {
                     return self.clone_media_value(bound);

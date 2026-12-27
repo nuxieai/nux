@@ -1,7 +1,7 @@
 == 049 nil-value (main.pr)
 
-main.pr:51:34 foreign.nil
-  51 |       if annual_product.owned != nil
+main.pr:52:34 foreign.nil
+  52 |       if annual_product.owned != nil
      |                                  ^^^
   Nux has no `nil`; the lack of a value is `none`, and an `option<T>` is a value that may be `none`
   fix: Write `none`.

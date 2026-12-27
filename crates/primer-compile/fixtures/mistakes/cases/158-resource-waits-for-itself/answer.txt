@@ -1,7 +1,7 @@
 == 158 resource-waits-for-itself (main.pr)
 
-main.pr:40:60 resource.cycle
-  40 |   resource seats = seats_left(plan=plan)  when not pending(seats)
+main.pr:41:60 resource.cycle
+  41 |   resource seats = seats_left(plan=plan)  when not pending(seats)
      |                                                            ^^^^^
   `seats` reads itself through this, and a resource's `when` and arguments are worked out before anything that reads the resource
   fix: Make the `when` and the arguments read values that do not lead back to the resource. A resource asks once for each change of its arguments by itself, so it needs no `when` to wait for its own answer.

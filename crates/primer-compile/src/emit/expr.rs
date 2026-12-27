@@ -512,7 +512,7 @@ impl<'p> Emit<'p> {
                     return Err(self.fault("an enum value past its values"));
                 }
             }
-            Read::Here => {
+            Read::AppOpen => {
                 self.known_here(cx)?;
                 code.i(Instr::AppOpen);
             }
@@ -1027,7 +1027,7 @@ impl<'p> Emit<'p> {
             Ty::Boolean => {
                 let fact = match &of.kind {
                     ExprKind::Read(read) => match read {
-                        Read::Here => FactRef::AppOpen,
+                        Read::AppOpen => FactRef::AppOpen,
                         Read::Resource(resource) => match self.host(&Asked::Resource(resource.0), &Ty::Boolean)? {
                             Host::Fact(fact) => FactRef::Host(fact),
                             Host::Resource(_) => return Err(self.fault("`since` of a resource the client sets")),
@@ -1589,7 +1589,7 @@ impl<'p> Emit<'p> {
                 | Read::Parameter(_)
                 | Read::Fact(_)
                 | Read::Resource(_)
-                | Read::Here
+                | Read::AppOpen
                 | Read::Mutation(_)
                 | Read::Asked(_)
                 | Read::Let(_) => return Ok(None),
@@ -1680,7 +1680,7 @@ impl<'p> Emit<'p> {
                     self.read(code, cx, &Read::Parameter(index), &sel_ty)?;
                 }
                 crate::media::MediaSelector::Here => {
-                    self.read(code, cx, &Read::Here, &Ty::Boolean)?;
+                    self.read(code, cx, &Read::AppOpen, &Ty::Boolean)?;
                 }
             }
             code.i(Instr::SetLocal(local));

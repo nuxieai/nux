@@ -1,7 +1,7 @@
 == 322 once-per-on-a-task (main.pr)
 
-main.pr:116:29 once.task_per
-  116 |     change(once(show_offer, per=1d))
+main.pr:117:29 once.task_per
+  117 |     change(once(show_offer, per=1d))
       |                             ^^^^^^
   on a task, `once` is once ever for her, and takes no `per=`
   fix: Write `change(once(begin))`, or put the time in the condition: `resource offered = count("winback_offered", within=90d)` and `derive due = lapsed and offered == 0`, with `task start when due`.
