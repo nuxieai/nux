@@ -15,12 +15,12 @@ pub const PARAMETER_REST: Kind = Kind {
     rule: "A call takes the parameters its declaration names. Many values go in one shape.",
     fix: "Take one value of a shape.",
     wrong: wrong(main!("\
-send server log(name: string, …fields)
+send log(name: string, …fields)  needs server
 
 component App
 "), "…fields", 0, Stage::Checking),
     right: main!("\
-send server log(name: string, props)
+send log(name: string, props)  needs server
 
 component App
 "),

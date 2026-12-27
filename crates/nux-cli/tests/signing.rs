@@ -678,7 +678,7 @@ fn init_toml_build_v2_reproducible_archive_and_verify_envelope() {
     fs::create_dir_all(&srv_dir).unwrap();
     fs::write(
         srv_dir.join("main.pr"),
-        "event client started()\n\nsend server post_message(text: string)\n\nsend server book_call(email: string)\n  post_message(text=email)\n\ncomponent App\n  on started\n    book\n  action book\n    book_call(email=\"ana@example.com\")\n",
+        "event client started()\n\nsend post_message(text: string)  needs server\n\nsend book_call(email: string)  needs server\n  post_message(text=email)\n\ncomponent App\n  on started\n    book\n  action book\n    book_call(email=\"ana@example.com\")\n",
     )
     .unwrap();
     let srv_out = tmp.path.join("srv.nux");

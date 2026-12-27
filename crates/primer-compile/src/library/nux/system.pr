@@ -18,6 +18,6 @@ shape ContactPickResult
   email: option<string>
   phone: option<string>
 
-send share(text: option<string>, url: option<string>, title: option<string>): ShareResult  needs ui, device
-send pickMedia(kind: option<enum<"images", "videos", "any">>, limit: option<number>): MediaPickResult  needs ui, device
-send pickContact(): ContactPickResult  needs ui, device
+send share(text: option<string>, url: option<string>, title: option<string>): ShareResult  needs ui, client
+send pickMedia(kind: option<enum<"images", "videos", "any">>, limit: option<number>): MediaPickResult  needs ui, client
+send pickContact(): ContactPickResult  needs ui, client

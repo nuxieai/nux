@@ -595,7 +595,7 @@ use recording-device from \"nux/recording\"
 use signed_up from \"main\"
 
 event server remote_ping()
-resource server remote_flag: boolean
+resource remote_flag: boolean  needs server
 
 keyframes launch
   0s opacity=1

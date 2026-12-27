@@ -258,7 +258,7 @@ use track from \"nuxie/person\"
 
 goal \"$purchase_completed\" within 14d
 
-send server notify_signup()
+send notify_signup()  needs server
   track(\"signed_up\")
 
 component App

@@ -1721,7 +1721,7 @@ main.pr:2:9 warning example.made_up
         fs::create_dir_all(&dir).unwrap();
         let media = r#"use model3d, Model3D from "nuxie/media"
 
-source server compass(): Model3D
+source compass(): Model3D  needs server
   let mesh = model3d(model="tripo3d/h3.1/text-to-3d", prompt="brass compass")
   mesh
 "#;
@@ -1971,7 +1971,7 @@ shape SfxSettings
   duration_seconds: number
   loop: boolean
 
-source server sfx(prompt: string, seconds: number, loop: boolean): Audio
+source sfx(prompt: string, seconds: number, loop: boolean): Audio  needs server
   let clip = audio(
     model="elevenlabs/sound-effects/v3",
     prompt=prompt,

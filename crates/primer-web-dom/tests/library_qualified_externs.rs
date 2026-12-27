@@ -10,15 +10,15 @@ fn emits_library_and_side_metadata_for_builtin_external_and_local_externs() {
 shape Offer
   label: string
 
-source client product(sku: string): Offer
-send client open_link(url: string)
+source product(sku: string): Offer  needs client
+send open_link(url: string)  needs client
 ";
     let main = "\
 use Offer, product, open_link from \"acme/billing\"
 use Purchase, restore from \"nux/store\"
 use track from \"nuxie/person\"
 
-send client custom_ping(code: string)
+send custom_ping(code: string)  needs client
 
 event client started()
 

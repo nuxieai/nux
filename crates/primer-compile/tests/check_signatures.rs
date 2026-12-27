@@ -159,7 +159,7 @@ fn case(seeded: &mut Seeded, kind: usize) -> Case {
             }
         }
         6 => Case {
-            library: format!("send server s(x: {t})\n"),
+            library: format!("send s(x: {t})  needs server\n"),
             names: "s",
             uses: root(vec![format!("  action fire\n    s({given})\n"), format!("  action fire\n    s(x={given})\n")]),
         },

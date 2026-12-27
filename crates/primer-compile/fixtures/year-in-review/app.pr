@@ -3,4 +3,4 @@ shape Year
   sessions: number
   streak: number
 
-source server year_in_review(): Year
+source year_in_review(): Year  needs server

@@ -1,6 +1,6 @@
-send server welcome_email(email: string)
+send welcome_email(email: string)  needs server
 
-send server finish_signup(email: string)
+send finish_signup(email: string)  needs server
   welcome_email(email=email)
   exit
 

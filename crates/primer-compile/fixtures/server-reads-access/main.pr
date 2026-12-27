@@ -2,7 +2,7 @@ use access from "nuxie/person"
 
 event server checked()
 
-send server push(text: string)
+send push(text: string)  needs server
 
 component Checked
   resource pro = access("pro")

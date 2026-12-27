@@ -95,7 +95,7 @@ fn linear(files: Files) -> Result<Checked, Refused> {
 fn mutations_times_sends() {
     let mutations: String = (0..MANY).map(|i| format!("  mutation m{i}: R\n")).collect();
     let sends: String = (0..MANY).map(|_| "    send m0 = ping()\n".to_string()).collect();
-    let source = format!("shape R\n  ok: boolean\nsend client ping(): R\ncomponent App\n{mutations}  action start\n{sends}");
+    let source = format!("shape R\n  ok: boolean\nsend ping(): R  needs client\ncomponent App\n{mutations}  action start\n{sends}");
     let checked = linear(main_only(source)).expect("checks clean");
     support::assert_whole(&checked);
 }
@@ -329,7 +329,7 @@ fn parameters_times_calls() {
 
     let fields: String = (0..MANY).map(|i| format!("  x{i}: number\n")).collect();
     let sends: String = (0..MANY).map(|_| "    send got = ping()\n".to_string()).collect();
-    let source = format!("shape R\n{fields}send client ping(): R\ncomponent App\n  mutation got: R\n  action start\n{sends}");
+    let source = format!("shape R\n{fields}send ping(): R  needs client\ncomponent App\n  mutation got: R\n  action start\n{sends}");
     let _ = within_budget(main_only(source));
 }
 
@@ -352,7 +352,7 @@ fn receives_times_lines() {
 fn parameters_times_names_handed_to_a_source() {
     let parameters = (0..MANY).map(|i| format!("p{i}: number")).collect::<Vec<_>>().join(", ");
     let handed = (0..MANY).map(|i| format!("p{i}=1")).collect::<Vec<_>>().join(", ");
-    let source = format!("source server look({parameters})\ncomponent App\n  derive d = look({handed}, extra=1)\n");
+    let source = format!("source look({parameters})  needs server\ncomponent App\n  derive d = look({handed}, extra=1)\n");
     let refusals = linear(main_only(source)).expect_err("the call is handed a name it does not take").refusals;
     assert!(refusals.iter().any(|refusal| refusal.id == "call.arguments"), "{refusals:#?}");
 }
@@ -758,7 +758,7 @@ fn very_long_sets() {
     let (result, _) = within_budget(main_only(format!("shape S\n{fields}{literals}component App\n")));
     let refusals = result.expect_err("nothing is named so").refusals;
     assert!(refusals.iter().all(|refusal| refusal.message.len() <= bound), "{refusals:#?}");
-    let source = format!("shape R\n  ok: boolean\nsend client ping({}): R\ncomponent App\n  mutation got: R\n  action start\n{sends}", parameters.join(", "));
+    let source = format!("shape R\n  ok: boolean\nsend ping({}): R  needs client\ncomponent App\n  mutation got: R\n  action start\n{sends}", parameters.join(", "));
     let refusals = linear(main_only(source)).expect_err("nothing is named so").refusals;
     assert!(refusals.iter().all(|refusal| refusal.message.len() <= bound), "{refusals:#?}");
     // A value that is none of an enum's lists the enum's values whole, so

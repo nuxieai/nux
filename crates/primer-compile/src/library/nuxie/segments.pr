@@ -1,1 +1,1 @@
-source in_segment(name: string): boolean  needs cloud
+source in_segment(name: string): boolean  needs server

@@ -332,7 +332,7 @@ fn case_10_the_first_read_is_the_earliest_in_the_text() {
 #[test]
 fn case_15_a_name_the_file_has_is_never_lacked() {
     let program = files(&[
-        ("main.pr", "shape Got\n  ok: boolean\nsend client buy(): Got\nfn f(): number = buy()\ncomponent App\n"),
+        ("main.pr", "shape Got\n  ok: boolean\nsend buy(): Got  needs client\nfn f(): number = buy()\ncomponent App\n"),
         ("other.pr", "fn buy(): number = 1\n"),
     ]);
     let refusals = refusals(&program);

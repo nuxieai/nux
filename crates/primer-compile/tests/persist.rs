@@ -126,15 +126,15 @@ fn on_a_derive_it_is_refused_at_the_word() {
 
 #[test]
 fn on_a_resource_of_either_form_it_is_refused_at_the_word() {
-    let handed = "shape Year\n  minutes: number\n\nresource server year: Year  persist\n\ncomponent App\n";
-    assert_eq!(refusals(&[("main.pr", handed)]), one("persist.resource", span(4, 29, 4, 36)));
+    let handed = "shape Year\n  minutes: number\n\nresource year: Year  persist  needs server\n\ncomponent App\n";
+    assert_eq!(refusals(&[("main.pr", handed)]), one("persist.resource", span(4, 22, 4, 29)));
     let asked = "\
 event client opened()
 
 shape Answer
   ok: boolean
 
-source server check(code: string): Answer
+source check(code: string): Answer  needs server
 
 component App
   resource answer = check(code=\"a\")  persist

@@ -275,11 +275,11 @@ fn a_function_with_no_body_is_fixed_from_its_own_signature() {
     let fix = |source: &str| common::read_placed(source).refusals.into_iter().map(|refused| refused.fix.as_str().to_string()).collect::<Vec<_>>();
     assert_eq!(
         fix("fn price(code: string): number  from server\n"),
-        ["Give it a body, `fn price(code: string): number = …`, or write `source server price(code: string): number` (`source client` when the app answers it) and read it in the root: `resource price_now = price(code=…)`."]
+        ["Give it a body, `fn price(code: string): number = …`, or write `source price(code: string): number  needs server` (`needs client` when the app answers it) and read it in the root: `resource price_now = price(code=…)`."]
     );
     assert_eq!(
         fix("fn when(): moment\n"),
-        ["Give it a body, `fn when(): moment = …`, or write `resource server when: moment` (`resource client` when the app answers it) and read `when` in place of `when()`."]
+        ["Give it a body, `fn when(): moment = …`, or write `resource when: moment  needs server` (`needs client` when the app answers it) and read `when` in place of `when()`."]
     );
 }
 

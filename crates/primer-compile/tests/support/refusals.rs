@@ -534,8 +534,8 @@ shape Key
   id: string
 shape Found
   title: string
-send server log(name: string, props?)
-source server lookup(key): Found
+send log(name: string, props?)  needs server
+source lookup(key): Found  needs server
 
 component App
   resource hit = lookup(key=Key(id=\"calm\"))

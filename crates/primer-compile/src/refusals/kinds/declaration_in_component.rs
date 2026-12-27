@@ -18,10 +18,10 @@ pub const DECLARATION_IN_COMPONENT: Kind = Kind {
     fix: "Move it to the top of the file, outside any component.",
     wrong: wrong(main!("\
 component App
-  resource level: number  needs device
-"), "resource level: number  needs device", 0, Stage::Checking),
+  resource level: number  needs client
+"), "resource level: number  needs client", 0, Stage::Checking),
     right: main!("\
-resource level: number  needs device
+resource level: number  needs client
 
 component App
 "),

@@ -51,8 +51,8 @@ fn a_use_without_from() {
 /// trailing text is.
 #[test]
 fn a_resource_line_ends_after_its_type() {
-    one("resource server seen: boolean from server\n", (1, 31, 1, 35), "expected the end of the line, found `from`");
-    let parsed = read_placed("resource server seen: boolean from server\n");
+    one("resource seen: boolean from server  needs server\n", (1, 24, 1, 28), "expected the end of the line, found `from`");
+    let parsed = read_placed("resource seen: boolean from server  needs server\n");
     assert!(parsed.refusals.iter().map(|refusal| refusal.id).eq(["syntax.after_end"]), "{:?}", parsed.refusals);
 }
 
@@ -60,7 +60,7 @@ fn a_resource_line_ends_after_its_type() {
 /// line rewritten to take one value.
 #[test]
 fn a_rest_parameter() {
-    one("send server log(name: string, …fields)\n", (1, 31, 1, 38), "`send server log(name: string, props)`");
+    one("send log(name: string, …fields)  needs server\n", (1, 24, 1, 31), "`send log(name: string, props)  needs server`");
 }
 
 #[test]
@@ -183,7 +183,7 @@ fn lines_no_send_form_starts_or_ends() {
         ),
         ("send ping() runs client\n\ncomponent App\n", after_end, (1, 13, 1, 17), "expected the end of the line, found `runs`"),
         (
-            "shape Pong\n  ok: boolean\n\nsend client ping(): Pong\n  outcomes ok, failed\n\ncomponent App\n",
+            "shape Pong\n  ok: boolean\n\nsend ping(): Pong  needs client\n  outcomes ok, failed\n\ncomponent App\n",
             after_end,
             (5, 12, 5, 14),
             "expected the end of the line, found `ok`",

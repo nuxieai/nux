@@ -4981,10 +4981,11 @@ fn no_body(line: &Line, at: Span, name: &crate::syntax::Name, parameters: &[crat
     let body = format!("give it a body, `{fn_word} {name}{signature}: {answer} {} {}`", words::EQUALS, words::REST);
     let host = if parameters.is_empty() {
         format!(
-            "write `{resource} {server} {name}: {answer}` (`{resource} {client}` when the app answers it) and read `{name}` in place of `{name}{}{}`",
+            "write `{resource} {name}: {answer}  {needs} {server}` (`{needs} {client}` when the app answers it) and read `{name}` in place of `{name}{}{}`",
             words::OPEN,
             words::CLOSE,
             resource = words::RESOURCE,
+            needs = words::NEEDS,
             server = words::SERVER,
             client = words::CLIENT,
         )
@@ -5001,9 +5002,10 @@ fn no_body(line: &Line, at: Span, name: &crate::syntax::Name, parameters: &[crat
         }
         call.push_str(words::CLOSE);
         format!(
-            "write `{source} {server} {name}{signature}: {answer}` (`{source} {client}` when the app answers it) and read it in the root: `{resource} {name}_now {} {call}`",
+            "write `{source} {name}{signature}: {answer}  {needs} {server}` (`{needs} {client}` when the app answers it) and read it in the root: `{resource} {name}_now {} {call}`",
             words::EQUALS,
             source = words::SOURCE,
+            needs = words::NEEDS,
             server = words::SERVER,
             client = words::CLIENT,
             resource = words::RESOURCE,

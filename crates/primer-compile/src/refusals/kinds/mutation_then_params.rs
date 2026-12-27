@@ -16,7 +16,7 @@ pub const MUTATION_THEN_PARAMS: Kind = Kind {
 shape Pong
   ok: boolean
 
-send ping(): Pong  needs device
+send ping(): Pong  needs client
 
 component App
   state good = false
@@ -28,7 +28,7 @@ component App
 shape Pong
   ok: boolean
 
-send ping(): Pong  needs device
+send ping(): Pong  needs client
 
 component App
   state good = false

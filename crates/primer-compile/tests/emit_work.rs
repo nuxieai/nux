@@ -464,7 +464,7 @@ fn every_call(when: &str) -> String {
     let names: Vec<String> = (0..MAX_CALLS).map(|i| format!("d{i}")).collect();
     body.push_str(&format!("  derive all = {}\n", balanced(&names)));
     format!(
-        "{STARTED}shape Checked\n  days: number\nsend client check(code: string): Checked\n\nshape Free\n  taken: boolean\nsource server free(name: string): Free\n\ncomponent App\n{body}{ENDING}  action arm\n    ready = true\n  task t  when {when}\n    change(arm)\n"
+        "{STARTED}shape Checked\n  days: number\nsend check(code: string): Checked  needs client\n\nshape Free\n  taken: boolean\nsource free(name: string): Free  needs server\n\ncomponent App\n{body}{ENDING}  action arm\n    ready = true\n  task t  when {when}\n    change(arm)\n"
     )
 }
 
@@ -508,7 +508,7 @@ fn a_when_as_deep_as_the_checker_takes_over_every_call() {
 fn through_functions(chain: usize, nots: usize, argument: &str) -> Files {
     let functions: String = (1..=chain).map(|i| format!("fn g{i}(x: boolean): boolean = not not not not g{}(x)\n", i - 1)).collect();
     main_only(format!(
-        "{STARTED}shape Free\n  taken: boolean\nsource server free(name: string): Free\n\nfn g0(x: boolean): boolean = x\n{functions}\ncomponent App\n  state ready = false\n  state flag = false\n  resource taken = free(name=\"ada\")\n{ENDING}  action arm\n    ready = true\n  task t  when ready and {}g{chain}({argument})\n    change(arm)\n",
+        "{STARTED}shape Free\n  taken: boolean\nsource free(name: string): Free  needs server\n\nfn g0(x: boolean): boolean = x\n{functions}\ncomponent App\n  state ready = false\n  state flag = false\n  resource taken = free(name=\"ada\")\n{ENDING}  action arm\n    ready = true\n  task t  when ready and {}g{chain}({argument})\n    change(arm)\n",
         "not ".repeat(nots)
     ))
 }

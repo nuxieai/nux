@@ -722,7 +722,7 @@ fn a_use_under_an_if_is_its_side() {
 #[test]
 fn a_use_handing_down_what_the_server_works_out_needs_it() {
     let source = format!(
-        "resource server tier: string\n\n{}",
+        "resource tier: string  needs server\n\n{}",
         using("      Card(title=named, count=chosen, total=doubled, choose=pick(1), done=close)\n").replace("  derive doubled = chosen * 2\n", "  derive doubled = chosen * 2\n  derive named = tier\n")
     );
     let program = support::clean(&[("main.pr", &source)], "main");

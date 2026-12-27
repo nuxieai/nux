@@ -105,8 +105,8 @@ component App
 /// hold one of them: the second read is refused, naming both.
 #[test]
 fn host_one_name_across_files() {
-    let a = "resource client value: number\nderive first = value\n";
-    let b = "resource server value: number\nderive second = value\n";
+    let a = "resource value: number  needs client\nderive first = value\n";
+    let b = "resource value: number  needs server\nderive second = value\n";
     let main = "\
 use first from \"a\"
 use second from \"b\"
@@ -274,7 +274,7 @@ fn action_per_run_props() {
 fn action_per_run_limits() {
     let lines = "    note(\"x\")\n".repeat(65);
     let notes = format!(
-        "event client started()\n\nsend server note(t: string)\ncomponent App\n  on started\n    many\n  action many\n{lines}"
+        "event client started()\n\nsend note(t: string)  needs server\ncomponent App\n  on started\n    many\n  action many\n{lines}"
     );
     refused_nth(&notes, "limit.per_run", "note(\"x\")", 64);
     // Pages pushed in one run, each `let` a page more than the one
@@ -292,7 +292,7 @@ fn action_per_run_limits() {
 /// written `mode` and no `then`, and a send that answers into it.
 fn sends_into(mode: &str, lines: &str) -> String {
     format!(
-        "event client started()\n\nshape Lamp\n  lamp: number\nsend client ask(): Lamp\n\ncomponent App\n  mutation asked: Lamp{mode}\n  on started\n    many\n  action many\n{lines}"
+        "event client started()\n\nshape Lamp\n  lamp: number\nsend ask(): Lamp  needs client\n\ncomponent App\n  mutation asked: Lamp{mode}\n  on started\n    many\n  action many\n{lines}"
     )
 }
 
@@ -326,7 +326,7 @@ fn sends_held_per_run() {
 /// either.
 fn sends_into_two(lines: &str) -> String {
     format!(
-        "event client started()\n\nshape Lamp\n  lamp: number\nsend client ask(): Lamp\n\ncomponent App\n  state on = false\n  mutation a: Lamp parallel\n  mutation b: Lamp\n  on started\n    many\n  action many\n{lines}"
+        "event client started()\n\nshape Lamp\n  lamp: number\nsend ask(): Lamp  needs client\n\ncomponent App\n  state on = false\n  mutation a: Lamp parallel\n  mutation b: Lamp\n  on started\n    many\n  action many\n{lines}"
     )
 }
 
@@ -366,7 +366,7 @@ routes nav
 
 event client started()
 
-resource client late: boolean
+resource late: boolean  needs client
 shape Customer
   plan: option<string>
 
@@ -657,7 +657,7 @@ fn a_side_written_with_its_padding_or_margin_is_one_writer() {
 /// `waited`, while `when` holds.
 fn asked_with_time(ty: &str, waited: &str, when: &str) -> String {
     format!(
-        "use app from \"nux/app\"\nroutes nav\n  home \"/\"\n\nevent client started()\n\nshape Availability\n  taken: boolean\n\nshape Box\n  elapsed: duration\n\nsource server check_username(name: string, waited: {ty}): Availability\n\ncomponent Signup\n  state name = \"ada\"\n  resource check = check_username(name=name, waited={waited})  when {when}\n  on started\n    open\n  action open\n    nav = push(nav, path(\"home\"))\n  view\n    for e in stack(nav) key=e.id\n      Home\n\ncomponent Home\n  view\n    column\n      text \"Pick a name\"\n"
+        "use app from \"nux/app\"\nroutes nav\n  home \"/\"\n\nevent client started()\n\nshape Availability\n  taken: boolean\n\nshape Box\n  elapsed: duration\n\nsource check_username(name: string, waited: {ty}): Availability  needs server\n\ncomponent Signup\n  state name = \"ada\"\n  resource check = check_username(name=name, waited={waited})  when {when}\n  on started\n    open\n  action open\n    nav = push(nav, path(\"home\"))\n  view\n    for e in stack(nav) key=e.id\n      Home\n\ncomponent Home\n  view\n    column\n      text \"Pick a name\"\n"
     )
 }
 

@@ -663,7 +663,7 @@ impl Walk<'_> {
                 self.fills(&at, route.component, &route.fills, None);
             }
         }
-        for TaskDecl { span: _, name: task, when, key, schedule: _, action, only_here: _, phone: _, starts: _, once: _, waits, open, within: _, otherwise: _, needs_cloud: _, needs: _ } in tasks {
+        for TaskDecl { span: _, name: task, when, key, schedule: _, action, only_here: _, phone: _, starts: _, once: _, waits, open, within: _, otherwise: _, needs_server: _, needs: _ } in tasks {
             let at = format!("{name} task {}", task.text);
             self.expr(&at, when);
             if !matches!(when.ty, Ty::Boolean) {
@@ -1908,12 +1908,12 @@ shape Price
   label: option<string>
 <FIELD>
 derive launch_count = 3
-resource client catalog_size: number
-resource client prices: map(enum<\"annual\", \"monthly\">, number)
+resource catalog_size: number  needs client
+resource prices: map(enum<\"annual\", \"monthly\">, number)  needs client
 fn half_of(whole_number: number<FPARAM>): number = <FBODY|whole_number / 2>
-send client purchase(product_id: string<EPARAM>): Price
-send client log_it(): Price
-send server report(reason: string<SPARAM>)
+send purchase(product_id: string<EPARAM>): Price  needs client
+send log_it(): Price  needs client
+send report(reason: string<SPARAM>)  needs server
 
 component App
   state count = 1

@@ -411,7 +411,7 @@ mod tests {
         use super::{Argument, ArgumentValue};
 
         // A send nobody makes is no row of the plan, so `begin` makes it.
-        const REMINDS: &str = "routes nav\n  main \"/\"\n\nevent client started()\n\nshape Lamp\n  lamp: number\nresource client when: moment\nresource client price_of: map(enum<\"small\", \"large\">, number)\nsend client remind(at: moment, prices: map(enum<\"small\", \"large\">, number), wait: duration): Lamp\n\ncomponent App\n  mutation reminded: Lamp  then took\n  on started\n    begin\n  action begin\n    send reminded = remind(at=when, prices=price_of, wait=6h)\n  action took\n    nav = push(nav, path(\"main\"))\n  view\n    for e in stack(nav) key=e.id\n      Main  presentation=\"sheet\" swipe=none\n\ncomponent Main\n  view\n    text \"Hello\" id=\"label\"\n";
+        const REMINDS: &str = "routes nav\n  main \"/\"\n\nevent client started()\n\nshape Lamp\n  lamp: number\nresource when: moment  needs client\nresource price_of: map(enum<\"small\", \"large\">, number)  needs client\nsend remind(at: moment, prices: map(enum<\"small\", \"large\">, number), wait: duration): Lamp  needs client\n\ncomponent App\n  mutation reminded: Lamp  then took\n  on started\n    begin\n  action begin\n    send reminded = remind(at=when, prices=price_of, wait=6h)\n  action took\n    nav = push(nav, path(\"main\"))\n  view\n    for e in stack(nav) key=e.id\n      Main  presentation=\"sheet\" swipe=none\n\ncomponent Main\n  view\n    text \"Hello\" id=\"label\"\n";
         let (plan, _, _scene) =
             compile_with_scene(&[("app.pr", REMINDS)], "app",&Header { app: "app", experience: "rows", version: 1 }).unwrap_or_else(|refused| panic!("{refused:#?}"));
         let t = plan.tables();

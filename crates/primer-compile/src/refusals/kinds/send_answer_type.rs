@@ -11,10 +11,10 @@ pub(crate) const WRITTEN: &[&str] = &["SendAnswerShape"];
 pub const SEND_ANSWER_TYPE: Kind = Kind {
     id: "send.answer_type",
     unit: Unit::Place,
-    rule: "A send's answer is a shape, even for one value: the fields the other side answers with, `send server create_contact(email: string): Contact`.",
+    rule: "A send's answer is a shape, even for one value: the fields the other side answers with, `send create_contact(email: string): Contact  needs server`.",
     fix: "Declare a shape with the fields the answer carries, one field for a single value, and name it after `:`.",
     wrong: wrong(main!("\
-send server count(): number
+send count(): number  needs server
 
 component App
 "), "number", 0, Stage::Checking),
@@ -22,7 +22,7 @@ component App
 shape Counted
   total: number
 
-send server count(): Counted
+send count(): Counted  needs server
 
 component App
 "),

@@ -14,9 +14,9 @@ pub const STEPS_CYCLE: Kind = Kind {
     wrong: wrong(main!("\
 event client started()
 
-send server post_message(text: string)
+send post_message(text: string)  needs server
 
-send server book_call(email: string)
+send book_call(email: string)  needs server
   post_message(text=email)
   book_call(email=email)
 
@@ -29,9 +29,9 @@ component App
     right: main!("\
 event client started()
 
-send server post_message(text: string)
+send post_message(text: string)  needs server
 
-send server book_call(email: string)
+send book_call(email: string)  needs server
   post_message(text=email)
 
 component App

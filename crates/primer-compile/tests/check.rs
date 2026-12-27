@@ -189,7 +189,7 @@ fn an_answer_that_needs_a_client_makes_its_send_need_one() {
     let source = "\
 shape Checked
   valid: boolean
-send server check(code: string): Checked
+send check(code: string): Checked  needs server
 routes nav
   done \"/\"
 
@@ -232,7 +232,7 @@ component Done
 fn an_action_that_reads_what_only_the_device_knows_runs_there() {
     let program = |when: &str, schedule: &str| {
         format!(
-            "use product from \"nux/store\"\nuse track from \"nuxie/person\"\nresource client late: boolean\nshape Late\n  late: boolean\n\
+            "use product from \"nux/store\"\nuse track from \"nuxie/person\"\nresource late: boolean  needs client\nshape Late\n  late: boolean\n\
              component App\n  resource pro = product(ios=\"app.pro.yearly\", android=\"pro:yearly\")\n  state ready = false\n  state set = false\n  derive pro_owned = pro.owned\n  \
              task w  when {when}\n    {schedule}\n  task v  when late  needs ui\n    change(sets)\n  \
              action mark\n    if pro.owned\n      ready = true\n  \
@@ -494,7 +494,7 @@ fn what_each_action_runs() {
 fn a_function_call_needs_what_its_arguments_read() {
     let program = |condition: &str| {
         format!(
-            "resource server tally: number\n\
+            "resource tally: number  needs server\n\
              fn purchases(n: number): number = through(n)\n\
              fn through(n: number): number = n\n\
              fn plain(n: number): number = n + 1\n\
@@ -527,9 +527,9 @@ fn a_resource_needs_what_its_when_and_arguments_read() {
         format!(
             "use count from \"nuxie/person\"\n\
              event client started()\n\
-             resource server label: string\n\
+             resource label: string  needs server\n\
              shape Availability\n  taken: boolean\n\
-             source server check_username(name: string): Availability\n\
+             source check_username(name: string): Availability  needs server\n\
              component App\n  state name = \"ada\"\n  derive bought = purchases >= 1\n  \
              resource check = check_username(name={argument})  when {when}\n  derive over = {over}\n  \
              resource purchases = count(\"purchase\")\n  \
@@ -572,8 +572,8 @@ fn a_reads_type_is_its_sources_or_the_one_it_writes() {
     let program = |source: &str, read: &str| {
         format!("shape Customer\n  name: string\n\n{source}\n\ncomponent App\n  {read}\n  derive who_name = who.name\n")
     };
-    let typed = "source server customer_record(): Customer";
-    let untyped = "source server customer_record()";
+    let typed = "source customer_record(): Customer  needs server";
+    let untyped = "source customer_record()  needs server";
     for (source, read) in [
         (typed, "resource who = customer_record()"),
         (untyped, "resource who: Customer = customer_record()"),
@@ -593,9 +593,9 @@ fn a_reads_type_is_its_sources_or_the_one_it_writes() {
 fn a_read_answers_a_boolean_a_number_an_enum_a_list_or_an_optional_shape() {
     let program = |answer: &str, use_it: &str, declared: bool| {
         let (source, read) = if declared {
-            (format!("source server ask_it(): {answer}"), "resource it = ask_it()".to_owned())
+            (format!("source ask_it(): {answer}  needs server"), "resource it = ask_it()".to_owned())
         } else {
-            ("source server ask_it()".to_owned(), format!("resource it: {answer} = ask_it()"))
+            ("source ask_it()  needs server".to_owned(), format!("resource it: {answer} = ask_it()"))
         };
         format!(
             "shape Customer\n  name: string\n\n{source}\n\ncomponent App\n  {read}\n  \
@@ -628,7 +628,7 @@ fn a_read_answers_a_boolean_a_number_an_enum_a_list_or_an_optional_shape() {
 /// its own: two reads, of two types.
 #[test]
 fn two_reads_of_one_source_may_state_two_types() {
-    let source = "source server assigned(name: string)\n\ncomponent App\n  \
+    let source = "source assigned(name: string)  needs server\n\ncomponent App\n  \
                   resource headline: enum<\"calm\", \"sleep\"> = assigned(name=\"headline\")\n  \
                   resource seats: number = assigned(name=\"seats\")\n  \
                   derive calm_now = headline == \"calm\"\n  derive few = seats < 3\n";

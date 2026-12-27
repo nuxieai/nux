@@ -10,7 +10,7 @@ pub(crate) const ORDER: u32 = 70;
 pub const EVENT_AWAY: Kind = Kind {
     id: "event.away",
     unit: Unit::Place,
-    rule: "An `event server` can arrive while the person is away, so its action cannot need `ui` or `device` unless the `on` line declares a finite `within <dur>` delivery window.",
+    rule: "An `event server` can arrive while the person is away, so its action cannot need `ui` or `client` unless the `on` line declares a finite `within <dur>` delivery window.",
     fix: "Add `needs ui  within <dur>` (and optional `else <fallback>`) on the `on` line, or set state and present from a `change(...)` task.",
     wrong: wrong(main!("\
 routes nav

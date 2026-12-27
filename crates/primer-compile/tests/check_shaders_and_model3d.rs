@@ -1583,20 +1583,20 @@ shape Negative
   still: Picture
   depth: Picture
 
-source server harbor_negative(): Negative
+source harbor_negative(): Negative  needs server
   let still = picture(model="fal-ai/nano-banana-pro", prompt="harbor quay")
   let depth = picture(model="fal-ai/nano-banana-pro/edit", prompt="depth map", references=FrameSource(image_urls=[still.address]))
   Negative(still=still, depth=depth)
 
-source server mood_sky(mood: enum<"dawn", "dusk">): Picture
+source mood_sky(mood: enum<"dawn", "dusk">): Picture  needs server
   let sky = picture(model="xai/grok-imagine-image-2.0", prompt=`${mood == "dawn" ? "dawn" : "dusk"} sky`)
   sky
 
-source server promo_clip(): Video
+source promo_clip(): Video  needs server
   let clip = video(model="xai/grok-imagine-video", prompt="waves on stone")
   clip
 
-source server compass_mesh(): Model3D
+source compass_mesh(): Model3D  needs server
   let mesh = model3d(model="tripo3d/h3.1/text-to-3d", prompt="brass compass")
   mesh
 "#;
@@ -1977,11 +1977,11 @@ component Home
 fn shader_multi_preview_empty_and_stub_retains_preview_assets_without_charging_prod_budget() {
     let media_pr = r#"use picture, Picture, video, Video from "nuxie/media"
 
-source server hero_pic(): Picture
+source hero_pic(): Picture  needs server
   let still = picture(model="xai/grok-imagine-image-2.0", prompt="studio still")
   still
 
-source server hero_vid(): Video
+source hero_vid(): Video  needs server
   let clip = video(model="xai/grok-imagine-video", prompt="gentle tide")
   clip
 "#;
@@ -2091,7 +2091,7 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
 fn shader_reactive_video_choices_emits_video_asset_binding_and_registers_all_choices() {
     let media_pr = r#"use video, Video from "nuxie/media"
 
-source server mood_reel(mood: enum<"calm", "hype">): Video
+source mood_reel(mood: enum<"calm", "hype">): Video  needs server
   let clip = video(model="xai/grok-imagine-video", prompt=`${mood == "calm" ? "calm sea" : "neon city"}`)
   clip
 "#;
@@ -2714,11 +2714,11 @@ component Home
 fn scene3d_audio_input_binds_folder_and_nuxie_media_audio_and_rejects_bare_audio() {
     let media_pr = r#"use audio, Audio from "nuxie/media"
 
-source server crack_sfx(): Audio
+source crack_sfx(): Audio  needs server
   let clip = audio(model="elevenlabs/sound-effects/v3", prompt="crisp wax seal crack")
   clip
 
-source server mood_sfx(mood: enum<"calm", "hype">): Audio
+source mood_sfx(mood: enum<"calm", "hype">): Audio  needs server
   let prompt = mood == "calm" ? "soft glass chime" : "bright chime burst"
   let clip = audio(model="elevenlabs/sound-effects/v3", prompt=prompt)
   clip

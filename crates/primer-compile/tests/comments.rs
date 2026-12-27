@@ -70,9 +70,9 @@ shape Offer
   // field
   price: number
 // answered send
-send client buy(product: Product): Offer
+send buy(product: Product): Offer  needs client
 // send
-send server seen(name: string)
+send seen(name: string)  needs server
 // fn
 fn label(plan: Plan): string = \"x\"
 // routes

@@ -5,13 +5,13 @@ use super::super::helpers::*;
 
 pub(crate) const ORDER: u32 = 465;
 
-/// A root `task` that requires a remote cloud scheduler (`when not app.open`
-/// or `needs cloud`) while compiling for the standalone target (`--standalone`).
+/// A root `task` that requires a remote server scheduler (`when not app.open`
+/// or `needs server`) while compiling for the standalone target (`--standalone`).
 pub const STANDALONE_SERVER_ONLY_TASK: Kind = Kind {
     id: "standalone.server_only_task",
     unit: Unit::Place,
-    rule: "A standalone Experience has no remote cloud scheduler; a root `task` in standalone mode cannot declare `needs cloud` or require `not app.open`.",
-    fix: "Remove `needs cloud` / `not app.open` (use `needs ui` for foreground tasks), or target `--platform nuxie`.",
+    rule: "A standalone Experience has no remote server scheduler; a root `task` in standalone mode cannot declare `needs server` or require `not app.open`.",
+    fix: "Remove `needs server` / `not app.open` (use `needs ui` for foreground tasks), or target `--platform nuxie`.",
     wrong: wrong_standalone(
         main!("\
 use app from \"nux/app\"

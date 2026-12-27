@@ -110,8 +110,8 @@ shape SendAck
   ok: boolean
   message_id: option<string>
 
-source listMessages(thread_id: string): ThreadMessages  needs cloud, functions.support.list_messages
-send sendMessage(thread_id: string, body: string): SendAck  needs cloud, functions.support.send_message
+source listMessages(thread_id: string): ThreadMessages  needs server, functions.support.list_messages
+send sendMessage(thread_id: string, body: string): SendAck  needs server, functions.support.send_message
 
 event client started()
 

@@ -152,7 +152,7 @@ pub fn program(place: Place, ty: &str, expr: &str) -> String {
         Place::If => function(ty, &format!(" b ? {expr} : {expr}")),
         Place::Match => function(ty, &format!("\n  match (b ? some(1) : none) {{ case none => {expr}, case some(c) => {expr} }}")),
         Place::Derive | Place::State => {
-            let resources: String = IN_REACH.iter().map(|(name, ty)| format!("resource client {name}: {ty}\n")).collect();
+            let resources: String = IN_REACH.iter().map(|(name, ty)| format!("resource {name}: {ty}  needs client\n")).collect();
             let line = if place == Place::Derive { format!("  derive v = {expr}\n") } else { format!("  state v: {ty} = {expr}\n") };
             format!("{DECLARED}{resources}component App\n{line}")
         }

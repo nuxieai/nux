@@ -1,7 +1,9 @@
 //! `capabilities-v1` codemod:
-//! 1. Upgrades legacy `// @capability ...` comment pragmas and redundant
-//!    `client` extern keywords on library `resource`, `source`, `send`, and
-//!    `tag` declarations to first-class brace-free `needs` clauses.
+//! 1. Upgrades legacy `// @capability ...` comment pragmas, side-first
+//!    `client`/`server` keywords on `resource`, `source`, and `send`
+//!    declarations (including server step blocks), and legacy `device`/`cloud`
+//!    core capability names in `needs` / `provide` clauses to canonical
+//!    brace-free `needs` clauses (`client`, `server`, `ui`, `host_ui`, `draft`).
 //! 2. Migrates legacy `here` / `not here` presence checks to `needs ui` on
 //!    tasks (`when here`, `when <cond> and here`, `when here and <cond>`) when
 //!    the schedule does not already declare `within`, and `app.open` (using any
@@ -13,17 +15,18 @@
 use std::collections::BTreeSet;
 
 use primer_compile::syntax::{
-    Attribute, Comment, Component, Declaration, Expr, ExprKind, Member, Node, OperationStep,
-    Operator, Pattern, Pos, Runs, Side, Span, Step, Task, TemplatePart,
+    Attribute, Comment, Component, Declaration, Does, Expr, ExprKind, Member, NeedsClause, Node,
+    OperationStep, Operator, Pattern, Pos, Runs, Send, Side, Span, Step, Task, TemplatePart,
 };
 
 use crate::ast_edit::{add_use_import, delete_lines, is_locally_bound, line_text};
 use crate::codemod::{Codemod, FileContext, FileTransform, ManualReview};
 use crate::patch::FileEdit;
 
-/// Migrates `// @capability` comments, host `client` externs, and legacy
-/// `here` / `not here` presence checks to first-class `needs` clauses and
-/// `app.open`.
+/// Migrates `// @capability` comments, side-first `client`/`server` externs,
+/// legacy `device`/`cloud` capability names, and legacy `here` / `not here`
+/// presence checks to canonical `needs` clauses (`client` / `server` / `ui`)
+/// and `app.open`.
 pub struct CapabilitiesV1;
 
 impl Codemod for CapabilitiesV1 {
@@ -32,13 +35,14 @@ impl Codemod for CapabilitiesV1 {
     }
 
     fn summary(&self) -> &'static str {
-        "Upgrade `// @capability` comments, host `client` externs, and `here` checks to `needs` / `app.open`."
+        "Upgrade `@capability` comments, side-first externs, `device`/`cloud` caps, and `here` checks to canonical `needs` / `app.open`."
     }
 
     fn description(&self) -> &'static str {
         "Rewrites legacy `// @capability <id> effect=<read|stage_draft|host_ui> draft_required=<true|false>` \
-         comments on `resource`, `source`, `send`, and `tag` declarations into brace-free `needs` clauses, \
-         removes redundant `client` placement keywords on host-provided externs, and migrates `here` / `not here` \
+         comments and side-first `client`/`server` placement on `resource`, `source`, and `send` declarations \
+         (including server step blocks) into brace-free `needs` clauses, renames legacy `device`/`cloud` \
+         capabilities to `client`/`server` across `needs` and `provide`, and migrates `here` / `not here` \
          presence conditions to `needs ui` on tasks and `app.open` (imported from `nux/app`). Run `nux fix --write` \
          afterward on app/tool folders to populate `needs` clauses on `export operation` headers."
     }
@@ -61,25 +65,23 @@ impl Codemod for CapabilitiesV1 {
         for decl in &ctx.parsed.file.declarations {
             match decl {
                 Declaration::Resource(res) => {
-                    if !res.needs.is_empty() {
-                        continue;
-                    }
-                    if let Some(parsed_cap) = parse_legacy_capability_comment(
-                        &res.comments,
-                        false,
-                        ctx.path,
-                        &mut reviews,
-                    ) {
+                    rewrite_legacy_core_caps(&res.needs, &mut edits);
+                    if res.needs.is_empty()
+                        && let Some(parsed_cap) = parse_legacy_capability_comment(
+                            &res.comments,
+                            false,
+                            ctx.path,
+                            &mut reviews,
+                        )
+                    {
                         lines_to_delete.push(parsed_cap.line);
-                        if let Some(place) = &res.place
-                            && place.side == Side::Client
-                        {
+                        if let Some(place) = &res.place {
                             edits.push(
                                 FileEdit::new(
                                     Span::new(place.span.start, res.name.span.start),
                                     "",
                                 )
-                                .with_label("capabilities-v1.drop-client-side"),
+                                .with_label("capabilities-v1.drop-side"),
                             );
                         }
                         let suffix = format!("  needs {}", parsed_cap.needs.join(", "));
@@ -88,51 +90,90 @@ impl Codemod for CapabilitiesV1 {
                         {
                             edits.push(edit.with_label("capabilities-v1.add-needs"));
                         }
+                    } else if let Some(place) = &res.place {
+                        edits.push(
+                            FileEdit::new(Span::new(place.span.start, res.name.span.start), "")
+                                .with_label("capabilities-v1.drop-side"),
+                        );
+                        if res.needs.is_empty() {
+                            let cap = match place.side {
+                                Side::Server => "server",
+                                Side::Client | Side::Web => "client",
+                            };
+                            let suffix = format!("  needs {cap}");
+                            if let Some(edit) =
+                                insert_before_line_comment(ctx.source, res.is.span.end.line, suffix)
+                            {
+                                edits.push(edit.with_label("capabilities-v1.side-to-needs"));
+                            }
+                        } else if place.side == Side::Server
+                            && !clause_has_server_or_cloud(&res.needs)
+                            && let Some(last) = res.needs.items.last()
+                        {
+                            edits.push(
+                                FileEdit::new(Span::new(last.span.end, last.span.end), ", server")
+                                    .with_label("capabilities-v1.side-to-needs"),
+                            );
+                        }
                     }
                 }
                 Declaration::Send(send) => {
-                    if !send.needs.is_empty() {
-                        continue;
-                    }
-                    if let Some(parsed_cap) = parse_legacy_capability_comment(
-                        &send.comments,
-                        !send.source,
-                        ctx.path,
-                        &mut reviews,
-                    ) {
+                    rewrite_legacy_core_caps(&send.needs, &mut edits);
+                    if send.needs.is_empty()
+                        && let Some(parsed_cap) = parse_legacy_capability_comment(
+                            &send.comments,
+                            !send.source,
+                            ctx.path,
+                            &mut reviews,
+                        )
+                    {
                         lines_to_delete.push(parsed_cap.line);
-                        if send.body.is_none()
-                            && let Some(place) = &send.place
-                            && place.side == Side::Client
-                        {
+                        if let Some(place) = &send.place {
                             edits.push(
                                 FileEdit::new(
                                     Span::new(place.span.start, send.name.span.start),
                                     "",
                                 )
-                                .with_label("capabilities-v1.drop-client-side"),
+                                .with_label("capabilities-v1.drop-side"),
                             );
                         }
-                        let header_end_line = send
-                            .answer
-                            .as_ref()
-                            .map(|ty| ty.span.end.line)
-                            .unwrap_or_else(|| {
-                                if send.body.is_none() {
-                                    send.span.end.line
-                                } else {
-                                    send.name.span.end.line
-                                }
-                            });
+                        let header_end_line = send_header_end_line(ctx.source, send);
                         let suffix = format!("  needs {}", parsed_cap.needs.join(", "));
                         if let Some(edit) =
                             insert_before_line_comment(ctx.source, header_end_line, suffix)
                         {
                             edits.push(edit.with_label("capabilities-v1.add-needs"));
                         }
+                    } else if let Some(place) = &send.place {
+                        edits.push(
+                            FileEdit::new(Span::new(place.span.start, send.name.span.start), "")
+                                .with_label("capabilities-v1.drop-side"),
+                        );
+                        if send.needs.is_empty() {
+                            let cap = match place.side {
+                                Side::Server => "server",
+                                Side::Client | Side::Web => "client",
+                            };
+                            let header_end_line = send_header_end_line(ctx.source, send);
+                            let suffix = format!("  needs {cap}");
+                            if let Some(edit) =
+                                insert_before_line_comment(ctx.source, header_end_line, suffix)
+                            {
+                                edits.push(edit.with_label("capabilities-v1.side-to-needs"));
+                            }
+                        } else if place.side == Side::Server
+                            && !clause_has_server_or_cloud(&send.needs)
+                            && let Some(last) = send.needs.items.last()
+                        {
+                            edits.push(
+                                FileEdit::new(Span::new(last.span.end, last.span.end), ", server")
+                                    .with_label("capabilities-v1.side-to-needs"),
+                            );
+                        }
                     }
                 }
                 Declaration::Tag(tag) => {
+                    rewrite_legacy_core_caps(&tag.needs, &mut edits);
                     if !tag.needs.is_empty() {
                         continue;
                     }
@@ -151,7 +192,24 @@ impl Codemod for CapabilitiesV1 {
                         }
                     }
                 }
+                Declaration::Operation(op) => {
+                    rewrite_legacy_core_caps(&op.needs, &mut edits);
+                }
                 Declaration::Component(comp) => {
+                    for member in &comp.members {
+                        match member {
+                            Member::Action(action) => {
+                                rewrite_legacy_core_caps(&action.needs, &mut edits);
+                            }
+                            Member::Hearing(hearing) => {
+                                rewrite_legacy_core_caps(&hearing.needs, &mut edits);
+                            }
+                            Member::Task(task) => {
+                                rewrite_legacy_core_caps(&task.needs, &mut edits);
+                            }
+                            _ => {}
+                        }
+                    }
                     let here_bound = top_level_here_bound || component_declares_name(comp, "here");
                     migrate_component_tasks(
                         ctx,
@@ -164,6 +222,21 @@ impl Codemod for CapabilitiesV1 {
                     );
                 }
                 _ => {}
+            }
+        }
+
+        for test in &ctx.parsed.file.tests {
+            for step in &test.steps {
+                if let Does::Provide(needs) = &step.does {
+                    rewrite_legacy_core_caps(needs, &mut edits);
+                }
+            }
+        }
+        for take in &ctx.parsed.file.takes {
+            for step in &take.steps {
+                if let Does::Provide(needs) = &step.does {
+                    rewrite_legacy_core_caps(needs, &mut edits);
+                }
             }
         }
 
@@ -234,6 +307,54 @@ impl Codemod for CapabilitiesV1 {
 
         FileTransform { edits, reviews }
     }
+}
+
+fn rewrite_legacy_core_caps(clause: &NeedsClause, edits: &mut Vec<FileEdit>) {
+    for item in &clause.items {
+        match item.pattern.as_str() {
+            "device" => edits.push(
+                FileEdit::new(item.span, "client").with_label("capabilities-v1.device-to-client"),
+            ),
+            "cloud" => edits.push(
+                FileEdit::new(item.span, "server").with_label("capabilities-v1.cloud-to-server"),
+            ),
+            _ => {}
+        }
+    }
+}
+
+fn clause_has_server_or_cloud(clause: &NeedsClause) -> bool {
+    clause
+        .items
+        .iter()
+        .any(|item| matches!(item.pattern.as_str(), "server" | "cloud"))
+}
+
+fn send_header_end_line(source: &str, send: &Send) -> u32 {
+    if let Some(ty) = &send.answer {
+        return ty.span.end.line;
+    }
+    if send.body.is_none() {
+        return send.span.end.line;
+    }
+    let start_line = send
+        .parameters
+        .last()
+        .map_or(send.name.span.end.line, |p| p.span.end.line);
+    let body_start = send
+        .body
+        .as_ref()
+        .map_or(start_line.saturating_add(1), |b| b.span.start.line);
+    let mut line_num = start_line;
+    while line_num < body_start {
+        if let Some(text) = line_text(source, line_num)
+            && text.contains(')')
+        {
+            return line_num;
+        }
+        line_num = line_num.saturating_add(1);
+    }
+    start_line
 }
 
 struct ShadowScope<'a> {
@@ -1664,6 +1785,64 @@ component App
             report.files[0].after.contains("derive away = not app.open"),
             "{}",
             report.files[0].after
+        );
+    }
+
+    #[test]
+    fn migrates_side_first_externs_server_steps_and_legacy_device_cloud_caps_idempotently() {
+        let codemod = find_codemod("capabilities-v1").expect("registered");
+        let src = "\
+resource client local_name: string
+resource server remote_flag: boolean
+source client check_local(id: string): boolean
+source server hero(topic: string): Picture
+  let still = picture(model=\"xai/grok-imagine-image-2.0\", prompt=topic)
+  still
+send server notify(msg: string)
+  track(msg)
+send legacy_hook(id: string)  needs ui, device
+send legacy_cloud(id: string)  needs cloud
+
+component App
+  task t  when local_name != \"\"  needs device
+    after(10s, done)
+  action done  needs ui, device
+    exit
+
+test \"migrates provide\"
+  provide ui, device, cloud
+";
+        let report = run_codemod(
+            codemod,
+            &[("main.pr".to_owned(), src.to_owned())],
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("idempotent");
+        assert!(report.reviews.is_empty(), "{:?}", report.reviews);
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(
+            report.files[0].after,
+            "\
+resource local_name: string  needs client
+resource remote_flag: boolean  needs server
+source check_local(id: string): boolean  needs client
+source hero(topic: string): Picture  needs server
+  let still = picture(model=\"xai/grok-imagine-image-2.0\", prompt=topic)
+  still
+send notify(msg: string)  needs server
+  track(msg)
+send legacy_hook(id: string)  needs ui, client
+send legacy_cloud(id: string)  needs server
+
+component App
+  task t  when local_name != \"\"  needs client
+    after(10s, done)
+  action done  needs ui, client
+    exit
+
+test \"migrates provide\"
+  provide ui, client, server
+"
         );
     }
 }

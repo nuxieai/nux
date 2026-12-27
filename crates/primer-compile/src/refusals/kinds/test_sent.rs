@@ -17,7 +17,7 @@ pub const TEST_SENT: Kind = Kind {
     wrong: wrong_in(tested!("\
 event client started()
 
-send server shown(name: string)
+send shown(name: string)  needs server
 
 component App
   on started
@@ -33,7 +33,7 @@ test \"it is counted\"
     right: tested!("\
 event client started()
 
-send server shown(name: string)
+send shown(name: string)  needs server
 
 component App
   on started

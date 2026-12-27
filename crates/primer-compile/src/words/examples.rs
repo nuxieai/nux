@@ -510,8 +510,8 @@ pub(super) const CONNECTOR: Program = Program {
 shape Contact
   id: string
 
-send create_contact(email: string, source: string): Contact  needs cloud
-send post_message(channel: string, text: string)  needs cloud
+send create_contact(email: string, source: string): Contact  needs server
+send post_message(channel: string, text: string)  needs server
 ",
         },
         File {
@@ -521,7 +521,7 @@ use create_contact, post_message, Contact from \"crm\"
 
 event client offer_requested()
 
-send server book_call(email: string): Contact
+send book_call(email: string): Contact  needs server
   let contact = create_contact(email=email, source=\"coach_offer\")
   post_message(channel=\"#sales\", text=`New coach call: ${contact.id}`)
   contact
@@ -1545,11 +1545,11 @@ pub(super) const HOST: Program = Program {
 shape Profile
   first_name: option<string>
 
-resource profile: Profile  needs cloud
-resource beta: option<boolean>  needs cloud
-source tier()  needs cloud
+resource profile: Profile  needs server
+resource beta: option<boolean>  needs server
+source tier()  needs server
 
-source labels(basic: string, plus: string): map(enum<\"basic\", \"plus\">, string)  needs device
+source labels(basic: string, plus: string): map(enum<\"basic\", \"plus\">, string)  needs client
 
 shape Redeemed
   valid: boolean
@@ -1560,11 +1560,11 @@ shape Entered
 shape Code
   text: string
 
-send redeem(code: string): Redeemed  needs cloud
-send check(code: string): Redeemed  needs cloud
-send noted(event: string, props?)  needs cloud
-source available(code): Redeemed  needs cloud
-source seats_left(code: string)  needs cloud
+send redeem(code: string): Redeemed  needs server
+send check(code: string): Redeemed  needs server
+send noted(event: string, props?)  needs server
+source available(code): Redeemed  needs server
+source seats_left(code: string)  needs server
 ",
         },
         File {
@@ -2500,7 +2500,7 @@ component Pick
 shape Availability
   taken: boolean
 
-source check_username(name: string): Availability  needs cloud
+source check_username(name: string): Availability  needs server
 ",
         },
         File {
@@ -3773,7 +3773,7 @@ component App
             path: "main.test.pr",
             text: "\
 test \"runs with provided capabilities\"
-  provide ui, device
+  provide ui, client
   event started
   expect state ok == true
 ",

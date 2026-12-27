@@ -4736,7 +4736,7 @@ fn covered(program: &Checked) {
         for DeriveDecl { span: _, name: _, ty: _, value: _, server: _ } in derives {} // unmetered: as above; root derive rows, else worked out in place
         for ActionDecl { span: _, name: _, receives: _, steps: _, writes: _, home: _, needs: _ } in actions {} // unmetered: as above; `action_rows`, `other_components`, test `provide` metadata
         for crate::checked::HearingDecl { span: _, event: _, host: _, side: _, values: _, limit: _, action: _, navigate: _, within: _, otherwise: _, needs: _ } in hearings {} // unmetered: as above; `hearing_rows`, the host's name, the side, the limit, the action, the router's `navigate` entry, optional `within`/`else` owed delivery, and test `provide` metadata; the values are the action's to take
-        for TaskDecl { span: _, name: _, when: _, key: _, schedule: _, action: _, only_here: _, phone: _, starts: _, once: _, waits: _, open: _, within: _, otherwise: _, needs_cloud: _, needs: _ } in tasks {} // unmetered: as above; `task_rows`, the mark from `phone`, the waiting condition from `waits` and `open`, `within`/`else`, `rest_rows` from `starts` and `once`; `only_here`, `needs_cloud`, and `needs` are checker/test-side
+        for TaskDecl { span: _, name: _, when: _, key: _, schedule: _, action: _, only_here: _, phone: _, starts: _, once: _, waits: _, open: _, within: _, otherwise: _, needs_server: _, needs: _ } in tasks {} // unmetered: as above; `task_rows`, the mark from `phone`, the waiting condition from `waits` and `open`, `within`/`else`, `rest_rows` from `starts` and `once`; `only_here`, `needs_server`, and `needs` are checker/test-side
         covered_view(view);
         covered_tests(tests);
     }
@@ -6199,7 +6199,7 @@ mod tests {
         let header = Header { app: "app", experience: "names", version: 1 };
         let spent = |count: usize| -> u64 {
             let declared: String = std::iter::once("shape R\n  ok: boolean\n".to_string())
-                .chain((0..count).map(|i| format!("send client e{i}(): R\nsend server s{i}()\n")))
+                .chain((0..count).map(|i| format!("send e{i}(): R  needs client\nsend s{i}()  needs server\n")))
                 .collect();
             let files = [("main.pr", "component App\n"), ("a.pr", declared.as_str()), ("b.pr", declared.as_str())];
             let program = check(&files, "main").unwrap_or_else(|refused| panic!("the program checks clean: {refused:#?}"));
@@ -6236,7 +6236,7 @@ mod tests {
         use crate::{Header, check};
 
         let header = Header { app: "app", experience: "names", version: 1 };
-        for (declared, word) in [("source client e(): R\n", "source"), ("send client e(): R\n", "send")] {
+        for (declared, word) in [("source e(): R  needs client\n", "source"), ("send e(): R  needs client\n", "send")] {
             let text = format!("shape R\n  ok: boolean\n{declared}");
             let files = [("main.pr", "component App\n"), ("a.pr", text.as_str()), ("b.pr", text.as_str())];
             let program = check(&files, "main").unwrap_or_else(|refused| panic!("the program checks clean: {refused:#?}"));

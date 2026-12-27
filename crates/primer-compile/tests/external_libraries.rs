@@ -16,11 +16,11 @@ shape Account
   id: string
   tier: enum<\"free\", \"pro\">
 
-resource client current_account: Account
+resource current_account: Account  needs client
 event client account_switched(id: string)
-source client lookup_profile(id: string, locale: option<string>): Account
-send client save_profile(id: string, label: option<string>): Account
-send client sync_badge(count: number)
+source lookup_profile(id: string, locale: option<string>): Account  needs client
+send save_profile(id: string, label: option<string>): Account  needs client
+send sync_badge(count: number)  needs client
 
 derive is_pro = current_account.tier == \"pro\"
 
@@ -110,8 +110,8 @@ shape CustomItem
 shape CustomReceipt
   ok: boolean
 
-source client product(sku: string): CustomItem
-send client purchase(sku: string): CustomReceipt
+source product(sku: string): CustomItem  needs client
+send purchase(sku: string): CustomReceipt  needs client
 ";
     let local_store = "\
 shape LocalItem
@@ -120,8 +120,8 @@ shape LocalItem
 shape LocalReceipt
   ok: boolean
 
-source client product(code: string): LocalItem
-send client purchase(code: string): LocalReceipt
+source product(code: string): LocalItem  needs client
+send purchase(code: string): LocalReceipt  needs client
 ";
     let main_coexist = "\
 use Product, Purchase, product, purchase from \"nux/store\"
@@ -206,7 +206,7 @@ component App
 
 #[test]
 fn local_duplicate_sends_still_refuse_host_one_name_without_blaming_external_client_lib() {
-    let acme_nav = "send client ping(code: string)\n";
+    let acme_nav = "send ping(code: string)  needs client\n";
     let main_server_dup = "\
 use ping from \"acme/nav\"
 
@@ -223,14 +223,14 @@ component App
 shape Done
   ok: boolean
 
-send server ping(id: string): Done
+send ping(id: string): Done  needs server
   Done(ok=true)
 ";
     let b_srv = "\
 shape Done
   ok: boolean
 
-send server ping(id: string): Done
+send ping(id: string): Done  needs server
   Done(ok=false)
 ";
     let external = ExternalPackages {
@@ -263,9 +263,9 @@ fn external_package_refuses_shadowing_local_imports_and_disallowed_declarations(
     let external = ExternalPackages {
         prefixes: &["acme"],
         modules: &[
-            ("acme/bad_server", "send server sync(id: string)\n"),
-            ("acme/bad_source", "source server lookup(id: string): string\n"),
-            ("acme/bad_res", "resource server secret: string\n"),
+            ("acme/bad_server", "send sync(id: string)  needs server\n"),
+            ("acme/bad_source", "source lookup(id: string): string  needs server\n"),
+            ("acme/bad_res", "resource secret: string  needs server\n"),
             ("acme/bad_event", "event server pinged()\n"),
             ("acme/bad_font", "font \"Acme\" = \"assets/acme.ttf\"\n"),
             ("acme/bad_tag", "tag spark  engine=\"Ellipse\"\n  size: number\n"),
@@ -445,7 +445,7 @@ component Home
     let bad_ext = ExternalPackages {
         prefixes: &["kit"],
         modules: &[
-            ("kit/bad_server", "send server sync(id: string)\n"),
+            ("kit/bad_server", "send sync(id: string)  needs server\n"),
             ("kit/bad_tag", "tag spark  engine=\"Ellipse\"\n  size: number\n"),
             ("kit/bad_local", "use Helper from \"helper\"\ncomponent Bad\n  view\n    text \"x\"\n"),
         ],
@@ -491,7 +491,7 @@ component Home
         CatalogSpec::CLOSED,
     ] {
         let direct_server_err = check_with_options(
-            &[("main.pr", "send server sync(id: string)\ncomponent App\n")],
+            &[("main.pr", "send sync(id: string)  needs server\ncomponent App\n")],
             CheckOptions { catalog, ..CheckOptions::default() },
             "main",
         )
@@ -2221,7 +2221,7 @@ component App
     // 5. `needs cloud` infers `Side::Server` on side-free declarations, while
     //    contradictory explicit `client ... needs cloud` or `server ... needs ui` refuses.
     let cloud_inferred = "\
-send sync_user(id: string)  needs cloud
+send sync_user(id: string)  needs server
 
 event client started()
 
@@ -2237,14 +2237,14 @@ component App
         CheckOptions::default(),
         "main",
     )
-    .unwrap_or_else(|r| panic!("side-free send with needs cloud should infer server: {r:#?}"));
+    .unwrap_or_else(|r| panic!("side-free send with needs server should infer server: {r:#?}"));
     assert_eq!(cloud_checked.sends[0].place, primer_compile::syntax::Side::Server);
     let cloud_standalone_err = check_with_options(
         &[("main.pr", cloud_inferred)],
         CheckOptions { catalog: CatalogSpec::STANDALONE, ..CheckOptions::default() },
         "main",
     )
-    .expect_err("side-free send with needs cloud must be refused under standalone catalog");
+    .expect_err("side-free send with needs server must be refused under standalone catalog");
     assert!(
         cloud_standalone_err
             .refusals
@@ -2254,7 +2254,7 @@ component App
     );
 
     let bad_client_cloud = "\
-send client sync_user(id: string)  needs cloud
+send sync_user(id: string)  needs client, server
 component App
 ";
     let bad_client_err = check_with_options(
@@ -2262,7 +2262,7 @@ component App
         CheckOptions::default(),
         "main",
     )
-    .expect_err("client + needs cloud must refuse");
+    .expect_err("client + needs server must refuse");
     assert!(
         bad_client_err
             .refusals
@@ -2272,7 +2272,7 @@ component App
     );
 
     let bad_server_ui = "\
-send server paint()  needs ui
+send paint()  needs ui, server
 component App
 ";
     let bad_server_err = check_with_options(
@@ -2288,6 +2288,22 @@ component App
             .any(|r| r.id == "capability.invalid_annotation"),
         "{bad_server_err:#?}"
     );
+
+    // Legacy side-first externs and removed `device`/`cloud` core names must refuse cleanly.
+    for (label, src, expected_id) in [
+        ("side-first send server", "send server ping()\ncomponent App\n", "send.place"),
+        ("side-first source server", "source server lookup(): boolean\ncomponent App\n", "send.place"),
+        ("side-first resource client", "resource client flag: boolean\ncomponent App\n", "resource.place"),
+        ("removed needs cloud", "send ping()  needs cloud\ncomponent App\n", "capability.invalid_annotation"),
+        ("removed needs device", "send ping()  needs device\ncomponent App\n", "capability.invalid_annotation"),
+    ] {
+        let err = check_with_options(&[("main.pr", src)], CheckOptions::default(), "main")
+            .expect_err(&format!("{label} must refuse"));
+        assert!(
+            err.refusals.iter().any(|r| r.id == expected_id),
+            "{label}: expected {expected_id}, got {err:#?}"
+        );
+    }
 }
 
 #[test]
@@ -2480,7 +2496,7 @@ component App
 shape Out
   ok: boolean
 
-export operation inspect(): Out  needs cloud, draft
+export operation inspect(): Out  needs server, draft
   Out(ok=true)
 
 event client started()
@@ -2511,7 +2527,7 @@ component App
         .iter()
         .map(|u| u.capability.as_str())
         .collect();
-    assert!(unused_caps.contains(&"cloud"), "{unused_caps:?}");
+    assert!(unused_caps.contains(&"server"), "{unused_caps:?}");
     assert!(unused_caps.contains(&"draft"), "{unused_caps:?}");
 
     // 4. Operation reading a `needs cloud` resource requires `needs cloud`, keeps `cloud`
@@ -2520,9 +2536,9 @@ component App
 shape Out
   ok: boolean
 
-resource srv: Out  needs srv.read, cloud
+resource srv: Out  needs srv.read, server
 
-export operation peek(): Out  needs cloud
+export operation peek(): Out  needs server
   Out(ok=srv.ok)
 
 event client started()
@@ -2546,7 +2562,7 @@ component App
         .expect("operation.needs");
     assert_eq!(
         op_needs.write.as_ref().expect("edit").text,
-        "needs srv.read, cloud"
+        "needs srv.read, server"
     );
 
     // 5. Round 2 regressions: operator-prefixed domains (`in-app.read`) in indented
@@ -2561,7 +2577,7 @@ source fetch_in_app(): needs
     let round2_main = "\
 use needs, fetch_in_app from \"acme/r2\"
 
-resource client flag: needs
+resource flag: needs  needs in-app.read
 
 export operation check_in_app(): needs
   needs in-app.read
@@ -2888,9 +2904,9 @@ shape SendAck
   ok: boolean
   message_id: option<string>
 
-source listMessages(thread_id: string): ThreadMessages  needs cloud, functions.support.list_messages
-send sendMessage(thread_id: string, body: string): SendAck  needs cloud, functions.support.send_message
-send recordDecision(id: string)  needs cloud, functions.offer-review.submit_decision
+source listMessages(thread_id: string): ThreadMessages  needs server, functions.support.list_messages
+send sendMessage(thread_id: string, body: string): SendAck  needs server, functions.support.send_message
+send recordDecision(id: string)  needs server, functions.offer-review.submit_decision
 
 event client started()
 
@@ -3027,35 +3043,35 @@ component App
         ),
         (
             "reserved self tool handle",
-            "shape Ack\n  ok: boolean\nsend go(): Ack  needs cloud, functions.self.go\ncomponent App\n",
+            "shape Ack\n  ok: boolean\nsend go(): Ack  needs server, functions.self.go\ncomponent App\n",
         ),
         (
             "missing fn segment",
-            "shape Ack\n  ok: boolean\nsend go(): Ack  needs cloud, functions.support\ncomponent App\n",
+            "shape Ack\n  ok: boolean\nsend go(): Ack  needs server, functions.support\ncomponent App\n",
         ),
         (
             "too many segments",
-            "shape Ack\n  ok: boolean\nsend go(): Ack  needs cloud, functions.support.v1.go\ncomponent App\n",
+            "shape Ack\n  ok: boolean\nsend go(): Ack  needs server, functions.support.v1.go\ncomponent App\n",
         ),
         (
             "hyphenated fn segment",
-            "shape Ack\n  ok: boolean\nsend go(): Ack  needs cloud, functions.support.send-msg\ncomponent App\n",
+            "shape Ack\n  ok: boolean\nsend go(): Ack  needs server, functions.support.send-msg\ncomponent App\n",
         ),
         (
             "dynamic param placeholder",
-            "shape Ack\n  ok: boolean\nsend go(name: string): Ack  needs cloud, functions.support.<name>\ncomponent App\n",
+            "shape Ack\n  ok: boolean\nsend go(name: string): Ack  needs server, functions.support.<name>\ncomponent App\n",
         ),
         (
             "multiple functions targets",
-            "shape Ack\n  ok: boolean\nsend go(): Ack  needs cloud, functions.support.a, functions.support.b\ncomponent App\n",
+            "shape Ack\n  ok: boolean\nsend go(): Ack  needs server, functions.support.a, functions.support.b\ncomponent App\n",
         ),
         (
             "inline steps body",
-            "shape Ack\n  ok: boolean\nsend go(): Ack  needs cloud, functions.support.go\n  Ack(ok=true)\ncomponent App\n",
+            "shape Ack\n  ok: boolean\nsend go(): Ack  needs server, functions.support.go\n  Ack(ok=true)\ncomponent App\n",
         ),
         (
             "contradictory explicit client",
-            "shape Ack\n  ok: boolean\nsend client go(): Ack  needs cloud, functions.support.go\ncomponent App\n",
+            "shape Ack\n  ok: boolean\nsend go(): Ack  needs client, server, functions.support.go\ncomponent App\n",
         ),
     ];
     for (label, src) in invalid_cases {
@@ -3084,7 +3100,7 @@ shape ChatMessage
 shape ThreadMessages
   messages: ChatMessage[]
 
-source listMessages(thread_id: string, tick: number): ThreadMessages  needs cloud, functions.support.list_messages
+source listMessages(thread_id: string, tick: number): ThreadMessages  needs server, functions.support.list_messages
 
 routes nav
   chat "/"

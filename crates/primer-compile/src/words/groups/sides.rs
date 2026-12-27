@@ -20,7 +20,7 @@ pub(crate) const SIDES: &[(&str, Side)] = &[(CLIENT, Side::Client), (SERVER, Sid
 pub(crate) const EVENT_SIDES: &[(&str, Side)] = &[(CLIENT, Side::Client), (SERVER, Side::Server), (WEB, Side::Web)];
 
 pub(crate) const WORDS: &[Word] = &[
-    word(CLIENT, Place::Signature, "The person's device: an `event client` originates on the device (host externs declare `needs device` or `needs ui`).", CONNECTOR),
-    word(SERVER, Place::Signature, "The server: `event server` originates on the server, and `send server` / `source server` declare server step blocks.", CONNECTOR),
+    word(CLIENT, Place::Signature, "The user's app runtime: `event client` starts in the app, and `needs client` marks client externs.", CONNECTOR),
+    word(SERVER, Place::Signature, "The server: `event server` starts on the server, and `needs server` marks server externs and step blocks.", CONNECTOR),
     word(WEB, Place::Signature, "Hosted web: an `event web` starts the Experience when someone opens its hosted web URL.", WEB_SURFACE),
 ];

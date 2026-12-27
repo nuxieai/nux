@@ -18,7 +18,7 @@ event client started()
 shape Contact
   id: string
 
-send server book_call(email: string): Contact
+send book_call(email: string): Contact  needs server
   email
 
 component App
@@ -34,7 +34,7 @@ event client started()
 shape Contact
   id: string
 
-send server book_call(email: string): Contact
+send book_call(email: string): Contact  needs server
   Contact(id=email)
 
 component App

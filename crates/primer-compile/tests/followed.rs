@@ -48,15 +48,15 @@ fn three(a: number, b: number, c: number): number = a + b + c
 fn identity(value: number): number = value
 fn opt(x: number): option<number> = some(x)
 fn all(x: number): number[] = [x]
-source client many(first: number): number
-resource client price_of: map(enum<"small", "large">, number)
-resource client when: moment
+source many(first: number): number  needs client
+resource price_of: map(enum<"small", "large">, number)  needs client
+resource when: moment  needs client
 shape Price
   amount: number
   label: string
 shape Lamp
   lamp: number
-send client ask(): Lamp
+send ask(): Lamp  needs client
 
 component App
   mutation asked: Lamp  then got
@@ -302,7 +302,7 @@ fn derive_row(id: &'static str, wrong: &str, ways: &[String]) -> Row {
 /// it, `glow`, then changed.
 fn asking(changes: &[(&str, &str)]) -> String {
     let asked = base(&[
-        ("send client ask(): Lamp\n", "send client ask(): Lamp\nsource server look(name: string): Lamp\n"),
+        ("send ask(): Lamp  needs client\n", "send ask(): Lamp  needs client\nsource look(name: string): Lamp  needs server\n"),
         ("  derive d = n\n", "  resource glow = look(name=note)\n  derive d = n\n"),
     ]);
     changed(&asked, changes)
@@ -406,7 +406,7 @@ fn place(by: Written) -> Case {
         W::SetResource => Row::main(
             "type.mismatch",
             tested(&[("  event started\n", "  given count_seen = true\n  event started\n")]).changed(&[
-                ("fn twice(x: number): number = x * 2\n", "resource client count_seen: number\nfn twice(x: number): number = x * 2\n"),
+                ("fn twice(x: number): number = x * 2\n", "resource count_seen: number  needs client\nfn twice(x: number): number = x * 2\n"),
                 ("  derive d = n\n", "  derive d = count_seen\n"),
             ]),
         )
@@ -415,7 +415,7 @@ fn place(by: Written) -> Case {
         W::PlainGiven => Row::main(
             "type.mismatch",
             tested(&[("  event started\n", "  given rated = true\n  event started\n")]).changed(&[
-                ("fn twice(x: number): number = x * 2\n", "source client rate(): number\nfn twice(x: number): number = x * 2\n"),
+                ("fn twice(x: number): number = x * 2\n", "source rate(): number  needs client\nfn twice(x: number): number = x * 2\n"),
                 ("  derive d = n\n", "  resource rated = rate()\n  derive d = rated\n"),
             ]),
         )
@@ -522,23 +522,23 @@ fn place(by: Written) -> Case {
         ]),
         W::SourceReadShape => Row::main(
             "name.wrong_role",
-            base(&[("send client ask(): Lamp\n", "send client ask(): Lamp\nsource server profile()\n"), ("  derive d = n\n", "  derive d = n\n  derive p = profile.plan\n")]),
+            base(&[("send ask(): Lamp  needs client\n", "send ask(): Lamp  needs client\nsource profile()  needs server\n"), ("  derive d = n\n", "  derive d = n\n  derive p = profile.plan\n")]),
         )
         .or(&[
-            ("source server profile()\n", "source server profile()\nshape Profile\n  plan: option<string>\n"),
+            ("source profile()  needs server\n", "source profile()  needs server\nshape Profile\n  plan: option<string>\n"),
             ("  derive p = profile.plan\n", "  resource profile_answer: Profile = profile()\n  derive p = profile_answer.plan\n"),
         ])
         .into(),
         W::SourceReadNamed => Row::main(
             "name.wrong_role",
-            base(&[("send client ask(): Lamp\n", "send client ask(): Lamp\nsource server toggle(name: string): boolean\n"), ("  derive d = n\n", "  derive d = n\n  derive b = toggle.beta\n")]),
+            base(&[("send ask(): Lamp  needs client\n", "send ask(): Lamp  needs client\nsource toggle(name: string): boolean  needs server\n"), ("  derive d = n\n", "  derive d = n\n  derive b = toggle.beta\n")]),
         )
         .or(&[("  derive b = toggle.beta\n", "  resource beta = toggle(\"beta\")\n  derive b = beta\n")])
         .into(),
         W::SourceReadHeld => Row::main(
             "name.wrong_role",
             base(&[
-                ("send client ask(): Lamp\n", "send client ask(): Lamp\nsource server profile()\nshape Profile\n  plan: option<string>\n"),
+                ("send ask(): Lamp  needs client\n", "send ask(): Lamp  needs client\nsource profile()  needs server\nshape Profile\n  plan: option<string>\n"),
                 ("  derive d = n\n", "  resource held: Profile = profile()\n  derive d = n\n  derive p = profile.plan\n"),
             ]),
         )
@@ -547,7 +547,7 @@ fn place(by: Written) -> Case {
         W::SourceHandedMore => Row::main(
             "call.arguments",
             base(&[
-                ("send client ask(): Lamp\n", "send client ask(): Lamp\nsource server pick(name: string)\n"),
+                ("send ask(): Lamp  needs client\n", "send ask(): Lamp  needs client\nsource pick(name: string)  needs server\n"),
                 ("  derive d = n\n", "  derive d = n\n  derive chosen = pick(\"chosen\", Lamp)\n"),
             ]),
         )
@@ -565,10 +565,10 @@ fn place(by: Written) -> Case {
             .or(&[("resource glow = twice(1)", "resource glow = look(name=note)")])
             .into(),
         W::NotAsked => Row::main("name.wrong_role", asking(&[("  action begin\n    n = 1\n", "  action begin\n    refresh n\n")])).or(&[("refresh n", "refresh glow")]).into(),
-        W::SendAnswerShape => Row::main("send.answer_type", base(&[("send client ask(): Lamp\n", "send client ask(): Lamp\nsend server count(): number\n")]))
-            .or(&[("send server count(): number\n", "shape Count\n  value: number\nsend server count(): Count\n")])
+        W::SendAnswerShape => Row::main("send.answer_type", base(&[("send ask(): Lamp  needs client\n", "send ask(): Lamp  needs client\nsend count(): number  needs server\n")]))
+            .or(&[("send count(): number  needs server\n", "shape Count\n  value: number\nsend count(): Count  needs server\n")])
             .into(),
-        W::SendRead => Row::main("name.wrong_role", changed(&derive("shown"), &[("fn twice(x: number): number = x * 2\n", "send server shown(name: string)\nfn twice(x: number): number = x * 2\n")]))
+        W::SendRead => Row::main("name.wrong_role", changed(&derive("shown"), &[("fn twice(x: number): number = x * 2\n", "send shown(name: string)  needs server\nfn twice(x: number): number = x * 2\n")]))
             .or(&[("derive d = shown", "derive d = n"), ("  action begin\n    n = 1\n", "  action begin\n    shown(name=\"a\")\n")])
             .into(),
         W::ComponentRead => Row::main("name.wrong_role", derive("Card")).or(&[("derive d = Card", "derive d = n")]).into(),
@@ -801,7 +801,7 @@ fn place(by: Written) -> Case {
         W::GivenQuoted => Row::main(
             "syntax.expected",
             tested(&[
-                ("send client ask(): Lamp\n", "send client ask(): Lamp\nsource server pick(name: string)\n"),
+                ("send ask(): Lamp  needs client\n", "send ask(): Lamp  needs client\nsource pick(name: string)  needs server\n"),
                 ("  derive d = n\n", "  resource chosen: enum<\"small\", \"large\"> = pick(\"chosen\")\n  derive d = chosen == \"large\" ? 1 : n\n"),
                 ("  event started\n", "  given pick \"chosen\" = \"large\"\n  event started\n"),
             ]),
@@ -811,7 +811,7 @@ fn place(by: Written) -> Case {
         W::FnNoBody => Row::main("fn.no_body", base(&[("fn all(x: number): number[] = [x]\n", "fn all(x: number): number[] = [x]\nfn fee(code: string): number\n")]))
             .or(&[("fn fee(code: string): number\n", "fn fee(code: string): number = 1\n")])
             .or(&[
-                ("fn fee(code: string): number\n", "source server fee(code: string): number\n"),
+                ("fn fee(code: string): number\n", "source fee(code: string): number  needs server\n"),
                 ("  derive d = n\n", "  resource fee_now = fee(code=\"a\")\n  derive d = n\n"),
             ])
             .into(),
@@ -1451,20 +1451,20 @@ fn place(by: Written) -> Case {
         W::UseTwice => Row::new("name.declared_twice", &[("main.pr", "use Card from \"card\"\n\ncomponent App\n\ncomponent Card\n"), ("card.pr", "component Card\n")])
             .or(&[("use Card from \"card\"\n", "")])
             .into(),
-        W::MapWritten => Row::main("type.unknown", base(&[("fn all(", "resource client costs: map\nfn all(")]))
+        W::MapWritten => Row::main("type.unknown", base(&[("fn all(", "resource costs: map  needs client\nfn all(")]))
             .or(&[("costs: map\n", "costs: map(enum<\"small\", \"large\">, number)\n")])
             .into(),
         W::NotAType => Case::Rows(vec![
-            Row::main("type.unknown", base(&[("fn all(", "resource client costs: Zzzzzz\nfn all(")]))
+            Row::main("type.unknown", base(&[("fn all(", "resource costs: Zzzzzz  needs client\nfn all(")]))
                 .what("a value's type")
                 .or(&[("costs: Zzzzzz", "costs: number")])
                 .or(&[("costs: Zzzzzz", "costs: enum<\"a\", \"b\">")])
                 .or(&[("resource client costs", "shape Zzzzzz\n  a: number\nresource client costs")]),
-            Row::main("type.unknown", base(&[("fn all(", "resource client costs: map(Zzzzzz, number)\nfn all(")]))
+            Row::main("type.unknown", base(&[("fn all(", "resource costs: map(Zzzzzz, number)  needs client\nfn all(")]))
                 .what("a map's key")
                 .or(&[("map(Zzzzzz, number)", "map(enum<\"a\", \"b\">, number)")]),
         ]),
-        W::MapKey => Row::main("type.unknown", base(&[("fn all(", "resource client costs: map(number, string)\nfn all(")]))
+        W::MapKey => Row::main("type.unknown", base(&[("fn all(", "resource costs: map(number, string)  needs client\nfn all(")]))
             .or(&[("map(number, string)", "map(enum<\"small\", \"large\">, string)")])
             .or(&[("map(number, string)", "Price[]")])
             .into(),
@@ -1474,7 +1474,7 @@ fn place(by: Written) -> Case {
                 .or(&[("z: option<finish>", "z: option<enum<\"small\", \"large\">>")])
                 .or(&[("z: option<finish>", "z: option<Price>")])
                 .or(&[("z: option<finish>", "z: option<number>")]),
-            Row::main("type.unknown", base(&[("fn all(", "resource client costs: map(twice, number)\nfn all(")]))
+            Row::main("type.unknown", base(&[("fn all(", "resource costs: map(twice, number)  needs client\nfn all(")]))
                 .what("a map's key")
                 .or(&[("map(twice, number)", "map(enum<\"small\", \"large\">, number)")]),
         ]),
@@ -1483,7 +1483,7 @@ fn place(by: Written) -> Case {
         W::FoldIntoShape => Row::main(
             "call.arguments",
             base(&[
-                ("send client ask(): Lamp\n", "send client ask(): Lamp\nsend server log(name: string, props?)\nshape Left\n  plan: number\n"),
+                ("send ask(): Lamp  needs client\n", "send ask(): Lamp  needs client\nsend log(name: string, props?)  needs server\nshape Left\n  plan: number\n"),
                 ("  action begin\n    n = 1\n", "  action begin\n    log(\"left\", plan=1)\n"),
             ]),
         )
@@ -1507,18 +1507,18 @@ fn place(by: Written) -> Case {
         ]),
         W::UnknownComponent => Case::Unreached("a stack's row whose tag nothing declares is refused as `view.unknown_tag`, with the row's own fix"),
         W::UnknownExtern => Row::main("name.unknown", line("send asked = zzzzzz()"))
-            .or(&[("shape Price\n", "send client zzzzzz(): Lamp\nshape Price\n")])
+            .or(&[("shape Price\n", "send zzzzzz(): Lamp  needs client\nshape Price\n")])
             .or_in(&[
-                ("extra.pr", "", "shape Lamp\n  lamp: number\nsend client zzzzzz(): Lamp\n"),
+                ("extra.pr", "", "shape Lamp\n  lamp: number\nsend zzzzzz(): Lamp  needs client\n"),
                 ("main.pr", "fn twice(x: number): number = x * 2\n", "use zzzzzz, Lamp from \"extra\"\nfn twice(x: number): number = x * 2\n"),
                 ("main.pr", "shape Lamp\n  lamp: number\n", ""),
             ])
             .or(&[("zzzzzz()", "ask()")])
             .into(),
         W::UnknownSource => Row::main("name.unknown", asking(&[("glow = look(name=note)", "glow = zzzzzz(name=note)")]))
-            .or(&[("shape Price\n", "source server zzzzzz(name: string): Lamp\nshape Price\n")])
+            .or(&[("shape Price\n", "source zzzzzz(name: string): Lamp  needs server\nshape Price\n")])
             .or_in(&[
-                ("extra.pr", "", "shape Lamp\n  lamp: number\nsource server zzzzzz(name: string): Lamp\n"),
+                ("extra.pr", "", "shape Lamp\n  lamp: number\nsource zzzzzz(name: string): Lamp  needs server\n"),
                 ("main.pr", "fn twice(x: number): number = x * 2\n", "use zzzzzz, Lamp from \"extra\"\nfn twice(x: number): number = x * 2\n"),
                 ("main.pr", "shape Lamp\n  lamp: number\n", ""),
             ])
@@ -1555,7 +1555,7 @@ fn place(by: Written) -> Case {
                     "card.pr",
                     "use notify from \"notes\"\n\ncomponent Card\n  props\n    title: string\n  action ping\n    notify(text=title)\n  view\n    column\n      text title\n      button id=\"ping\" press=ping\n        text \"Ping\"\n",
                 ),
-                ("notes.pr", "send server notify(text: string)\n"),
+                ("notes.pr", "send notify(text: string)  needs server\n"),
                 ("main.test.pr", "test \"opening sends nothing\"\n  event started\n  expect not sent notif\n"),
             ])
             .what("read in a test file, brought into the root's file")
@@ -1902,7 +1902,7 @@ fn place(by: Written) -> Case {
         W::SetSent => Row::main("type.mismatch", sent("expect sent shown n=true")).or(&[("n=true", "n=1")]).into(),
         W::UnknownSent => {
             let wrong = sent("expect sent zzzzzz").changed(&[("    shown(name=\"a\", n=1)\n", "    shown(name=\"a\", n=1)\n    zzzzzz(name=\"b\")\n")]);
-            unknown(wrong, "zzzzzz", None, Some("send server zzzzzz(name: string)\n"), ("expect sent zzzzzz", "expect sent shown")).into()
+            unknown(wrong, "zzzzzz", None, Some("send zzzzzz(name: string)  needs server\n"), ("expect sent zzzzzz", "expect sent shown")).into()
         }
         W::ExpectSentForm => Case::Rows(vec![
             Row::main("syntax.expected", sent("expect sent")).what("`expect sent`").or(&[("  expect sent\n", "  expect sent shown\n")]),
@@ -1927,7 +1927,7 @@ fn place(by: Written) -> Case {
         W::SentHandedUnknown => {
             let handed = |call: &str, step: &str| {
                 tested(&[("  expect ended\n", step)]).changed(&[
-                    ("send client ask(): Lamp\n", "send client ask(): Lamp\nsend server log(name: string, props?)\nshape Left\n  plan: number\n"),
+                    ("send ask(): Lamp  needs client\n", "send ask(): Lamp  needs client\nsend log(name: string, props?)  needs server\nshape Left\n  plan: number\n"),
                     ("  action begin\n    n = 1\n", &format!("  action begin\n    n = 1\n    {call}\n")),
                 ])
             };
@@ -1951,7 +1951,7 @@ fn place(by: Written) -> Case {
         W::ExpectSentValue => Row::main("test.value_not_fixed", sent("expect sent shown name=note")).or(&[("name=note", "name=\"a\"")]).into(),
         W::SentNotMade => Row::main(
             "test.sent",
-            sent("expect sent quiet").changed(&[("fn twice(x: number): number = x * 2\n", "send server quiet(name: string)\nfn twice(x: number): number = x * 2\n")]),
+            sent("expect sent quiet").changed(&[("fn twice(x: number): number = x * 2\n", "send quiet(name: string)  needs server\nfn twice(x: number): number = x * 2\n")]),
         )
         .or(&[("    shown(name=\"a\", n=1)\n", "    shown(name=\"a\", n=1)\n    quiet(name=\"b\")\n")])
         .or(&[("expect sent quiet", "expect sent shown")])
@@ -1990,7 +1990,7 @@ fn place(by: Written) -> Case {
                 "card.pr",
                 "use notify from \"notes\"\n\ncomponent Card\n  props\n    title: string\n  action ping\n    notify(text=title)\n  view\n    column\n      text title\n      button id=\"ping\" press=ping\n        text \"Ping\"\n",
             ),
-            ("notes.pr", "send server notify(text: string)\n"),
+            ("notes.pr", "send notify(text: string)  needs server\n"),
             ("main.test.pr", "test \"opening sends nothing\"\n  event started\n  expect not sent notify\n"),
         ])
         .or_in(&[("main.pr", "use Card from \"card\"\n", "use Card from \"card\"\nuse notify from \"notes\"\n")])
@@ -2013,7 +2013,7 @@ fn place(by: Written) -> Case {
         .into(),
         W::CalledNotMade => Row::main(
             "test.called",
-            called("expect called quiet").changed(&[("fn twice(x: number): number = x * 2\n", "send client quiet(kind: string): Lamp\nfn twice(x: number): number = x * 2\n")]),
+            called("expect called quiet").changed(&[("fn twice(x: number): number = x * 2\n", "send quiet(kind: string): Lamp  needs client\nfn twice(x: number): number = x * 2\n")]),
         )
         .or(&[("    shown(name=\"a\", n=1)\n", "    shown(name=\"a\", n=1)\n    send asked = quiet(kind=\"b\")\n")])
         .or(&[("expect called quiet", "expect called remind")])
@@ -2046,7 +2046,7 @@ fn place(by: Written) -> Case {
         W::GivenHeldAfterStart => Row::main(
             "test.not_answered",
             tested(&[
-                ("send client ask(): Lamp\n", "send client ask(): Lamp\nsource server look(name: string): Lamp\n"),
+                ("send ask(): Lamp  needs client\n", "send ask(): Lamp  needs client\nsource look(name: string): Lamp  needs server\n"),
                 ("  derive d = n\n", "  resource glow = look(name=note)\n  derive d = n\n"),
                 ("  event started\n", "  event started\n  given glow.lamp = 2\n"),
             ]),
@@ -2203,8 +2203,8 @@ fn place(by: Written) -> Case {
         W::RouterValueHeld => Row::main("router.value", routed(&[("component App\n", "component App\n  derive all = [nav]\n")]))
             .or(&[("  derive all = [nav]\n", "  derive all = nav\n")])
             .into(),
-        W::RouterValueHost => Row::main("router.value", routed(&[(ROUTER_TABLE, &format!("{ROUTER_TABLE}\nsend server tell(at: Router)\n"))]))
-            .or(&[("send server tell(at: Router)\n", "send server tell(at: string)\n")])
+        W::RouterValueHost => Row::main("router.value", routed(&[(ROUTER_TABLE, &format!("{ROUTER_TABLE}\nsend tell(at: Router)  needs server\n"))]))
+            .or(&[("send tell(at: Router)  needs server\n", "send tell(at: string)  needs server\n")])
             .into(),
         W::RouterCallArguments => Row::main("call.arguments", routed(&[(ROUTER_CLOSE, "  action close\n    nav = back(nav, 1)\n")]))
             .or(&[("    nav = back(nav, 1)\n", "    nav = back(nav)\n")])
@@ -2218,8 +2218,8 @@ fn place(by: Written) -> Case {
         W::EntryValuePersist => Row::main("entry.value", routed(&[("component App\n", "component App\n  state shown: option<Entry> = none  persist\n")]))
             .or(&[("  state shown: option<Entry> = none  persist\n", "  state shown: option<Entry> = none\n")])
             .into(),
-        W::EntryValueHost => Row::main("entry.value", routed(&[(ROUTER_TABLE, &format!("{ROUTER_TABLE}\nsend server tell(at: Entry)\n"))]))
-            .or(&[("send server tell(at: Entry)\n", "send server tell(at: string)\n")])
+        W::EntryValueHost => Row::main("entry.value", routed(&[(ROUTER_TABLE, &format!("{ROUTER_TABLE}\nsend tell(at: Entry)  needs server\n"))]))
+            .or(&[("send tell(at: Entry)  needs server\n", "send tell(at: string)  needs server\n")])
             .into(),
         W::EntryValueSaved => Row::main(
             "entry.value",
@@ -2478,7 +2478,7 @@ fn indented(text: &str) -> String {
 /// `cost`, a derive that is exactly one read of a resource a host answers.
 fn called(step: &str) -> Program {
     sent(step).changed(&[
-        ("fn twice(x: number): number = x * 2\n", "send client remind(kind: string, n: number): Lamp\nfn twice(x: number): number = x * 2\n"),
+        ("fn twice(x: number): number = x * 2\n", "send remind(kind: string, n: number): Lamp  needs client\nfn twice(x: number): number = x * 2\n"),
         ("    shown(name=\"a\", n=1)\n", "    shown(name=\"a\", n=1)\n    send asked = remind(kind=\"a\", n=cost[\"small\"])\n"),
         ("  derive d = n\n", "  derive d = n\n  derive cost = price_of\n"),
     ])
@@ -2488,7 +2488,7 @@ fn called(step: &str) -> Program {
 /// whose test calls it, then takes `step`.
 fn asks_lookup(step: &str) -> Program {
     Program {
-        main: "event client started()\n\nshape Contact\n  id: string\n\nsource server lookup(email: string): Contact\nsend server post_message(text: string)\n\nsend server book_call(email: string)\n  let found = lookup(email=email)\n  post_message(text=found.id)\n\ncomponent App\n  on started\n    book\n  action book\n    book_call(email=\"a\")\n".to_string(),
+        main: "event client started()\n\nshape Contact\n  id: string\n\nsource lookup(email: string): Contact  needs server\nsend post_message(text: string)  needs server\n\nsend book_call(email: string)  needs server\n  let found = lookup(email=email)\n  post_message(text=found.id)\n\ncomponent App\n  on started\n    book\n  action book\n    book_call(email=\"a\")\n".to_string(),
         tests: Some(format!("test \"booking looks the contact up\"\n  call book_call email=\"a\"\n  {step}\n")),
     }
 }
@@ -2497,7 +2497,7 @@ fn asks_lookup(step: &str) -> Program {
 /// `call`.
 fn call_test(call: &str) -> Program {
     Program {
-        main: "event client started()\n\nfn shout(text: string): string = text\nsend server post_message(text: string)\n\nsend server book_call(email: string, note: option<string>)\n  post_message(text=email)\n\ncomponent App\n  on started\n    book\n  action book\n    book_call(email=\"a\", note=none)\n".to_string(),
+        main: "event client started()\n\nfn shout(text: string): string = text\nsend post_message(text: string)  needs server\n\nsend book_call(email: string, note: option<string>)  needs server\n  post_message(text=email)\n\ncomponent App\n  on started\n    book\n  action book\n    book_call(email=\"a\", note=none)\n".to_string(),
         tests: Some(format!("test \"booking tells sales\"\n  {call}\n")),
     }
 }
@@ -2513,7 +2513,7 @@ fn heard_test(step: &str) -> Program {
 
 fn sent(step: &str) -> Program {
     tested(&[("  expect ended\n", &format!("  {step}\n"))]).changed(&[
-        ("fn twice(x: number): number = x * 2\n", "send server shown(name: string, n: number)\nfn twice(x: number): number = x * 2\n"),
+        ("fn twice(x: number): number = x * 2\n", "send shown(name: string, n: number)  needs server\nfn twice(x: number): number = x * 2\n"),
         ("  action begin\n    n = 1\n", "  action begin\n    n = 1\n    shown(name=\"a\", n=1)\n"),
     ])
 }
@@ -3181,7 +3181,7 @@ fn general_rows() -> Vec<(&'static str, Row)> {
         ),
         (
             "host.one_name",
-            Row::new("host.one_name", &[("main.pr", ONE_NAME), ("a.pr", "resource client check: number\nderive first = check\n"), ("b.pr", "resource client check: number\nderive second = check\n")])
+            Row::new("host.one_name", &[("main.pr", ONE_NAME), ("a.pr", "resource check: number  needs client\nderive first = check\n"), ("b.pr", "resource check: number  needs client\nderive second = check\n")])
                 .or_in(&[("b.pr", "resource client check", "resource client verify"), ("b.pr", "= check\n", "= verify\n")]),
         ),
         (

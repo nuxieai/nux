@@ -19,9 +19,9 @@ event client started()
 shape Contact
   id: string
 
-send server create_contact(email: string): Contact
+send create_contact(email: string): Contact  needs server
 
-send server book_call(email: string)
+send book_call(email: string)  needs server
   create_contact(email=email)
 
 component App
@@ -36,9 +36,9 @@ event client started()
 shape Contact
   id: string
 
-send server create_contact(email: string): Contact
+send create_contact(email: string): Contact  needs server
 
-send server book_call(email: string)
+send book_call(email: string)  needs server
   let contact = create_contact(email=email)
 
 component App

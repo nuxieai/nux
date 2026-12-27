@@ -15,7 +15,7 @@ pub const HAPTIC_IN_STEPS: Kind = Kind {
         main!("\
 event client started()
 
-send server notify()
+send notify()  needs server
   haptic \"success\"
 
 component App
@@ -31,7 +31,7 @@ component App
     right: main!("\
 event client started()
 
-send server notify()
+send notify()  needs server
 
 component App
   on started

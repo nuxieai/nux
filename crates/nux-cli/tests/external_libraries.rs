@@ -44,9 +44,9 @@ const ACME_ACCOUNT: &str = "\
 shape Account
   id: string
 
-resource client current_account: Account
-source client lookup_tier(id: string): string
-send client sync_badge(count: number)
+resource current_account: Account  needs client
+source lookup_tier(id: string): string  needs client
+send sync_badge(count: number)  needs client
 ";
 
 const MAIN_USING_ACME: &str = "\
@@ -214,12 +214,12 @@ fn cli_lib_flag_overrides_nux_toml_and_validates_errors() {
     let bad_lib = tmp.path.join("bad_acme");
     fs::create_dir_all(&bad_lib).unwrap();
     fs::write(bad_lib.join("nux.toml"), "[lib]\nname = \"acme\"\nversion = \"1.0.0\"\n").unwrap();
-    fs::write(bad_lib.join("account.pr"), "send server sync_badge(count: number)\n").unwrap();
+    fs::write(bad_lib.join("account.pr"), "send sync_badge(count: number)  needs server\n").unwrap();
     let bad_flag = format!("acme={}", bad_lib.display());
     let (refused_code, refused_out) = call(&["check", exp.to_str().unwrap(), "--lib", &bad_flag]);
     assert_eq!(refused_code, REFUSED);
     assert!(
-        refused_out.contains("library.declaration") && refused_out.contains("send server sync_badge"),
+        refused_out.contains("library.declaration") && refused_out.contains("send sync_badge(count: number)  needs server"),
         "expected refusal with external library source line:\n{refused_out}"
     );
 }

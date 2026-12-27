@@ -1151,9 +1151,10 @@ impl<'a> Checker<'a> {
             .map(|ty| self.show(ty))
             .unwrap_or_else(|| "string".to_owned());
         let message = format!(
-            "`{input_name}` is known only while the Experience runs, and a `{resource}` is asked again each time the Experience opens and each time `{input_name}` changes, so this would make a new picture each time. Make it once, with a send: `{send} {server} make_picture({param}: {param_ty}): Picture`, then `{let_} made = picture(…)` and `made` as its last line. In the root write `{mutation} made: Picture`, and in an action `{send} made = make_picture({param}={input_name})`.",
+            "`{input_name}` is known only while the Experience runs, and a `{resource}` is asked again each time the Experience opens and each time `{input_name}` changes, so this would make a new picture each time. Make it once, with a send: `{send} make_picture({param}: {param_ty}): Picture  {needs} {server}`, then `{let_} made = picture(…)` and `made` as its last line. In the root write `{mutation} made: Picture`, and in an action `{send} made = make_picture({param}={input_name})`.",
             resource = words::RESOURCE,
             send = words::SEND,
+            needs = words::NEEDS,
             server = words::SERVER,
             let_ = words::LET,
             mutation = words::MUTATION,
@@ -1391,8 +1392,9 @@ impl<'a> Checker<'a> {
 
     fn refuse_media_unsupported(&mut self, file: usize, at: Span, written: &str) {
         let message = format!(
-            "`{written}` is not worked out at publish, and every input to `picture(…)` beneath a `{source} {server}` line or in a `{resource}` must be known at publish. Write the value out directly, or move the picture call beneath a `{send} {server}` line.",
+            "`{written}` is not worked out at publish, and every input to `picture(…)` beneath a `{source}` with `{needs} {server}` or in a `{resource}` must be known at publish. Write the value out directly, or move the picture call beneath a `{send}` with `{needs} {server}`.",
             source = words::SOURCE,
+            needs = words::NEEDS,
             server = words::SERVER,
             resource = words::RESOURCE,
             send = words::SEND,

@@ -14,7 +14,7 @@ pub const COMPONENT_READS_ROOT: Kind = Kind {
     rule: "A component's own code reads its props and its own state. What a host answers is read in the root and handed to the component as a prop.",
     fix: "Read it in the root and hand it to the component as a prop.",
     wrong: wrong(main!("\
-resource plan_name: option<string>  needs cloud
+resource plan_name: option<string>  needs server
 
 routes nav
   home \"/\"
@@ -36,7 +36,7 @@ component Home
     plan = match plan_name { case some(known) => known, case none => \"free\" }
 "), "plan_name", 1, Stage::Writing),
     right: main!("\
-resource plan_name: option<string>  needs cloud
+resource plan_name: option<string>  needs server
 
 routes nav
   home \"/\"

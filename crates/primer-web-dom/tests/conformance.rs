@@ -821,7 +821,7 @@ component Home
 fn reactive_shader_media_texture_emits_dynamic_input_and_manifests_choices() {
     let media_pr = r#"use picture, Picture from "nuxie/media"
 
-source server mood_sky(mood: enum<"day", "night">): Picture
+source mood_sky(mood: enum<"day", "night">): Picture  needs server
   let sky = picture(model="xai/grok-imagine-image-2.0", prompt=`${mood == "day" ? "day" : "night"}`)
   sky
 "#;
@@ -895,11 +895,11 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
 fn reactive_shader_video_and_shared_input_name_collect_all_manifest_assets() {
     let media_pr = r#"use picture, Picture, video, Video from "nuxie/media"
 
-source server mood_sky(mood: enum<"day", "night">): Picture
+source mood_sky(mood: enum<"day", "night">): Picture  needs server
   let sky = picture(model="xai/grok-imagine-image-2.0", prompt=`${mood == "day" ? "day" : "night"}`)
   sky
 
-source server mood_reel(mood: enum<"day", "night">): Video
+source mood_reel(mood: enum<"day", "night">): Video  needs server
   let clip = video(model="xai/grok-imagine-video", prompt=`${mood == "day" ? "day" : "night"}`)
   clip
 "#;
@@ -2148,7 +2148,7 @@ shape UserInfo
   name: string
   age: number
 
-resource client profile: UserInfo
+resource profile: UserInfo  needs client
 
 event client launched(tier: enum<"free", "pro">, user: UserInfo, tags: string[], coupon: option<string>)
 
@@ -2323,8 +2323,8 @@ fn excludes_router_navigate_and_server_resources_and_rejects_reactive_font_faces
     let main_pr = r#"
 use navigate from "nux/app"
 
-resource client client_name: string
-resource server server_secret: string
+resource client_name: string  needs client
+resource server_secret: string  needs server
 
 event client opened()
 

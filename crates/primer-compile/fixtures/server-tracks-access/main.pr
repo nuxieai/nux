@@ -6,7 +6,7 @@ goal "$purchase_completed" within 14d
 event server go(forge: boolean)
 event server measured(a: number, b: number, c: number, d: number)
 
-send server push(text: string)
+send push(text: string)  needs server
 
 shape Started
   plan: string

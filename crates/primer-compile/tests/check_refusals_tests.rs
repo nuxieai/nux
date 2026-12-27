@@ -167,7 +167,7 @@ fn the_versions_handed_to_a_source_say_the_read_to_write() {
         "`assigned` takes the experiment's name, with optional `split=` and `holdout=`. Say the versions where the answer is read, `resource headline: enum<\"calm\", \"sleep\"> = assigned(\"headline\")`, or `option<enum<\"calm\", \"sleep\">>` with `holdout=`."
     );
     // A source of the program's own, handed a shape it does not take.
-    let own = "shape Found\n  id: string\n\nsource server lookup(key: string)\n\ncomponent App\n  derive hit = lookup(\"a\", Found)\n";
+    let own = "shape Found\n  id: string\n\nsource lookup(key: string)  needs server\n\ncomponent App\n  derive hit = lookup(\"a\", Found)\n";
     refused(own, "call.arguments", "lookup(\"a\", Found");
     let [refusal] = refusals_of(&[("main.pr", own)]).try_into().unwrap_or_else(|found: Vec<Refusal>| panic!("{found:#?}"));
     assert_eq!(refusal.message, "`lookup` takes `key` alone. Say the shape where the answer is read: `resource found: Found = lookup(\"a\")`.");
@@ -280,7 +280,7 @@ fn four_devices_compile_and_a_fifth_is_refused() {
 /// is refused as every step that plays a person is.
 #[test]
 fn on_in_a_test_of_a_sends_steps_is_refused() {
-    let main = "event client started()\n\nsend server post_message(text: string)\n\nsend server book_call(email: string)\n  post_message(text=email)\n\ncomponent App\n  on started\n    book\n  action book\n    book_call(email=\"ana@example.com\")\n";
+    let main = "event client started()\n\nsend post_message(text: string)  needs server\n\nsend book_call(email: string)  needs server\n  post_message(text=email)\n\ncomponent App\n  on started\n    book\n  action book\n    book_call(email=\"ana@example.com\")\n";
     let tests = "test \"booking tells sales\"\n  call book_call email=\"ana@example.com\"\n  on ipad\n  expect sent post_message text=\"ana@example.com\"\n";
     refused_test(&Tested::new(main, tests), "test.place", "on ipad");
 }
@@ -361,8 +361,8 @@ event client started()
 shape Lamp
   lamp: number
   label: string
-source client variant_of(name: string)
-source client look(name: string): Lamp
+source variant_of(name: string)  needs client
+source look(name: string): Lamp  needs client
 
 component App
   resource headline: enum<\"calm\", \"sleep\"> = variant_of(name=\"headline\")
@@ -426,8 +426,8 @@ shape Price
 shape Customer
   plan: option<string>
 
-resource client prices: map(enum<\"annual\", \"monthly\">, Price)
-resource client deal: Price
+resource prices: map(enum<\"annual\", \"monthly\">, Price)  needs client
+resource deal: Price  needs client
 
 component App
   resource who: Customer = customer()
@@ -541,7 +541,7 @@ fn with_state(step: &str) -> Tested {
     let main = WITH_TEST
         .replace(
             "use product, purchase from \"nux/store\"\n",
-            "use product, purchase from \"nux/store\"\n\nshape Price\n  amount: number\n  label: string\n\nresource client prices: map(enum<\"annual\", \"monthly\">, number)\n",
+            "use product, purchase from \"nux/store\"\n\nshape Price\n  amount: number\n  label: string\n\nresource prices: map(enum<\"annual\", \"monthly\">, number)  needs client\n",
         )
         .replace(
             "  state plan: enum<\"annual\", \"monthly\"> = \"annual\"\n",
@@ -635,13 +635,13 @@ routes nav
 
 event client started()
 
-send server shown(name: string, count: number, size: enum<\"small\", \"large\">, note: option<string>)
+send shown(name: string, count: number, size: enum<\"small\", \"large\">, note: option<string>)  needs server
 fn twice(x: number): number = x * 2
 shape Pong
   ok: boolean
 shape Opened
   place: string
-send client ping(): Pong
+send ping(): Pong  needs client
 
 component App
   state seen = false
@@ -763,11 +763,11 @@ shape Done
 shape Code
   code: string
   label: string
-send client redeem(code: string, count: number): Done
-send client ping(): Done
-send server shown(name: string)
+send redeem(code: string, count: number): Done  needs client
+send ping(): Done  needs client
+send shown(name: string)  needs server
 fn twice(x: number): number = x * 2
-resource client codes: map(enum<\"annual\", \"monthly\">, Code)
+resource codes: map(enum<\"annual\", \"monthly\">, Code)  needs client
 
 component App
   resource yearly = product(ios=\"a.yearly\")
@@ -892,14 +892,14 @@ fn expect_called_refusals() {
 #[test]
 fn enum_type_and_test_answers_refused() {
     let main = "use seat from \"seats\"\n\nevent client started()\n\ncomponent App\n  resource chosen = seat(\"window\")\n  on started\n    leave\n  action leave\n    exit\n";
-    let typed = "source client seat(kind: enum): string\n";
+    let typed = "source seat(kind: enum): string  needs client\n";
     let found = refusals_of(&[("main.pr", main), ("seats.pr", typed)]);
     let (line, column) = place(typed, "enum)", 0);
     let refusal = found.iter().find(|refusal| refusal.id == "enum.member_unquoted").unwrap_or_else(|| panic!("{found:#?}"));
     assert_eq!((refusal.file.as_str(), refusal.at.start.line, refusal.at.start.column), ("seats", line, column), "{found:#?}");
     assert_eq!(refusal.written, None, "{found:#?}");
     let main = "use seats from \"seats\"\n\nevent client started()\n\ncomponent App\n  derive chosen = seats[\"window\"]\n  on started\n    leave\n  action leave\n    exit\n";
-    let answered = "resource client seats: map(enum<\"window\", \"aisle\">, string)\n  test answers code = \"w1\"\n";
+    let answered = "resource seats: map(enum<\"window\", \"aisle\">, string)  needs client\n  test answers code = \"w1\"\n";
     refused_at(&[("main.pr", main), ("seats.pr", answered)], "syntax.bad_indent", "seats", "test answers", 0);
 }
 

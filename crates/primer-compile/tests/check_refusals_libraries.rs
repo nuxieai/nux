@@ -22,7 +22,7 @@ use support::refusals::*;
 #[test]
 fn a_read_says_its_type_once_where_its_source_does_not() {
     let tops = "shape Product\n  id: string\n\nshape Plan\n  name: string\n\n\
-                source server assigned(name: string)\n\nsource server product(ios: string): Product\n\n";
+                source assigned(name: string)  needs server\n\nsource product(ios: string): Product  needs server\n\n";
     let missing = format!("{tops}component App\n  resource headline = assigned(name=\"headline\")\n");
     refused(&missing, "resource.shape_missing", "headline =");
     let message = &refusals_of(&[("main.pr", &missing)])[0].message;
@@ -48,7 +48,7 @@ fn a_read_says_its_type_once_where_its_source_does_not() {
 
     // In steps, the same two, said of the `let`.
     let steps = |line: &str| {
-        format!("{tops}send server pick(): Product\n  {line}\n  annual\n\ncomponent App\n  mutation picked: Product\n  action choose\n    send picked = pick()\n")
+        format!("{tops}send pick(): Product  needs server\n  {line}\n  annual\n\ncomponent App\n  mutation picked: Product\n  action choose\n    send picked = pick()\n")
     };
     let missing = steps("let annual = assigned(name=\"annual\")");
     refused(&missing, "resource.shape_missing", "annual =");
@@ -72,7 +72,7 @@ fn a_read_says_its_type_once_where_its_source_does_not() {
 fn an_answer_by_fields_needs_one_stated_shape() {
     let program = |reads: &str, step: &str| {
         let main = format!(
-            "routes nav\n  home \"/\"\n\nevent client started()\n\nshape Customer\n  plan: string\n\nsource server variant_of(name: string)\n\n\
+            "routes nav\n  home \"/\"\n\nevent client started()\n\nshape Customer\n  plan: string\n\nsource variant_of(name: string)  needs server\n\n\
              component App\n{reads}  on started\n    open\n  action open\n    nav = push(nav, path(\"home\"))\n  action leave\n    exit\n  \
              view\n    for e in stack(nav) key=e.id\n      Home(close=leave)\n\n\
              component Home\n  props\n    close: action\n  view\n    column\n      button id=\"close\" press=close\n        text \"Close\"\n"
@@ -119,7 +119,7 @@ fn an_answer_by_fields_needs_one_stated_shape() {
 /// A type written after a `let`'s name in steps holds its value to it.
 #[test]
 fn a_let_in_steps_holds_its_value_to_the_type_written() {
-    let steps = |line: &str| format!("send server post_message(text: string)\n\nsend server tally()\n  {line}\n  post_message(text=\"told\")\n\ncomponent App\n  action leave\n    exit\n");
+    let steps = |line: &str| format!("send post_message(text: string)  needs server\n\nsend tally()  needs server\n  {line}\n  post_message(text=\"told\")\n\ncomponent App\n  action leave\n    exit\n");
     clean(&[("main.pr", &steps("let n: option<number> = some(1)"))]);
     refused(&steps("let n: number = \"one\""), "type.mismatch", "\"one\"");
 }
@@ -162,8 +162,8 @@ component Home
         );
         Tested::new(main, "test \"it opens\"\n  event started\n  variant_of answers \"sleep\" unexpected=missing_name\n")
     };
-    let stated = program("source server variant_of(name: string)", "resource headline: enum<\"calm\", \"sleep\"> = variant_of(name=\"headline\")");
-    let declared = program("source server variant_of(name: string): enum<\"calm\", \"sleep\">", "resource headline = variant_of(name=\"headline\")");
+    let stated = program("source variant_of(name: string)  needs server", "resource headline: enum<\"calm\", \"sleep\"> = variant_of(name=\"headline\")");
+    let declared = program("source variant_of(name: string): enum<\"calm\", \"sleep\">  needs server", "resource headline = variant_of(name=\"headline\")");
     for both in [stated, declared] {
         refused_test(&both, "test.answer_fields", "unexpected=");
         let refusals = refusals_of(&both.files());
@@ -431,7 +431,7 @@ fn a_parameter_with_no_type_is_refused_where_no_call_states_it() {
     refused(&BASE.replace("  action leave\n", "  action pick(n)\n    exit\n  action leave\n"), "parameter.type_missing", "n)");
     refused("event client went(at)\ncomponent App\n", "parameter.type_missing", "at)");
     refused(
-        "send server post_message(text: string)\nsend server book(email)\n  post_message(text=\"x\")\ncomponent App\n",
+        "send post_message(text: string)  needs server\nsend book(email)  needs server\n  post_message(text=\"x\")\ncomponent App\n",
         "parameter.type_missing",
         "email)",
     );
@@ -509,7 +509,7 @@ fn a_bare_value_within_a_stated_parameter_is_unquoted() {
     let program = |members: &str| {
         STATED
             .replace("shape Key\n", "shape Chosen\n  tier: enum<\"basic\", \"plus\">\nshape Key\n")
-            .replace("send server log(name: string, props?)\n", "send server log(name: string, props?)\nsend server remember(props?): Found\n")
+            .replace("send log(name: string, props?)  needs server\n", "send log(name: string, props?)  needs server\nsend remember(props?): Found  needs server\n")
             .replace("component App\n", &format!("component App\n  mutation got: Found\n{members}"))
             .replace("{line}", "log(\"chosen\", props=Chosen(tier=\"plus\"))\n    send got = remember(props=Chosen(tier=\"basic\"))")
     };
@@ -752,7 +752,7 @@ fn a_let_that_reads_response_is_judged_as_a_resource_is() {
     let steps = |line: &str| {
         format!(
             "use submit, response from \"nuxie/responses\"\n\nshape Intake\n  email: string\n\nshape Feedback\n  reason: string\n\n\
-             send server greet(): Intake\n  {line}\n  Intake(email=\"maya@example.com\")\n\n\
+             send greet(): Intake  needs server\n  {line}\n  Intake(email=\"maya@example.com\")\n\n\
              component App\n  state answers: Intake = Intake(email=\"maya@example.com\")\n  mutation greeted: Intake\n\n  action choose\n    submit(answers)\n    send greeted = greet()\n"
         )
     };
@@ -813,7 +813,7 @@ shape Profile
   address: Address
   maybe_address: option<Address>
 
-resource server scores: map(enum<\"a\", \"b\">, number)
+resource scores: map(enum<\"a\", \"b\">, number)  needs server
 
 component App
   on app_opened
@@ -853,7 +853,7 @@ shape Profile
   wait: duration
   nested: Nested
 
-send server save_it()
+send save_it()  needs server
   update_customer(Profile(goals=[\"calm\"], wait=10m, nested=Nested(tags=[\"sleep\"])))
 
 component App
@@ -1029,7 +1029,7 @@ fn unset_customer_takes_a_list_of_property_names() {
 use app_opened from \"nux/app\"
 use unset_customer from \"nuxie/person\"
 
-send server clear_it()
+send clear_it()  needs server
   unset_customer([\"goal\", \"minutes\"])
 
 component App
@@ -1228,7 +1228,7 @@ use assigned from \"nuxie/experiments\"
 shape Done
   ok: boolean
 
-send server run(): Done
+send run(): Done  needs server
   let h: enum<\"calm\", \"sleep\"> = assigned(\"headline\", split=\"bad\", holdout=999)
   Done(ok=true)
 
@@ -1471,7 +1471,7 @@ component Launch
 
     // `change(once(...))` on `task` in a recording (even reading an outside resource) -> once.inside
     let task_once = rec_with(
-        "resource client active: boolean\n",
+        "resource active: boolean  needs client\n",
         "  state seen = false\n  task kick  when active\n    change(once(mark))\n  action mark\n    seen = true\n",
     );
     refused(&task_once, "once.inside", "once");

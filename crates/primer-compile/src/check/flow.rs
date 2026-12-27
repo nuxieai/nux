@@ -167,13 +167,13 @@ pub(super) struct ActionWork {
     /// In steps beneath a send, each `let` that waits for a call's answer
     /// ([`Checker::server_step`]).
     pub awaited: Vec<out::Awaited>,
-    /// Inferred built-in core capabilities (`ui`, `device`, `cloud`, `host_ui`,
+    /// Inferred built-in core capabilities (`ui`, `client`, `server`, `host_ui`,
     /// `draft`) required by this action directly or transitively.
     pub core_needs: crate::capabilities::CoreNeeds,
     /// Whether this action (or any action it calls / binds) explicitly declared
-    /// `needs cloud` on an `action` header (distinct from server/cloud externs
+    /// `needs server` on an `action` header (distinct from server externs
     /// which standalone mode already refuses at their own declarations).
-    pub declared_cloud: bool,
+    pub declared_server: bool,
     /// Inferred static domain capabilities required by this action directly or
     /// transitively (checked when an explicit `needs` clause is written).
     pub domain_needs: std::collections::BTreeSet<String>,
@@ -196,7 +196,7 @@ impl ActionWork {
             handing: Handing::default(),
             awaited: Vec::new(),
             core_needs: crate::capabilities::CoreNeeds::default(),
-            declared_cloud: false,
+            declared_server: false,
             domain_needs: std::collections::BTreeSet::new(),
         }
     }
@@ -295,7 +295,7 @@ impl<'a> Checker<'a> {
             // there: the server is never told it.
             if self.steps_phone_read(component, &work.steps, &mut phone).is_some() {
                 work.client = true;
-                work.core_needs.device = true;
+                work.core_needs.client = true;
             }
             // Collect core and domain capabilities required by any `resource`
             // or asked `source` reads in this action's expressions (directly
@@ -307,7 +307,7 @@ impl<'a> Checker<'a> {
             for cap in self.meter.each(expr_domain) {
                 work.domain_needs.insert(cap);
             }
-            if work.core_needs.cloud {
+            if work.core_needs.server {
                 work.reaches_server = true;
             }
             // A root action holding a `push`, a `replace`, a `go` or an `open`
@@ -339,7 +339,7 @@ impl<'a> Checker<'a> {
             let (mut client, mut server) = (work.client, work.server);
             let mut reaches_server = work.reaches_server;
             let mut core_needs = work.core_needs;
-            let mut declared_cloud = work.declared_cloud;
+            let mut declared_server = work.declared_server;
             let mut domain_needs = work.domain_needs.clone();
             // A line that runs an action is written as its lines.
             for line in self.meter.each(&work.lines) {
@@ -350,7 +350,7 @@ impl<'a> Checker<'a> {
                         Home::Either => {}
                     }
                     reaches_server |= callee.reaches_server;
-                    declared_cloud |= callee.declared_cloud;
+                    declared_server |= callee.declared_server;
                     core_needs.merge(callee.core_needs);
                     for cap in self.meter.each(&callee.domain_needs) {
                         domain_needs.insert(cap.clone());
@@ -366,7 +366,7 @@ impl<'a> Checker<'a> {
                         client = true;
                     }
                     reaches_server |= callee.reaches_server;
-                    declared_cloud |= callee.declared_cloud;
+                    declared_server |= callee.declared_server;
                     core_needs.merge(callee.core_needs);
                     if callee.handing.presents() {
                         core_needs.ui = true;
@@ -429,10 +429,10 @@ impl<'a> Checker<'a> {
                             if declared_core.needs_client() {
                                 client = true;
                             }
-                            if declared_core.cloud {
+                            if declared_core.server {
                                 server = true;
                                 reaches_server = true;
-                                declared_cloud = true;
+                                declared_server = true;
                             }
                         }
                     }
@@ -465,9 +465,9 @@ impl<'a> Checker<'a> {
                 work.in_place = in_place;
                 work.handing = handing;
                 work.home = home;
-                work.reaches_server = reaches_server || core_needs.cloud;
+                work.reaches_server = reaches_server || core_needs.server;
                 work.core_needs = core_needs;
-                work.declared_cloud = declared_cloud;
+                work.declared_server = declared_server;
                 work.domain_needs = domain_needs;
             }
         }
@@ -1431,8 +1431,8 @@ impl<'a> Checker<'a> {
             self.resolve_call_domain_needs(needs, &info.signature.parameters, &bound.arguments, &mut work.domain_needs);
         } else {
             match place {
-                Side::Client | Side::Web => work.core_needs.device = true,
-                Side::Server => work.core_needs.cloud = true,
+                Side::Client | Side::Web => work.core_needs.client = true,
+                Side::Server => work.core_needs.server = true,
             }
         }
         let mutation_index = target?;
@@ -1469,7 +1469,7 @@ impl<'a> Checker<'a> {
             _ => Verdict::Role(Role {
                 kind: ids::NAME_WRONG_ROLE,
                 does: ", and what is sent into a mutation is a send with an answer type".to_string(),
-                fix: Remedy::written(Written::SendNotAnswered, format!("Send into `{mutation}` with a send declared `{} client|server {name}(…): Answer` in reach.", words::SEND)),
+                fix: Remedy::written(Written::SendNotAnswered, format!("Send into `{mutation}` with a send declared `{} {name}(…): Answer  {} {}` (or `{} {}`) in reach.", words::SEND, words::NEEDS, words::CLIENT, words::NEEDS, words::SERVER)),
             }),
         }
     }
@@ -1776,8 +1776,8 @@ impl<'a> Checker<'a> {
                         self.resolve_call_domain_needs(needs, &info.signature.parameters, &bound.arguments, &mut work.domain_needs);
                     } else {
                         match info.place {
-                            Side::Client | Side::Web => work.core_needs.device = true,
-                            Side::Server => work.core_needs.cloud = true,
+                            Side::Client | Side::Web => work.core_needs.client = true,
+                            Side::Server => work.core_needs.server = true,
                         }
                     }
                 } else {
@@ -1857,7 +1857,7 @@ impl<'a> Checker<'a> {
                 fix: ids::SEND_NO_MUTATION.remedy(),
             }),
             Found::Item(Item::Send(send)) if in_steps && self.sends.get(send).is_some_and(|info| info.place == Side::Client) => {
-                Verdict::Refused(steps_reach_said(named, &format!("`{name}`, a `{} {}` the phone makes,", words::SEND, words::CLIENT)))
+                Verdict::Refused(steps_reach_said(named, &format!("`{name}`, a `{}` with `{} {}`,", words::SEND, words::NEEDS, words::CLIENT)))
             }
             Found::Item(Item::Send(_)) if !root && !in_steps => Verdict::Refused(outside_root_said(named, name)),
             Found::Item(Item::Send(_)) => Verdict::Takes,
@@ -2828,12 +2828,12 @@ impl<'a> Checker<'a> {
                 None
             };
             if let Some(needs) = &declared_needs
-                && needs.has_core(crate::capabilities::CoreCapability::Cloud)
+                && needs.has_core(crate::capabilities::CoreCapability::Server)
             {
                 self.needs_server = true;
                 if self.standalone {
                     let message = format!(
-                        "`{} {name}  needs cloud` requires a remote server, which is not available in standalone mode",
+                        "`{} {name}  needs server` requires a remote server, which is not available in standalone mode",
                         words::ON
                     );
                     self.refuse(
@@ -2898,7 +2898,7 @@ impl<'a> Checker<'a> {
                 && hearing.within.is_none()
                 && let Some(needs) = &declared_needs
                 && (needs.has_core(crate::capabilities::CoreCapability::Ui)
-                    || needs.has_core(crate::capabilities::CoreCapability::Device))
+                    || needs.has_core(crate::capabilities::CoreCapability::Client))
             {
                 let message = format!(
                     "`{} {name}  needs ui` on an `{} {}` requires a finite `{} <duration>` (up to 90d), such as `{} {name}  needs ui  {} 3d`",
@@ -3114,12 +3114,12 @@ impl<'a> Checker<'a> {
             let decl_needs_ui = declared_needs
                 .as_ref()
                 .is_some_and(|n| n.has_core(crate::capabilities::CoreCapability::Ui));
-            let decl_needs_device = declared_needs
+            let decl_needs_client = declared_needs
                 .as_ref()
-                .is_some_and(|n| n.has_core(crate::capabilities::CoreCapability::Device));
-            let decl_needs_cloud = declared_needs
+                .is_some_and(|n| n.has_core(crate::capabilities::CoreCapability::Client));
+            let decl_needs_server = declared_needs
                 .as_ref()
-                .is_some_and(|n| n.has_core(crate::capabilities::CoreCapability::Cloud));
+                .is_some_and(|n| n.has_core(crate::capabilities::CoreCapability::Server));
             let raw_when = match &task.when {
                 Some(expr) => self.condition(&mut cx, expr, Condition::When),
                 None => out::Expr {
@@ -3169,7 +3169,7 @@ impl<'a> Checker<'a> {
             let only_here = decl_needs_ui || self.only_while_here(&when);
             let (waits, open) = self.waiting_condition(component, &when, &mut walks);
             let key = task.key.as_ref().map(|key| self.task_key(&mut cx, key));
-            if cx.server || decl_needs_cloud {
+            if cx.server || decl_needs_server {
                 self.needs_server = true;
             }
             let phone = match self.reads_phone_fact(component, &when, &mut walk) {
@@ -3184,11 +3184,11 @@ impl<'a> Checker<'a> {
                 syn::Runs::Every(length) => Schedule::Every(length),
                 syn::Runs::Change => Schedule::Change,
             };
-            let task_phone_flag = phone.is_some() || decl_needs_device;
+            let task_phone_flag = phone.is_some() || decl_needs_client;
             let within = if let Some(dur) = written.within {
                 if matches!(schedule, Schedule::Change) {
                     let message = format!(
-                        "`{}` cannot be used on `change(...)`: a `change` task already waits for `ui`/`device` automatically",
+                        "`{}` cannot be used on `change(...)`: a `change` task already waits for `ui`/`client` automatically",
                         words::WITHIN
                     );
                     self.refuse(file, dur.span, ids::TASK_LENGTH, message, ids::TASK_LENGTH.remedy());
@@ -3203,7 +3203,7 @@ impl<'a> Checker<'a> {
                     None
                 } else if task_phone_flag {
                     let message = format!(
-                        "a task that reads device state or declares `needs device` arms only on-device and cannot use `{} {}`: use `needs ui, device` for an on-device timer, or mirror the value into `state` via `change(...)` and use `{}` on a second task",
+                        "a task that reads client state or declares `needs client` arms only on the client and cannot use `{} {}`: use `needs ui, client` for a client-side timer, or mirror the value into `state` via `change(...)` and use `{}` on a second task",
                         words::WITHIN,
                         dur.written(),
                         words::WITHIN
@@ -3247,13 +3247,13 @@ impl<'a> Checker<'a> {
                 None
             };
             if let (Some((read, in_when)), false) = (phone, matches!(schedule, Schedule::Change))
-                && !decl_needs_device
+                && !decl_needs_client
                 && !decl_needs_ui
                 && written.within.is_none()
             {
                 let name = self.phone_fact_name(read.fact);
                 let message = format!(
-                    "this task's {} reads `{name}`, which only the person's device knows; add `needs device` (or `needs ui, device`) on the task to arm this timer on-device",
+                    "this task's {} reads `{name}`, which only the client knows; add `needs client` (or `needs ui, client`) on the task to arm this timer on the client",
                     if in_when { "`when`" } else { "key" }
                 );
                 let mut found = Raised::new(file, written.span, ids::TASK_DEVICE_TIMER, message, ids::TASK_DEVICE_TIMER.remedy());
@@ -3297,7 +3297,7 @@ impl<'a> Checker<'a> {
                 need_core.ui = true;
             }
             if task_phone_flag {
-                need_core.device = true;
+                need_core.client = true;
             }
             let mut need_domain = BTreeSet::new();
             if let Some(declared) = &declared_needs {
@@ -3335,7 +3335,7 @@ impl<'a> Checker<'a> {
                 open,
                 within,
                 otherwise,
-                needs_cloud: decl_needs_cloud,
+                needs_server: decl_needs_server,
                 needs,
             });
             phones.push(phone);
@@ -4235,8 +4235,8 @@ impl<'a> Checker<'a> {
                                 );
                             } else {
                                 match ext.place {
-                                    Side::Client | Side::Web => core.device = true,
-                                    Side::Server => core.cloud = true,
+                                    Side::Client | Side::Web => core.client = true,
+                                    Side::Server => core.server = true,
                                 }
                             }
                         }
@@ -4267,8 +4267,8 @@ impl<'a> Checker<'a> {
                             }
                         } else {
                             match res_info.side {
-                                Side::Client | Side::Web => core.device = true,
-                                Side::Server => core.cloud = true,
+                                Side::Client | Side::Web => core.client = true,
+                                Side::Server => core.server = true,
                             }
                         }
                     }
@@ -4333,7 +4333,7 @@ impl<'a> Checker<'a> {
         let file = info.file;
         let meter = self.meter;
         let homes: Vec<Home> = meter.each(info.actions.iter()).map(|work| work.home).collect();
-        let cloud_actions: Vec<bool> = meter.each(info.actions.iter()).map(|work| work.declared_cloud).collect();
+        let server_actions: Vec<bool> = meter.each(info.actions.iter()).map(|work| work.declared_server).collect();
         let lines: Vec<Vec<usize>> = meter.each(info.actions.iter()).map(|work| work.lines.clone()).collect();
         let binds: Vec<Vec<BindAt>> = meter.each(info.actions.iter()).map(|work| work.binds.clone()).collect();
         let reaches: Vec<bool> = meter.each(info.actions.iter()).map(|work| work.reaches_server).collect();
@@ -4342,12 +4342,12 @@ impl<'a> Checker<'a> {
         let mut within_non_client = Vec::new();
         let mut task_else_needs_client = Vec::new();
         let mut standalone_away = Vec::new();
-        let mut standalone_cloud_hearings = Vec::new();
+        let mut standalone_server_hearings = Vec::new();
         for task in self.meter.each(info.tasks.iter()) {
             let away_only = self.only_while_away(&task.when);
             let action_needs_client = homes.get(task.action) == Some(&Home::Client);
-            let action_needs_cloud = cloud_actions.get(task.action).copied().unwrap_or(false)
-                || task.otherwise.is_some_and(|a| cloud_actions.get(a).copied().unwrap_or(false));
+            let action_needs_server = server_actions.get(task.action).copied().unwrap_or(false)
+                || task.otherwise.is_some_and(|a| server_actions.get(a).copied().unwrap_or(false));
             let written_within = self
                 .meter
                 .each(info.task_syntax.iter())
@@ -4355,7 +4355,7 @@ impl<'a> Checker<'a> {
                 .and_then(|syn_task| syn_task.schedule.as_ref())
                 .is_some_and(|schedule| schedule.within.is_some());
             if self.standalone
-                && (away_only || task.needs_cloud || action_needs_cloud || task.starts == Some(Side::Server))
+                && (away_only || task.needs_server || action_needs_server || task.starts == Some(Side::Server))
             {
                 standalone_away.push((task.when.span, task.name.text.clone()));
             }
@@ -4395,8 +4395,8 @@ impl<'a> Checker<'a> {
         let mut event_within_non_client = Vec::new();
         let mut event_else_needs_client = Vec::new();
         for (hearing, _, written) in self.meter.each(&info.hearings) {
-            if self.standalone && cloud_actions.get(hearing.action).copied().unwrap_or(false) {
-                standalone_cloud_hearings.push((*written, hearing.event.text.clone(), hearing.action));
+            if self.standalone && server_actions.get(hearing.action).copied().unwrap_or(false) {
+                standalone_server_hearings.push((*written, hearing.event.text.clone(), hearing.action));
             }
             if hearing.side != Side::Server {
                 continue;
@@ -4481,7 +4481,7 @@ impl<'a> Checker<'a> {
             }
             let actions = self.components.get(root).map(|info| info.action_syntax.as_slice()).unwrap_or_default();
             let message = format!(
-                "`{event}` is an `{} {}`, which can arrive while she is away, and what `{} {event}` runs needs `ui` or `device` without a `{} <duration>` window",
+                "`{event}` is an `{} {}`, which can arrive while she is away, and what `{} {event}` runs needs `ui` or `client` without a `{} <duration>` window",
                 words::EVENT,
                 words::SERVER,
                 words::ON,
@@ -4489,7 +4489,7 @@ impl<'a> Checker<'a> {
             );
             let mut found = Raised::new(file, at, ids::EVENT_AWAY, message, ids::EVENT_AWAY.remedy());
             if let Some(name) = actions.get(action).map(|action| &action.name) {
-                found.also.push(Seen { file, at: name.span, note: format!("`{}` needs `ui` or `device`", name.text) });
+                found.also.push(Seen { file, at: name.span, note: format!("`{}` needs `ui` or `client`", name.text) });
             }
             self.raise(found);
         }
@@ -4498,23 +4498,23 @@ impl<'a> Checker<'a> {
             let actions = self.components.get(root).map(|info| info.action_syntax.as_slice()).unwrap_or_default();
             let act_name = actions.get(action).map_or("this action", |a| a.name.text.as_str());
             let message = format!(
-                "`{}` on `{} {event}` is only for actions that need `ui` or `device` (`{act_name}` can already run on the server while away): add `needs ui` on `action {act_name}` to hold delivery, or remove `{}`",
+                "`{}` on `{} {event}` is only for actions that need `ui` or `client` (`{act_name}` can already run on the server while away): add `needs ui` on `action {act_name}` to hold delivery, or remove `{}`",
                 words::WITHIN,
                 words::ON,
                 words::WITHIN
             );
             let mut found = Raised::new(file, at, ids::EVENT_AWAY, message, ids::EVENT_AWAY.remedy());
             if let Some(name) = actions.get(action).map(|action| &action.name) {
-                found.also.push(Seen { file, at: name.span, note: format!("`{}` does not need `ui` or `device`", name.text) });
+                found.also.push(Seen { file, at: name.span, note: format!("`{}` does not need `ui` or `client`", name.text) });
             }
             self.raise(found);
         }
         // unmetered: at most one for each `on` line
-        for (at, event, action) in standalone_cloud_hearings {
+        for (at, event, action) in standalone_server_hearings {
             let actions = self.components.get(root).map(|info| info.action_syntax.as_slice()).unwrap_or_default();
             let act_name = actions.get(action).map_or("this action", |a| a.name.text.as_str());
             let message = format!(
-                "`{} {event}` runs `{act_name}`, which requires `cloud` and is not available in standalone mode",
+                "`{} {event}` runs `{act_name}`, which requires `server` and is not available in standalone mode",
                 words::ON
             );
             self.refuse(file, at, ids::STANDALONE_SERVER_DECLARATION, message, ids::STANDALONE_SERVER_DECLARATION.remedy());
@@ -4523,41 +4523,41 @@ impl<'a> Checker<'a> {
         for (at, event, action) in event_else_needs_client {
             let actions = self.components.get(root).map(|info| info.action_syntax.as_slice()).unwrap_or_default();
             let message = format!(
-                "the `{}` fallback for `{} {event}` runs on the server when `{}` expires while she is away, so it cannot need `ui` or `device`",
+                "the `{}` fallback for `{} {event}` runs on the server when `{}` expires while she is away, so it cannot need `ui` or `client`",
                 words::ELSE,
                 words::ON,
                 words::WITHIN
             );
             let mut found = Raised::new(file, at, ids::EVENT_AWAY, message, ids::EVENT_AWAY.remedy());
             if let Some(name) = actions.get(action).map(|action| &action.name) {
-                found.also.push(Seen { file, at: name.span, note: format!("`{}` needs `ui` or `device`", name.text) });
+                found.also.push(Seen { file, at: name.span, note: format!("`{}` needs `ui` or `client`", name.text) });
             }
             self.raise(found);
         }
         // unmetered: at most one for each task, charged as the tasks were read
         for (at, action) in timed_ui_ambiguous {
             let actions = self.components.get(root).map(|info| info.action_syntax.as_slice()).unwrap_or_default();
-            let message = "this timed task runs an action that needs `ui` or `device`: add `needs ui` on the task (foreground timer) or `within <duration>` on its schedule (wall-clock timer with owed delivery)".to_string();
+            let message = "this timed task runs an action that needs `ui` or `client`: add `needs ui` on the task (foreground timer) or `within <duration>` on its schedule (wall-clock timer with owed delivery)".to_string();
             let mut found = Raised::new(file, at, ids::TASK_HERE, message, ids::TASK_HERE.remedy());
             if let Some(name) = actions.get(action).map(|action| &action.name) {
-                found.also.push(Seen { file, at: name.span, note: format!("`{}` needs `ui` or `device`", name.text) });
+                found.also.push(Seen { file, at: name.span, note: format!("`{}` needs `ui` or `client`", name.text) });
             }
             self.raise(found);
         }
         // unmetered: at most one for each task
         for (at, action) in change_contradicts_away {
             let actions = self.components.get(root).map(|info| info.action_syntax.as_slice()).unwrap_or_default();
-            let message = "this task's `when` requires `not app.open`, so its action cannot need `ui` or `device`".to_string();
+            let message = "this task's `when` requires `not app.open`, so its action cannot need `ui` or `client`".to_string();
             let mut found = Raised::new(file, at, ids::TASK_HERE, message, ids::TASK_HERE.remedy());
             if let Some(name) = actions.get(action).map(|action| &action.name) {
-                found.also.push(Seen { file, at: name.span, note: format!("`{}` needs `ui` or `device`", name.text) });
+                found.also.push(Seen { file, at: name.span, note: format!("`{}` needs `ui` or `client`", name.text) });
             }
             self.raise(found);
         }
         // unmetered: at most one for each task
         for (at, task_name) in within_non_client {
             let message = format!(
-                "`{}` on task `{task_name}` is only for actions that need `ui` or `device` (this action can already run while away)",
+                "`{}` on task `{task_name}` is only for actions that need `ui` or `client` (this action can already run while away)",
                 words::WITHIN
             );
             self.refuse(file, at, ids::TASK_LENGTH, message, ids::TASK_LENGTH.remedy());
@@ -4566,20 +4566,20 @@ impl<'a> Checker<'a> {
         for (at, action) in task_else_needs_client {
             let actions = self.components.get(root).map(|info| info.action_syntax.as_slice()).unwrap_or_default();
             let message = format!(
-                "a task's `{}` fallback runs when `{}` expires while the person is away, so it cannot need `ui` or `device`",
+                "a task's `{}` fallback runs when `{}` expires while the person is away, so it cannot need `ui` or `client`",
                 words::ELSE,
                 words::WITHIN
             );
             let mut found = Raised::new(file, at, ids::TASK_HERE, message, ids::TASK_HERE.remedy());
             if let Some(name) = actions.get(action).map(|action| &action.name) {
-                found.also.push(Seen { file, at: name.span, note: format!("`{}` needs `ui` or `device`", name.text) });
+                found.also.push(Seen { file, at: name.span, note: format!("`{}` needs `ui` or `client`", name.text) });
             }
             self.raise(found);
         }
         // unmetered: at most one for each task, charged as the tasks were read
         for (at, task_name) in standalone_away {
             let message = format!(
-                "task `{task_name}` requires a remote cloud scheduler (`not app.open` or `needs cloud`), which is not available in standalone mode"
+                "task `{task_name}` requires a remote server scheduler (`not app.open` or `needs server`), which is not available in standalone mode"
             );
             self.refuse(file, at, ids::STANDALONE_SERVER_ONLY_TASK, message, ids::STANDALONE_SERVER_ONLY_TASK.remedy());
         }

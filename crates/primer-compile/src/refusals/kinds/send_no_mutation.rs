@@ -16,7 +16,7 @@ pub const SEND_NO_MUTATION: Kind = Kind {
 shape Pong
   ok: boolean
 
-send ping(): Pong  needs device
+send ping(): Pong  needs client
 
 component App
   mutation pong: Pong
@@ -27,7 +27,7 @@ component App
 shape Pong
   ok: boolean
 
-send ping(): Pong  needs device
+send ping(): Pong  needs client
 
 component App
   mutation pong: Pong

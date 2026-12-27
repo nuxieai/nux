@@ -1,4 +1,4 @@
 shape Availability
   taken: boolean
 
-source server check_username(name: string): Availability
+source check_username(name: string): Availability  needs server

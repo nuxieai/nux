@@ -1,10 +1,10 @@
 shape Receipt
   id: string
 
-send server make_receipt(plan: string): Receipt
-send server note_receipt(id: string)
+send make_receipt(plan: string): Receipt  needs server
+send note_receipt(id: string)  needs server
 
-send server save_receipt(plan: string): Receipt
+send save_receipt(plan: string): Receipt  needs server
   let receipt = make_receipt(plan=plan)
   note_receipt(id=receipt.id)
 

@@ -315,7 +315,7 @@ fn with_no_type_known_anywhere_each_is_refused() {
 /// enum.
 #[test]
 fn the_option_matched_types_a_list_of_quoted_values() {
-    let main = format!("resource client m: map({PLAN}, number)\ncomponent App\n  state choices: option<{PLAN}[]> = none\n  derive shown = match choices {{ case some(c) => c, case none => [\"standard\"] }}\n  derive price = m[\"standard\"]\n");
+    let main = format!("resource m: map({PLAN}, number)  needs client\ncomponent App\n  state choices: option<{PLAN}[]> = none\n  derive shown = match choices {{ case some(c) => c, case none => [\"standard\"] }}\n  derive price = m[\"standard\"]\n");
     let program = support::clean(&files(&main), "main");
     let app = &program.components[program.root.0];
     for name in ["shown", "price"] {
@@ -590,10 +590,10 @@ fn nested(nesting: Nesting) -> String {
         Nesting::ListItem => format!("fn take(v: {WANTED}[]): {WANTED}[] = v\ncomponent App\n  state xs: {HANDED}[] = [\"monthly\"]\n  derive d = take(xs)\n"),
         Nesting::Optional => format!("fn take(v: option<{WANTED}>): option<{WANTED}> = v\ncomponent App\n  state x: option<{HANDED}> = none\n  derive d = take(x)\n"),
         Nesting::MapValue => format!(
-            "resource client m: map(enum<\"x\", \"y\">, {HANDED})\nfn take(v: map(enum<\"x\", \"y\">, {WANTED})): map(enum<\"x\", \"y\">, {WANTED}) = v\ncomponent App\n  derive d = take(m)\n"
+            "resource m: map(enum<\"x\", \"y\">, {HANDED})  needs client\nfn take(v: map(enum<\"x\", \"y\">, {WANTED})): map(enum<\"x\", \"y\">, {WANTED}) = v\ncomponent App\n  derive d = take(m)\n"
         ),
         Nesting::MapKey => {
-            format!("resource client prices: map({WANTED}, number)\nfn cheapest(m: map({HANDED}, number)): number = m[\"monthly\"]\ncomponent App\n  derive d = cheapest(prices)\n")
+            format!("resource prices: map({WANTED}, number)  needs client\nfn cheapest(m: map({HANDED}, number)): number = m[\"monthly\"]\ncomponent App\n  derive d = cheapest(prices)\n")
         }
         Nesting::ActionOne => routed(&format!("{}{}", home("", "Picker(pick=select)"), picker())),
         Nesting::ActionSeveral => {
@@ -662,7 +662,7 @@ fn each_kind_of_type_takes_another_order() {
 /// Fitting by set there is UNIV-7729.
 #[test]
 fn a_narrower_set_at_a_maps_key_or_an_actions_values_is_refused() {
-    let map = "resource client prices: map(enum<\"monthly\">, number)\nfn cheapest(m: map(enum<\"annual\", \"monthly\">, number)): number = m[\"monthly\"]\ncomponent App\n  derive d = cheapest(prices)\n";
+    let map = "resource prices: map(enum<\"monthly\">, number)  needs client\nfn cheapest(m: map(enum<\"annual\", \"monthly\">, number)): number = m[\"monthly\"]\ncomponent App\n  derive d = cheapest(prices)\n";
     let action = routed(&format!(
         "component Home\n  state plan: {WANTED} = \"annual\"\n  action select(p: {WANTED})\n    plan = p\n  view\n    column\n      text plan\n      Picker(pick=select)\n\ncomponent Picker\n  props\n    pick: action(enum<\"monthly\">)\n  action go\n    pick(\"monthly\")\n  view\n    button press=go\n      text \"Monthly\"\n"
     ));
@@ -699,7 +699,7 @@ fn exact_places_take_another_order() {
     assert_eq!(turned_to_itself(&checked), Vec::<String>::new());
     let plan = primer_compile::compile(&files(event), "main", &header).unwrap_or_else(|refused| panic!("{refused:?}"));
     assert!(each_type_is_written(&plan, &checked, &["annual", "monthly"]), "{}", plan.dump());
-    let read = "source client status(): enum<\"ok\", \"late\">\n\ncomponent App\n  resource now: enum<\"late\", \"ok\"> = status()\n";
+    let read = "source status(): enum<\"ok\", \"late\">  needs client\n\ncomponent App\n  resource now: enum<\"late\", \"ok\"> = status()\n";
     let checked = support::clean(&files(read), "main");
     let app = &checked.components[checked.root.0];
     assert_eq!(written_list(&checked, &app.reads[0].ty), ["late", "ok"], "the resource keeps the type it writes");
@@ -715,7 +715,7 @@ fn exact_places_take_another_order() {
 #[test]
 fn a_derive_with_no_type_of_its_own_takes_another_order() {
     let program = format!(
-        "resource client prices: map({WANTED}, number)\nfn cheapest(m: map({HANDED}, number)): number = m[\"monthly\"]\ncomponent App\n  derive local = prices\n  derive d = cheapest(local)\n"
+        "resource prices: map({WANTED}, number)  needs client\nfn cheapest(m: map({HANDED}, number)): number = m[\"monthly\"]\ncomponent App\n  derive local = prices\n  derive d = cheapest(local)\n"
     );
     let checked = support::clean(&files(&program), "main");
     let app = &checked.components[checked.root.0];
@@ -734,8 +734,8 @@ fn a_derive_with_no_type_of_its_own_takes_another_order() {
 #[test]
 fn a_send_answers_no_enum_in_either_order() {
     let cases: [(&str, &str); 2] = [
-        ("send client ping(): enum<\"ok\", \"late\">\n\ncomponent App\n  mutation sent: enum<\"late\", \"ok\">\n  action check\n    send sent = ping()\n", "send.answer_type"),
-        ("send server check(s: enum<\"late\", \"ok\">): enum<\"ok\", \"late\">\n  s\n\ncomponent App\n  derive shown = 1\n", "send.answer_type"),
+        ("send ping(): enum<\"ok\", \"late\">  needs client\n\ncomponent App\n  mutation sent: enum<\"late\", \"ok\">\n  action check\n    send sent = ping()\n", "send.answer_type"),
+        ("send check(s: enum<\"late\", \"ok\">): enum<\"ok\", \"late\">  needs server\n  s\n\ncomponent App\n  derive shown = 1\n", "send.answer_type"),
     ];
     for (program, first) in cases {
         let refusals = support::refused(&files(program), "main");

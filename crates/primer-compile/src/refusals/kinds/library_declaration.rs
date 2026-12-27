@@ -13,8 +13,8 @@ pub(crate) const ORDER: u32 = 461;
 pub const LIBRARY_DECLARATION: Kind = Kind {
     id: "library.declaration",
     unit: Unit::Place,
-    rule: "An external library package may declare only client-side declarations (`shape`, `event client`, `resource`/`source`/`send` with client `needs`, `derive`, `fn`); `needs cloud` / `server` declarations, components, styles, themes, fonts, keyframes, routes, goals, and tests are refused.",
-    fix: "Keep external library packages to client declarations (`shape`, `event client`, `resource`/`source`/`send` with `needs device` or `needs ui`, `derive`, `fn`), or move this declaration into an Experience file.",
+    rule: "An external library package may declare only client-side declarations (`shape`, `event client`, `resource`/`source`/`send` with client `needs`, `derive`, `fn`); `needs server` declarations, `event server`, components, styles, themes, fonts, keyframes, routes, goals, and tests are refused.",
+    fix: "Keep external library packages to client declarations (`shape`, `event client`, `resource`/`source`/`send` with `needs client` or `needs ui`, `derive`, `fn`), or move this declaration into an Experience file.",
     wrong: wrong_with_libraries(
         main!("\
 use sync from \"acme/account\"
@@ -31,16 +31,16 @@ component App
         &[File {
             path: "acme/account",
             text: "\
-send sync(id: string)  needs cloud
+send sync(id: string)  needs server
 ",
         }],
         "acme/account",
-        "needs cloud",
+        "needs server",
         0,
         Stage::Checking,
     ),
     right: main!("\
-send sync(id: string)  needs cloud
+send sync(id: string)  needs server
 
 event client started()
 

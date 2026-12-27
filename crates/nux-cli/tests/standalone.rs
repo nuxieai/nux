@@ -62,7 +62,7 @@ component App
 ";
 
 const SERVER_DECL_MAIN: &str = "\
-send server sync_user(id: string)
+send sync_user(id: string)  needs server
 
 event client started()
 
@@ -112,7 +112,7 @@ use Profile, save_profile from \"acme/account\"
 routes nav
   home \"/\"
 
-resource client greeting: string
+resource greeting: string  needs client
 event client started()
 
 component App
@@ -166,7 +166,7 @@ const ACME_ACCOUNT_LIB: &str = "\
 shape Profile
   name: string
 
-send client save_profile(profile: Profile)
+send save_profile(profile: Profile)  needs client
 ";
 
 #[test]
@@ -933,7 +933,7 @@ shape BaseSettings
 shape DerivedRefs
   source: string
 
-source server hero_chain(): Picture
+source hero_chain(): Picture  needs server
   let base = picture(model=\"xai/grok-imagine-image-2.0\", prompt=\"mountain lake at sunrise\", settings=BaseSettings(aspect_ratio=\"16:9\"))
   let derived = picture(model=\"xai/grok-imagine-image-2.0\", prompt=\"watercolor painting\", references=DerivedRefs(source=base.address))
   derived
@@ -1354,12 +1354,12 @@ shape Negative
   still: Picture
   depth: Picture
 
-source server harbor_negative(): Negative
+source harbor_negative(): Negative  needs server
   let still = picture(model="fal-ai/nano-banana-pro", prompt="harbor quay")
   let depth = picture(model="fal-ai/nano-banana-pro/edit", prompt="depth map", references=FrameSource(image_urls=[still.address]))
   Negative(still=still, depth=depth)
 
-source server mood_tint(mood: enum<"day", "night">): Picture
+source mood_tint(mood: enum<"day", "night">): Picture  needs server
   let backdrop = picture(model="xai/grok-imagine-image-2.0", prompt=`${mood == "day" ? "bright day" : "quiet night"}`)
   backdrop
 "#,
@@ -1624,7 +1624,7 @@ fn check_strict_media_and_build_package_shader_video_and_poster() {
         "media.pr",
         r#"use video, Video from "nuxie/media"
 
-source server promo(): Video
+source promo(): Video  needs server
   let clip = video(model="xai/grok-imagine-video", prompt="ocean mist")
   clip
 "#,
@@ -1950,7 +1950,7 @@ shape Roll
   frame_a: Picture
   frame_b: Picture
 
-source server develop_roll(): Roll
+source develop_roll(): Roll  needs server
   let frame_a = picture(model="nano-banana-2", prompt="35mm sunlit beach")
   let frame_b = picture(model="nano-banana-2", prompt="35mm neon arcade")
   Roll(frame_a=frame_a, frame_b=frame_b)
@@ -2116,7 +2116,7 @@ component Home
     dir24.write(
         "media.pr",
         &format!(
-            "use picture, Picture from \"nuxie/media\"\n\nshape BigRoll\n{fields}\nsource server develop_big(): BigRoll\n{lets}  BigRoll({args})\n"
+            "use picture, Picture from \"nuxie/media\"\n\nshape BigRoll\n{fields}\nsource develop_big(): BigRoll  needs server\n{lets}  BigRoll({args})\n"
         ),
     );
     dir24.write(
@@ -2418,7 +2418,7 @@ shape CampaignCard
 shape SendAck
   ok: boolean
 
-send sendMessage(thread_id: string, body: string): SendAck  needs cloud, functions.support.send_message
+send sendMessage(thread_id: string, body: string): SendAck  needs server, functions.support.send_message
 
 routes nav
   home "/"
@@ -2462,7 +2462,7 @@ component Home
     dir.write(
         "main.test.pr",
         r#"test "records and function target run cleanly"
-  provide ui, cloud, records.customer.wrapped_2026, records.public.campaigns, functions.support.send_message
+  provide ui, server, records.customer.wrapped_2026, records.public.campaigns, functions.support.send_message
   given wrapped = some(Wrapped2026(total_workouts=19))
   given campaigns = [CampaignCard(headline="Winter")]
   event started
@@ -2573,7 +2573,7 @@ shape ChatMessage
 shape ThreadMessages
   messages: ChatMessage[]
 
-source listMessages(thread_id: string, tick: number): ThreadMessages  needs cloud, functions.support.list_messages
+source listMessages(thread_id: string, tick: number): ThreadMessages  needs server, functions.support.list_messages
 
 routes nav
   chat "/"
@@ -2609,7 +2609,7 @@ component Chat
     dir.write(
         "main.test.pr",
         r#"test "nuxie/realtime runs cleanly with given and answers"
-  provide ui, cloud, realtime.support.inbox, functions.support.list_messages
+  provide ui, server, realtime.support.inbox, functions.support.list_messages
   given live_tick = 1
   given messages = ThreadMessages(messages=[ChatMessage(id="m1", body="Hello")])
   event started
@@ -2617,7 +2617,7 @@ component Chat
   expect text "count" == "1 messages"
 
 test "watchTopic answers triggers dependent refetch"
-  provide ui, cloud, realtime.support.inbox, functions.support.list_messages
+  provide ui, server, realtime.support.inbox, functions.support.list_messages
   event started
   expect called watchTopic tool="support" topic="inbox"
   expect called listMessages thread_id="t1" tick=0

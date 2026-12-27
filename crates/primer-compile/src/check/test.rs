@@ -3282,7 +3282,7 @@ impl<'a> Checker<'a> {
             Found::Item(Item::Send(declared)) => crate::checked::StepsOf::Send(SendId(declared)),
             Found::Item(Item::Broken) => return None,
             found => {
-                let message = format!("`{}` is {}, and `{}` starts the steps beneath a `{} {}` line", send.text, self.named(&cx, &send.text, found), words::CALL, words::SEND, words::SERVER);
+                let message = format!("`{}` is {}, and `{}` starts the steps beneath a `{}` with `{} {}`", send.text, self.named(&cx, &send.text, found), words::CALL, words::SEND, words::NEEDS, words::SERVER);
                 self.refuse(file, send.span, ids::TEST_PLACE, message, ids::TEST_PLACE.remedy());
                 return None;
             }

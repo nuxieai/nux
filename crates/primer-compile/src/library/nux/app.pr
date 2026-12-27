@@ -24,50 +24,50 @@ shape AppSettingsOutcome
   opened: boolean
 
 resource app: App
-resource device: Device  needs device
+resource device: Device  needs client
 event client app_opened()
 event client app_installed()
 event client app_updated()
 event client app_backgrounded()
 event client navigate(to: Location)
-source notificationStatus(): PermissionStatus  needs device
-send requestNotificationPermission(provisional: option<boolean>): PermissionStatus  needs ui, device
-source trackingStatus(): PermissionStatus  needs device
-send requestTrackingPermission(): PermissionStatus  needs ui, device
-source cameraStatus(): PermissionStatus  needs device
-send requestCameraPermission(): PermissionStatus  needs ui, device
-source microphoneStatus(): PermissionStatus  needs device
-send requestMicrophonePermission(): PermissionStatus  needs ui, device
-source photosStatus(): LimitedPermissionStatus  needs device
-send requestPhotosPermission(): LimitedPermissionStatus  needs ui, device
-source photosAddOnlyStatus(): PermissionStatus  needs device
-send requestPhotosAddOnlyPermission(): PermissionStatus  needs ui, device
-source locationStatus(): LocationPermissionStatus  needs device
-send requestLocationPermission(accuracy: option<enum<"precise", "approximate">>): LocationPermissionStatus  needs ui, device
-send requestBackgroundLocationPermission(): LocationPermissionStatus  needs ui, device
-source contactsStatus(): LimitedPermissionStatus  needs device
-send requestContactsPermission(): LimitedPermissionStatus  needs ui, device
-source calendarStatus(access: option<enum<"full", "write_only">>): PermissionStatus  needs device
-send requestCalendarPermission(access: option<enum<"full", "write_only">>): PermissionStatus  needs ui, device
-source remindersStatus(): PermissionStatus  needs device
-send requestRemindersPermission(): PermissionStatus  needs ui, device
-source bluetoothStatus(): PermissionStatus  needs device
-send requestBluetoothPermission(): PermissionStatus  needs ui, device
-source motionStatus(): PermissionStatus  needs device
-send requestMotionPermission(): PermissionStatus  needs ui, device
-source localNetworkStatus(): PermissionStatus  needs device
-send requestLocalNetworkPermission(): PermissionStatus  needs ui, device
-source speechRecognitionStatus(): PermissionStatus  needs device
-send requestSpeechRecognitionPermission(): PermissionStatus  needs ui, device
-source screenTimeStatus(): PermissionStatus  needs device
-send requestScreenTimePermission(): PermissionStatus  needs ui, device
-source exactAlarmStatus(): PermissionStatus  needs device
-send requestExactAlarmPermission(): PermissionStatus  needs ui, device
-source batteryOptimizationStatus(): PermissionStatus  needs device
-send requestIgnoreBatteryOptimizations(): PermissionStatus  needs ui, device
-source usageAccessStatus(): PermissionStatus  needs device
-send requestUsageAccessPermission(): PermissionStatus  needs ui, device
-source overlayStatus(): PermissionStatus  needs device
-send requestOverlayPermission(): PermissionStatus  needs ui, device
-send open_link(url: string)  needs ui, device
-send openAppSettings(section: option<enum<"app", "notifications", "location", "alarms", "battery", "usage", "overlay">>): AppSettingsOutcome  needs ui, device
+source notificationStatus(): PermissionStatus  needs client
+send requestNotificationPermission(provisional: option<boolean>): PermissionStatus  needs ui, client
+source trackingStatus(): PermissionStatus  needs client
+send requestTrackingPermission(): PermissionStatus  needs ui, client
+source cameraStatus(): PermissionStatus  needs client
+send requestCameraPermission(): PermissionStatus  needs ui, client
+source microphoneStatus(): PermissionStatus  needs client
+send requestMicrophonePermission(): PermissionStatus  needs ui, client
+source photosStatus(): LimitedPermissionStatus  needs client
+send requestPhotosPermission(): LimitedPermissionStatus  needs ui, client
+source photosAddOnlyStatus(): PermissionStatus  needs client
+send requestPhotosAddOnlyPermission(): PermissionStatus  needs ui, client
+source locationStatus(): LocationPermissionStatus  needs client
+send requestLocationPermission(accuracy: option<enum<"precise", "approximate">>): LocationPermissionStatus  needs ui, client
+send requestBackgroundLocationPermission(): LocationPermissionStatus  needs ui, client
+source contactsStatus(): LimitedPermissionStatus  needs client
+send requestContactsPermission(): LimitedPermissionStatus  needs ui, client
+source calendarStatus(access: option<enum<"full", "write_only">>): PermissionStatus  needs client
+send requestCalendarPermission(access: option<enum<"full", "write_only">>): PermissionStatus  needs ui, client
+source remindersStatus(): PermissionStatus  needs client
+send requestRemindersPermission(): PermissionStatus  needs ui, client
+source bluetoothStatus(): PermissionStatus  needs client
+send requestBluetoothPermission(): PermissionStatus  needs ui, client
+source motionStatus(): PermissionStatus  needs client
+send requestMotionPermission(): PermissionStatus  needs ui, client
+source localNetworkStatus(): PermissionStatus  needs client
+send requestLocalNetworkPermission(): PermissionStatus  needs ui, client
+source speechRecognitionStatus(): PermissionStatus  needs client
+send requestSpeechRecognitionPermission(): PermissionStatus  needs ui, client
+source screenTimeStatus(): PermissionStatus  needs client
+send requestScreenTimePermission(): PermissionStatus  needs ui, client
+source exactAlarmStatus(): PermissionStatus  needs client
+send requestExactAlarmPermission(): PermissionStatus  needs ui, client
+source batteryOptimizationStatus(): PermissionStatus  needs client
+send requestIgnoreBatteryOptimizations(): PermissionStatus  needs ui, client
+source usageAccessStatus(): PermissionStatus  needs client
+send requestUsageAccessPermission(): PermissionStatus  needs ui, client
+source overlayStatus(): PermissionStatus  needs client
+send requestOverlayPermission(): PermissionStatus  needs ui, client
+send open_link(url: string)  needs ui, client
+send openAppSettings(section: option<enum<"app", "notifications", "location", "alarms", "battery", "usage", "overlay">>): AppSettingsOutcome  needs ui, client

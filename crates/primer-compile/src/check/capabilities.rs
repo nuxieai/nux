@@ -601,7 +601,7 @@ impl<'a> Checker<'a> {
         self.meter.charge(op_count);
         let mut op_inferred_draft: Vec<bool> = vec![false; op_count];
         self.meter.charge(op_count);
-        let mut op_inferred_cloud: Vec<bool> = vec![false; op_count];
+        let mut op_inferred_server: Vec<bool> = vec![false; op_count];
         let mut op_host_ui_refusals: Vec<(usize, Span, String)> = Vec::new();
 
         // Map each reachable top-level `derive` (`fact`) back to the `export operation`s
@@ -674,10 +674,10 @@ impl<'a> Checker<'a> {
                 _ => {}
             }
             if !affected_ops.is_empty()
-                && (res.side == Side::Server || res.needs.as_ref().is_some_and(|n| n.is_cloud()))
+                && (res.side == Side::Server || res.needs.as_ref().is_some_and(|n| n.is_server()))
             {
                 for &op_idx in self.meter.each(&affected_ops) {
-                    if let Some(slot) = op_inferred_cloud.get_mut(op_idx) {
+                    if let Some(slot) = op_inferred_server.get_mut(op_idx) {
                         *slot = true;
                     }
                 }
@@ -830,8 +830,8 @@ impl<'a> Checker<'a> {
             for (call_span, ext_idx, arguments) in self.meter.each(&op.extern_calls) {
                 if let Some(ext) = self.externs.get(*ext_idx)
                     && (ext.place == Side::Server
-                        || ext.needs.as_ref().is_some_and(|n| n.is_cloud()))
-                    && let Some(slot) = op_inferred_cloud.get_mut(op_idx)
+                        || ext.needs.as_ref().is_some_and(|n| n.is_server()))
+                    && let Some(slot) = op_inferred_server.get_mut(op_idx)
                 {
                     *slot = true;
                 }
@@ -872,7 +872,7 @@ impl<'a> Checker<'a> {
                 .cloned()
                 .unwrap_or_default();
             let res_draft = op_inferred_draft.get(op_idx).copied().unwrap_or(false);
-            let inferred_cloud = op_inferred_cloud.get(op_idx).copied().unwrap_or(false);
+            let inferred_server = op_inferred_server.get(op_idx).copied().unwrap_or(false);
             let Some((
                 op_file,
                 op_name,
@@ -897,10 +897,10 @@ impl<'a> Checker<'a> {
 
             let mut declared_domain: BTreeSet<String> = BTreeSet::new();
             let mut declared_draft = false;
-            let mut declared_cloud = false;
+            let mut declared_server = false;
             if let Some(needs) = &declared_needs {
                 declared_draft = needs.requires_draft();
-                declared_cloud = needs.is_cloud();
+                declared_server = needs.is_server();
                 for pat in self.meter.each(&needs.domain) {
                     if let Some(id) = pat.static_id() {
                         declared_domain.insert(id.to_owned());
@@ -912,8 +912,8 @@ impl<'a> Checker<'a> {
                 .difference(&declared_domain)
                 .cloned()
                 .collect();
-            if inferred_cloud && !declared_cloud {
-                missing.push(CoreCapability::Cloud.as_str().to_owned());
+            if inferred_server && !declared_server {
+                missing.push(CoreCapability::Server.as_str().to_owned());
             }
             if inferred_draft && !declared_draft {
                 missing.push(CoreCapability::Draft.as_str().to_owned());
@@ -924,8 +924,8 @@ impl<'a> Checker<'a> {
                     .union(&inferred_domain)
                     .cloned()
                     .collect();
-                if inferred_cloud || declared_cloud {
-                    combined.push(CoreCapability::Cloud.as_str().to_owned());
+                if inferred_server || declared_server {
+                    combined.push(CoreCapability::Server.as_str().to_owned());
                 }
                 if inferred_draft || declared_draft {
                     combined.push(CoreCapability::Draft.as_str().to_owned());
@@ -962,8 +962,8 @@ impl<'a> Checker<'a> {
                 for cap in self.meter.each(&inferred_domain) {
                     minimal.push(cap.clone());
                 }
-                if inferred_cloud {
-                    minimal.push(CoreCapability::Cloud.as_str().to_owned());
+                if inferred_server {
+                    minimal.push(CoreCapability::Server.as_str().to_owned());
                 }
                 if inferred_draft {
                     minimal.push(CoreCapability::Draft.as_str().to_owned());
@@ -1005,14 +1005,14 @@ impl<'a> Checker<'a> {
                         });
                     }
                 }
-                if let Some(cloud_span) = needs.core_span(CoreCapability::Cloud)
-                    && !inferred_cloud
+                if let Some(server_span) = needs.core_span(CoreCapability::Server)
+                    && !inferred_server
                 {
                     self.operation_unused_needs.push(UnusedOperationNeed {
                         file: out::FileId(op_file),
-                        span: cloud_span,
+                        span: server_span,
                         operation: op_name.clone(),
-                        capability: CoreCapability::Cloud.as_str().to_owned(),
+                        capability: CoreCapability::Server.as_str().to_owned(),
                         edit: prune_edit.clone(),
                     });
                 }
@@ -1540,11 +1540,11 @@ impl<'a> Checker<'a> {
                 ),
             ));
         }
-        if !needs.is_cloud() || place != Side::Server {
+        if !needs.is_server() || place != Side::Server {
             return Some((
                 pat.span,
                 format!(
-                    "`needs {static_id}` invokes a cloud backend function and must also declare `cloud` (`needs cloud, {static_id}`)"
+                    "`needs {static_id}` invokes a server backend function and must also declare `server` (`needs server, {static_id}`)"
                 ),
             ));
         }

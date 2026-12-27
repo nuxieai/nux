@@ -5,17 +5,17 @@ use super::super::helpers::*;
 
 pub(crate) const ORDER: u32 = 463;
 
-/// A cloud/server declaration (`needs cloud`, `source server`, `send server`,
-/// `resource server`, `event server`, or `send server` steps block) while
-/// compiling for the standalone target (`--standalone` / `platform = "standalone"`).
+/// A server declaration (`needs server` resource/source/send/steps, or
+/// `event server`) while compiling for the standalone target (`--standalone` /
+/// `platform = "standalone"`).
 pub const STANDALONE_SERVER_DECLARATION: Kind = Kind {
     id: "standalone.server_declaration",
     unit: Unit::Place,
-    rule: "Standalone builds have no Nuxie server runtime and cannot declare `needs cloud` externs, `send server` / `source server` step blocks, or `event server`.",
-    fix: "Replace `needs cloud` with `needs device` (or `needs ui, device`) so the host app answers it (removing any indented steps body and implementing it in the host), or target `--platform nuxie`.",
+    rule: "Standalone builds have no Nuxie server runtime and cannot declare `needs server` externs/steps or `event server`.",
+    fix: "Replace `needs server` with `needs client` (or `needs ui, client`) so the host app answers it (removing any indented steps body and implementing it in the host), or target `--platform nuxie`.",
     wrong: wrong_standalone(
         main!("\
-send sync(id: string)  needs cloud
+send sync(id: string)  needs server
 
 event client started()
 
@@ -26,12 +26,12 @@ component App
     sync(id=\"user_1\")
     exit
 "),
-        "needs cloud",
+        "needs server",
         0,
         Stage::Checking,
     ),
     right: main!("\
-send sync(id: string)  needs device
+send sync(id: string)  needs client
 
 event client started()
 

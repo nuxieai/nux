@@ -10,7 +10,7 @@ pub(crate) const ORDER: u32 = 491;
 pub const CAPABILITY_INVALID_ANNOTATION: Kind = Kind {
     id: "capability.invalid_annotation",
     unit: Unit::Place,
-    rule: "A `needs` clause must list valid core capabilities (`ui`, `device`, `cloud`, `host_ui`, `draft`) or lowercase dotted capability identifiers / `<param>` templates matching `string` parameters of the declaration, without duplicates.",
+    rule: "A `needs` clause must list valid core capabilities (`ui`, `client`, `server`, `host_ui`, `draft`) or lowercase dotted capability identifiers / `<param>` templates matching `string` parameters of the declaration, without duplicates.",
     fix: "Fix the `needs` clause to use valid capability names (for example `send ping()  needs ops.ping`).",
     wrong: wrong_with_libraries(
         main!("\

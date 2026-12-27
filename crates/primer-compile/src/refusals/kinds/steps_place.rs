@@ -5,19 +5,19 @@ use super::super::helpers::*;
 
 pub(crate) const ORDER: u32 = 256;
 
-/// PROPOSED (UNIV-6819): lines beneath a send that is not a `send server`.
+/// PROPOSED (UNIV-6819): lines beneath a send that does not declare `needs server`.
 pub const STEPS_PLACE: Kind = Kind {
     id: "steps.place",
     unit: Unit::Place,
-    rule: "Steps are written beneath a `send server` line at the top of a file: the work the server does when the send is made, or beneath a `source server` line whose steps make pictures with `nuxie/media`. A client-capability `send` (`needs device` / `needs ui`) runs on the phone, and any other `source` answers without changing anything, so neither takes steps.",
-    fix: "Write the send as `send server`, keep a `source server` line's steps to making pictures with `nuxie/media`, or remove the lines beneath it.",
+    rule: "Steps are written beneath a `send` with `needs server` at the top of a file, or a `source` with `needs server` whose steps make pictures with `nuxie/media`. Client sends (`needs client` / `needs ui`) and non-media sources take no steps.",
+    fix: "Declare `needs server` on a `send` with steps, keep a `source` with steps to making pictures with `nuxie/media`, or remove the lines beneath it.",
     wrong: wrong(main!("\
 event client started()
 
 shape Notice
   shown: boolean
 
-send notify(kind: string): Notice  needs device
+send notify(kind: string): Notice  needs client
   Notice(shown=true)
 
 component App
@@ -33,7 +33,7 @@ event client started()
 shape Notice
   shown: boolean
 
-send notify(kind: string): Notice  needs device
+send notify(kind: string): Notice  needs client
 
 component App
   mutation notice: Notice

@@ -6,11 +6,11 @@ use super::super::helpers::*;
 pub(crate) const ORDER: u32 = 495;
 
 /// An `export operation` attempted to call a library extern requiring
-/// `host_ui` (or `ui` / `device`), or declared one in its own `needs` clause.
+/// `host_ui` (or `ui` / `client`), or declared one in its own `needs` clause.
 pub const OPERATION_HOST_UI: Kind = Kind {
     id: "operation.host_ui",
     unit: Unit::Place,
-    rule: "An `export operation` runs headless on the operation host and cannot require or call a library extern with `needs host_ui` (or `ui` / `device`).",
+    rule: "An `export operation` runs headless on the operation host and cannot require or call a library extern with `needs host_ui` (or `ui` / `client`).",
     fix: "Remove the `host_ui` call from the operation, or move UI actions into a component action.",
     wrong: wrong_with_catalog(
         main!("\

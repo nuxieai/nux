@@ -446,9 +446,9 @@ fn declare(kind: Kind, name: &str, site: Site, parts: &mut Parts) {
         Kind::Function => parts.top.push(format!("fn {name}(): {ty} = {value}\n")),
         // A `server` resource: a task's `when` that reads one keeps its
         // timer (`task.device_timer` is of a `client` one).
-        Kind::Resource => parts.top.push(format!("resource server {name}: {ty}\n")),
-        Kind::Answered => parts.top.push(format!("send client {name}(): Pong\n")),
-        Kind::Told => parts.top.push(format!("send server {name}()\n")),
+        Kind::Resource => parts.top.push(format!("resource {name}: {ty}  needs server\n")),
+        Kind::Answered => parts.top.push(format!("send {name}(): Pong  needs client\n")),
+        Kind::Told => parts.top.push(format!("send {name}()  needs server\n")),
         Kind::Mutation => parts.members.push(format!("  mutation {name}: Pong\n")),
         Kind::Fact => parts.top.push(format!("derive {name} = true\n")),
     }
@@ -509,7 +509,7 @@ fn program(cell: Cell) -> Program {
         Site::When => parts.members.push(format!("  task w  when {written}\n    after(3d, leave)\n")),
     }
     let mut main = String::new();
-    main.push_str("routes nav\n  home \"/home\"\nshape Pong\n  ok: boolean\nsend client ping(): Pong\nevent client started()\n");
+    main.push_str("routes nav\n  home \"/home\"\nshape Pong\n  ok: boolean\nsend ping(): Pong  needs client\nevent client started()\n");
     for declared in &parts.top {
         main.push_str(declared);
     }

@@ -1,4 +1,4 @@
-source publicRecords(type_handle: string)  needs cloud, records.public.<type_handle>
-source publicRecord(type_handle: string, handle: string)  needs cloud, records.public.<type_handle>
-source customerRecords(type_handle: string)  needs cloud, records.customer.<type_handle>
-source customerRecord(type_handle: string, handle: string)  needs cloud, records.customer.<type_handle>
+source publicRecords(type_handle: string)  needs server, records.public.<type_handle>
+source publicRecord(type_handle: string, handle: string)  needs server, records.public.<type_handle>
+source customerRecords(type_handle: string)  needs server, records.customer.<type_handle>
+source customerRecord(type_handle: string, handle: string)  needs server, records.customer.<type_handle>

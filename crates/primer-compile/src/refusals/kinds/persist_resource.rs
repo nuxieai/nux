@@ -16,7 +16,7 @@ pub const PERSIST_RESOURCE: Kind = Kind {
 shape Year
   minutes: number
 
-resource year: Year  persist  needs cloud
+resource year: Year  persist  needs server
 
 component App
 "), "persist", 0, Stage::Checking),
@@ -24,7 +24,7 @@ component App
 shape Year
   minutes: number
 
-resource year: Year  needs cloud
+resource year: Year  needs server
 
 component App
 "),

@@ -9719,7 +9719,7 @@ event client opened()
 shape Ack
   ok: boolean
 
-send server ping(): Ack
+send ping(): Ack  needs server
 
 component App
   state branch = false
@@ -11190,7 +11190,7 @@ component UnownedDest
 shape CustomResult
   status: string
 
-send client buy_custom(): CustomResult
+send buy_custom(): CustomResult  needs client
 
 routes nav
   home \"/\"
@@ -12294,7 +12294,7 @@ component Retry
 shape CustomResult
   status: string
 
-send client run_op(): CustomResult
+send run_op(): CustomResult  needs client
 
 routes nav
   home \"/\"
@@ -12383,7 +12383,7 @@ shape CustomResult
   code: string
   status: string
 
-send client run_op(): CustomResult
+send run_op(): CustomResult  needs client
 
 routes nav
   home \"/\"
@@ -12728,7 +12728,7 @@ component Later
 shape CustomResult
   status: string
 
-send client run_op(): CustomResult
+send run_op(): CustomResult  needs client
 
 routes nav
   home \"/\"
@@ -12821,7 +12821,7 @@ shape CustomResult
   code: string
   status: string
 
-send client run_op(): CustomResult
+send run_op(): CustomResult  needs client
 
 routes nav
   home \"/\"
@@ -13088,7 +13088,7 @@ shape CustomResult
   code: string
   status: string
 
-send client run_op(): CustomResult
+send run_op(): CustomResult  needs client
 
 routes nav
   home \"/\"
@@ -13222,7 +13222,7 @@ shape CustomResult
   code: string
   status: string
 
-send client run_op(): CustomResult
+send run_op(): CustomResult  needs client
 
 routes nav
   home \"/\"
@@ -13312,7 +13312,7 @@ shape DeepResult
   f7: string
   status: string
 
-send client run_op(): DeepResult
+send run_op(): DeepResult  needs client
 
 routes nav
   home \"/\"
@@ -13424,7 +13424,7 @@ shape DeepResult
   f7: string
   status: string
 
-send client run_op(): DeepResult
+send run_op(): DeepResult  needs client
 
 routes nav
   home \"/\"
@@ -13762,7 +13762,7 @@ person \"Frequent\"
         // Regression (UNIV-8339 P2 #3): client source shape with a non-scalar sibling (`tags: string[]`)
         // cannot be synthesized by Play's `Slot::empty` and must be refused at check time.
         let client_list_sibling = "\
-source client profile(): Profile
+source profile(): Profile  needs client
 
 shape Profile
   plan: option<string>
@@ -13832,7 +13832,7 @@ person \"Pro\"
         // Regression (UNIV-8339 r3): optional client shape source supports `given who = none`
         // because `Tables::answer_parts` + Play `Slot::empty`/`Slot::of` handle `Optional(Shape)`.
         let optional_client_shape = "\
-source client profile(): option<Profile>
+source profile(): option<Profile>  needs client
 
 shape Profile
   plan: option<string>

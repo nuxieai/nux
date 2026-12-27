@@ -11,7 +11,7 @@ pub const STANDALONE_GOAL_REQUIRES_PLATFORM: Kind = Kind {
     id: "standalone.goal_requires_platform",
     unit: Unit::Place,
     rule: "A top-level `goal` measures server-attributed conversion windows on Nuxie Cloud and is not available in standalone builds.",
-    fix: "Remove the `goal` line and report outcomes through a local `send ...  needs device` hook, or target `--platform nuxie`.",
+    fix: "Remove the `goal` line and report outcomes through a local `send ...  needs client` hook, or target `--platform nuxie`.",
     wrong: wrong_standalone(
         main!("\
 goal \"completed\" within 14d

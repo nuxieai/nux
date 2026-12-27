@@ -1312,7 +1312,7 @@ component App
 shape Pong
   ok: boolean
 
-send client ping(): Pong
+send ping(): Pong  needs client
 
 component App
   mutation pong: Pong  then done
@@ -1325,7 +1325,7 @@ component App
 shape Pong
   ok: boolean
 
-send client ping(): Pong
+send ping(): Pong  needs client
 
 component App
   mutation pong: Pong  then done
@@ -1354,7 +1354,7 @@ component App
 shape Pong
   ok: boolean
 
-send client ping(): Pong
+send ping(): Pong  needs client
 
 component App
   mutation pong: Pong
@@ -1368,7 +1368,7 @@ component App
 shape Pong
   ok: boolean
 
-send client ping(): Pong
+send ping(): Pong  needs client
 
 component App
   mutation pong: Pong
@@ -1395,7 +1395,7 @@ component App
 shape Pong
   ok: boolean
 
-send client ping(): Pong
+send ping(): Pong  needs client
 
 component App
   mutation pong: Pong
@@ -1408,7 +1408,7 @@ component App
 shape Pong
   ok: boolean
 
-send client ping(): Pong
+send ping(): Pong  needs client
 
 component App
   mutation pong: Pong
@@ -2279,7 +2279,7 @@ test \"it welcomes\"
             wrong: wrong_in(tested!("\
 event client started()
 
-send server shown(name: string)
+send shown(name: string)  needs server
 
 component App
   on started
@@ -2295,7 +2295,7 @@ test \"it is counted\"
             right: tested!("\
 event client started()
 
-send server shown(name: string)
+send shown(name: string)  needs server
 
 component App
   on started
@@ -2327,7 +2327,7 @@ test \"it is counted\"
             wrong: wrong_in(tested!("\
 event client started()
 
-send server notify(kind: string)
+send notify(kind: string)  needs server
 
 component App
   on started
@@ -2343,7 +2343,7 @@ test \"a reminder goes out\"
             right: tested!("\
 event client started()
 
-send server notify(kind: string)
+send notify(kind: string)  needs server
 
 component App
   on started
@@ -2375,7 +2375,7 @@ test \"a reminder goes out\"
             wrong: wrong_in(tested!("\
 event client started()
 
-send server shown(name: string)
+send shown(name: string)  needs server
 
 component App
   on started
@@ -2391,7 +2391,7 @@ test \"it is counted\"
             right: tested!("\
 event client started()
 
-send server shown(name: string)
+send shown(name: string)  needs server
 
 component App
   on started
@@ -2725,13 +2725,13 @@ component App
             rule: "Nux reads no clock as a value: `since(moment)` is how long ago a moment was, and `since(fact)` how long ago a fact last became true, each worked out at the time of the event that reads it.",
             fix: "Write `since(last_seen)` in place of `now - last_seen`.",
             wrong: wrong(main!("\
-resource client opened: moment
+resource opened: moment  needs client
 
 component App
   derive gone = now - opened
 "), "now", 0, Stage::Checking),
             right: main!("\
-resource client opened: moment
+resource opened: moment  needs client
 
 component App
   derive gone = since(opened)

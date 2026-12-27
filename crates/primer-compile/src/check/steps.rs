@@ -118,23 +118,22 @@ impl<'a> Checker<'a> {
             }
         }
         for (file, of, syntax, lines, place, source) in self.meter.each(found) {
-            if syntax.place.is_none() && (syntax.needs.is_empty() || crate::capabilities::clause_has_cloud(&syntax.needs)) {
+            if syntax.place.is_none() && syntax.needs.is_empty() {
                 continue;
             }
             let name = syntax.name.text.as_str();
             let refused = if place != Side::Server {
                 Some(format!(
-                    "`{name}` runs on the phone, and steps run on the server: they are written beneath a `{} {}` line, or beneath a `{} {}` line whose steps make pictures from `nuxie/media`",
-                    words::SEND,
-                    words::SERVER,
-                    words::SOURCE,
-                    words::SERVER
+                    "`{name}` runs on the client, and steps run on the server: declare `{needs} {server}` on a `{send}` with steps, or on a `{source}` whose steps make pictures from `nuxie/media`",
+                    needs = words::NEEDS,
+                    server = words::SERVER,
+                    send = words::SEND,
+                    source = words::SOURCE,
                 ))
             } else if source && self.externs.get(match of { StepsOf::Extern(e) => e.0, StepsOf::Send(_) => usize::MAX }).is_some_and(|info| info.answer.is_none()) {
                 Some(format!(
-                    "`{name}` is a `{} {}` with steps and declares no answer type: write `: Type` on its line and end its steps with a value of that type",
-                    words::SOURCE,
-                    words::SERVER
+                    "`{name}` is a `{}` with steps and declares no answer type: write `: Type` on its line and end its steps with a value of that type",
+                    words::SOURCE
                 ))
             } else {
                 None
@@ -439,11 +438,11 @@ impl<'a> Checker<'a> {
     /// client`.
     fn on_the_phone(&self, found: Found, name: &str) -> Option<String> {
         let (place, what) = match found {
-            Found::Item(Item::Send(send)) => (self.sends.get(send).map(|info| info.place), format!("a `{} {}` the phone makes", words::SEND, words::CLIENT)),
+            Found::Item(Item::Send(send)) => (self.sends.get(send).map(|info| info.place), format!("a `{}` with `{} {}`", words::SEND, words::NEEDS, words::CLIENT)),
             Found::Item(Item::Extern(declared)) if self.is_source(declared) => {
-                (self.externs.get(declared).map(|info| info.place), format!("a `{} {}` the phone answers", words::SOURCE, words::CLIENT))
+                (self.externs.get(declared).map(|info| info.place), format!("a `{}` with `{} {}`", words::SOURCE, words::NEEDS, words::CLIENT))
             }
-            Found::Item(Item::Extern(declared)) => (self.externs.get(declared).map(|info| info.place), format!("a `{} {}` the phone makes", words::SEND, words::CLIENT)),
+            Found::Item(Item::Extern(declared)) => (self.externs.get(declared).map(|info| info.place), format!("a `{}` with `{} {}`", words::SEND, words::NEEDS, words::CLIENT)),
             _ => return None,
         };
         (place == Some(Side::Client)).then(|| format!("`{name}`, {what},"))
@@ -711,8 +710,9 @@ impl<'a> Checker<'a> {
                         bad.push((
                             *span,
                             format!(
-                                "{what}, and a `{source} {server}` line's steps only make pictures from `nuxie/media`: move a line that changes something or reads the person beneath a `{send} {server}` line",
+                                "{what}, and a `{source}` with `{needs} {server}` steps only makes pictures from `nuxie/media`: move a line that changes something or reads the person beneath a `{send}` with `{needs} {server}`",
                                 source = words::SOURCE,
+                                needs = words::NEEDS,
                                 server = words::SERVER,
                                 send = words::SEND,
                             ),
@@ -726,8 +726,9 @@ impl<'a> Checker<'a> {
                         bad.push((
                             *span,
                             format!(
-                                "`{callee}(…)` changes something, and a `{source} {server}` line's steps only make pictures from `nuxie/media`: move a line that changes something or reads the person beneath a `{send} {server}` line",
+                                "`{callee}(…)` changes something, and a `{source}` with `{needs} {server}` steps only makes pictures from `nuxie/media`: move a line that changes something or reads the person beneath a `{send}` with `{needs} {server}`",
                                 source = words::SOURCE,
+                                needs = words::NEEDS,
                                 server = words::SERVER,
                                 send = words::SEND,
                             ),
@@ -737,8 +738,9 @@ impl<'a> Checker<'a> {
                         bad.push((
                             *span,
                             format!(
-                                "a `{source} {server}` line's steps only take `{let_}` lines that make pictures from `nuxie/media` or compute plain values, ending with the answer: write a choice as a value in a `{let_}`, or move the lines beneath a `{send} {server}` line",
+                                "a `{source}` with `{needs} {server}` steps only takes `{let_}` lines that make pictures from `nuxie/media` or compute plain values, ending with the answer: write a choice as a value in a `{let_}`, or move the lines beneath a `{send}` with `{needs} {server}`",
                                 source = words::SOURCE,
+                                needs = words::NEEDS,
                                 server = words::SERVER,
                                 let_ = words::LET,
                                 send = words::SEND,
@@ -756,8 +758,9 @@ impl<'a> Checker<'a> {
                         bad.push((
                             *span,
                             format!(
-                                "a `{source} {server}` line's steps only make pictures from `nuxie/media`: move a line that changes something or reads the person beneath a `{send} {server}` line",
+                                "a `{source}` with `{needs} {server}` steps only makes pictures from `nuxie/media`: move a line that changes something or reads the person beneath a `{send}` with `{needs} {server}`",
                                 source = words::SOURCE,
+                                needs = words::NEEDS,
                                 server = words::SERVER,
                                 send = words::SEND,
                             ),
@@ -814,8 +817,9 @@ impl<'a> Checker<'a> {
             let at = body.lines.span;
             let name = body.syntax.name.text.as_str();
             let message = format!(
-                "`{name}` is a `{source} {server}` line whose steps make no picture: a `{source} {server}` line's steps make pictures from `nuxie/media`. Move lines that change something or read the person beneath a `{send} {server}` line, or write a `{fn_}` for a plain value",
+                "`{name}` is a `{source}` with `{needs} {server}` steps that make no picture: a `{source}` with steps only makes pictures from `nuxie/media`. Move lines that change something or read the person beneath a `{send}` with `{needs} {server}`, or write a `{fn_}` for a plain value",
                 source = words::SOURCE,
+                needs = words::NEEDS,
                 server = words::SERVER,
                 send = words::SEND,
                 fn_ = words::FN,

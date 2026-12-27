@@ -7,7 +7,7 @@ routes nav
 
 event client tapped()
 
-send server push(text: string)
+send push(text: string)  needs server
 
 component PhoneStarts
   state due = false

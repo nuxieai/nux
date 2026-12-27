@@ -1,2 +1,2 @@
-source assigned(name: string, split: option<string>, holdout: option<number>)  needs cloud
-send exposed(name: string)  needs cloud
+source assigned(name: string, split: option<string>, holdout: option<number>)  needs server
+send exposed(name: string)  needs server

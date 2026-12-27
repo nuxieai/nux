@@ -11636,7 +11636,7 @@ event client started()
 shape Receipt
   id: string
 
-send server make_receipt(plan: string): Receipt
+send make_receipt(plan: string): Receipt  needs server
 
 component App
   state got = false
@@ -11823,7 +11823,7 @@ event client started()
 shape Receipt
   id: string
 
-send server make_receipt(plan: string): Receipt
+send make_receipt(plan: string): Receipt  needs server
 
 component App
   state got = false
@@ -11931,8 +11931,8 @@ shape Receipt
 shape Coupon
   code: string
 
-send server make_receipt(plan: string): Receipt
-send server make_coupon(tier: string): Coupon
+send make_receipt(plan: string): Receipt  needs server
+send make_coupon(tier: string): Coupon  needs server
 
 component App
   state got_coupon = false
@@ -12030,7 +12030,7 @@ event client started()
 shape Receipt
   id: string
 
-send server make_receipt(plan: string): Receipt
+send make_receipt(plan: string): Receipt  needs server
 
 component App
   state armed = false
@@ -12123,8 +12123,8 @@ shape Receipt
 shape Coupon
   code: string
 
-send server make_receipt(plan: string): Receipt
-send server make_coupon(tier: string): Coupon
+send make_receipt(plan: string): Receipt  needs server
+send make_coupon(tier: string): Coupon  needs server
 
 component App
   state armed = false
@@ -18443,7 +18443,7 @@ event client started()
 shape Lookup
   found: boolean
 
-source server check_code(code: string): Lookup
+source check_code(code: string): Lookup  needs server
 
 component App
   state code = "ALPHA"
@@ -18742,7 +18742,7 @@ routes nav
   home "/"
 
 event client started()
-send server notify_cloud(tag: string)
+send notify_cloud(tag: string)  needs server
 
 component Root
   state count = 0  persist
@@ -18972,7 +18972,7 @@ shape Receipt
   ok: boolean
 
 event client started()
-send client charge(tag: string): Receipt
+send charge(tag: string): Receipt  needs client
 
 component Root
   state completed = 0  persist
@@ -19211,7 +19211,7 @@ component Home
 routes nav
   home "/"
 
-source server remote_banner(): string
+source remote_banner(): string  needs server
 event client started()
 
 component Root
@@ -19397,8 +19397,8 @@ routes nav
 shape Receipt
   ok: boolean
 
-send client local_job(tag: string): Receipt
-send server remote_job(tag: string): Receipt
+send local_job(tag: string): Receipt  needs client
+send remote_job(tag: string): Receipt  needs server
 event client started()
 
 component Root
@@ -19475,7 +19475,7 @@ use app from "nux/app"
 routes nav
   home "/"
 
-send server notify_away()
+send notify_away()  needs server
 event client started()
 
 component Root
@@ -19604,7 +19604,7 @@ use device from "nux/app"
 routes nav
   home "/"
 
-send server notify_reduced()
+send notify_reduced()  needs server
 event client started()
 
 component Root
@@ -19659,7 +19659,7 @@ use app from "nux/app"
 routes nav
   home "/"
 
-send server notify_back()
+send notify_back()  needs server
 event client started()
 
 component Root
@@ -19834,7 +19834,7 @@ component Home
 routes nav
   home "/"
 
-send server notify_evening()
+send notify_evening()  needs server
 event client started()
 
 component Root
@@ -19963,7 +19963,7 @@ component Home
 routes nav
   home "/"
 
-source client fetch_banner(): string
+source fetch_banner(): string  needs client
 event client started()
 
 component Root
@@ -20018,8 +20018,8 @@ shape User
   renewed_at: moment
   grace: duration
 
-resource client user: User
-resource client flag: boolean
+resource user: User  needs client
+resource flag: boolean  needs client
 event client started()
 
 component Root
@@ -20139,7 +20139,7 @@ component Home
 routes nav
   home "/"
 
-resource client scores: map(enum<"zeta", "alpha">, number)
+resource scores: map(enum<"zeta", "alpha">, number)  needs client
 event client started()
 
 component Root
@@ -20203,13 +20203,13 @@ component Home
         //    host resources back to `Loading` so old launch values cannot leak.
         let mut src = String::from("routes nav\n  home \"/\"\n\n");
         for i in 0..17 {
-            src.push_str(&format!("resource client r{i}: string\n"));
+            src.push_str(&format!("resource r{i}: string  needs client\n"));
         }
         src.push_str("shape Wide\n");
         for i in 0..40 {
             src.push_str(&format!("  f{i}: option<string>\n"));
         }
-        src.push_str("resource client wide: Wide[]\n");
+        src.push_str("resource wide: Wide[]  needs client\n");
         src.push_str("event client started()\n\ncomponent Root\n  state first = \"\"\n  derive has_wide = first(wide)\n");
         for i in 0..17 {
             src.push_str(&format!("  derive d{i} = r{i} != \"\"\n"));
@@ -21623,7 +21623,7 @@ routes nav
   home \"/\"
 
 event client go()
-source server check_count(n: number): string
+source check_count(n: number): string  needs server
 
 component Root
   resource seen = count(\"go\")
@@ -21671,7 +21671,7 @@ routes nav
   home \"/\"
 
 event client go()
-source server check_username(name: string): boolean
+source check_username(name: string): boolean  needs server
 
 component Root
   state clicked: boolean = false
@@ -21857,7 +21857,7 @@ routes nav
   home \"/\"
 
 event client go()
-source server check_username(name: string): boolean
+source check_username(name: string): boolean  needs server
 
 component Root
   state asked: string = \"\"  persist
@@ -21910,7 +21910,7 @@ routes nav
   home \"/\"
 
 event client go()
-source server fetch(k: string): string
+source fetch(k: string): string  needs server
 
 component Root
   resource r0: string = fetch(k=\"a\")
@@ -21958,7 +21958,7 @@ routes nav
   home \"/\"
 
 event client go()
-source server check_username(name: string): boolean
+source check_username(name: string): boolean  needs server
 
 component Root
   state asked: string = \"\"
@@ -22178,7 +22178,7 @@ routes nav
   home \"/\"
 
 event client go()
-source server check_username(name: string): boolean
+source check_username(name: string): boolean  needs server
 
 component Root
   state need: boolean = true
@@ -22525,7 +22525,7 @@ routes nav
   home \"/\"
 
 event client go()
-source server fetch(k: string): string
+source fetch(k: string): string  needs server
 
 component Root
   state k: string = \"a\"
@@ -22576,7 +22576,7 @@ shape Ack
   ok: boolean
 
 event client go(tag: string)
-send server ping(): Ack
+send ping(): Ack  needs server
 
 component Root
   resource headline: enum<\"calm\", \"sleep\"> = assigned(\"headline\")
@@ -22628,7 +22628,7 @@ routes nav
   home \"/\"
 
 event client go()
-source server fetch(k: string): string
+source fetch(k: string): string  needs server
 
 component Root
   state stage: number = 0  persist
@@ -23035,7 +23035,7 @@ routes nav
   home \"/\"
 
 event client go()
-source server check_username(name: string): boolean
+source check_username(name: string): boolean  needs server
 
 component Root
   state banner: boolean = false
@@ -27088,7 +27088,7 @@ event client open_stacked_both()
 event client open_server_push()
 event client open_server_sheet()
 
-send server notify_cloud(tag: string)
+send notify_cloud(tag: string)  needs server
 
 component App
   state closes = 0

@@ -57,7 +57,7 @@ fn a_very_long_chain_of_facts() {
 /// ends in a number, so it is.
 #[test]
 fn a_read_whose_argument_heads_a_very_long_chain() {
-    let source = "shape Seats\n  left: number\n\nsource server seats(plan: number): Seats\n\n";
+    let source = "shape Seats\n  left: number\n\nsource seats(plan: number): Seats  needs server\n\n";
     let derives: String = (0..MANY)
         .map(|i| if i + 1 == MANY { format!("  derive d{i} = 1\n") } else { format!("  derive d{i} = d{} + 1\n", i + 1) })
         .collect();
@@ -86,7 +86,7 @@ fn a_read_whose_argument_fans_out_to_very_many_derives() {
         derives.push_str(&format!("  derive g{group} = {}\n", sum((0..WIDE).map(|leaf| format!("l{group}_{leaf}")).collect())));
     }
     derives.push_str(&format!("  derive all = {}\n", sum((0..WIDE).map(|group| format!("g{group}")).collect())));
-    let source = "shape Seats\n  left: number\n\nsource server seats(plan: number): Seats\n\n";
+    let source = "shape Seats\n  left: number\n\nsource seats(plan: number): Seats  needs server\n\n";
     let checked = clean(&format!("{source}component App\n{derives}  resource left = seats(plan=all)\n"));
     assert!(checked.components[0].reads[0].prepared);
 }
@@ -142,7 +142,7 @@ const MAX_CALLS: usize = (primer_plan::limits::MAX_MUTATIONS + primer_plan::limi
 fn calls_program(calls: usize, derives: &str, when: &str) -> String {
     let resources: String = (0..calls).map(|i| format!("  resource r{i} = check(name=\"ada\")\n")).collect();
     format!(
-        "event client started()\n\nshape Free\n  taken: boolean\nsource server check(name: string): Free\n\ncomponent App\n  state ready = false\n{resources}{derives}  on started\n    arm\n  action arm\n    ready = true\n  task t  when {when}\n    change(arm)\n"
+        "event client started()\n\nshape Free\n  taken: boolean\nsource check(name: string): Free  needs server\n\ncomponent App\n  state ready = false\n{resources}{derives}  on started\n    arm\n  action arm\n    ready = true\n  task t  when {when}\n    change(arm)\n"
     )
 }
 

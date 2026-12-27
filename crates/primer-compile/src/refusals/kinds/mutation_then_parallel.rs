@@ -16,7 +16,7 @@ pub const MUTATION_THEN_PARALLEL: Kind = Kind {
 shape Pong
   ok: boolean
 
-send ping(): Pong  needs device
+send ping(): Pong  needs client
 
 component App
   mutation pong: Pong  parallel  then done
@@ -27,7 +27,7 @@ component App
 shape Pong
   ok: boolean
 
-send ping(): Pong  needs device
+send ping(): Pong  needs client
 
 component App
   mutation pong: Pong  queue  then done
