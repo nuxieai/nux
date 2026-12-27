@@ -10,7 +10,7 @@ pub(crate) const ORDER: u32 = 259;
 pub const STEPS_REACH: Kind = Kind {
     id: "steps.reach",
     unit: Unit::Place,
-    rule: "Steps run on the server, apart from the person: they read only the send's parameters, their own `let`s, and the sends, sources, functions, shapes and enums in reach. They change no state, show no component, read no `derive`, resource, `app.open` or `since`, and make no `send client` and ask no `source client`.",
+    rule: "Steps run on the server, apart from the person: they read only the send's parameters, their own `let`s, and the sends, sources, functions, shapes and enums in reach. They change no state, show no component, read no `derive`, resource, `app.open` or `since`, and make no `needs ui` / `needs device` send or source calls.",
     fix: "Pass what the steps need as a parameter of the send, and do what the person sees in the action that sends it.",
     wrong: wrong(main!("\
 event client started()

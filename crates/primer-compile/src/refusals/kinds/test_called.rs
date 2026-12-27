@@ -20,7 +20,7 @@ event client started()
 shape Notice
   shown: boolean
 
-send client notify(kind: string): Notice
+send notify(kind: string): Notice  needs device
 
 component App
   mutation notice: Notice
@@ -39,7 +39,7 @@ event client started()
 shape Notice
   shown: boolean
 
-send client notify(kind: string): Notice
+send notify(kind: string): Notice  needs device
 
 component App
   mutation notice: Notice

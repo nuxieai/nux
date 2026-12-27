@@ -11,7 +11,7 @@ pub const STANDALONE_PLATFORM_LIBRARY: Kind = Kind {
     id: "standalone.platform_library",
     unit: Unit::Place,
     rule: "Standalone builds cannot import Nuxie Cloud platform libraries under `nuxie/`; only open-core `nux/` libraries, external packages, and local files are available offline.",
-    fix: "Replace this import with a `nux/` library, a local `client` declaration, or an external package; or target `--platform nuxie`.",
+    fix: "Replace this import with a `nux/` library, a local `needs device` / `needs ui` declaration, or an external package; or target `--platform nuxie`.",
     wrong: wrong_standalone(
         main!("\
 use track from \"nuxie/person\"
@@ -30,7 +30,7 @@ component App
         Stage::Checking,
     ),
     right: main!("\
-send client track(name: string)
+send track(name: string)  needs device
 
 event client started()
 

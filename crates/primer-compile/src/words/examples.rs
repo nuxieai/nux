@@ -510,8 +510,8 @@ pub(super) const CONNECTOR: Program = Program {
 shape Contact
   id: string
 
-send server create_contact(email: string, source: string): Contact
-send server post_message(channel: string, text: string)
+send create_contact(email: string, source: string): Contact  needs cloud
+send post_message(channel: string, text: string)  needs cloud
 ",
         },
         File {
@@ -1545,11 +1545,11 @@ pub(super) const HOST: Program = Program {
 shape Profile
   first_name: option<string>
 
-resource server profile: Profile
-resource server beta: option<boolean>
-source server tier()
+resource profile: Profile  needs cloud
+resource beta: option<boolean>  needs cloud
+source tier()  needs cloud
 
-source client labels(basic: string, plus: string): map(enum<\"basic\", \"plus\">, string)
+source labels(basic: string, plus: string): map(enum<\"basic\", \"plus\">, string)  needs device
 
 shape Redeemed
   valid: boolean
@@ -1560,11 +1560,11 @@ shape Entered
 shape Code
   text: string
 
-send server redeem(code: string): Redeemed
-send server check(code: string): Redeemed
-send server noted(event: string, props?)
-source server available(code): Redeemed
-source server seats_left(code: string)
+send redeem(code: string): Redeemed  needs cloud
+send check(code: string): Redeemed  needs cloud
+send noted(event: string, props?)  needs cloud
+source available(code): Redeemed  needs cloud
+source seats_left(code: string)  needs cloud
 ",
         },
         File {
@@ -2500,7 +2500,7 @@ component Pick
 shape Availability
   taken: boolean
 
-source server check_username(name: string): Availability
+source check_username(name: string): Availability  needs cloud
 ",
         },
         File {

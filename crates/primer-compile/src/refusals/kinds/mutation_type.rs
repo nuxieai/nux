@@ -19,7 +19,7 @@ shape Pong
 shape Other
   ok: boolean
 
-send client ping(): Pong
+send ping(): Pong  needs device
 
 component App
   mutation pong: Other
@@ -33,7 +33,7 @@ shape Pong
 shape Other
   ok: boolean
 
-send client ping(): Pong
+send ping(): Pong  needs device
 
 component App
   mutation pong: Pong

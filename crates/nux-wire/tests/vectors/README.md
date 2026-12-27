@@ -18,7 +18,7 @@ The records are made up to cover the form. They name a plan
 | file | holds |
 | --- | --- |
 | `record-not-started.bin` | A record not started: no entry, no step run, three slots at their starting values (a number, a text, an empty list), one empty mutation, one empty read, one idle task, and what a new record knows. |
-| `record-shown-and-sending.bin` | A record started from entry 0, generation 1. A component is up (route 1, instance 4, first shown at 2 seconds). A told send is waiting delivery, made by task 0's firing (its cause). A held exposure waits on read 0 for declaration 2. A send into mutation 0 is out and another waits its turn. Read 0 has an answer and an ask out, with a refresh owed. Task 0 is armed with a key. The entry's `do` is owed. A Client Experience is open. It knows one ready resource, one fact that became true, and `here`. |
+| `record-shown-and-sending.bin` | A record started from entry 0, generation 1. A component is up (route 1, instance 4, first shown at 2 seconds). A told send is waiting delivery, made by task 0's firing (its cause). A held exposure waits on read 0 for declaration 2. A send into mutation 0 is out and another waits its turn. Read 0 has an answer and an ask out, with a refresh owed. Task 0 is armed with a key. The entry's `do` is owed. A Client Experience is open. It knows one ready resource, one fact that became true, and `app.open`. |
 | `record-ended-finished.bin` | The record above, ended `finished`: nothing presented, sent, out or owed, its task spent. |
 | `record-ended-exited.bin` | The same, ended `exited`. |
 | `record-ended-fault.bin` | The same, ended with the fault `record.full`. |

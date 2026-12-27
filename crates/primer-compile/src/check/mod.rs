@@ -3890,7 +3890,7 @@ impl<'a> Checker<'a> {
     fn place(&mut self, file: usize, send: &syn::Send) -> Side {
         match &send.place {
             Some(at) => at.side,
-            None if send.body.is_none() && !send.needs.is_empty() => {
+            None if !send.needs.is_empty() && (send.body.is_none() || !crate::capabilities::clause_has_cloud(&send.needs)) => {
                 if crate::capabilities::clause_has_cloud(&send.needs) {
                     Side::Server
                 } else {

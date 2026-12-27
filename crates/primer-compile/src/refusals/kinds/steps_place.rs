@@ -9,7 +9,7 @@ pub(crate) const ORDER: u32 = 256;
 pub const STEPS_PLACE: Kind = Kind {
     id: "steps.place",
     unit: Unit::Place,
-    rule: "Steps are written beneath a `send server` line at the top of a file: the work the server does when the send is made, or beneath a `source server` line whose steps make pictures with `nuxie/media`. A `send client` runs on the phone, and any other `source` answers without changing anything, so neither takes steps.",
+    rule: "Steps are written beneath a `send server` line at the top of a file: the work the server does when the send is made, or beneath a `source server` line whose steps make pictures with `nuxie/media`. A client-capability `send` (`needs device` / `needs ui`) runs on the phone, and any other `source` answers without changing anything, so neither takes steps.",
     fix: "Write the send as `send server`, keep a `source server` line's steps to making pictures with `nuxie/media`, or remove the lines beneath it.",
     wrong: wrong(main!("\
 event client started()
@@ -17,7 +17,7 @@ event client started()
 shape Notice
   shown: boolean
 
-send client notify(kind: string): Notice
+send notify(kind: string): Notice  needs device
   Notice(shown=true)
 
 component App
@@ -33,7 +33,7 @@ event client started()
 shape Notice
   shown: boolean
 
-send client notify(kind: string): Notice
+send notify(kind: string): Notice  needs device
 
 component App
   mutation notice: Notice

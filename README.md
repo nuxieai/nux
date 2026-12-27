@@ -46,7 +46,7 @@ So we built Nux from the ground up:
 
 To make an engine like Nux work cleanly — compact bytecode, strict App Store compliance, and effortless authoring — we built **Primer**, a small, token-efficient declarative language designed for agents (and easy for humans to read top to bottom).
 
-Every `.pr` file describes what's on screen and what a tap does. Its compiler communicates how to write the language — naming the exact line, the rule, and the fix on every refusal, with `nux explain` on tap — so an agent that has never seen Primer before can be productive with it from day one. Headless `.test.pr` files verify complete user journeys without a phone or simulator. Primer is inspired by [Exact](https://github.com/expo/exact)'s Contract lang, but designed for server-driven UIs.
+Every `.pr` file describes what's on screen, what capabilities it requires (`needs`), and what a tap does. Its compiler communicates how to write the language — naming the exact line, the rule, and the fix on every refusal, with `nux explain`, `nux fix`, and `nux migrate` on tap — so an agent that has never seen Primer before can be productive with it from day one. Headless `.test.pr` files verify complete user journeys without a phone or simulator. Primer is inspired by [Exact](https://github.com/expo/exact)'s Contract lang, but designed for server-driven UIs.
 
 **`main.pr`**
 
@@ -240,11 +240,14 @@ Every command accepts `--json`, making it straightforward to drive `nux` from co
 | `nux init [dir]` | Scaffolds `nux.toml`, `main.pr`, and `main.test.pr` (pass `--nuxie` when targeting Nuxie) |
 | `nux check <dir>` | Compiles all `.pr` files, validates assets/WGSL/GLB, and runs all `.test.pr` tests |
 | `nux test <dir>` | Runs `.test.pr` stories and `take` blocks headlessly (`--filter <pattern>` supported) |
-| `nux build <dir> <out>` | Compiles to format-30 `plan.bin` + content-addressed assets (`--archive`, `--web-dom`, `--sign-key`) |
+| `nux build <dir> <out>` | Compiles to format-38 `plan.bin` + content-addressed assets (`--archive`, `--web-dom`, `--sign-key`) |
+| `nux fix <paths...>` | Applies machine-applicable compiler fixes across `.pr` files (`--write` / `--diff`) |
+| `nux migrate <id> <paths...>` | Runs versioned Primer codemods (`capabilities-v1`, etc.) across `.pr` files and Markdown (`--write`, `--verify`, `--markdown`) |
 | `nux keygen <out.pem>` | Generates a fresh Ed25519 signing keypair and prints its `nuxpub1:...` public key |
 | `nux sign <bundle>` | Signs or co-signs (`--append`) a `.nux` directory or archive |
 | `nux verify <bundle>` | Runs strict fail-closed Ed25519 + SHA-256 + policy verification offline |
 | `nux explain [topic]` | Prints docs, rules, and wrong→right examples for any Primer keyword, library, or refusal ID |
+| `nux ask <file>` | Inspects `.wgsl`, `.luau`, `.glb`/`.gltf`, audio, or `.pr` files and evaluates layout/steps headlessly (`--eval`) |
 
 ---
 
@@ -267,7 +270,8 @@ This repository is organized into focused Rust crates (edition 2024):
 
 ### Primer compiler & packaging
 - `crates/primer-compile` — Lexer, parser, type/rule checker, built-in `nux/*` & `nuxie/*` library registry, and bytecode plan emitter
-- `crates/primer-plan` — Compact binary plan format (`plan.bin`, format 30) and deterministic encoder/decoder
+- `crates/primer-plan` — Compact binary plan format (`plan.bin`, format 38) and deterministic encoder/decoder
+- `crates/primer-codemod` — Pure, idempotent static codemod engine (`nux fix` and `nux migrate`)
 - `crates/primer-folder` — Multi-file folder compiler, `nux.toml` manifest & external library resolver, and `.nux` packager
 - `crates/primer-web-dom` — Primer-to-Web DOM & CSS compiler (zero WebAssembly for pure-DOM screens)
 - `crates/primer-map` — Lightweight editor source maps, spans, and keyable property metadata

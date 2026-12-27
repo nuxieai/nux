@@ -22,7 +22,7 @@ event client started()
 shape Asked
   note: string
 
-send client ask(): Asked
+send ask(): Asked  needs device
 
 component App
   mutation asked: Asked  then got
@@ -60,7 +60,7 @@ event client started()
 shape Asked
   note: string
 
-send client ask(): Asked
+send ask(): Asked  needs device
 
 component App
   mutation asked: Asked  then got

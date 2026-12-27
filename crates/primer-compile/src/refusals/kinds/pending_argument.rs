@@ -16,7 +16,7 @@ pub const PENDING_ARGUMENT: Kind = Kind {
 shape Pong
   ok: boolean
 
-send client ping(): Pong
+send ping(): Pong  needs device
 
 component App
   mutation pong: Pong
@@ -26,7 +26,7 @@ component App
 shape Pong
   ok: boolean
 
-send client ping(): Pong
+send ping(): Pong  needs device
 
 component App
   mutation pong: Pong
