@@ -1,7 +1,7 @@
 == 246 after-without-brackets (main.pr)
 
-main.pr:119:11 syntax.expected
-  119 |     after 6h give_up
+main.pr:120:11 syntax.expected
+  120 |     after 6h give_up
       |           ^^
   expected `(`, found a length of time
   fix: Write what the form takes at this place.

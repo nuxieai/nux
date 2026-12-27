@@ -1,7 +1,7 @@
 == 759 take-quoted-name (main.pr)
 
-main.pr:164:6 syntax.expected
-  164 | take "departure"
+main.pr:165:6 syntax.expected
+  165 | take "departure"
       |      ^^^^^^^^^^^
   a `take` is named by a plain name, not in quotes: `take departure`
   fix: Write the name without quotes: `take departure`.

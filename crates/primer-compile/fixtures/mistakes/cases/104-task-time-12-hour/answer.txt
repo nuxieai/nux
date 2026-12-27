@@ -1,7 +1,7 @@
 == 104 task-time-12-hour (main.pr)
 
-main.pr:113:16 number.into_word
-  113 |     after(next 6pm, offer_ready)
+main.pr:114:16 number.into_word
+  114 |     after(next 6pm, offer_ready)
       |                ^^^
   a number runs straight into a word
   fix: Put a space between the number and the word, write the unit of time it means, or write a length as a bare number of points or, in quotes, in `rem`.

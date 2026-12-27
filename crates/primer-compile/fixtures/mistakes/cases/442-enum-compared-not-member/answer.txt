@@ -1,7 +1,7 @@
 == 442 enum-compared-not-member (main.pr)
 
-main.pr:101:16 enum.not_member
-  101 |     if plan == "anual"
+main.pr:102:16 enum.not_member
+  102 |     if plan == "anual"
       |                ^^^^^^^
   `plan` is one of "annual", "monthly" and "annual_offer", and `"anual"` is not one of them, so the two are never equal
   write: if plan == "annual"

@@ -1,7 +1,7 @@
 == 366 products-table (main.pr)
 
-main.pr:26:20 name.unknown
-  26 |   derive catalog = products(Plan, annual=store(ios="stillwater.pro.yearly"))
+main.pr:27:20 name.unknown
+  27 |   derive catalog = products(Plan, annual=store(ios="stillwater.pro.yearly"))
      |                    ^^^^^^^^
   nothing in reach is named `products`; `product`, spelled near it, is a `source` from `"nux/store"`. A `resource` of the root asks a source and holds its answer
   fix: Ask it from a resource of the root, `resource free = product(ios=…, android=…, web=…)`, and read the resource here.

@@ -9,8 +9,6 @@ use super::super::examples::*;
 
 pub(crate) const ORDER: u32 = 11;
 
-pub(crate) const HERE: &str = "here";
-
 pub(crate) const PENDING: &str = "pending";
 
 /// `since(last_seen)`: how long ago a moment was, or a fact last became
@@ -129,7 +127,6 @@ pub(crate) const LARGE: &str = "large";
 pub(crate) const FIT_CONTENT: &str = "fit-content";
 
 pub(crate) const WORDS: &[Word] = &[
-    word(HERE, Place::Value, "True while the app is in front of the person.", EVENING),
     word(PENDING, Place::Value, "`pending(bought)` is true while a send into that mutation is out or waits its turn; of a resource that asks a source, while its ask is out.", PURCHASE),
     word(FAILED, Place::Value, "`failed(bought)` is true when the latest send into that mutation, or the latest ask of that resource, failed with no answer.", PURCHASE),
     word(FAILURE, Place::Value, "`failure(bought)` is why the latest send or ask of that mutation or resource failed: a `Failure` with a `code`, `reason` and `message`, or `none`.", HOST),
@@ -140,7 +137,7 @@ pub(crate) const WORDS: &[Word] = &[
     word(MIN, Place::Field, "After a field's type in a shape: the least and the most. A number's value, a text's length in UTF-16 code units, a list's count. A blank answer passes.", INTAKE),
     word(MAX, Place::Field, "After a field's type in a shape: the least and the most. A number's value, a text's length in UTF-16 code units, a list's count. A blank answer passes.", INTAKE),
     word(FORMAT, Place::Field, "After a text field's type in a shape: `format=\"email\"`, `format=\"url\"` or `format=\"tel\"`, the form the text takes. A blank answer passes.", INTAKE),
-    word(SINCE, Place::Value, "How long ago a moment was, `since(last_seen)`, or a fact last became true, `since(here)`: `none` if it never was.", NUDGE),
+    word(SINCE, Place::Value, "How long ago a moment was, `since(last_seen)`, or a fact last became true, `since(app.open)`: `none` if it never was.", NUDGE),
     word(EXIT, Place::Action, "Ends the Experience once the action is done, wherever in the action it is written, and takes every component off screen.", HELLO),
     word(GO, Place::Value, "`nav = go(nav, path(\"home\"))` goes back to that place if it is showing, closing what is over it; if not, pushes it.", ONBOARDING),
     word(BACK, Place::Value, "`nav = back(nav)` closes the component on top and shows the one under it; with none showing it changes nothing.", ONBOARDING),

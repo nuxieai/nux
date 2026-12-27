@@ -1,7 +1,7 @@
 == 962 goal-segment (main.pr)
 
-main.pr:8:1 goal.segment
-  8 | goal segment "pro" within 14d
+main.pr:9:1 goal.segment
+  9 | goal segment "pro" within 14d
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   segment goals are not supported: a goal measures an event
   fix: Name the event to measure at the top of the root file instead: `goal "$purchase_completed" within 14d`.

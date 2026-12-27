@@ -1,8 +1,8 @@
 == 960 goal-twice (main.pr)
 
-main.pr:9:1 goal.place
-  9 | goal "trial_started" within 7d
-    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+main.pr:10:1 goal.place
+  10 | goal "trial_started" within 7d
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   this Experience already has a `goal` line, and it may have at most one
   fix: Keep one `goal` line at the top of `main.pr` and remove this second one.
 

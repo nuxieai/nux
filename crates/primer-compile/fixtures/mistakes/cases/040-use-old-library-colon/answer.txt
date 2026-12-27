@@ -6,8 +6,8 @@ main.pr:2:41 use.not_found
   no file handed in, and no library the compiler ships, is `nuxie:person`
   fix: Correct the path. Paths start at the Experience's folder and leave out `.pr`; `nux/…` or `nuxie/…` names a library the compiler ships.
 
-main.pr:86:5 use.missing
-  86 |     track("paywall_closed")
+main.pr:87:5 use.missing
+  87 |     track("paywall_closed")
      |     ^^^^^
   `track` is a send with no answer type from `"nuxie/person"`, and this file does not bring it in
   write: use track from "nuxie/person"

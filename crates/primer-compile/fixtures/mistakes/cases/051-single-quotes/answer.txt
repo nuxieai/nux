@@ -1,7 +1,7 @@
 == 051 single-quotes (main.pr)
 
-main.pr:86:11 foreign.single_quote
-  86 |     track('paywall_closed')
+main.pr:87:11 foreign.single_quote
+  87 |     track('paywall_closed')
      |           ^^^^^^^^^^^^^^^^
   Nux has no `'` around text; text is quoted with `"`
   write: track("paywall_closed")

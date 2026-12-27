@@ -1,7 +1,7 @@
 == 256 persist-before-name (main.pr)
 
-main.pr:27:9 persist.place
-  27 |   state persist plan = "annual"
+main.pr:28:9 persist.place
+  28 |   state persist plan = "annual"
      |         ^^^^^^^
   `persist` is written before the state's name
   fix: Write the value on the state's line, then `persist`: `state goal = "" persist`.

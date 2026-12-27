@@ -1,7 +1,7 @@
 == 400 count-of-a-state (main.pr)
 
-main.pr:38:26 fact.history_args
-  38 |   resource shown = count(counted_event)
+main.pr:39:26 fact.history_args
+  39 |   resource shown = count(counted_event)
      |                          ^^^^^^^^^^^^^
   what is counted is fixed when the plan is made, so her device can count it with no connection, and this reads something that changes
   fix: Write the name itself, `count("offer_shown")`; for two names, read two counts and choose between them.

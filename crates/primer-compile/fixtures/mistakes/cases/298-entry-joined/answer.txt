@@ -1,7 +1,7 @@
 == 298 entry-joined (main.pr)
 
-main.pr:143:32 entry.value
-  143 |         Paywall(headline=`At ${e}`, plans=offered, selected=plan, busy=pending(bought), failed=purchase_failed, select=choose, buy=buy, restore=restore_purchases, close=close)  presentation="sheet" swipe="close"
+main.pr:144:32 entry.value
+  144 |         Paywall(headline=`At ${e}`, plans=offered, selected=plan, busy=pending(bought), failed=purchase_failed, select=choose, buy=buy, restore=restore_purchases, close=close)  presentation="sheet" swipe="close"
       |                                ^
   An entry is read by its `id`, `name` and `params`, and handed on as an `Entry`. It is not joined into text, saved or sent.
   fix: Join what identifies it: `e.name`, `e.params.id`.

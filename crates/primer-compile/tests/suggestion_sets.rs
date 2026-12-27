@@ -104,7 +104,7 @@ const DECLARED: &[(&str, Extra)] = &[
 /// words, the tags and the ways to present.
 const WORDS: &[&str] = &[
     "number", "boolean", "string", "duration", "moment", "action", "map", "enum", "exit",
-    "here", "column", "row", "box", "stack", "scroll", "spacer", "text", "image", "symbol", "video", "button", "input",
+    "column", "row", "box", "stack", "scroll", "spacer", "text", "image", "symbol", "video", "button", "input",
     "toggle", "slider", "select", "option", "progress", "push", "sheet", "cover", "fade", "none", "move",
 ];
 

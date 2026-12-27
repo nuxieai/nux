@@ -1,7 +1,7 @@
 == 060 enum-as-string (main.pr)
 
-main.pr:27:15 type.unknown
-  27 |   state plan: Plan = "annual"  persist
+main.pr:28:15 type.unknown
+  28 |   state plan: Plan = "annual"  persist
      |               ^^^^
   `Plan` is not a type; expected `number`, `boolean`, `string`, `duration` or `moment`, a `shape` in reach, or an `enum<…>`
   fix: Use a built-in type, write the values it holds where it is used, inside `enum<` and `>`, each in quotes, or declare `shape Plan` with its fields.

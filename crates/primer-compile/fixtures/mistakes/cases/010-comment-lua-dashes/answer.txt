@@ -1,7 +1,7 @@
 == 010 comment-lua-dashes (main.pr)
 
-main.pr:27:3 comment.dashes
-  27 |   -- the plan she picked
+main.pr:28:3 comment.dashes
+  28 |   -- the plan she picked
      |   ^^^^^^^^^^^^^^^^^^^^^^
   a comment starts with `//`, not `--`
   write: // the plan she picked

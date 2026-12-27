@@ -1,7 +1,7 @@
 == 273 stack-key-name (main.pr)
 
-main.pr:141:29 stack.key
-  141 |     for e in stack(nav) key=e.name
+main.pr:142:29 stack.key
+  142 |     for e in stack(nav) key=e.name
       |                             ^^^^^^
   A row of the stack is kept by its entry's `id`, which no other entry ever has.
   fix: Write `key=e.id`.

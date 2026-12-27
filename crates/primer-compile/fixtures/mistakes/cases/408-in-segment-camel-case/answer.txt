@@ -1,7 +1,7 @@
 == 408 in-segment-camel-case (main.pr)
 
-main.pr:23:24 name.unknown
-  23 |   resource returning = inSegment("returning")
+main.pr:24:24 name.unknown
+  24 |   resource returning = inSegment("returning")
      |                        ^^^^^^^^^
   nothing in reach is named `inSegment`; `in_segment`, spelled near it, is a `source` from `"nuxie/segments"`, and this file does not bring it in
   fix: Write `in_segment` here, and add `use in_segment from "nuxie/segments"` at the top of this file, after its other `use` lines.

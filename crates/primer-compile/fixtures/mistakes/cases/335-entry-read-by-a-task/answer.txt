@@ -1,7 +1,7 @@
 == 335 entry-read-by-a-task (main.pr)
 
-main.pr:96:21 entry.value
-  96 |   task remind  when kept != none
+main.pr:97:21 entry.value
+  97 |   task remind  when kept != none
      |                     ^^^^
   a task's `when` and `key` are judged from what is saved, and an entry is not saved
   fix: Keep what the condition needs in a state of its own, set where the entry is kept: `has_kept = true`, `kept_name = e.name`.

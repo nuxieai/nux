@@ -1,7 +1,7 @@
 == 098 go-swift-labels (main.pr)
 
-main.pr:77:32 syntax.expected
-  77 |           nav = replace(nav, to: path("done"))
+main.pr:78:32 syntax.expected
+  78 |           nav = replace(nav, to: path("done"))
      |                                ^
   expected `,` or `)`, found `:`
   fix: Write what the form takes at this place.

@@ -2669,7 +2669,6 @@ super::written_places! {
     VideoLoopBounds,
     VideoReentry,
     WeightWord,
-    WordCalled,
     WordNotValue,
 }
 

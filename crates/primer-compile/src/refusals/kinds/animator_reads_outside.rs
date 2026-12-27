@@ -9,7 +9,7 @@ pub(crate) const ORDER: u32 = 459;
 pub const ANIMATOR_READS_OUTSIDE: Kind = Kind {
     id: "animator.reads_outside",
     unit: Unit::Place,
-    rule: "An `animator`'s `when=`, `blend by=`, `mix` weight, and `layer mix=` expressions may read only the component's own props, state, and local derives, never host resources, facts, `here`, `since()`, or `env()`.",
+    rule: "An `animator`'s `when=`, `blend by=`, `mix` weight, and `layer mix=` expressions may read only the component's own props, state, and local derives, never host resources, facts, `app.open`, `since()`, or `env()`.",
     fix: "Pass the value in as a prop on this component and read the prop in the `animator`.",
     wrong: wrong(main!("\
 routes nav

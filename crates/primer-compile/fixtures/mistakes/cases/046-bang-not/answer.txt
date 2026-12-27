@@ -1,7 +1,7 @@
 == 046 bang-not (main.pr)
 
-main.pr:50:59 foreign.bang_before_value
-  50 |     if (who.plan == none or who.plan == some("free")) and !pro
+main.pr:51:59 foreign.bang_before_value
+  51 |     if (who.plan == none or who.plan == some("free")) and !pro
      |                                                           ^
   Nux has no `!` before a value; `not` is a word, and binds looser than a comparison
   fix: Write `not` in place of `!`, with what it applies to in brackets when that is more than one value: `not (a == b)`. Where one value fits, as in an attribute, bracket the whole: `disabled=(not ready)`.

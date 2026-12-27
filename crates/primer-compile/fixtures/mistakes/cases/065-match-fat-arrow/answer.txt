@@ -1,7 +1,7 @@
 == 065 match-fat-arrow (main.pr)
 
-main.pr:38:11 match.subject
-  38 |     match headline
+main.pr:39:11 match.subject
+  39 |     match headline
      |           ^^^^^^^^
   a `match` takes a value that may be `none`, and `headline` is an `enum<"calm", "sleep">`
   write: headline == "calm" ? "Ten quiet minutes,\nevery day." : "Fall asleep\nin ten minutes."

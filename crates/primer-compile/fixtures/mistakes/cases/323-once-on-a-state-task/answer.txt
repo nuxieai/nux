@@ -1,7 +1,7 @@
 == 323 once-on-a-state-task (main.pr)
 
-main.pr:113:12 once.inside
-  113 |     change(once(offer_ready))
+main.pr:114:12 once.inside
+  114 |     change(once(offer_ready))
       |            ^^^^
   `offer_time`'s `when` reads only what an Experience holds, so it never starts one, and `once` limits how often one starts
   fix: Inside an Experience, keep a state: `state offered = false`, and `if not offered` in the action.

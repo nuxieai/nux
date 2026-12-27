@@ -244,7 +244,7 @@ impl Values {
                 | Read::Fact(_)
                 | Read::Resource(_)
                 | Read::Value { .. }
-                | Read::Here
+                | Read::AppOpen
                 | Read::Mutation(_)
                 | Read::Let(_) => None,
             },

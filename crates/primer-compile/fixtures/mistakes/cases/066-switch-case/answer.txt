@@ -1,7 +1,7 @@
 == 066 switch-case (main.pr)
 
-main.pr:38:5 foreign.switch_keyword
-  38 |     switch headline
+main.pr:39:5 foreign.switch_keyword
+  39 |     switch headline
      |     ^^^^^^
   Nux has no `switch`; choose with `?` and `:`, comparing `headline` with each value
   fix: Write `if`, comparing the value with the first case's, in place of `switch` and its first `case`, and `else if` with the next comparison for each case after it, each with its lines beneath it.

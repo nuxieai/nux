@@ -1,7 +1,7 @@
 == 767 question-dot-on-plain-value (main.pr)
 
-main.pr:59:10 option.question_dot
-  59 |       if annual_product?.owned or monthly_product.owned
+main.pr:60:10 option.question_dot
+  60 |       if annual_product?.owned or monthly_product.owned
      |          ^^^^^^^^^^^^^^^^^^^^^
   `?.` is not read, and `annual_product` is never `none`: read its field with `.`
   write: if annual_product.owned or monthly_product.owned

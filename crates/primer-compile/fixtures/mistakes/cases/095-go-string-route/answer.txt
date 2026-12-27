@@ -1,7 +1,7 @@
 == 095 go-string-route (main.pr)
 
-main.pr:56:25 router.location
-  56 |         nav = push(nav, paywall)
+main.pr:57:25 router.location
+  57 |         nav = push(nav, paywall)
      |                         ^^^^^^^
   A place to go is written `path("<route>", <values>)`, which is checked against the `routes` table: the route exists, and it is given each parameter its path names.
   fix: Write `path("paywall")`, with the name quoted.

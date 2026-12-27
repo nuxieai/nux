@@ -1,7 +1,7 @@
 == 853 preview-root-component (main.pr)
 
-main.pr:165:3 preview.root
-  165 |   Stillwater
+main.pr:166:3 preview.root
+  166 |   Stillwater
       |   ^^^^^^^^^^
   `Stillwater` is the root component, which runs the Experience and takes no `preview`
   fix: Preview a component the Experience shows instead of the root.

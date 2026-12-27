@@ -1,7 +1,7 @@
 == 100 task-inside-action (main.pr)
 
-main.pr:88:10 syntax.after_end
-  88 |     task later  when offer_due
+main.pr:89:10 syntax.after_end
+  89 |     task later  when offer_due
      |          ^^^^^
   expected the end of the line, found `later`
   fix: Remove what follows, or put it on a line of its own.

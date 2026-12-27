@@ -1,7 +1,7 @@
 == 746 media-picture-in-action (main.pr)
 
-main.pr:76:17 source.sent
-  76 |     send made = picture(model="xai/grok-imagine-image-2.0", prompt=wish)
+main.pr:77:17 source.sent
+  77 |     send made = picture(model="xai/grok-imagine-image-2.0", prompt=wish)
      |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   `picture` is a `source`, which a `resource` of the root asks and asks again as what it reads changes; no line sends it
   fix: Ask the source with `resource name = source(…)` in the root and read the resource, or declare what makes something happen with `send`.

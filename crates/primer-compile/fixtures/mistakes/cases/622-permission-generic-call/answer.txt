@@ -1,7 +1,7 @@
 == 622 permission-generic-call (main.pr)
 
-main.pr:149:5 name.unknown
-  149 |     request_permission("notifications")
+main.pr:150:5 name.unknown
+  150 |     request_permission("notifications")
       |     ^^^^^^^^^^^^^^^^^^
   nothing in reach is named `request_permission`
   fix: Declare `action request_permission` in this component, or run an action in reach.

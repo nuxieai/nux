@@ -1,7 +1,7 @@
 == 964 goal-zero-limit (main.pr)
 
-main.pr:8:35 goal.limit
-  8 | goal "$purchase_completed" within 0d
+main.pr:9:35 goal.limit
+  9 | goal "$purchase_completed" within 0d
     |                                   ^^
   `0d` is zero: a goal's time limit must be greater than zero and at most 90 days
   fix: Write a time limit between `1m` and `90d`, such as `goal "$purchase_completed" within 14d`.

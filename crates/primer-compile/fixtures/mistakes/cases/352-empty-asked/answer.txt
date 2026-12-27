@@ -1,7 +1,7 @@
 == 352 empty-asked (main.pr)
 
-main.pr:130:8 stack.empty_asked
-  130 |     if empty(nav)
+main.pr:131:8 stack.empty_asked
+  131 |     if empty(nav)
       |        ^^^^^^^^^^
   `empty(nav)` empties the stack: it gives the router with nothing showing, and answers no question.
   fix: Ask whether nothing is showing with `depth(nav) == 0`.

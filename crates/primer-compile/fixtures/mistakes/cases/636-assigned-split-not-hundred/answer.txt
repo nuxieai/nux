@@ -1,7 +1,7 @@
 == 636 assigned-split-not-hundred (main.pr)
 
-main.pr:37:73 assigned.split
-  37 |   resource headline: enum<"calm", "sleep"> = assigned("headline", split="60 30")
+main.pr:38:73 assigned.split
+  38 |   resource headline: enum<"calm", "sleep"> = assigned("headline", split="60 30")
      |                                                                         ^^^^^^^
   `split="60 30"` totals 90, not 100: the shares across the versions must total 100
   fix: Write one positive whole number per version in enum order so `split=` and `holdout=` total 100, such as `split="80 20"` or `split="72 18", holdout=10`, or omit `split=` to share evenly.

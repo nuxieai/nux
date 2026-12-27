@@ -2460,7 +2460,7 @@ impl<'a> Checker<'a> {
                         }
                     }
                     out::Read::Resource(_) | out::Read::Asked(_) => return Some((expr.span, "a resource")),
-                    out::Read::Here => return Some((expr.span, "`here`")),
+                    out::Read::AppOpen => return Some((expr.span, "`app.open`")),
                     _ => return Some((expr.span, "a value that is not written out")),
                 },
                 out::ExprKind::Template(parts) => {
@@ -2518,7 +2518,7 @@ impl<'a> Checker<'a> {
                         }
                     }
                     out::Read::Resource(_)
-                    | out::Read::Here
+                    | out::Read::AppOpen
                     | out::Read::Asked(_)
                     | out::Read::Mutation(_)
                     | out::Read::State(_)
@@ -3126,7 +3126,7 @@ impl<'a> Checker<'a> {
                     span: task.needs.span.unwrap_or(task.name.span),
                     ty: Ty::Boolean,
                     kind: if decl_needs_ui {
-                        out::ExprKind::Read(out::Read::Here)
+                        out::ExprKind::Read(out::Read::AppOpen)
                     } else {
                         out::ExprKind::Boolean(true)
                     },
@@ -3138,7 +3138,7 @@ impl<'a> Checker<'a> {
                 let app_open = out::Expr {
                     span: task.needs.span.unwrap_or(raw_when.span),
                     ty: Ty::Boolean,
-                    kind: out::ExprKind::Read(out::Read::Here),
+                    kind: out::ExprKind::Read(out::Read::AppOpen),
                 };
                 out::Expr {
                     span: raw_when.span,
@@ -3757,7 +3757,7 @@ impl<'a> Checker<'a> {
                 | out::Read::Parameter(_)
                 | out::Read::Resource(_)
                 | out::Read::Value { .. }
-                | out::Read::Here
+                | out::Read::AppOpen
                 | out::Read::Mutation(_)
                 | out::Read::Asked(_)
                 | out::Read::Let(_) => Clock(false),
@@ -3964,7 +3964,7 @@ impl<'a> Checker<'a> {
                 | out::Read::Fact(_)
                 | out::Read::Resource(_)
                 | out::Read::Value { .. }
-                | out::Read::Here
+                | out::Read::AppOpen
                 | out::Read::Let(_) => {}
             },
             out::ExprKind::Field { of, .. }
@@ -4044,7 +4044,7 @@ impl<'a> Checker<'a> {
             }
             match &expr.kind {
                 out::ExprKind::Read(read) => match read {
-                    out::Read::Here => return true,
+                    out::Read::AppOpen => return true,
                     out::Read::Matched(id) => {
                         if let Some(subject) = self.matched_subject(*id) {
                             work.push(subject);
@@ -4083,21 +4083,21 @@ impl<'a> Checker<'a> {
                 return false;
             }
             match &expr.kind {
-                out::ExprKind::Read(out::Read::Here) => return true,
+                out::ExprKind::Read(out::Read::AppOpen) => return true,
                 out::ExprKind::Binary { operator: syn::Operator::Or, left, right } => {
                     work.push(right);
                     work.push(left);
                 }
                 out::ExprKind::Binary { operator: syn::Operator::Equal, left, right } => {
-                    if (matches!(left.kind, out::ExprKind::Read(out::Read::Here)) && matches!(right.kind, out::ExprKind::Boolean(true)))
-                        || (matches!(right.kind, out::ExprKind::Read(out::Read::Here)) && matches!(left.kind, out::ExprKind::Boolean(true)))
+                    if (matches!(left.kind, out::ExprKind::Read(out::Read::AppOpen)) && matches!(right.kind, out::ExprKind::Boolean(true)))
+                        || (matches!(right.kind, out::ExprKind::Read(out::Read::AppOpen)) && matches!(left.kind, out::ExprKind::Boolean(true)))
                     {
                         return true;
                     }
                 }
                 out::ExprKind::Binary { operator: syn::Operator::NotEqual, left, right } => {
-                    if (matches!(left.kind, out::ExprKind::Read(out::Read::Here)) && matches!(right.kind, out::ExprKind::Boolean(false)))
-                        || (matches!(right.kind, out::ExprKind::Read(out::Read::Here)) && matches!(left.kind, out::ExprKind::Boolean(false)))
+                    if (matches!(left.kind, out::ExprKind::Read(out::Read::AppOpen)) && matches!(right.kind, out::ExprKind::Boolean(false)))
+                        || (matches!(right.kind, out::ExprKind::Read(out::Read::AppOpen)) && matches!(left.kind, out::ExprKind::Boolean(false)))
                     {
                         return true;
                     }
@@ -4121,15 +4121,15 @@ impl<'a> Checker<'a> {
             match &expr.kind {
                 out::ExprKind::Not(inner) if self.holds_when_here(inner) => return true,
                 out::ExprKind::Binary { operator: syn::Operator::Equal, left, right } => {
-                    if (matches!(left.kind, out::ExprKind::Read(out::Read::Here)) && matches!(right.kind, out::ExprKind::Boolean(false)))
-                        || (matches!(right.kind, out::ExprKind::Read(out::Read::Here)) && matches!(left.kind, out::ExprKind::Boolean(false)))
+                    if (matches!(left.kind, out::ExprKind::Read(out::Read::AppOpen)) && matches!(right.kind, out::ExprKind::Boolean(false)))
+                        || (matches!(right.kind, out::ExprKind::Read(out::Read::AppOpen)) && matches!(left.kind, out::ExprKind::Boolean(false)))
                     {
                         return true;
                     }
                 }
                 out::ExprKind::Binary { operator: syn::Operator::NotEqual, left, right } => {
-                    if (matches!(left.kind, out::ExprKind::Read(out::Read::Here)) && matches!(right.kind, out::ExprKind::Boolean(true)))
-                        || (matches!(right.kind, out::ExprKind::Read(out::Read::Here)) && matches!(left.kind, out::ExprKind::Boolean(true)))
+                    if (matches!(left.kind, out::ExprKind::Read(out::Read::AppOpen)) && matches!(right.kind, out::ExprKind::Boolean(true)))
+                        || (matches!(right.kind, out::ExprKind::Read(out::Read::AppOpen)) && matches!(left.kind, out::ExprKind::Boolean(true)))
                     {
                         return true;
                     }

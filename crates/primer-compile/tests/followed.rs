@@ -477,16 +477,26 @@ fn place(by: Written) -> Case {
             Row::main("name.wrong_role", derive("failed")).what("`failed`").or(&[("derive d = failed", "derive d = failed(asked)")]),
             Row::main("name.wrong_role", asking(&[("  derive d = n\n", "  derive d = current\n")])).what("`current`").or(&[("derive d = current", "derive d = current(glow)")]),
         ]),
-        W::SinceAlone => Row::main("name.wrong_role", derive("since")).or(&[("derive d = since", "derive d = since(here)")]).into(),
+        W::SinceAlone => Row::main("name.wrong_role", derive("since")).or(&[("derive d = since", "derive d = since(when)")]).into(),
         W::SinceForm => Case::Rows(vec![
-            Row::main("since.argument", derive("since()")).what("no value").or(&[("since()", "since(here)")]),
-            Row::main("since.argument", derive("since(of=here)")).what("a named value").or(&[("since(of=here)", "since(here)")]),
+            Row::main("since.argument", derive("since()")).what("no value").or(&[("since()", "since(when)")]),
+            Row::main("since.argument", derive("since(of=when)")).what("a named value").or(&[("since(of=when)", "since(when)")]),
         ]),
-        W::SinceNotFact => derive_row("since.argument", "since(flag)", &["since(here)".into(), "since(when)".into()]).into(),
-        W::SinceCaseName => {
-            derive_row("since.argument", "match some(here) { case some(h) => since(h), case none => none }", &["match some(here) { case some(h) => since(here), case none => none }".into()])
-                .into()
-        }
+        W::SinceNotFact => Row::main("since.argument", derive("since(flag)"))
+            .what("`since(flag)`")
+            .or(&[("routes nav\n", "use app from \"nux/app\"\n\nroutes nav\n"), ("derive d = since(flag)", "derive d = since(app.open)")])
+            .or(&[("derive d = since(flag)", "derive d = since(when)")])
+            .into(),
+        W::SinceCaseName => Row::main(
+            "since.argument",
+            base(&[
+                ("routes nav\n", "use app from \"nux/app\"\n\nroutes nav\n"),
+                ("  derive d = n\n", "  derive d = match some(app.open) { case some(h) => since(h), case none => none }\n"),
+            ]),
+        )
+        .what("`match some(app.open) { case some(h) => since(h), case none => none }`")
+        .or(&[("since(h)", "since(app.open)")])
+        .into(),
         W::SinceLength => derive_row("since.argument", "since(delay)", &["since(when) >= delay".into()]).into(),
         W::SinceType => derive_row("since.argument", "since(n)", &["since(when)".into()]).into(),
         W::WordNotValue => Row::main("name.wrong_role", derive("exit")).or(&[("derive d = exit", "derive d = n")]).into(),
@@ -722,7 +732,6 @@ fn place(by: Written) -> Case {
         W::RequestAsValue => Row::main("name.wrong_role", derive("exit()"))
             .or(&[("derive d = exit()", "derive d = n"), ("  action begin\n    n = 1\n", "  action begin\n    exit\n")])
             .into(),
-        W::WordCalled => Row::main("name.wrong_role", derive("here(1)")).or(&[("here(1)", "twice(1)")]).into(),
         W::RunsCalled => Row::main("name.wrong_role", derive("finish()"))
             .or(&[("derive d = finish()", "derive d = twice(1)"), ("  action begin\n    n = 1\n", "  action begin\n    finish\n")])
             .into(),
@@ -788,7 +797,7 @@ fn place(by: Written) -> Case {
         W::CasesOneType => Row::main("type.mismatch", derive("match maybe { case none => \"none\", case some(m) => 2 }")).or(&[("case some(m) => 2", "case some(m) => \"some\"")]).into(),
         // Lines of an action.
         W::LineWord => Row::main("name.wrong_role", line("since")).or(&[("    since\n", "    finish\n")]).into(),
-        W::SinceBrackets => Row::main("syntax.after_end", derive("since here")).or(&[("since here", "since(here)")]).into(),
+        W::SinceBrackets => Row::main("syntax.after_end", derive("since when")).or(&[("since when", "since(when)")]).into(),
         W::GivenQuoted => Row::main(
             "syntax.expected",
             tested(&[
@@ -1332,7 +1341,7 @@ fn place(by: Written) -> Case {
         // Routes and what runs.
         W::RunnableFill => Row::main("name.wrong_role", base(&[("close=begin", "close=note")])).or(&[("close=note", "close=begin")]).or(&[("close=note", "close=exit")]).into(),
         W::RunnablePress => Case::Rows(vec![
-            Row::main("name.wrong_role", base(&[("press=close", "press=here")])).what("with action props").or(&[("press=here", "press=pick")]).or(&[("press=here", "press=close")]),
+            Row::main("name.wrong_role", base(&[("press=close", "press=when")])).what("with action props").or(&[("press=when", "press=pick")]).or(&[("press=when", "press=close")]),
             Row::main("name.wrong_role", PANEL).what("with no action prop").or(&[("press=taps", "press=tap")]),
         ]),
         W::RunnableTask => Row::main("name.wrong_role", base(&[("  action finish\n", "  task later  when flag\n    after(1d, note)\n  action finish\n")]))
@@ -3134,7 +3143,7 @@ fn general_rows() -> Vec<(&'static str, Row)> {
         ("plan.no_instruction", kind_row("plan.no_instruction").or(&[("delay = delay * 2", "delay = 4s")])),
         ("route.leading_not_fixed", kind_row("route.leading_not_fixed").or(&[("leave(days)", "leave(3)")])),
         ("since.combined", kind_row("since.combined").or(&[("since(opened) > since(paid)", "since(opened) > 3d and since(paid) < 1d")])),
-        ("since.stale", kind_row("since.stale").or(&[("[match since(here) { case some(ago) => ago, case none => 0s }]", "[1d]")])),
+        ("since.stale", kind_row("since.stale").or(&[("[match since(app.open) { case some(ago) => ago, case none => 0s }]", "[1d]")])),
         (
             "since.shown",
             kind_row("since.shown").or(&[("component App\n", "component App\n  derive long_away = away >= 3d\n"), ("long=away >= 3d", "long=long_away")]),

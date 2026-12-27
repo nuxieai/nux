@@ -1,7 +1,7 @@
 == 368 product-typed-plan (main.pr)
 
-main.pr:23:28 type.unknown
-  23 |   resource annual_product: Plan = product(ios="stillwater.pro.yearly", android="pro:yearly")
+main.pr:24:28 type.unknown
+  24 |   resource annual_product: Plan = product(ios="stillwater.pro.yearly", android="pro:yearly")
      |                            ^^^^
   `Plan` is not a type; expected `number`, `boolean`, `string`, `duration` or `moment`, a `shape` in reach, or an `enum<…>`
   fix: Use a built-in type, write the values it holds where it is used, inside `enum<` and `>`, each in quotes, or declare `shape Plan` with its fields.

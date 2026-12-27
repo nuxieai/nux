@@ -1,7 +1,7 @@
 == 334 state-read-after-it-is-set (main.pr)
 
-main.pr:103:12 persist.missing
-  103 |     plan = chosen
+main.pr:104:12 persist.missing
+  104 |     plan = chosen
       |            ^^^^^^
   `begin_offer` reads `chosen`, and `task offer_starts` can run it after the Experience has left the person's device; `chosen` has no `persist`, so it is back at its starting value by then, and this line does not read the value `begin_offer` sets above it: every line of an action reads the values from before the action ran
   fix: To read the value `begin_offer` sets, name it with `let` and read that name, or to read the value from before `begin_offer` ran, write `persist` last on `state chosen`.

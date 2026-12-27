@@ -1,7 +1,7 @@
 == 155 resource-asks-a-send (main.pr)
 
-main.pr:40:20 send.read
-  40 |   resource seats = seats_left(plan=plan)
+main.pr:41:20 send.read
+  41 |   resource seats = seats_left(plan=plan)
      |                    ^^^^^^^^^^^^^^^^^^^^^
   `seats_left` is a send with an answer type, which makes something happen, and a `resource` asks a `source`, which answers without changing anything
   fix: Declare what the resource asks with `source` in place of `send`, or send it into a mutation from an action.

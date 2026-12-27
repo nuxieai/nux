@@ -301,7 +301,7 @@ fn an_edit_is_the_same_whatever_stands_around_the_form() {
         let written = text.split('\n').nth(line as usize - 1).unwrap_or_default().to_string();
         let mut sources: Vec<(&str, String)> = around.iter().map(|(name, change)| (*name, with_line(text, line, change))).collect();
         let (_, own) = indented(&written);
-        sources.push(("beneath a task, after its schedule", format!("component App\n  task w  when here\n    after(1d, start)\n    {own}\n  action start\n    exit\n")));
+        sources.push(("beneath a task, after its schedule", format!("component App\n  task w  when true\n    after(1d, start)\n    {own}\n  action start\n    exit\n")));
         for (name, source) in sources {
             let expected = match (name, row.write) {
                 ("a non-breaking space before it", Write::Comment(_)) => None,

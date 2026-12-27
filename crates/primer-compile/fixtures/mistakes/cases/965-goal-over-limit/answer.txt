@@ -1,7 +1,7 @@
 == 965 goal-over-limit (main.pr)
 
-main.pr:8:35 goal.limit
-  8 | goal "$purchase_completed" within 91d
+main.pr:9:35 goal.limit
+  9 | goal "$purchase_completed" within 91d
     |                                   ^^^
   `91d` is over 90 days: a goal's time limit is at most 90 days
   fix: Write a time limit between `1m` and `90d`, such as `goal "$purchase_completed" within 14d`.

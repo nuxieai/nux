@@ -1,7 +1,7 @@
 == 766 option-fallback-optional-field-and-right (main.pr)
 
-main.pr:47:27 option.fallback
-  47 |   derive featured_offer = featured?.offer_price ?? annual_product.offer_price
+main.pr:48:27 option.fallback
+  48 |   derive featured_offer = featured?.offer_price ?? annual_product.offer_price
      |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   an option is taken apart with `match`, which says what to use when it is `none`, and `??` is not read
   write: derive featured_offer = match featured { case some(featured) => match featured.offer_price { case some(offer_price) => some(offer_price), case none => annual_product.offer_price }, case none => annual_product.offer_price }

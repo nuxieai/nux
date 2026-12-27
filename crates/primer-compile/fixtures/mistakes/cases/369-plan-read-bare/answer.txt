@@ -1,7 +1,7 @@
 == 369 plan-read-bare (main.pr)
 
-main.pr:49:8 name.wrong_role
-  49 |     if customer.plan == "free" and not pro
+main.pr:50:8 name.wrong_role
+  50 |     if customer.plan == "free" and not pro
      |        ^^^^^^^^
   `customer` is a `source`. A `resource` of the root asks a source and holds its answer
   fix: Declare `shape Customer` with the fields you read, ask it from a resource of the root, `resource who: Customer = customer()`, and read `who.plan` here.

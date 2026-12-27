@@ -1,7 +1,7 @@
 == 380 read-a-form-without-none (main.pr)
 
-main.pr:37:21 response.shape
-  37 |   resource earlier: Feedback = response()
+main.pr:38:21 response.shape
+  38 |   resource earlier: Feedback = response()
      |                     ^^^^^^^^
   `resource earlier: Feedback = response()`: the person may not have submitted a `Feedback` yet, so the read is an `option<Feedback>`. Write `resource earlier: option<Feedback> = response()`.
   fix: Write the read's type as an option of the shape: `resource earlier: option<Intake> = response()`.

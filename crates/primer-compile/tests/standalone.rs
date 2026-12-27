@@ -304,23 +304,6 @@ component App
 ",
         ),
         (
-            "not here",
-            "\
-event client started()
-
-component App
-  state done = false
-  on started
-    noop
-  task away_job  when not here
-    change(finish)
-  action noop
-    done = false
-  action finish
-    done = true
-",
-        ),
-        (
             "explicit needs cloud",
             "\
 event client started()
@@ -474,7 +457,7 @@ component App
   on started
     open
 
-  task finish_soon  when armed and here
+  task finish_soon  when armed  needs ui
     after(5s, complete)
 
   action open

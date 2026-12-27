@@ -1,7 +1,7 @@
 == 276 stack-two-navigators (main.pr)
 
-main.pr:150:5 stack.twice
-  150 |     for s in stack(nav) key=s.id
+main.pr:151:5 stack.twice
+  151 |     for s in stack(nav) key=s.id
       |     ^^^
   The stack is listed once: each entry is one component on screen.
   fix: Remove this `for`, and give the first one an `if e.name == "paywall"` line for each route, naming that route.

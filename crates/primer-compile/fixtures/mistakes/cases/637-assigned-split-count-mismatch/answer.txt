@@ -1,7 +1,7 @@
 == 637 assigned-split-count-mismatch (main.pr)
 
-main.pr:37:73 assigned.split
-  37 |   resource headline: enum<"calm", "sleep"> = assigned("headline", split="100")
+main.pr:38:73 assigned.split
+  38 |   resource headline: enum<"calm", "sleep"> = assigned("headline", split="100")
      |                                                                         ^^^^^
   `split="100"` has 1 share, and the enum has 2 versions ("calm", "sleep"): write one share per version in order
   fix: Write one positive whole number per version in enum order so `split=` and `holdout=` total 100, such as `split="80 20"` or `split="72 18", holdout=10`, or omit `split=` to share evenly.

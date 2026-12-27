@@ -1,7 +1,7 @@
 == 358 presentation-move (main.pr)
 
-main.pr:149:42 enum.not_member
-  149 |         Done(close=finish)  presentation="move"
+main.pr:150:42 enum.not_member
+  150 |         Done(close=finish)  presentation="move"
       |                                          ^^^^^^
   `presentation` is one of "push", "sheet", "cover", "fade", "none" and "custom", and `"move"` is not one of them
   fix: Write one of them, such as `presentation="push"`.

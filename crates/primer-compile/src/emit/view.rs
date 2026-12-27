@@ -4636,7 +4636,7 @@ impl<'p> Emit<'p> {
                     | Read::Fact(_)
                     | Read::Resource(_)
                     | Read::Value { .. }
-                    | Read::Here
+                    | Read::AppOpen
                     | Read::Mutation(_)
                     | Read::Asked(_)
                     | Read::Let(_) => return None,

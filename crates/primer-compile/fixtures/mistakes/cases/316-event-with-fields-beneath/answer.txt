@@ -1,7 +1,7 @@
 == 316 event-with-fields-beneath (main.pr)
 
-main.pr:18:3 event.answer
-  18 |   source: string
+main.pr:19:3 event.answer
+  19 |   source: string
      |   ^^^^^^^^^^^^^^
   lines are written beneath `paywall_requested`, and nothing is written beneath an event
   fix: End the line at its parameters: `event client signed_up(plan: string)`.

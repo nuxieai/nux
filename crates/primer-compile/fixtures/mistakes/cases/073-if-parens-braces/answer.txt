@@ -1,7 +1,7 @@
 == 073 if-parens-braces (main.pr)
 
-main.pr:51:58 foreign.open_brace
-  51 |       if (annual_product.owned or monthly_product.owned) {
+main.pr:52:58 foreign.open_brace
+  52 |       if (annual_product.owned or monthly_product.owned) {
      |                                                          ^
   Nux has no `{`; a block is the lines indented beneath the line that opens it
   fix: Remove the braces: indent the block's lines two spaces beneath its first line, and write a value that needs grouping in brackets, `(value)`.

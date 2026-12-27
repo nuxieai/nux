@@ -1,7 +1,7 @@
 == 966 goal-sub-minute (main.pr)
 
-main.pr:8:35 goal.minute
-  8 | goal "$purchase_completed" within 30s
+main.pr:9:35 goal.minute
+  9 | goal "$purchase_completed" within 30s
     |                                   ^^^
   `30s` is not a whole number of minutes
   fix: Write the limit in whole minutes, hours, or days, such as `15m`, `24h`, or `14d`.

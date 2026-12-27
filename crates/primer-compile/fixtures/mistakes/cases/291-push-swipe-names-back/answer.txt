@@ -1,7 +1,7 @@
 == 291 push-swipe-names-back (main.pr)
 
-main.pr:149:35 swipe.unknown_control
-  149 |         Done(close=finish)  swipe="back"
+main.pr:150:35 swipe.unknown_control
+  150 |         Done(close=finish)  swipe="back"
       |                                   ^^^^^^
   `swipe=` names a control by its `id`: a swipe presses the control with that `id` on the page showing, and the row's own component has one.
   fix: `Done` has these controls: `close`. Write one of them, or give the button that closes it `id="back"`.

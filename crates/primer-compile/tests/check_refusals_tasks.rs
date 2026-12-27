@@ -17,39 +17,39 @@ use support::refusals::*;
 /// shows a component.
 #[test]
 fn a_task_when_here_shows_a_component() {
-    let source = format!("{}  task w  when here\n    change(open)\n", BASE.split("\ncomponent Home").next().unwrap());
+    let source = format!("{}  task w  needs ui\n    change(open)\n", BASE.split("\ncomponent Home").next().unwrap());
     clean(&[("main.pr", &format!("{source}\ncomponent Home\n  props\n    close: action\n"))]);
 }
 
 /// A timed task whose action needs `ui`/`device` must disambiguate between
-/// foreground time (`needs ui` or `and here`) and wall-clock owed delivery
+/// foreground time (`needs ui` or `and app.open`) and wall-clock owed delivery
 /// (`within <dur>`). An immediate `change(...)` task waits implicitly for
 /// `ui`/`device` and is refused only when its `when` contradicts `app.open`.
 #[test]
 fn a_task_that_shows_a_component_needs_here_in_its_when() {
     let timed = |header: &str, schedule: &str| {
         let root = BASE.split("\ncomponent Home").next().unwrap();
-        let states = "  state ready = false\n  state a = false\n  state b = false\n  derive present = here\n";
-        format!("{root}{states}  task w  {header}\n    {schedule}\n\ncomponent Home\n  props\n    close: action\n")
+        let states = "  state ready = false\n  state a = false\n  state b = false\n  derive present = app.open\n";
+        format!("use app from \"nux/app\"\n{root}{states}  task w  {header}\n    {schedule}\n\ncomponent Home\n  props\n    close: action\n")
     };
     for header in [
         "needs ui",
         "when ready  needs ui",
-        "when here",
-        "when here and ready",
-        "when ready and here",
-        "when (here and a) and b",
-        "when a and (b and here)",
+        "when app.open",
+        "when app.open and ready",
+        "when ready and app.open",
+        "when (app.open and a) and b",
+        "when a and (b and app.open)",
     ] {
         clean(&[("main.pr", &timed(header, "after(1h, open)"))]);
     }
     clean(&[("main.pr", &timed("when ready", "after(1h, open)  within 6h"))]);
-    for when in ["here or ready", "ready or here", "not here", "ready", "not (here and ready)", "ready and present"] {
+    for when in ["app.open or ready", "ready or app.open", "not app.open", "ready", "not (app.open and ready)", "ready and present"] {
         refused(&timed(&format!("when {when}"), "after(1h, open)"), "task.here", &format!("{when}\n    after(1h, open)"));
     }
     // Immediate `change(open)` works with zero annotation, unless `when` contradicts `app.open`.
     clean(&[("main.pr", &timed("when ready", "change(open)"))]);
-    refused(&timed("when not here", "change(open)"), "task.here", "not here\n    change(open)");
+    refused(&timed("when not app.open", "change(open)"), "task.here", "not app.open\n    change(open)");
 }
 
 /// The live list's two tasks (`BUILD-11-s4-step5-live-list-plan.md`):
@@ -78,7 +78,7 @@ fn a_task_whose_action_sends_to_the_client_needs_here() {
             "send client buzz()\n{root}  state ready = false\n  task w  when {when}\n    after(1h, nudge)\n  action nudge\n    ping\n  action ping\n    buzz()\n\ncomponent Home\n  props\n    close: action\n"
         )
     };
-    clean(&[("main.pr", &program("ready and here"))]);
+    clean(&[("main.pr", &program("ready  needs ui"))]);
     refused(&program("ready"), "task.here", "ready\n    after(1h, nudge)");
 }
 
@@ -107,8 +107,7 @@ fn message_of(source: &str) -> String {
 fn a_task_that_reads_what_only_the_device_knows_needs_here() {
     let change_task = |when: &str| reading_the_device(&format!("  task w  when {when}\n    change(mark)\n"));
     for when in [
-        "here and pro.owned",
-        "pro.owned and here",
+        "pro.owned  needs ui",
         "ready and pro.owned",
         "late",
         "not seen",
@@ -161,7 +160,7 @@ fn a_task_that_reads_what_only_the_device_knows_has_no_timer() {
 fn what_a_server_event_runs_reads_nothing_only_the_device_knows() {
     let heard = |side: &str, lines: &str| {
         let source = reading_the_device(&format!(
-            "  state asked = false\n  on lapsed\n    begin\n  task check  when asked and here\n    change(open)\n{lines}  action open\n    asked = false\n    nav = push(nav, path(\"home\"))\n"
+            "  state asked = false\n  on lapsed\n    begin\n  task check  when asked  needs ui\n    change(open)\n{lines}  action open\n    asked = false\n    nav = push(nav, path(\"home\"))\n"
         ));
         let sends = if lines.contains("save()") { "shape Saved\n  id: string\nsend server save(): Saved\n" } else { "" };
         let source = source.replacen("\ncomponent App\n", &format!("{sends}routes nav\n  home \"/home\"\n\nevent {side} lapsed()\n\ncomponent App\n"), 1);
@@ -729,8 +728,6 @@ component App
   on started
     open
   task w  when not (app.open and ready)  needs ui
-    change(open)
-  task legacy_ok  when here and not (here and ready)
     change(open)
   action open
     nav = push(nav, path(\"home\"))

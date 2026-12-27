@@ -1,7 +1,7 @@
 == 364 router-back-alone (main.pr)
 
-main.pr:87:5 router.line
-  87 |     back
+main.pr:88:5 router.line
+  88 |     back
      |     ^^^^
   `back` gives a router and changes nothing by itself.
   fix: Store what it gives: `nav = back(nav)`.

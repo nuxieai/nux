@@ -1,7 +1,7 @@
 == 045 double-pipe (main.pr)
 
-main.pr:51:31 foreign.double_pipe
-  51 |       if annual_product.owned || monthly_product.owned
+main.pr:52:31 foreign.double_pipe
+  52 |       if annual_product.owned || monthly_product.owned
      |                               ^^
   Nux has no `||`; `or` joins two conditions, and a `match` gives a value for when one is `none`
   fix: Where `||` joins two conditions, write `or` in its place: `if closed or done`. Where it gives a value to use when the first is `none`, take it apart with `match`: `match name { case some(written) => written, case none => "Guest" }`.

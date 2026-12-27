@@ -126,7 +126,7 @@ impl<'a> Checker<'a> {
                             }
                         }
                     }
-                    Read::Resource(_) | Read::Fact(_) | Read::Here | Read::Mutation(_) | Read::Asked(_) => {
+                    Read::Resource(_) | Read::Fact(_) | Read::AppOpen | Read::Mutation(_) | Read::Asked(_) => {
                         let message = format!(
                             "this `{}` expression reads outside its component's own props, state, and local derives",
                             words::ANIMATOR
@@ -200,7 +200,7 @@ impl<'a> Checker<'a> {
                             stack.push(d);
                         }
                     }
-                    Read::Resource(_) | Read::Fact(_) | Read::Here | Read::Mutation(_) | Read::Asked(_) => return true,
+                    Read::Resource(_) | Read::Fact(_) | Read::AppOpen | Read::Mutation(_) | Read::Asked(_) => return true,
                 },
                 ExprKind::Call(call) => match call {
                     Call::Since(_)

@@ -1,7 +1,7 @@
 == 012 function-keyword (main.pr)
 
-main.pr:58:3 foreign.function_keyword
-  58 |   function choose(picked: enum<"annual", "monthly", "annual_offer">)
+main.pr:59:3 foreign.function_keyword
+  59 |   function choose(picked: enum<"annual", "monthly", "annual_offer">)
      |   ^^^^^^^^
   Nux has no `function`; what changes state is an `action`, and a value worked out from others a `derive`
   fix: Write `action choose` for what changes state, or `derive choose = …` for a value worked out from others; a function of its arguments is a `fn` at the top of a file.

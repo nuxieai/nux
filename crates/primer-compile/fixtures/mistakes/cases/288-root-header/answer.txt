@@ -1,7 +1,7 @@
 == 288 root-header (main.pr)
 
-main.pr:141:5 root.draws
-  141 |     text "Stillwater"
+main.pr:142:5 root.draws
+  142 |     text "Stillwater"
       |     ^^^^^^^^^^^^^^^^^
   The root's view lists the stack. What a person sees is drawn by the components its rows show.
   fix: Move this into the component a row shows.

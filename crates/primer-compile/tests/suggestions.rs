@@ -621,7 +621,7 @@ const MIXED: &[Mixed] = &[
             kind("a resource", &[("<top>", "resource client @: number\n")]),
         ],
         out: &[SHAPE, kind("a function", &[("<top>", "fn @(x: number): number = x\n")])],
-        words: &[("here", "%")],
+        words: &[],
         out_words: &["pending"],
     },
     Mixed {
@@ -640,15 +640,15 @@ const MIXED: &[Mixed] = &[
         kinds: &[kind("a parameter", &[("<params>", ", @: number")])],
         out: &[kind("a fact", &[("<top>", "derive @ = 1\n")])],
         words: &[],
-        out_words: &["here"],
+        out_words: &[],
     },
     Mixed {
         what: "a call for a value",
-        program: "<top>component App\n  derive shown = {}\n",
+        program: "<top>resource client started_at: moment\ncomponent App\n  derive shown = {}\n",
         form: "%(x=4)",
         kinds: &[kind("a function", &[("<top>", "fn @(x: number): number = x\n")]), kind("a shape", &[("<top>", "shape @\n  x: number\n")])],
         out: &[],
-        words: &[("since", "%(here)")],
+        words: &[("since", "%(started_at)")],
         out_words: &[],
     },
     Mixed {
@@ -1067,7 +1067,7 @@ fn a_name_of_another_file_is_offered_exactly_where_use_missing_brings_it_in() {
 /// what is written at the top of `main.pr`, in its root, and after the
 /// root. The libraries' names carry rules of their own (a count, a value
 /// that may be `none`, a send with no answer).
-const IN_REACH: [(&str, &str, &str, &str, &str); 40] = [
+const IN_REACH: [(&str, &str, &str, &str, &str); 39] = [
     ("a function", "total", "fn total(): number = 1\n\n", "", ""),
     ("a shape", "Total", "shape Total\n  n: option<number>\n\n", "", ""),
     ("a fact", "total", "derive total = 3\n\n", "", ""),
@@ -1106,7 +1106,6 @@ const IN_REACH: [(&str, &str, &str, &str, &str); 40] = [
     ("an event of the app", "app_opened", "use app_opened from \"nux/app\"\n\n", "", ""),
     ("a location shown", "navigate", "use navigate from \"nux/app\"\n\n", "", ""),
     ("the request `exit`", "exit", "", "", ""),
-    ("the word `here`", "here", "", "", ""),
     ("the word `since`", "since", "", "", ""),
 ];
 
@@ -1351,7 +1350,7 @@ const WORDS: &[&str] = &[
     "component", "use", "from", "shape", "resource", "send", "mutation", "answers", "fails", "fn", "derive", "enum",
     "props", "state", "action", "view", "routes", "entry", "task", "on", "event", "if", "else", "then", "once", "goal", "within",
     "after", "shown", "do", "when", "every", "change", "next", "for", "match", "and", "or", "not", "none", "true", "false", "client",
-    "server", "map", "open", "exit", "pending", "here", "offline", "sheet", "test",
+    "server", "map", "open", "exit", "pending", "offline", "sheet", "test",
     "given", "clock", "to", "tap", "app", "opens", "closes", "expect", "route", "owed", "held", "ended", "string", "number",
     "boolean", "duration", "moment", "action", "column", "row", "text", "button", "image", "label", "id", "press", "class", "disabled",
 ];

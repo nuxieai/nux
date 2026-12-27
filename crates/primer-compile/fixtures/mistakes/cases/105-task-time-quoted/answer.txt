@@ -1,7 +1,7 @@
 == 105 task-time-quoted (main.pr)
 
-main.pr:113:16 syntax.expected
-  113 |     after(next "18:00", offer_ready)
+main.pr:114:16 syntax.expected
+  114 |     after(next "18:00", offer_ready)
       |                ^^^^^^^
   expected a time of day: `18:00`, found quoted text
   fix: Write what the form takes at this place.

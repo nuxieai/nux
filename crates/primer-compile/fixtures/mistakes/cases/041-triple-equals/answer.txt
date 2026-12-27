@@ -1,7 +1,7 @@
 == 041 triple-equals (main.pr)
 
-main.pr:50:38 foreign.strict_equals
-  50 |     if (who.plan == none or who.plan === some("free")) and not pro
+main.pr:51:38 foreign.strict_equals
+  51 |     if (who.plan == none or who.plan === some("free")) and not pro
      |                                      ^^^
   Nux has no `===`; `==` compares two values of one type
   write: if (who.plan == none or who.plan == some("free")) and not pro

@@ -1,7 +1,7 @@
 == 617 customer-read-assigned (main.pr)
 
-main.pr:97:5 line.not_a_call
-  97 |     who.plan = some("annual")
+main.pr:98:5 line.not_a_call
+  98 |     who.plan = some("annual")
      |     ^^^^^^^^
   expected an action's name or a call, such as `nav = back(nav)` or `finish()`
   fix: Name the action to run, or call it: `choose(annual)`.

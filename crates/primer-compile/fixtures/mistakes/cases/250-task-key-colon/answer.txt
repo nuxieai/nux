@@ -1,7 +1,7 @@
 == 250 task-key-colon (main.pr)
 
-main.pr:104:40 syntax.expected
-  104 |   task offer_ends  when offer_live  key: plan
+main.pr:105:40 syntax.expected
+  105 |   task offer_ends  when offer_live  key: plan
       |                                        ^
   expected `=`, found `:`
   fix: Write what the form takes at this place.

@@ -1,7 +1,7 @@
 == 224 test-in-component (main.pr)
 
-main.pr:143:3 test.file
-  143 |   test "a free customer is shown the paywall"
+main.pr:144:3 test.file
+  144 |   test "a free customer is shown the paywall"
       |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   a test is written in a test file, not inside `Stillwater`
   fix: Move the test to `main.test.pr`, beside `main.pr`, at the top of the file. It needs no `use`: a test finds every name as `main.pr` does.

@@ -1052,15 +1052,6 @@ impl<'a> Checker<'a> {
         let wrap_some = self.want_needs_some(want);
         if let Some(word) = self.word(cx, name) {
             let (message, fix) = match word {
-                ValueWord::Here if matches!(cx.site(), Site::Steps(_)) => {
-                    self.steps_reach(cx, span, &format!("`{name}`, which asks where the person is,"));
-                    return super::poisoned(span);
-                }
-                ValueWord::Here if matches!(cx.site(), Site::Operation(_)) => {
-                    let message = format!("`{name}` is not available inside an `export operation`");
-                    return self.refused_with(cx, span, ids::OPERATION_BODY, message, ids::OPERATION_BODY.remedy());
-                }
-                ValueWord::Here => return read(Ty::Boolean, Read::Here),
                 ValueWord::Since => (
                     format!("`{name}` is called with a moment or a fact, and is not read alone: `{name}(last_seen)`"),
                     Remedy::written(Written::SinceAlone, format!("Call `{name}` with a moment or a fact, in brackets: `{name}(last_seen)`.")),
@@ -1489,12 +1480,12 @@ impl<'a> Checker<'a> {
             return super::poisoned(span);
         }
         // `app.open` from `nux/app` lowers directly to the built-in `AppOpen`
-        // presence fact (`Read::Here`), readable on both client and server and
-        // accepted by `since(app.open)`.
+        // presence fact (`Read::AppOpen`), readable on both client and server
+        // and accepted by `since(app.open)`.
         if matches!(of.kind, ExprKind::Read(Read::Resource(res)) if self.is_app_resource(res.0))
             && name.text == crate::library::APP_OPEN_FIELD
         {
-            return Expr { span, ty: Ty::Boolean, kind: ExprKind::Read(Read::Here) };
+            return Expr { span, ty: Ty::Boolean, kind: ExprKind::Read(Read::AppOpen) };
         }
         let maybe = matches!(of.ty, Ty::Optional(_));
         if maybe {
@@ -1878,13 +1869,9 @@ impl<'a> Checker<'a> {
                     return self.refused_with(cx, span, ids::OPERATION_BODY, message, ids::OPERATION_BODY.remedy());
                 }
                 ValueWord::Since => return self.since(cx, span, arguments),
-                word if word.is_request() => (
+                ValueWord::Exit => (
                     format!("`{text}` is {}: it is a line of an action, and gives no value", word.what()),
                     Remedy::written(Written::RequestAsValue, format!("Write `{text}` alone as a line of an action; a value here comes from a function, a shape or a name read.")),
-                ),
-                word => (
-                    format!("`{text}` is {}, and only a function or a shape is called for a value", word.what()),
-                    Remedy::written(Written::WordCalled, format!("Call a function or a shape here; `{text}` is a word of Nux.")),
                 ),
             };
             return self.refused_with(cx, span, ids::NAME_WRONG_ROLE, message, fix);
@@ -2294,7 +2281,7 @@ impl<'a> Checker<'a> {
         let only = match arguments {
             [only] if only.name.is_none() => only,
             _ => {
-                let message = format!("`{since}` takes one value, unnamed: a moment, such as `{since}(last_seen)`, or a fact, such as `{since}(here)`");
+                let message = format!("`{since}` takes one value, unnamed: a moment, such as `{since}(last_seen)`, or a fact, such as `{since}(app.open)`");
                 let fix = Remedy::written(Written::SinceForm, format!("Hand `{since}` one moment or one fact, in its brackets: `{since}(last_seen)`."));
                 return self.refused_with(cx, span, ids::SINCE_ARGUMENT, message, fix);
             }
@@ -2318,7 +2305,7 @@ impl<'a> Checker<'a> {
                     Written::SinceNotFact,
                     "",
                     &[
-                        format!("hand `{since}` a fact: `{}`, a `{}` at the top of a file, or a boolean `{}` the server answers", words::HERE, words::DERIVE, words::RESOURCE),
+                        format!("hand `{since}` a fact: `app.open`, a `{}` at the top of a file, or a boolean `{}` the server answers", words::DERIVE, words::RESOURCE),
                         format!("hand `{since}` a moment, such as `{since}(last_seen)`"),
                     ],
                     ".",
@@ -2336,7 +2323,7 @@ impl<'a> Checker<'a> {
             other => {
                 let shown = self.show(other);
                 let message = format!("`{since}` takes a moment or a fact, and this is {} `{shown}`", super::article(&shown));
-                let fix = Remedy::written(Written::SinceType, format!("Hand `{since}` a `moment`, such as a resource that holds one, or a fact, such as `{}`.", words::HERE));
+                let fix = Remedy::written(Written::SinceType, format!("Hand `{since}` a `moment`, such as a resource that holds one, or a fact, such as `app.open`."));
                 return self.refused_with(cx, at, ids::SINCE_ARGUMENT, message, fix);
             }
         };
@@ -2512,7 +2499,7 @@ impl<'a> Checker<'a> {
         let matched = cx.matched(local)?;
         let fact = matched.fact.as_ref()?;
         let own = match fact {
-            Read::Here => words::HERE,
+            Read::AppOpen => "app.open",
             Read::Fact(id) => self.facts.get(id.0)?.syntax.name.text.as_str(),
             Read::Resource(id) => self.resources.get(id.0)?.syntax.name.text.as_str(),
             Read::Prop(_)
@@ -2526,33 +2513,42 @@ impl<'a> Checker<'a> {
             | Read::Matched(_) => return None,
         };
         // The fact as the `match` wrote it, inside its `some(…)`, when that
-        // is a plain name that reads the same fact here.
-        let plain = match &matched.subject.kind {
+        // is a plain name (or `<app>.open`) that reads the same fact here.
+        let plain: Option<String> = match &matched.subject.kind {
             syn::ExprKind::Call { name, arguments } if name.text == words::SOME => match arguments.as_slice() {
                 [syn::Argument { name: None, value: inner, .. }] => match &inner.kind {
-                    syn::ExprKind::Name(plain) if self.reads_here(cx, plain).as_ref() == Some(fact) => Some(plain.as_str()),
+                    syn::ExprKind::Name(plain) if self.reads_here(cx, plain).as_ref() == Some(fact) => Some(plain.clone()),
+                    syn::ExprKind::Field { of, name, optional: false }
+                        if *fact == Read::AppOpen && name.text == crate::library::APP_OPEN_FIELD =>
+                    {
+                        match &of.kind {
+                            syn::ExprKind::Name(base)
+                                if matches!(self.find(cx, base, Space::Value), Found::Item(Item::Resource(res)) if self.is_app_resource(res)) =>
+                            {
+                                Some(format!("{base}.{}", name.text))
+                            }
+                            _ => None,
+                        }
+                    }
                     _ => None,
                 },
                 _ => None,
             },
             _ => None,
         };
-        let shown = plain.unwrap_or(own);
+        let shown = plain.as_deref().unwrap_or(own);
         let since = words::SINCE;
         let fix = Remedy::written(
             Written::SinceCaseName,
             format!("`{case_name}` holds the value `{shown}` had when it was matched, not the fact. Hand `{since}` the fact by its own name: `{since}({shown})`."),
         );
-        let write = plain.map(|plain| ids::Edit { at: value.span, text: plain.to_owned() });
+        let write = plain.map(|plain| ids::Edit { at: value.span, text: plain });
         Some((fix, write))
     }
 
-    /// The fact the plain name `name` reads where `cx` is: `here`, a fact
-    /// or a resource. `None` when it reads anything else, or nothing.
+    /// The fact the plain name `name` reads where `cx` is: a fact or a
+    /// resource. `None` when it reads anything else, or nothing.
     fn reads_here(&self, cx: &Cx<'a>, name: &str) -> Option<Read> {
-        if let Some(word) = self.word(cx, name) {
-            return (word == ValueWord::Here).then_some(Read::Here);
-        }
         match self.find(cx, name, Space::Value) {
             Found::Item(Item::Fact(fact)) => Some(Read::Fact(out::FactId(fact))),
             Found::Item(Item::Resource(resource)) => Some(Read::Resource(out::ResourceId(resource))),
@@ -2562,12 +2558,12 @@ impl<'a> Checker<'a> {
     }
 
     /// Whether a boolean value is a fact, which keeps the moment it last
-    /// became true: `here`, a `resource` the server answers, or a `derive`
+    /// became true: `app.open`, a `resource` the server answers, or a `derive`
     /// outside any component.
     fn is_fact(&self, value: &Expr) -> bool {
         match &value.kind {
             ExprKind::Read(read) => match read {
-                Read::Here | Read::Fact(_) => true,
+                Read::AppOpen | Read::Fact(_) => true,
                 Read::Resource(resource) => self.resources.get(resource.0).is_some_and(|info| info.side == Side::Server),
                 // What `case some(v)` takes apart is an option, and a fact
                 // never is: what was matched is no fact, so its case name
@@ -2626,7 +2622,7 @@ impl<'a> Checker<'a> {
                 | Read::Parameter(_)
                 | Read::Fact(_)
                 | Read::Resource(_)
-                | Read::Here
+                | Read::AppOpen
                 | Read::Mutation(_)
                 | Read::Asked(_)
                 | Read::Let(_) => Some(expr.span),
@@ -2692,7 +2688,7 @@ impl<'a> Checker<'a> {
                     | Read::Parameter(_)
                     | Read::Fact(_)
                     | Read::Resource(_)
-                    | Read::Here
+                    | Read::AppOpen
                     | Read::Mutation(_)
                     | Read::Asked(_)
                     | Read::Let(_) => return report(),
@@ -5123,7 +5119,7 @@ pub(super) fn origin(kind: &ExprKind) -> Origin {
             Read::Resource(_) => Origin::Never,
             Read::Mutation(_) => Origin::Never,
             Read::Asked(_) => Origin::Never,
-            Read::Here => Origin::Never,
+            Read::AppOpen => Origin::Never,
             Read::Value { of: _, value: _ } => Origin::Never,
         },
         ExprKind::Field { of: _, field } => match field {

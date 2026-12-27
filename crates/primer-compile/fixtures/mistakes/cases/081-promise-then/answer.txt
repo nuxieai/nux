@@ -1,7 +1,7 @@
 == 081 promise-then (main.pr)
 
-main.pr:63:5 line.not_a_call
-  63 |     purchase(chosen).then(() => finish)
+main.pr:64:5 line.not_a_call
+  64 |     purchase(chosen).then(() => finish)
      |     ^^^^^^^^^^^^^^^^^^^^^
   expected an action's name or a call, such as `nav = back(nav)` or `finish()`
   fix: Name the action to run, or call it: `choose(annual)`.

@@ -1,7 +1,7 @@
 == 253 persist-on-derive (main.pr)
 
-main.pr:36:68 persist.resource
-  36 |   resource headline: enum<"calm", "sleep"> = assigned("headline")  persist
+main.pr:37:68 persist.resource
+  37 |   resource headline: enum<"calm", "sleep"> = assigned("headline")  persist
      |                                                                    ^^^^^^^
   `headline` is a `resource`, and `persist` marks a `state`
   fix: Remove `persist`. To save an answer, store it in a root `state` marked `persist`.

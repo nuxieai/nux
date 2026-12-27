@@ -1,7 +1,7 @@
 == 268 router-push-in-place (main.pr)
 
-main.pr:56:9 router.line
-  56 |         push(nav, path("paywall"))
+main.pr:57:9 router.line
+  57 |         push(nav, path("paywall"))
      |         ^^^^^^^^^^^^^^^^^^^^^^^^^^
   `push` gives a router and changes nothing by itself.
   fix: Store what it gives: `nav = push(nav, path("paywall"))`.

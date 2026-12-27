@@ -1,7 +1,7 @@
 == 412 match-case-swift (main.pr)
 
-main.pr:74:15 match.subject
-  74 |         match bought.status
+main.pr:75:15 match.subject
+  75 |         match bought.status
      |               ^^^^^^^^^^^^^
   a `match` takes a value that may be `none`, and `bought.status` is an `enum<"completed", "canceled", "failed", "pending">`
   fix: Write `if bought.status == "completed"` in place of `match bought.status`, `else if bought.status == "failed"` in place of the next case, an `else if` for each case after it but the last, and `else` in place of the last, each with its lines beneath it.

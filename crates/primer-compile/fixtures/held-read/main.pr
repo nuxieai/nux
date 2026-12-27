@@ -18,7 +18,7 @@ component Evening
       opened = "sleep"
     nav = push(nav, path("offer"))
 
-  task late  when headline == "sleep" and opened == "calm" and here
+  task late  when headline == "sleep" and opened == "calm"  needs ui
     change(follow)
 
   action follow

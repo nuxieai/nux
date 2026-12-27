@@ -1,14 +1,14 @@
 == 616 customer-write-named-args (main.pr)
 
-main.pr:97:5 call.arguments
-  97 |     update_customer(plan="annual")
+main.pr:98:5 call.arguments
+  98 |     update_customer(plan="annual")
      |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   `update_customer` needs `attributes`
   fix: Give `attributes` to `update_customer`: `attributes=…`, or in its place in order.
-  nuxie/person.pr:9:29 `attributes` is declared here
+  nuxie/person.pr:9:22 `attributes` is declared here
 
-main.pr:97:21 call.arguments
-  97 |     update_customer(plan="annual")
+main.pr:98:21 call.arguments
+  98 |     update_customer(plan="annual")
      |                     ^^^^
   `update_customer(plan="annual")`: `update_customer` has no `plan`. Put it in a shape and hand that: `shape Annual` with `plan: string`, then `update_customer(attributes=Annual(plan="annual"))`.
   fix: Put the values `update_customer` does not declare in a shape, and hand it to `attributes`.

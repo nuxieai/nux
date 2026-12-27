@@ -1,7 +1,7 @@
 == 278 route-no-case (main.pr)
 
-main.pr:141:5 route.no_row
-  141 |     for e in stack(nav) key=e.id
+main.pr:142:5 route.no_row
+  142 |     for e in stack(nav) key=e.id
       |     ^^^
   Every route of `routes` has a row in the stack's `for`: a push of one without a row would show nothing.
   fix: Add `if e.name == "thanks"` beneath the `for`, with the component it shows beneath it; or remove `thanks` from `routes`.

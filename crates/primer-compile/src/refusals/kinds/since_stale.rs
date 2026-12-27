@@ -15,9 +15,11 @@ pub const SINCE_STALE: Kind = Kind {
     rule: "A `derive`, a task's `when` and a resource's `when` and what it asks with are read again as time passes, so a length of time from `since` in them is compared with a fixed length of time, or kept whole, never put in a list or a record or handed to a source, where it would keep the length of one moment.",
     fix: "Compare it with a fixed length of time where it is read, as in `away >= 3d`, and ask with the answer, or put it in a list or a record in an action, which reads it once.",
     wrong: wrong(main!("\
+use app from \"nux/app\"
+
 component App
-  derive times = [match since(here) { case some(ago) => ago, case none => 0s }]
-"), "[match since(here) { case some(ago) => ago, case none => 0s }]", 0, Stage::Writing),
+  derive times = [match since(app.open) { case some(ago) => ago, case none => 0s }]
+"), "[match since(app.open) { case some(ago) => ago, case none => 0s }]", 0, Stage::Writing),
     right: main!("\
 component App
   derive times = [1d]

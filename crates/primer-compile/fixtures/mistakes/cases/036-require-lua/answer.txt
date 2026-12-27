@@ -1,7 +1,7 @@
 == 036 require-lua (main.pr)
 
-main.pr:15:1 foreign.local_keyword
-  15 | local Done = require("done")
+main.pr:16:1 foreign.local_keyword
+  16 | local Done = require("done")
      | ^^^^^
   Nux has no `local`; a value an action changes is a `state`, one worked out from others a `derive`, and a name from another file comes in with `use`
   fix: Write `state Done = …` or `derive Done = …` in a component, or `use Done from "path"` at the top of a file.

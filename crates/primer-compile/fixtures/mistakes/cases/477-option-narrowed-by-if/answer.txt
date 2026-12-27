@@ -1,13 +1,13 @@
 == 477 option-narrowed-by-if (main.pr)
 
-main.pr:83:10 optional.unguarded
-  83 |       if bought.status == "completed"
+main.pr:84:10 optional.unguarded
+  84 |       if bought.status == "completed"
      |          ^^^^^^
   this may be `none`: take it apart with `match` before reading `.status`
   fix: Write `match bought { case some(bought) => bought.status, case none => … }`, with the value to use when it is `none`.
 
-main.pr:87:15 optional.unguarded
-  87 |       else if bought.status == "failed"
+main.pr:88:15 optional.unguarded
+  88 |       else if bought.status == "failed"
      |               ^^^^^^
   this may be `none`: take it apart with `match` before reading `.status`
   fix: Write `match bought { case some(bought) => bought.status, case none => … }`, with the value to use when it is `none`.

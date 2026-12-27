@@ -1,7 +1,7 @@
 == 370 track-named-property (main.pr)
 
-main.pr:86:19 call.arguments
-  86 |     track("left", plan=1)
+main.pr:87:19 call.arguments
+  87 |     track("left", plan=1)
      |                   ^^^^
   `track("left", plan=1)`: `track` has no `plan`. Put it in a shape and hand that: `shape Left` with `plan: number`, then `track("left", props=Left(plan=1))`.
   fix: Put the values `track` does not declare in a shape, and hand it to `props`.

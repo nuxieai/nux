@@ -6,7 +6,7 @@ routes nav
 component FirstVisit
   state toured = false
 
-  task show_tour  when here
+  task show_tour  needs ui
     change(once(begin))
 
   action begin

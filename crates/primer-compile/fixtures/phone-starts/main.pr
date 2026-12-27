@@ -1,4 +1,5 @@
 use Offer from "offer"
+use app from "nux/app"
 
 routes nav
   offer "/"
@@ -25,10 +26,10 @@ component PhoneStarts
   task later  when due
     after(1d, nudge)
 
-  task show  when ready and here
+  task show  when ready  needs ui
     change(show_again)
 
-  task lapse  when ready and not here
+  task lapse  when ready and not app.open
     after(6h, give_up)
 
   action nudge

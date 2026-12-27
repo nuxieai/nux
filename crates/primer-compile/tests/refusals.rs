@@ -666,7 +666,7 @@ fn action_named(name: &str) -> String {
         "  state seen = false\n  action {name}\n    seen = true\n  view\n    column\n      button press={name}\n        text \"Go\"\n      if seen\n        button press={name}\n          text \"Again\"\n      else\n        text \"None\"\n"
     );
     format!(
-        "routes nav\n  home \"/\"\n\nevent client started()\n\ncomponent App\n  state done = false\n  on started\n    {name}\n  task w  when here\n    change({name})\n  action {name}\n    done = true\n  action site\n    {name}\n  action other\n    if done\n      {name}\n    else\n      {name}\n  view\n    for e in stack(nav) key=e.id\n      Home(close={name})\n{}",
+        "routes nav\n  home \"/\"\n\nevent client started()\n\ncomponent App\n  state done = false\n  on started\n    {name}\n  task w  when done\n    change({name})\n  action {name}\n    done = true\n  action site\n    {name}\n  action other\n    if done\n      {name}\n    else\n      {name}\n  view\n    for e in stack(nav) key=e.id\n      Home(close={name})\n{}",
         home(&view)
     )
 }

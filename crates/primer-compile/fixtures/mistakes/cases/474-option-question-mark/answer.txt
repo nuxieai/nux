@@ -1,7 +1,7 @@
 == 474 option-question-mark (main.pr)
 
-main.pr:18:9 option.question_mark
-  18 |   plan: string?
+main.pr:19:9 option.question_mark
+  19 |   plan: string?
      |         ^^^^^^^
   `string?` is no type: a `string` that may be missing is `option<string>`
   write: plan: option<string>

@@ -1,7 +1,7 @@
 == 069 unknown-name-typo (main.pr)
 
-main.pr:85:5 name.unknown
-  85 |     offer_duee = true
+main.pr:86:5 name.unknown
+  86 |     offer_duee = true
      |     ^^^^^^^^^^
   nothing in reach is named `offer_duee`; `offer_due` is a state of `Stillwater`
   write: offer_due = true

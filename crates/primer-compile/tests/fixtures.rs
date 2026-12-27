@@ -96,6 +96,7 @@ fn stillwater_root_reads_into_its_declarations() {
         (vec!["Paywall", "Choice"], "paywall"),
         (vec!["Offer", "Thanks"], "screens"),
         (vec!["Done"], "done"),
+        (vec!["app"], "nux/app"),
     ]);
     assert_eq!(names(&file), ["onboarding_completed", "Customer", "Stillwater"]);
     let Some(Declaration::Component(root)) = file.declarations.get(2) else { panic!() };
@@ -170,7 +171,7 @@ fn stillwater_root_reads_into_its_declarations() {
 
     // Each product is one read of `product`, on a line of its own.
     let Some(Member::Asked(annual)) = root.members.get(2) else { panic!() };
-    assert_eq!(annual.span, span(23, 3, 23, 87));
+    assert_eq!(annual.span, span(24, 3, 24, 87));
     assert_eq!(tree(&annual.call), "(call product ios=\"stillwater.pro.yearly\" android=\"pro:yearly\")");
 
     // The routes, in the table at the top of the file.
@@ -206,10 +207,10 @@ fn stillwater_root_reads_into_its_declarations() {
         assert!(matches!(runs, Some(Runs::AfterNext { time, .. }) if (time.hour, time.minute) == (hour, 0)), "{at}");
     }
     let Some(Member::Task(evening)) = root.members.get(37) else { panic!() };
-    assert_eq!(evening.when.as_ref().map(tree).as_deref(), Some("(and ready here)"));
+    assert_eq!(evening.when.as_ref().map(tree).as_deref(), Some("ready"));
     assert!(matches!(evening.schedule.as_ref().map(|schedule| schedule.runs), Some(Runs::Change)));
     let Some(Member::Task(lapses)) = root.members.get(38) else { panic!() };
-    assert_eq!(lapses.when.as_ref().map(tree).as_deref(), Some("(and ready (not here))"));
+    assert_eq!(lapses.when.as_ref().map(tree).as_deref(), Some("(and ready (not (. app open)))"));
     assert!(matches!(lapses.schedule.as_ref().map(|schedule| schedule.runs), Some(Runs::After(length)) if length.count == 6));
 
 }

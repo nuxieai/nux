@@ -1282,7 +1282,7 @@ impl Walk<'_> {
                 | Read::Asked(_)
                 | Read::Let(_)
                 | Read::Matched(_)
-                | Read::Here => {}
+                | Read::AppOpen => {}
             },
             ExprKind::Template(parts) => {
                 for part in parts {
@@ -1441,7 +1441,7 @@ fn reads_fact_outside_since(program: &Checked, derives: &[DeriveDecl], expr: &Ex
             })),
             ExprKind::List(items) => left.extend(items),
             ExprKind::Read(read) => match read {
-                Read::Here | Read::Resource(_) => return true,
+                Read::AppOpen | Read::Resource(_) => return true,
                 Read::Fact(fact) => {
                     if seen_facts.insert(fact.0) {
                         match program.facts.get(fact.0) {
@@ -1776,7 +1776,7 @@ impl Shower<'_> {
                 Read::Fact(fact) => format!("fact:{}", self.program.facts[fact.0].name.text),
                 Read::Resource(resource) => format!("resource:{}", self.program.resources[resource.0].name.text),
                 Read::Value { of, value } => self.enum_value(*of, *value),
-                Read::Here => "here".to_string(),
+                Read::AppOpen => "app.open".to_string(),
                 Read::Mutation(mutation) => format!("mutation:{}", self.component.mutations[*mutation].name.text),
                 Read::Asked(read) => format!("read:{}", self.component.reads[*read].name.text),
                 Read::Let(local) => format!("let:{local}"),

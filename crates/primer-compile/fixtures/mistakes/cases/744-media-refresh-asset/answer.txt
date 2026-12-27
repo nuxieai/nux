@@ -1,7 +1,7 @@
 == 744 media-refresh-asset (main.pr)
 
-main.pr:75:5 media.asset_fixed
-  75 |     refresh lake
+main.pr:76:5 media.asset_fixed
+  76 |     refresh lake
      |     ^^^^^^^^^^^^
   `lake` is a picture made at publish, so it is fixed and there is nothing to refresh; to change it, edit the picture step and run it with the media tools
   fix: Remove `refresh`, `refreshes`, `when`, or `given` on the publish-time picture; edit and run the step to change it, use `if` in the view to show or hide it, and read its stand-in in tests.

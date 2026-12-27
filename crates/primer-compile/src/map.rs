@@ -4406,7 +4406,7 @@ mod flow {
                     .derives
                     .get(*idx)
                     .map(|d| humanize_ident(&d.name.text)),
-                ExprKind::Read(Read::Here) => Some("here".to_owned()),
+                ExprKind::Read(Read::AppOpen) => Some("app.open".to_owned()),
                 ExprKind::Read(Read::Resource(id)) => self
                     .program
                     .resources
@@ -7100,7 +7100,7 @@ mod flow {
                                 let witnesses = track_co.then(|| vec![(val, WitnessSet::one(Vec::new()))]);
                                 values.push(EvalVal { set: ValSet::one(val), witnesses });
                             }
-                            Read::Here if env.allow_holdoffs => {
+                            Read::AppOpen if env.allow_holdoffs => {
                                 let val = StaticVal::Bool(true);
                                 let witnesses = track_co.then(|| vec![(val, WitnessSet::one(Vec::new()))]);
                                 values.push(EvalVal { set: ValSet::one(val), witnesses });
@@ -7133,7 +7133,7 @@ mod flow {
                                         values.push(EvalVal { set: ValSet::one(val), witnesses });
                                         continue;
                                     }
-                                    ExprKind::Read(Read::Here) => {
+                                    ExprKind::Read(Read::AppOpen) => {
                                         if env.is_wait {
                                             let val = StaticVal::Bool(true);
                                             let witnesses = track_co.then(|| vec![(val, WitnessSet::one(Vec::new()))]);
@@ -9398,7 +9398,7 @@ component App
   task cycle_a  when ping
     change(do_pong)
 
-  task cycle_b  when pong and here
+  task cycle_b  when pong
     change(do_ping)
 
   action do_pong
@@ -9410,13 +9410,13 @@ component App
     ping = true
     nav = push(nav, path(\"gamma\"))
 
-  task wait_duration  when remind and here
+  task wait_duration  when remind  needs ui
     after(6h, show_gamma)
 
-  task wait_unowned  when unowned and here
+  task wait_unowned  when unowned  needs ui
     after(next 09:30, show_beta)
 
-  task repeat_ignored  when unowned and here
+  task repeat_ignored  when unowned  needs ui
     every(1h, show_gamma)
 
   action show_gamma
@@ -9579,7 +9579,7 @@ component App
     flag = true
     nav = empty(nav)
 
-  task remind  when d599 and here
+  task remind  when d599  needs ui
     after(1h, show_offer)
 
   action show_offer
@@ -9655,7 +9655,7 @@ component App
     picked = s149
     nav = empty(nav)
 
-  task remind  when picked == s0 and here
+  task remind  when picked == s0  needs ui
     after(2h, show_offer)
 
   action show_offer
@@ -9860,7 +9860,7 @@ component App
       offer_due = true
     nav = empty(nav)
 
-  task remind  when offer_due and here
+  task remind  when offer_due  needs ui
     after(6h, show_offer)
 
   action show_offer
@@ -9931,7 +9931,7 @@ component App
   action set_b
     b = true
 
-  task second_step  when a and b and here
+  task second_step  when a and b
     change(go_done)
 
   action go_done
@@ -9996,7 +9996,7 @@ component App
     offer_due = a
     nav = empty(nav)
 
-  task remind  when offer_due and here
+  task remind  when offer_due  needs ui
     after(6h, show_offer)
 
   action show_offer
@@ -10069,7 +10069,7 @@ component App
     due = flag
     nav = empty(nav)
 
-  task remind  when due and here
+  task remind  when due  needs ui
     after(4h, show_offer)
 
   action show_offer
@@ -10168,7 +10168,7 @@ component App
     due = armed
     nav = empty(nav)
 
-  task remind  when due and here
+  task remind  when due  needs ui
     after(3h, show_offer)
 
   action show_offer
@@ -10255,7 +10255,7 @@ component App
   action do_exit
     exit
 
-  task later  when due and here
+  task later  when due  needs ui
     after(6h, show_offer)
 
   action show_offer
@@ -10439,7 +10439,7 @@ component App
       msg3 = big_b
     nav = empty(nav)
 
-  task remind  when msg1 == big_b and msg2 == big_b and msg3 == big_b and here
+  task remind  when msg1 == big_b and msg2 == big_b and msg3 == big_b  needs ui
     after(1h, show_offer)
 
   action show_offer
@@ -10597,10 +10597,10 @@ component App
       s6 = true
     nav = empty(nav)
 
-  task keep_s1  when s1 and s2 and s3 and s4 and s5 and s6 and false and here
+  task keep_s1  when s1 and s2 and s3 and s4 and s5 and s6 and false  needs ui
     after(1h, show_real)
 
-  task impossible  when a and b and here
+  task impossible  when a and b  needs ui
     after(2h, show_bogus)
 
   action show_bogus
@@ -10687,7 +10687,7 @@ component App
   action choose
 {ifs}    nav = empty(nav)
 
-  task late_offer  when selected == 16 and here
+  task late_offer  when selected == 16  needs ui
     after(3h, show_offer)
 
   action show_offer
@@ -10865,7 +10865,7 @@ component App
   action arm_stale
     offer_due = not a
 
-  task stale_wait  when offer_due and here
+  task stale_wait  when offer_due  needs ui
     after(1h, show_stale)
 
   action show_stale
@@ -10937,7 +10937,7 @@ component App
   action inner
     due = true
 
-  task later  when due and here
+  task later  when due  needs ui
     after(2h, show_offer)
 
   action show_offer
@@ -11076,16 +11076,16 @@ component App
     armed_2h = true
     nav = empty(nav)
 
-  task repeat_1h  when armed_1h and here
+  task repeat_1h  when armed_1h  needs ui
     every(1h, show_hourly)
 
-  task repeat_30m  when armed_30m and here
+  task repeat_30m  when armed_30m  needs ui
     every(30m, show_half_hour)
 
-  task repeat_2h  when armed_2h and here
+  task repeat_2h  when armed_2h  needs ui
     every(2h, show_two_hours)
 
-  task repeat_unowned  when external and here
+  task repeat_unowned  when external  needs ui
     every(1h, show_unowned)
 
   action show_hourly
@@ -11301,7 +11301,7 @@ component App
   task step_one  when source
     change(forward_source)
 
-  task show_later  when due and here
+  task show_later  when due  needs ui
     after(2h, open_later)
 
   action open_later
@@ -11386,7 +11386,7 @@ component App
   action choose
 {ifs}    nav = empty(nav)
 
-  task fire  when ({or_chain}) and c and here
+  task fire  when ({or_chain}) and c  needs ui
     after(1h, open_dest)
 
   action open_dest
@@ -11548,7 +11548,7 @@ component App
     nav = empty(nav)
 
 {tasks}{actions}
-  task finish_later  when ready and here
+  task finish_later  when ready  needs ui
     after(2h, go_done)
 
   action go_done
@@ -11594,6 +11594,8 @@ component Done
     #[test]
     fn flow_multiple_wait_tasks_share_cached_give_up_probe() {
         let source = "\
+use app from \"nux/app\"
+
 routes nav
   home \"/\"
   w1 \"/w1\"
@@ -11615,16 +11617,16 @@ component App
     armed = true
     nav = empty(nav)
 
-  task wait_one  when armed and here
+  task wait_one  when armed  needs ui
     after(1h, open_w1)
 
-  task wait_two  when armed and here
+  task wait_two  when armed  needs ui
     after(2h, open_w2)
 
-  task wait_three  when armed and here
+  task wait_three  when armed  needs ui
     after(3h, open_w3)
 
-  task give_up  when armed and not here
+  task give_up  when armed and not app.open
     after(24h, leave_now)
 
   action open_w1
@@ -11721,7 +11723,7 @@ component App
       case none
         note = \"none\"
 
-  task open_thanks  when bought_ok and here
+  task open_thanks  when bought_ok
     change(go_thanks)
 
   action go_thanks
@@ -12060,7 +12062,7 @@ component App
     nav = empty(nav)
 
 {tasks}{actions}
-  task show_later  when armed and here
+  task show_later  when armed  needs ui
     after(2h, open_later)
 
   action open_later
@@ -12142,7 +12144,7 @@ component App
       case none
         failed_flag = false
 
-  task open_thanks  when bought_ok and here
+  task open_thanks  when bought_ok
     change(go_thanks)
 
   task clear_failed  when failed_flag
@@ -12224,7 +12226,7 @@ component App
       case none
         done = false
 
-  task open_retry  when retry_ready and done and here
+  task open_retry  when retry_ready and done
     change(go_retry)
 
   action go_retry
@@ -12281,7 +12283,7 @@ component Retry
                 "        {kw} r.status == \"err_{i}\"\n          s_{i} = true\n          trig = true\n"
             ));
         }
-        let mut tasks = String::from("  task on_trig  when trig and here\n    change(go_err)\n\n");
+        let mut tasks = String::from("  task on_trig  when trig\n    change(go_err)\n\n");
         let mut actions = String::from("  action go_err\n    nav = push(nav, path(\"err\"))\n\n");
         for i in 0..33 {
             tasks.push_str(&format!("  task keep_{i}  when s_{i}\n    change(clear_{i})\n\n"));
@@ -12369,7 +12371,7 @@ component ErrView
                 "        {kw} r.code == \"code_{i}\"\n          s_{i} = true\n"
             ));
         }
-        let mut tasks = String::from("  task open_retry  when retry_ready and here\n    change(go_retry)\n\n");
+        let mut tasks = String::from("  task open_retry  when retry_ready\n    change(go_retry)\n\n");
         let mut actions = String::from("  action go_retry\n    nav = push(nav, path(\"retry\"))\n\n");
         for i in 0..33 {
             tasks.push_str(&format!("  task keep_{i}  when s_{i}\n    change(clear_{i})\n\n"));
@@ -12649,7 +12651,7 @@ component App
     nav = empty(nav)
 
 {tasks}{actions}
-  task later_wait  when stage and here
+  task later_wait  when stage  needs ui
     after(2h, open_later)
 
   action open_later
@@ -12710,7 +12712,7 @@ component Later
         }
         ifs.push_str("        else if r.status == \"completed\"\n          bought_ok = true\n");
         let mut tasks = String::from(
-            "  task open_thanks  when bought_ok and here\n    change(go_thanks)\n\n\
+            "  task open_thanks  when bought_ok\n    change(go_thanks)\n\n\
              \x20 task clear_failed  when failed_flag\n    change(noop_failed)\n\n",
         );
         let mut actions = String::from(
@@ -12807,7 +12809,7 @@ component Thanks
                 "          {kw} r.status == \"err_{i}\"\n            s_{i} = true\n            trig = true\n"
             ));
         }
-        let mut tasks = String::from("  task on_trig  when trig and done and here\n    change(go_err)\n\n");
+        let mut tasks = String::from("  task on_trig  when trig and done\n    change(go_err)\n\n");
         let mut actions = String::from("  action go_err\n    nav = push(nav, path(\"err\"))\n\n");
         for i in 0..33 {
             tasks.push_str(&format!("  task keep_{i}  when s_{i}\n    change(clear_{i})\n\n"));
@@ -13037,7 +13039,7 @@ component App
   task finish_b  when b and not a
     change(end_now)
 
-  task open_later  when a and b and here
+  task open_later  when a and b  needs ui
     after(2h, show_later)
 
   view
@@ -13133,10 +13135,10 @@ component App
   action go_err
     nav = push(nav, path(\"err\"))
 
-  task on_ok  when ok and here
+  task on_ok  when ok
     change(go_done)
 
-  task on_err  when err and here
+  task on_err  when err
     change(go_err)
 
   view
@@ -13208,7 +13210,7 @@ component ErrView
                 "        if r.status == \"s_{i}\"\n          s_{i} = true\n"
             ));
         }
-        let mut tasks = String::from("  task on_done  when done and here\n    change(go_err)\n\n");
+        let mut tasks = String::from("  task on_done  when done\n    change(go_err)\n\n");
         let mut actions = String::from("  action go_err\n    nav = push(nav, path(\"err\"))\n\n");
         for i in 0..33 {
             tasks.push_str(&format!("  task keep_{i}  when s_{i}\n    change(clear_{i})\n\n"));
@@ -13357,10 +13359,10 @@ component App
   action go_err
     nav = push(nav, path(\"err\"))
 
-  task on_ok  when ok and here
+  task on_ok  when ok
     change(go_done)
 
-  task on_err  when err and here
+  task on_err  when err
     change(go_err)
 
   view
@@ -13488,10 +13490,10 @@ component App
   action go_err
     nav = push(nav, path(\"err\"))
 
-  task on_ok  when ok and here
+  task on_ok  when ok
     change(go_done)
 
-  task on_err  when err and here
+  task on_err  when err
     change(go_err)
 
   view

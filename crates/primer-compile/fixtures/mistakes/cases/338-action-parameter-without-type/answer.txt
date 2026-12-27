@@ -1,7 +1,7 @@
 == 338 action-parameter-without-type (main.pr)
 
-main.pr:58:17 parameter.type_missing
-  58 |   action choose(picked)
+main.pr:59:17 parameter.type_missing
+  59 |   action choose(picked)
      |                 ^^^^^^
   `action choose(picked)`: write the type, `action choose(picked: number)`. Only a `source` or `send` with no steps beneath it leaves a type for the call to state.
   fix: Write the type.

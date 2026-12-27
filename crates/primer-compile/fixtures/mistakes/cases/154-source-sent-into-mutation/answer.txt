@@ -1,7 +1,7 @@
 == 154 source-sent-into-mutation (main.pr)
 
-main.pr:66:18 source.sent
-  66 |     send seats = seats_left(plan=picked)
+main.pr:67:18 source.sent
+  67 |     send seats = seats_left(plan=picked)
      |                  ^^^^^^^^^^^^^^^^^^^^^^^
   `seats_left` is a `source`, which a `resource` of the root asks and asks again as what it reads changes; no line sends it
   fix: Ask the source with `resource name = source(…)` in the root and read the resource, or declare what makes something happen with `send`.

@@ -1,7 +1,7 @@
 == 757 take-in-component (main.pr)
 
-main.pr:164:3 take.place
-  164 |   take departure
+main.pr:165:3 take.place
+  165 |   take departure
       |   ^^^^^^^^^^^^^^
   a `take` is written at the top of a file, not inside a component
   fix: Move the `take` to the top of the file, with no indentation.

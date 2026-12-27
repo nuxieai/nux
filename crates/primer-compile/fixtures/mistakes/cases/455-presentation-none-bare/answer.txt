@@ -1,7 +1,7 @@
 == 455 presentation-none-bare (main.pr)
 
-main.pr:152:42 value.unquoted
-  152 |         Done(close=finish)  presentation=none
+main.pr:153:42 value.unquoted
+  153 |         Done(close=finish)  presentation=none
       |                                          ^^^^
   `presentation` takes quoted text, and `none` here is the empty value, not the word
   write: Done(close=finish)  presentation="none"

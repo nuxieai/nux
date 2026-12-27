@@ -1119,7 +1119,7 @@ impl<'a> Checker<'a> {
                     | out::Read::Fact(_)
                     | out::Read::Resource(_)
                     | out::Read::Value { .. }
-                    | out::Read::Here
+                    | out::Read::AppOpen
                     | out::Read::Mutation(_)
                     | out::Read::Asked(_)
                     | out::Read::Let(_) => {}

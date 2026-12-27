@@ -123,7 +123,7 @@ component App
   on started
     open
 
-  task finish_here  when armed and here
+  task finish_here  when armed  needs ui
     after(2s, done)
 
   action open

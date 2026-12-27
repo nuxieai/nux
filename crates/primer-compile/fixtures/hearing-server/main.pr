@@ -1,4 +1,5 @@
 use Welcome from "welcome"
+use app from "nux/app"
 
 routes nav
   welcome "/"
@@ -12,10 +13,10 @@ component Invited
   on invited
     ask
 
-  task show  when asked and here
+  task show  when asked  needs ui
     change(open)
 
-  task lapse  when asked and not here
+  task lapse  when asked and not app.open
     after(3d, give_up)
 
   action ask(by: string)
