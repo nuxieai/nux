@@ -4,7 +4,7 @@ use super::{
     foreign_image_registry::ForeignImageRegistry,
     render_command_buffer::{RenderCommandBuffer, SharedIdAllocator},
     render_commands::*,
-    render_handle::{CANVAS_HANDLE_FLAG, INVALID_RENDER_HANDLE},
+    render_handle::INVALID_RENDER_HANDLE,
 };
 use nux_render_api::*;
 use std::{
@@ -139,6 +139,7 @@ pub struct DeferredRenderPaint {
     color_known: bool,
     stroke_invalidated: Cell<bool>,
     image_id: u32,
+    foreign_image: Option<Rc<dyn RenderImage>>,
     image_known: bool,
     image_sampler: ImageSampler,
     image_matrix: Mat2D,
@@ -176,6 +177,7 @@ impl DeferredRenderPaint {
             color_known: true,
             stroke_invalidated: Cell::new(false),
             image_id: INVALID_RENDER_HANDLE,
+            foreign_image: None,
             image_known: false,
             image_sampler: ImageSampler::default(),
             image_matrix: Mat2D::IDENTITY,
@@ -187,11 +189,12 @@ impl DeferredRenderPaint {
         self.stroke_invalidated.set(false);
     }
     pub fn foreign_image_id(&self) -> u32 {
-        if self.image_id != INVALID_RENDER_HANDLE && self.image_id & CANVAS_HANDLE_FLAG != 0 {
-            self.image_id
-        } else {
-            INVALID_RENDER_HANDLE
+        if let Some(image) = &self.foreign_image {
+            if let Some(canvases) = &self.canvases {
+                return canvases.borrow_mut().image_draw_id(image.as_ref());
+            }
         }
+        INVALID_RENDER_HANDLE
     }
     fn emit_u8(&self, command: RenderCmd, value: u8) {
         self.resource.bump();
@@ -365,6 +368,11 @@ impl RenderPaint for DeferredRenderPaint {
         }
         self.image_known = true;
         self.image_id = id;
+        self.foreign_image = if foreign {
+            image.map(|img| img.retain_image())
+        } else {
+            None
+        };
         self.image_sampler = sampler;
         self.image_matrix = matrix;
         self.resource.bump();

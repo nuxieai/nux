@@ -4,7 +4,7 @@ use super::{
     deferred_cmd::replay_render_commands_with_optional_factory,
     deferred_session::{
         DeferredSegment, DeferredSession, OreCanvasTracker, SegmentTarget, U64SlotMap,
-        segment_samples_canvas,
+        collect_sampled_canvases,
     },
     gpu_census::{GpuCensus, take_gpu_census},
     render_handle::{CANVAS_HANDLE_FLAG, CANVAS_HANDLE_MASK, INVALID_RENDER_HANDLE},
@@ -18,7 +18,11 @@ use nux_ore_metal::ore_cmd::{
     ore_commands::{CommandType, DestroyResourcePOD, packTargetSize},
 };
 use nux_render_api::*;
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 pub trait DeferredFrameSink {
     /// HostFrameSink::m_screenMode: requested policy, not a previous frame's
@@ -317,6 +321,8 @@ impl DeferredReplayer {
             let mut canvas_state: U64SlotMap<Vec<Vec<u8>>> = U64SlotMap::new();
             let mut deferred_clears: U64SlotMap<u32> = U64SlotMap::new();
             let mut any_canvas = false;
+            let next_same_canvas = compute_next_same_canvas(segments);
+            let mut defer_index: Option<DrawlessDeferIndex> = None;
             for (seg_idx, segment) in segments.iter().enumerate() {
                 match segment.target {
                     SegmentTarget::Canvas => {
@@ -334,20 +340,40 @@ impl DeferredReplayer {
 
                         if !has_draws {
                             if let Some(clear_color) = pending_clear {
-                                let canvas_img_id = canvas_image.borrow_mut()(segment.target_id as u32)
-                                    .map(|img| img.image_identity());
-                                if can_defer_drawless_canvas_clear(
-                                    segments,
-                                    seg_idx,
-                                    segment.target_id,
-                                    canvas_img_id,
-                                    commands,
-                                    ore_commands,
-                                    ore_blobs,
-                                    ore_cursor,
-                                    &self.ore_canvas_tracker,
-                                    &canvas_image,
-                                ) {
+                                let resume_idx = next_same_canvas
+                                    .get(seg_idx)
+                                    .copied()
+                                    .flatten()
+                                    .filter(|&next_i| {
+                                        segments
+                                            .get(next_i)
+                                            .is_some_and(|next| !next.starts_frame)
+                                    });
+                                let can_defer = if let Some(next_i) = resume_idx {
+                                    let canvas_img_id =
+                                        canvas_image.borrow_mut()(segment.target_id as u32)
+                                            .map(|img| img.image_identity());
+                                    if let Some(img_id) = canvas_img_id {
+                                        let index = defer_index.get_or_insert_with(|| {
+                                            DrawlessDeferIndex::build(
+                                                segments,
+                                                seg_idx,
+                                                commands,
+                                                ore_commands,
+                                                ore_blobs,
+                                                ore_cursor,
+                                                &self.ore_canvas_tracker,
+                                                &canvas_image,
+                                            )
+                                        });
+                                        index.can_defer(seg_idx, next_i, segment.target_id, img_id)
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                if can_defer {
                                     if segment.starts_frame || !segment.restore_state {
                                         canvas_state.insert(segment.target_id, vec![Vec::new()]);
                                     }
@@ -721,60 +747,119 @@ fn extract_canvas_clear_color(bytes: &[u8]) -> Option<u32> {
     None
 }
 
-#[allow(clippy::too_many_arguments)]
-fn can_defer_drawless_canvas_clear(
-    segments: &[DeferredSegment],
-    seg_index: usize,
-    canvas_id: u64,
-    canvas_img_identity: Option<usize>,
-    commands: &[u8],
-    ore_commands: &[u8],
-    ore_blobs: &[u8],
-    mut ore_cursor: usize,
-    ore_canvas_tracker: &OreCanvasTracker,
-    canvas_image: &RefCell<&mut dyn FnMut(u32) -> Option<Rc<dyn RenderImage>>>,
-) -> bool {
-    let Some(img_id) = canvas_img_identity else {
-        return false;
-    };
-    let mut tracker = ore_canvas_tracker.clone();
-
-    let remaining = segments
-        .get(seg_index.saturating_add(1)..)
-        .unwrap_or(&[]);
-    for next_seg in remaining {
-        match next_seg.target {
-            SegmentTarget::Canvas => {
-                if next_seg.target_id == canvas_id {
-                    return !next_seg.starts_frame;
-                }
-                let begin = (next_seg.begin as usize).min(commands.len());
-                let end = (next_seg.end as usize).min(commands.len());
-                let seg_cmds = commands.get(begin..end).unwrap_or(&[]);
-                if segment_samples_canvas(seg_cmds, canvas_id) {
-                    return false;
-                }
+/// Precomputes for each `SegmentTarget::Canvas` segment the index of the next
+/// segment targeting the same canvas (`None` if this is the last segment for
+/// that canvas in the frame). Runs in O(segments.len()).
+fn compute_next_same_canvas(segments: &[DeferredSegment]) -> Vec<Option<usize>> {
+    let mut next = vec![None; segments.len()];
+    let mut last_seen: U64SlotMap<usize> = U64SlotMap::new();
+    for (idx, seg) in segments.iter().enumerate().rev() {
+        if seg.target == SegmentTarget::Canvas {
+            let following = last_seen.insert(seg.target_id, idx);
+            if let Some(slot) = next.get_mut(idx) {
+                *slot = following;
             }
-            SegmentTarget::Ore => {
-                let end = (next_seg.end as usize).min(ore_commands.len());
-                if end > ore_cursor {
-                    let slice = ore_commands.get(ore_cursor..end).unwrap_or(&[]);
-                    let deps = tracker.scan_slice(slice, ore_blobs, &mut |id| {
-                        canvas_image.borrow_mut()(id).map(|img| img.image_identity())
-                    });
-                    if deps.has_unknown_dep
-                        || deps.read_canvases.contains(&img_id)
-                        || deps.written_canvases.contains(&img_id)
-                    {
-                        return false;
-                    }
-                    ore_cursor = end;
-                }
-            }
-            SegmentTarget::Screen => {}
         }
     }
-    false
+    next
+}
+
+/// Linear-time index over a frame's canvas-sample and ORE-canvas-touch segment
+/// positions so drawless clear deferral checks run in O(log S) without cloning
+/// `OreCanvasTracker` or rescanning the suffix per drawless canvas.
+struct DrawlessDeferIndex {
+    canvas_sampled_at: HashMap<u64, Vec<usize>>,
+    ore_touched_at: HashMap<usize, Vec<usize>>,
+    ore_unknown_at: Vec<usize>,
+}
+
+impl DrawlessDeferIndex {
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        segments: &[DeferredSegment],
+        start_seg_idx: usize,
+        commands: &[u8],
+        ore_commands: &[u8],
+        ore_blobs: &[u8],
+        mut ore_cursor: usize,
+        tracker_at_start: &OreCanvasTracker,
+        canvas_image: &RefCell<&mut dyn FnMut(u32) -> Option<Rc<dyn RenderImage>>>,
+    ) -> Self {
+        let mut canvas_sampled_at: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut ore_touched_at: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut ore_unknown_at: Vec<usize> = Vec::new();
+        let mut tracker = tracker_at_start.clone();
+        let mut sampled_scratch: HashSet<u64> = HashSet::new();
+
+        for (idx, seg) in segments.iter().enumerate().skip(start_seg_idx) {
+            match seg.target {
+                SegmentTarget::Canvas => {
+                    let begin = (seg.begin as usize).min(commands.len());
+                    let end = (seg.end as usize).min(commands.len());
+                    let seg_cmds = commands.get(begin..end).unwrap_or(&[]);
+                    sampled_scratch.clear();
+                    collect_sampled_canvases(seg_cmds, &mut sampled_scratch);
+                    for &cid in &sampled_scratch {
+                        canvas_sampled_at.entry(cid).or_default().push(idx);
+                    }
+                }
+                SegmentTarget::Ore => {
+                    let end = (seg.end as usize).min(ore_commands.len());
+                    if end > ore_cursor {
+                        let slice = ore_commands.get(ore_cursor..end).unwrap_or(&[]);
+                        let deps = tracker.scan_slice(slice, ore_blobs, &mut |id| {
+                            canvas_image.borrow_mut()(id).map(|img| img.image_identity())
+                        });
+                        if deps.has_unknown_dep {
+                            ore_unknown_at.push(idx);
+                        }
+                        for img_id in deps.read_canvases {
+                            ore_touched_at.entry(img_id).or_default().push(idx);
+                        }
+                        for img_id in deps.written_canvases {
+                            let list = ore_touched_at.entry(img_id).or_default();
+                            if list.last().copied() != Some(idx) {
+                                list.push(idx);
+                            }
+                        }
+                        ore_cursor = end;
+                    }
+                }
+                SegmentTarget::Screen => {}
+            }
+        }
+        Self {
+            canvas_sampled_at,
+            ore_touched_at,
+            ore_unknown_at,
+        }
+    }
+
+    fn has_index_between(sorted: &[usize], after: usize, before: usize) -> bool {
+        let pos = sorted.partition_point(|&i| i <= after);
+        sorted.get(pos).is_some_and(|&i| i < before)
+    }
+
+    fn can_defer(&self, seg_idx: usize, next_idx: usize, canvas_id: u64, img_id: usize) -> bool {
+        if Self::has_index_between(&self.ore_unknown_at, seg_idx, next_idx) {
+            return false;
+        }
+        if self
+            .canvas_sampled_at
+            .get(&canvas_id)
+            .is_some_and(|list| Self::has_index_between(list, seg_idx, next_idx))
+        {
+            return false;
+        }
+        if self
+            .ore_touched_at
+            .get(&img_id)
+            .is_some_and(|list| Self::has_index_between(list, seg_idx, next_idx))
+        {
+            return false;
+        }
+        true
+    }
 }
 
 fn record_canvas_state_ops(frames: &mut Vec<Vec<u8>>, bytes: &[u8]) {
