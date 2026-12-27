@@ -1754,17 +1754,8 @@ impl<'a> Checker<'a> {
                 local_names.push(param.name.text.clone());
             }
 
-            let declared_draft = self
-                .operations
-                .get(index)
-                .and_then(|info| info.needs.as_ref())
-                .is_some_and(|n| n.requires_draft());
             let mut stats = OpCheckStats {
-                mode: if declared_draft {
-                    OperationMode::StageDraft
-                } else {
-                    OperationMode::Read
-                },
+                mode: OperationMode::Read,
                 inferred_draft: false,
                 extern_calls: Vec::new(),
                 local_names,
@@ -2343,7 +2334,7 @@ impl<'a> Checker<'a> {
                                     .externs
                                     .get(ext_idx)
                                     .and_then(|e| e.needs.as_ref())
-                                    .is_some_and(|n| n.requires_draft_effect());
+                                    .is_some_and(|n| n.requires_draft());
                                 if requires_draft
                                     || (!is_source
                                         && self

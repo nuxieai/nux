@@ -25,7 +25,7 @@ use crate::refusals::{
 };
 use crate::syntax::{
     Action, Animator, AnimatorLine, AnimatorLineKind, Asked, Attribute, BlendEntry, Broken, Case, Comment, Component, Declaration, Derive, Does, Duration, Element,
-    Event, FailsCode, Expr, ExprKind, Field, File, Font, FontFace, Frame, FrameAt, Function, Goal, GoalLimit, GoalLimitKind, GoalTarget, Haptic, HapticBody, HapticTrack, Heading, HeadingAttribute, HeadingValue, Keyframes, Hearing, Layer, Limit, Made, Member, Mode, Move, ModeAt, Mutation, Name, NeedsClause, Node, Nodes, Operation, OperationCase, OperationStep, OperationSteps, Parsed, Person, PersonGiven, Pos, Preference, Refused, Resource, RouteSurface, RouteTable, Preview,
+    Event, FailsCode, Expr, ExprKind, Field, File, Font, FontFace, Frame, FrameAt, Function, Goal, GoalLimit, GoalLimitKind, GoalTarget, Haptic, HapticBody, HapticTrack, Heading, HeadingAttribute, HeadingValue, Keyframes, Hearing, Layer, Limit, Made, Member, Mode, Move, ModeAt, Mutation, Name, Need, NeedsClause, Node, Nodes, Operation, OperationCase, OperationStep, OperationSteps, Parsed, Person, PersonGiven, Pos, Preference, Refused, Resource, RouteSurface, RouteTable, Preview,
      Runs, Schedule, Send, SendBody, Shape, Span, State, Step, StepPacing, StepPacingKind, Steps, Style, StylePart, TableRow, Tag, TagEvent, Take, Task, Test, TestStep, Text, Theme, ThemeToken,
     StepCase, ThenAt, Typed, Unit, Use, UseName, NodeCase, Chooses, Chooser, CaseWritten, CaseLines, Binds, Operator,
 };
@@ -1749,7 +1749,7 @@ impl Reader<'_> {
         if sets_a_test(&line.text) {
             return test_step(line).map(Top::Setting);
         }
-        let mut cursor = start(line).map_err(|refused| foreign::declaration(line, refused))?;
+        let (mut cursor, inline_needs) = start_decl(line).map_err(|refused| foreign::declaration(line, refused))?;
         let mut word = cursor.first_name().unwrap_or_default().to_string();
         let exported = if word == words::EXPORT {
             cursor.expect_word(words::EXPORT)?;
@@ -1872,14 +1872,14 @@ impl Reader<'_> {
             }
             words::ENUM => return Err(enum_declared(cursor, line)),
             words::FN => Declaration::Function(function(cursor, line)?),
-            words::OPERATION => Declaration::Operation(self.operation(cursor, line)?),
+            words::OPERATION => Declaration::Operation(self.operation(cursor, line, inline_needs)?),
             words::DERIVE => Declaration::Derive(derive(cursor, line).map_err(|refused| persist_refused(line, refused, PERSIST_DERIVE))?),
             words::STYLE => Declaration::Style(self.style(cursor, line)?),
             words::THEME => Declaration::Theme(self.theme(cursor, line)?),
             words::FONT => Declaration::Font(self.font(cursor, line)?),
             words::KEYFRAMES => Declaration::Keyframes(self.keyframes(cursor, line)?),
             words::HAPTIC => Declaration::Haptic(self.haptic(cursor, line)?),
-            words::TAG if cursor.name_follows() => Declaration::Tag(self.tag(cursor, line)?),
+            words::TAG if cursor.name_follows() => Declaration::Tag(self.tag(cursor, line, inline_needs)?),
             words::EVENT => Declaration::Event(event(cursor, line)?),
             words::TEST => return Ok(Top::Test(self.test(cursor, line)?)),
             words::TAKE => return Ok(Top::Take(self.take(cursor, line)?)),
@@ -1901,7 +1901,7 @@ impl Reader<'_> {
                 );
                 return Err(Refused::new(DECLARATION_OUTSIDE_COMPONENT, line.own(), message));
             }
-            _ => match self.library(&word, cursor, line)? {
+            _ => match self.library(&word, cursor, line, inline_needs)? {
                 Some(declaration) => declaration,
                 None => {
                     let refused = if MEMBERS.contains(&word.as_str()) {
@@ -1922,10 +1922,10 @@ impl Reader<'_> {
     /// `resource`, `send` and `source`, at the top of a file or in a
     /// component, where the checker refuses them. `None` when the line is
     /// none of these.
-    fn library(&mut self, word: &str, mut cursor: Cursor, line: &Line) -> Read<Option<Declaration>> {
+    fn library(&mut self, word: &str, mut cursor: Cursor, line: &Line, inline_needs: NeedsClause) -> Read<Option<Declaration>> {
         let span = line.block();
         Ok(Some(match word {
-            words::RESOURCE => Declaration::Resource(handed_in(cursor, line).map_err(|refused| persist_refused(line, refused, PERSIST_RESOURCE))?),
+            words::RESOURCE => Declaration::Resource(handed_in(cursor, line, inline_needs).map_err(|refused| persist_refused(line, refused, PERSIST_RESOURCE))?),
             words::SEND | words::SOURCE => {
                 let source = word == words::SOURCE;
                 cursor.expect_word(words::sent_word(source))?;
@@ -1937,11 +1937,25 @@ impl Reader<'_> {
                 let name = cursor.name(if source { "the source's name" } else { "the send's name" })?;
                 let parameters = cursor.parameters((&line.text, line.start))?;
                 let answer = if cursor.eat(words::COLON) { Some(cursor.a_type()?) } else { None };
-                let needs = cursor.needs_clause()?;
+                let mut needs = inline_needs;
                 cursor.finish()?;
+                let mut body_lines = line.children.as_slice();
+                if let Some((first_child, rest)) = body_lines.split_first()
+                    && is_indented_needs_line(first_child)
+                {
+                    if !needs.is_empty() {
+                        return Err(Refused::new(
+                            SYNTAX_TWICE,
+                            first_child.own(),
+                            format!("`{}` is written twice: put it either on the header line or indented beneath it", words::NEEDS),
+                        ));
+                    }
+                    needs = read_indented_needs(first_child)?;
+                    body_lines = rest;
+                }
                 // Steps may be written beneath any send, and beneath a
                 // source; the checker says where they are taken.
-                let body = if line.children.is_empty() { None } else { Some(self.send_body(line, answer.is_some())) };
+                let body = if body_lines.is_empty() { None } else { Some(self.send_body(line, body_lines, answer.is_some())) };
                 Declaration::Send(Send { span, source, place, name, parameters, answer, body, needs, comments: noted(line) })
             }
             _ => return Ok(None),
@@ -1951,13 +1965,13 @@ impl Reader<'_> {
     /// The lines beneath a send: its steps, read as an action's lines are,
     /// and, when it has an answer type, its last line as the answer,
     /// unless that line is a step of its own.
-    fn send_body(&mut self, line: &Line, answers: bool) -> SendBody {
-        let first = line.children.first().map_or(line.own(), Line::block);
-        let last_block = line.children.last().map_or(line.own(), Line::block);
+    fn send_body(&mut self, line: &Line, children: &[Line], answers: bool) -> SendBody {
+        let first = children.first().map_or(line.own(), Line::block);
+        let last_block = children.last().map_or(line.own(), Line::block);
         let span = Span::new(first.start, last_block.end);
-        let (lines, last) = match line.children.split_last() {
+        let (lines, last) = match children.split_last() {
             Some((last, before)) if answers && answer_line(last) => (before, Some(last)),
-            _ => (line.children.as_slice(), None),
+            _ => (children, None),
         };
         self.in_steps = true;
         let steps = self.steps(lines);
@@ -1970,20 +1984,20 @@ impl Reader<'_> {
     }
 
     /// `export operation name(params...): ReturnType [needs ...]` and its bounded steps.
-    fn operation(&mut self, mut cursor: Cursor, line: &Line) -> Read<Operation> {
+    fn operation(&mut self, mut cursor: Cursor, line: &Line, inline_needs: NeedsClause) -> Read<Operation> {
         cursor.expect_word(words::OPERATION)?;
         let name = cursor.name("the operation's name")?;
         let parameters = cursor.parameters((&line.text, line.start))?;
         cursor.expect(words::COLON)?;
         let returns = cursor.a_type()?;
-        let mut needs = cursor.needs_clause()?;
+        let mut needs = inline_needs;
         cursor.finish()?;
         if line.children.is_empty() {
             return Err(cursor.expected(SYNTAX_NOTHING_BENEATH, "the operation's steps indented beneath it"));
         }
         let mut step_lines = line.children.as_slice();
         if let Some((first_child, rest)) = step_lines.split_first()
-            && first_word(first_child).as_deref() == Some(words::NEEDS)
+            && is_indented_needs_line(first_child)
         {
             if !needs.is_empty() {
                 return Err(Refused::new(
@@ -2398,13 +2412,13 @@ impl Reader<'_> {
     /// what follows its type kept as a shape's field's rules
     /// (`property="offset"`). The checker says who may write one
     /// (`tag.place`) and what each says.
-    fn tag(&mut self, mut cursor: Cursor, line: &Line) -> Read<Tag> {
+    fn tag(&mut self, mut cursor: Cursor, line: &Line, inline_needs: NeedsClause) -> Read<Tag> {
         let at = cursor.here();
         cursor.expect_word(words::TAG)?;
         let word = cursor.since(at);
         let name = cursor.name("the tag's name")?;
         let attributes = cursor.tag_attributes()?;
-        let mut needs = cursor.needs_clause()?;
+        let mut needs = inline_needs;
         cursor.finish()?;
         let mut field_lines = Vec::new();
         let mut events = Vec::new();
@@ -2605,7 +2619,7 @@ impl Reader<'_> {
     }
 
     fn member(&mut self, line: &Line) -> Read<Member> {
-        let mut cursor = start(line).map_err(|refused| foreign::declaration(line, refused))?;
+        let (mut cursor, inline_needs) = start_decl(line).map_err(|refused| foreign::declaration(line, refused))?;
         let word = cursor.first_name().unwrap_or_default().to_string();
         let span = line.block();
         let member = match word.as_str() {
@@ -2687,7 +2701,7 @@ impl Reader<'_> {
                 let message = format!("a `{}` is written at the top of the root file, not inside a component", words::PERSON);
                 return Err(Refused::new(PERSON_PLACE, line.own(), message));
             }
-            _ => match self.library(&word, cursor, line)? {
+            _ => match self.library(&word, cursor, line, inline_needs)? {
                 Some(Declaration::Resource(resource)) => Member::Resource(resource),
                 Some(Declaration::Send(send)) => Member::Send(send),
                 _ => {
@@ -3987,36 +4001,283 @@ impl Beneath for NeedsClause {
     }
 }
 
+fn start_decl(line: &Line) -> Read<(Cursor, NeedsClause)> {
+    let (head, raw_needs) = split_trailing_needs(&line.text, line.start);
+    let cursor = Cursor::of(head, line.start).map(|c| c.noting(&line.comments))?;
+    let needs = match raw_needs {
+        Some((tail, pos)) => parse_raw_needs_clause(tail, pos)?,
+        None => NeedsClause::default(),
+    };
+    Ok((cursor, needs))
+}
+
+#[derive(Clone, Copy)]
+enum NeedsSplitAfter {
+    Colon,
+    CloseParen,
+    TagName,
+}
+
+fn split_trailing_needs(text: &str, origin: Pos) -> (&str, Option<(&str, Pos)>) {
+    let mut scan = text.trim_start_matches([' ', '\t']);
+    let mut kw_end = scan.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(scan.len());
+    let mut kw = scan.get(..kw_end).unwrap_or("");
+    if kw == words::EXPORT {
+        scan = scan.get(kw_end..).unwrap_or("").trim_start_matches([' ', '\t']);
+        kw_end = scan.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(scan.len());
+        kw = scan.get(..kw_end).unwrap_or("");
+    }
+    let mode = match kw {
+        words::RESOURCE => NeedsSplitAfter::Colon,
+        words::SEND | words::SOURCE | words::OPERATION => NeedsSplitAfter::CloseParen,
+        words::TAG => NeedsSplitAfter::TagName,
+        _ => return (text, None),
+    };
+
+    let mut line = origin.line;
+    let mut col = origin.column;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    let mut depth: usize = 0;
+    let mut ready = false;
+    let mut seen_tag_kw = false;
+    let mut in_tag_name = false;
+    let mut prev_space = false;
+
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut i = 0usize;
+    while let Some(&(byte_idx, ch)) = chars.get(i) {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            if ch == '\n' {
+                line = line.saturating_add(1);
+                col = 1;
+            } else {
+                col = col.saturating_add(1);
+            }
+            prev_space = false;
+            i = i.saturating_add(1);
+            continue;
+        }
+
+        if ready && depth == 0 && prev_space {
+            let rest = text.get(byte_idx..).unwrap_or("");
+            if let Some(after) = rest.strip_prefix(words::NEEDS)
+                && (after.is_empty() || after.starts_with([' ', '\t']))
+            {
+                let head = text.get(..byte_idx).unwrap_or("").trim_end_matches([' ', '\t']);
+                return (head, Some((rest, Pos { line, column: col })));
+            }
+        }
+
+        match ch {
+            '"' | '`' => {
+                in_quote = Some(ch);
+                prev_space = false;
+            }
+            '(' | '[' | '<' => {
+                depth = depth.saturating_add(1);
+                prev_space = false;
+            }
+            ')' | ']' | '>' => {
+                depth = depth.saturating_sub(1);
+                if ch == ')' && depth == 0 && matches!(mode, NeedsSplitAfter::CloseParen) {
+                    ready = true;
+                }
+                prev_space = false;
+            }
+            ':' if depth == 0 && matches!(mode, NeedsSplitAfter::Colon) => {
+                ready = true;
+                prev_space = false;
+            }
+            '=' if depth == 0 && matches!(mode, NeedsSplitAfter::Colon) => {
+                // `resource name[: Type] = source(...)` is an asked resource, not a handed-in resource.
+                return (text, None);
+            }
+            '\n' => {
+                line = line.saturating_add(1);
+                col = 1;
+                prev_space = true;
+                i = i.saturating_add(1);
+                continue;
+            }
+            ' ' | '\t' => {
+                if in_tag_name {
+                    in_tag_name = false;
+                    ready = true;
+                }
+                prev_space = true;
+            }
+            _ => {
+                if matches!(mode, NeedsSplitAfter::TagName) && !ready {
+                    let rest = text.get(byte_idx..).unwrap_or("");
+                    if (!seen_tag_kw && (prev_space || i == 0)) && rest.starts_with(words::TAG) {
+                        let after = rest.get(words::TAG.len()..).unwrap_or("");
+                        if after.starts_with([' ', '\t']) {
+                            seen_tag_kw = true;
+                        }
+                    } else if seen_tag_kw && prev_space {
+                        in_tag_name = true;
+                    }
+                }
+                prev_space = false;
+            }
+        }
+        col = col.saturating_add(1);
+        i = i.saturating_add(1);
+    }
+
+    (text, None)
+}
+
+fn parse_raw_needs_clause(raw: &str, origin: Pos) -> Read<NeedsClause> {
+    let Some(after) = raw.strip_prefix(words::NEEDS) else {
+        return Ok(NeedsClause::default());
+    };
+    let word_end = Pos { line: origin.line, column: origin.column.saturating_add(words::NEEDS.len() as u32) };
+    if after.trim().is_empty() {
+        return Err(Refused::new(
+            SYNTAX_EXPECTED,
+            Span::new(origin, word_end),
+            "expected a capability name (for example `drafts.read` or `draft`)",
+        ));
+    }
+    let items = parse_raw_needs_items(after, word_end)?;
+    let end = items.last().map_or(word_end, |item| item.span.end);
+    Ok(NeedsClause { span: Some(Span::new(origin, end)), items })
+}
+
+fn parse_raw_needs_items(raw: &str, origin: Pos) -> Read<Vec<Need>> {
+    let mut items = Vec::new();
+    let mut chunk_start_byte = 0usize;
+    let mut chunk_start_col = origin.column;
+    let mut col = origin.column;
+
+    let finish_chunk = |chunk: &str, start_col: u32| -> Read<Need> {
+        let lead_trimmed = chunk.trim_start_matches([' ', '\t']);
+        let lead_ws = chunk.chars().count().saturating_sub(lead_trimmed.chars().count()) as u32;
+        let trimmed = lead_trimmed.trim_end_matches([' ', '\t']);
+        let item_start = Pos { line: origin.line, column: start_col.saturating_add(lead_ws) };
+        if trimmed.is_empty() {
+            return Err(Refused::new(
+                SYNTAX_EXPECTED,
+                Span::new(item_start, item_start),
+                "expected a capability name (for example `drafts.read` or `draft`)",
+            ));
+        }
+        if let Some(ws_idx) = trimmed.find([' ', '\t']) {
+            let after_ws = trimmed.get(ws_idx..).unwrap_or("");
+            let next_word = after_ws.trim_start_matches([' ', '\t']);
+            let offset = trimmed.chars().count().saturating_sub(next_word.chars().count()) as u32;
+            let err_start = Pos { line: origin.line, column: item_start.column.saturating_add(offset) };
+            let err_end = Pos {
+                line: origin.line,
+                column: err_start.column.saturating_add(next_word.chars().count() as u32),
+            };
+            return Err(Refused::new(
+                SYNTAX_EXPECTED,
+                Span::new(err_start, err_end),
+                "expected `,` or the end of the line",
+            ));
+        }
+        let item_end = Pos {
+            line: origin.line,
+            column: item_start.column.saturating_add(trimmed.chars().count() as u32),
+        };
+        Ok(Need { span: Span::new(item_start, item_end), pattern: trimmed.to_owned() })
+    };
+
+    for (byte_idx, ch) in raw.char_indices() {
+        if ch == ',' {
+            let chunk = raw.get(chunk_start_byte..byte_idx).unwrap_or("");
+            items.push(finish_chunk(chunk, chunk_start_col)?);
+            chunk_start_byte = byte_idx.saturating_add(1);
+            chunk_start_col = col.saturating_add(1);
+        }
+        col = col.saturating_add(1);
+    }
+    let last_chunk = raw.get(chunk_start_byte..).unwrap_or("");
+    items.push(finish_chunk(last_chunk, chunk_start_col)?);
+    Ok(items)
+}
+
+fn is_indented_needs_line(line: &Line) -> bool {
+    let Some(rest) = line.text.strip_prefix(words::NEEDS) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return !line.children.is_empty();
+    }
+    if !rest.starts_with([' ', '\t']) {
+        return false;
+    }
+    let after = rest.trim_start_matches([' ', '\t']);
+    if after.is_empty() {
+        return !line.children.is_empty();
+    }
+    if let Some(after_open) = after.strip_prefix('<') {
+        let mut chars = after_open.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            return false;
+        }
+        for ch in chars {
+            if ch == '>' {
+                return true;
+            }
+            if !(ch.is_ascii_alphanumeric() || ch == '_') {
+                return false;
+            }
+        }
+        return false;
+    }
+    let first = after.chars().next();
+    if !first.is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
+        return false;
+    }
+    let word_end = after
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(after.len());
+    let word = after.get(..word_end).unwrap_or("");
+    !matches!(word, words::AND | words::OR | words::IN)
+}
+
 fn read_indented_needs(line: &Line) -> Read<NeedsClause> {
-    let mut cursor = start(line)?;
-    let clause_start = cursor.here();
-    cursor.expect_word(words::NEEDS)?;
-    if !cursor.done() {
-        let items = cursor.needs_items()?;
-        cursor.finish()?;
+    let clause_start = line.start;
+    let Some(after) = line.text.strip_prefix(words::NEEDS) else {
+        return Err(Refused::new(SYNTAX_EXPECTED, line.own(), format!("expected `{}`", words::NEEDS)));
+    };
+    if !after.trim().is_empty() {
+        let clause = parse_raw_needs_clause(&line.text, clause_start)?;
         childless(line, &format!("a `{}` line", words::NEEDS))?;
-        let end = items.last().map_or(line.end, |item| item.span.end);
-        return Ok(NeedsClause { span: Some(Span::new(clause_start, end)), items });
+        return Ok(clause);
     }
     if line.children.is_empty() {
-        return Err(cursor.expected(
+        return Err(Refused::new(
             SYNTAX_NOTHING_BENEATH,
-            &format!("at least one capability listed after `{}` or indented beneath it", words::NEEDS),
+            line.own(),
+            format!("expected at least one capability listed after `{}` or indented beneath it", words::NEEDS),
         ));
     }
     let mut items = Vec::new();
     for child in &line.children {
         childless(child, &format!("a capability under `{}`", words::NEEDS))?;
-        let mut child_cursor = start(child)?;
-        items.extend(child_cursor.needs_items()?);
-        child_cursor.finish()?;
+        items.extend(parse_raw_needs_items(&child.text, child.start)?);
     }
     Ok(NeedsClause { span: Some(line.block()), items })
 }
 
 /// `resource [side] name: Type [needs ...]`: a value a host hands in, at the
 /// top of a file or, refused by the checker, in a component.
-fn handed_in(mut cursor: Cursor, line: &Line) -> Read<Resource> {
+fn handed_in(mut cursor: Cursor, line: &Line, inline_needs: NeedsClause) -> Read<Resource> {
     cursor.expect_word(words::RESOURCE)?;
     persist_before_name(&cursor, PERSIST_RESOURCE)?;
     let place = if cursor.name_follows() && words::SIDES.iter().any(|(side, _)| cursor.is_word(side)) { Some(cursor.side()?) } else { None };
@@ -4028,9 +4289,22 @@ fn handed_in(mut cursor: Cursor, line: &Line) -> Read<Resource> {
     // `persist`, which only a state takes: read, for the checker to refuse.
     let (transient, persist) = last_words(&mut cursor)?;
     persist_last(&cursor, &persist, PERSIST_RESOURCE)?;
-    let needs = cursor.needs_clause()?;
+    let mut needs = inline_needs;
     cursor.finish()?;
-    childless(line, &format!("a `{}`", words::RESOURCE))?;
+    if let [only] = line.children.as_slice()
+        && first_word(only).as_deref() == Some(words::NEEDS)
+    {
+        if !needs.is_empty() {
+            return Err(Refused::new(
+                SYNTAX_TWICE,
+                only.own(),
+                format!("`{}` is written twice: put it either on the header line or indented beneath it", words::NEEDS),
+            ));
+        }
+        needs = read_indented_needs(only)?;
+    } else {
+        childless(line, &format!("a `{}`", words::RESOURCE))?;
+    }
     Ok(Resource { span: line.block(), place, name, is, transient, persist, needs, comments: noted(line) })
 }
 

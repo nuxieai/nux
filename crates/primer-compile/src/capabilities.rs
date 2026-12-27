@@ -167,13 +167,6 @@ impl DeclaredNeeds {
             .find_map(|cap| self.core_span(cap).map(|span| (span, cap)))
     }
 
-    /// Whether this declaration stages mutations into a Draft (`needs draft` or
-    /// any domain pattern ending in `.stage`).
-    pub fn requires_draft_effect(&self) -> bool {
-        self.requires_draft()
-            || self.domain.iter().any(|pat| pat.pattern.ends_with(".stage"))
-    }
-
     /// Validates that an explicit `client`/`server` side does not contradict
     /// core placement capabilities (`cloud` vs `ui`/`device`/`host_ui`).
     pub fn validate_side_consistency(&self, place: Side) -> Option<(Span, String)> {

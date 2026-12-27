@@ -40,9 +40,12 @@ impl Codemod for CapabilitiesV1 {
                     if !res.needs.is_empty() {
                         continue;
                     }
-                    if let Some(parsed_cap) =
-                        parse_legacy_capability_comment(&res.comments, ctx.path, &mut reviews)
-                    {
+                    if let Some(parsed_cap) = parse_legacy_capability_comment(
+                        &res.comments,
+                        false,
+                        ctx.path,
+                        &mut reviews,
+                    ) {
                         lines_to_delete.push(parsed_cap.line);
                         if let Some(place) = &res.place
                             && place.side == Side::Client
@@ -67,9 +70,12 @@ impl Codemod for CapabilitiesV1 {
                     if !send.needs.is_empty() {
                         continue;
                     }
-                    if let Some(parsed_cap) =
-                        parse_legacy_capability_comment(&send.comments, ctx.path, &mut reviews)
-                    {
+                    if let Some(parsed_cap) = parse_legacy_capability_comment(
+                        &send.comments,
+                        !send.source,
+                        ctx.path,
+                        &mut reviews,
+                    ) {
                         lines_to_delete.push(parsed_cap.line);
                         if send.body.is_none()
                             && let Some(place) = &send.place
@@ -106,9 +112,12 @@ impl Codemod for CapabilitiesV1 {
                     if !tag.needs.is_empty() {
                         continue;
                     }
-                    if let Some(parsed_cap) =
-                        parse_legacy_capability_comment(&tag.comments, ctx.path, &mut reviews)
-                    {
+                    if let Some(parsed_cap) = parse_legacy_capability_comment(
+                        &tag.comments,
+                        false,
+                        ctx.path,
+                        &mut reviews,
+                    ) {
                         lines_to_delete.push(parsed_cap.line);
                         let suffix = format!("  needs {}", parsed_cap.needs.join(", "));
                         if let Some(edit) =
@@ -139,6 +148,7 @@ struct LegacyCapComment {
 
 fn parse_legacy_capability_comment(
     comments: &[Comment],
+    default_send_draft: bool,
     file: &str,
     reviews: &mut Vec<ManualReview>,
 ) -> Option<LegacyCapComment> {
@@ -173,6 +183,7 @@ fn parse_legacy_capability_comment(
             return None;
         };
         let mut needs = vec![pattern.to_owned()];
+        let mut saw_effect = false;
         let mut add_host_ui = false;
         let mut add_draft = false;
 
@@ -188,9 +199,15 @@ fn parse_legacy_capability_comment(
                 return None;
             };
             match (key, val) {
-                ("effect", "read") => {}
-                ("effect", "stage_draft") => add_draft = true,
-                ("effect", "host_ui") => add_host_ui = true,
+                ("effect", "read") => saw_effect = true,
+                ("effect", "stage_draft") => {
+                    saw_effect = true;
+                    add_draft = true;
+                }
+                ("effect", "host_ui") => {
+                    saw_effect = true;
+                    add_host_ui = true;
+                }
                 ("draft_required", "true") => add_draft = true,
                 ("draft_required", "false") => {}
                 _ => {
@@ -204,6 +221,10 @@ fn parse_legacy_capability_comment(
                     return None;
                 }
             }
+        }
+        // Previously, a non-source `send` with omitted `effect=` defaulted to `StageDraft`.
+        if default_send_draft && !saw_effect {
+            add_draft = true;
         }
         if add_host_ui {
             needs.push("host_ui".to_owned());
@@ -284,6 +305,15 @@ send client stagePlan(
 
 // @capability sibling.<alias>.<operation> effect=stage_draft draft_required=true
 send client runOp(alias: string, operation: string): ToolOpResult
+
+// @capability foo.sync
+send client syncDefault(): HostUiAck
+
+// @capability foo.read_send effect=read
+send client readSend(): HostUiAck
+
+// @capability sibling.123.list
+source client listNumeric(): HostUiAck
 ";
         let files = vec![("main.pr".to_owned(), src.to_owned())];
         let report = run_codemod(
@@ -309,6 +339,12 @@ send stagePlan(
 ): StageOutcome  needs experiments.stage, draft
 
 send runOp(alias: string, operation: string): ToolOpResult  needs sibling.<alias>.<operation>, draft
+
+send syncDefault(): HostUiAck  needs foo.sync, draft
+
+send readSend(): HostUiAck  needs foo.read_send
+
+source listNumeric(): HostUiAck  needs sibling.123.list
 "
         );
     }
