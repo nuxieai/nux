@@ -154,6 +154,13 @@ impl TextureMetal {
     }
 
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    pub(crate) fn markBlitUploadedOnExternalRiveCb(&self) {
+        if let Some(pipelining) = self.m_pipelining.as_ref() {
+            pipelining.record_blitted_rive_texture(self.nativeTextureIdentity());
+        }
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     pub(crate) fn checkUncommittedRecordingHazard(
         &self,
     ) -> crate::mechanical_port::source::renderer::include::rive::renderer::ore::ore_context_metal_hpp::UncommittedTextureHazard
