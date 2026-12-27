@@ -9323,23 +9323,33 @@ pub(crate) fn draw_subrect_image(
     let bw = backing_w as f32;
     let bh = backing_h as f32;
 
-    let (xs, us) = if act_w < backing_w {
-        let hx = (aw - 0.5).max(0.0);
-        let u_clamp = (aw - 0.5).max(0.5) / bw;
-        ([0.0f32, logical_w * (hx / aw), logical_w], [0.0f32, u_clamp, u_clamp])
-    } else {
-        ([0.0f32, logical_w * 0.5, logical_w], [0.0f32, 0.5, 1.0])
-    };
-    let (ys, vs) = if act_h < backing_h {
-        let hy = (ah - 0.5).max(0.0);
-        let v_clamp = (ah - 0.5).max(0.5) / bh;
-        ([0.0f32, logical_h * (hy / ah), logical_h], [0.0f32, v_clamp, v_clamp])
-    } else {
-        ([0.0f32, logical_h * 0.5, logical_h], [0.0f32, 0.5, 1.0])
-    };
+    // Build a 4x4 clamped-UV mesh expanded by a small outer skirt and clip it to
+    // the exact logical rect `[0..logical_w, 0..logical_h]` via Rive's analytic
+    // path clip so rotated, sheared, or fractionally positioned composites retain
+    // identical sub-pixel antialiased edge coverage to exact-size `draw_image`
+    // while strictly clamping bilinear UVs to `[0.5 / backing, (active - 0.5) / backing]`.
+    let m = world.values();
+    let world_scale_x = m[0].hypot(m[1]).max(1e-3);
+    let world_scale_y = m[2].hypot(m[3]).max(1e-3);
+    let skirt_x = (2.0 / world_scale_x).min(logical_w.max(2.0));
+    let skirt_y = (2.0 / world_scale_y).min(logical_h.max(2.0));
 
-    let mut pos_bytes = [0u8; 9 * 2 * 4];
-    let mut uv_bytes = [0u8; 9 * 2 * 4];
+    let x_lo = logical_w * (0.5 / aw).min(0.5);
+    let x_hi = logical_w * ((aw - 0.5).max(0.5) / aw).min(1.0);
+    let u_lo = (0.5 / bw).min(1.0);
+    let u_hi = ((aw - 0.5).max(0.5) / bw).min(1.0);
+    let xs = [-skirt_x, x_lo, x_hi, logical_w + skirt_x];
+    let us = [u_lo, u_lo, u_hi, u_hi];
+
+    let y_lo = logical_h * (0.5 / ah).min(0.5);
+    let y_hi = logical_h * ((ah - 0.5).max(0.5) / ah).min(1.0);
+    let v_lo = (0.5 / bh).min(1.0);
+    let v_hi = ((ah - 0.5).max(0.5) / bh).min(1.0);
+    let ys = [-skirt_y, y_lo, y_hi, logical_h + skirt_y];
+    let vs = [v_lo, v_lo, v_hi, v_hi];
+
+    let mut pos_bytes = [0u8; 16 * 2 * 4];
+    let mut uv_bytes = [0u8; 16 * 2 * 4];
     let mut off = 0usize;
     for (&y, &v) in ys.iter().zip(vs.iter()) {
         for (&x, &u) in xs.iter().zip(us.iter()) {
@@ -9362,14 +9372,20 @@ pub(crate) fn draw_subrect_image(
             off = off.saturating_add(8);
         }
     }
-    const INDICES: [u16; 24] = [
-        0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4, 3, 4, 7, 3, 7, 6, 4, 5, 8, 4, 8, 7,
-    ];
-    let mut idx_bytes = [0u8; 24 * 2];
-    for (i, &idx) in INDICES.iter().enumerate() {
-        let start = i.saturating_mul(2);
-        if let Some(dst) = idx_bytes.get_mut(start..start.saturating_add(2)) {
-            dst.copy_from_slice(&idx.to_ne_bytes());
+    let mut idx_bytes = [0u8; 54 * 2];
+    let mut ioff = 0usize;
+    for r in 0u16..3 {
+        for c in 0u16..3 {
+            let tl = r.saturating_mul(4).saturating_add(c);
+            let tr = tl.saturating_add(1);
+            let bl = tl.saturating_add(4);
+            let br = bl.saturating_add(1);
+            for idx in [tl, tr, br, tl, br, bl] {
+                if let Some(dst) = idx_bytes.get_mut(ioff..ioff.saturating_add(2)) {
+                    dst.copy_from_slice(&idx.to_ne_bytes());
+                }
+                ioff = ioff.saturating_add(2);
+            }
         }
     }
 
@@ -9412,16 +9428,37 @@ pub(crate) fn draw_subrect_image(
     }
     ibuf.unmap();
 
+    let mut clip_raw = RawPath::default();
+    if m[1].abs() < 1e-6 && m[2].abs() < 1e-6 {
+        clip_raw.add_rect(
+            Aabb::new(0.0, 0.0, logical_w, logical_h),
+            nux_kernels::math::path_types::PathDirection::Clockwise,
+        );
+    } else {
+        // Under rotation/shear, include a collinear edge midpoint so Rive takes
+        // `clipPathImplSource` (exact `midpointFanPatches` winding coverage)
+        // rather than `clipRectImplSource` (`min(edge_x, edge_y)` SDF), matching
+        // exact-size `draw_image()` corner antialiasing pixel-for-pixel.
+        clip_raw.move_to(0.0, 0.0);
+        clip_raw.line_to(logical_w * 0.5, 0.0);
+        clip_raw.line_to(logical_w, 0.0);
+        clip_raw.line_to(logical_w, logical_h);
+        clip_raw.line_to(0.0, logical_h);
+        clip_raw.close();
+    }
+    let clip_rp = make_nonzero_render_path(factory, &clip_raw);
+
     renderer.save();
     renderer.transform(RenderMat2D(*world.values()));
+    renderer.clip_path(clip_rp.as_ref());
     renderer.draw_image_mesh(
         Some(img),
         ImageSampler::LINEAR_CLAMP,
         Some(vbuf.as_ref()),
         Some(uvbuf.as_ref()),
         Some(ibuf.as_ref()),
-        9,
-        24,
+        16,
+        54,
         BlendMode::SrcOver,
         opacity,
     );

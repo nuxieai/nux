@@ -2831,5 +2831,143 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
         }
         free_player(r_anim, f_anim, ab_anim, p_anim);
         free_player(r_ref, f_ref, ab_ref, p_ref);
+
+        // --- Case 5: Rotated (0.15 rad) bucketed `shader-effect` AND `filter="saturate(0.9)"` ---
+        // Verifies `draw_subrect_image` analytic path-clipped skirt preserves identical
+        // antialiased edge coverage to exact-size `draw_image` on rotated composites.
+        const PROP_ROTATION: u16 = 15;
+        let build_rot_se_scene = |w: f32, h: f32, color: u32| -> Vec<u8> {
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            b.create(1, LAYOUT_COMPONENT, Some(WireObjectRef::Loaded(0)), None)
+                .create(2, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(1)), None)
+                .set_unsigned(WireObjectRef::Id(2), DISPLAY, 1)
+                .set_unsigned(WireObjectRef::Id(2), WIDTH_KIND, 1)
+                .set_number(WireObjectRef::Id(2), WIDTH_KIND + 1, CANVAS_W as f32)
+                .set_unsigned(WireObjectRef::Id(2), HEIGHT_KIND, 1)
+                .set_number(WireObjectRef::Id(2), HEIGHT_KIND + 1, CANVAS_H as f32)
+                .create(3, FILL, Some(WireObjectRef::Id(1)), None)
+                .create(4, SOLID_COLOR, Some(WireObjectRef::Id(3)), None)
+                .set_color(WireObjectRef::Id(4), SOLID_COLOR_VALUE, 0xFF10_1010)
+                .create(
+                    10,
+                    LAYOUT_COMPONENT,
+                    Some(WireObjectRef::Loaded(0)),
+                    Some(WireObjectRef::Id(1)),
+                )
+                .set_number(WireObjectRef::Id(10), PROP_ROTATION, 0.15)
+                .create(11, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(10)), None)
+                .set_unsigned(WireObjectRef::Id(11), DISPLAY, 1)
+                .set_unsigned(WireObjectRef::Id(11), POSITION, 2)
+                .set_unsigned(WireObjectRef::Id(11), INSET_LEFT_KIND, 1)
+                .set_number(WireObjectRef::Id(11), INSET_LEFT_KIND + 1, 30.0)
+                .set_unsigned(WireObjectRef::Id(11), INSET_TOP_KIND, 1)
+                .set_number(WireObjectRef::Id(11), INSET_TOP_KIND + 1, 24.0)
+                .set_unsigned(WireObjectRef::Id(11), WIDTH_KIND, 1)
+                .set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, w)
+                .set_unsigned(WireObjectRef::Id(11), HEIGHT_KIND, 1)
+                .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, h)
+                .create(12, FILL, Some(WireObjectRef::Id(10)), None)
+                .create(13, SOLID_COLOR, Some(WireObjectRef::Id(12)), None)
+                .set_color(WireObjectRef::Id(13), SOLID_COLOR_VALUE, color)
+                .create(14, TYPE_SHADER_EFFECT, Some(WireObjectRef::Id(10)), None)
+                .set_asset(
+                    WireObjectRef::Id(14),
+                    PROP_SHADER_EFFECT_ASSET_ID,
+                    "shaders/invert.wgsl",
+                );
+            b.finish()
+        };
+        let (r_anim, f_anim, ab_anim, p_anim) = make_player(true);
+        apply_nxcb_batch(p_anim, build_rot_se_scene(170.0, 110.0, 0xFFFF_FF00));
+        let _ = render_rect_layout_scale_readback(r_anim, p_anim, CANVAS_W, CANVAS_H, 1.0);
+        let mut b_shrink = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+        b_shrink
+            .set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, 110.0)
+            .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, 80.0)
+            .set_color(WireObjectRef::Id(13), SOLID_COLOR_VALUE, 0xFF00_50F0);
+        apply_nxcb_batch(p_anim, b_shrink.finish());
+        let (rot_se_anim_px, rot_se_anim_stride) =
+            render_rect_layout_scale_readback(r_anim, p_anim, CANVAS_W, CANVAS_H, 1.0);
+        let (r_ref, f_ref, ab_ref, p_ref) = make_player(true);
+        apply_nxcb_batch(p_ref, build_rot_se_scene(110.0, 80.0, 0xFF00_50F0));
+        let (rot_se_ref_px, rot_se_ref_stride) =
+            render_rect_layout_scale_readback(r_ref, p_ref, CANVAS_W, CANVAS_H, 1.0);
+        let (diff, dx, dy) = max_pixel_diff(
+            &rot_se_anim_px,
+            rot_se_anim_stride,
+            &rot_se_ref_px,
+            rot_se_ref_stride,
+        );
+        assert!(
+            diff <= 2,
+            "rotated bucketed shader-effect lost antialiased edges: max_diff={diff} at ({dx},{dy})"
+        );
+        free_player(r_anim, f_anim, ab_anim, p_anim);
+        free_player(r_ref, f_ref, ab_ref, p_ref);
+
+        let build_rot_sat_scene = |w: f32, h: f32, color: u32| -> Vec<u8> {
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            b.create(1, LAYOUT_COMPONENT, Some(WireObjectRef::Loaded(0)), None)
+                .create(2, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(1)), None)
+                .set_unsigned(WireObjectRef::Id(2), DISPLAY, 1)
+                .set_unsigned(WireObjectRef::Id(2), WIDTH_KIND, 1)
+                .set_number(WireObjectRef::Id(2), WIDTH_KIND + 1, CANVAS_W as f32)
+                .set_unsigned(WireObjectRef::Id(2), HEIGHT_KIND, 1)
+                .set_number(WireObjectRef::Id(2), HEIGHT_KIND + 1, CANVAS_H as f32)
+                .create(3, FILL, Some(WireObjectRef::Id(1)), None)
+                .create(4, SOLID_COLOR, Some(WireObjectRef::Id(3)), None)
+                .set_color(WireObjectRef::Id(4), SOLID_COLOR_VALUE, 0xFF10_1010)
+                .create(
+                    10,
+                    LAYOUT_COMPONENT,
+                    Some(WireObjectRef::Loaded(0)),
+                    Some(WireObjectRef::Id(1)),
+                )
+                .set_number(WireObjectRef::Id(10), PROP_ROTATION, 0.15)
+                .create(11, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(10)), None)
+                .set_unsigned(WireObjectRef::Id(11), DISPLAY, 1)
+                .set_unsigned(WireObjectRef::Id(11), POSITION, 2)
+                .set_unsigned(WireObjectRef::Id(11), INSET_LEFT_KIND, 1)
+                .set_number(WireObjectRef::Id(11), INSET_LEFT_KIND + 1, 30.0)
+                .set_unsigned(WireObjectRef::Id(11), INSET_TOP_KIND, 1)
+                .set_number(WireObjectRef::Id(11), INSET_TOP_KIND + 1, 24.0)
+                .set_unsigned(WireObjectRef::Id(11), WIDTH_KIND, 1)
+                .set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, w)
+                .set_unsigned(WireObjectRef::Id(11), HEIGHT_KIND, 1)
+                .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, h)
+                .create(12, FILL, Some(WireObjectRef::Id(10)), None)
+                .create(13, SOLID_COLOR, Some(WireObjectRef::Id(12)), None)
+                .set_color(WireObjectRef::Id(13), SOLID_COLOR_VALUE, color)
+                .create(14, TYPE_BOX_FILTER, Some(WireObjectRef::Id(10)), None)
+                .set_number(WireObjectRef::Id(14), PROP_FILTER_SATURATE, 0.9);
+            b.finish()
+        };
+        let (r_anim, f_anim, ab_anim, p_anim) = make_player(false);
+        apply_nxcb_batch(p_anim, build_rot_sat_scene(170.0, 110.0, 0xFFFF_00FF));
+        let _ = render_rect_layout_scale_readback(r_anim, p_anim, CANVAS_W, CANVAS_H, 1.0);
+        let mut b_sat_shrink = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+        b_sat_shrink
+            .set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, 110.0)
+            .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, 80.0)
+            .set_color(WireObjectRef::Id(13), SOLID_COLOR_VALUE, 0xFF00_DC00);
+        apply_nxcb_batch(p_anim, b_sat_shrink.finish());
+        let (rot_sat_anim_px, rot_sat_anim_stride) =
+            render_rect_layout_scale_readback(r_anim, p_anim, CANVAS_W, CANVAS_H, 1.0);
+        let (r_ref, f_ref, ab_ref, p_ref) = make_player(false);
+        apply_nxcb_batch(p_ref, build_rot_sat_scene(110.0, 80.0, 0xFF00_DC00));
+        let (rot_sat_ref_px, rot_sat_ref_stride) =
+            render_rect_layout_scale_readback(r_ref, p_ref, CANVAS_W, CANVAS_H, 1.0);
+        let (diff, dx, dy) = max_pixel_diff(
+            &rot_sat_anim_px,
+            rot_sat_anim_stride,
+            &rot_sat_ref_px,
+            rot_sat_ref_stride,
+        );
+        assert!(
+            diff <= 2,
+            "rotated bucketed saturate(0.9) filter lost antialiased edges: max_diff={diff} at ({dx},{dy})"
+        );
+        free_player(r_anim, f_anim, ab_anim, p_anim);
+        free_player(r_ref, f_ref, ab_ref, p_ref);
     });
 }
