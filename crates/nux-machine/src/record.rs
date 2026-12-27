@@ -1782,7 +1782,9 @@ fn owed_holds(t: &Tables, saved: &Saved, budget: &mut Budget) -> bool {
             || item.armed > item.due
             || item.due > now
             || !needs_client(row.action)
-            || !task_rec.fired.is_some_and(|fired| fired >= item.from && fired <= now)
+            || !task_rec
+                .fired
+                .is_some_and(|fired| fired >= item.from && fired >= item.due && fired <= now)
         {
             return false;
         }
@@ -1973,7 +1975,8 @@ fn lifecycle_holds(saved: &Saved, shows: bool, router: bool) -> bool {
 /// yet (`say_started` clears it as soon as a task's action or executing `else`
 /// runs). A task with `within` may fire into an owed obligation or expire
 /// without an executing `else` while `started` remains unsaid; in that case no
-/// route has been shown and no send has been made either.
+/// route has been shown and no task-caused send has been made either (an
+/// `on rest` entry's own `do` may still emit non-task sends with `cause: None`).
 fn unsaid_holds(t: &Tables, saved: &Saved) -> bool {
     if !saved.unsaid {
         return true;
@@ -1984,8 +1987,8 @@ fn unsaid_holds(t: &Tables, saved: &Saved) -> bool {
         .is_some_and(|row| matches!(row.on, primer_plan::On::Rest(_)));
     on_rest
         && saved.first_shown.is_none()
-        && saved.sends.is_empty()
-        && saved.held_exposures.is_empty()
+        && !saved.sends.iter().any(|sent| sent.cause.is_some())
+        && !saved.held_exposures.iter().any(|held| held.cause.is_some())
         && saved
             .tasks
             .iter()

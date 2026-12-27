@@ -284,15 +284,15 @@ pub fn move_record_unsettled(old_plan: &Plan, new_plan: &Plan, record: &Record, 
     wake = earliest(wake, tasks::wake_of(move_now, None, &new_t.tasks, &new_tasks));
 
     // Preserve `unsaid` only when `new_entry` is `On::Rest(_)`, no route was
-    // shown and no sends exist, and no non-`within` task has fired.
+    // shown, no task-caused sends exist, and no non-`within` task has fired.
     let unsaid = record.is_unsaid()
         && new_t
             .entries
             .get(new_entry.index())
             .is_some_and(|row| matches!(row.on, On::Rest(_)))
         && record.first_shown().is_none()
-        && new_sends.is_empty()
-        && new_held_exposures.is_empty()
+        && !new_sends.iter().any(|sent| sent.cause.is_some())
+        && !new_held_exposures.iter().any(|held| held.cause.is_some())
         && new_tasks
             .iter()
             .zip(&new_t.tasks)
@@ -1041,44 +1041,56 @@ fn adapt_tasks(
             .get(new_row.action.index())
             .is_some_and(primer_plan::ActionRow::needs_client);
 
-        let new_state = match old_rec.state {
-            TaskState::Idle => TaskState::Idle,
-            TaskState::Spent => {
-                if !every && old_rec.fired.is_some() {
-                    TaskState::Spent
-                } else if every {
-                    // Converted from non-repeating spent task to `every`:
-                    // re-evaluate fresh in the settle pass.
-                    TaskState::Idle
-                } else {
-                    TaskState::Idle
-                }
-            }
-            TaskState::Armed { at, due } => {
-                let kept_due = match (old_row.schedule, new_row.schedule) {
-                    (Schedule::AfterMoment(_), Schedule::AfterMoment(_)) => due,
-                    _ => None,
-                };
-                if every || old_rec.fired.is_none_or(|fired| fired <= at) {
-                    TaskState::Armed { at, due: kept_due }
-                } else {
-                    TaskState::Idle
-                }
-            }
-            TaskState::Due { at } => {
-                if !needs_client || new_row.within.is_some() {
-                    // Action no longer needs a client, or gained `within`: mark
-                    // armed from `at` so the next settle pass fires or owes it
-                    // cleanly (a `within` task never sits in `Due`).
-                    if every || old_rec.fired.is_none_or(|fired| fired <= at) {
-                        TaskState::Armed { at, due: None }
+        // On an unsaid `on rest` record, a prior firing of a `within` task only
+        // produced an owed obligation (never executing an action). When the new
+        // plan removes `within` (dropping that obligation), clear the unexecuted
+        // firing and reset to `Idle` so `unsaid` stays valid and the next firing
+        // in the new plan still emits `Started`.
+        let drop_unsaid_firing = record.is_unsaid() && new_row.within.is_none() && old_rec.fired.is_some();
+        let kept_fired = if drop_unsaid_firing { None } else { old_rec.fired };
+
+        let new_state = if drop_unsaid_firing {
+            TaskState::Idle
+        } else {
+            match old_rec.state {
+                TaskState::Idle => TaskState::Idle,
+                TaskState::Spent => {
+                    if !every && kept_fired.is_some() {
+                        TaskState::Spent
+                    } else if every {
+                        // Converted from non-repeating spent task to `every`:
+                        // re-evaluate fresh in the settle pass.
+                        TaskState::Idle
                     } else {
                         TaskState::Idle
                     }
-                } else if every || old_rec.fired.is_none_or(|fired| fired <= at) {
-                    TaskState::Due { at }
-                } else {
-                    TaskState::Idle
+                }
+                TaskState::Armed { at, due } => {
+                    let kept_due = match (old_row.schedule, new_row.schedule) {
+                        (Schedule::AfterMoment(_), Schedule::AfterMoment(_)) => due,
+                        _ => None,
+                    };
+                    if every || kept_fired.is_none_or(|fired| fired <= at) {
+                        TaskState::Armed { at, due: kept_due }
+                    } else {
+                        TaskState::Idle
+                    }
+                }
+                TaskState::Due { at } => {
+                    if !needs_client || new_row.within.is_some() {
+                        // Action no longer needs a client, or gained `within`: mark
+                        // armed from `at` so the next settle pass fires or owes it
+                        // cleanly (a `within` task never sits in `Due`).
+                        if every || kept_fired.is_none_or(|fired| fired <= at) {
+                            TaskState::Armed { at, due: None }
+                        } else {
+                            TaskState::Idle
+                        }
+                    } else if every || kept_fired.is_none_or(|fired| fired <= at) {
+                        TaskState::Due { at }
+                    } else {
+                        TaskState::Idle
+                    }
                 }
             }
         };
@@ -1103,7 +1115,7 @@ fn adapt_tasks(
 
         out.push(TaskRecord {
             state: final_state,
-            fired: old_rec.fired,
+            fired: kept_fired,
             key: final_key,
         });
     }

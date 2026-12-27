@@ -2853,7 +2853,10 @@ impl<'p, 'o> Stepping<'p, 'o> {
             }
             Verdict::RunElse => {
                 self.over_by_deadline();
-                self.run_else(row.else_, None, budget)
+                self.firing = Some((task, armed, due));
+                let ended = self.run_else(row.else_, None, budget);
+                self.firing = None;
+                ended
             }
             Verdict::Owe => {
                 self.record.owed.upsert_task(OwedTask { task, from, armed, due });
@@ -2916,7 +2919,18 @@ impl<'p, 'o> Stepping<'p, 'o> {
         match (self.owed_rows(at), self.owed_verdict(at)) {
             (Some((_, else_)), Verdict::RunElse) => {
                 self.over_by_deadline();
-                self.run_else(else_, Some(at), budget)
+                let firing = match at {
+                    OwedAt::Entry => None,
+                    OwedAt::Task(task) => self
+                        .record
+                        .owed
+                        .task(task)
+                        .map(|item| (task, item.armed, item.due)),
+                };
+                self.firing = firing;
+                let ended = self.run_else(else_, Some(at), budget);
+                self.firing = None;
+                ended
             }
             (Some((action, _)), Verdict::Run) => {
                 // Moved, not copied: if the action trips, the record ends and
