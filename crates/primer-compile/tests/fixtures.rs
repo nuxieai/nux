@@ -431,6 +431,21 @@ fn the_library_texts_read_into_their_declarations() {
     assert_eq!(need_texts(&response.needs), ["cloud"]);
     assert!(response.answer.is_none());
 
+    let records = clean(shipped("nuxie/records"));
+    assert_eq!(names(&records), ["publicRecords", "publicRecord", "customerRecords", "customerRecord"]);
+    for (decl, expected_cap) in records.declarations.iter().zip([
+        "records.public.<type_handle>",
+        "records.public.<type_handle>",
+        "records.customer.<type_handle>",
+        "records.customer.<type_handle>",
+    ]) {
+        let Declaration::Send(source) = decl else { panic!() };
+        assert!(source.source);
+        assert!(source.place.is_none());
+        assert!(source.answer.is_none());
+        assert_eq!(need_texts(&source.needs), ["cloud", expected_cap]);
+    }
+
     let messages = clean(shipped("nuxie/messages"));
     assert_eq!(names(&messages), ["push", "email", "sms"]);
     for decl in &messages.declarations {

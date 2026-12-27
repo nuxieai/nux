@@ -299,7 +299,7 @@ fn row(plan: &Plan, effect: &Effect) -> Result<Row, Uncarried> {
             let name = t.string(row.name).ok_or(Uncarried::Plan)?;
             let library = match row.by {
                 AnsweredBy::Library(path) => Some(t.string(path).ok_or(Uncarried::Plan)?.to_owned()),
-                AnsweredBy::App | AnsweredBy::Steps => None,
+                AnsweredBy::App | AnsweredBy::Steps | AnsweredBy::Function { .. } => None,
             };
             Row::Call {
                 id: *id,

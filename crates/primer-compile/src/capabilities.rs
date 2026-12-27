@@ -190,6 +190,15 @@ impl DeclaredNeeds {
             .collect()
     }
 
+    /// Returns the structured [`primer_plan::FunctionTarget`] when this `needs`
+    /// clause declares a static `functions.<tool>.<fn>` capability.
+    pub fn function_target(&self) -> Option<primer_plan::FunctionTarget> {
+        self.domain
+            .iter()
+            .filter_map(|pat| pat.static_id())
+            .find_map(primer_plan::FunctionTarget::parse_capability)
+    }
+
     /// Computes inferred capabilities missing from this declared `needs` clause
     /// (`inferred \ declared`), in canonical order (domain caps sorted, then
     /// core caps).

@@ -5082,6 +5082,12 @@ impl<'a> Checker<'a> {
         if self.is_response(source) {
             return self.response_type(file, read, written);
         }
+        if self.is_records_singular(source) {
+            return self.records_type(file, read, written, false);
+        }
+        if self.is_records_plural(source) {
+            return self.records_type(file, read, written, true);
+        }
         if self.is_assigned(source) {
             return self.assigned_type(file, read, written);
         }
@@ -5148,6 +5154,107 @@ impl<'a> Checker<'a> {
         self.externs
             .get(source)
             .is_some_and(|info| info.source && info.syntax.name.text == name && self.files.get(info.file).is_some_and(|file| file.shipped && file.path == path))
+    }
+
+    /// Whether the source declared at `source` is one of `nuxie/records`'s
+    /// singular lookups (`publicRecord` or `customerRecord`).
+    fn is_records_singular(&self, source: usize) -> bool {
+        let (path, pub_name) = crate::library::PUBLIC_RECORD;
+        let (_, cust_name) = crate::library::CUSTOMER_RECORD;
+        self.externs.get(source).is_some_and(|info| {
+            info.source
+                && (info.syntax.name.text == pub_name || info.syntax.name.text == cust_name)
+                && self.files.get(info.file).is_some_and(|file| file.shipped && file.path == path)
+        })
+    }
+
+    /// Whether the source declared at `source` is one of `nuxie/records`'s
+    /// plural lookups (`publicRecords` or `customerRecords`).
+    fn is_records_plural(&self, source: usize) -> bool {
+        let (path, pub_name) = crate::library::PUBLIC_RECORDS;
+        let (_, cust_name) = crate::library::CUSTOMER_RECORDS;
+        self.externs.get(source).is_some_and(|info| {
+            info.source
+                && (info.syntax.name.text == pub_name || info.syntax.name.text == cust_name)
+                && self.files.get(info.file).is_some_and(|file| file.shipped && file.path == path)
+        })
+    }
+
+    /// The type of a read of `nuxie/records`: `option<Shape>` for singular
+    /// (`publicRecord`/`customerRecord`) and `Shape[]` for plural
+    /// (`publicRecords`/`customerRecords`).
+    fn records_type(&mut self, file: usize, read: ReadAt<'a>, written: Option<Ty>, plural: bool) -> Ty {
+        let name = &read.name.text;
+        let word = read.form.word();
+        let call = self.written_at(file, read.call.span).map_or_else(|| format!("{}(…)", read.source_name()), str::to_string);
+        let optional = |inner: &str| format!("{}{}{inner}{}", words::OPTION, words::ENUM_OPEN, words::ENUM_CLOSE);
+        let list_of = |inner: &str| format!("{inner}{}{}", words::OPEN_LIST, words::CLOSE_LIST);
+        let Some(ty) = written else {
+            let example = self.example_shape(name);
+            let target = if plural { list_of(&example) } else { optional(&example) };
+            let message = format!(
+                "`{word} {name} = {call}`: say the record shape as its type: `{word} {name}: {target} = {call}`."
+            );
+            self.refuse(file, read.name.span, ids::RESOURCE_SHAPE_MISSING, message, ids::RESOURCE_SHAPE_MISSING.remedy());
+            return poison();
+        };
+        let Some(is) = read.is else { return poison() };
+        if is_poison(&ty) {
+            return ty;
+        }
+        let shown = self.written_at(file, is.span).map_or_else(|| self.show(&ty), str::to_string);
+        if plural {
+            match ty {
+                Ty::List(inner) if matches!(*inner, Ty::Shape(_)) => Ty::List(inner),
+                Ty::Shape(shape) => {
+                    let shape_name = self.shapes.get(shape.0).map_or_else(|| shown.clone(), |info| info.syntax.name.text.clone());
+                    let read_ty = list_of(&shape_name);
+                    let message = format!(
+                        "`{word} {name}: {shown} = {call}`: `{}` returns a list of `{shape_name}` records. Write `{word} {name}: {read_ty} = {call}`.",
+                        read.source_name(),
+                    );
+                    let write = Some(ids::Edit { at: is.span, text: list_of(&shown) });
+                    self.raise(Raised { write, ..Raised::new(file, is.span, ids::RECORDS_SHAPE, message, ids::RECORDS_SHAPE.remedy()) });
+                    poison()
+                }
+                _ => {
+                    let example = self.example_shape(name);
+                    let message = format!(
+                        "`{word} {name}: {shown} = {call}`: `{}` returns a list of a declared shape, such as `{}`.",
+                        read.source_name(),
+                        list_of(&example),
+                    );
+                    self.refuse(file, is.span, ids::RECORDS_SHAPE, message, ids::RECORDS_SHAPE.remedy());
+                    poison()
+                }
+            }
+        } else {
+            match ty {
+                Ty::Optional(inner) if matches!(*inner, Ty::Shape(_)) => Ty::Optional(inner),
+                Ty::Shape(shape) => {
+                    let shape_name = self.shapes.get(shape.0).map_or_else(|| shown.clone(), |info| info.syntax.name.text.clone());
+                    let a = a_or_an(&shape_name);
+                    let read_ty = optional(&shape_name);
+                    let message = format!(
+                        "`{word} {name}: {shown} = {call}`: no matching `{shape_name}` record may exist, so `{}` returns an `{read_ty}` rather than {a} `{shape_name}`. Write `{word} {name}: {read_ty} = {call}`.",
+                        read.source_name(),
+                    );
+                    let write = Some(ids::Edit { at: is.span, text: optional(&shown) });
+                    self.raise(Raised { write, ..Raised::new(file, is.span, ids::RECORDS_SHAPE, message, ids::RECORDS_SHAPE.remedy()) });
+                    poison()
+                }
+                _ => {
+                    let example = self.example_shape(name);
+                    let message = format!(
+                        "`{word} {name}: {shown} = {call}`: `{}` returns an optional of a declared shape, such as `{}`.",
+                        read.source_name(),
+                        optional(&example),
+                    );
+                    self.refuse(file, is.span, ids::RECORDS_SHAPE, message, ids::RECORDS_SHAPE.remedy());
+                    poison()
+                }
+            }
+        }
     }
 
     /// Whether the source declared at `source` is `nuxie/experiments`'s

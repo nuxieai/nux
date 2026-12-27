@@ -2009,6 +2009,14 @@ impl Builder {
         self.answered_by(ext, AnsweredBy::Library(path))
     }
 
+    /// The declaration `ext` is answered by an App Tool backend function
+    /// (`needs cloud, functions.<tool>.<function>`).
+    pub fn answered_by_function(&mut self, ext: ExternId, tool: &str, function: &str) -> &mut Builder {
+        let tool = self.string(tool);
+        let function = self.string(function);
+        self.answered_by(ext, AnsweredBy::Function { tool, function })
+    }
+
     /// A read of `source`, its arguments the `count` values `arguments`
     /// pushes, in the order of the source's parameters.
     pub fn read(&mut self, name: &str, source: ExternId, count: u16, arguments: impl FnOnce(&mut Emitter)) -> ReadId {

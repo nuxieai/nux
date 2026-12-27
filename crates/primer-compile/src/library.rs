@@ -17,6 +17,7 @@ pub const LIBRARIES: &[(&str, &str)] = &[
     ("nuxie/experiments", include_str!("library/nuxie/experiments.pr")),
     ("nux/app", include_str!("library/nux/app.pr")),
     ("nuxie/responses", include_str!("library/nuxie/responses.pr")),
+    (RECORDS, include_str!("library/nuxie/records.pr")),
     (MESSAGES, include_str!("library/nuxie/messages.pr")),
     ("nuxie/segments", include_str!("library/nuxie/segments.pr")),
     (TEXT, include_str!("library/nux/text.pr")),
@@ -658,6 +659,14 @@ pub const SUBMIT: (&str, &str) = ("nuxie/responses", "submit");
 /// program hands over (`response.not_submitted`). The test harness answers
 /// it from the test's own submits, by the same path and name.
 pub const RESPONSE: (&str, &str) = ("nuxie/responses", "response");
+
+/// The library for reading App custom records (`sdk_public_read` and
+/// `sdk_customer_read`) in Customer Experiences (`nuxie/records`).
+pub const RECORDS: &str = "nuxie/records";
+pub const PUBLIC_RECORDS: (&str, &str) = (RECORDS, "publicRecords");
+pub const PUBLIC_RECORD: (&str, &str) = (RECORDS, "publicRecord");
+pub const CUSTOMER_RECORDS: (&str, &str) = (RECORDS, "customerRecords");
+pub const CUSTOMER_RECORD: (&str, &str) = (RECORDS, "customerRecord");
 
 /// The library for outbound messages (`push`, `email`, `sms`): its path and
 /// three sends (`UNIV-7559`).

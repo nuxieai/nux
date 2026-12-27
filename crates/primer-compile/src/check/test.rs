@@ -210,7 +210,7 @@ impl<'a> Checker<'a> {
                 // whose `given`s then read as this one's after its steps:
                 // in such a test a `given` is taken as written first.
                 let before_first = leading || incomplete;
-                started |= !matches!(step.does, syn::Does::Given { .. } | syn::Does::On(_)) && setting(&step.does).is_none();
+                started |= !matches!(step.does, syn::Does::Given { .. } | syn::Does::On(_) | syn::Does::Provide(_)) && setting(&step.does).is_none();
                 if let syn::Does::On(name) = &step.does {
                     on = Some(name.text.as_str());
                 }
@@ -3045,6 +3045,7 @@ impl<'a> Checker<'a> {
         }
         Some(match value.kind {
             ExprKind::None => AsWritten::None,
+            ExprKind::As(inner) if matches!(value.ty, Ty::Optional(_)) => return self.written_of(*inner),
             ExprKind::Read(Read::Value { of, value }) => {
                 let case = self.member_at(of, value)?;
                 self.meter.charge(case.len());

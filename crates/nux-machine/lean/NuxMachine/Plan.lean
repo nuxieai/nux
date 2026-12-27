@@ -321,6 +321,7 @@ written beneath it, or a library Nuxie ships, by the string of its path. -/
 inductive AnsweredBy where
   | app | steps
   | library (path : Nat)
+  | function (tool : Nat) (fn : Nat)
 
 /-- A row of `externs`: a send's declaration. -/
 structure ExternRow where

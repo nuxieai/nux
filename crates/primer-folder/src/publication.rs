@@ -753,7 +753,7 @@ impl Publication {
                 let kind = if row.source { "source" } else { "send" };
                 let library = match row.by {
                     AnsweredBy::Library(lib_id) => tables.string(lib_id),
-                    AnsweredBy::App | AnsweredBy::Steps => None,
+                    AnsweredBy::App | AnsweredBy::Steps | AnsweredBy::Function { .. } => None,
                 };
                 if let Some(name) = tables.string(row.name) {
                     client_externs.insert((library, kind, name));

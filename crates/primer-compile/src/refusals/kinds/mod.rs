@@ -315,6 +315,7 @@ mod recording_size;
 mod recording_time_curve;
 mod recording_used;
 mod recording_value;
+mod records_shape;
 mod resource_cycle;
 mod resource_not_root;
 mod resource_place;
@@ -859,6 +860,7 @@ pub mod public {
     pub use super::recording_time_curve::RECORDING_TIME_CURVE;
     pub use super::recording_used::RECORDING_USED;
     pub use super::recording_value::RECORDING_VALUE;
+    pub use super::records_shape::RECORDS_SHAPE;
     pub use super::resource_cycle::RESOURCE_CYCLE;
     pub use super::resource_not_root::RESOURCE_NOT_ROOT;
     pub use super::resource_place::RESOURCE_PLACE;
@@ -1404,6 +1406,7 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(recording_time_curve::ORDER), recording_time_curve::RECORDING_TIME_CURVE),
     (Some(recording_used::ORDER), recording_used::RECORDING_USED),
     (Some(recording_value::ORDER), recording_value::RECORDING_VALUE),
+    (Some(records_shape::ORDER), records_shape::RECORDS_SHAPE),
     (Some(resource_cycle::ORDER), resource_cycle::RESOURCE_CYCLE),
     (Some(resource_not_root::ORDER), resource_not_root::RESOURCE_NOT_ROOT),
     (Some(resource_place::ORDER), resource_place::RESOURCE_PLACE),
@@ -2034,6 +2037,7 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/recording_time_curve.rs", recording_time_curve::RECORDING_TIME_CURVE),
     ("src/refusals/kinds/recording_used.rs", recording_used::RECORDING_USED),
     ("src/refusals/kinds/recording_value.rs", recording_value::RECORDING_VALUE),
+    ("src/refusals/kinds/records_shape.rs", records_shape::RECORDS_SHAPE),
     ("src/refusals/kinds/resource_cycle.rs", resource_cycle::RESOURCE_CYCLE),
     ("src/refusals/kinds/resource_not_root.rs", resource_not_root::RESOURCE_NOT_ROOT),
     ("src/refusals/kinds/resource_place.rs", resource_place::RESOURCE_PLACE),
@@ -3066,6 +3070,7 @@ const _: () = {
     let _: u32 = recording_used::ORDER;
     let _: u32 = recording_value::ORDER;
     let _: &[&str] = recording_value::WRITTEN;
+    let _: u32 = records_shape::ORDER;
     let _: u32 = resource_cycle::ORDER;
     let _: u32 = resource_not_root::ORDER;
     let _: u32 = resource_place::ORDER;

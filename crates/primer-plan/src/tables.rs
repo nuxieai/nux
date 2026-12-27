@@ -287,6 +287,82 @@ pub struct ExternRow {
     pub by: AnsweredBy,
 }
 
+/// Maximum byte length of a `functions.<tool>.<fn>` segment (tool handle or
+/// function name).
+pub const MAX_FUNCTION_TARGET_SEGMENT_BYTES: usize = 64;
+
+/// Structured target for a cloud extern declared with
+/// `needs cloud, functions.<tool>.<fn>`, dispatched by the server host to an
+/// App Tool backend function instead of an external App server.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FunctionTarget {
+    pub tool_handle: String,
+    pub function_name: String,
+}
+
+impl FunctionTarget {
+    /// Whether `handle` is a valid `<tool>` segment in `functions.<tool>.<fn>`:
+    /// 1..=64 ASCII bytes, starting with a lowercase letter (`a`–`z`),
+    /// containing only lowercase letters, digits, `_`, or `-`, not ending with
+    /// `-`, and never the reserved `"self"` workspace-tool alias.
+    pub fn is_valid_tool_handle(handle: &str) -> bool {
+        let bytes = handle.as_bytes();
+        let Some(&first) = bytes.first() else {
+            return false;
+        };
+        let Some(&last) = bytes.last() else {
+            return false;
+        };
+        if bytes.len() > MAX_FUNCTION_TARGET_SEGMENT_BYTES
+            || !first.is_ascii_lowercase()
+            || last == b'-'
+            || handle == "self"
+        {
+            return false;
+        }
+        bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    }
+
+    /// Whether `name` is a valid `<fn>` segment in `functions.<tool>.<fn>`:
+    /// 1..=64 ASCII bytes matching `^[a-z][a-z0-9_]{0,63}$`.
+    pub fn is_valid_function_name(name: &str) -> bool {
+        let bytes = name.as_bytes();
+        let Some(&first) = bytes.first() else {
+            return false;
+        };
+        if bytes.len() > MAX_FUNCTION_TARGET_SEGMENT_BYTES || !first.is_ascii_lowercase() {
+            return false;
+        }
+        bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    }
+
+    /// Parses a static `functions.<tool>.<fn>` domain capability identifier
+    /// into a validated [`FunctionTarget`].
+    pub fn parse_capability(capability_id: &str) -> Option<Self> {
+        let rest = capability_id.strip_prefix("functions.")?;
+        let (tool, function) = rest.split_once('.')?;
+        if function.contains('.') {
+            return None;
+        }
+        if !Self::is_valid_tool_handle(tool) || !Self::is_valid_function_name(function) {
+            return None;
+        }
+        Some(Self {
+            tool_handle: tool.to_owned(),
+            function_name: function.to_owned(),
+        })
+    }
+
+    /// Canonical `W54` capability identifier (`functions.<tool>.<fn>`).
+    pub fn capability_id(&self) -> String {
+        format!("functions.{}.{}", self.tool_handle, self.function_name)
+    }
+}
+
 /// Who answers a declaration of `externs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnsweredBy {
@@ -301,6 +377,10 @@ pub enum AnsweredBy {
     /// A library Nuxie ships declares it, named by the path a `use` names
     /// it by, such as `nuxie/person`: the host answers by that library.
     Library(StrId),
+    /// An App Tool backend function declared with `needs cloud, functions.<tool>.<fn>`.
+    /// Only on a `server` row; the server host dispatches it to the App Tool's
+    /// backend function rather than an external App server.
+    Function { tool: StrId, function: StrId },
 }
 
 /// What a mutation does with a second send while one is out.
@@ -1122,6 +1202,37 @@ impl Tables {
     /// Who answers the extern `ext`.
     pub fn answered_by(&self, ext: ExternId) -> Option<AnsweredBy> {
         Some(self.externs.get(ext.index())?.by)
+    }
+
+    /// Structured [`FunctionTarget`] for an extern row answered by an App Tool
+    /// backend function (`AnsweredBy::Function`), or `None` otherwise.
+    pub fn extern_function_target(&self, row: &ExternRow) -> Option<FunctionTarget> {
+        let AnsweredBy::Function { tool, function } = row.by else {
+            return None;
+        };
+        Some(FunctionTarget {
+            tool_handle: self.string(tool)?.to_owned(),
+            function_name: self.string(function)?.to_owned(),
+        })
+    }
+
+    /// Structured [`FunctionTarget`] for extern `ext`, when answered by an App
+    /// Tool backend function (`needs cloud, functions.<tool>.<fn>`).
+    pub fn function_target(&self, ext: ExternId) -> Option<FunctionTarget> {
+        self.extern_function_target(self.externs.get(ext.index())?)
+    }
+
+    /// All `(extern_name, FunctionTarget)` pairs in `tables.externs`, in row
+    /// order.
+    pub fn function_targets(&self) -> Vec<(&str, FunctionTarget)> {
+        self.externs
+            .iter()
+            .filter_map(|row| {
+                let target = self.extern_function_target(row)?;
+                let name = self.string(row.name)?;
+                Some((name, target))
+            })
+            .collect()
     }
 
     /// The mutation row `mutation`.

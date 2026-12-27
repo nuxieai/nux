@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 use primer_compile::{Header, compile, compile_with_server};
-use primer_plan::{AnsweredBy, Place, Plan};
+use primer_plan::{AnsweredBy, ExternId, FunctionTarget, Place, Plan};
 
 const YEAR_IN_REVIEW: [(&str, &str); 2] = [
     ("main.pr", include_str!("../fixtures/year-in-review/main.pr")),
@@ -28,6 +28,11 @@ fn rows(plan: &Plan) -> Vec<(String, Place, bool, String)> {
                 AnsweredBy::App => "app".to_owned(),
                 AnsweredBy::Steps => "steps".to_owned(),
                 AnsweredBy::Library(path) => format!("library {}", t.string(path).unwrap_or("?")),
+                AnsweredBy::Function { tool, function } => format!(
+                    "function {}.{}",
+                    t.string(tool).unwrap_or("?"),
+                    t.string(function).unwrap_or("?")
+                ),
             };
             (t.string(row.name).unwrap_or("?").to_owned(), row.place, row.source, by)
         })
@@ -91,4 +96,81 @@ fn a_library_s_names_are_answered_by_that_library() {
         rows(&plan),
         [row("track", Place::Server, false, "library nuxie/person"), row("restore", Place::Client, false, "library nux/store")]
     );
+}
+
+const FUNCTIONS: &str = "\
+shape ChatMessage
+  id: string
+  body: string
+
+shape ThreadMessages
+  messages: ChatMessage[]
+
+shape SendAck
+  ok: boolean
+  message_id: option<string>
+
+source listMessages(thread_id: string): ThreadMessages  needs cloud, functions.support.list_messages
+send sendMessage(thread_id: string, body: string): SendAck  needs cloud, functions.support.send_message
+
+event client started()
+
+component App
+  resource thread = listMessages(thread_id=\"t1\")
+  mutation sent: SendAck
+
+  on started
+    submit
+
+  action submit
+    send sent = sendMessage(thread_id=\"t1\", body=\"hello\")
+";
+
+#[test]
+fn w54_function_externs_are_answered_by_structured_function_targets() {
+    let files = [("main.pr", FUNCTIONS)];
+    let plan = compile(&files, "main", &HEADER).unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
+    assert_eq!(
+        rows(&plan),
+        [
+            row("listMessages", Place::Server, true, "function support.list_messages"),
+            row("sendMessage", Place::Server, false, "function support.send_message"),
+        ]
+    );
+    assert_eq!(
+        plan.function_target(ExternId(0)),
+        Some(FunctionTarget {
+            tool_handle: "support".to_owned(),
+            function_name: "list_messages".to_owned(),
+        })
+    );
+    assert_eq!(
+        plan.function_target(ExternId(1)),
+        Some(FunctionTarget {
+            tool_handle: "support".to_owned(),
+            function_name: "send_message".to_owned(),
+        })
+    );
+    assert_eq!(
+        plan.function_targets(),
+        vec![
+            (
+                "listMessages",
+                FunctionTarget {
+                    tool_handle: "support".to_owned(),
+                    function_name: "list_messages".to_owned(),
+                },
+            ),
+            (
+                "sendMessage",
+                FunctionTarget {
+                    tool_handle: "support".to_owned(),
+                    function_name: "send_message".to_owned(),
+                },
+            ),
+        ]
+    );
+    let encoded = primer_plan::encode_plan(plan.tables()).expect("encode function-targeted plan");
+    let decoded = primer_plan::decode_plan(&encoded).expect("decode function-targeted plan");
+    assert_eq!(decoded, *plan.tables());
 }
