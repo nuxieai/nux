@@ -33,7 +33,7 @@ use crate::eval::{Budget, Env};
 use crate::event::Moment;
 use crate::fault::Fault;
 use crate::known::{FactKnown, Known, KnownFact, KnownItem, ResourceKnown, ResourceState, fact_holds, is_boolean};
-use crate::record::{Cause, HeldExposure, Owed, OwedEntry, Record, Sent, send_size_with};
+use crate::record::{Cause, HeldExposure, Owed, OwedEntry, OwedTask, Record, Sent, send_size_with};
 #[cfg(test)]
 use crate::record::send_size;
 use crate::state::{Held, MutationRecord, Out, ReadRecord, Waiting, build, starting_value};
@@ -1050,9 +1050,10 @@ fn adapt_tasks(
                 }
             }
             TaskState::Due { at } => {
-                if !needs_client {
-                    // Action no longer needs a client: mark armed from `at` so
-                    // the settle pass fires it immediately on the server.
+                if !needs_client || new_row.within.is_some() {
+                    // Action no longer needs a client, or gained `within`: mark
+                    // armed from `at` so the next settle pass fires or owes it
+                    // cleanly (a `within` task never sits in `Due`).
                     if every || old_rec.fired.is_none_or(|fired| fired <= at) {
                         TaskState::Armed { at, due: None }
                     } else {
@@ -1120,12 +1121,54 @@ fn adapt_owed(
     max_value_size: u32,
     set_aside: &mut Vec<SetAsideEntry>,
 ) -> Owed {
-    let Some(owed_entry) = &record.owed().entry else {
-        return Owed::default();
-    };
-    let Some(old_entry) = record.entry() else {
-        return Owed::default();
-    };
+    let entry = adapt_owed_entry(old_t, new_t, record, matched_entry, max_value_size, set_aside);
+    let mut tasks: Vec<OwedTask> = Vec::new();
+    for item in &record.owed().tasks {
+        let Some(old_row) = old_t.tasks.get(item.task.index()) else {
+            continue;
+        };
+        let task_name = old_t.string(old_row.name).unwrap_or("task");
+        let matched = new_t.tasks.iter().enumerate().find_map(|(idx, new_row)| {
+            if new_t.string(new_row.name) != Some(task_name) {
+                return None;
+            }
+            let new_needs_client = new_t
+                .actions
+                .get(new_row.action.index())
+                .is_some_and(primer_plan::ActionRow::needs_client);
+            if !new_needs_client || new_row.within.is_none() || new_row.phone {
+                return None;
+            }
+            u32::try_from(idx).ok().map(TaskId)
+        });
+        if let Some(new_task) = matched
+            && !tasks.iter().any(|existing| existing.task == new_task)
+        {
+            tasks.push(OwedTask {
+                task: new_task,
+                from: item.from,
+            });
+        } else {
+            set_aside.push(SetAsideEntry {
+                kind: SetAsideKind::OwedDropped,
+                name: task_name.to_owned(),
+                value: Value::None,
+            });
+        }
+    }
+    Owed { entry, tasks }
+}
+
+fn adapt_owed_entry(
+    old_t: &Tables,
+    new_t: &Tables,
+    record: &Record,
+    matched_entry: Option<EntryId>,
+    max_value_size: u32,
+    set_aside: &mut Vec<SetAsideEntry>,
+) -> Option<OwedEntry> {
+    let owed_entry = record.owed().entry.as_ref()?;
+    let old_entry = record.entry()?;
     let entry_label = entry_display_name(old_t, old_entry);
     let drop_owed = |set_aside: &mut Vec<SetAsideEntry>| {
         set_aside.push(SetAsideEntry {
@@ -1133,7 +1176,7 @@ fn adapt_owed(
             name: entry_label.clone(),
             value: Value::Record(owed_entry.args.clone()),
         });
-        Owed::default()
+        None
     };
 
     let Some(new_entry) = matched_entry else {
@@ -1173,12 +1216,10 @@ fn adapt_owed(
         return drop_owed(set_aside);
     }
     set_aside.extend(local_cuts);
-    Owed {
-        entry: Some(OwedEntry {
-            args: adapted_args,
-            from: owed_entry.from,
-        }),
-    }
+    Some(OwedEntry {
+        args: adapted_args,
+        from: owed_entry.from,
+    })
 }
 
 fn collect_owed_set_asides(old_t: &Tables, new_t: &Tables, record: &Record, max_value_size: u32, set_aside: &mut Vec<SetAsideEntry>) {

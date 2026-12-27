@@ -107,13 +107,19 @@ pub struct TaskRow {
     /// checks it as it checks `when`, and no more: that it reads no fact
     /// outside `since` is the compiler's rule.
     pub waits: Option<Code>,
+    /// A fixed duration in milliseconds for owed delivery when this timed
+    /// task's action needs a client and comes due while away (`within <dur>`).
+    pub within: Option<i64>,
+    /// The action run instead once that `within` deadline expires while away
+    /// (`else <action>`). Takes no parameters.
+    pub else_: Option<ActionId>,
 }
 
 /// Which fact `since` reads the moment it last became true of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FactRef {
-    /// The core fact `here`.
-    Here,
+    /// The core fact `app.open`.
+    AppOpen,
     /// The core fact `clear`.
     Clear,
     /// A boolean fact the host hands in.

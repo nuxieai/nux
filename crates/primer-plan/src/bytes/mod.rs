@@ -529,8 +529,10 @@ pub use write::Writer;
 /// adds `EnvField::KeyboardInsetHeight` (34), `EnvField::BottomInset` (35),
 /// and `IslandRow.{autofocus, autocomplete, return_key}` for `<input>`;
 /// version 36 adds `ComponentRow.system_bars` (`status_bar`, `home_bar`,
-/// `root_color_scheme`, `root_backdrop_light`, `root_backdrop_dark`).
-pub const PLAN_FORMAT_VERSION: u16 = 36;
+/// `root_color_scheme`, `root_backdrop_light`, `root_backdrop_dark`);
+/// version 37 renames `Instr::Here`/`FactRef::Here` to `AppOpen` and adds
+/// `TaskRow.{within, else_}` for finite owed task delivery.
+pub const PLAN_FORMAT_VERSION: u16 = 37;
 
 /// The first four bytes of a plan.
 pub const PLAN_MAGIC: [u8; 4] = *b"PRMP";

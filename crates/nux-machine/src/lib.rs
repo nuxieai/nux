@@ -80,7 +80,7 @@ pub use operation::{
     OpValue, OperationFault, OperationHostCall, OperationMachine, OperationOutcome,
 };
 pub use record::{
-    Cause, HeldExposure, OnStack, Owed, OwedEntry, Presented, Record, RecordId, Saved, Sent, Shown, Taken, WebRollbackSlot, WebSurfaceWait, admission_work, ends, load_plan,
+    Cause, HeldExposure, OnStack, Owed, OwedEntry, OwedTask, Presented, Record, RecordId, Saved, Sent, Shown, Taken, WebRollbackSlot, WebSurfaceWait, admission_work, ends, load_plan,
     load_plan_with_limits, offers, reset_unsaved, take_ending,
 };
 pub use state::{Held, HeldAnswer, MutationRecord, Out, ReadRecord, ReadStatus, State, Waiting, constant_arguments, held_verdict, true_at_start, value_at_start};

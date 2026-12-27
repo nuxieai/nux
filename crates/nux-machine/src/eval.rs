@@ -1803,12 +1803,12 @@ impl Machine<'_, '_> {
                 let now = world.env.now;
                 self.push_marked(Value::Moment(now.0), Measure::LEAF, Some(Mark::NOW), pc)?;
             }
-            Instr::Here | Instr::Clear => {
+            Instr::AppOpen | Instr::Clear => {
                 let Some(world) = reads.world else {
                     return self.fail(pc, TripKind::KnownNotAllowed);
                 };
                 let known = world.env.known;
-                let fact = if matches!(instr, Instr::Here) { &known.here } else { &known.clear };
+                let fact = if matches!(instr, Instr::AppOpen) { &known.here } else { &known.clear };
                 self.seen.row(fact.changed);
                 self.push_copy(&fact.value, None, pc)?;
             }
@@ -1876,7 +1876,7 @@ impl Machine<'_, '_> {
                 // not, but what that derive read of what is known is read
                 // too, its openness with it, as a read of its value reads it.
                 let (became_true, changed) = match of {
-                    FactRef::Here => (world.env.known.here.became_true, world.env.known.here.changed),
+                    FactRef::AppOpen => (world.env.known.here.became_true, world.env.known.here.changed),
                     FactRef::Clear => (world.env.known.clear.became_true, world.env.known.clear.changed),
                     FactRef::Host(fact) => {
                         let Some(known) = world.env.known.facts.get(fact.index()) else {

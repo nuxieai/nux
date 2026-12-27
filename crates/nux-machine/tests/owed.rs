@@ -12,11 +12,11 @@
 
 use nux_machine::{
     Held, Counts, DeadlineIs, Effect, Ending, Event, EventKind, FactKnown, FaultCode, Id, Known, KnownFact, KnownItem, Offered, Moment, Out, Owed,
-    OwedEntry, Record, RecordId, Reply, ResourceState, Saved, Side, Situation, Source, StepResult, TaskRecord, TaskState,
+    OwedEntry, OwedTask, Record, RecordId, Reply, ResourceState, Saved, Side, Situation, Source, StepResult, TaskRecord, TaskState,
     Trigger, Verdict, View, begin, ends, offers, step, verdict,
 };
 use primer_plan::limits::{MAX_EFFECTS, MAX_GENERATION};
-use primer_plan::{Builder, EntryId, ExternId, Mode, Place, Plan, Presentation, Provides, RowId, SlotId, TaskSchedule, Value};
+use primer_plan::{Builder, EntryId, ExternId, Mode, Place, Plan, Presentation, Provides, RowId, SlotId, TaskId, TaskSchedule, Value};
 
 /// The plan: slot `n` (0); route `main`. `show` presents `main`; `show_trips`
 /// presents and then trips; `fallback` sets `n` to 2; `fallback_trips` sets
@@ -146,6 +146,7 @@ fn a_start_on_the_server_owes_its_do_and_offers_the_record() {
                 args: vec![],
                 from: Moment(0),
             }),
+            tasks: vec![],
         }
     );
     assert_eq!(started.effects.last(), Some(&Effect::HandOver));
@@ -452,6 +453,7 @@ fn a_start_with_a_within_on_a_client_is_owed_until_she_is_here() {
                 args: vec![],
                 from: Moment(0),
             }),
+            tasks: vec![],
         }
     );
     assert!(started.effects.iter().all(|e| !matches!(e, Effect::Present { .. } | Effect::HandOver)));
@@ -1271,4 +1273,272 @@ fn a_read_of_what_a_read_is_carries_what_its_arguments_read() {
     .record;
     assert_eq!(arrived.derive(asking), Some(&Value::Bool(true)));
     assert_eq!(arrived.stamps(), [Some(Moment(30))]);
+}
+
+#[test]
+fn timed_task_with_within_owes_while_away_delivers_on_arrive_and_expires_into_else() {
+    let mut b = Builder::new("app", "owed-task", 1);
+    b.needs_server(true);
+    let boolean = b.boolean();
+    let armed = b.slot("armed", boolean, |e| {
+        e.boolean(false);
+    });
+    b.slot_saved(armed);
+    let gave_up = b.slot("gave_up", boolean, |e| {
+        e.boolean(false);
+    });
+    b.slot_saved(gave_up);
+    let comp = b.component("Offer");
+    let offer = b.route("offer", comp, Presentation::Push);
+    let arm = b.action("arm", &[], &[armed], |e| {
+        e.boolean(true).store(armed);
+    });
+    let show = b.action("show_offer", &[], &[armed], |e| {
+        e.boolean(false).store(armed);
+        e.go(offer, false);
+    });
+    let fallback = b.action("give_up", &[], &[armed, gave_up], |e| {
+        e.boolean(false).store(armed);
+        e.boolean(true).store(gave_up);
+        e.exit();
+    });
+    b.entry(arm, &[]);
+    let task = b.task(
+        "evening_offer",
+        |e| {
+            e.slot(armed);
+        },
+        TaskSchedule::After(1_000),
+        show,
+    );
+    b.task_within(task, 5_000).task_else(task, fallback);
+    let plan = Plan::load(b.finish(), &Provides::nothing()).unwrap();
+
+    // 1. Start on server at t=0: arms `evening_offer`, due at t=1_000.
+    let rec0 = Record::new(&plan, RecordId(11)).unwrap();
+    let started = deliver(
+        &plan,
+        &rec0,
+        0,
+        Side::Server,
+        EventKind::Start { entry: EntryId(0), fields: vec![] },
+    );
+    assert!(started.record.owed().is_empty());
+    assert_eq!(started.record.wake(), Some(Moment(1_000)));
+
+    // 2. Wake on server at t=1_000 while away: task becomes owed until t=6_000.
+    let due = deliver(&plan, &started.record, 1_000, Side::Server, EventKind::Wake);
+    assert_eq!(
+        due.record.owed(),
+        &Owed {
+            entry: None,
+            tasks: vec![OwedTask { task: TaskId(0), from: Moment(1_000) }],
+        }
+    );
+    assert_eq!(due.record.wake(), Some(Moment(6_000)));
+    assert!(offers(&due.record));
+    assert!(due.record.presented().is_empty());
+
+    // 3a. Client arrives BEFORE deadline (t=3_000): delivers `show_offer` and clears owed.
+    let mut server_before_arrive = deliver(&plan, &due.record, 2_500, Side::Server, here_and_clear(2_500)).record;
+    let handoff = server_before_arrive.give(&plan).unwrap();
+    let arrived = deliver(
+        &plan,
+        &handoff,
+        3_000,
+        Side::Client,
+        EventKind::Arrive { items: here_and_clear_items(3_000), given: Vec::new() },
+    );
+    assert!(arrived.record.owed().is_empty());
+    assert_eq!(arrived.record.presented().len(), 1);
+    assert_eq!(arrived.record.ended(), None);
+
+    // 3b. Server wakes AT deadline (t=6_000) while still away: runs `give_up` (`else`) and exits.
+    let expired = deliver(&plan, &due.record, 6_000, Side::Server, EventKind::Wake);
+    assert!(expired.record.owed().is_empty());
+    assert_eq!(expired.record.slot(gave_up), Some(&Value::Bool(true)));
+    assert_eq!(expired.record.ended(), Some(Ending::Exited));
+
+    // 4. Late arrival on client past deadline (t=7_000) drops owed task without running server else;
+    //    late backdated arrive (when task becomes armed past due+within) runs else instead of expired show_offer.
+    let late_client = deliver(
+        &plan,
+        &handoff,
+        7_000,
+        Side::Client,
+        EventKind::Arrive { items: here_and_clear_items(7_000), given: Vec::new() },
+    );
+    assert!(late_client.record.owed().is_empty());
+    assert!(late_client.record.presented().is_empty());
+    assert_eq!(late_client.record.slot(gave_up), Some(&Value::Bool(false)));
+
+    let backdated_late = deliver(
+        &plan,
+        &started.record,
+        7_000,
+        Side::Client,
+        EventKind::Arrive {
+            items: here_and_clear_items(7_000),
+            given: vec![],
+        },
+    );
+    assert!(backdated_late.record.owed().is_empty());
+    assert!(backdated_late.record.presented().is_empty());
+    assert_eq!(backdated_late.record.slot(gave_up), Some(&Value::Bool(true)));
+    assert_eq!(backdated_late.record.ended(), Some(Ending::Exited));
+
+    // 5. Duplicate OwedTask or TaskState::Due on a within task is rejected on load.
+    let mut bad_saved = due.record.save();
+    bad_saved.owed.tasks.push(OwedTask { task: TaskId(0), from: Moment(1_000) });
+    assert!(Record::load(&plan, bad_saved).is_err(), "duplicate OwedTask must be rejected on load");
+
+    let mut bad_due_saved = due.record.save();
+    bad_due_saved.owed.tasks.clear();
+    bad_due_saved.tasks[0].state = nux_machine::TaskState::Due { at: Moment(0) };
+    assert!(Record::load(&plan, bad_due_saved).is_err(), "TaskState::Due on a within task must be rejected on load");
+
+    // 6. Version move preserves matching OwedTask by task name and remaps its TaskId.
+    let mut b2 = Builder::new("app", "owed-task", 2);
+    b2.needs_server(true);
+    let boolean2 = b2.boolean();
+    let armed2 = b2.slot("armed", boolean2, |e| {
+        e.boolean(false);
+    });
+    b2.slot_saved(armed2);
+    let comp2 = b2.component("Offer");
+    let offer2 = b2.route("offer", comp2, Presentation::Push);
+    let arm2 = b2.action("arm", &[], &[armed2], |e| {
+        e.boolean(true).store(armed2);
+    });
+    let show2 = b2.action("show_offer", &[], &[armed2], |e| {
+        e.boolean(false).store(armed2);
+        e.go(offer2, false);
+    });
+    let noop2 = b2.action("noop", &[], &[], |_| {});
+    b2.entry(arm2, &[]);
+    b2.task("other_task", |e| { e.boolean(false); }, TaskSchedule::After(500), noop2);
+    let moved_task = b2.task("evening_offer", |e| { e.slot(armed2); }, TaskSchedule::After(1_000), show2);
+    b2.task_within(moved_task, 5_000);
+    let plan2 = Plan::load(b2.finish(), &Provides::nothing()).unwrap();
+    let moved_rec = nux_machine::move_record(&plan, &plan2, &due.record, Moment(2_000))
+        .expect("version move must succeed")
+        .record;
+    assert_eq!(
+        moved_rec.owed().tasks,
+        vec![OwedTask { task: TaskId(1), from: Moment(1_000) }]
+    );
+
+    // 7. Version move drops OwedTask into set_aside when the new version removes `within`.
+    let mut b3 = Builder::new("app", "owed-task", 3);
+    b3.needs_server(true);
+    let boolean3 = b3.boolean();
+    let armed3 = b3.slot("armed", boolean3, |e| {
+        e.boolean(false);
+    });
+    b3.slot_saved(armed3);
+    let comp3 = b3.component("Offer");
+    let offer3 = b3.route("offer", comp3, Presentation::Push);
+    let arm3 = b3.action("arm", &[], &[armed3], |e| {
+        e.boolean(true).store(armed3);
+    });
+    let show3 = b3.action("show_offer", &[], &[armed3], |e| {
+        e.boolean(false).store(armed3);
+        e.go(offer3, false);
+    });
+    b3.entry(arm3, &[]);
+    b3.task("evening_offer", |e| { e.slot(armed3); }, TaskSchedule::After(1_000), show3);
+    let plan3 = Plan::load(b3.finish(), &Provides::nothing()).unwrap();
+    let dropped_move = nux_machine::move_record(&plan, &plan3, &due.record, Moment(2_000))
+        .expect("version move dropping within must succeed");
+    assert!(dropped_move.record.owed().tasks.is_empty());
+    assert!(
+        dropped_move.set_aside.iter().any(|entry| entry.kind == nux_machine::SetAsideKind::OwedDropped && entry.name == "evening_offer"),
+        "dropped owed task must be recorded in set_aside: {:?}",
+        dropped_move.set_aside
+    );
+}
+
+#[test]
+fn every_task_with_within_settles_without_double_firing_and_runs_else_before_new_beat() {
+    let mut b = Builder::new("app", "owed-every", 1);
+    b.needs_server(true);
+    let num = b.number();
+    let shown = b.slot("shown", num, |e| {
+        e.number(0.0);
+    });
+    b.slot_saved(shown);
+    let missed = b.slot("missed", num, |e| {
+        e.number(0.0);
+    });
+    b.slot_saved(missed);
+    let comp = b.component("Ping");
+    let ping = b.route("ping", comp, Presentation::Push);
+    let start_act = b.action("start", &[], &[], |_| {});
+    let show = b.action("show_ping", &[], &[shown], |e| {
+        e.slot(shown).number(1.0).add().store(shown);
+        e.go(ping, true);
+    });
+    let on_miss = b.action("on_miss", &[], &[missed], |e| {
+        e.slot(missed).number(1.0).add().store(missed);
+    });
+    b.entry(start_act, &[]);
+    // Period 10s, delivery window 30s (deadline at 40s coincides with beat at 40s).
+    let task = b.task("heartbeat", |e| { e.boolean(true); }, TaskSchedule::Every(10_000), show);
+    b.task_within(task, 30_000).task_else(task, on_miss);
+    let plan = Plan::load(b.finish(), &Provides::nothing()).unwrap();
+
+    let rec0 = Record::new(&plan, RecordId(12)).unwrap();
+    let started = deliver(&plan, &rec0, 0, Side::Server, EventKind::Start { entry: EntryId(0), fields: vec![] });
+    let t10 = deliver(&plan, &started.record, 10_000, Side::Server, EventKind::Wake);
+    assert_eq!(t10.record.owed().tasks, vec![OwedTask { task: TaskId(0), from: Moment(10_000) }]);
+
+    // Client arrives at t=20_000 (which is also the next beat!): must deliver ONCE, not twice.
+    let handoff = t10.record.clone().give(&plan).unwrap();
+    let arrived = deliver(
+        &plan,
+        &handoff,
+        20_000,
+        Side::Client,
+        EventKind::Arrive { items: here_and_clear_items(20_000), given: Vec::new() },
+    );
+    assert!(arrived.record.owed().is_empty());
+    assert_eq!(arrived.record.slot(shown), Some(&Value::number(1.0).unwrap()));
+
+    // Server wakes at t=40_000 while still away (deadline of the t=10_000 owed task coincides with beat 40_000):
+    // must run `on_miss` for the expired 10s delivery AND then owe the 40s beat.
+    let mut rec_at_10 = t10.record.clone();
+    // Simulate server waking directly at 40_000 by stepping through intermediate wakes:
+    // Actually wake at 20_000 updates `from` to 20_000 (deadline 50_000). Instead, test a shorter
+    // window where deadline == next beat (period 10s, within 10s).
+    let _ = &mut rec_at_10;
+
+    let mut b_eq = Builder::new("app", "owed-every-eq", 1);
+    b_eq.needs_server(true);
+    let num_eq = b_eq.number();
+    let shown_eq = b_eq.slot("shown", num_eq, |e| { e.number(0.0); });
+    b_eq.slot_saved(shown_eq);
+    let missed_eq = b_eq.slot("missed", num_eq, |e| { e.number(0.0); });
+    b_eq.slot_saved(missed_eq);
+    let comp_eq = b_eq.component("Ping");
+    let ping_eq = b_eq.route("ping", comp_eq, Presentation::Push);
+    let start_eq = b_eq.action("start", &[], &[], |_| {});
+    let show_eq = b_eq.action("show_ping", &[], &[shown_eq], |e| {
+        e.slot(shown_eq).number(1.0).add().store(shown_eq);
+        e.go(ping_eq, true);
+    });
+    let miss_eq = b_eq.action("on_miss", &[], &[missed_eq], |e| {
+        e.slot(missed_eq).number(1.0).add().store(missed_eq);
+    });
+    b_eq.entry(start_eq, &[]);
+    let t_eq = b_eq.task("heartbeat", |e| { e.boolean(true); }, TaskSchedule::Every(10_000), show_eq);
+    b_eq.task_within(t_eq, 10_000).task_else(t_eq, miss_eq);
+    let plan_eq = Plan::load(b_eq.finish(), &Provides::nothing()).unwrap();
+
+    let s0 = deliver(&plan_eq, &Record::new(&plan_eq, RecordId(13)).unwrap(), 0, Side::Server, EventKind::Start { entry: EntryId(0), fields: vec![] });
+    let s10 = deliver(&plan_eq, &s0.record, 10_000, Side::Server, EventKind::Wake);
+    assert_eq!(s10.record.owed().tasks, vec![OwedTask { task: TaskId(0), from: Moment(10_000) }]);
+    assert_eq!(s10.record.wake(), Some(Moment(20_000)));
+    let s20 = deliver(&plan_eq, &s10.record, 20_000, Side::Server, EventKind::Wake);
+    assert_eq!(s20.record.slot(missed_eq), Some(&Value::number(1.0).unwrap()), "expired owed task must run else before beat 20_000 overwrites it");
+    assert_eq!(s20.record.owed().tasks, vec![OwedTask { task: TaskId(0), from: Moment(20_000) }]);
 }

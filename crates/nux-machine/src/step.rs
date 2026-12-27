@@ -197,7 +197,7 @@ use crate::event::{Event, EventKind, Failure, GivenValue, Heard, Instance, Momen
 use crate::events::{assigned_read_for, exposed_experiment};
 use crate::fault::FaultCode;
 use crate::known::{FactKnown, Known, KnownFact, KnownItem, ResourceState, fact_holds, is_boolean};
-use crate::record::{Cause, HeldExposure, OnStack, OwedAt, OwedEntry, Presented, Record, Sent, Shown, ends, offers, owed_deadline, schedule};
+use crate::record::{Cause, HeldExposure, OnStack, OwedAt, OwedEntry, OwedTask, Presented, Record, Sent, Shown, ends, offers, owed_deadline, owed_task_deadline, schedule};
 use crate::router;
 use crate::state::MutationRecord;
 use crate::transaction::{Args, Committed, Ready, Transaction, admit, admit_reply, exit_holds, transact};
@@ -1459,6 +1459,8 @@ enum Turn {
     /// A task fired, armed at the first moment and come due at the
     /// second: its action runs.
     Task(TaskId, Moment, Moment),
+    /// A timed task with `within` came due while away: run-or-owe from `from`.
+    OweTask(TaskId, Moment),
     /// The owed action here, to settle.
     Settle(OwedAt),
     Done,
@@ -2160,7 +2162,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
         let reads = record.state.reads(Some(env), &[], &[]);
         let fired = vec![false; task_count];
         let none = |_: ActionId| false;
-        let looked = tasks::pass(t, &reads, now, &fired, &none, phone, own, &from, &mut record.tasks, budget);
+        let looked = tasks::pass(t, &reads, now, &fired, &none, false, phone, own, &from, &mut record.tasks, budget);
         match looked {
             Ok(_) => {
                 self.note_server_reads();
@@ -2823,6 +2825,28 @@ impl<'p, 'o> Stepping<'p, 'o> {
     fn owed_rows(&self, at: OwedAt) -> Option<(ActionId, Option<ActionId>)> {
         match at {
             OwedAt::Entry => self.record.owed.entry.as_ref()?.rows(self.t, self.record.entry),
+            OwedAt::Task(task) => self.record.owed.task(task)?.rows(self.t),
+        }
+    }
+
+    /// Run or owe for a timed task with `within` that came due while away.
+    /// `true` when the record ended.
+    fn owe_task(&mut self, task: TaskId, from: Moment, budget: &mut Budget) -> bool {
+        let Some(row) = self.t.tasks.get(task.index()) else {
+            return false;
+        };
+        let deadline = owed_task_deadline(self.t, task, from, self.record.open);
+        match verdict(self.situation(Source::Start { within: true }, row.action, deadline)) {
+            Verdict::Run => self.run(row.action, Args::Values(Vec::new()), budget),
+            Verdict::RunElse => {
+                self.over_by_deadline();
+                self.run_else(row.else_, None, budget)
+            }
+            Verdict::Owe => {
+                self.record.owed.upsert_task(OwedTask { task, from });
+                false
+            }
+            Verdict::Drop => false,
         }
     }
 
@@ -2883,9 +2907,15 @@ impl<'p, 'o> Stepping<'p, 'o> {
             (Some((action, _)), Verdict::Run) => {
                 // Moved, not copied: if the action trips, the record ends and
                 // owes nothing; if it lands, the item leaves in its commit.
-                let args = match (at, self.record.owed.entry.as_mut()) {
-                    (OwedAt::Entry, Some(entry)) => core::mem::take(&mut entry.args),
-                    (OwedAt::Entry, None) => Vec::new(),
+                let args = match at {
+                    OwedAt::Entry => self
+                        .record
+                        .owed
+                        .entry
+                        .as_mut()
+                        .map(|entry| core::mem::take(&mut entry.args))
+                        .unwrap_or_default(),
+                    OwedAt::Task(_) => Vec::new(),
                 };
                 self.run_settling(action, Args::Values(args), Some(at), budget)
             }
@@ -3170,7 +3200,10 @@ impl<'p, 'o> Stepping<'p, 'o> {
     /// budget. `true` when the record ended.
     fn settle(&mut self, budget: &mut Budget) -> bool {
         let task_count = self.t.tasks.len();
-        let turns = task_count.saturating_add(self.record.owed.len()).saturating_add(1);
+        let turns = task_count
+            .saturating_mul(2)
+            .saturating_add(self.record.owed.len())
+            .saturating_add(1);
         let mut fired_tasks = vec![false; task_count];
         for _ in 0..turns {
             // A budget that runs out is a tripped check.
@@ -3179,9 +3212,40 @@ impl<'p, 'o> Stepping<'p, 'o> {
                 self.end(Ending::Fault(FaultCode::ActionCheck));
                 return true;
             }
-            // Step 9's choice: the first owed action run or owe does not
-            // leave owed. A pass changes only the tasks, which run or owe
-            // does not read, so it is made before.
+            // Step 9's choice: settle any owed task that is ready to run,
+            // expire, or drop before running `tasks::pass` so an expired
+            // `OwedTask` runs its `else` instead of being overwritten by a
+            // coinciding `every` beat and a delivered `OwedTask` cannot
+            // double-fire with a beat at the same moment.
+            let ready_owed_task = self
+                .record
+                .owed
+                .tasks
+                .iter()
+                .map(|item| OwedAt::Task(item.task))
+                .find(|at| self.owed_verdict(*at) != Verdict::Owe);
+            if let Some(at) = ready_owed_task {
+                if let OwedAt::Task(task) = at
+                    && self.owed_verdict(at) == Verdict::Run
+                {
+                    if let Some(seen) = fired_tasks.get_mut(task.index()) {
+                        *seen = true;
+                    }
+                    if self
+                        .t
+                        .tasks
+                        .get(task.index())
+                        .is_some_and(|row| matches!(row.schedule, primer_plan::Schedule::Every(_)))
+                        && let Some(held) = self.record.tasks.get_mut(task.index())
+                    {
+                        held.fired = Some(self.now);
+                    }
+                }
+                if self.settle_owed(at, budget) {
+                    return true;
+                }
+                continue;
+            }
             let settles = self.record.owed.items().find(|at| self.owed_verdict(*at) != Verdict::Owe);
             // Whether a task's action can run now: run or owe's test, with no
             // deadline, which reads nothing a pass changes.
@@ -3211,9 +3275,10 @@ impl<'p, 'o> Stepping<'p, 'o> {
             let own = tasks::Own { entry: record.entry };
             // Every arming here is from `now`: only `arm_given`'s look may
             // arm from a given value's moment.
-            let turn = match tasks::pass(t, &reads, now, &fired_tasks, &runs, phone, own, &[], &mut record.tasks, budget) {
+            let turn = match tasks::pass(t, &reads, now, &fired_tasks, &runs, true, phone, own, &[], &mut record.tasks, budget) {
                 Err(_) => Turn::Fault(budget.take_fault().code),
                 Ok(tasks::Pass::Fires(task, armed, due)) => Turn::Task(task, armed, due),
+                Ok(tasks::Pass::Owe(task, from)) => Turn::OweTask(task, from),
                 // Step 9.
                 Ok(tasks::Pass::Quiet { again, .. }) => match settles {
                     Some(at) => Turn::Settle(at),
@@ -3244,6 +3309,18 @@ impl<'p, 'o> Stepping<'p, 'o> {
                     let ended = self.run(row.action, Args::Values(Vec::new()), budget);
                     self.firing = None;
                     if ended {
+                        return true;
+                    }
+                }
+                Turn::OweTask(task, from) => {
+                    if self.observe_server_reads && self.watch_armed_tasks.contains(&task) {
+                        self.saw_non_current_server_read = true;
+                    }
+                    if let Some(seen) = fired_tasks.get_mut(task.index()) {
+                        *seen = true;
+                    }
+                    self.say_started();
+                    if self.owe_task(task, from, budget) {
                         return true;
                     }
                 }

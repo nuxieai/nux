@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use nux_machine::{
     Cause, Counts, Ending, EntryCounts, FactKnown, Failure, FailureCode, FaultCode, Folded, FoldedAt, HeldExposure, Id, Instance, Item,
-    Known, Marks, Moment, MutationRecord, Out, Owed, OwedEntry, Presented, ReadRecord, RecordId, ResourceKnown,
+    Known, Marks, Moment, MutationRecord, Out, Owed, OwedEntry, OwedTask, Presented, ReadRecord, RecordId, ResourceKnown,
     ResourceState, Saved, Sent, Tally, TaskRecord, TaskState, Told, Track, Waiting,
 };
 use primer_plan::{EntryId, ExternId, Number, PlanName, ReadId, RouteId, TaskId, Value};
@@ -212,6 +212,10 @@ fn shown_and_sending() -> Saved {
                 args: vec![Value::text("push")],
                 from: at(0),
             }),
+            tasks: vec![OwedTask {
+                task: TaskId(0),
+                from: at(1),
+            }],
         },
         open: true,
         given: false,
@@ -412,7 +416,7 @@ fn body(value: &Value) -> Vec<u8> {
 fn values_are_written_as_the_form_says() {
     assert_eq!(
         encode_value(&number(1.0)),
-        Ok(vec![0x50, 0x52, 0x4d, 0x57, 0x05, 0x06, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f])
+        Ok(vec![0x50, 0x52, 0x4d, 0x57, 0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f])
     );
     assert_eq!(body(&Value::Bool(false)), [0x02, 0x00]);
     assert_eq!(body(&Value::text("hi")), [0x03, 2, 0, 0, 0, b'h', b'i']);
@@ -447,7 +451,7 @@ fn a_tally_is_written_as_the_form_says() {
         }],
         folded: Vec::new(),
     };
-    let mut expected = vec![0x50, 0x52, 0x4d, 0x57, 0x06, 0x06, 0x00];
+    let mut expected = vec![0x50, 0x52, 0x4d, 0x57, 0x06, 0x07, 0x00];
     expected.extend_from_slice(&[1, 0, 0, 0, 1, 0, 0, 0, b'a', 1, 1, 0, 0, 0, 0, 0, 0, 0]);
     expected.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
     expected.extend_from_slice(&[1, 0, 0, 0, 1, 0, 0, 0, b'a', 0, 1, 0, 0, 0, 0, 0, 0, 2]);

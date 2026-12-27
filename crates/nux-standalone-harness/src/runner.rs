@@ -1041,6 +1041,11 @@ impl<'a> StandaloneSession<'a> {
             .iter()
             .map(|item| action_name(item.rows(t, record.entry())))
             .chain(
+                owed.tasks
+                    .iter()
+                    .map(|item| action_name(item.rows(t))),
+            )
+            .chain(
                 t.tasks
                     .iter()
                     .zip(record.tasks())

@@ -1073,7 +1073,7 @@ fn apply_pure_instr(
                 stack.push(ExprVal::prim("now()".to_owned()));
             }
         }
-        Instr::Here => stack.push(ExprVal::prim("hereSig()".to_owned())),
+        Instr::AppOpen => stack.push(ExprVal::prim("hereSig()".to_owned())),
         Instr::Clear => stack.push(ExprVal::prim("clearSig()".to_owned())),
         Instr::Resource(id) => stack.push(ExprVal::dyn_val(format!("resources[{}]()", id.index()))),
         Instr::ResourceState { resource, .. } => {
@@ -1088,7 +1088,7 @@ fn apply_pure_instr(
         }
         Instr::SinceFact(fact_ref) => {
             let key = match fact_ref {
-                FactRef::Here => "\"here\"".to_owned(),
+                FactRef::AppOpen => "\"here\"".to_owned(),
                 FactRef::Clear => "\"clear\"".to_owned(),
                 FactRef::Host(id) => format!("\"host:{}\"", id.index()),
                 FactRef::Derive(id) => format!("\"derive:{}\"", id.index()),

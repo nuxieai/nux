@@ -891,7 +891,11 @@ impl Plan {
         }
         for &task_id in &eligible_tasks {
             if let Some(task_row) = t.tasks.get(task_id.index()) {
-                if action_directly_affects_server_reads(t, task_row.action, &mut malformed)
+                let affects = action_directly_affects_server_reads(t, task_row.action, &mut malformed)
+                    || task_row
+                        .else_
+                        .is_some_and(|act| action_directly_affects_server_reads(t, act, &mut malformed));
+                if affects
                     && let Some(flag) = server_affecting_tasks.get_mut(task_id.index())
                 {
                     *flag = true;
@@ -968,7 +972,8 @@ impl Plan {
                     continue;
                 };
                 if !server_affecting_tasks.get(idx).copied().unwrap_or(false)
-                    && rel.action_touches_relevant(t, task_row.action)
+                    && (rel.action_touches_relevant(t, task_row.action)
+                        || task_row.else_.is_some_and(|act| rel.action_touches_relevant(t, act)))
                     && let Some(flag) = server_affecting_tasks.get_mut(idx)
                 {
                     *flag = true;
@@ -988,6 +993,11 @@ impl Plan {
                             changed |= rel.mark_code_inputs(t, m, &mut malformed);
                         }
                         if let Some(action_row) = t.actions.get(task_row.action.index()) {
+                            changed |= rel.mark_code_inputs(t, action_row.body, &mut malformed);
+                        }
+                        if let Some(else_act) = task_row.else_
+                            && let Some(action_row) = t.actions.get(else_act.index())
+                        {
                             changed |= rel.mark_code_inputs(t, action_row.body, &mut malformed);
                         }
                     }
@@ -1677,6 +1687,9 @@ impl EntryDepScan<'_> {
                 }
             }
             self.enqueue_action(task.action)?;
+            if let Some(else_act) = task.else_ {
+                self.enqueue_action(else_act)?;
+            }
         }
 
         while let Some(code) = self.worklist.pop() {

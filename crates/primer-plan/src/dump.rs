@@ -1317,6 +1317,12 @@ fn write_dump(out: &mut dyn Write, t: &Tables) -> fmt::Result {
         if let Some(waits) = k.waits {
             w.code(" waits=", waits);
         }
+        if let Some(ms) = k.within {
+            w.si(" within=", ms);
+        }
+        if let Some(else_) = k.else_ {
+            w.su(" else=a", else_.0);
+        }
         w.nl()?;
     }
     for (i, h) in t.hearings.iter().enumerate() {
@@ -1527,10 +1533,10 @@ fn instruction(w: &mut Out<'_>, instr: Instr) {
         Instr::Exit => Op::Text("exit"),
         Instr::Answer => Op::Text("answer"),
         Instr::Now => Op::Text("now"),
-        Instr::Here => Op::Text("here"),
+        Instr::AppOpen => Op::Text("app_open"),
         Instr::Clear => Op::Text("clear"),
         Instr::Since => Op::Text("since"),
-        Instr::SinceFact(FactRef::Here) => Op::Text("since_fact here"),
+        Instr::SinceFact(FactRef::AppOpen) => Op::Text("since_fact app_open"),
         Instr::SinceFact(FactRef::Clear) => Op::Text("since_fact clear"),
         Instr::SinceFact(FactRef::Host(f)) => Op::One("since_fact f", f.0),
         Instr::SinceFact(FactRef::Derive(d)) => Op::One("since_fact r", d.0),

@@ -587,7 +587,7 @@ pub(super) mod schedule {
 
 /// The numbers of which fact `since` reads (`instr.rs`).
 pub(super) mod fact_ref {
-    pub(in super::super) const HERE: u8 = 1;
+    pub(in super::super) const APP_OPEN: u8 = 1;
     pub(in super::super) const CLEAR: u8 = 2;
     pub(in super::super) const HOST: u8 = 3;
     pub(in super::super) const DERIVE: u8 = 4;

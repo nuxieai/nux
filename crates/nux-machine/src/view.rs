@@ -3908,7 +3908,7 @@ impl Changed {
             Read::Derive(derive) => at(&self.derives, derive.index()),
             Read::Mutation(_) => self.mutations,
             Read::Asked(read) => self.reads || at(&self.asked, read.index()),
-            Read::Here => self.here,
+            Read::AppOpen => self.here,
             Read::Clear => self.clear,
             Read::Resource(resource) => at(&self.resources, resource.index()),
             Read::Fact(fact) => at(&self.facts, fact.index()),

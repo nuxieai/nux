@@ -990,6 +990,7 @@ fn random_saved(rng: &mut Rng, plan: &Plan, real: &Saved) -> Saved {
                 args: if rng.chance(85) { vec![] } else { values(rng, 1) },
                 from: from(rng),
             }),
+            tasks: vec![],
         };
     }
     saved
