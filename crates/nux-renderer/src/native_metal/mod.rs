@@ -901,6 +901,7 @@ pub(crate) fn sync_mutable_render_buffer_slot(
     back_idx: usize,
     sync: &mut MetalRenderBufferSlotSync,
     execution_anchor: Option<&Rc<dyn Any>>,
+    render_buffer_metal: &mut crate::mechanical_port::source::renderer::src::metal::render_context_metal_impl_mm::source_execution::RenderBufferMetal,
 ) {
     if back_idx >= sync.slot_fence_flush_serial.len() {
         return;
@@ -936,19 +937,35 @@ pub(crate) fn sync_mutable_render_buffer_slot(
     }
     if required_serial > committed_flush_serial {
         // The slot we are about to overwrite is bound on the current
-        // uncommitted `SharedFrameCommandBuffer`: commit it now so it enters
-        // `in_flight` and can be waited on below.
+        // uncommitted `SharedFrameCommandBuffer`: split & commit it now
+        // (preserving any active ORE recording slice) so it enters `in_flight`
+        // and can be waited on below. If the split is blocked by an active
+        // `Factory::ore()` borrow, orphan the GPU-in-use slot by allocating a
+        // fresh non-aliased `MTLBuffer` backing instead of panicking or racing!
+        let mut orphaned = false;
         if let Some(mechanical) = execution_anchor.and_then(|anchor| {
             anchor.downcast_ref::<RefCell<mechanical_render_context::MechanicalRenderContext>>()
         }) {
             if let Ok(mut mechanical) = mechanical.try_borrow_mut() {
-                let _ = mechanical.commit_shared_cb_mid_frame();
-                committed_flush_serial = tracker.flush_serial_snapshot().1;
+                if mechanical.split_shared_cb_preserving_active_ore().is_ok() {
+                    committed_flush_serial = tracker.flush_serial_snapshot().1;
+                }
+                if required_serial > committed_flush_serial
+                    && mechanical.orphan_render_buffer_slot(render_buffer_metal, back_idx)
+                {
+                    if let Some(fence) = sync.slot_fence_flush_serial.get_mut(back_idx) {
+                        *fence = 0;
+                    }
+                    orphaned = true;
+                }
             }
+        }
+        if orphaned {
+            return;
         }
         assert!(
             required_serial <= committed_flush_serial,
-            "mutable RenderBuffer slot {back_idx} wrapped onto an uncommitted batch that could not be split"
+            "mutable RenderBuffer slot {back_idx} wrapped onto an uncommitted batch that could not be split or orphaned"
         );
     }
     tracker.wait_until_flush_serial_completed(required_serial);

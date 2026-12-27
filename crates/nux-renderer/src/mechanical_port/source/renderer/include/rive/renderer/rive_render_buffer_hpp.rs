@@ -399,10 +399,17 @@ impl nux_render_api::RenderBuffer for RiveRenderBufferHandle {
                     .execution_domain
                     .as_ref()
                     .map(|domain| &domain._domain_guard);
+                // SAFETY: `with_metal_slot_sync` is installed exclusively by
+                // `NativeMetalFactory::make_render_buffer`, whose concrete owner
+                // is `RenderBufferMetal` with `RiveRenderBuffer` at offset 0.
+                let render_buffer_metal = unsafe {
+                    &mut *self.source.get().cast::<crate::mechanical_port::source::renderer::src::metal::render_context_metal_impl_mm::source_execution::RenderBufferMetal>()
+                };
                 crate::native_metal::sync_mutable_render_buffer_slot(
                     back_idx,
                     &mut self.metal_slot_sync,
                     execution_anchor,
+                    render_buffer_metal,
                 );
             }
         }

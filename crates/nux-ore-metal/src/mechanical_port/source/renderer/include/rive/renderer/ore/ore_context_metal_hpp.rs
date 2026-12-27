@@ -329,11 +329,14 @@ impl ExternalRiveHazardTracker {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 inner.live_adopted_refcounts.remove(&texture_id);
-                if inner.uncommitted_rive_cb.is_some() {
-                    inner.pending_uncommitted_textures.insert(texture_id);
-                } else if let Some(latest_cb) =
-                    inner.committed_rive_cbs.back().map(|cb| cb.0.clone())
-                {
+                // Always retain the identity in `pending_uncommitted_textures`
+                // until the next Rive command buffer commits (even if
+                // `uncommitted_rive_cb` is not yet registered!), because a
+                // caller may drop `Box<dyn RenderImage>` after `draw_image`
+                // while `RiveRenderer`'s draw list still retains the texture
+                // before `finish()` registers `uncommitted_rive_cb`.
+                inner.pending_uncommitted_textures.insert(texture_id);
+                if let Some(latest_cb) = inner.committed_rive_cbs.back().map(|cb| cb.0.clone()) {
                     inner
                         .retiring_until_cb
                         .push((texture_id, SendSyncMetalCommandBuffer(latest_cb)));
@@ -391,11 +394,7 @@ impl ExternalRiveHazardTracker {
         if was_uncommitted {
             inner.uncommitted_rive_cb = None;
         }
-        let pending_textures = if was_uncommitted {
-            core::mem::take(&mut inner.pending_uncommitted_textures)
-        } else {
-            HashSet::new()
-        };
+        let pending_textures = core::mem::take(&mut inner.pending_uncommitted_textures);
         let status = command_buffer.status();
         let in_flight = is_command_buffer_committed(status)
             && !matches!(
@@ -1034,22 +1033,42 @@ impl FramePipeliningState {
         }
         let (active_render_passes, tracker) = {
             let inner = self.lock_inner();
-            if let Some((active_serial, ref active_cb)) = inner.active_recording_cb
-                && inner
-                    .texture_use_serials
-                    .get(&texture_id)
-                    .copied()
-                    .is_some_and(|use_serial| use_serial == active_serial)
-                && !is_command_buffer_committed(active_cb.0.status())
-            {
-                return if inner.active_render_passes > 0 {
-                    UncommittedTextureHazard::ActiveRenderPass
-                } else {
-                    UncommittedTextureHazard::ActiveCommandBuffer {
-                        command_buffer: active_cb.0.clone(),
-                        external_rive_cb: false,
-                    }
-                };
+            let used_serial = inner.texture_use_serials.get(&texture_id).copied();
+            if let Some(use_serial) = used_serial {
+                if let Some((active_serial, ref active_cb)) = inner.active_recording_cb
+                    && use_serial == active_serial
+                    && !is_command_buffer_committed(active_cb.0.status())
+                {
+                    return if inner.active_render_passes > 0 {
+                        UncommittedTextureHazard::ActiveRenderPass
+                    } else {
+                        UncommittedTextureHazard::ActiveCommandBuffer {
+                            command_buffer: active_cb.0.clone(),
+                            external_rive_cb: false,
+                        }
+                    };
+                }
+                // Also preserve ordering against finalized-but-uncommitted
+                // external command buffers (`end_frame_external()` called
+                // before caller commits): a CPU `replaceRegion` would be
+                // clobbered when an earlier blit/pass on that CB executes.
+                if let Some((_, pending_cb)) = inner
+                    .pending_external_commands
+                    .iter()
+                    .rev()
+                    .find(|(serial, cb)| {
+                        *serial == use_serial && !is_command_buffer_committed(cb.0.status())
+                    })
+                {
+                    return if inner.active_render_passes > 0 {
+                        UncommittedTextureHazard::ActiveRenderPass
+                    } else {
+                        UncommittedTextureHazard::ActiveCommandBuffer {
+                            command_buffer: pending_cb.0.clone(),
+                            external_rive_cb: false,
+                        }
+                    };
+                }
             }
             (inner.active_render_passes, inner.rive_hazard_tracker.clone())
         };
