@@ -7547,23 +7547,7 @@ impl Scene3dTable {
 
     /// Advance all live awake `<scene3d>` nodes with zero idle cost when static.
     pub fn advance(&mut self, dt: f32, tree: &TreeTable) -> Scene3dAdvanceStats {
-        self.advance_inner_with_options(dt, tree, Scene3dAdvanceMode::Frame, true)
-    }
-
-    /// Advance (or settle, according to `mode`) all live awake `<scene3d>` nodes.
-    pub(crate) fn advance_inner(
-        &mut self,
-        dt: f32,
-        tree: &TreeTable,
-        mode: Scene3dAdvanceMode,
-    ) -> Scene3dAdvanceStats {
-        self.advance_inner_with_options(dt, tree, mode, true)
-    }
-
-    /// Post-layout dirty settlement pass within the same scene advance; skips
-    /// `poll_audio()` so audio polling still runs at most once per scene advance.
-    pub(crate) fn settle_dirty_post_layout(&mut self, tree: &TreeTable) -> Scene3dAdvanceStats {
-        self.advance_inner_with_options(0.0, tree, Scene3dAdvanceMode::SettleDirty, false)
+        self.advance_inner(dt, tree, Scene3dAdvanceMode::Frame)
     }
 
     /// Returns `true` when any live, awake, unpaused `<scene3d>` entry with an
@@ -7596,18 +7580,16 @@ impl Scene3dTable {
         })
     }
 
-    fn advance_inner_with_options(
+    /// Advance (or settle, according to `mode`) all live awake `<scene3d>` nodes.
+    pub(crate) fn advance_inner(
         &mut self,
         dt: f32,
         tree: &TreeTable,
         mode: Scene3dAdvanceMode,
-        poll_audio: bool,
     ) -> Scene3dAdvanceStats {
         if self.node_to_entry.is_empty() {
             return Scene3dAdvanceStats::default();
         }
-        #[cfg(not(feature = "scripting-luau"))]
-        let _ = poll_audio;
         let mut stats = Scene3dAdvanceStats::default();
         let len = self.entries.len();
         for i in 0..len {
@@ -7653,7 +7635,7 @@ impl Scene3dTable {
             }
 
             #[cfg(feature = "scripting-luau")]
-            if poll_audio && let Some(vm) = self.entries[i].vm_state.as_mut() {
+            if let Some(vm) = self.entries[i].vm_state.as_mut() {
                 vm.poll_audio();
             }
 

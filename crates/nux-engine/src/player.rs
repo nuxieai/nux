@@ -5374,8 +5374,8 @@ mod tests {
         );
 
         // Normal frame at dt = 0.05 (halfway through transition): motion writes interpolated
-        // height -> post-layout Taffy solve resizes <scene3d> -> `settle_dirty_post_layout`
-        // reconciles camera FOV + entity pose on THIS SAME FRAME without double-ticking sibling!
+        // height -> post-layout Taffy solve resizes <scene3d> -> single Scene3D `advance(dt)`
+        // pass reconciles camera FOV + entity pose on THIS SAME FRAME without double-ticking!
         let dt = 0.05;
         let out = player
             .step(&EngineStepInput {
@@ -5384,6 +5384,10 @@ mod tests {
             })
             .expect("frame 1 normal step");
         assert!(out.owes_time);
+        assert_eq!(
+            out.advance.scene3d.scenes_advanced, 2,
+            "target and sibling must each advance exactly once on the transition frame"
+        );
 
         let tw = player.scene.scene3d.entry(target_id).unwrap().world.borrow();
         let solved_h = tw.height;
@@ -5403,22 +5407,22 @@ mod tests {
         assert!(
             (tw.local_pos[0][0] - solved_h).abs() < 1e-3
                 && (tw.world_matrix[0][12] - solved_h).abs() < 1e-3,
-            "post-layout settle must update entity pos/world_matrix to {solved_h}: {:?}",
+            "post-layout resize must update entity pos/world_matrix to {solved_h}: {:?}",
             tw.local_pos[0]
         );
         assert!(
-            tw.local_pos[0][1].abs() < 1e-6,
-            "post-layout settle advance must pass scene.dt == 0.0, got {}",
+            (tw.local_pos[0][1] - dt).abs() < 1e-5,
+            "single normal-frame advance after final layout must see scene.dt == {dt}, got {}",
             tw.local_pos[0][1]
         );
         assert!(
             (tw.elapsed_time - dt).abs() < 1e-5,
-            "post-layout settle must not advance elapsed_time twice: {}",
+            "single normal-frame advance must advance elapsed_time once: {}",
             tw.elapsed_time
         );
         assert!(
             (tw.last_dt - dt).abs() < 1e-5,
-            "presentation frame last_dt must remain {dt} after post-layout settle, got {}",
+            "presentation frame last_dt must remain {dt}, got {}",
             tw.last_dt
         );
 
@@ -5721,8 +5725,40 @@ mod tests {
             end
         "#;
 
+        let build_batch = || {
+            let mut b = NxcbBuilder::new();
+            b.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 320.0)
+                .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 320.0)
+                .create(12, TYPE_SCENE3D, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(12), PROP_SCENE3D_SCRIPT_ASSET_ID, 1)
+                // LinearAnimation(20): frame 0 -> 160.0, frame 60 -> 160.0 on target 0 (CssStyle 11)
+                .create(20, TYPE_LINEAR_ANIMATION, None, None)
+                .set_unsigned(ObjectRef::Id(20), PROP_ANIM_FPS, 60)
+                .set_unsigned(ObjectRef::Id(20), PROP_ANIM_DURATION, 60)
+                .create(21, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(20)), None)
+                .set_unsigned(ObjectRef::Id(21), PROP_KEYED_OBJECT_ID, 0)
+                .create(22, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(21)), None)
+                .set_unsigned(
+                    ObjectRef::Id(22),
+                    PROP_KEYED_PROPERTY_KEY,
+                    u32::from(css_keys::HEIGHT_KIND + 1),
+                )
+                .create(23, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(22)), None)
+                .set_unsigned(ObjectRef::Id(23), PROP_KEYFRAME_FRAME, 0)
+                .set_number(ObjectRef::Id(23), PROP_KEYFRAME_DOUBLE_VALUE, 160.0)
+                .create(24, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(22)), None)
+                .set_unsigned(ObjectRef::Id(24), PROP_KEYFRAME_FRAME, 60)
+                .set_number(ObjectRef::Id(24), PROP_KEYFRAME_DOUBLE_VALUE, 160.0)
+                .play(30, ObjectRef::Id(20), &[Some(ObjectRef::Id(11))]);
+            b.finish()
+        };
+
         struct MountAndAnimateDriver {
-            mounted: bool,
+            batch: Option<Vec<u8>>,
         }
         impl EngineDriver for MountAndAnimateDriver {
             fn drive(
@@ -5730,78 +5766,90 @@ mod tests {
                 round: EngineDriverRound<'_>,
                 writer: &mut EngineWriter<'_>,
             ) -> Result<(), String> {
-                if round.index > 0 || self.mounted {
+                if round.index > 0 {
                     return Ok(());
                 }
-                self.mounted = true;
-                // Mount a 320px-high <scene3d> AND start a height animation whose first
-                // keyframe is 160px in the exact same driver batch.
-                let mut b = NxcbBuilder::new();
-                b.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
-                    .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
-                    .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
-                    .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 320.0)
-                    .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
-                    .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 320.0)
-                    .create(12, TYPE_SCENE3D, Some(ObjectRef::Id(10)), None)
-                    .set_unsigned(ObjectRef::Id(12), PROP_SCENE3D_SCRIPT_ASSET_ID, 1)
-                    // LinearAnimation(20): frame 0 -> 160.0, frame 60 -> 160.0 on target 0 (CssStyle 11)
-                    .create(20, TYPE_LINEAR_ANIMATION, None, None)
-                    .set_unsigned(ObjectRef::Id(20), PROP_ANIM_FPS, 60)
-                    .set_unsigned(ObjectRef::Id(20), PROP_ANIM_DURATION, 60)
-                    .create(21, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(20)), None)
-                    .set_unsigned(ObjectRef::Id(21), PROP_KEYED_OBJECT_ID, 0)
-                    .create(22, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(21)), None)
-                    .set_unsigned(
-                        ObjectRef::Id(22),
-                        PROP_KEYED_PROPERTY_KEY,
-                        u32::from(css_keys::HEIGHT_KIND + 1),
-                    )
-                    .create(23, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(22)), None)
-                    .set_unsigned(ObjectRef::Id(23), PROP_KEYFRAME_FRAME, 0)
-                    .set_number(ObjectRef::Id(23), PROP_KEYFRAME_DOUBLE_VALUE, 160.0)
-                    .create(24, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(22)), None)
-                    .set_unsigned(ObjectRef::Id(24), PROP_KEYFRAME_FRAME, 60)
-                    .set_number(ObjectRef::Id(24), PROP_KEYFRAME_DOUBLE_VALUE, 160.0)
-                    .play(30, ObjectRef::Id(20), &[Some(ObjectRef::Id(11))]);
-                writer
-                    .apply_command_buffer(&b.finish())
-                    .map_err(|e| format!("{e:?}"))?;
+                if let Some(raw) = self.batch.take() {
+                    writer
+                        .apply_command_buffer(&raw)
+                        .map_err(|e| format!("{e:?}"))?;
+                }
                 Ok(())
             }
         }
 
-        let mut file = EngineFile::new_empty(320.0, 400.0).expect("file");
-        file.register_script_with_id(1, "anim_mount.luau", compile_scene3d_test_luau(luau));
-        let mut player = file.instantiate(0).expect("player");
-        player.set_driver(Some(Box::new(MountAndAnimateDriver { mounted: false })));
+        // Case 1: driver-mounted batch settled via `step_settle_deferred_audio()`.
+        {
+            let mut file = EngineFile::new_empty(320.0, 400.0).expect("file");
+            file.register_script_with_id(1, "anim_mount.luau", compile_scene3d_test_luau(luau));
+            let mut player = file.instantiate(0).expect("player");
+            player.set_driver(Some(Box::new(MountAndAnimateDriver {
+                batch: Some(build_batch()),
+            })));
 
-        let out = player.step(&EngineStepInput::default()).expect("frame 0");
-        assert!(out.driver_wrote);
-        let settled_heights: Vec<_> = out
-            .script_events
-            .iter()
-            .filter(|e| e.name == "settled_h")
-            .map(|e| e.payload.clone())
-            .collect();
-        assert_eq!(
-            settled_heights,
-            vec![ScriptEventPayload::Number(160.0)],
-            "settle advance(0.0) must run ONCE at final 160px layout (never 320 then 160)"
-        );
-        assert_eq!(
-            out.advance.scene3d.scenes_advanced, 1,
-            "single settlement must advance the controller exactly once"
-        );
-        let s3_id = Scene3dId(
+            let out = player.step(&EngineStepInput::default()).expect("frame 0");
+            assert!(out.driver_wrote);
+            let settled_heights: Vec<_> = out
+                .script_events
+                .iter()
+                .filter(|e| e.name == "settled_h")
+                .map(|e| e.payload.clone())
+                .collect();
+            assert_eq!(
+                settled_heights,
+                vec![ScriptEventPayload::Number(160.0)],
+                "driver settle advance(0.0) must run ONCE at final 160px layout (never 320 then 160)"
+            );
+            assert_eq!(
+                out.advance.scene3d.scenes_advanced, 1,
+                "single settlement must advance the controller exactly once"
+            );
+            let s3_id = Scene3dId(
+                player
+                    .scene
+                    .tree
+                    .payload(player.scene.resolve_ref(ObjectRef::Id(12)).unwrap()),
+            );
+            let w = player.scene.scene3d.entry(s3_id).unwrap().world.borrow();
+            assert!((w.height - 160.0).abs() < 1e-3);
+            assert!((w.local_pos[0][0] - 160.0).abs() < 1e-3);
+        }
+
+        // Case 2: direct `apply_command_buffer()` mount followed by zero-dt `step()` (`Frame` mode).
+        {
+            let mut file = EngineFile::new_empty(320.0, 400.0).expect("file");
+            file.register_script_with_id(1, "anim_mount.luau", compile_scene3d_test_luau(luau));
+            let mut player = file.instantiate(0).expect("player");
             player
-                .scene
-                .tree
-                .payload(player.scene.resolve_ref(ObjectRef::Id(12)).unwrap()),
-        );
-        let w = player.scene.scene3d.entry(s3_id).unwrap().world.borrow();
-        assert!((w.height - 160.0).abs() < 1e-3);
-        assert!((w.local_pos[0][0] - 160.0).abs() < 1e-3);
+                .apply_command_buffer(&build_batch())
+                .expect("direct apply");
+
+            let out = player.step(&EngineStepInput::default()).expect("frame 0");
+            let settled_heights: Vec<_> = out
+                .script_events
+                .iter()
+                .filter(|e| e.name == "settled_h")
+                .map(|e| e.payload.clone())
+                .collect();
+            assert_eq!(
+                settled_heights,
+                vec![ScriptEventPayload::Number(160.0)],
+                "direct-mount zero-dt step must run advance(0.0) ONCE at final 160px layout"
+            );
+            assert_eq!(
+                out.advance.scene3d.scenes_advanced, 1,
+                "direct-mount zero-dt step must advance the controller exactly once"
+            );
+            let s3_id = Scene3dId(
+                player
+                    .scene
+                    .tree
+                    .payload(player.scene.resolve_ref(ObjectRef::Id(12)).unwrap()),
+            );
+            let w = player.scene.scene3d.entry(s3_id).unwrap().world.borrow();
+            assert!((w.height - 160.0).abs() < 1e-3);
+            assert!((w.local_pos[0][0] - 160.0).abs() < 1e-3);
+        }
     }
 
     #[cfg(feature = "scripting-luau")]
