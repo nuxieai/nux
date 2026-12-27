@@ -22,11 +22,19 @@
 //! [signing]
 //! key_env = "NUX_SIGNING_KEY"
 //! key_id = "acme-prod-2026"
+//!
+//! [metadata.host.example]
+//! enabled = true
 //! ```
 //!
 //! Reusable Primer libraries use `[lib]` (mutually exclusive with `[app]`)
 //! with required `name` and SemVer `version`, optional `host`, optional
 //! `[dependencies]`, and optional `[exports]`.
+//!
+//! Both `[app]` and `[lib]` manifests may also carry product-neutral Cargo-style
+//! `[metadata]` / `[metadata.<ns>...]` pass-through tables, parsed into an
+//! opaque JSON-compatible object tree and ignored by Primer compilation and
+//! delivery.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -58,6 +66,7 @@ pub const VALID_SECTIONS: &[&str] = &[
     "dependencies",
     "exports",
     "host",
+    "metadata",
     "modules",
     "signing",
 ];
@@ -470,6 +479,73 @@ pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
 /// Maximum safe JSON integer accepted for `[app].version` or `bundle_version` (`2^53 - 1`).
 pub const MAX_BUNDLE_VERSION: u64 = 9_007_199_254_740_991;
 
+/// Maximum nesting depth allowed inside `[metadata]` / `[metadata.*]`
+/// (measured below `metadata`, counting table segments, keys, inline tables,
+/// and nested arrays).
+pub const MAX_METADATA_DEPTH: usize = 8;
+
+/// Maximum total number of value and sub-table nodes allowed inside
+/// `[metadata]` / `[metadata.*]`.
+pub const MAX_METADATA_NODES: usize = 4_096;
+
+/// Maximum absolute integer value accepted in `[metadata.*]` (`2^53 - 1`,
+/// matching IEEE 754 safe JSON integers for exact cross-language parity).
+pub const MAX_METADATA_SAFE_INT: u64 = MAX_BUNDLE_VERSION;
+
+/// Finite IEEE 754 `f64` value stored inside [`MetadataValue::Float`].
+///
+/// Rejects `NaN` and `±Infinity` (invalid in JSON) and canonicalizes `-0.0`
+/// to `0.0`, so bitwise equality matches mathematical equality and satisfies
+/// [`Eq`].
+#[derive(Debug, Clone, Copy)]
+pub struct MetadataFloat(f64);
+
+impl MetadataFloat {
+    /// Wraps a finite `f64`, canonicalizing `-0.0` to `0.0`. Returns `None`
+    /// for `NaN` or `±Infinity`.
+    pub fn new(value: f64) -> Option<Self> {
+        if !value.is_finite() {
+            return None;
+        }
+        Some(Self(if value == 0.0 { 0.0 } else { value }))
+    }
+
+    /// Returns the finite `f64` value.
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl PartialEq for MetadataFloat {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for MetadataFloat {}
+
+/// Opaque JSON-compatible value parsed from Cargo-style `[metadata]` /
+/// `[metadata.*]` pass-through tables in `nux.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetadataValue {
+    Bool(bool),
+    Integer(i64),
+    Float(MetadataFloat),
+    String(String),
+    Array(Vec<MetadataValue>),
+    Table(BTreeMap<String, MetadataValue>),
+}
+
+impl MetadataValue {
+    /// Serializes this metadata value into deterministic canonical JSON
+    /// (object keys ordered lexicographically).
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        write_metadata_value_json(self, &mut out);
+        out
+    }
+}
+
 /// Target platform configured by `[app].platform` or CLI flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetPlatform {
@@ -519,6 +595,11 @@ pub struct ProjectConfig {
     pub modules: BTreeMap<String, HostModuleConfig>,
     pub signing_key_env: Option<String>,
     pub signing_key_id: Option<String>,
+    /// Optional Cargo-style opaque `[metadata]` / `[metadata.*]` pass-through
+    /// table (`None` when omitted; `Some(map)` when `[metadata]` or any
+    /// `[metadata.*]` table/key is declared). Completely ignored by Primer
+    /// compilation and delivery.
+    pub metadata: Option<BTreeMap<String, MetadataValue>>,
 }
 
 impl ProjectConfig {
@@ -725,8 +806,60 @@ impl ProjectConfig {
             "\"signingKeyId\":{}",
             opt_str(self.signing_key_id.as_deref())
         );
+        if let Some(metadata) = &self.metadata {
+            out.push_str(",\"metadata\":");
+            write_metadata_table_json(metadata, &mut out);
+        }
         out.push('}');
         out
+    }
+}
+
+fn write_metadata_table_json(table: &BTreeMap<String, MetadataValue>, out: &mut String) {
+    use primer_compile::json_string;
+
+    out.push('{');
+    for (idx, (key, value)) in table.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&json_string(key));
+        out.push(':');
+        write_metadata_value_json(value, out);
+    }
+    out.push('}');
+}
+
+fn write_metadata_value_json(value: &MetadataValue, out: &mut String) {
+    use primer_compile::json_string;
+    use std::fmt::Write as _;
+
+    match value {
+        MetadataValue::Bool(flag) => {
+            out.push_str(if *flag { "true" } else { "false" });
+        }
+        MetadataValue::Integer(n) => {
+            let _ = write!(out, "{n}");
+        }
+        MetadataValue::Float(f) => {
+            let _ = write!(out, "{}", f.get());
+        }
+        MetadataValue::String(s) => {
+            out.push_str(&json_string(s));
+        }
+        MetadataValue::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_metadata_value_json(item, out);
+            }
+            out.push(']');
+        }
+        MetadataValue::Table(table) => {
+            write_metadata_table_json(table, out);
+        }
     }
 }
 
@@ -766,6 +899,18 @@ enum Section {
     Signing,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ActiveSection {
+    Standard(Section),
+    Metadata(Vec<String>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RewriteSection {
+    Standard(Section),
+    Metadata,
+}
+
 fn parse_section_name(name: &str, line_no: usize) -> Result<Section, String> {
     match name {
         "app" => Ok(Section::App),
@@ -777,9 +922,621 @@ fn parse_section_name(name: &str, line_no: usize) -> Result<Section, String> {
         "modules" => Ok(Section::Modules),
         "signing" => Ok(Section::Signing),
         other => Err(format!(
-            "`nux.toml` line {line_no}: unknown section `[{other}]` (expected `[app]`, `[lib]`, `[capabilities]`, `[dependencies]`, `[exports]`, `[host]`, `[modules]`, or `[signing]`)"
+            "`nux.toml` line {line_no}: unknown section `[{other}]` (expected `[app]`, `[lib]`, `[capabilities]`, `[dependencies]`, `[exports]`, `[host]`, `[metadata]`, `[modules]`, or `[signing]`)"
         )),
     }
+}
+
+fn is_valid_metadata_key_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 128
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn validate_metadata_segments(segments: &[String], line_no: usize) -> Result<(), String> {
+    for seg in segments {
+        if !is_valid_metadata_key_segment(seg) {
+            return Err(format!(
+                "`nux.toml` line {line_no}: invalid `[metadata]` key segment `{seg}` (expected bare key matching `[A-Za-z0-9_-]{{1,128}}`)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetadataTableOrigin {
+    /// Implicit parent created by a deeper `[metadata.a.b]` table header.
+    SuperTable,
+    /// Explicitly opened by a `[metadata...]` table header.
+    ExplicitHeader,
+    /// Implicitly created by a dotted key (`a.b = 1` or `metadata.a.b = 1`).
+    DottedKey,
+    /// Closed inline table `{ ... }`.
+    Inline,
+}
+
+#[derive(Debug, Clone)]
+struct MetadataTableNode {
+    origin: MetadataTableOrigin,
+    entries: BTreeMap<String, MetadataNode>,
+}
+
+impl MetadataTableNode {
+    fn new(origin: MetadataTableOrigin) -> Self {
+        Self {
+            origin,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    fn into_value_map(self) -> BTreeMap<String, MetadataValue> {
+        self.entries
+            .into_iter()
+            .map(|(key, node)| {
+                let value = match node {
+                    MetadataNode::ScalarOrArray(v) => v,
+                    MetadataNode::Table(tbl) => MetadataValue::Table(tbl.into_value_map()),
+                };
+                (key, value)
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone)]
+enum MetadataNode {
+    ScalarOrArray(MetadataValue),
+    Table(MetadataTableNode),
+}
+
+#[derive(Debug, Default)]
+struct MetadataBuilder {
+    root: Option<MetadataTableNode>,
+    node_count: usize,
+}
+
+fn bump_metadata_node_count(node_count: &mut usize, line_no: usize) -> Result<(), String> {
+    let next = node_count.saturating_add(1);
+    if next > MAX_METADATA_NODES {
+        return Err(format!(
+            "`nux.toml` line {line_no}: `[metadata]` exceeds the maximum of {MAX_METADATA_NODES} values"
+        ));
+    }
+    *node_count = next;
+    Ok(())
+}
+
+impl MetadataBuilder {
+    fn open_header(&mut self, sub_path: &[String], line_no: usize) -> Result<(), String> {
+        validate_metadata_segments(sub_path, line_no)?;
+        if sub_path.len() > MAX_METADATA_DEPTH {
+            return Err(format!(
+                "`nux.toml` line {line_no}: `[metadata.{}]` exceeds maximum nesting depth of {MAX_METADATA_DEPTH}",
+                sub_path.join(".")
+            ));
+        }
+
+        let Some((last, parents)) = sub_path.split_last() else {
+            match &mut self.root {
+                None => {
+                    self.root = Some(MetadataTableNode::new(MetadataTableOrigin::ExplicitHeader));
+                    return Ok(());
+                }
+                Some(root) if root.origin == MetadataTableOrigin::SuperTable => {
+                    root.origin = MetadataTableOrigin::ExplicitHeader;
+                    return Ok(());
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "`nux.toml` line {line_no}: duplicate section `[metadata]`"
+                    ));
+                }
+            }
+        };
+
+        let root = self
+            .root
+            .get_or_insert_with(|| MetadataTableNode::new(MetadataTableOrigin::SuperTable));
+        if !matches!(
+            root.origin,
+            MetadataTableOrigin::SuperTable | MetadataTableOrigin::ExplicitHeader
+        ) {
+            return Err(format!(
+                "`nux.toml` line {line_no}: cannot define `[metadata.{}]` after `metadata` was already defined inline or via dotted keys",
+                sub_path.join(".")
+            ));
+        }
+
+        let mut current = root;
+        for seg in parents {
+            if !current.entries.contains_key(seg) {
+                bump_metadata_node_count(&mut self.node_count, line_no)?;
+                current.entries.insert(
+                    seg.clone(),
+                    MetadataNode::Table(MetadataTableNode::new(MetadataTableOrigin::SuperTable)),
+                );
+            }
+            match current.entries.get_mut(seg) {
+                Some(MetadataNode::Table(tbl))
+                    if matches!(
+                        tbl.origin,
+                        MetadataTableOrigin::SuperTable | MetadataTableOrigin::ExplicitHeader
+                    ) =>
+                {
+                    current = tbl;
+                }
+                Some(MetadataNode::Table(_)) => {
+                    return Err(format!(
+                        "`nux.toml` line {line_no}: cannot define `[metadata.{}]` under `{seg}`, which was already defined inline or via dotted keys",
+                        sub_path.join(".")
+                    ));
+                }
+                Some(MetadataNode::ScalarOrArray(_)) => {
+                    return Err(format!(
+                        "`nux.toml` line {line_no}: cannot define `[metadata.{}]`: `{seg}` is already defined as a non-table value",
+                        sub_path.join(".")
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "`nux.toml` line {line_no}: internal error navigating `[metadata]` table"
+                    ));
+                }
+            }
+        }
+
+        if let Some(existing) = current.entries.get_mut(last) {
+            match existing {
+                MetadataNode::Table(tbl) if tbl.origin == MetadataTableOrigin::SuperTable => {
+                    tbl.origin = MetadataTableOrigin::ExplicitHeader;
+                    Ok(())
+                }
+                MetadataNode::Table(_) => Err(format!(
+                    "`nux.toml` line {line_no}: duplicate section `[metadata.{}]`",
+                    sub_path.join(".")
+                )),
+                MetadataNode::ScalarOrArray(_) => Err(format!(
+                    "`nux.toml` line {line_no}: section `[metadata.{}]` conflicts with existing key `{last}`",
+                    sub_path.join(".")
+                )),
+            }
+        } else {
+            bump_metadata_node_count(&mut self.node_count, line_no)?;
+            current.entries.insert(
+                last.clone(),
+                MetadataNode::Table(MetadataTableNode::new(MetadataTableOrigin::ExplicitHeader)),
+            );
+            Ok(())
+        }
+    }
+
+    fn define_root_inline(&mut self, raw_val: &str, line_no: usize) -> Result<(), String> {
+        if self.root.is_some() {
+            return Err(format!(
+                "`nux.toml` line {line_no}: duplicate section `metadata`"
+            ));
+        }
+        let tbl = parse_metadata_inline_table(raw_val, 0, &mut self.node_count, line_no)?;
+        self.root = Some(tbl);
+        Ok(())
+    }
+
+    fn insert_top_level_dotted(
+        &mut self,
+        sub_keys: &[String],
+        raw_val: &str,
+        line_no: usize,
+    ) -> Result<(), String> {
+        validate_metadata_segments(sub_keys, line_no)?;
+        if sub_keys.len() > MAX_METADATA_DEPTH {
+            return Err(format!(
+                "`nux.toml` line {line_no}: `metadata.{}` exceeds maximum nesting depth of {MAX_METADATA_DEPTH}",
+                sub_keys.join(".")
+            ));
+        }
+        let root = self
+            .root
+            .get_or_insert_with(|| MetadataTableNode::new(MetadataTableOrigin::DottedKey));
+        if root.origin != MetadataTableOrigin::DottedKey {
+            return Err(format!(
+                "`nux.toml` line {line_no}: duplicate section `metadata`"
+            ));
+        }
+        insert_into_metadata_table(root, sub_keys, raw_val, 0, &mut self.node_count, line_no)
+    }
+
+    fn insert_entry(
+        &mut self,
+        table_path: &[String],
+        key_parts: &[String],
+        raw_val: &str,
+        line_no: usize,
+    ) -> Result<(), String> {
+        validate_metadata_segments(key_parts, line_no)?;
+        let Some(mut current) = self.root.as_mut() else {
+            return Err(format!(
+                "`nux.toml` line {line_no}: missing active `[metadata]` table"
+            ));
+        };
+        for seg in table_path {
+            match current.entries.get_mut(seg) {
+                Some(MetadataNode::Table(tbl)) => current = tbl,
+                _ => {
+                    return Err(format!(
+                        "`nux.toml` line {line_no}: missing active `[metadata]` table `{seg}`"
+                    ));
+                }
+            }
+        }
+        insert_into_metadata_table(
+            current,
+            key_parts,
+            raw_val,
+            table_path.len(),
+            &mut self.node_count,
+            line_no,
+        )
+    }
+
+    fn finish(self) -> Option<BTreeMap<String, MetadataValue>> {
+        self.root.map(MetadataTableNode::into_value_map)
+    }
+}
+
+fn insert_into_metadata_table(
+    table: &mut MetadataTableNode,
+    key_parts: &[String],
+    raw_val: &str,
+    base_depth: usize,
+    node_count: &mut usize,
+    line_no: usize,
+) -> Result<(), String> {
+    let Some((leaf, parents)) = key_parts.split_last() else {
+        return Err(format!("`nux.toml` line {line_no}: empty key in `[metadata]`"));
+    };
+    let mut current = table;
+    let mut depth = base_depth;
+    for seg in parents {
+        depth = depth.saturating_add(1);
+        if depth > MAX_METADATA_DEPTH {
+            return Err(format!(
+                "`nux.toml` line {line_no}: `[metadata]` key `{}` exceeds maximum nesting depth of {MAX_METADATA_DEPTH}",
+                key_parts.join(".")
+            ));
+        }
+        if !current.entries.contains_key(seg) {
+            bump_metadata_node_count(node_count, line_no)?;
+            current.entries.insert(
+                seg.clone(),
+                MetadataNode::Table(MetadataTableNode::new(MetadataTableOrigin::DottedKey)),
+            );
+        }
+        match current.entries.get_mut(seg) {
+            Some(MetadataNode::Table(tbl)) if tbl.origin == MetadataTableOrigin::DottedKey => {
+                current = tbl;
+            }
+            Some(MetadataNode::Table(_)) => {
+                return Err(format!(
+                    "`nux.toml` line {line_no}: cannot extend table `{seg}` via dotted key in `[metadata]`"
+                ));
+            }
+            Some(MetadataNode::ScalarOrArray(_)) => {
+                return Err(format!(
+                    "`nux.toml` line {line_no}: key `{seg}` in `[metadata]` conflicts with existing non-table value"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "`nux.toml` line {line_no}: internal error inserting into `[metadata]`"
+                ));
+            }
+        }
+    }
+
+    depth = depth.saturating_add(1);
+    if depth > MAX_METADATA_DEPTH {
+        return Err(format!(
+            "`nux.toml` line {line_no}: `[metadata]` key `{}` exceeds maximum nesting depth of {MAX_METADATA_DEPTH}",
+            key_parts.join(".")
+        ));
+    }
+    if current.entries.contains_key(leaf) {
+        return Err(format!(
+            "`nux.toml` line {line_no}: duplicate key `{leaf}` in `[metadata]`"
+        ));
+    }
+    let trimmed = raw_val.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "`nux.toml` line {line_no}: missing value after `=`"
+        ));
+    }
+    let node = if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        bump_metadata_node_count(node_count, line_no)?;
+        MetadataNode::Table(parse_metadata_inline_table(
+            trimmed, depth, node_count, line_no,
+        )?)
+    } else {
+        MetadataNode::ScalarOrArray(parse_metadata_value(trimmed, depth, node_count, line_no)?)
+    };
+    current.entries.insert(leaf.clone(), node);
+    Ok(())
+}
+
+fn parse_metadata_inline_table(
+    raw_val: &str,
+    table_depth: usize,
+    node_count: &mut usize,
+    line_no: usize,
+) -> Result<MetadataTableNode, String> {
+    let Some(inner) = raw_val.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return Err(format!(
+            "`nux.toml` line {line_no}: expected inline table `{{...}}` in `[metadata]`, found `{raw_val}`"
+        ));
+    };
+    let trimmed = inner.trim();
+    let mut tbl = MetadataTableNode::new(MetadataTableOrigin::Inline);
+    if !trimmed.is_empty() {
+        for entry in split_inline_table_entries(trimmed, line_no)? {
+            let (parts, val) = split_key_value(entry, line_no)?;
+            validate_metadata_segments(&parts, line_no)?;
+            insert_into_metadata_table(&mut tbl, &parts, val, table_depth, node_count, line_no)?;
+        }
+    }
+    Ok(tbl)
+}
+
+fn parse_metadata_value(
+    raw: &str,
+    depth: usize,
+    node_count: &mut usize,
+    line_no: usize,
+) -> Result<MetadataValue, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "`nux.toml` line {line_no}: missing value in `[metadata]`"
+        ));
+    }
+    if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+        bump_metadata_node_count(node_count, line_no)?;
+        return Ok(MetadataValue::String(parse_toml_string(trimmed, line_no)?));
+    }
+    if trimmed.starts_with('[') {
+        let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return Err(format!(
+                "`nux.toml` line {line_no}: unterminated array in `[metadata]`"
+            ));
+        };
+        bump_metadata_node_count(node_count, line_no)?;
+        let elements = split_toml_array_elements(inner.trim(), line_no)?;
+        if !elements.is_empty() {
+            let item_depth = depth.saturating_add(1);
+            if item_depth > MAX_METADATA_DEPTH {
+                return Err(format!(
+                    "`nux.toml` line {line_no}: array in `[metadata]` exceeds maximum nesting depth of {MAX_METADATA_DEPTH}"
+                ));
+            }
+            let mut out = Vec::with_capacity(elements.len());
+            for elem in elements {
+                out.push(parse_metadata_value(elem, item_depth, node_count, line_no)?);
+            }
+            return Ok(MetadataValue::Array(out));
+        }
+        return Ok(MetadataValue::Array(Vec::new()));
+    }
+    if trimmed.starts_with('{') {
+        bump_metadata_node_count(node_count, line_no)?;
+        let tbl = parse_metadata_inline_table(trimmed, depth, node_count, line_no)?;
+        return Ok(MetadataValue::Table(tbl.into_value_map()));
+    }
+    if trimmed == "true" {
+        bump_metadata_node_count(node_count, line_no)?;
+        return Ok(MetadataValue::Bool(true));
+    }
+    if trimmed == "false" {
+        bump_metadata_node_count(node_count, line_no)?;
+        return Ok(MetadataValue::Bool(false));
+    }
+    if matches!(trimmed, "inf" | "+inf" | "-inf" | "nan" | "+nan" | "-nan") {
+        return Err(format!(
+            "`nux.toml` line {line_no}: non-finite float `{trimmed}` is not supported in `[metadata]`"
+        ));
+    }
+    if let Some(first) = trimmed.as_bytes().first()
+        && (first.is_ascii_digit() || matches!(first, b'+' | b'-'))
+    {
+        bump_metadata_node_count(node_count, line_no)?;
+        return parse_toml_metadata_number(trimmed, line_no);
+    }
+    Err(format!(
+        "`nux.toml` line {line_no}: unsupported value `{trimmed}` in `[metadata]`"
+    ))
+}
+
+fn is_valid_toml_digits(raw: &str, allow_leading_zero: bool) -> bool {
+    if raw.is_empty()
+        || raw.starts_with('_')
+        || raw.ends_with('_')
+        || raw.contains("__")
+        || (!allow_leading_zero && raw.len() > 1 && raw.starts_with('0'))
+    {
+        return false;
+    }
+    raw.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+}
+
+fn parse_toml_metadata_number(raw: &str, line_no: usize) -> Result<MetadataValue, String> {
+    if raw.contains('.') || raw.contains('e') || raw.contains('E') {
+        let body = raw
+            .strip_prefix('+')
+            .or_else(|| raw.strip_prefix('-'))
+            .unwrap_or(raw);
+        let (mantissa, exp_opt) = match body.find(['e', 'E']) {
+            Some(idx) => (
+                body.get(..idx).unwrap_or(""),
+                Some(body.get(idx.saturating_add(1)..).unwrap_or("")),
+            ),
+            None => (body, None),
+        };
+        let (int_part, frac_opt) = match mantissa.split_once('.') {
+            Some((i, f)) => (i, Some(f)),
+            None => (mantissa, None),
+        };
+        if !is_valid_toml_digits(int_part, false) {
+            return Err(format!(
+                "`nux.toml` line {line_no}: invalid float `{raw}` in `[metadata]`"
+            ));
+        }
+        if let Some(frac) = frac_opt
+            && !is_valid_toml_digits(frac, true)
+        {
+            return Err(format!(
+                "`nux.toml` line {line_no}: invalid float `{raw}` in `[metadata]`"
+            ));
+        }
+        if let Some(exp) = exp_opt {
+            let exp_digits = exp
+                .strip_prefix('+')
+                .or_else(|| exp.strip_prefix('-'))
+                .unwrap_or(exp);
+            if !is_valid_toml_digits(exp_digits, true) {
+                return Err(format!(
+                    "`nux.toml` line {line_no}: invalid float `{raw}` in `[metadata]`"
+                ));
+            }
+        }
+        let clean: String = raw.chars().filter(|&c| c != '_').collect();
+        let parsed = clean.parse::<f64>().map_err(|_| {
+            format!("`nux.toml` line {line_no}: invalid float `{raw}` in `[metadata]`")
+        })?;
+        let finite = MetadataFloat::new(parsed).ok_or_else(|| {
+            format!("`nux.toml` line {line_no}: float `{raw}` is out of finite range in `[metadata]`")
+        })?;
+        return Ok(MetadataValue::Float(finite));
+    }
+
+    let (negative, unsigned) = if let Some(rest) = raw.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, raw)
+    };
+    if !is_valid_toml_digits(unsigned, false) {
+        return Err(format!(
+            "`nux.toml` line {line_no}: invalid integer `{raw}` in `[metadata]`"
+        ));
+    }
+    let mut magnitude: u64 = 0;
+    for b in unsigned.bytes() {
+        if b == b'_' {
+            continue;
+        }
+        let digit = u64::from(b.saturating_sub(b'0'));
+        magnitude = magnitude
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(digit))
+            .ok_or_else(|| {
+                format!("`nux.toml` line {line_no}: integer `{raw}` is out of safe JSON range in `[metadata]`")
+            })?;
+    }
+    if magnitude > MAX_METADATA_SAFE_INT {
+        return Err(format!(
+            "`nux.toml` line {line_no}: integer `{raw}` exceeds safe JSON integer range in `[metadata]`"
+        ));
+    }
+    let signed = i64::try_from(magnitude).map_err(|_| {
+        format!("`nux.toml` line {line_no}: integer `{raw}` is out of range in `[metadata]`")
+    })?;
+    let value = if negative {
+        signed.checked_neg().ok_or_else(|| {
+            format!("`nux.toml` line {line_no}: integer `{raw}` is out of range in `[metadata]`")
+        })?
+    } else {
+        signed
+    };
+    Ok(MetadataValue::Integer(value))
+}
+
+fn split_toml_array_elements(inner: &str, line_no: usize) -> Result<Vec<&str>, String> {
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut brace_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    for (idx, ch) in inner.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '{' => brace_depth = brace_depth.saturating_add(1),
+                '}' => {
+                    if brace_depth == 0 {
+                        return Err(format!(
+                            "`nux.toml` line {line_no}: unexpected `}}` in array"
+                        ));
+                    }
+                    brace_depth = brace_depth.saturating_sub(1);
+                }
+                '[' => bracket_depth = bracket_depth.saturating_add(1),
+                ']' => {
+                    if bracket_depth == 0 {
+                        return Err(format!(
+                            "`nux.toml` line {line_no}: unexpected `]` in array"
+                        ));
+                    }
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                }
+                ',' if brace_depth == 0 && bracket_depth == 0 => {
+                    let part = inner.get(start..idx).unwrap_or("").trim();
+                    if part.is_empty() {
+                        return Err(format!(
+                            "`nux.toml` line {line_no}: empty item in array"
+                        ));
+                    }
+                    items.push(part);
+                    start = idx.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+    }
+    if brace_depth != 0 {
+        return Err(format!(
+            "`nux.toml` line {line_no}: unterminated inline table in array"
+        ));
+    }
+    if bracket_depth != 0 {
+        return Err(format!(
+            "`nux.toml` line {line_no}: unterminated nested array"
+        ));
+    }
+    let tail = inner.get(start..).unwrap_or("").trim();
+    if !tail.is_empty() {
+        items.push(tail);
+    }
+    Ok(items)
 }
 
 /// Validates a `keyId` against the canonical grammar `^[A-Za-z0-9_.-]{1,64}$`.
@@ -800,7 +1557,8 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
         return Err("`nux.toml` must not start with a UTF-8 BOM".to_owned());
     }
     let mut cfg = ProjectConfig::default();
-    let mut current: Option<Section> = None;
+    let mut metadata_builder = MetadataBuilder::default();
+    let mut current: Option<ActiveSection> = None;
     let mut seen_sections: BTreeSet<Section> = BTreeSet::new();
     let mut implicit_sections: BTreeSet<Section> = BTreeSet::new();
     let mut seen_keys: BTreeSet<(Section, String)> = BTreeSet::new();
@@ -831,14 +1589,19 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
                 return Err(format!("`nux.toml` line {line_no}: unterminated section header"));
             };
             let parts = parse_dotted_key(raw_header.trim(), line_no)?;
-            if parts.len() != 1 {
-                return Err(format!(
-                    "`nux.toml` line {line_no}: nested tables are not supported in `nux.toml`"
-                ));
-            }
-            let Some(section_name) = parts.first() else {
+            let Some((section_name, sub_path)) = parts.split_first() else {
                 return Err(format!("`nux.toml` line {line_no}: empty section header"));
             };
+            if section_name == "metadata" {
+                metadata_builder.open_header(sub_path, line_no)?;
+                current = Some(ActiveSection::Metadata(sub_path.to_vec()));
+                continue;
+            }
+            if !sub_path.is_empty() {
+                return Err(format!(
+                    "`nux.toml` line {line_no}: nested tables are only supported under `[metadata.*]` in `nux.toml`"
+                ));
+            }
             let section = parse_section_name(section_name, line_no)?;
             match section {
                 Section::App => saw_app_section = true,
@@ -855,7 +1618,7 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
                     "`nux.toml` line {line_no}: duplicate section `[{section_name}]`"
                 ));
             }
-            current = Some(section);
+            current = Some(ActiveSection::Standard(section));
             continue;
         }
 
@@ -888,6 +1651,26 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
         } else {
             raw_val_head
         };
+        if let Some(ActiveSection::Metadata(table_path)) = &current {
+            metadata_builder.insert_entry(table_path, &key_parts, raw_val, line_no)?;
+            continue;
+        }
+        if current.is_none()
+            && key_parts.first().map(String::as_str) == Some("metadata")
+        {
+            if key_parts.len() == 1 {
+                if raw_val.starts_with('{') && raw_val.ends_with('}') {
+                    metadata_builder.define_root_inline(raw_val, line_no)?;
+                    continue;
+                }
+                return Err(format!(
+                    "`nux.toml` line {line_no}: `metadata` must be a table (use `[metadata]` or `metadata = {{ ... }}`)"
+                ));
+            }
+            let sub_keys = key_parts.get(1..).unwrap_or(&[]);
+            metadata_builder.insert_top_level_dotted(sub_keys, raw_val, line_no)?;
+            continue;
+        }
         if current.is_none()
             && key_parts.len() == 1
             && raw_val.starts_with('{')
@@ -942,8 +1725,8 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
             }
             continue;
         }
-        let (section, key) = match (current, key_parts.as_slice()) {
-            (Some(sec), [k]) => (sec, k.clone()),
+        let (section, key) = match (&current, key_parts.as_slice()) {
+            (Some(ActiveSection::Standard(sec)), [k]) => (*sec, k.clone()),
             (None, [sec_name, k]) => {
                 let sec = parse_section_name(sec_name, line_no)?;
                 if seen_sections.contains(&sec) {
@@ -966,7 +1749,7 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
             }
             (None, [_]) => {
                 return Err(format!(
-                    "`nux.toml` line {line_no}: key-value entry must appear under `[app]`, `[lib]`, `[capabilities]`, `[dependencies]`, `[exports]`, `[host]`, `[modules]`, or `[signing]`"
+                    "`nux.toml` line {line_no}: key-value entry must appear under `[app]`, `[lib]`, `[capabilities]`, `[dependencies]`, `[exports]`, `[host]`, `[metadata]`, `[modules]`, or `[signing]`"
                 ));
             }
             _ => {
@@ -991,6 +1774,8 @@ pub fn parse_project_config(text: &str) -> Result<ProjectConfig, String> {
             &mut saw_bundle_version,
         )?;
     }
+
+    cfg.metadata = metadata_builder.finish();
 
     if saw_app_section && saw_lib_section {
         return Err(
@@ -2119,7 +2904,7 @@ fn rewrite_targets_in_toml(
     nl: &str,
 ) -> Result<String, TargetsEditError> {
     let spans = raw_line_spans(raw);
-    let mut current: Option<Section> = None;
+    let mut current: Option<RewriteSection> = None;
     let mut exp_header_end: Option<usize> = None;
     let mut exp_last_entry_end: Option<usize> = None;
     let mut dotted_exp_last_end: Option<usize> = None;
@@ -2140,11 +2925,15 @@ fn rewrite_targets_in_toml(
                 let parts = parse_dotted_key(header.trim(), span.line_no)
                     .map_err(TargetsEditError::Unwritable)?;
                 if let Some(name) = parts.first() {
-                    let sec = parse_section_name(name, span.line_no)
-                        .map_err(TargetsEditError::Unwritable)?;
-                    current = Some(sec);
-                    if sec == Section::App {
-                        exp_header_end = Some(span.full_end);
+                    if name == "metadata" {
+                        current = Some(RewriteSection::Metadata);
+                    } else {
+                        let sec = parse_section_name(name, span.line_no)
+                            .map_err(TargetsEditError::Unwritable)?;
+                        current = Some(RewriteSection::Standard(sec));
+                        if sec == Section::App {
+                            exp_header_end = Some(span.full_end);
+                        }
                     }
                 }
             }
@@ -2204,7 +2993,7 @@ fn rewrite_targets_in_toml(
 
         let is_exp_targets = matches!(
             (current, key_parts.as_slice()),
-            (Some(Section::App), [k]) if k == "targets"
+            (Some(RewriteSection::Standard(Section::App)), [k]) if k == "targets"
         ) || matches!(
             (current, key_parts.as_slice()),
             (None, [sec, k]) if sec == "app" && k == "targets"
@@ -2224,7 +3013,7 @@ fn rewrite_targets_in_toml(
             }
         }
 
-        if current == Some(Section::App) {
+        if current == Some(RewriteSection::Standard(Section::App)) {
             exp_last_entry_end = Some(entry_full_end);
         } else if current.is_none() && key_parts.first().map(String::as_str) == Some("app") {
             dotted_exp_last_end = Some(entry_full_end);
@@ -3353,5 +4142,399 @@ key_id = "acme-2026"
                 .unwrap_err()
                 .contains("UTF-8")
         );
+    }
+
+    #[test]
+    fn parses_nested_metadata_tables_values_and_deterministic_json() {
+        let toml = r#"
+[app]
+name = "ai-queue"
+version = "1.0.0"
+host = "nuxie/workspace@1"
+catalog = "sandboxed"
+budget = "workspace-tool"
+
+[capabilities]
+required = [
+  "drafts.read",
+  "records.read",
+  "functions.self.list_queue",
+]
+
+[metadata.nuxie.functions.list_queue]
+entry = "api/list_queue.ts"
+mode = "read"
+exposure = ["workspace"]
+auth = "staff"
+needs = [
+  "records.read", # read operational records
+  "secrets.FAL_API_KEY",
+]
+allowed_hosts = ["api.fal.ai"]
+timeout_ms = 10_000
+retries = 0
+min_delta = -5
+sample_rate = 0.25
+enabled = true
+disabled = false
+empty_list = []
+empty_obj = {}
+limits = { max_rows = 500, strict = true, ratio = 1.5, tags = ["fast", "v1"], nested = { ok = true } }
+rules = [
+  { host = "api.fal.ai", methods = ["GET", "POST"] },
+  { host = "api.openai.com", timeout_ms = 5000 },
+]
+
+[metadata.nuxie.triggers.my_hook]
+kind = "webhook"
+slug = "fal-callback"
+function = "list_queue"
+mode = "sync"
+
+[metadata.other]
+owner = "platform"
+numbers = [-1, 0, +42, 1.5, 2.5e-3]
+flags = [true, false]
+matrix = [[1, 2], [3, 4]]
+"#;
+        let cfg = parse_project_config(toml).expect("valid manifest with [metadata.*]");
+        assert_eq!(cfg.kind, ProjectKind::App);
+        assert_eq!(cfg.name.as_deref(), Some("ai-queue"));
+        assert_eq!(cfg.package_version.as_deref(), Some("1.0.0"));
+        assert_eq!(cfg.host.as_deref(), Some("nuxie/workspace@1"));
+
+        let meta = cfg.metadata.as_ref().expect("metadata should be Some");
+        assert!(meta.contains_key("nuxie"));
+        assert!(meta.contains_key("other"));
+
+        let MetadataValue::Table(nuxie) = meta.get("nuxie").unwrap() else {
+            panic!("expected metadata.nuxie table");
+        };
+        let MetadataValue::Table(functions) = nuxie.get("functions").unwrap() else {
+            panic!("expected metadata.nuxie.functions table");
+        };
+        let MetadataValue::Table(list_queue) = functions.get("list_queue").unwrap() else {
+            panic!("expected metadata.nuxie.functions.list_queue table");
+        };
+        assert_eq!(
+            list_queue.get("entry"),
+            Some(&MetadataValue::String("api/list_queue.ts".to_owned()))
+        );
+        assert_eq!(
+            list_queue.get("timeout_ms"),
+            Some(&MetadataValue::Integer(10_000))
+        );
+        assert_eq!(
+            list_queue.get("retries"),
+            Some(&MetadataValue::Integer(0))
+        );
+        assert_eq!(
+            list_queue.get("min_delta"),
+            Some(&MetadataValue::Integer(-5))
+        );
+        assert_eq!(
+            list_queue.get("sample_rate"),
+            Some(&MetadataValue::Float(MetadataFloat::new(0.25).unwrap()))
+        );
+        assert_eq!(
+            list_queue.get("enabled"),
+            Some(&MetadataValue::Bool(true))
+        );
+        assert_eq!(
+            list_queue.get("disabled"),
+            Some(&MetadataValue::Bool(false))
+        );
+        assert_eq!(
+            list_queue.get("needs"),
+            Some(&MetadataValue::Array(vec![
+                MetadataValue::String("records.read".to_owned()),
+                MetadataValue::String("secrets.FAL_API_KEY".to_owned()),
+            ]))
+        );
+
+        let json = parse_project_config_json(toml);
+        assert!(json.starts_with(r#"{"ok":true,"config":"#), "got {json}");
+        assert!(
+            json.contains(
+                r#""metadata":{"nuxie":{"functions":{"list_queue":{"allowed_hosts":["api.fal.ai"],"auth":"staff","disabled":false,"empty_list":[],"empty_obj":{},"enabled":true,"entry":"api/list_queue.ts","exposure":["workspace"],"limits":{"max_rows":500,"nested":{"ok":true},"ratio":1.5,"strict":true,"tags":["fast","v1"]},"min_delta":-5,"mode":"read","needs":["records.read","secrets.FAL_API_KEY"],"retries":0,"rules":[{"host":"api.fal.ai","methods":["GET","POST"]},{"host":"api.openai.com","timeout_ms":5000}],"sample_rate":0.25,"timeout_ms":10000}},"triggers":{"my_hook":{"function":"list_queue","kind":"webhook","mode":"sync","slug":"fal-callback"}}},"other":{"flags":[true,false],"matrix":[[1,2],[3,4]],"numbers":[-1,0,42,1.5,0.0025],"owner":"platform"}}}"#
+            ),
+            "unexpected metadata JSON:\n{json}"
+        );
+
+        // Omitting [metadata] keeps serialized JSON free of any `"metadata"` key.
+        let without_meta_json = parse_project_config_json("[app]\nroot = \"main\"\n");
+        assert!(!without_meta_json.contains("\"metadata\""), "{without_meta_json}");
+
+        // Explicit empty `[metadata]` emits `"metadata":{}`.
+        let empty_meta_json = parse_project_config_json("[app]\nroot = \"main\"\n[metadata]\n");
+        assert!(empty_meta_json.ends_with(r#","metadata":{}}}"#), "{empty_meta_json}");
+    }
+
+    #[test]
+    fn parses_metadata_super_tables_dotted_keys_inline_root_and_lib_manifests() {
+        // Sub-table followed by explicit parent super-table is valid TOML 1.0.
+        let super_table = r#"
+[metadata.nuxie.functions.a]
+entry = "api/a.ts"
+
+[metadata.nuxie]
+schema = 1
+
+[metadata]
+top = true
+"#;
+        let cfg = parse_project_config(super_table).expect("super-table order");
+        assert_eq!(
+            MetadataValue::Table(cfg.metadata.unwrap()).to_json(),
+            r#"{"nuxie":{"functions":{"a":{"entry":"api/a.ts"}},"schema":1},"top":true}"#
+        );
+
+        // Top-level inline `metadata = { ... }` and dotted `metadata.* = ...`.
+        let inline_root = "metadata = { host = { flag = true, count = -0, zero_f = -0.0, opts.a = 1, opts.b = 2 } }\n[app]\nroot = \"main\"\n";
+        let cfg_inline = parse_project_config(inline_root).expect("inline root metadata");
+        assert_eq!(
+            MetadataValue::Table(cfg_inline.metadata.unwrap()).to_json(),
+            r#"{"host":{"count":0,"flag":true,"opts":{"a":1,"b":2},"zero_f":0}}"#
+        );
+
+        let dotted_root = "metadata.nuxie.a = 1\nmetadata.nuxie.b = \"two\"\nmetadata.other.ok = true\n";
+        let cfg_dotted = parse_project_config(dotted_root).expect("dotted root metadata");
+        assert_eq!(
+            MetadataValue::Table(cfg_dotted.metadata.unwrap()).to_json(),
+            r#"{"nuxie":{"a":1,"b":"two"},"other":{"ok":true}}"#
+        );
+
+        // `[metadata.*]` works on `[lib]` manifests too (Cargo-style) and is ignored by delivery checks.
+        let lib_with_meta = r#"
+[lib]
+name = "acme/ui"
+version = "1.0.0"
+
+[metadata.docs]
+category = "inputs"
+"#;
+        let lib_cfg = parse_project_config(lib_with_meta).expect("lib with metadata");
+        assert_eq!(lib_cfg.kind, ProjectKind::Lib);
+        assert_eq!(
+            MetadataValue::Table(lib_cfg.metadata.unwrap()).to_json(),
+            r#"{"docs":{"category":"inputs"}}"#
+        );
+
+        // Hosted `[app]` with `[metadata.*]` stays delivery-compatible and preserves metadata on surgical target edits.
+        let hosted = r#"
+[app]
+root = "main"
+
+[metadata.nuxie.functions.list_queue]
+entry = "api/list_queue.ts"
+targets = ["keep-me"]
+"#;
+        let hosted_cfg = parse_project_config(hosted).expect("hosted app with metadata");
+        assert!(hosted_cfg.check_delivery_compatible().is_ok());
+        assert_eq!(
+            hosted_cfg.resolve_catalog(Some(TargetPlatform::Nuxie)),
+            Ok(CatalogSpec::HOSTED)
+        );
+        let edited = edit_project_config_targets(
+            Some(hosted),
+            None,
+            &["web:web".to_owned()],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(edited.contains("[metadata.nuxie.functions.list_queue]\nentry = \"api/list_queue.ts\"\ntargets = [\"keep-me\"]\n"), "{edited}");
+        let reparsed = parse_project_config(&edited).unwrap();
+        assert_eq!(reparsed.targets, Some(vec!["web:web".to_owned()]));
+        assert_eq!(reparsed.metadata, hosted_cfg.metadata);
+    }
+
+    #[test]
+    fn rejects_invalid_metadata_paths_duplicates_conflicts_depths_and_unknown_sections() {
+        // Strict unknown top-level section rejection remains intact.
+        for bad_section in [
+            "[metadata_typo]\na = 1\n",
+            "[metadata_typo.sub]\na = 1\n",
+            "[tool]\na = 1\n",
+            "[tool.nuxie]\na = 1\n",
+            "[appp]\nroot = \"main\"\n",
+            "[capabilites]\nrequired = []\n",
+            "[app.sub]\nroot = \"main\"\n",
+            "[[metadata.items]]\na = 1\n",
+        ] {
+            assert!(
+                parse_project_config(bad_section).is_err(),
+                "expected refusal for:\n{bad_section}"
+            );
+        }
+
+        // Invalid / empty segments in `[metadata.*]` headers and keys.
+        for bad_seg in [
+            "[metadata.]\na = 1\n",
+            "[metadata..foo]\na = 1\n",
+            "[metadata.foo.]\na = 1\n",
+            "[metadata.foo..bar]\na = 1\n",
+            "[.metadata]\na = 1\n",
+            "[metadata.\"\"]\na = 1\n",
+            "[metadata.\"bad.seg\"]\na = 1\n",
+            "[metadata.\"bad/seg\"]\na = 1\n",
+            "[metadata.\"bad seg\"]\na = 1\n",
+            "[metadata.foo]\n\"bad key\" = 1\n",
+            "[metadata.foo]\n\"\" = 1\n",
+            "[metadata.foo]\nopts = { \"bad/key\" = 1 }\n",
+            "metadata = \"not-a-table\"\n",
+        ] {
+            assert!(
+                parse_project_config(bad_seg).is_err(),
+                "expected invalid segment refusal for:\n{bad_seg}"
+            );
+        }
+
+        // Duplicate sections, duplicate keys, and scalar-vs-table / inline / dotted conflicts.
+        for conflict in [
+            "[metadata]\na = 1\n[metadata]\nb = 2\n",
+            "[metadata.nuxie.functions.q]\na = 1\n[metadata.nuxie.functions.q]\nb = 2\n",
+            "[metadata.nuxie.functions.q]\na = 1\na = 2\n",
+            "[metadata.nuxie]\nopts = { a = 1, a = 2 }\n",
+            "[metadata.nuxie]\nopts = { a.b = 1, a.b = 2 }\n",
+            "[metadata.nuxie]\nopts = { a = { b = 1 }, a.c = 2 }\n",
+            "[metadata.nuxie]\nfunctions = \"oops\"\n[metadata.nuxie.functions]\na = 1\n",
+            "[metadata.nuxie]\nfunctions = \"oops\"\n[metadata.nuxie.functions.q]\na = 1\n",
+            "[metadata.nuxie.functions]\na = 1\n[metadata.nuxie]\nfunctions = \"oops\"\n",
+            "[metadata.nuxie]\na = 1\na.b = 2\n",
+            "[metadata.nuxie]\na.b = 2\na = 1\n",
+            "[metadata.nuxie]\nfoo = { a = 1 }\nfoo.b = 2\n",
+            "[metadata.nuxie]\nfoo = { a = 1 }\n[metadata.nuxie.foo]\nb = 2\n",
+            "[metadata.nuxie]\nfoo.a = 1\n[metadata.nuxie.foo]\nb = 2\n",
+            "[metadata.nuxie]\nfoo.a = 1\n[metadata.nuxie.foo.bar]\nb = 2\n",
+            "[metadata.a.b]\nx = 1\n[metadata]\na.y = 2\n",
+            "metadata = { a = 1 }\n[metadata.b]\nc = 2\n",
+            "metadata = { a = 1 }\nmetadata.b = 2\n",
+            "metadata.a = 1\nmetadata = { b = 2 }\n",
+            "metadata.a = 1\n[metadata]\nb = 2\n",
+            "metadata.a = 1\n[metadata.b]\nc = 2\n",
+            "[metadata.a.b]\nx = 1\n[metadata.a]\ny = 2\n[metadata.a]\nz = 3\n",
+        ] {
+            assert!(
+                parse_project_config(conflict).is_err(),
+                "expected conflict/duplicate refusal for:\n{conflict}"
+            );
+        }
+
+        // Depth limit enforcement (MAX_METADATA_DEPTH = 8).
+        assert!(
+            parse_project_config("[metadata.a.b.c.d.e.f.g]\nk = 1\n").is_ok(),
+            "depth 8 key should succeed"
+        );
+        assert!(
+            parse_project_config("[metadata.a.b.c.d.e.f.g.h]\n").is_ok(),
+            "empty depth 8 table should succeed"
+        );
+        assert!(
+            parse_project_config("[metadata.a.b.c.d.e.f.g.h]\nk = 1\n").is_err(),
+            "depth 9 key must fail"
+        );
+        assert!(
+            parse_project_config("[metadata.a.b.c.d.e.f.g.h.i]\n").is_err(),
+            "depth 9 header must fail"
+        );
+        assert!(
+            parse_project_config("[metadata]\na = [[[[[[[1]]]]]]]\n").is_ok(),
+            "depth 8 nested array should succeed"
+        );
+        assert!(
+            parse_project_config("[metadata]\na = [[[[[[[[1]]]]]]]]\n").is_err(),
+            "depth 9 nested array must fail"
+        );
+        assert!(
+            parse_project_config("[metadata]\na = { b = { c = { d = { e = { f = { g = { h = 1 } } } } } } }\n").is_ok(),
+            "depth 8 nested inline table should succeed"
+        );
+        assert!(
+            parse_project_config("[metadata]\na = { b = { c = { d = { e = { f = { g = { h = { i = 1 } } } } } } } }\n").is_err(),
+            "depth 9 nested inline table must fail"
+        );
+
+        // Invalid TOML values inside `[metadata.*]`.
+        for bad_val in [
+            "[metadata]\nx = null\n",
+            "[metadata]\nx = bareword\n",
+            "[metadata]\nx = nan\n",
+            "[metadata]\nx = inf\n",
+            "[metadata]\nx = -inf\n",
+            "[metadata]\nx = 1e400\n",
+            "[metadata]\nx = 01\n",
+            "[metadata]\nx = -01\n",
+            "[metadata]\nx = 1__0\n",
+            "[metadata]\nx = 0x10\n",
+            "[metadata]\nx = 9007199254740992\n",
+            "[metadata]\nx = -9007199254740992\n",
+            "[metadata]\nx = .5\n",
+            "[metadata]\nx = 1.\n",
+            "[metadata]\nx = 1_.0\n",
+            "[metadata]\nx = 1._0\n",
+            "[metadata]\nx = 01.5\n",
+            "[metadata]\nx = 1e\n",
+            "[metadata]\nx = [, 1]\n",
+            "[metadata]\nx = [1, , 2]\n",
+            "[metadata]\nx = [[1] [2]]\n",
+            "[metadata]\nx = { a = 1, }\n",
+            "[metadata]\nx = [1, 2] extra\n",
+            "[metadata]\nx = { a = 1 } extra\n",
+        ] {
+            assert!(
+                parse_project_config(bad_val).is_err(),
+                "expected invalid value refusal for:\n{bad_val}"
+            );
+        }
+
+        // Manifest invariants still enforced alongside `[metadata.*]`.
+        assert!(
+            parse_project_config("\u{feff}[metadata.nuxie]\na = 1\n").is_err(),
+            "BOM must still be refused"
+        );
+        assert!(
+            parse_project_config("[app]\nroot = \"main\"\n[lib]\nname = \"a\"\nversion = \"1.0.0\"\n[metadata.nuxie]\na = 1\n").is_err(),
+            "[app] + [lib] mutual exclusion must still hold"
+        );
+        let max_safe = "[metadata]\npos = 9_007_199_254_740_991\nneg = -9_007_199_254_740_991\n";
+        let safe_cfg = parse_project_config(max_safe).expect("boundary safe ints");
+        assert_eq!(
+            MetadataValue::Table(safe_cfg.metadata.unwrap()).to_json(),
+            r#"{"neg":-9007199254740991,"pos":9007199254740991}"#
+        );
+
+        // Node budget enforcement (MAX_METADATA_NODES = 4096: 1 array node + 4095 elements = 4096).
+        let at_limit = format!(
+            "[metadata]\na = [{}]\n",
+            vec!["1"; MAX_METADATA_NODES - 1].join(",")
+        );
+        assert!(parse_project_config(&at_limit).is_ok(), "at MAX_METADATA_NODES should pass");
+        let over_limit = format!(
+            "[metadata]\na = [{}]\n",
+            vec!["1"; MAX_METADATA_NODES].join(",")
+        );
+        assert!(
+            parse_project_config(&over_limit)
+                .unwrap_err()
+                .contains("exceeds the maximum"),
+            "over MAX_METADATA_NODES must fail"
+        );
+
+        // Surgical targets edit on a metadata-only manifest appends [app] without altering metadata.
+        let meta_only = "[metadata.host.tool]\nentry = \"api/run.ts\"\n";
+        let with_targets = edit_project_config_targets(
+            Some(meta_only),
+            None,
+            &["web:web".to_owned()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            with_targets,
+            "[metadata.host.tool]\nentry = \"api/run.ts\"\n\n[app]\ntargets = [\"web:web\"]\n"
+        );
+        let reparsed_meta_only = parse_project_config(&with_targets).unwrap();
+        assert_eq!(reparsed_meta_only.targets, Some(vec!["web:web".to_owned()]));
+        assert!(reparsed_meta_only.metadata.is_some());
     }
 }
