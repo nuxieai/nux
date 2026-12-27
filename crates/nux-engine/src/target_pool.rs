@@ -134,6 +134,24 @@ impl OffscreenTargetPool {
         Some(handle)
     }
 
+    /// Returns a freshly leased exact-dimension canvas back to the available
+    /// pool within the same frame when a speculative reservation is aborted
+    /// before any content is recorded into it.
+    pub(crate) fn release_unused(&mut self, handle: &RenderCanvasHandle) {
+        if let Some(pos) = self
+            .in_use
+            .iter()
+            .position(|e| Rc::ptr_eq(&e.canvas, handle))
+        {
+            let entry = self.in_use.swap_remove(pos);
+            let exact_bytes = u64::from(entry.width)
+                .saturating_mul(u64::from(entry.height))
+                .saturating_mul(4);
+            self.curr_frame_exact_bytes = self.curr_frame_exact_bytes.saturating_sub(exact_bytes);
+            self.available.push(entry);
+        }
+    }
+
     fn acquire_inner(
         &mut self,
         host: &mut dyn DeferredCanvasHost,

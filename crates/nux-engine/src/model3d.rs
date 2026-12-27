@@ -1511,6 +1511,27 @@ impl Model3dTable {
         })
     }
 
+    /// Predicts `(pixel_w, pixel_h)` for direct `backdrop-filter` sampling over `<model3d>`.
+    pub(crate) fn predict_direct_backdrop_pixel_size(
+        &self,
+        id: Model3dId,
+        width: f32,
+        height: f32,
+    ) -> Option<(u32, u32)> {
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let m = self.models.get(id.as_usize()).filter(|m| m.alive)?;
+        let aid = m.asset_id?;
+        if !self.assets.contains_key(&aid) {
+            return None;
+        }
+        let pr = self.pixel_ratio.clamp(0.5, 4.0);
+        let pixel_w = ((width * pr).round() as u32).clamp(1, 4096);
+        let pixel_h = ((height * pr).round() as u32).clamp(1, 4096);
+        Some((pixel_w, pixel_h))
+    }
+
     /// Evaluates and draws a `Model3d` node at `(width, height)` with `world` transform.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_model(
@@ -1523,24 +1544,32 @@ impl Model3dTable {
         renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
     ) -> bool {
+        self.draw_model_returning_output(id, width, height, world, opacity, renderer, factory)
+            .is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_model_returning_output(
+        &mut self,
+        id: Model3dId,
+        width: f32,
+        height: f32,
+        world: Mat2D,
+        opacity: f32,
+        renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+    ) -> Option<crate::shader::RenderedOreCanvas> {
         if width <= 0.0 || height <= 0.0 || opacity <= 0.0 {
-            return false;
+            return None;
         }
         let aspect = (width / height).max(0.01);
-        let Some(plan) = self.build_frame_plan(id, aspect) else {
-            return false;
-        };
-        let Some(aid) = self
+        let plan = self.build_frame_plan(id, aspect)?;
+        let aid = self
             .models
             .get(id.as_usize())
             .filter(|m| m.alive)
-            .and_then(|m| m.asset_id)
-        else {
-            return false;
-        };
-        let Some(asset) = self.assets.get(&aid) else {
-            return false;
-        };
+            .and_then(|m| m.asset_id)?;
+        let asset = self.assets.get(&aid)?;
 
         let pr = self.pixel_ratio.clamp(0.5, 4.0);
         let pixel_w = ((width * pr).round() as u32).clamp(1, 4096);
@@ -1661,16 +1690,13 @@ impl Model3dTable {
         } else {
             None
         };
-        let (rendered_canvas, err) = if let Some(entry_mut) = self.models.get_mut(id.as_usize()) {
-            match self
-                .gpu
-                .execute_pass(factory, &mut entry_mut.surface, &pass_params)
-            {
-                Ok(canvas) => (canvas, None),
-                Err(e) => (None, Some(e)),
-            }
-        } else {
-            return false;
+        let entry_mut = self.models.get_mut(id.as_usize())?;
+        let (rendered_canvas, err) = match self
+            .gpu
+            .execute_pass(factory, &mut entry_mut.surface, &pass_params)
+        {
+            Ok(canvas) => (canvas, None),
+            Err(e) => (None, Some(e)),
         };
 
         if let Some(entry_mut) = self.models.get_mut(id.as_usize()) {
@@ -1699,8 +1725,12 @@ impl Model3dTable {
                 opacity.clamp(0.0, 1.0),
             );
             renderer.restore();
-            return true;
+            return Some(crate::shader::RenderedOreCanvas {
+                canvas,
+                active_width: pixel_w,
+                active_height: pixel_h,
+            });
         }
-        false
+        None
     }
 }

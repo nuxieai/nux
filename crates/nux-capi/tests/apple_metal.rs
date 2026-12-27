@@ -3125,3 +3125,1361 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
         free_player(r_ref, f_ref, ab_ref, p_ref);
     });
 }
+
+#[cfg(all(feature = "apple-authored-msl", feature = "scripting"))]
+#[test]
+fn direct_ore_backdrop_elision_matches_scene_tex_pixels_and_handles_bucketed_and_fallback_cases_on_metal()
+{
+    use primer_folder::{ShaderGeometryKind, ShaderHookKind, compile_hook_shader_asset};
+    use runtime_test_support::nxcb_wire::{WireCommandBuffer, WireObjectRef};
+
+    const LAYOUT_COMPONENT: u16 = 409;
+    const LAYOUT_CSS_STYLE: u16 = 61000;
+    const DISPLAY: u16 = 61000;
+    const POSITION: u16 = 61002;
+    const OVERFLOW_X: u16 = 61003;
+    const OVERFLOW_Y: u16 = 61004;
+    const WIDTH_KIND: u16 = 61021;
+    const HEIGHT_KIND: u16 = 61024;
+    const INSET_TOP_KIND: u16 = 61051;
+    const INSET_LEFT_KIND: u16 = 61060;
+    const Z_INDEX_KIND: u16 = 61099;
+    const Z_INDEX: u16 = 61100;
+    const PROP_ROTATION: u16 = 15;
+    const FILL: u16 = 20;
+    const SOLID_COLOR: u16 = 18;
+    const SOLID_COLOR_VALUE: u16 = 37;
+    const TYPE_BOX_FILTER: u16 = 61006;
+    const PROP_BACKDROP_BLUR: u16 = 61132;
+    const TYPE_SHADER_DRAWABLE: u16 = 63000;
+    const PROP_SHADER_DRAWABLE_ASSET_ID: u16 = 63000;
+    const TYPE_SHADER_EFFECT: u16 = 63001;
+    const PROP_SHADER_EFFECT_ASSET_ID: u16 = 63010;
+    const TYPE_SCENE3D: u16 = 63100;
+    const PROP_SCENE3D_SCRIPT_ASSET_ID: u16 = 63100;
+
+    // High-contrast diagonal gradient + crisp vertical stripe so blur kernel mismatches,
+    // coordinate offsets, or spare-capacity UV bleed show up immediately as >1 LSB error.
+    const GRADIENT_SURFACE_WGSL: &str = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let stripe = select(0.15, 0.92, fract(in.uv.x * 8.0) > 0.5);
+    return vec4<f32>(in.uv.x * stripe, in.uv.y, 1.0 - in.uv.x * 0.6, 1.0);
+}
+"#;
+    // Non-opaque translucent surface shader (alpha = 0.5) to test colored background bleed fallback.
+    const SEMI_OPAQUE_SURFACE_WGSL: &str = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let a = 0.5;
+    return vec4<f32>(0.1 * a, 0.3 * a, 0.9 * a, a);
+}
+"#;
+    // ShaderEffect (lens-style color tint) that preserves edge contrast.
+    const LENS_EFFECT_WGSL: &str = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let c = textureSample(nux_layer, nux_sampler, in.uv);
+    return vec4<f32>(c.b, c.r, c.g, c.a);
+}
+"#;
+    // Opaque <scene3d> with high-contrast lit sphere/box over an opaque sky background.
+    const OPAQUE_SCENE3D_LUAU: &str = r#"
+return function(scene)
+    scene:setBackground(Color.rgb(42, 118, 210))
+    scene.camera:setPosition(vector.create(0, 0, 3.0))
+    scene.camera:lookAt(vector.create(0, 0, 0))
+    scene:addLight({
+        kind = "directional",
+        direction = vector.create(-0.4, -0.5, -1.0),
+        color = Color.rgb(255, 240, 200),
+        intensity = 3.0,
+    })
+    scene:spawn(Mesh3D.box(1.4, 1.4, 0.2), {
+        position = vector.create(-0.6, 0.3, 0),
+        euler = vector.create(0.2, 0.3, 0.1),
+        tint = Color.rgb(245, 90, 40),
+    })
+    scene:spawn(Mesh3D.box(1.2, 1.2, 0.2), {
+        position = vector.create(0.7, -0.2, 0),
+        euler = vector.create(-0.1, -0.25, 0.2),
+        tint = Color.rgb(60, 235, 130),
+    })
+    return {}
+end
+"#;
+
+    let grad_rstb = compile_hook_shader_asset(
+        GRADIENT_SURFACE_WGSL,
+        ShaderHookKind::Surface,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("compile gradient surface");
+    let semi_rstb = compile_hook_shader_asset(
+        SEMI_OPAQUE_SURFACE_WGSL,
+        ShaderHookKind::Surface,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("compile semi-opaque surface");
+    let lens_rstb = compile_hook_shader_asset(
+        LENS_EFFECT_WGSL,
+        ShaderHookKind::LayerEffect,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("compile lens effect");
+
+    let s3d_script = compile_enveloped_luau(OPAQUE_SCENE3D_LUAU);
+
+    const CANVAS_W: u32 = 256;
+    const CANVAS_H: u32 = 192;
+
+    let max_pixel_diff =
+        |a: &[u8], a_stride: usize, b: &[u8], b_stride: usize| -> (u8, usize, usize) {
+            let mut max_d = 0u8;
+            let mut max_x = 0usize;
+            let mut max_y = 0usize;
+            for y in 0..CANVAS_H as usize {
+                for x in 0..CANVAS_W as usize {
+                    let ao = y * a_stride + x * 4;
+                    let bo = y * b_stride + x * 4;
+                    for c in 0..4 {
+                        let d = a[ao + c].abs_diff(b[bo + c]);
+                        if d > max_d {
+                            max_d = d;
+                            max_x = x;
+                            max_y = y;
+                        }
+                    }
+                }
+            }
+            (max_d, max_x, max_y)
+        };
+
+    let make_player = |logical_w: f32,
+                       logical_h: f32,
+                       px_w: u32,
+                       px_h: u32|
+     -> (
+        *mut NuxRenderer,
+        *mut NuxFile,
+        *mut NuxArtboardInstance,
+        *mut NuxPlayer,
+    ) {
+        let r = renderer(px_w, px_h);
+        let mut file = ptr::null_mut();
+        let mut result = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_file_new_empty_metal(r, logical_w, logical_h, &raw mut file, &raw mut result)
+            },
+            NuxStatus::Ok
+        );
+        unsafe { assert_result(result, NuxStatus::Ok) };
+        for (name, bytes) in [
+            ("shaders/grad.wgsl", grad_rstb.as_slice()),
+            ("shaders/semi.wgsl", semi_rstb.as_slice()),
+            ("shaders/lens.wgsl", lens_rstb.as_slice()),
+        ] {
+            let view = NuxStringView {
+                data: name.as_ptr().cast(),
+                len: name.len(),
+            };
+            assert_eq!(
+                unsafe {
+                    nux_file_register_shader_with_trusted_native_shaders(
+                        file,
+                        view,
+                        bytes.as_ptr(),
+                        bytes.len(),
+                    )
+                },
+                NuxStatus::Ok
+            );
+        }
+        let s3d_name = "scripts/opaque_scene3d.luau";
+        let s3d_view = NuxStringView {
+            data: s3d_name.as_ptr().cast(),
+            len: s3d_name.len(),
+        };
+        assert_eq!(
+            unsafe {
+                nux_file_register_script(
+                    file,
+                    s3d_view,
+                    s3d_script.as_ptr(),
+                    s3d_script.len(),
+                )
+            },
+            NuxStatus::Ok
+        );
+        let mut artboard = ptr::null_mut();
+        let mut player = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_artboard_instance_new(file, 0, &raw mut artboard) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            unsafe { nux_player_new_default(artboard, &raw mut player) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            unsafe { nux_player_layout_size_set(player, logical_w, logical_h) },
+            NuxStatus::Ok
+        );
+        (r, file, artboard, player)
+    };
+
+    let free_player =
+        |r: *mut NuxRenderer,
+         f: *mut NuxFile,
+         ab: *mut NuxArtboardInstance,
+         p: *mut NuxPlayer| {
+            assert_eq!(unsafe { nux_player_free(p) }, NuxStatus::Ok);
+            assert_eq!(unsafe { nux_artboard_instance_free(ab) }, NuxStatus::Ok);
+            assert_eq!(unsafe { nux_file_free(f) }, NuxStatus::Ok);
+            assert_eq!(unsafe { nux_renderer_free(r) }, NuxStatus::Ok);
+        };
+
+    let add_box = |b: &mut WireCommandBuffer,
+                   id: u64,
+                   parent: WireObjectRef,
+                   after: Option<WireObjectRef>,
+                   x: f32,
+                   y: f32,
+                   w: f32,
+                   h: f32,
+                   color: Option<u32>,
+                   blur: Option<f32>| {
+        b.create(id, LAYOUT_COMPONENT, Some(parent), after)
+            .create(id + 1, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(id)), None)
+            .set_unsigned(WireObjectRef::Id(id + 1), DISPLAY, 1)
+            .set_unsigned(WireObjectRef::Id(id + 1), POSITION, 2)
+            .set_unsigned(WireObjectRef::Id(id + 1), INSET_LEFT_KIND, 1)
+            .set_number(WireObjectRef::Id(id + 1), INSET_LEFT_KIND + 1, x)
+            .set_unsigned(WireObjectRef::Id(id + 1), INSET_TOP_KIND, 1)
+            .set_number(WireObjectRef::Id(id + 1), INSET_TOP_KIND + 1, y)
+            .set_unsigned(WireObjectRef::Id(id + 1), WIDTH_KIND, 1)
+            .set_number(WireObjectRef::Id(id + 1), WIDTH_KIND + 1, w)
+            .set_unsigned(WireObjectRef::Id(id + 1), HEIGHT_KIND, 1)
+            .set_number(WireObjectRef::Id(id + 1), HEIGHT_KIND + 1, h);
+        if let Some(c) = color {
+            b.create(id + 2, FILL, Some(WireObjectRef::Id(id)), None)
+                .create(id + 3, SOLID_COLOR, Some(WireObjectRef::Id(id + 2)), None)
+                .set_color(WireObjectRef::Id(id + 3), SOLID_COLOR_VALUE, c);
+        }
+        if let Some(blur_pt) = blur {
+            b.create(id + 4, TYPE_BOX_FILTER, Some(WireObjectRef::Id(id)), None)
+                .set_number(WireObjectRef::Id(id + 4), PROP_BACKDROP_BLUR, blur_pt);
+        }
+    };
+
+    let add_wrapper_btn = |b: &mut WireCommandBuffer,
+                           wrap_id: u64,
+                           btn_id: u64,
+                           after: Option<WireObjectRef>,
+                           x: f32,
+                           y: f32,
+                           blur: f32| {
+        add_box(
+            b,
+            wrap_id,
+            WireObjectRef::Loaded(0),
+            after,
+            0.0,
+            0.0,
+            CANVAS_W as f32,
+            CANVAS_H as f32,
+            None,
+            None,
+        );
+        b.set_unsigned(WireObjectRef::Id(wrap_id + 1), Z_INDEX_KIND, 1)
+            .set_number(WireObjectRef::Id(wrap_id + 1), Z_INDEX, 1.0);
+        add_box(
+            b,
+            btn_id,
+            WireObjectRef::Id(wrap_id),
+            None,
+            x,
+            y,
+            44.0,
+            44.0,
+            Some(0x38FF_FFFF),
+            Some(blur),
+        );
+    };
+
+    autoreleasepool(|_| {
+        // --- Case 1: Fullscreen <shader> + two 44x44 blur(8px) corner buttons in separate empty
+        //     layout wrappers vs forced-SceneTex reference (0x0000_0000 no-op fill behind shader).
+        let build_shader_scene = |force_scenetex: bool| -> Vec<u8> {
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            let mut prev = None;
+            if force_scenetex {
+                add_box(
+                    &mut b,
+                    5,
+                    WireObjectRef::Loaded(0),
+                    None,
+                    0.0,
+                    0.0,
+                    CANVAS_W as f32,
+                    CANVAS_H as f32,
+                    Some(0x0000_0000),
+                    None,
+                );
+                prev = Some(WireObjectRef::Id(5));
+            }
+            add_box(
+                &mut b,
+                10,
+                WireObjectRef::Loaded(0),
+                prev,
+                0.0,
+                0.0,
+                CANVAS_W as f32,
+                CANVAS_H as f32,
+                None,
+                None,
+            );
+            b.create(15, TYPE_SHADER_DRAWABLE, Some(WireObjectRef::Id(10)), None)
+                .set_asset(
+                    WireObjectRef::Id(15),
+                    PROP_SHADER_DRAWABLE_ASSET_ID,
+                    "shaders/grad.wgsl",
+                );
+            add_wrapper_btn(&mut b, 20, 30, Some(WireObjectRef::Id(10)), 12.0, 12.0, 8.0);
+            add_wrapper_btn(&mut b, 40, 50, Some(WireObjectRef::Id(20)), 196.0, 132.0, 8.0);
+            b.finish()
+        };
+        let (r_dir, f_dir, ab_dir, p_dir) =
+            make_player(CANVAS_W as f32, CANVAS_H as f32, CANVAS_W, CANVAS_H);
+        apply_nxcb_batch(p_dir, build_shader_scene(false));
+        let (dir_px, dir_stride) =
+            render_rect_layout_scale_readback(r_dir, p_dir, CANVAS_W, CANVAS_H, 1.0);
+        let (r_ref, f_ref, ab_ref, p_ref) =
+            make_player(CANVAS_W as f32, CANVAS_H as f32, CANVAS_W, CANVAS_H);
+        apply_nxcb_batch(p_ref, build_shader_scene(true));
+        let (ref_px, ref_stride) =
+            render_rect_layout_scale_readback(r_ref, p_ref, CANVAS_W, CANVAS_H, 1.0);
+        let (diff, dx, dy) = max_pixel_diff(&dir_px, dir_stride, &ref_px, ref_stride);
+        // Rive applies `DitherMode::interleavedGradientNoise` (+/- 1 LSB) on every
+        // canvas render pass, so the `SceneTex` reference incurs 2 extra Rive passes
+        // (`producer -> SceneTex` and `SceneTex -> Screen`) vs direct ORE elision.
+        assert!(
+            diff <= 2,
+            "direct ORE <shader> backdrop diverged from SceneTex reference: max_diff={diff} at ({dx},{dy})"
+        );
+        free_player(r_dir, f_dir, ab_dir, p_dir);
+        free_player(r_ref, f_ref, ab_ref, p_ref);
+
+        // --- Case 2: Fullscreen <shader-effect> (`lens.wgsl`) wrapping <shader> + two 44x44
+        //     blur(8px) buttons in separate empty layout wrappers vs forced-SceneTex reference.
+        let build_effect_scene = |force_scenetex: bool| -> Vec<u8> {
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            let mut prev = None;
+            if force_scenetex {
+                add_box(
+                    &mut b,
+                    5,
+                    WireObjectRef::Loaded(0),
+                    None,
+                    0.0,
+                    0.0,
+                    CANVAS_W as f32,
+                    CANVAS_H as f32,
+                    Some(0x0000_0000),
+                    None,
+                );
+                prev = Some(WireObjectRef::Id(5));
+            }
+            add_box(
+                &mut b,
+                10,
+                WireObjectRef::Loaded(0),
+                prev,
+                0.0,
+                0.0,
+                CANVAS_W as f32,
+                CANVAS_H as f32,
+                None,
+                None,
+            );
+            b.create(15, TYPE_SHADER_EFFECT, Some(WireObjectRef::Id(10)), None)
+                .set_asset(
+                    WireObjectRef::Id(15),
+                    PROP_SHADER_EFFECT_ASSET_ID,
+                    "shaders/lens.wgsl",
+                );
+            add_box(
+                &mut b,
+                16,
+                WireObjectRef::Id(10),
+                None,
+                0.0,
+                0.0,
+                CANVAS_W as f32,
+                CANVAS_H as f32,
+                None,
+                None,
+            );
+            b.create(19, TYPE_SHADER_DRAWABLE, Some(WireObjectRef::Id(16)), None)
+                .set_asset(
+                    WireObjectRef::Id(19),
+                    PROP_SHADER_DRAWABLE_ASSET_ID,
+                    "shaders/grad.wgsl",
+                );
+            add_wrapper_btn(&mut b, 20, 30, Some(WireObjectRef::Id(10)), 12.0, 12.0, 8.0);
+            add_wrapper_btn(&mut b, 40, 50, Some(WireObjectRef::Id(20)), 196.0, 132.0, 8.0);
+            b.finish()
+        };
+        let (r_dir, f_dir, ab_dir, p_dir) =
+            make_player(CANVAS_W as f32, CANVAS_H as f32, CANVAS_W, CANVAS_H);
+        apply_nxcb_batch(p_dir, build_effect_scene(false));
+        let (dir_px, dir_stride) =
+            render_rect_layout_scale_readback(r_dir, p_dir, CANVAS_W, CANVAS_H, 1.0);
+        let (r_ref, f_ref, ab_ref, p_ref) =
+            make_player(CANVAS_W as f32, CANVAS_H as f32, CANVAS_W, CANVAS_H);
+        apply_nxcb_batch(p_ref, build_effect_scene(true));
+        let (ref_px, ref_stride) =
+            render_rect_layout_scale_readback(r_ref, p_ref, CANVAS_W, CANVAS_H, 1.0);
+        let (diff, dx, dy) = max_pixel_diff(&dir_px, dir_stride, &ref_px, ref_stride);
+        assert!(
+            diff <= 2,
+            "direct ORE <shader-effect> backdrop diverged from SceneTex reference: max_diff={diff} at ({dx},{dy})"
+        );
+        free_player(r_dir, f_dir, ab_dir, p_dir);
+        free_player(r_ref, f_ref, ab_ref, p_ref);
+
+        // --- Case 3: Fullscreen opaque <scene3d> OVER a colored background + two 44x44 blur(8px)
+        //     buttons vs forced-SceneTex reference (0x0000_0000 overlay after <scene3d>).
+        let build_scene3d_case = |force_scenetex: bool| -> Vec<u8> {
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            // Red background underneath opaque <scene3d> (occluded by opaque <scene3d>!).
+            add_box(
+                &mut b,
+                1,
+                WireObjectRef::Loaded(0),
+                None,
+                0.0,
+                0.0,
+                CANVAS_W as f32,
+                CANVAS_H as f32,
+                Some(0xFFFF_0000),
+                None,
+            );
+            add_box(
+                &mut b,
+                10,
+                WireObjectRef::Loaded(0),
+                Some(WireObjectRef::Id(1)),
+                0.0,
+                0.0,
+                CANVAS_W as f32,
+                CANVAS_H as f32,
+                None,
+                None,
+            );
+            b.create(15, TYPE_SCENE3D, Some(WireObjectRef::Id(10)), None)
+                .set_asset(
+                    WireObjectRef::Id(15),
+                    PROP_SCENE3D_SCRIPT_ASSET_ID,
+                    "scripts/opaque_scene3d.luau",
+                );
+            let mut prev = Some(WireObjectRef::Id(10));
+            if force_scenetex {
+                add_box(
+                    &mut b,
+                    16,
+                    WireObjectRef::Loaded(0),
+                    prev,
+                    0.0,
+                    0.0,
+                    CANVAS_W as f32,
+                    CANVAS_H as f32,
+                    Some(0x0000_0000),
+                    None,
+                );
+                prev = Some(WireObjectRef::Id(16));
+            }
+            add_wrapper_btn(&mut b, 20, 30, prev, 16.0, 16.0, 8.0);
+            add_wrapper_btn(&mut b, 40, 50, Some(WireObjectRef::Id(20)), 192.0, 128.0, 8.0);
+            b.finish()
+        };
+        let (r_dir, f_dir, ab_dir, p_dir) =
+            make_player(CANVAS_W as f32, CANVAS_H as f32, CANVAS_W, CANVAS_H);
+        apply_nxcb_batch(p_dir, build_scene3d_case(false));
+        let (dir_px, dir_stride) =
+            render_rect_layout_scale_readback(r_dir, p_dir, CANVAS_W, CANVAS_H, 1.0);
+        let (r_ref, f_ref, ab_ref, p_ref) =
+            make_player(CANVAS_W as f32, CANVAS_H as f32, CANVAS_W, CANVAS_H);
+        apply_nxcb_batch(p_ref, build_scene3d_case(true));
+        let (ref_px, ref_stride) =
+            render_rect_layout_scale_readback(r_ref, p_ref, CANVAS_W, CANVAS_H, 1.0);
+        let (diff, dx, dy) = max_pixel_diff(&dir_px, dir_stride, &ref_px, ref_stride);
+        assert!(
+            diff <= 2,
+            "direct ORE opaque <scene3d> backdrop diverged from SceneTex reference: max_diff={diff} at ({dx},{dy})"
+        );
+        free_player(r_dir, f_dir, ab_dir, p_dir);
+        free_player(r_ref, f_ref, ab_ref, p_ref);
+
+        // --- Case 4: Bucketed capacity reuse on retained ShaderNodeRole::Effect sampled directly
+        //     by backdrop-filter right at the active boundary (0px from bright yellow spare capacity).
+        let build_bucketed_effect_scene = |eff_w: f32, eff_h: f32, fill_color: u32, force_scenetex: bool| -> Vec<u8> {
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            let mut prev = None;
+            if force_scenetex {
+                add_box(
+                    &mut b,
+                    5,
+                    WireObjectRef::Loaded(0),
+                    None,
+                    0.0,
+                    0.0,
+                    CANVAS_W as f32,
+                    CANVAS_H as f32,
+                    Some(0x0000_0000),
+                    None,
+                );
+                prev = Some(WireObjectRef::Id(5));
+            }
+            add_box(
+                &mut b,
+                10,
+                WireObjectRef::Loaded(0),
+                prev,
+                0.0,
+                0.0,
+                eff_w,
+                eff_h,
+                Some(fill_color),
+                None,
+            );
+            b.create(15, TYPE_SHADER_EFFECT, Some(WireObjectRef::Id(10)), None)
+                .set_asset(
+                    WireObjectRef::Id(15),
+                    PROP_SHADER_EFFECT_ASSET_ID,
+                    "shaders/lens.wgsl",
+                );
+            // Glass button at (126, 86, 44, 44) with blur(4px) -> halo=6px -> right edge = 176..180!
+            add_box(
+                &mut b,
+                30,
+                WireObjectRef::Loaded(0),
+                Some(WireObjectRef::Id(10)),
+                126.0,
+                86.0,
+                44.0,
+                44.0,
+                Some(0x28FF_FFFF),
+                Some(4.0),
+            );
+            b.finish()
+        };
+        let (r_bk, f_bk, ab_bk, p_bk) =
+            make_player(CANVAS_W as f32, CANVAS_H as f32, CANVAS_W, CANVAS_H);
+        // Frame 0: render at 256x192 with bright neon yellow (0xFFFF_FF00) so spare capacity holds yellow.
+        apply_nxcb_batch(
+            p_bk,
+            build_bucketed_effect_scene(CANVAS_W as f32, CANVAS_H as f32, 0xFFFF_FF00, false),
+        );
+        let _ = render_rect_layout_scale_readback(r_bk, p_bk, CANVAS_W, CANVAS_H, 1.0);
+        // Frame 1: shrink ShaderEffect to 180x140 (still backed by 256x192 bucketed texture!) and switch fill to dark blue.
+        let mut b_shrink = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+        b_shrink
+            .set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, 180.0)
+            .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, 140.0)
+            .set_color(WireObjectRef::Id(13), SOLID_COLOR_VALUE, 0xFF10_2080);
+        apply_nxcb_batch(p_bk, b_shrink.finish());
+        let (bk_px, bk_stride) =
+            render_rect_layout_scale_readback(r_bk, p_bk, CANVAS_W, CANVAS_H, 1.0);
+
+        let (r_ref, f_ref, ab_ref, p_ref) =
+            make_player(CANVAS_W as f32, CANVAS_H as f32, CANVAS_W, CANVAS_H);
+        apply_nxcb_batch(p_ref, build_bucketed_effect_scene(180.0, 140.0, 0xFF10_2080, true));
+        let (ref_px, ref_stride) =
+            render_rect_layout_scale_readback(r_ref, p_ref, CANVAS_W, CANVAS_H, 1.0);
+        let (diff, dx, dy) = max_pixel_diff(&bk_px, bk_stride, &ref_px, ref_stride);
+        assert!(
+            diff <= 1,
+            "bucketed retained ShaderEffect sampled directly by backdrop-filter leaked spare capacity: max_diff={diff} at ({dx},{dy})"
+        );
+        free_player(r_bk, f_bk, ab_bk, p_bk);
+        free_player(r_ref, f_ref, ab_ref, p_ref);
+
+        // --- Case 5: Negative / fallback live Metal visual correctness checks ---
+        // (a) Non-opaque <shader> (alpha=0.5) over bright red background behind it: red MUST show through!
+        {
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            add_box(
+                &mut b,
+                1,
+                WireObjectRef::Loaded(0),
+                None,
+                0.0,
+                0.0,
+                CANVAS_W as f32,
+                CANVAS_H as f32,
+                Some(0xFFFF_0000),
+                None,
+            );
+            add_box(
+                &mut b,
+                10,
+                WireObjectRef::Loaded(0),
+                Some(WireObjectRef::Id(1)),
+                0.0,
+                0.0,
+                CANVAS_W as f32,
+                CANVAS_H as f32,
+                None,
+                None,
+            );
+            b.create(15, TYPE_SHADER_DRAWABLE, Some(WireObjectRef::Id(10)), None)
+                .set_asset(
+                    WireObjectRef::Id(15),
+                    PROP_SHADER_DRAWABLE_ASSET_ID,
+                    "shaders/semi.wgsl",
+                );
+            add_box(
+                &mut b,
+                30,
+                WireObjectRef::Loaded(0),
+                Some(WireObjectRef::Id(10)),
+                100.0,
+                70.0,
+                44.0,
+                44.0,
+                None,
+                Some(8.0),
+            );
+            let (r, f, ab, p) = make_player(CANVAS_W as f32, CANVAS_H as f32, CANVAS_W, CANVAS_H);
+            apply_nxcb_batch(p, b.finish());
+            let (px, stride) = render_rect_layout_scale_readback(r, p, CANVAS_W, CANVAS_H, 1.0);
+            let center = {
+                let o = 92 * stride + 122 * 4;
+                [px[o], px[o + 1], px[o + 2], px[o + 3]] // BGRA
+            };
+            // SrcOver of RGB(25, 76, 230, a=0.5) over red(255, 0, 0): R ≈ 140, G ≈ 38, B ≈ 115
+            assert!(
+                center[2] > 120 && center[0] > 95,
+                "non-opaque shader over red bg must fall back to SceneTex so red bleeds through glass: BGRA={center:?}"
+            );
+            free_player(r, f, ab, p);
+        }
+
+        // (b) Semi-transparent bright green badge overlapping blur halo of glass button over shader:
+        //     green MUST bleed into the blurred glass button!
+        {
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            add_box(
+                &mut b,
+                10,
+                WireObjectRef::Loaded(0),
+                None,
+                0.0,
+                0.0,
+                CANVAS_W as f32,
+                CANVAS_H as f32,
+                None,
+                None,
+            );
+            b.create(15, TYPE_SHADER_DRAWABLE, Some(WireObjectRef::Id(10)), None)
+                .set_asset(
+                    WireObjectRef::Id(15),
+                    PROP_SHADER_DRAWABLE_ASSET_ID,
+                    "shaders/semi.wgsl",
+                );
+            add_box(
+                &mut b,
+                20,
+                WireObjectRef::Loaded(0),
+                Some(WireObjectRef::Id(10)),
+                100.0,
+                70.0,
+                22.0,
+                44.0,
+                Some(0xC000_FF00),
+                None,
+            );
+            add_box(
+                &mut b,
+                30,
+                WireObjectRef::Loaded(0),
+                Some(WireObjectRef::Id(20)),
+                100.0,
+                70.0,
+                44.0,
+                44.0,
+                None,
+                Some(8.0),
+            );
+            let (r, f, ab, p) = make_player(CANVAS_W as f32, CANVAS_H as f32, CANVAS_W, CANVAS_H);
+            apply_nxcb_batch(p, b.finish());
+            let (px, stride) = render_rect_layout_scale_readback(r, p, CANVAS_W, CANVAS_H, 1.0);
+            let inside = {
+                let o = 92 * stride + 114 * 4;
+                [px[o], px[o + 1], px[o + 2], px[o + 3]] // BGRA
+            };
+            assert!(
+                inside[1] > 120,
+                "overlapping green badge must fall back to SceneTex and appear in blurred glass: BGRA={inside:?}"
+            );
+            free_player(r, f, ab, p);
+        }
+
+        // (c) Clipped shader smaller than blur ROI over solid red background: red MUST bleed into blur!
+        {
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            add_box(
+                &mut b,
+                1,
+                WireObjectRef::Loaded(0),
+                None,
+                0.0,
+                0.0,
+                CANVAS_W as f32,
+                CANVAS_H as f32,
+                Some(0xFFFF_0000),
+                None,
+            );
+            add_box(
+                &mut b,
+                10,
+                WireObjectRef::Loaded(0),
+                Some(WireObjectRef::Id(1)),
+                0.0,
+                0.0,
+                120.0,
+                CANVAS_H as f32,
+                None,
+                None,
+            );
+            b.set_unsigned(WireObjectRef::Id(11), OVERFLOW_X, 2)
+                .set_unsigned(WireObjectRef::Id(11), OVERFLOW_Y, 2);
+            add_box(
+                &mut b,
+                16,
+                WireObjectRef::Id(10),
+                None,
+                0.0,
+                0.0,
+                CANVAS_W as f32,
+                CANVAS_H as f32,
+                None,
+                None,
+            );
+            b.create(19, TYPE_SHADER_DRAWABLE, Some(WireObjectRef::Id(16)), None)
+                .set_asset(
+                    WireObjectRef::Id(19),
+                    PROP_SHADER_DRAWABLE_ASSET_ID,
+                    "shaders/grad.wgsl",
+                );
+            add_box(
+                &mut b,
+                30,
+                WireObjectRef::Loaded(0),
+                Some(WireObjectRef::Id(10)),
+                100.0,
+                70.0,
+                44.0,
+                44.0,
+                None,
+                Some(8.0),
+            );
+            let (r, f, ab, p) = make_player(CANVAS_W as f32, CANVAS_H as f32, CANVAS_W, CANVAS_H);
+            apply_nxcb_batch(p, b.finish());
+            let (px, stride) = render_rect_layout_scale_readback(r, p, CANVAS_W, CANVAS_H, 1.0);
+            let right_inside = {
+                let o = 92 * stride + 136 * 4;
+                [px[o], px[o + 1], px[o + 2], px[o + 3]] // BGRA
+            };
+            assert!(
+                right_inside[2] > 180,
+                "clipped shader smaller than blur ROI must fall back to SceneTex so outside red bleeds in: BGRA={right_inside:?}"
+            );
+            free_player(r, f, ab, p);
+        }
+
+        // (d) Rotated shader behind glass button: falls back cleanly without distortion or Metal errors.
+        {
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            add_box(
+                &mut b,
+                10,
+                WireObjectRef::Loaded(0),
+                None,
+                0.0,
+                0.0,
+                CANVAS_W as f32,
+                CANVAS_H as f32,
+                None,
+                None,
+            );
+            b.set_number(WireObjectRef::Id(10), PROP_ROTATION, 0.35);
+            b.create(15, TYPE_SHADER_DRAWABLE, Some(WireObjectRef::Id(10)), None)
+                .set_asset(
+                    WireObjectRef::Id(15),
+                    PROP_SHADER_DRAWABLE_ASSET_ID,
+                    "shaders/grad.wgsl",
+                );
+            add_box(
+                &mut b,
+                30,
+                WireObjectRef::Loaded(0),
+                Some(WireObjectRef::Id(10)),
+                90.0,
+                70.0,
+                44.0,
+                44.0,
+                Some(0x28FF_FFFF),
+                Some(8.0),
+            );
+            let (r, f, ab, p) = make_player(CANVAS_W as f32, CANVAS_H as f32, CANVAS_W, CANVAS_H);
+            apply_nxcb_batch(p, b.finish());
+            let (px, stride) = render_rect_layout_scale_readback(r, p, CANVAS_W, CANVAS_H, 1.0);
+            let center = {
+                let o = 92 * stride + 112 * 4;
+                [px[o], px[o + 1], px[o + 2], px[o + 3]]
+            };
+            assert!(
+                center[3] > 200,
+                "rotated shader fallback must render visible blurred pixels: BGRA={center:?}"
+            );
+            free_player(r, f, ab, p);
+        }
+
+        // (e) Subtle scale drift (1.00095 on 256px shader) + right-side blur(0.5px) button:
+        //     must fall back to SceneTex with zero subpixel drift vs forced-SceneTex reference!
+        {
+            const PROP_SCALE_X: u16 = 16;
+            let build_drift_case = |force_scenetex: bool| -> Vec<u8> {
+                let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+                let mut prev = None;
+                if force_scenetex {
+                    add_box(
+                        &mut b,
+                        5,
+                        WireObjectRef::Loaded(0),
+                        None,
+                        0.0,
+                        0.0,
+                        CANVAS_W as f32,
+                        CANVAS_H as f32,
+                        Some(0x0000_0000),
+                        None,
+                    );
+                    prev = Some(WireObjectRef::Id(5));
+                }
+                add_box(
+                    &mut b,
+                    10,
+                    WireObjectRef::Loaded(0),
+                    prev,
+                    0.0,
+                    0.0,
+                    CANVAS_W as f32,
+                    CANVAS_H as f32,
+                    None,
+                    None,
+                );
+                b.set_number(WireObjectRef::Id(10), PROP_SCALE_X, 1.00095);
+                b.create(15, TYPE_SHADER_DRAWABLE, Some(WireObjectRef::Id(10)), None)
+                    .set_asset(
+                        WireObjectRef::Id(15),
+                        PROP_SHADER_DRAWABLE_ASSET_ID,
+                        "shaders/grad.wgsl",
+                    );
+                add_box(
+                    &mut b,
+                    30,
+                    WireObjectRef::Loaded(0),
+                    Some(WireObjectRef::Id(10)),
+                    200.0,
+                    60.0,
+                    44.0,
+                    44.0,
+                    None,
+                    Some(0.5),
+                );
+                b.finish()
+            };
+            let (r_a, f_a, ab_a, p_a) =
+                make_player(CANVAS_W as f32, CANVAS_H as f32, CANVAS_W, CANVAS_H);
+            apply_nxcb_batch(p_a, build_drift_case(false));
+            let (px_a, stride_a) =
+                render_rect_layout_scale_readback(r_a, p_a, CANVAS_W, CANVAS_H, 1.0);
+            let (r_b, f_b, ab_b, p_b) =
+                make_player(CANVAS_W as f32, CANVAS_H as f32, CANVAS_W, CANVAS_H);
+            apply_nxcb_batch(p_b, build_drift_case(true));
+            let (px_b, stride_b) =
+                render_rect_layout_scale_readback(r_b, p_b, CANVAS_W, CANVAS_H, 1.0);
+            let (diff, dx, dy) = max_pixel_diff(&px_a, stride_a, &px_b, stride_b);
+            assert!(
+                diff <= 2,
+                "scaled shader (1.00095) diverged from SceneTex reference: max_diff={diff} at ({dx},{dy})"
+            );
+            free_player(r_a, f_a, ab_a, p_a);
+            free_player(r_b, f_b, ab_b, p_b);
+        }
+
+        // (f) Smaller logical artboard (220x160) inside larger Metal surface (256x192, FIT_NONE)
+        //     with overflowing 256x192 shader: direct ORE path must preserve [0..220, 0..160] root clip!
+        {
+            let render_fit_none_readback = |renderer_handle: *mut NuxRenderer,
+                                            player_handle: *mut NuxPlayer|
+             -> (Vec<u8>, usize) {
+                let surface = readable_layer(renderer_handle, CANVAS_W, CANVAS_H);
+                let drawable = surface.nextDrawable().expect("drawable");
+                let device = surface.device().expect("device");
+                let stride = ((CANVAS_W as usize * 4) + 255) & !255;
+                let length = stride * CANVAS_H as usize;
+                let buffer = device
+                    .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)
+                    .expect("shared buffer");
+                let mut req = operation(
+                    NUX_METAL_DRAWABLE_STATE_AVAILABLE,
+                    Retained::as_ptr(&drawable).cast_mut().cast(),
+                );
+                req.clear_color = 0xFF00_0000;
+                req.fit = NUX_RENDERER_FIT_NONE;
+                req.readback_buffer = Retained::as_ptr(&buffer).cast_mut().cast();
+                req.readback_bytes_per_row = stride;
+                let outcome =
+                    unsafe { render(renderer_handle, player_handle, req, NuxStatus::Ok) };
+                assert_eq!(outcome.disposition, NUX_RENDERER_DISPOSITION_PRESENTED);
+                let pixels = unsafe {
+                    std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u8>(), length)
+                }
+                .to_vec();
+                (pixels, stride)
+            };
+            let build_clip_case = |force_scenetex: bool| -> Vec<u8> {
+                let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+                let mut prev = None;
+                if force_scenetex {
+                    add_box(
+                        &mut b,
+                        5,
+                        WireObjectRef::Loaded(0),
+                        None,
+                        0.0,
+                        0.0,
+                        220.0,
+                        160.0,
+                        Some(0x0000_0000),
+                        None,
+                    );
+                    prev = Some(WireObjectRef::Id(5));
+                }
+                add_box(
+                    &mut b,
+                    10,
+                    WireObjectRef::Loaded(0),
+                    prev,
+                    0.0,
+                    0.0,
+                    CANVAS_W as f32,
+                    CANVAS_H as f32,
+                    None,
+                    None,
+                );
+                b.create(15, TYPE_SHADER_DRAWABLE, Some(WireObjectRef::Id(10)), None)
+                    .set_asset(
+                        WireObjectRef::Id(15),
+                        PROP_SHADER_DRAWABLE_ASSET_ID,
+                        "shaders/grad.wgsl",
+                    );
+                add_box(
+                    &mut b,
+                    30,
+                    WireObjectRef::Loaded(0),
+                    Some(WireObjectRef::Id(10)),
+                    40.0,
+                    40.0,
+                    44.0,
+                    44.0,
+                    Some(0x38FF_FFFF),
+                    Some(4.0),
+                );
+                b.finish()
+            };
+            let (r_a, f_a, ab_a, p_a) = make_player(220.0, 160.0, CANVAS_W, CANVAS_H);
+            apply_nxcb_batch(p_a, build_clip_case(false));
+            let (px_a, stride_a) = render_fit_none_readback(r_a, p_a);
+            let (r_b, f_b, ab_b, p_b) = make_player(220.0, 160.0, CANVAS_W, CANVAS_H);
+            apply_nxcb_batch(p_b, build_clip_case(true));
+            let (px_b, stride_b) = render_fit_none_readback(r_b, p_b);
+            let (diff, dx, dy) = max_pixel_diff(&px_a, stride_a, &px_b, stride_b);
+            assert!(
+                diff <= 2,
+                "direct ORE path must preserve root [0..220, 0..160] viewport clip: max_diff={diff} at ({dx},{dy})"
+            );
+            // Verify outside-artboard pixel (240, 180) remains opaque black clear color!
+            let outside = {
+                let o = 180 * stride_a + 240 * 4;
+                [px_a[o], px_a[o + 1], px_a[o + 2], px_a[o + 3]]
+            };
+            assert_eq!(
+                outside,
+                [0, 0, 0, 255],
+                "pixels outside [0..220, 0..160] logical root must remain clipped to host clear"
+            );
+            free_player(r_a, f_a, ab_a, p_a);
+            free_player(r_b, f_b, ab_b, p_b);
+        }
+
+        // (g) Root-level BlendMode::Multiply white box over transparent region outside partial shader
+        //     on opaque-black cleared Metal surface: must fall back to SceneTex so white stays white!
+        {
+            const PROP_PAINT_BLEND_MODE: u16 = 747;
+            let build_multiply_case = |force_scenetex: bool| -> Vec<u8> {
+                let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+                let mut prev = None;
+                if force_scenetex {
+                    add_box(
+                        &mut b,
+                        5,
+                        WireObjectRef::Loaded(0),
+                        None,
+                        0.0,
+                        0.0,
+                        CANVAS_W as f32,
+                        CANVAS_H as f32,
+                        Some(0x0000_0000),
+                        None,
+                    );
+                    prev = Some(WireObjectRef::Id(5));
+                }
+                add_box(
+                    &mut b,
+                    10,
+                    WireObjectRef::Loaded(0),
+                    prev,
+                    0.0,
+                    0.0,
+                    140.0,
+                    CANVAS_H as f32,
+                    None,
+                    None,
+                );
+                b.create(15, TYPE_SHADER_DRAWABLE, Some(WireObjectRef::Id(10)), None)
+                    .set_asset(
+                        WireObjectRef::Id(15),
+                        PROP_SHADER_DRAWABLE_ASSET_ID,
+                        "shaders/grad.wgsl",
+                    );
+                // White Multiply box in transparent area outside partial shader (x=170..230).
+                add_box(
+                    &mut b,
+                    20,
+                    WireObjectRef::Loaded(0),
+                    Some(WireObjectRef::Id(10)),
+                    170.0,
+                    40.0,
+                    60.0,
+                    60.0,
+                    Some(0xFFFF_FFFF),
+                    None,
+                );
+                b.set_unsigned(WireObjectRef::Id(22), PROP_PAINT_BLEND_MODE, 22); // Multiply
+                add_box(
+                    &mut b,
+                    30,
+                    WireObjectRef::Loaded(0),
+                    Some(WireObjectRef::Id(20)),
+                    20.0,
+                    40.0,
+                    44.0,
+                    44.0,
+                    Some(0x38FF_FFFF),
+                    Some(4.0),
+                );
+                b.finish()
+            };
+            let (r_a, f_a, ab_a, p_a) =
+                make_player(CANVAS_W as f32, CANVAS_H as f32, CANVAS_W, CANVAS_H);
+            apply_nxcb_batch(p_a, build_multiply_case(false));
+            let (px_a, stride_a) =
+                render_rect_layout_scale_readback(r_a, p_a, CANVAS_W, CANVAS_H, 1.0);
+            let (r_b, f_b, ab_b, p_b) =
+                make_player(CANVAS_W as f32, CANVAS_H as f32, CANVAS_W, CANVAS_H);
+            apply_nxcb_batch(p_b, build_multiply_case(true));
+            let (px_b, stride_b) =
+                render_rect_layout_scale_readback(r_b, p_b, CANVAS_W, CANVAS_H, 1.0);
+            let (diff, dx, dy) = max_pixel_diff(&px_a, stride_a, &px_b, stride_b);
+            assert!(
+                diff <= 2,
+                "root Multiply blend mode must preserve SceneTex transparent isolation: max_diff={diff} at ({dx},{dy})"
+            );
+            let mul_px = {
+                let o = 70 * stride_a + 200 * 4;
+                [px_a[o], px_a[o + 1], px_a[o + 2], px_a[o + 3]]
+            };
+            assert!(
+                mul_px[0] > 250 && mul_px[1] > 250 && mul_px[2] > 250,
+                "white Multiply box over transparent root must stay white (not multiply with black clear): BGRA={mul_px:?}"
+            );
+            free_player(r_a, f_a, ab_a, p_a);
+            free_player(r_b, f_b, ab_b, p_b);
+        }
+
+        // (h) Planned ShaderEffect failing at runtime (registered WGSL-only RSTB with no MSL
+        //     variant) wraps a split green/magenta box + glass button centered on the seam:
+        //     direct backdrop-filter MUST still blur the fallback unshaded capture!
+        {
+            use nux_render_api::shader_asset::{
+                NUX_INTERFACE_SECTION, RSTB_MAGIC, RSTB_VERSION, WGSL_BINDING_MAP_TARGET,
+                WGSL_SOURCE_TARGET,
+            };
+            use nux_render_api::{Material3dFlags, ShaderInterface, ShaderReadFlags, encode_shader_interface};
+
+            let iface = ShaderInterface {
+                hook_kind: nux_render_api::ShaderHookKind::LayerEffect,
+                geometry: nux_render_api::ShaderGeometryKind::Quad,
+                reads: ShaderReadFlags {
+                    uses_layer: true,
+                    ..ShaderReadFlags::default()
+                },
+                ubo_size: 0,
+                fields: Vec::new(),
+                textures: Vec::new(),
+                passes: Vec::new(),
+                material_flags: Material3dFlags::default(),
+            };
+            let nxif = encode_shader_interface(&iface).expect("encode NXIF");
+            let wgsl_src = b"@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } @fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+            let mut wgsl_blob = vec![2u8];
+            for (stage, name) in [(0u8, b"vs_main" as &[u8]), (1u8, b"fs_main" as &[u8])] {
+                wgsl_blob.push(stage);
+                wgsl_blob.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                wgsl_blob.extend_from_slice(name);
+                wgsl_blob.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                wgsl_blob.extend_from_slice(name);
+            }
+            wgsl_blob.extend_from_slice(&(wgsl_src.len() as u32).to_le_bytes());
+            wgsl_blob.extend_from_slice(wgsl_src);
+            let bmap: Vec<u8> = vec![3, 2, 18, 0, 0, 0, 0, 0, 9, 0, 0, 0];
+            let variants: &[(u8, &[u8])] = &[
+                (WGSL_SOURCE_TARGET, &wgsl_blob),
+                (WGSL_BINDING_MAP_TARGET, &bmap),
+            ];
+            let sections: &[(u8, &[u8])] = &[(NUX_INTERFACE_SECTION, &nxif)];
+            let mut wgsl_only_rstb = vec![0x00u8];
+            wgsl_only_rstb.extend_from_slice(&RSTB_MAGIC.to_le_bytes());
+            wgsl_only_rstb.extend_from_slice(&RSTB_VERSION.to_le_bytes());
+            wgsl_only_rstb.push(variants.len() as u8);
+            wgsl_only_rstb.push(sections.len() as u8);
+            let mut offset = 0u32;
+            for &(target, blob) in variants {
+                wgsl_only_rstb.push(target);
+                wgsl_only_rstb.extend_from_slice(&offset.to_le_bytes());
+                wgsl_only_rstb.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+                offset = offset.wrapping_add(blob.len() as u32);
+            }
+            for &(tag, payload) in sections {
+                wgsl_only_rstb.push(tag);
+                wgsl_only_rstb.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+                wgsl_only_rstb.extend_from_slice(payload);
+            }
+            for &(_, blob) in variants {
+                wgsl_only_rstb.extend_from_slice(blob);
+            }
+
+            let (r, f, ab, p) = make_player(CANVAS_W as f32, CANVAS_H as f32, CANVAS_W, CANVAS_H);
+            let bad_name = "shaders/wgsl_only_fail.wgsl";
+            let bad_view = NuxStringView {
+                data: bad_name.as_ptr().cast(),
+                len: bad_name.len(),
+            };
+            assert_eq!(
+                unsafe {
+                    nux_file_register_shader_with_trusted_native_shaders(
+                        f,
+                        bad_view,
+                        wgsl_only_rstb.as_ptr(),
+                        wgsl_only_rstb.len(),
+                    )
+                },
+                NuxStatus::Ok
+            );
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            // ShaderEffect container holding a green left half + magenta right half.
+            add_box(
+                &mut b,
+                10,
+                WireObjectRef::Loaded(0),
+                None,
+                0.0,
+                0.0,
+                CANVAS_W as f32,
+                CANVAS_H as f32,
+                None,
+                None,
+            );
+            b.create(15, TYPE_SHADER_EFFECT, Some(WireObjectRef::Id(10)), None)
+                .set_asset(
+                    WireObjectRef::Id(15),
+                    PROP_SHADER_EFFECT_ASSET_ID,
+                    bad_name,
+                );
+            add_box(
+                &mut b,
+                16,
+                WireObjectRef::Id(10),
+                None,
+                0.0,
+                0.0,
+                128.0,
+                CANVAS_H as f32,
+                Some(0xFF00_FF00),
+                None,
+            );
+            add_box(
+                &mut b,
+                22,
+                WireObjectRef::Id(10),
+                Some(WireObjectRef::Id(16)),
+                128.0,
+                0.0,
+                128.0,
+                CANVAS_H as f32,
+                Some(0xFFFF_00FF),
+                None,
+            );
+            // Glass button straddling the x=128 green|magenta seam with blur(8px) and zero fill.
+            add_box(
+                &mut b,
+                30,
+                WireObjectRef::Loaded(0),
+                Some(WireObjectRef::Id(10)),
+                106.0,
+                74.0,
+                44.0,
+                44.0,
+                None,
+                Some(8.0),
+            );
+            apply_nxcb_batch(p, b.finish());
+            let (px, stride) = render_rect_layout_scale_readback(r, p, CANVAS_W, CANVAS_H, 1.0);
+            // At (126, 96) — 2px left of the green/magenta seam inside the blur(8px) glass button —
+            // blur MUST mix magenta's R/B channels into green (R > 60 && G > 100 && B > 60),
+            // whereas unblurred fallback would be pure green [0, 255, 0, 255]!
+            let seam_left = {
+                let o = 96 * stride + 126 * 4;
+                [px[o], px[o + 1], px[o + 2], px[o + 3]] // BGRA
+            };
+            assert!(
+                seam_left[2] > 60 && seam_left[1] > 100 && seam_left[0] > 60,
+                "failed ShaderEffect fallback must still blur unshaded capture across green/magenta seam: BGRA={seam_left:?}"
+            );
+            free_player(r, f, ab, p);
+        }
+
+        // (i) Odd-width CONTAIN_CENTER (256px artboard centered in 257px Metal surface => 0.5px
+        //     horizontal offset): must retain SceneTex so pixel output matches forced-SceneTex!
+        {
+            const ODD_W: u32 = 257;
+            let render_contain_odd = |renderer_handle: *mut NuxRenderer,
+                                      player_handle: *mut NuxPlayer|
+             -> (Vec<u8>, usize) {
+                let surface = readable_layer(renderer_handle, ODD_W, CANVAS_H);
+                let drawable = surface.nextDrawable().expect("drawable");
+                let device = surface.device().expect("device");
+                let stride = ((ODD_W as usize * 4) + 255) & !255;
+                let length = stride * CANVAS_H as usize;
+                let buffer = device
+                    .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)
+                    .expect("shared buffer");
+                let mut req = operation(
+                    NUX_METAL_DRAWABLE_STATE_AVAILABLE,
+                    Retained::as_ptr(&drawable).cast_mut().cast(),
+                );
+                req.clear_color = 0xFFFF_0000;
+                req.fit = NUX_RENDERER_FIT_CONTAIN_CENTER;
+                req.readback_buffer = Retained::as_ptr(&buffer).cast_mut().cast();
+                req.readback_bytes_per_row = stride;
+                let outcome =
+                    unsafe { render(renderer_handle, player_handle, req, NuxStatus::Ok) };
+                assert_eq!(outcome.disposition, NUX_RENDERER_DISPOSITION_PRESENTED);
+                let pixels = unsafe {
+                    std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u8>(), length)
+                }
+                .to_vec();
+                (pixels, stride)
+            };
+            let build_odd_case = |force_scenetex: bool| -> Vec<u8> {
+                let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+                let mut prev = None;
+                if force_scenetex {
+                    add_box(
+                        &mut b,
+                        5,
+                        WireObjectRef::Loaded(0),
+                        None,
+                        0.0,
+                        0.0,
+                        CANVAS_W as f32,
+                        CANVAS_H as f32,
+                        Some(0x0000_0000),
+                        None,
+                    );
+                    prev = Some(WireObjectRef::Id(5));
+                }
+                add_box(
+                    &mut b,
+                    10,
+                    WireObjectRef::Loaded(0),
+                    prev,
+                    0.0,
+                    0.0,
+                    CANVAS_W as f32,
+                    CANVAS_H as f32,
+                    None,
+                    None,
+                );
+                b.create(15, TYPE_SHADER_DRAWABLE, Some(WireObjectRef::Id(10)), None)
+                    .set_asset(
+                        WireObjectRef::Id(15),
+                        PROP_SHADER_DRAWABLE_ASSET_ID,
+                        "shaders/grad.wgsl",
+                    );
+                add_box(
+                    &mut b,
+                    30,
+                    WireObjectRef::Loaded(0),
+                    Some(WireObjectRef::Id(10)),
+                    0.0,
+                    40.0,
+                    44.0,
+                    44.0,
+                    Some(0xFF00_FF00),
+                    Some(4.0),
+                );
+                b.finish()
+            };
+            let (r_a, f_a, ab_a, p_a) = make_player(CANVAS_W as f32, CANVAS_H as f32, ODD_W, CANVAS_H);
+            apply_nxcb_batch(p_a, build_odd_case(false));
+            let (px_a, stride_a) = render_contain_odd(r_a, p_a);
+            let (r_b, f_b, ab_b, p_b) = make_player(CANVAS_W as f32, CANVAS_H as f32, ODD_W, CANVAS_H);
+            apply_nxcb_batch(p_b, build_odd_case(true));
+            let (px_b, stride_b) = render_contain_odd(r_b, p_b);
+            let mut max_d = 0u8;
+            for y in 0..CANVAS_H as usize {
+                for x in 0..ODD_W as usize {
+                    let ao = y * stride_a + x * 4;
+                    let bo = y * stride_b + x * 4;
+                    for c in 0..4 {
+                        max_d = max_d.max(px_a[ao + c].abs_diff(px_b[bo + c]));
+                    }
+                }
+            }
+            assert!(
+                max_d <= 1,
+                "half-pixel CONTAIN_CENTER must retain SceneTex with exact edge parity: max_diff={max_d}"
+            );
+            free_player(r_a, f_a, ab_a, p_a);
+            free_player(r_b, f_b, ab_b, p_b);
+        }
+    });
+}

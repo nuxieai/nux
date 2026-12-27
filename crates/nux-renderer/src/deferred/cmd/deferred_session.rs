@@ -395,6 +395,10 @@ impl SessionRouting {
         self.content_canvases.insert(id, canvas);
         id
     }
+    pub fn is_recording_canvas_content(&self) -> bool {
+        !self.canvas_stack.is_empty()
+            || (self.active_routed && !is_screen_target(self.active_target))
+    }
     pub fn begin_canvas_content(&mut self, canvas: RenderCanvasHandle, clear_color: u32) -> u32 {
         let id = self.register_canvas(canvas);
         assert!(
@@ -1209,6 +1213,9 @@ impl Renderer for ScopedRenderer {
     fn current_modulated_opacity(&self) -> Option<f32> {
         self.0.borrow().current_modulated_opacity()
     }
+    fn has_active_clip(&self) -> Option<bool> {
+        self.0.borrow().has_active_clip()
+    }
 }
 impl DeferredCanvasHost for DeferredSession {
     fn supports_layer_mask(&self) -> bool {
@@ -1313,6 +1320,9 @@ impl DeferredCanvasHost for DeferredSession {
     }
     fn supports_interleaved_ore(&self) -> bool {
         true
+    }
+    fn is_recording_canvas_content(&self) -> Option<bool> {
+        Some(self.routing.borrow().is_recording_canvas_content())
     }
     fn resume_canvas_content(&mut self, canvas: RenderCanvasHandle) -> Option<Box<dyn Renderer>> {
         let id = self.routing.borrow_mut().resume_canvas_content(canvas);

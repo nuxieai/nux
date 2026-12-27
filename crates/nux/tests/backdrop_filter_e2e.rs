@@ -80,6 +80,9 @@ impl DeferredCanvasHost for SessionHost {
     fn supports_interleaved_ore(&self) -> bool {
         self.session.supports_interleaved_ore()
     }
+    fn is_recording_canvas_content(&self) -> Option<bool> {
+        self.session.is_recording_canvas_content()
+    }
     fn resume_canvas_content(&mut self, canvas: RenderCanvasHandle) -> Option<Box<dyn Renderer>> {
         self.session.resume_canvas_content(canvas)
     }
@@ -800,6 +803,9 @@ fn cross_player_external_backdrop_root_blurs_lower_layer_and_handles_reduce_tran
         fn supports_interleaved_ore(&self) -> bool {
             self.inner.supports_interleaved_ore()
         }
+        fn is_recording_canvas_content(&self) -> Option<bool> {
+            self.inner.is_recording_canvas_content()
+        }
         fn resume_canvas_content(&mut self, canvas: RenderCanvasHandle) -> Option<Box<dyn Renderer>> {
             let n = self.resumes.get() + 1;
             self.resumes.set(n);
@@ -1193,4 +1199,1348 @@ fn independent_shaders_inside_offscreen_captures_hoist_without_splitting_canvas(
         preserve_w, 2,
         "only post-lens and post-backdrop SceneTex resumptions should preserve contents"
     );
+}
+
+#[test]
+fn direct_ore_backdrop_elides_scene_tex_and_coalesces_across_empty_layout_wrappers() {
+    use nux_engine::scene::PROP_ROTATION;
+    use nux_engine::shader::{
+        PROP_SHADER_DRAWABLE_ASSET_ID, PROP_SHADER_EFFECT_ASSET_ID, PROP_SHADER_EFFECT_ENABLED,
+        TYPE_SHADER_DRAWABLE, TYPE_SHADER_EFFECT,
+    };
+    use nux_render_api::shader_asset::{
+        NUX_INTERFACE_SECTION, RSTB_MAGIC, RSTB_VERSION, WGSL_BINDING_MAP_TARGET,
+        WGSL_SOURCE_TARGET,
+    };
+    use nux_render_api::{
+        Material3dFlags, ShaderGeometryKind, ShaderHookKind, ShaderInterface, ShaderReadFlags,
+        encode_shader_interface,
+    };
+
+    const OVERFLOW_X: u16 = 61003;
+    const OVERFLOW_Y: u16 = 61004;
+    const Z_INDEX_KIND: u16 = 61099;
+    const Z_INDEX: u16 = 61100;
+
+    let make_rstb = |hook_kind: ShaderHookKind, uses_layer: bool| -> Vec<u8> {
+        let iface = ShaderInterface {
+            hook_kind,
+            geometry: ShaderGeometryKind::Quad,
+            reads: ShaderReadFlags {
+                uses_layer,
+                ..ShaderReadFlags::default()
+            },
+            ubo_size: 0,
+            fields: Vec::new(),
+            textures: Vec::new(),
+            passes: Vec::new(),
+            material_flags: Material3dFlags::default(),
+        };
+        let nxif = encode_shader_interface(&iface).expect("encode NXIF");
+        let wgsl_src = b"@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } @fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+        let mut wgsl_blob = vec![2u8];
+        for (stage, name) in [(0u8, b"vs_main" as &[u8]), (1u8, b"fs_main" as &[u8])] {
+            wgsl_blob.push(stage);
+            wgsl_blob.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            wgsl_blob.extend_from_slice(name);
+            wgsl_blob.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            wgsl_blob.extend_from_slice(name);
+        }
+        wgsl_blob.extend_from_slice(&(wgsl_src.len() as u32).to_le_bytes());
+        wgsl_blob.extend_from_slice(wgsl_src);
+        let bmap: Vec<u8> = vec![3, 2, 18, 0, 0, 0, 0, 0, 9, 0, 0, 0];
+
+        let variants: &[(u8, &[u8])] = &[
+            (WGSL_SOURCE_TARGET, &wgsl_blob),
+            (WGSL_BINDING_MAP_TARGET, &bmap),
+        ];
+        let sections: &[(u8, &[u8])] = &[(NUX_INTERFACE_SECTION, &nxif)];
+        let mut out = vec![0x00u8];
+        out.extend_from_slice(&RSTB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&RSTB_VERSION.to_le_bytes());
+        out.push(variants.len() as u8);
+        out.push(sections.len() as u8);
+        let mut offset = 0u32;
+        for &(target, blob) in variants {
+            out.push(target);
+            out.extend_from_slice(&offset.to_le_bytes());
+            out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+            offset = offset.wrapping_add(blob.len() as u32);
+        }
+        for &(tag, payload) in sections {
+            out.push(tag);
+            out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+        for &(_, blob) in variants {
+            out.extend_from_slice(blob);
+        }
+        out
+    };
+
+    let surface_rstb = make_rstb(ShaderHookKind::Surface, false);
+    let effect_rstb = make_rstb(ShaderHookKind::LayerEffect, true);
+
+    let add_z_wrapper = |b: &mut NxcbBuilder, id: u64, parent: ObjectRef, after: Option<ObjectRef>| {
+        add_box(b, id, parent, after, 0.0, 0.0, 440.0, 956.0, None, None);
+        b.set_unsigned(ObjectRef::Id(id + 1), Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(id + 1), Z_INDEX, 1.0);
+    };
+
+    // 1. Positive case: Fullscreen <shader> + two 44x44 blur(8px) corner buttons in separate
+    //    empty stacking-context layout wrappers -> ZERO SceneTex allocation, ZERO splits!
+    {
+        let mut scene = Scene::with_size(440.0, 956.0);
+        scene
+            .register_shader_asset(1, "shaders/sky.wgsl", surface_rstb.clone())
+            .expect("register sky");
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 440.0, 956.0, None, None);
+        b.create(15, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+        add_z_wrapper(&mut b, 20, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)));
+        add_box(&mut b, 30, ObjectRef::Id(20), None, 16.0, 16.0, 44.0, 44.0, Some(0x661A_2713), Some(8.0));
+        // Empty spacer box between the two button wrappers.
+        add_z_wrapper(&mut b, 40, ObjectRef::Loaded(0), Some(ObjectRef::Id(20)));
+        add_z_wrapper(&mut b, 50, ObjectRef::Loaded(0), Some(ObjectRef::Id(40)));
+        add_box(&mut b, 60, ObjectRef::Id(50), None, 380.0, 16.0, 44.0, 44.0, Some(0x661A_2713), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+
+        let (mut session, mut factory, allocs) = make_session_factory(ShaderTarget::wgsl);
+        let screen = session.screen_renderer(0);
+        let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+        assert_eq!(allocs.get(), 0, "fullscreen <shader> backdrop must allocate ZERO SceneTex canvases");
+        assert_eq!(stats.draw.backdrop_splits, 0, "direct ORE sampling must perform 0 mid-canvas splits");
+        assert_eq!(stats.draw.backdrop_filters_applied, 2);
+        let frame = take_frame(&mut session);
+        assert!(
+            !frame.segments.iter().any(|s| s.target == SegmentTarget::Canvas),
+            "elided SceneTex frame must emit ZERO offscreen Rive canvas segments"
+        );
+    }
+
+    // 2. Positive case: Fullscreen <shader-effect> (`lens.wgsl`) wrapping <shader> + two 44x44
+    //    blur(8px) corner buttons with NO painted background behind lens -> ZERO SceneTex!
+    {
+        let mut scene = Scene::with_size(440.0, 956.0);
+        scene
+            .register_shader_asset(1, "shaders/sky.wgsl", surface_rstb.clone())
+            .expect("register sky");
+        scene
+            .register_shader_asset(2, "shaders/lens.wgsl", effect_rstb.clone())
+            .expect("register lens");
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 440.0, 956.0, None, None);
+        b.create(15, TYPE_SHADER_EFFECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_SHADER_EFFECT_ASSET_ID, 2)
+            .set_bool(ObjectRef::Id(15), PROP_SHADER_EFFECT_ENABLED, true);
+        add_box(&mut b, 16, ObjectRef::Id(10), None, 0.0, 0.0, 440.0, 956.0, None, None);
+        b.create(19, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(16)), None)
+            .set_unsigned(ObjectRef::Id(19), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+        add_z_wrapper(&mut b, 20, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)));
+        add_box(&mut b, 30, ObjectRef::Id(20), None, 16.0, 16.0, 44.0, 44.0, Some(0x661A_2713), Some(8.0));
+        add_z_wrapper(&mut b, 40, ObjectRef::Loaded(0), Some(ObjectRef::Id(20)));
+        add_box(&mut b, 50, ObjectRef::Id(40), None, 380.0, 16.0, 44.0, 44.0, Some(0x661A_2713), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+
+        let (mut session, mut factory, allocs) = make_session_factory(ShaderTarget::wgsl);
+        let screen = session.screen_renderer(0);
+        let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+        assert_eq!(
+            allocs.get(),
+            1,
+            "only lens ShaderEffect capture canvas allocated (ZERO SceneTex)"
+        );
+        assert_eq!(stats.draw.backdrop_splits, 0);
+        assert_eq!(stats.draw.backdrop_filters_applied, 2);
+        let frame = take_frame(&mut session);
+        assert_eq!(
+            frame
+                .segments
+                .iter()
+                .filter(|s| s.target == SegmentTarget::Canvas)
+                .count(),
+            1,
+            "only lens capture canvas segment expected (zero SceneTex segments)"
+        );
+        assert!(
+            !frame.segments.iter().any(|s| s.preserve_contents),
+            "zero preserve_contents splits expected when SceneTex is elided"
+        );
+    }
+
+    // 3. Coalescing under SceneTex through empty non-painting layout wrappers + spacer:
+    //    colored background forces SceneTex, yet two wrapped corner buttons MUST coalesce into 1 split!
+    {
+        let mut scene = Scene::with_size(440.0, 956.0);
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 440.0, 956.0, Some(0xFF20_3040), None);
+        add_z_wrapper(&mut b, 20, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)));
+        add_box(&mut b, 30, ObjectRef::Id(20), None, 16.0, 16.0, 44.0, 44.0, Some(0x66FF_FFFF), Some(8.0));
+        // Empty non-painting wrapper + empty spacer between wrapped buttons.
+        add_z_wrapper(&mut b, 40, ObjectRef::Loaded(0), Some(ObjectRef::Id(20)));
+        add_box(&mut b, 45, ObjectRef::Id(40), None, 100.0, 100.0, 20.0, 20.0, None, None);
+        add_z_wrapper(&mut b, 50, ObjectRef::Loaded(0), Some(ObjectRef::Id(40)));
+        add_box(&mut b, 60, ObjectRef::Id(50), None, 380.0, 16.0, 44.0, 44.0, Some(0x66FF_FFFF), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+
+        let (session, mut factory, allocs) = make_session_factory(ShaderTarget::wgsl);
+        let screen = session.screen_renderer(0);
+        let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+        assert_eq!(allocs.get(), 1, "SceneTex allocated for non-ORE colored background");
+        assert_eq!(
+            stats.draw.backdrop_splits, 1,
+            "sibling glass buttons wrapped in empty layout containers must coalesce into 1 split"
+        );
+        assert_eq!(stats.draw.backdrop_filters_applied, 2);
+        drop(session);
+    }
+
+    // 4. Intervening PAINTED box between wrapped buttons under SceneTex MUST NOT coalesce!
+    {
+        let mut scene = Scene::with_size(440.0, 956.0);
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 440.0, 956.0, Some(0xFF20_3040), None);
+        add_z_wrapper(&mut b, 20, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)));
+        add_box(&mut b, 30, ObjectRef::Id(20), None, 16.0, 16.0, 44.0, 44.0, Some(0x66FF_FFFF), Some(8.0));
+        // Painted wrapper between button 1 and button 2 blocks coalescing.
+        add_z_wrapper(&mut b, 40, ObjectRef::Loaded(0), Some(ObjectRef::Id(20)));
+        add_box(&mut b, 45, ObjectRef::Id(40), None, 370.0, 10.0, 20.0, 20.0, Some(0xFFFF_0000), None);
+        add_z_wrapper(&mut b, 50, ObjectRef::Loaded(0), Some(ObjectRef::Id(40)));
+        add_box(&mut b, 60, ObjectRef::Id(50), None, 380.0, 16.0, 44.0, 44.0, Some(0x66FF_FFFF), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+
+        let (session, mut factory, _) = make_session_factory(ShaderTarget::wgsl);
+        let screen = session.screen_renderer(0);
+        let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+        assert_eq!(
+            stats.draw.backdrop_splits, 2,
+            "painted sibling between wrapped glass buttons must prevent coalescing"
+        );
+        assert_eq!(stats.draw.backdrop_filters_applied, 2);
+        drop(session);
+    }
+
+    // 5. Negative fallback cases: ALL must fall back safely to SceneTex!
+    // (a) Non-opaque <shader> over a colored background behind it
+    {
+        let mut scene = Scene::with_size(400.0, 400.0);
+        scene
+            .register_shader_asset(1, "shaders/s.wgsl", surface_rstb.clone())
+            .unwrap();
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 400.0, 400.0, Some(0xFFFF_0000), None);
+        add_box(&mut b, 20, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)), 0.0, 0.0, 400.0, 400.0, None, None);
+        b.create(25, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(25), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+        add_box(&mut b, 30, ObjectRef::Loaded(0), Some(ObjectRef::Id(20)), 100.0, 100.0, 44.0, 44.0, Some(0x66FF_FFFF), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+        let (session, mut factory, allocs) = make_session_factory(ShaderTarget::wgsl);
+        let screen = session.screen_renderer(0);
+        let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+        assert_eq!(allocs.get(), 1, "non-opaque shader over colored bg must fall back to SceneTex");
+        assert_eq!(stats.draw.backdrop_splits, 1);
+        assert_eq!(stats.draw.backdrop_filters_applied, 1);
+        drop(session);
+    }
+
+    // (b) Painted badge overlapping expanded blur ROI between shader and button
+    {
+        let mut scene = Scene::with_size(400.0, 400.0);
+        scene
+            .register_shader_asset(1, "shaders/s.wgsl", surface_rstb.clone())
+            .unwrap();
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 400.0, 400.0, None, None);
+        b.create(15, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+        // Badge sits 4pt away from button (inside blur(8px) 12pt halo!).
+        add_box(&mut b, 20, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)), 86.0, 100.0, 10.0, 44.0, Some(0x80FF_0000), None);
+        add_box(&mut b, 30, ObjectRef::Loaded(0), Some(ObjectRef::Id(20)), 100.0, 100.0, 44.0, 44.0, Some(0x66FF_FFFF), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+        let (session, mut factory, allocs) = make_session_factory(ShaderTarget::wgsl);
+        let screen = session.screen_renderer(0);
+        let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+        assert_eq!(allocs.get(), 1, "badge overlapping blur halo must fall back to SceneTex");
+        assert_eq!(stats.draw.backdrop_splits, 1);
+        drop(session);
+    }
+
+    // (c) Clipped shader container smaller than expanded blur ROI
+    {
+        let mut scene = Scene::with_size(400.0, 400.0);
+        scene
+            .register_shader_asset(1, "shaders/s.wgsl", surface_rstb.clone())
+            .unwrap();
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 120.0, 400.0, None, None);
+        b.set_unsigned(ObjectRef::Id(11), OVERFLOW_X, 2)
+            .set_unsigned(ObjectRef::Id(11), OVERFLOW_Y, 2);
+        add_box(&mut b, 16, ObjectRef::Id(10), None, 0.0, 0.0, 400.0, 400.0, None, None);
+        b.create(19, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(16)), None)
+            .set_unsigned(ObjectRef::Id(19), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+        add_box(&mut b, 30, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)), 80.0, 100.0, 44.0, 44.0, Some(0x66FF_FFFF), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+        let (session, mut factory, allocs) = make_session_factory(ShaderTarget::wgsl);
+        let screen = session.screen_renderer(0);
+        let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+        assert_eq!(allocs.get(), 1, "clipped ORE producer smaller than blur ROI must fall back to SceneTex");
+        assert_eq!(stats.draw.backdrop_splits, 1);
+        drop(session);
+    }
+
+    // (d) Rotated ORE producer
+    {
+        let mut scene = Scene::with_size(400.0, 400.0);
+        scene
+            .register_shader_asset(1, "shaders/s.wgsl", surface_rstb.clone())
+            .unwrap();
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 400.0, 400.0, None, None);
+        b.set_number(ObjectRef::Id(10), PROP_ROTATION, 0.25);
+        b.create(15, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+        add_box(&mut b, 30, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)), 150.0, 150.0, 44.0, 44.0, Some(0x66FF_FFFF), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+        let (session, mut factory, allocs) = make_session_factory(ShaderTarget::wgsl);
+        let screen = session.screen_renderer(0);
+        let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+        assert_eq!(allocs.get(), 1, "rotated ORE producer must fall back to SceneTex");
+        assert_eq!(stats.draw.backdrop_splits, 1);
+        drop(session);
+    }
+
+    // (e) Earlier backdrop-filter button overlapping later button's expanded blur halo (gap=8 < halo=12)
+    {
+        let mut scene = Scene::with_size(400.0, 400.0);
+        scene
+            .register_shader_asset(1, "shaders/s.wgsl", surface_rstb.clone())
+            .unwrap();
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 400.0, 400.0, None, None);
+        b.create(15, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+        add_box(&mut b, 20, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)), 100.0, 100.0, 44.0, 44.0, Some(0x66FF_FFFF), Some(8.0));
+        add_box(&mut b, 30, ObjectRef::Loaded(0), Some(ObjectRef::Id(20)), 152.0, 100.0, 44.0, 44.0, Some(0x66FF_FFFF), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+        let (session, mut factory, allocs) = make_session_factory(ShaderTarget::wgsl);
+        let screen = session.screen_renderer(0);
+        let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+        assert_eq!(
+            allocs.get(),
+            1,
+            "earlier backdrop-filter overlapping second button's blur halo must fall back to SceneTex"
+        );
+        assert_eq!(stats.draw.backdrop_splits, 2);
+        assert_eq!(stats.draw.backdrop_filters_applied, 2);
+        drop(session);
+    }
+
+    // (f) Subtle scale drift (1.00095 on 256px shader) MUST fall back to SceneTex (no subpixel drift!)
+    {
+        use nux_engine::scene::PROP_SCALE_X;
+        let mut scene = Scene::with_size(256.0, 192.0);
+        scene
+            .register_shader_asset(1, "shaders/s.wgsl", surface_rstb.clone())
+            .unwrap();
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 256.0, 192.0, None, None);
+        b.set_number(ObjectRef::Id(10), PROP_SCALE_X, 1.00095);
+        b.create(15, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+        add_box(&mut b, 30, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)), 200.0, 60.0, 44.0, 44.0, Some(0x38FF_FFFF), Some(0.5));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+        let (session, mut factory, allocs) = make_session_factory(ShaderTarget::wgsl);
+        let screen = session.screen_renderer(0);
+        let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+        assert_eq!(
+            allocs.get(),
+            1,
+            "subtle producer scale drift (1.00095) must fall back to SceneTex"
+        );
+        assert_eq!(stats.draw.backdrop_splits, 1);
+        drop(session);
+    }
+
+    // (g) Root-level non-SrcOver blend mode (`Multiply`) outside partial shader MUST fall back to SceneTex
+    {
+        use nux_engine::shape::PROP_PAINT_BLEND_MODE;
+        let mut scene = Scene::with_size(256.0, 192.0);
+        scene
+            .register_shader_asset(1, "shaders/s.wgsl", surface_rstb.clone())
+            .unwrap();
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 160.0, 192.0, None, None);
+        b.create(15, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+        // Non-overlapping Multiply box outside the shader region.
+        add_box(&mut b, 20, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)), 180.0, 20.0, 60.0, 60.0, Some(0xFFFF_FFFF), None);
+        b.set_unsigned(ObjectRef::Id(22), PROP_PAINT_BLEND_MODE, 22); // BlendMode::Multiply
+        add_box(&mut b, 30, ObjectRef::Loaded(0), Some(ObjectRef::Id(20)), 20.0, 20.0, 44.0, 44.0, Some(0x38FF_FFFF), Some(4.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+        let (session, mut factory, allocs) = make_session_factory(ShaderTarget::wgsl);
+        let screen = session.screen_renderer(0);
+        let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+        assert_eq!(
+            allocs.get(),
+            1,
+            "root non-SrcOver blend mode must fall back to SceneTex for transparent isolation"
+        );
+        assert_eq!(stats.draw.backdrop_splits, 1);
+        drop(session);
+    }
+
+    // (h) Planned ShaderEffect that fails at runtime (WGSL-only RSTB on MSL target) still
+    //     records its fallback unshaded capture canvas so direct backdrop-filter blurs it!
+    {
+        let mut scene = Scene::with_size(256.0, 192.0);
+        scene
+            .register_shader_asset(2, "shaders/lens.wgsl", effect_rstb.clone())
+            .unwrap();
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 256.0, 192.0, Some(0xFF00_CC44), None);
+        b.create(15, TYPE_SHADER_EFFECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_SHADER_EFFECT_ASSET_ID, 2)
+            .set_bool(ObjectRef::Id(15), PROP_SHADER_EFFECT_ENABLED, true);
+        add_box(&mut b, 30, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)), 80.0, 60.0, 44.0, 44.0, Some(0x38FF_FFFF), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+        // MSL target cannot execute WGSL-only shader -> draw_shader_returning_output returns None,
+        // falling back to unshaded capture composite + recording capture.canvas for backdrop blur.
+        let (session, mut factory, allocs) = make_session_factory(ShaderTarget::msl);
+        let screen = session.screen_renderer(0);
+        let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+        assert_eq!(allocs.get(), 1, "only ShaderEffect capture allocated (ZERO SceneTex)");
+        assert_eq!(stats.draw.shader_effects_applied, 0, "shader execution failed as intended");
+        assert_eq!(
+            stats.draw.backdrop_filters_applied, 1,
+            "backdrop-filter must still blur fallback unshaded capture when planned ShaderEffect fails"
+        );
+        drop(session);
+    }
+
+    // (i) Right-aligned overflowing Text whose glyphs extend left (negative start_x) into the
+    //     glass button's blur ROI MUST fall back to SceneTex!
+    {
+        use nux_engine::scene::TYPE_NODE;
+        use nux_engine::text::{
+            PROP_TEXT_ALIGN, PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT, PROP_TEXT_SIZING,
+            PROP_TEXT_STYLE_FONT_ASSET_ID, PROP_TEXT_STYLE_FONT_SIZE, PROP_TEXT_WIDTH,
+            PROP_TEXT_WRAP, TYPE_TEXT, TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+        };
+        let font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
+            "../../../fixtures/fonts/roboto-input.ttf"
+        ))
+        .expect("decode roboto font");
+
+        let mut scene = Scene::with_size(400.0, 200.0);
+        scene.register_font(101, font);
+        scene
+            .register_shader_asset(1, "shaders/s.wgsl", surface_rstb)
+            .unwrap();
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 400.0, 200.0, None, None);
+        b.create(15, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+        // Narrow 10pt-wide right-aligned nowrap Text anchored at x = 180 (declared box [180..190],
+        // well right of glass button [80..124] + 12pt halo = 136), whose long nowrap glyphs
+        // start at negative local x (start_x = 10 - line_width) and overflow far left past 136!
+        add_box(&mut b, 20, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)), 180.0, 60.0, 10.0, 40.0, None, None);
+        b.create(24, TYPE_NODE, Some(ObjectRef::Id(20)), None)
+            .create(25, TYPE_TEXT, Some(ObjectRef::Id(24)), None)
+            .set_unsigned(ObjectRef::Id(25), PROP_TEXT_ALIGN, 1) // Right
+            .set_unsigned(ObjectRef::Id(25), PROP_TEXT_WRAP, 1) // NoWrap
+            .set_unsigned(ObjectRef::Id(25), PROP_TEXT_SIZING, 2) // Fixed narrow width
+            .set_number(ObjectRef::Id(25), PROP_TEXT_WIDTH, 10.0)
+            .create(26, TYPE_TEXT_STYLE, Some(ObjectRef::Id(25)), None)
+            .set_number(ObjectRef::Id(26), PROP_TEXT_STYLE_FONT_SIZE, 24.0)
+            .set_unsigned(ObjectRef::Id(26), PROP_TEXT_STYLE_FONT_ASSET_ID, 101)
+            .create(27, TYPE_FILL, Some(ObjectRef::Id(26)), None)
+            .create(28, TYPE_SOLID_COLOR, Some(ObjectRef::Id(27)), None)
+            .set_color(ObjectRef::Id(28), PROP_SOLID_COLOR_VALUE, 0xFFFF_0000)
+            .create(29, TYPE_TEXT_RUN, Some(ObjectRef::Id(25)), None)
+            .set_id(ObjectRef::Id(29), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(26))
+            .set_text(ObjectRef::Id(29), PROP_TEXT_RUN_TEXT, "WWWWWWWWWW");
+        add_box(&mut b, 40, ObjectRef::Loaded(0), Some(ObjectRef::Id(20)), 80.0, 60.0, 44.0, 44.0, Some(0x38FF_FFFF), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+        let (session, mut factory, allocs) = make_session_factory(ShaderTarget::wgsl);
+        let screen = session.screen_renderer(0);
+        let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+        assert_eq!(stats.draw.texts_drawn, 1, "overflowing right-aligned text must draw");
+        assert_eq!(
+            allocs.get(),
+            1,
+            "right-aligned overflowing text extending into glass ROI must fall back to SceneTex"
+        );
+        assert_eq!(stats.draw.backdrop_splits, 1);
+        drop(session);
+    }
+
+    // (j) Pressed shrinking glass button (press_scale = 0.5) with an unclipped overflowing child
+    //     extending into the second button's blur ROI MUST NOT coalesce into 1 split!
+    {
+        const PRESSABLE: u16 = 61110;
+        const PRESS_SCALE: u16 = 61113;
+        let mut scene = Scene::with_size(400.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 400.0, 200.0, Some(0xFF20_3040), None);
+        add_z_wrapper(&mut b, 20, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)));
+        // Button 1 at x=[20..60] with press_scale=0.5 (shrinks to [30..50] when pressed),
+        // carrying an unclipped overflowing badge child at local x=[30..65] => world x=[50..85].
+        add_box(&mut b, 30, ObjectRef::Id(20), None, 20.0, 20.0, 40.0, 40.0, Some(0x66FF_FFFF), Some(8.0));
+        b.set_unsigned(ObjectRef::Id(31), PRESSABLE, 1)
+            .set_number(ObjectRef::Id(31), PRESS_SCALE, 0.5);
+        add_box(&mut b, 36, ObjectRef::Id(30), None, 30.0, 0.0, 35.0, 40.0, Some(0xFFFF_0000), None);
+        // Button 2 at x=[90..130] with blur(8px) => halo reaches x=78, overlapping child's [50..85]!
+        add_box(&mut b, 50, ObjectRef::Loaded(0), Some(ObjectRef::Id(20)), 90.0, 20.0, 40.0, 40.0, None, None);
+        b.set_unsigned(ObjectRef::Id(51), Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(51), Z_INDEX, 1.0);
+        add_box(&mut b, 60, ObjectRef::Id(50), None, 0.0, 0.0, 40.0, 40.0, Some(0x66FF_FFFF), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+        let down = scene.pointer_down(40.0, 40.0);
+        assert!(down.pressed_node.is_some());
+        scene.advance(0.2);
+
+        let (session, mut factory, _) = make_session_factory(ShaderTarget::wgsl);
+        let screen = session.screen_renderer(0);
+        let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+        assert_eq!(
+            stats.draw.backdrop_splits, 2,
+            "pressed shrinking glass button with overflowing child into sibling ROI must NOT coalesce"
+        );
+        assert_eq!(stats.draw.backdrop_filters_applied, 2);
+        drop(session);
+    }
+}
+
+#[test]
+fn round2_direct_ore_backdrop_and_batching_regressions() {
+    use nux_engine::scene::TYPE_NODE;
+    use nux_engine::shader::{
+        PROP_SHADER_DRAWABLE_ASSET_ID, PROP_SHADER_EFFECT_ASSET_ID, PROP_SHADER_EFFECT_ENABLED,
+        TYPE_SHADER_DRAWABLE, TYPE_SHADER_EFFECT,
+    };
+    use nux_engine::shape::{
+        PROP_FEATHER_INNER, PROP_FEATHER_OFFSET_X, PROP_FEATHER_STRENGTH, TYPE_FEATHER,
+    };
+    use nux_engine::text::{
+        PROP_TEXT_ALIGN, PROP_TEXT_RUN_STYLE_ID, PROP_TEXT_RUN_TEXT, PROP_TEXT_SIZING,
+        PROP_TEXT_STYLE_FONT_ASSET_ID, PROP_TEXT_STYLE_FONT_SIZE, PROP_TEXT_WIDTH, PROP_TEXT_WRAP,
+        TYPE_TEXT, TYPE_TEXT_RUN, TYPE_TEXT_STYLE,
+    };
+    use nux_render_api::shader_asset::{
+        NUX_INTERFACE_SECTION, RSTB_MAGIC, RSTB_VERSION, WGSL_BINDING_MAP_TARGET,
+        WGSL_SOURCE_TARGET,
+    };
+    use nux_render_api::{
+        Mat2D as RenderMat2D, Material3dFlags, ShaderGeometryKind, ShaderHookKind, ShaderInterface,
+        ShaderReadFlags, encode_shader_interface,
+    };
+
+    const Z_INDEX_KIND: u16 = 61099;
+    const Z_INDEX: u16 = 61100;
+
+    let make_rstb = |hook_kind: ShaderHookKind, uses_layer: bool| -> Vec<u8> {
+        let iface = ShaderInterface {
+            hook_kind,
+            geometry: ShaderGeometryKind::Quad,
+            reads: ShaderReadFlags {
+                uses_layer,
+                ..ShaderReadFlags::default()
+            },
+            ubo_size: 0,
+            fields: Vec::new(),
+            textures: Vec::new(),
+            passes: Vec::new(),
+            material_flags: Material3dFlags::default(),
+        };
+        let nxif = encode_shader_interface(&iface).expect("encode NXIF");
+        let wgsl_src = b"@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } @fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+        let mut wgsl_blob = vec![2u8];
+        for (stage, name) in [(0u8, b"vs_main" as &[u8]), (1u8, b"fs_main" as &[u8])] {
+            wgsl_blob.push(stage);
+            wgsl_blob.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            wgsl_blob.extend_from_slice(name);
+            wgsl_blob.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            wgsl_blob.extend_from_slice(name);
+        }
+        wgsl_blob.extend_from_slice(&(wgsl_src.len() as u32).to_le_bytes());
+        wgsl_blob.extend_from_slice(wgsl_src);
+        let bmap: Vec<u8> = vec![3, 2, 18, 0, 0, 0, 0, 0, 9, 0, 0, 0];
+        let variants: &[(u8, &[u8])] = &[
+            (WGSL_SOURCE_TARGET, &wgsl_blob),
+            (WGSL_BINDING_MAP_TARGET, &bmap),
+        ];
+        let sections: &[(u8, &[u8])] = &[(NUX_INTERFACE_SECTION, &nxif)];
+        let mut out = vec![0x00u8];
+        out.extend_from_slice(&RSTB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&RSTB_VERSION.to_le_bytes());
+        out.push(variants.len() as u8);
+        out.push(sections.len() as u8);
+        let mut offset = 0u32;
+        for &(target, blob) in variants {
+            out.push(target);
+            out.extend_from_slice(&offset.to_le_bytes());
+            out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+            offset = offset.wrapping_add(blob.len() as u32);
+        }
+        for &(tag, payload) in sections {
+            out.push(tag);
+            out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+        for &(_, blob) in variants {
+            out.extend_from_slice(blob);
+        }
+        out
+    };
+
+    let surface_rstb = make_rstb(ShaderHookKind::Surface, false);
+    let effect_rstb = make_rstb(ShaderHookKind::LayerEffect, true);
+    let font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
+        "../../../fixtures/fonts/roboto-input.ttf"
+    ))
+    .expect("decode roboto font");
+
+    // 1. [P1] Drawing into a host-opened `begin_canvas_content` offscreen canvas must
+    //    preserve ORE replay ordering BEFORE the canvas draws (both when the host
+    //    reports `is_recording_canvas_content` AND when a custom wrapper omits it).
+    for forward_recording_flag in [true, false] {
+        struct CanvasTargetHost {
+            session: DeferredSession,
+            allocs: Rc<Cell<usize>>,
+            forward_flag: bool,
+        }
+        impl DeferredCanvasHost for CanvasTargetHost {
+            fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
+                self.allocs.set(self.allocs.get() + 1);
+                let img: Rc<dyn RenderImage> =
+                    Rc::from(NullFactory::new().decode_image(&[]).expect("null image"));
+                Some(Rc::new(RefCell::new(Box::new(DummyCanvas(w, h, img)))))
+            }
+            fn content_canvas_image(
+                &mut self,
+                canvas: &RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                self.session.content_canvas_image(canvas)
+            }
+            fn begin_canvas_content(
+                &mut self,
+                canvas: RenderCanvasHandle,
+                clear_color: ColorInt,
+            ) -> Option<Box<dyn Renderer>> {
+                self.session.begin_canvas_content(canvas, clear_color)
+            }
+            fn end_canvas_content(&mut self, canvas: &RenderCanvasHandle) {
+                self.session.end_canvas_content(canvas);
+            }
+            fn supports_interleaved_ore(&self) -> bool {
+                self.session.supports_interleaved_ore()
+            }
+            fn is_recording_canvas_content(&self) -> Option<bool> {
+                if self.forward_flag {
+                    self.session.is_recording_canvas_content()
+                } else {
+                    None
+                }
+            }
+            fn resume_canvas_content(
+                &mut self,
+                canvas: RenderCanvasHandle,
+            ) -> Option<Box<dyn Renderer>> {
+                self.session.resume_canvas_content(canvas)
+            }
+            fn flush_interleaved_ore(&mut self) {
+                self.session.flush_interleaved_ore();
+            }
+            fn begin_independent_ore(&self) -> Option<u32> {
+                self.session.begin_independent_ore()
+            }
+            fn hoist_independent_ore(
+                &mut self,
+                output_canvas: &RenderCanvasHandle,
+                ore_begin: Option<u32>,
+            ) {
+                self.session.hoist_independent_ore(output_canvas, ore_begin);
+            }
+        }
+
+        let mut scene = Scene::with_size(256.0, 192.0);
+        scene
+            .register_shader_asset(1, "shaders/s.wgsl", surface_rstb.clone())
+            .unwrap();
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 256.0, 192.0, None, None);
+        b.create(15, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+        add_box(&mut b, 30, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)), 24.0, 24.0, 44.0, 44.0, Some(0x66FF_FFFF), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+
+        let mut session = DeferredSession::with_caps(ReplayCaps {
+            features: Features::default(),
+            featuresKnown: true,
+            shaderTarget: ShaderTarget::wgsl,
+            canvasTargetFormat: TextureFormat::rgba8unorm,
+        });
+        let allocs = Rc::new(Cell::new(0));
+        let host: DeferredCanvasHostHandle = Rc::new(RefCell::new(CanvasTargetHost {
+            session: session.clone(),
+            allocs: Rc::clone(&allocs),
+            forward_flag: forward_recording_flag,
+        }));
+        let mut factory = SessionFactory {
+            session: session.clone(),
+            host: Rc::clone(&host),
+        };
+        let host_canvas = host
+            .borrow_mut()
+            .make_content_canvas(256, 192)
+            .expect("host canvas");
+        let mut c_ren = host
+            .borrow_mut()
+            .begin_canvas_content(host_canvas.clone(), 0x0000_0000)
+            .expect("host canvas renderer");
+        let stats = scene.draw(c_ren.as_mut(), &mut factory);
+        drop(c_ren);
+        host.borrow_mut().end_canvas_content(&host_canvas);
+        assert_eq!(stats.draw.backdrop_filters_applied, 1);
+        let frame = take_frame(&mut session);
+        let ore_count = frame
+            .segments
+            .iter()
+            .filter(|s| s.target == SegmentTarget::Ore)
+            .count();
+        assert!(
+            ore_count > 0,
+            "drawing into host-owned canvas (forward_flag={forward_recording_flag}) MUST emit Ore segment(s) before canvas sampling"
+        );
+        let last_ore = frame
+            .segments
+            .iter()
+            .rposition(|s| s.target == SegmentTarget::Ore)
+            .expect("ore segment");
+        let last_canvas = frame
+            .segments
+            .iter()
+            .rposition(|s| s.target == SegmentTarget::Canvas)
+            .expect("canvas segment");
+        assert!(
+            last_ore < last_canvas,
+            "final ORE blur pass must execute strictly before final host-owned canvas composite (forward_flag={forward_recording_flag}): segments={:?}",
+            frame
+                .segments
+                .iter()
+                .map(|s| (s.target, s.target_id, s.preserve_contents))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // 2. [P2] Rejecting a 200px ShaderEffect capture while permitting 256px root SceneTex
+    //    must abort elision cleanly and still apply `backdrop_filters_applied == 1`!
+    {
+        struct Reject200Host {
+            session: DeferredSession,
+        }
+        impl DeferredCanvasHost for Reject200Host {
+            fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
+                if w == 200 {
+                    return None;
+                }
+                let img: Rc<dyn RenderImage> =
+                    Rc::from(NullFactory::new().decode_image(&[]).expect("null image"));
+                Some(Rc::new(RefCell::new(Box::new(DummyCanvas(w, h, img)))))
+            }
+            fn content_canvas_image(
+                &mut self,
+                canvas: &RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                self.session.content_canvas_image(canvas)
+            }
+            fn begin_canvas_content(
+                &mut self,
+                canvas: RenderCanvasHandle,
+                clear_color: ColorInt,
+            ) -> Option<Box<dyn Renderer>> {
+                self.session.begin_canvas_content(canvas, clear_color)
+            }
+            fn end_canvas_content(&mut self, canvas: &RenderCanvasHandle) {
+                self.session.end_canvas_content(canvas);
+            }
+            fn supports_interleaved_ore(&self) -> bool {
+                self.session.supports_interleaved_ore()
+            }
+            fn is_recording_canvas_content(&self) -> Option<bool> {
+                self.session.is_recording_canvas_content()
+            }
+            fn resume_canvas_content(
+                &mut self,
+                canvas: RenderCanvasHandle,
+            ) -> Option<Box<dyn Renderer>> {
+                self.session.resume_canvas_content(canvas)
+            }
+            fn flush_interleaved_ore(&mut self) {
+                self.session.flush_interleaved_ore();
+            }
+            fn begin_independent_ore(&self) -> Option<u32> {
+                self.session.begin_independent_ore()
+            }
+            fn hoist_independent_ore(
+                &mut self,
+                output_canvas: &RenderCanvasHandle,
+                ore_begin: Option<u32>,
+            ) {
+                self.session.hoist_independent_ore(output_canvas, ore_begin);
+            }
+        }
+
+        let mut scene = Scene::with_size(256.0, 192.0);
+        scene
+            .register_shader_asset(2, "shaders/lens.wgsl", effect_rstb.clone())
+            .unwrap();
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 200.0, 192.0, Some(0xFF00_CC44), None);
+        b.create(15, TYPE_SHADER_EFFECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_SHADER_EFFECT_ASSET_ID, 2)
+            .set_bool(ObjectRef::Id(15), PROP_SHADER_EFFECT_ENABLED, true);
+        add_box(&mut b, 30, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)), 80.0, 60.0, 44.0, 44.0, Some(0x38FF_FFFF), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+
+        let session = DeferredSession::with_caps(ReplayCaps {
+            features: Features::default(),
+            featuresKnown: true,
+            shaderTarget: ShaderTarget::wgsl,
+            canvasTargetFormat: TextureFormat::rgba8unorm,
+        });
+        let host: DeferredCanvasHostHandle = Rc::new(RefCell::new(Reject200Host {
+            session: session.clone(),
+        }));
+        let mut factory = SessionFactory {
+            session: session.clone(),
+            host,
+        };
+        let screen = session.screen_renderer(0);
+        let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+        assert_eq!(
+            stats.draw.backdrop_splits, 1,
+            "failed 200px ShaderEffect capture reservation must abort elision and fall back to SceneTex"
+        );
+        assert_eq!(
+            stats.draw.backdrop_filters_applied, 1,
+            "fallback to SceneTex must preserve backdrop filtering when ShaderEffect capture fails"
+        );
+    }
+
+    // 3. [P2] Coalescing wrapped glass boxes when the first contains right-aligned nowrap
+    //    overflowing text extending left into the second box's blur ROI MUST NOT coalesce!
+    {
+        let mut scene = Scene::with_size(400.0, 200.0);
+        scene.register_font(101, font.clone());
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 400.0, 200.0, Some(0xFF20_3040), None);
+        // Wrapper 1 holding glass box 1 at x=[220..264] with overflowing right-aligned nowrap text
+        // extending far left into x=[80..124] (glass box 2's blur ROI!).
+        add_box(&mut b, 20, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)), 0.0, 0.0, 400.0, 200.0, None, None);
+        b.set_unsigned(ObjectRef::Id(21), Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(21), Z_INDEX, 1.0);
+        add_box(&mut b, 30, ObjectRef::Id(20), None, 220.0, 60.0, 44.0, 44.0, Some(0x66FF_FFFF), Some(8.0));
+        b.create(35, TYPE_NODE, Some(ObjectRef::Id(30)), None)
+            .create(36, TYPE_TEXT, Some(ObjectRef::Id(35)), None)
+            .set_unsigned(ObjectRef::Id(36), PROP_TEXT_ALIGN, 1) // Right
+            .set_unsigned(ObjectRef::Id(36), PROP_TEXT_WRAP, 1) // NoWrap
+            .set_unsigned(ObjectRef::Id(36), PROP_TEXT_SIZING, 2) // Fixed narrow width
+            .set_number(ObjectRef::Id(36), PROP_TEXT_WIDTH, 10.0)
+            .create(37, TYPE_TEXT_STYLE, Some(ObjectRef::Id(36)), None)
+            .set_number(ObjectRef::Id(37), PROP_TEXT_STYLE_FONT_SIZE, 24.0)
+            .set_unsigned(ObjectRef::Id(37), PROP_TEXT_STYLE_FONT_ASSET_ID, 101)
+            .create(38, TYPE_FILL, Some(ObjectRef::Id(37)), None)
+            .create(39, TYPE_SOLID_COLOR, Some(ObjectRef::Id(38)), None)
+            .set_color(ObjectRef::Id(39), PROP_SOLID_COLOR_VALUE, 0xFFFF_0000)
+            .create(40, TYPE_TEXT_RUN, Some(ObjectRef::Id(36)), None)
+            .set_id(ObjectRef::Id(40), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(37))
+            .set_text(ObjectRef::Id(40), PROP_TEXT_RUN_TEXT, "WWWWWWWWWW");
+        // Wrapper 2 holding glass box 2 at x=[80..124].
+        add_box(&mut b, 50, ObjectRef::Loaded(0), Some(ObjectRef::Id(20)), 0.0, 0.0, 400.0, 200.0, None, None);
+        b.set_unsigned(ObjectRef::Id(51), Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(51), Z_INDEX, 1.0);
+        add_box(&mut b, 60, ObjectRef::Id(50), None, 80.0, 60.0, 44.0, 44.0, Some(0x66FF_FFFF), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+
+        let (session, mut factory, _) = make_session_factory(ShaderTarget::wgsl);
+        let screen = session.screen_renderer(0);
+        let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+        assert_eq!(stats.draw.texts_drawn, 1);
+        assert_eq!(
+            stats.draw.backdrop_splits, 2,
+            "overflowing text child in wrapped glass box 1 reaching box 2 ROI must prevent coalescing"
+        );
+        assert_eq!(stats.draw.backdrop_filters_applied, 2);
+        drop(session);
+    }
+
+    // 4. [P2] Enclosing `renderer.modulate_opacity(0.5)` scope MUST retain SceneTex!
+    {
+        let mut scene = Scene::with_size(256.0, 192.0);
+        scene
+            .register_shader_asset(1, "shaders/s.wgsl", surface_rstb.clone())
+            .unwrap();
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 256.0, 192.0, None, None);
+        b.create(15, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+        add_box(&mut b, 30, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)), 40.0, 40.0, 44.0, 44.0, Some(0x66FF_FFFF), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+
+        let (session, mut factory, allocs) = make_session_factory(ShaderTarget::wgsl);
+        let screen = session.screen_renderer(0);
+        {
+            let mut r = screen.borrow_mut();
+            r.save();
+            r.modulate_opacity(0.5);
+            let stats = scene.draw(r.as_mut(), &mut factory);
+            r.restore();
+            assert_eq!(
+                allocs.get(),
+                1,
+                "enclosing modulate_opacity(< 1.0) scope must retain SceneTex for group compositing"
+            );
+            assert_eq!(stats.draw.backdrop_splits, 1);
+            assert_eq!(stats.draw.backdrop_filters_applied, 1);
+        }
+        drop(session);
+    }
+
+    // 5. [P2] Destination renderer with half-pixel translation (`0.5px` centering offset)
+    //    MUST retain SceneTex!
+    {
+        let mut scene = Scene::with_size(256.0, 192.0);
+        scene
+            .register_shader_asset(1, "shaders/s.wgsl", surface_rstb.clone())
+            .unwrap();
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 256.0, 192.0, None, None);
+        b.create(15, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+        add_box(&mut b, 30, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)), 40.0, 40.0, 44.0, 44.0, Some(0x66FF_FFFF), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+
+        let (session, mut factory, allocs) = make_session_factory(ShaderTarget::wgsl);
+        let screen = session.screen_renderer(0);
+        {
+            let mut r = screen.borrow_mut();
+            r.save();
+            r.transform(RenderMat2D([1.0, 0.0, 0.0, 1.0, 0.5, 0.0]));
+            let stats = scene.draw(r.as_mut(), &mut factory);
+            r.restore();
+            assert_eq!(
+                allocs.get(),
+                1,
+                "half-pixel destination translation must retain SceneTex"
+            );
+            assert_eq!(stats.draw.backdrop_splits, 1);
+            assert_eq!(stats.draw.backdrop_filters_applied, 1);
+        }
+        drop(session);
+    }
+
+    // 6. [P2] Overflowing right-aligned text with a huge `feather.offset_x = 400` STILL draws
+    //    unshifted glyphs inside the glass button ROI -> MUST fall back to SceneTex!
+    {
+        let mut scene = Scene::with_size(400.0, 200.0);
+        scene.register_font(101, font);
+        scene
+            .register_shader_asset(1, "shaders/s.wgsl", surface_rstb.clone())
+            .unwrap();
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 400.0, 200.0, None, None);
+        b.create(15, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+        add_box(&mut b, 20, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)), 180.0, 60.0, 10.0, 40.0, None, None);
+        b.create(24, TYPE_NODE, Some(ObjectRef::Id(20)), None)
+            .create(25, TYPE_TEXT, Some(ObjectRef::Id(24)), None)
+            .set_unsigned(ObjectRef::Id(25), PROP_TEXT_ALIGN, 1) // Right
+            .set_unsigned(ObjectRef::Id(25), PROP_TEXT_WRAP, 1) // NoWrap
+            .set_unsigned(ObjectRef::Id(25), PROP_TEXT_SIZING, 2)
+            .set_number(ObjectRef::Id(25), PROP_TEXT_WIDTH, 10.0)
+            .create(26, TYPE_TEXT_STYLE, Some(ObjectRef::Id(25)), None)
+            .set_number(ObjectRef::Id(26), PROP_TEXT_STYLE_FONT_SIZE, 24.0)
+            .set_unsigned(ObjectRef::Id(26), PROP_TEXT_STYLE_FONT_ASSET_ID, 101)
+            .create(27, TYPE_FILL, Some(ObjectRef::Id(26)), None)
+            .create(28, TYPE_SOLID_COLOR, Some(ObjectRef::Id(27)), None)
+            .set_color(ObjectRef::Id(28), PROP_SOLID_COLOR_VALUE, 0xFFFF_0000)
+            .create(29, TYPE_FEATHER, Some(ObjectRef::Id(27)), None)
+            .set_number(ObjectRef::Id(29), PROP_FEATHER_STRENGTH, 2.0)
+            .set_number(ObjectRef::Id(29), PROP_FEATHER_OFFSET_X, 400.0)
+            .create(31, TYPE_TEXT_RUN, Some(ObjectRef::Id(25)), None)
+            .set_id(ObjectRef::Id(31), PROP_TEXT_RUN_STYLE_ID, ObjectRef::Id(26))
+            .set_text(ObjectRef::Id(31), PROP_TEXT_RUN_TEXT, "WWWWWWWWWW");
+        add_box(&mut b, 40, ObjectRef::Loaded(0), Some(ObjectRef::Id(20)), 80.0, 60.0, 44.0, 44.0, Some(0x38FF_FFFF), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+
+        let (session, mut factory, allocs) = make_session_factory(ShaderTarget::wgsl);
+        let screen = session.screen_renderer(0);
+        let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+        assert_eq!(stats.draw.texts_drawn, 1);
+        assert_eq!(
+            allocs.get(),
+            1,
+            "feathered text with large offset_x must keep unshifted glyph bounds and fall back to SceneTex"
+        );
+        assert_eq!(stats.draw.backdrop_splits, 1);
+        drop(session);
+    }
+
+    // 7. [P2] Box at x=180 with `inner = true` feather `offset_x = -85` paints inside glass
+    //    button at x=[80..124] -> MUST fall back to SceneTex!
+    {
+        let mut scene = Scene::with_size(400.0, 200.0);
+        scene
+            .register_shader_asset(1, "shaders/s.wgsl", surface_rstb)
+            .unwrap();
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 400.0, 200.0, None, None);
+        b.create(15, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+        add_box(&mut b, 20, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)), 180.0, 60.0, 40.0, 40.0, Some(0xFFFF_0000), None);
+        b.create(25, TYPE_FEATHER, Some(ObjectRef::Id(22)), None)
+            .set_bool(ObjectRef::Id(25), PROP_FEATHER_INNER, true)
+            .set_number(ObjectRef::Id(25), PROP_FEATHER_STRENGTH, 2.0)
+            .set_number(ObjectRef::Id(25), PROP_FEATHER_OFFSET_X, -85.0);
+        add_box(&mut b, 40, ObjectRef::Loaded(0), Some(ObjectRef::Id(20)), 80.0, 60.0, 44.0, 44.0, Some(0x38FF_FFFF), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+
+        let (session, mut factory, allocs) = make_session_factory(ShaderTarget::wgsl);
+        let screen = session.screen_renderer(0);
+        let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+        assert_eq!(
+            allocs.get(),
+            1,
+            "inner feather offset shifting a painted box into the glass ROI must fall back to SceneTex"
+        );
+        assert_eq!(stats.draw.backdrop_splits, 1);
+        drop(session);
+    }
+
+    // 8. [Round 3 P1] ShaderEffect inside an externally opened host canvas with a custom
+    //    wrapper returning `None` from `is_recording_canvas_content()` MUST fall back to SceneTex
+    //    so effect ORE flushes strictly before the consuming canvas draws!
+    {
+        struct UntrackedWrapperHost {
+            session: DeferredSession,
+            allocs: Rc<Cell<usize>>,
+        }
+        impl DeferredCanvasHost for UntrackedWrapperHost {
+            fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
+                self.allocs.set(self.allocs.get() + 1);
+                let img: Rc<dyn RenderImage> =
+                    Rc::from(NullFactory::new().decode_image(&[]).expect("null image"));
+                Some(Rc::new(RefCell::new(Box::new(DummyCanvas(w, h, img)))))
+            }
+            fn content_canvas_image(
+                &mut self,
+                canvas: &RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                self.session.content_canvas_image(canvas)
+            }
+            fn begin_canvas_content(
+                &mut self,
+                canvas: RenderCanvasHandle,
+                clear_color: ColorInt,
+            ) -> Option<Box<dyn Renderer>> {
+                self.session.begin_canvas_content(canvas, clear_color)
+            }
+            fn end_canvas_content(&mut self, canvas: &RenderCanvasHandle) {
+                self.session.end_canvas_content(canvas);
+            }
+            fn supports_interleaved_ore(&self) -> bool {
+                self.session.supports_interleaved_ore()
+            }
+            fn resume_canvas_content(
+                &mut self,
+                canvas: RenderCanvasHandle,
+            ) -> Option<Box<dyn Renderer>> {
+                self.session.resume_canvas_content(canvas)
+            }
+            fn flush_interleaved_ore(&mut self) {
+                self.session.flush_interleaved_ore();
+            }
+            fn begin_independent_ore(&self) -> Option<u32> {
+                self.session.begin_independent_ore()
+            }
+            fn hoist_independent_ore(
+                &mut self,
+                output_canvas: &RenderCanvasHandle,
+                ore_begin: Option<u32>,
+            ) {
+                self.session.hoist_independent_ore(output_canvas, ore_begin);
+            }
+        }
+
+        let mut scene = Scene::with_size(256.0, 192.0);
+        scene
+            .register_shader_asset(2, "shaders/lens.wgsl", effect_rstb.clone())
+            .unwrap();
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 256.0, 192.0, Some(0xFF00_CC44), None);
+        b.create(15, TYPE_SHADER_EFFECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_SHADER_EFFECT_ASSET_ID, 2)
+            .set_bool(ObjectRef::Id(15), PROP_SHADER_EFFECT_ENABLED, true);
+        add_box(&mut b, 30, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)), 24.0, 24.0, 44.0, 44.0, Some(0x66FF_FFFF), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+
+        let mut session = DeferredSession::with_caps(ReplayCaps {
+            features: Features::default(),
+            featuresKnown: true,
+            shaderTarget: ShaderTarget::wgsl,
+            canvasTargetFormat: TextureFormat::rgba8unorm,
+        });
+        let allocs = Rc::new(Cell::new(0));
+        let host: DeferredCanvasHostHandle = Rc::new(RefCell::new(UntrackedWrapperHost {
+            session: session.clone(),
+            allocs: Rc::clone(&allocs),
+        }));
+        let mut factory = SessionFactory {
+            session: session.clone(),
+            host: Rc::clone(&host),
+        };
+        let host_canvas = host
+            .borrow_mut()
+            .make_content_canvas(256, 192)
+            .expect("host canvas");
+        let mut c_ren = host
+            .borrow_mut()
+            .begin_canvas_content(host_canvas.clone(), 0x0000_0000)
+            .expect("host canvas renderer");
+        let stats = scene.draw(c_ren.as_mut(), &mut factory);
+        drop(c_ren);
+        host.borrow_mut().end_canvas_content(&host_canvas);
+        assert_eq!(
+            stats.draw.backdrop_splits, 1,
+            "untracked host wrapper (is_recording_canvas_content == None) must fall back to SceneTex"
+        );
+        assert_eq!(stats.draw.backdrop_filters_applied, 1);
+        let frame = take_frame(&mut session);
+        let last_ore = frame
+            .segments
+            .iter()
+            .rposition(|s| s.target == SegmentTarget::Ore)
+            .expect("ore segment");
+        let last_canvas = frame
+            .segments
+            .iter()
+            .rposition(|s| s.target == SegmentTarget::Canvas)
+            .expect("canvas segment");
+        assert!(last_ore < last_canvas);
+    }
+
+    // 9. [Round 3 P2] Rejecting 200px in `begin_canvas_content` (after `make_content_canvas`
+    //    succeeded) falls back to a root-sized unshaded capture and STILL blurs the subtree!
+    {
+        struct Reject200BeginHost {
+            session: DeferredSession,
+        }
+        impl DeferredCanvasHost for Reject200BeginHost {
+            fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
+                let img: Rc<dyn RenderImage> =
+                    Rc::from(NullFactory::new().decode_image(&[]).expect("null image"));
+                Some(Rc::new(RefCell::new(Box::new(DummyCanvas(w, h, img)))))
+            }
+            fn content_canvas_image(
+                &mut self,
+                canvas: &RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                self.session.content_canvas_image(canvas)
+            }
+            fn begin_canvas_content(
+                &mut self,
+                canvas: RenderCanvasHandle,
+                clear_color: ColorInt,
+            ) -> Option<Box<dyn Renderer>> {
+                if canvas.borrow().width() == 200 {
+                    return None;
+                }
+                self.session.begin_canvas_content(canvas, clear_color)
+            }
+            fn end_canvas_content(&mut self, canvas: &RenderCanvasHandle) {
+                self.session.end_canvas_content(canvas);
+            }
+            fn supports_interleaved_ore(&self) -> bool {
+                self.session.supports_interleaved_ore()
+            }
+            fn is_recording_canvas_content(&self) -> Option<bool> {
+                self.session.is_recording_canvas_content()
+            }
+            fn resume_canvas_content(
+                &mut self,
+                canvas: RenderCanvasHandle,
+            ) -> Option<Box<dyn Renderer>> {
+                self.session.resume_canvas_content(canvas)
+            }
+            fn flush_interleaved_ore(&mut self) {
+                self.session.flush_interleaved_ore();
+            }
+            fn begin_independent_ore(&self) -> Option<u32> {
+                self.session.begin_independent_ore()
+            }
+            fn hoist_independent_ore(
+                &mut self,
+                output_canvas: &RenderCanvasHandle,
+                ore_begin: Option<u32>,
+            ) {
+                self.session.hoist_independent_ore(output_canvas, ore_begin);
+            }
+        }
+
+        let mut scene = Scene::with_size(256.0, 192.0);
+        scene
+            .register_shader_asset(2, "shaders/lens.wgsl", effect_rstb)
+            .unwrap();
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 200.0, 192.0, Some(0xFF00_CC44), None);
+        b.create(15, TYPE_SHADER_EFFECT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_SHADER_EFFECT_ASSET_ID, 2)
+            .set_bool(ObjectRef::Id(15), PROP_SHADER_EFFECT_ENABLED, true);
+        add_box(&mut b, 30, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)), 80.0, 60.0, 44.0, 44.0, Some(0x38FF_FFFF), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+
+        let session = DeferredSession::with_caps(ReplayCaps {
+            features: Features::default(),
+            featuresKnown: true,
+            shaderTarget: ShaderTarget::wgsl,
+            canvasTargetFormat: TextureFormat::rgba8unorm,
+        });
+        let host: DeferredCanvasHostHandle = Rc::new(RefCell::new(Reject200BeginHost {
+            session: session.clone(),
+        }));
+        let mut factory = SessionFactory {
+            session: session.clone(),
+            host,
+        };
+        let screen = session.screen_renderer(0);
+        let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+        assert_eq!(stats.draw.shader_effects_applied, 0);
+        assert_eq!(
+            stats.draw.backdrop_filters_applied, 1,
+            "rejecting 200px in begin_canvas_content must fall back to root capture and preserve backdrop filtering"
+        );
+    }
+
+    // 10. [Round 3 P2] Enclosing `renderer.clip_path(...)` scope MUST retain SceneTex!
+    {
+        let mut scene = Scene::with_size(256.0, 192.0);
+        scene
+            .register_shader_asset(1, "shaders/s.wgsl", make_rstb(ShaderHookKind::Surface, false))
+            .unwrap();
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 256.0, 192.0, None, None);
+        b.create(15, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+        add_box(&mut b, 30, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)), 40.0, 40.0, 44.0, 44.0, Some(0x66FF_FFFF), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+
+        let (session, mut factory, allocs) = make_session_factory(ShaderTarget::wgsl);
+        let mut clip_raw = nux_render_api::RawPath::default();
+        clip_raw.add_rect(nux_render_api::Aabb::new(10.0, 10.0, 200.0, 150.0));
+        let clip_rp = factory.make_render_path(clip_raw, nux_render_api::FillRule::NonZero);
+        let screen = session.screen_renderer(0);
+        {
+            let mut r = screen.borrow_mut();
+            r.save();
+            r.clip_path(clip_rp.as_ref());
+            let stats = scene.draw(r.as_mut(), &mut factory);
+            r.restore();
+            assert_eq!(
+                allocs.get(),
+                1,
+                "enclosing renderer clip_path must retain SceneTex"
+            );
+            assert_eq!(stats.draw.backdrop_splits, 1);
+            assert_eq!(stats.draw.backdrop_filters_applied, 1);
+        }
+        drop(session);
+    }
+
+    // 11. [Round 3 P2] Box at x=130 with `inner = true` feather `strength = 32` (offset_x = 0)
+    //     reaches glass box ending at x=124 (blur=1) -> MUST fall back to SceneTex!
+    {
+        let mut scene = Scene::with_size(400.0, 200.0);
+        scene
+            .register_shader_asset(1, "shaders/s.wgsl", make_rstb(ShaderHookKind::Surface, false))
+            .unwrap();
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 400.0, 200.0, None, None);
+        b.create(15, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(15), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+        add_box(&mut b, 20, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)), 130.0, 60.0, 40.0, 40.0, Some(0xFFFF_0000), None);
+        b.create(25, TYPE_FEATHER, Some(ObjectRef::Id(22)), None)
+            .set_bool(ObjectRef::Id(25), PROP_FEATHER_INNER, true)
+            .set_number(ObjectRef::Id(25), PROP_FEATHER_STRENGTH, 32.0);
+        add_box(&mut b, 40, ObjectRef::Loaded(0), Some(ObjectRef::Id(20)), 80.0, 60.0, 44.0, 44.0, Some(0x38FF_FFFF), Some(1.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+
+        let (session, mut factory, allocs) = make_session_factory(ShaderTarget::wgsl);
+        let screen = session.screen_renderer(0);
+        let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+        assert_eq!(
+            allocs.get(),
+            1,
+            "inner feather strength=32 reaching nearby glass ROI must fall back to SceneTex"
+        );
+        assert_eq!(stats.draw.backdrop_splits, 1);
+        drop(session);
+    }
+
+    // 12. [Round 3 P2] Two separately wrapped glass boxes where the first contains an
+    //     unclipped `TextInput` MUST NOT coalesce into 1 split!
+    {
+        use nux_engine::input::{PROP_TEXT_INPUT_TEXT, TYPE_TEXT_INPUT};
+        let mut scene = Scene::with_size(400.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        add_box(&mut b, 10, ObjectRef::Loaded(0), None, 0.0, 0.0, 400.0, 200.0, Some(0xFF20_3040), None);
+        add_box(&mut b, 20, ObjectRef::Loaded(0), Some(ObjectRef::Id(10)), 0.0, 0.0, 400.0, 200.0, None, None);
+        b.set_unsigned(ObjectRef::Id(21), Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(21), Z_INDEX, 1.0);
+        add_box(&mut b, 30, ObjectRef::Id(20), None, 20.0, 60.0, 44.0, 44.0, Some(0x66FF_FFFF), Some(8.0));
+        b.create(35, TYPE_TEXT_INPUT, Some(ObjectRef::Id(30)), None)
+            .set_text(ObjectRef::Id(35), PROP_TEXT_INPUT_TEXT, "WWWWWWWWWWWWWWWWWW");
+        add_box(&mut b, 50, ObjectRef::Loaded(0), Some(ObjectRef::Id(20)), 0.0, 0.0, 400.0, 200.0, None, None);
+        b.set_unsigned(ObjectRef::Id(51), Z_INDEX_KIND, 1)
+            .set_number(ObjectRef::Id(51), Z_INDEX, 1.0);
+        add_box(&mut b, 60, ObjectRef::Id(50), None, 120.0, 60.0, 44.0, 44.0, Some(0x66FF_FFFF), Some(8.0));
+        scene.apply_command_buffer(&b.finish()).unwrap();
+        scene.advance(0.0);
+
+        let (session, mut factory, _) = make_session_factory(ShaderTarget::wgsl);
+        let screen = session.screen_renderer(0);
+        let stats = scene.draw(screen.borrow_mut().as_mut(), &mut factory);
+        assert_eq!(
+            stats.draw.backdrop_splits, 2,
+            "wrapped glass box containing unclipped TextInput must not coalesce with following sibling"
+        );
+        assert_eq!(stats.draw.backdrop_filters_applied, 2);
+        drop(session);
+    }
 }

@@ -110,6 +110,17 @@ pub enum ShaderNodeRole {
     Paint = 2,
 }
 
+/// Retained ORE output canvas and its active top-left pixel sub-rectangle
+/// `(active_width, active_height)` returned by GPU producers (`<shader>`,
+/// `<shader-effect>`, `<scene3d>`, `<model3d>`) for zero-copy `backdrop-filter`
+/// direct sampling.
+#[derive(Clone)]
+pub(crate) struct RenderedOreCanvas {
+    pub canvas: RenderCanvasHandle,
+    pub active_width: u32,
+    pub active_height: u32,
+}
+
 /// Registered compiled RSTB v4 + `NXIF` shader asset.
 #[derive(Clone, Debug)]
 pub struct RegisteredShaderAsset {
@@ -1766,6 +1777,74 @@ impl ShaderTable {
             .map_or(1.0, |e| e.resolution_scale.clamp(0.25, 2.0))
     }
 
+    /// Predicts the exact active pixel dimensions `(pixel_w, pixel_h)` that
+    /// `draw_shader_inner` will render into a retained ORE canvas for `id`,
+    /// returning `None` if `id` is ineligible (paint role, disabled effect,
+    /// missing asset, budget overflow, or non-1x final inline `@pass`).
+    pub(crate) fn predict_direct_backdrop_pixel_size(
+        &self,
+        id: ShaderId,
+        width: f32,
+        height: f32,
+        capture_dims: Option<(u32, u32)>,
+    ) -> Option<(u32, u32)> {
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let entry = self.shader(id)?;
+        if entry.role == ShaderNodeRole::Paint {
+            return None;
+        }
+        if entry.role == ShaderNodeRole::Effect && !entry.enabled {
+            return None;
+        }
+        let aid = entry.asset_id?;
+        let asset = self.assets.get(&aid)?;
+        let dpi = entry.dpi.max(1.0);
+        let mut child_passes: Vec<(u32, u32, u32, f32)> = self
+            .passes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.alive && p.owner == id)
+            .filter_map(|(pass_idx, p)| {
+                p.asset_id
+                    .map(|pass_aid| (p.pass_order, pass_idx as u32, pass_aid, p.resolution_scale))
+            })
+            .collect();
+        if child_passes.len() > MAX_SHADER_PASSES {
+            return None;
+        }
+        let total_target_bytes = self.estimate_total_target_bytes(id, width, height, capture_dims)?;
+        if total_target_bytes > MAX_SHADER_AGGREGATE_TARGET_BYTES {
+            return None;
+        }
+        if child_passes.is_empty() {
+            if let Some(last_inline) = asset.interface.passes.last()
+                && (last_inline.scale - 1.0).abs() > 1e-4
+            {
+                return None;
+            }
+            let pixel_w = ((width * dpi * entry.resolution_scale).round() as u32).clamp(1, 4096);
+            let pixel_h = ((height * dpi * entry.resolution_scale).round() as u32).clamp(1, 4096);
+            Some((pixel_w, pixel_h))
+        } else {
+            crate::compact_sort::sort_by_key(&mut child_passes, |p| (p.0, p.1));
+            let &(_, _, pass_aid, pass_scale) = child_passes
+                .iter()
+                .rev()
+                .find(|&&(_, _, pass_aid, _)| self.assets.contains_key(&pass_aid))?;
+            if let Some(pass_asset) = self.assets.get(&pass_aid)
+                && let Some(last_inline) = pass_asset.interface.passes.last()
+                && (last_inline.scale - 1.0).abs() > 1e-4
+            {
+                return None;
+            }
+            let pw = ((width * dpi * pass_scale).round() as u32).clamp(1, 4096);
+            let ph = ((height * dpi * pass_scale).round() as u32).clamp(1, 4096);
+            Some((pw, ph))
+        }
+    }
+
     /// Returns true if `id`'s resolved `NXIF` interface reads `NuxPaint.stroke_uv`.
     pub fn paint_uses_stroke_uv(&self, id: ShaderId) -> bool {
         self.shader(id)
@@ -1925,6 +2004,37 @@ impl ShaderTable {
             renderer,
             factory,
         )
+        .is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_shader_returning_output(
+        &mut self,
+        id: ShaderId,
+        width: f32,
+        height: f32,
+        world: Mat2D,
+        opacity: f32,
+        layer_canvas: Option<&RenderCanvasHandle>,
+        media: &MediaTable,
+        videos: &VideoTable,
+        renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+    ) -> Option<RenderedOreCanvas> {
+        self.draw_shader_inner(
+            id,
+            width,
+            height,
+            world,
+            opacity,
+            layer_canvas,
+            None,
+            None,
+            media,
+            videos,
+            renderer,
+            factory,
+        )
     }
 
     /// Draws a `ShaderDrawable` with optional shader-local visible viewport bounds
@@ -1944,6 +2054,37 @@ impl ShaderTable {
         renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
     ) -> bool {
+        self.draw_shader_inner(
+            id,
+            width,
+            height,
+            world,
+            opacity,
+            None,
+            None,
+            visible_local_bounds,
+            media,
+            videos,
+            renderer,
+            factory,
+        )
+        .is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_shader_with_viewport_bounds_returning_output(
+        &mut self,
+        id: ShaderId,
+        width: f32,
+        height: f32,
+        world: Mat2D,
+        opacity: f32,
+        visible_local_bounds: Option<(f32, f32, f32, f32)>,
+        media: &MediaTable,
+        videos: &VideoTable,
+        renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+    ) -> Option<RenderedOreCanvas> {
         self.draw_shader_inner(
             id,
             width,
@@ -1990,6 +2131,7 @@ impl ShaderTable {
             renderer,
             factory,
         )
+        .is_some()
     }
 
     /// Draws one laid-out glyph of a `Text` node's `ShaderPaint` with its exact
@@ -2213,13 +2355,11 @@ impl ShaderTable {
         videos: &VideoTable,
         renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
-    ) -> bool {
+    ) -> Option<RenderedOreCanvas> {
         if width <= 0.0 || height <= 0.0 || opacity <= 0.0 {
-            return false;
+            return None;
         }
-        let Some((frame, _)) = self.pack_frame_and_inputs(id, width, height) else {
-            return false;
-        };
+        let (frame, _) = self.pack_frame_and_inputs(id, width, height)?;
         let (
             asset_id,
             geometry,
@@ -2233,12 +2373,8 @@ impl ShaderTable {
             entry_dirty,
             last_rendered_size,
         ) = {
-            let Some(entry) = self.shader(id) else {
-                return false;
-            };
-            let Some(aid) = entry.asset_id else {
-                return false;
-            };
+            let entry = self.shader(id)?;
+            let aid = entry.asset_id?;
             (
                 aid,
                 geometry_from_params(
@@ -2261,11 +2397,9 @@ impl ShaderTable {
         };
 
         if role == ShaderNodeRole::Paint && paint_opacity <= 0.0 {
-            return false;
+            return None;
         }
-        let Some(asset) = self.assets.get(&asset_id) else {
-            return false;
-        };
+        let asset = self.assets.get(&asset_id)?;
 
         let overrides = self.collect_uniform_inputs_compact(id);
         let inputs_ubo = asset
@@ -2356,7 +2490,7 @@ impl ShaderTable {
             && let Some((vx0, vy0, vx1, vy1)) = visible_local_bounds
             && (vx1 <= vx0 || vy1 <= vy0)
         {
-            return false;
+            return None;
         }
 
         // Compute optional viewport scissor for actively animated or resizing single-pass
@@ -2383,7 +2517,7 @@ impl ShaderTable {
             let x1 = sx1.saturating_add(2).min(pixel_w);
             let y1 = sy1.saturating_add(2).min(pixel_h);
             if x1 <= x0 || y1 <= y0 {
-                return false;
+                return None;
             }
             if x0 == 0 && y0 == 0 && x1 == pixel_w && y1 == pixel_h {
                 None
@@ -2730,9 +2864,13 @@ impl ShaderTable {
                 world,
                 effective_opacity,
             );
-            return true;
+            return Some(RenderedOreCanvas {
+                canvas,
+                active_width: actual_w_u32,
+                active_height: actual_h_u32,
+            });
         }
-        false
+        None
     }
 }
 

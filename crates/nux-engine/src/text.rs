@@ -296,6 +296,15 @@ pub struct TextEntry {
     reveal_before_shaped: Option<RevealBeforeShaped>,
 }
 
+impl TextEntry {
+    /// Returns `true` while GPU/raw glyph paths have not yet been rebuilt for the
+    /// current shaped text state.
+    #[inline]
+    pub(crate) fn is_paths_dirty(&self) -> bool {
+        self.paths_dirty
+    }
+}
+
 /// Shared displayed-scalar-to-shaped-glyph cutoff helper backed by [`GlyphLookup`].
 ///
 /// Counts **displayed** Unicode scalar values in `codepoints` (after CSS

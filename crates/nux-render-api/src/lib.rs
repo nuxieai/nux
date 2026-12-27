@@ -3047,6 +3047,12 @@ pub trait Renderer {
     fn current_modulated_opacity(&self) -> Option<f32> {
         None
     }
+
+    /// Reports whether any `clip_path()` or `clip_stroke()` is currently active
+    /// on the renderer's save stack, if the renderer tracks it.
+    fn has_active_clip(&self) -> Option<bool> {
+        None
+    }
 }
 
 /// One active 2D frame targeting a renderer-owned offscreen canvas.

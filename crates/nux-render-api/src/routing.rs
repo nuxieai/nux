@@ -104,6 +104,13 @@ pub trait DeferredCanvasHost {
         false
     }
 
+    /// Reports whether the host is currently recording into an open offscreen
+    /// canvas (`begin_canvas_content` / `resume_canvas_content`) rather than a
+    /// screen target, or `None` when the host does not track recording state.
+    fn is_recording_canvas_content(&self) -> Option<bool> {
+        None
+    }
+
     /// Re-opens `canvas` for 2D vector drawing while preserving its existing
     /// pixels (`LoadAction::preserveRenderTarget`).
     fn resume_canvas_content(&mut self, _canvas: RenderCanvasHandle) -> Option<Box<dyn Renderer>> {
