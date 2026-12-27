@@ -3650,6 +3650,179 @@ fn late_audio_processor_installer_register_module_syncs_into_already_booted_canv
 #[test]
 fn engine_player_cross_frame_path_reuse_and_nested_component_same_frame_safety() {
     use nux::engine::id::ObjectRef;
+    use nux_render_api::{
+        BlendMode, ColorInt, FillRule, ImageDecodeError, ImageSampler, Mat2D, RawPath,
+        RenderBuffer, RenderBufferFlags, RenderBufferType, RenderImage, RenderPaint, RenderPath,
+        RenderShader, Renderer,
+    };
+    use std::any::Any;
+    use std::cell::Cell;
+
+    /// Simulates native `RiveRenderPath::m_rawPathMutationLockCount`: drawing a
+    /// path locks it until the renderer flushes the submission, and calling
+    /// `rewind()` while locked panics (exact `rive_render_path_cpp.rs` invariant).
+    struct LockingPath {
+        lock_count: Rc<Cell<u32>>,
+        rewinds: Rc<Cell<usize>>,
+    }
+
+    impl RenderPath for LockingPath {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+        fn rewind(&mut self) {
+            assert_eq!(
+                self.lock_count.get(),
+                0,
+                "RenderPath::rewind() called while path is still locked by an in-flight submission!"
+            );
+            self.rewinds.set(self.rewinds.get().saturating_add(1));
+        }
+        fn fill_rule(&mut self, _: FillRule) {}
+        fn move_to(&mut self, _: f32, _: f32) {}
+        fn line_to(&mut self, _: f32, _: f32) {}
+        fn cubic_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+        fn close(&mut self) {}
+        fn add_render_path(&mut self, _: &dyn RenderPath, _: Mat2D) {}
+        fn add_render_path_self(&mut self, _: Mat2D) {}
+        fn add_raw_path(&mut self, _: nux_render_api::RawPathRef<'_>) {}
+    }
+
+    struct LockingRenderer {
+        locked_paths: Rc<RefCell<Vec<Rc<Cell<u32>>>>>,
+    }
+
+    impl Renderer for LockingRenderer {
+        fn save(&mut self) {}
+        fn restore(&mut self) {}
+        fn transform(&mut self, _: Mat2D) {}
+        fn modulate_opacity(&mut self, _: f32) {}
+        fn draw_path(&mut self, path: &dyn RenderPath, _: &dyn RenderPaint) {
+            if let Some(lp) = path.as_any().downcast_ref::<LockingPath>() {
+                lp.lock_count.set(lp.lock_count.get().saturating_add(1));
+                self.locked_paths
+                    .borrow_mut()
+                    .push(Rc::clone(&lp.lock_count));
+            }
+        }
+        fn clip_path(&mut self, path: &dyn RenderPath) {
+            if let Some(lp) = path.as_any().downcast_ref::<LockingPath>() {
+                lp.lock_count.set(lp.lock_count.get().saturating_add(1));
+                self.locked_paths
+                    .borrow_mut()
+                    .push(Rc::clone(&lp.lock_count));
+            }
+        }
+        fn draw_image(&mut self, _: Option<&dyn RenderImage>, _: ImageSampler, _: BlendMode, _: f32) {}
+        fn draw_image_mesh(
+            &mut self,
+            _: Option<&dyn RenderImage>,
+            _: ImageSampler,
+            _: Option<&dyn RenderBuffer>,
+            _: Option<&dyn RenderBuffer>,
+            _: Option<&dyn RenderBuffer>,
+            _: u32,
+            _: u32,
+            _: BlendMode,
+            _: f32,
+        ) {
+        }
+    }
+
+    struct LockingSubmissionFactory {
+        inner: nux_render_api::NullFactory,
+        submission_frame_id: Cell<u64>,
+        empty_paths_created: Cell<usize>,
+        paints_created: Cell<usize>,
+        rewinds: Rc<Cell<usize>>,
+        locked_paths: Rc<RefCell<Vec<Rc<Cell<u32>>>>>,
+    }
+
+    impl LockingSubmissionFactory {
+        fn new() -> Self {
+            Self {
+                inner: nux_render_api::NullFactory::new(),
+                submission_frame_id: Cell::new(1),
+                empty_paths_created: Cell::new(0),
+                paints_created: Cell::new(0),
+                rewinds: Rc::new(Cell::new(0)),
+                locked_paths: Rc::new(RefCell::new(Vec::new())),
+            }
+        }
+        fn make_renderer(&self) -> LockingRenderer {
+            LockingRenderer {
+                locked_paths: Rc::clone(&self.locked_paths),
+            }
+        }
+        /// Simulates `RenderContext::flush()` releasing all queued draws and
+        /// advancing the submission frame boundary.
+        fn flush_submission(&self) {
+            for lock in self.locked_paths.borrow_mut().drain(..) {
+                lock.set(lock.get().saturating_sub(1));
+            }
+            self.submission_frame_id
+                .set(self.submission_frame_id.get().wrapping_add(1));
+        }
+    }
+
+    impl Factory for LockingSubmissionFactory {
+        fn render_frame_id(&self) -> Option<u64> {
+            Some(self.submission_frame_id.get())
+        }
+        fn make_render_buffer(
+            &mut self,
+            kind: RenderBufferType,
+            flags: RenderBufferFlags,
+            size: usize,
+        ) -> Box<dyn RenderBuffer> {
+            self.inner.make_render_buffer(kind, flags, size)
+        }
+        fn make_linear_gradient(
+            &mut self,
+            sx: f32,
+            sy: f32,
+            ex: f32,
+            ey: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner
+                .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+        }
+        fn make_radial_gradient(
+            &mut self,
+            cx: f32,
+            cy: f32,
+            radius: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner
+                .make_radial_gradient(cx, cy, radius, colors, stops)
+        }
+        fn make_render_path(&mut self, path: RawPath, fill: FillRule) -> Box<dyn RenderPath> {
+            self.inner.make_render_path(path, fill)
+        }
+        fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+            self.empty_paths_created
+                .set(self.empty_paths_created.get().saturating_add(1));
+            Box::new(LockingPath {
+                lock_count: Rc::new(Cell::new(0)),
+                rewinds: Rc::clone(&self.rewinds),
+            })
+        }
+        fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+            self.paints_created
+                .set(self.paints_created.get().saturating_add(1));
+            self.inner.make_render_paint()
+        }
+        fn decode_image(&mut self, data: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+            self.inner.decode_image(data)
+        }
+    }
 
     let child_bytes = compile_luau_envelope(
         br#"
@@ -3707,8 +3880,8 @@ end
 "#,
     );
 
-    let recording = PersistentFactory::new(RecordingFactory::new());
-    let factory_ctx = recording.persistent_context().expect("persistent context");
+    let locking = PersistentFactory::new(LockingSubmissionFactory::new());
+    let factory_ctx = locking.persistent_context().expect("persistent context");
     let factory: Rc<RefCell<Box<dyn Factory>>> = Rc::new(RefCell::new(Box::new(factory_ctx)));
     let host = Rc::new(RefCell::new(EngineScriptHost::new()));
     {
@@ -3781,51 +3954,56 @@ end
         .expect("apply");
     player.step(&EngineStepInput::default()).expect("step");
 
-    // Frame 1: outer #1 (new path) -> nested child (new path) -> outer #2 same frame (MUST allocate fresh path!)
-    let mut r1 = recording.borrow().make_renderer();
+    // Submission 1: call player.draw() TWICE before flush_submission()!
+    // - Draw 1: outer#1 (new) -> nested child (new) -> outer#2 same-frame reset (new)
+    // - Draw 2 (still in Submission 1 before flush!): MUST allocate a fresh path instead
+    //   of rewinding Draw 1's locked path (would panic inside LockingPath::rewind!).
+    let mut r1 = locking.borrow().make_renderer();
     {
         let mut f = factory.borrow_mut();
         player.draw(&mut r1, f.as_mut());
+        player.draw(&mut r1, f.as_mut());
     }
-    let after_f1 = recording.borrow().stream();
-    let f1_empty_paths = after_f1
-        .lines()
-        .filter(|l| l.starts_with("makeEmptyRenderPath "))
-        .count();
-    let f1_paints = after_f1
-        .lines()
-        .filter(|l| l.starts_with("makeRenderPaint "))
-        .count();
     assert_eq!(
-        f1_empty_paths, 3,
-        "Frame 1 must allocate 3 paths (outer#1, child, outer#2 after nested draw):\n{after_f1}"
+        locking.borrow().empty_paths_created.get(),
+        4,
+        "Submission 1 must allocate 4 paths (outer#1, child, outer#2, plus 2nd player.draw() while still in flight)"
     );
     assert_eq!(
-        f1_paints, 2,
-        "Frame 1 Paint.with must deduplicate the two identical stroke paints into 1 + 1 child fill = 2:\n{after_f1}"
+        locking.borrow().rewinds.get(),
+        0,
+        "Submission 1 must emit zero rewinds while paths are locked in flight"
+    );
+    assert_eq!(
+        locking.borrow().paints_created.get(),
+        2,
+        "Submission 1 Paint.with must deduplicate repeated stroke paints into 1 + 1 child fill = 2"
     );
 
-    // Frame 2 & Frame 3: cross-frame Path:reset() must reuse the backend path (0 new makeEmptyRenderPath, 0 new makeRenderPaint!)
+    // Flush Submission 1, then draw Submissions 2 & 3: cross-frame Path:reset() must safely
+    // rewind & reuse the unlocked backend path (0 new makeEmptyRenderPath, 0 new makeRenderPaint!).
+    locking.borrow().flush_submission();
     for _ in 0..2 {
-        let mut r = recording.borrow().make_renderer();
-        let mut f = factory.borrow_mut();
-        player.draw(&mut r, f.as_mut());
+        let mut r = locking.borrow().make_renderer();
+        {
+            let mut f = factory.borrow_mut();
+            player.draw(&mut r, f.as_mut());
+        }
+        locking.borrow().flush_submission();
     }
-    let after_f3 = recording.borrow().stream();
-    let f3_empty_paths = after_f3
-        .lines()
-        .filter(|l| l.starts_with("makeEmptyRenderPath "))
-        .count();
-    let f3_paints = after_f3
-        .lines()
-        .filter(|l| l.starts_with("makeRenderPaint "))
-        .count();
     assert_eq!(
-        f3_empty_paths, 3,
-        "Frames 2-3 must reuse outer's backend path via rewind() (0 new makeEmptyRenderPath):\n{after_f3}"
+        locking.borrow().empty_paths_created.get(),
+        4,
+        "Submissions 2-3 must reuse outer's backend path via rewind() (0 new makeEmptyRenderPath)"
     );
     assert_eq!(
-        f3_paints, 2,
-        "Frames 2-3 must hit Paint.with cache (0 new makeRenderPaint):\n{after_f3}"
+        locking.borrow().rewinds.get(),
+        2,
+        "Submissions 2-3 must each rewind outer's backend path once after submission flush"
+    );
+    assert_eq!(
+        locking.borrow().paints_created.get(),
+        2,
+        "Submissions 2-3 must hit Paint.with cache (0 new makeRenderPaint)"
     );
 }

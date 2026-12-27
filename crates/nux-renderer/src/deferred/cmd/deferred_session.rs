@@ -946,6 +946,9 @@ impl Factory for DeferredSession {
     fn supports_layer_mask(&self) -> bool {
         DeferredCanvasHost::supports_layer_mask(self)
     }
+    fn render_frame_id(&self) -> Option<u64> {
+        self.factory.borrow().render_frame_id()
+    }
     fn ore(&mut self) -> Option<OreContextHandle> {
         Some(self.ore_context.clone())
     }

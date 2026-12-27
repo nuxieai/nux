@@ -315,11 +315,6 @@ pub trait ExternalScriptBackend {
     /// retired processor VM drops (called once per scene advance even when no
     /// `<canvas>` script defines an `advance` callback).
     fn poll_audio(&mut self) {}
-
-    /// Notify the scripting VM that a new top-level render frame has begun so
-    /// cross-frame `Path:reset()` rebuilds can safely reuse their backend
-    /// `RenderPath` while same-frame rebuilds still allocate a fresh path.
-    fn begin_render_frame(&mut self) {}
 }
 
 struct ScriptAsset {
@@ -547,13 +542,6 @@ impl ScriptTable {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.scripts.is_empty()
-    }
-
-    /// Advance the scripting VM's render-frame counter once per top-level frame.
-    pub fn begin_render_frame(&mut self) {
-        if let Some(backend) = self.external_backend.as_mut() {
-            backend.begin_render_frame();
-        }
     }
 
     /// Register or update a committed artboard template by name for `ScriptInputArtboard`,

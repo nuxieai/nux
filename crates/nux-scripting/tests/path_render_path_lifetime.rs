@@ -294,14 +294,25 @@ fn deferred_session_path_reuse_and_paint_cache_correctness_and_churn() {
                             p:lineTo(Vector(60, 50))
                             p:close()
                             renderer:drawPath(p, b)
-
-                            -- Same-frame eviction safety: > 256 unique paints in one frame must all replay exact colors.
-                            for i = 1, 300 do
-                                local c = 0xff000000 + i
-                                renderer:drawPath(p, Paint.with({ style = "fill", color = c }))
-                            end
-                        else
-                            -- Frame 2: cross-frame Path:reset() + repeated cached paint hit
+                        elseif frame == 2 then
+                            -- Second draw inside the SAME DeferredSession submission (before take_frame):
+                            -- must NOT rewind the in-flight path from draw 1!
+                            p:reset()
+                            p:moveTo(Vector(70, 70))
+                            p:lineTo(Vector(80, 70))
+                            p:close()
+                            local same_sub_hit = Paint.with({
+                                style = "stroke",
+                                color = 0xff112233,
+                                thickness = 3.5,
+                                join = "round",
+                                cap = "square",
+                                feather = 2.25,
+                                blendMode = "additive",
+                            })
+                            renderer:drawPath(p, same_sub_hit)
+                        elseif frame == 3 then
+                            -- Next submission (after take_frame): cross-frame Path:reset() + resident Paint.with cache HIT!
                             p:reset()
                             p:moveTo(Vector(1, 2))
                             p:lineTo(Vector(3, 4))
@@ -316,6 +327,12 @@ fn deferred_session_path_reuse_and_paint_cache_correctness_and_churn() {
                                 blendMode = "additive",
                             })
                             renderer:drawPath(p, hit)
+                        else
+                            -- Same-frame eviction safety: > 256 unique paints in one frame must all replay exact colors.
+                            for i = 1, 300 do
+                                local c = 0xff000000 + i
+                                renderer:drawPath(p, Paint.with({ style = "fill", color = c }))
+                            end
                         end
                     end,
                 }
@@ -333,14 +350,23 @@ fn deferred_session_path_reuse_and_paint_cache_correctness_and_churn() {
         factory: PersistentFactory::new(RecordingFactory::new()),
     };
 
-    // Frame 1
-    vm.advance_render_frame();
-    let mut screen = session.make_screen_renderer(0);
-    instance
-        .call_draw(&mut factory, screen.as_mut(), &mut host)
-        .unwrap();
-    drop(screen);
+    // Submission 1: TWO separate call_draw() invocations before take_frame()
+    // (no manual advance_render_frame — DeferredSession drives render_frame_id!).
+    {
+        let mut screen = session.make_screen_renderer(0);
+        instance
+            .call_draw(&mut factory, screen.as_mut(), &mut host)
+            .unwrap();
+        instance
+            .call_draw(&mut factory, screen.as_mut(), &mut host)
+            .unwrap();
+    }
     let frame1 = take_frame(&mut factory.borrow_mut());
+    let f1_counts = count_deferred_commands(&frame1.commands, &frame1.blobs);
+    assert_eq!(f1_counts.make_empty_path, 3, "{f1_counts:?}");
+    assert_eq!(f1_counts.path_rewind, 0, "{f1_counts:?}");
+    assert_eq!(f1_counts.resource_new_version, 0, "{f1_counts:?}");
+    assert_eq!(f1_counts.draw_path, 3, "{f1_counts:?}");
     replayer.replay_frame(&frame1, &mut sink);
     assert_eq!(replayer.dropped_draws(), 0);
 
@@ -349,7 +375,7 @@ fn deferred_session_path_reuse_and_paint_cache_correctness_and_churn() {
         .lines()
         .filter(|line| line.starts_with("drawPath "))
         .collect();
-    assert_eq!(f1_draws.len(), 302, "{f1_stream}");
+    assert_eq!(f1_draws.len(), 3, "{f1_stream}");
     // Draw 0: mutated `a` (CoW detached) with first path (0,0 -> 10,0 -> 10,10)
     assert!(
         f1_draws[0].contains("points=[(0,0),(10,0),(10,10)]")
@@ -371,27 +397,33 @@ fn deferred_session_path_reuse_and_paint_cache_correctness_and_churn() {
         "expected {expected_cached_paint}, got: {}",
         f1_draws[1]
     );
-    // Draws 2..302: all 300 same-frame unique paints replayed with exact colors (zero same-frame recycle corruption)
-    for (idx, line) in f1_draws[2..].iter().enumerate() {
-        let expected_color = format!("style=fill,color=0x{:08x}", 0xff00_0000u32 + (idx as u32) + 1);
-        assert!(
-            line.contains(&expected_color),
-            "same-frame draw {idx} color corrupted: expected {expected_color}, got {line}"
-        );
-    }
+    // Draw 2: second draw in the same submission (70,70 -> 80,70) without rewinding Draw 1
+    assert!(
+        f1_draws[2].contains("points=[(70,70),(80,70)]")
+            && f1_draws[2].contains(&expected_cached_paint),
+        "expected {expected_cached_paint}, got: {}",
+        f1_draws[2]
+    );
 
-    // Frame 2: cross-frame Path:reset() must emit PathRewind (0 MakeEmptyPath!) and Paint.with must be a cache HIT (0 MakePaint!)
-    vm.advance_render_frame();
-    let mut screen = session.make_screen_renderer(0);
-    instance
-        .call_draw(&mut factory, screen.as_mut(), &mut host)
-        .unwrap();
-    drop(screen);
+    // Submission 2 (take_frame automatically advanced DeferredSession::render_frame_id):
+    // cross-frame Path:reset() must emit PathRewind (0 MakeEmptyPath) and resident Paint.with
+    // must hit cache with 0 MakePaint and 0 Paint* setter commands!
+    {
+        let mut screen = session.make_screen_renderer(0);
+        instance
+            .call_draw(&mut factory, screen.as_mut(), &mut host)
+            .unwrap();
+    }
     let frame2 = take_frame(&mut factory.borrow_mut());
     let f2_counts = count_deferred_commands(&frame2.commands, &frame2.blobs);
     assert_eq!(f2_counts.make_empty_path, 0, "{f2_counts:?}");
     assert_eq!(f2_counts.make_path, 0, "{f2_counts:?}");
     assert_eq!(f2_counts.path_rewind, 1, "{f2_counts:?}");
+    assert_eq!(f2_counts.make_paint, 0, "{f2_counts:?}");
+    assert_eq!(f2_counts.paint_setters, 0, "{f2_counts:?}");
+    // The 2 replaced same-frame RenderPaths from Submission 1 queue DestroyResource
+    // into Submission 2's buffer when take_frame() drains pending destroys (0 paint destroys).
+    assert_eq!(f2_counts.destroy_resource, 2, "{f2_counts:?}");
     assert_eq!(f2_counts.resource_new_version, 0, "{f2_counts:?}");
     assert_eq!(f2_counts.draw_path, 1, "{f2_counts:?}");
     replayer.replay_frame(&frame2, &mut sink);
@@ -407,6 +439,33 @@ fn deferred_session_path_reuse_and_paint_cache_correctness_and_churn() {
             && last_draw.contains(&expected_cached_paint),
         "frame 2 replay mismatch: {last_draw}"
     );
+
+    // Submission 3: >256 unique paints in one frame (eviction safety — zero same-frame recycle corruption)
+    {
+        let mut screen = session.make_screen_renderer(0);
+        instance
+            .call_draw(&mut factory, screen.as_mut(), &mut host)
+            .unwrap();
+    }
+    let frame3 = take_frame(&mut factory.borrow_mut());
+    let f3_counts = count_deferred_commands(&frame3.commands, &frame3.blobs);
+    assert_eq!(f3_counts.resource_new_version, 0, "{f3_counts:?}");
+    assert_eq!(f3_counts.draw_path, 300, "{f3_counts:?}");
+    replayer.replay_frame(&frame3, &mut sink);
+    assert_eq!(replayer.dropped_draws(), 0);
+    let f3_stream = sink.factory.borrow().stream();
+    let f3_draws: Vec<&str> = f3_stream
+        .lines()
+        .filter(|line| line.starts_with("drawPath "))
+        .collect();
+    assert_eq!(f3_draws.len(), 304, "{f3_stream}");
+    for (idx, line) in f3_draws[4..].iter().enumerate() {
+        let expected_color = format!("style=fill,color=0x{:08x}", 0xff00_0000u32 + (idx as u32) + 1);
+        assert!(
+            line.contains(&expected_color),
+            "same-frame draw {idx} color corrupted: expected {expected_color}, got {line}"
+        );
+    }
 
     // --- 2. Long-running toto-intro R4-style animation loop (60 frames x 54 reset paths + 195 Paint.with) ---
     let session2 = DeferredSession::with_caps(ReplayCaps::default());
@@ -490,7 +549,7 @@ fn deferred_session_path_reuse_and_paint_cache_correctness_and_churn() {
     let mut max_live_paints = 0usize;
 
     for frame_idx in 0..60usize {
-        vm2.advance_render_frame();
+        // No manual vm2.advance_render_frame(): DeferredSession::take_frame() drives it!
         let mut screen = session2.make_screen_renderer(0);
         instance2
             .call_draw(&mut factory2, screen.as_mut(), &mut host)
@@ -546,6 +605,124 @@ fn deferred_session_path_reuse_and_paint_cache_correctness_and_churn() {
     assert!(
         max_live_paints <= 384,
         "live backend paints must remain strictly bounded (<= 384), got {max_live_paints}"
+    );
+}
+
+#[test]
+fn switching_factory_invalidates_cached_render_path_for_clean_and_reset_draws() {
+    use nux_scripting::ScriptingVm as _;
+    let mut factory_a = PersistentFactory::new(RecordingFactory::new());
+    let mut factory_b = PersistentFactory::new(RecordingFactory::new());
+    let vm = ScriptVm::new();
+    vm.install_render_factory(&mut factory_a).unwrap();
+    vm.install_rive_globals().unwrap();
+
+    let chunk = vm
+        .load(
+            "factory-switch-path",
+            r#"
+            local p = Path.new()
+            p:moveTo(Vector(0, 0))
+            p:lineTo(Vector(10, 0))
+            p:close()
+            local paint = Paint.with({ style = "fill", color = 0xff112233 })
+            local call = 0
+            return function(_)
+                return {
+                    draw = function(self, renderer)
+                        call += 1
+                        if call == 1 then
+                            -- Factory A: initial build
+                            renderer:drawPath(p, paint)
+                        elseif call == 2 then
+                            -- Factory B (clean path!): must allocate fresh path in Factory B
+                            renderer:drawPath(p, Paint.with({ style = "fill", color = 0xff112233 }))
+                        else
+                            -- Factory B (next frame reset): must allocate/rewind in Factory B, never A
+                            p:reset()
+                            p:moveTo(Vector(5, 5))
+                            p:lineTo(Vector(15, 5))
+                            p:close()
+                            renderer:drawPath(p, Paint.with({ style = "fill", color = 0xff112233 }))
+                        end
+                    end,
+                }
+            end
+            "#,
+        )
+        .unwrap();
+    let generator: nux_scripting::luau::Function = chunk.call(()).unwrap();
+    let table: nux_scripting::luau::Table = generator.call(nux_scripting::luau::Value::Nil).unwrap();
+    let mut instance = vm.script_instance_from_table(table);
+    let mut host = NoopScriptHost;
+
+    // Frame 1 on Factory A
+    vm.advance_render_frame();
+    let mut renderer_a = factory_a.borrow().make_renderer();
+    instance
+        .call_draw(&mut factory_a, &mut renderer_a, &mut host)
+        .unwrap();
+    assert_eq!(
+        factory_a
+            .borrow()
+            .stream()
+            .lines()
+            .filter(|l| l.starts_with("makeEmptyRenderPath "))
+            .count(),
+        1
+    );
+
+    // Switch VM to Factory B (simulating route_to_import_factory across domains)
+    vm.route_to_import_factory(&mut factory_b);
+
+    // Frame 2 on Factory B (clean draw): Factory B must create its own RenderPath!
+    vm.advance_render_frame();
+    let mut renderer_b1 = factory_b.borrow().make_renderer();
+    instance
+        .call_draw(&mut factory_b, &mut renderer_b1, &mut host)
+        .unwrap();
+    let b_after_clean = factory_b.borrow().stream();
+    assert_eq!(
+        b_after_clean
+            .lines()
+            .filter(|l| l.starts_with("makeEmptyRenderPath "))
+            .count(),
+        1,
+        "Factory B must allocate its own RenderPath on clean redraw after factory switch:\n{b_after_clean}"
+    );
+    assert!(
+        b_after_clean.contains("points=[(0,0),(10,0)]"),
+        "{b_after_clean}"
+    );
+
+    // Frame 3 on Factory B (cross-frame reset): reuses Factory B's own RenderPath (no new alloc!)
+    vm.advance_render_frame();
+    let mut renderer_b2 = factory_b.borrow().make_renderer();
+    instance
+        .call_draw(&mut factory_b, &mut renderer_b2, &mut host)
+        .unwrap();
+    let b_after_reset = factory_b.borrow().stream();
+    assert_eq!(
+        b_after_reset
+            .lines()
+            .filter(|l| l.starts_with("makeEmptyRenderPath "))
+            .count(),
+        1,
+        "Factory B must reuse its own RenderPath across frames:\n{b_after_reset}"
+    );
+    assert!(
+        b_after_reset.contains("points=[(5,5),(15,5)]"),
+        "{b_after_reset}"
+    );
+    // Factory A was untouched after the switch
+    assert_eq!(
+        factory_a
+            .borrow()
+            .stream()
+            .lines()
+            .filter(|l| l.starts_with("drawPath "))
+            .count(),
+        1
     );
 }
 mod support;

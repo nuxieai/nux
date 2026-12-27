@@ -278,6 +278,9 @@ impl Factory for NativeVulkanFactory {
     fn supports_layer_mask(&self) -> bool {
         self.core.supports_layer_mask()
     }
+    fn render_frame_id(&self) -> Option<u64> {
+        self.core.render_frame_id()
+    }
     fn max_texture_size(&self) -> u32 {
         self.core.max_texture_size()
     }

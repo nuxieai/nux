@@ -3294,6 +3294,18 @@ pub trait Factory {
         None
     }
 
+    /// Monotonic submission-frame identifier when this factory tracks frame
+    /// submission boundaries (`None` for stateless or mock factories).
+    ///
+    /// Remains constant throughout a single submission (across multiple scene
+    /// draws, nested components, or backdrop/interleaved passes) and advances
+    /// only once the prior submission has been sealed/flushed so cross-frame
+    /// `RenderPath::rewind()` and paint recycling never mutate in-flight
+    /// resources.
+    fn render_frame_id(&self) -> Option<u64> {
+        None
+    }
+
     /// Source `RenderContext::renderContext()` returns itself. A persistent
     /// proxy uses this predicate to return its own retained identity, avoiding
     /// a self-owning cycle on the concrete Rust factory.
@@ -3536,6 +3548,9 @@ impl Factory for PersistentFactoryContext {
     fn persistent_context(&self) -> Option<PersistentFactoryContext> {
         Some(self.clone())
     }
+    fn render_frame_id(&self) -> Option<u64> {
+        self.with_factory(|factory| factory.render_frame_id())
+    }
     fn is_render_context(&self) -> bool {
         self.with_factory(|factory| factory.is_render_context())
     }
@@ -3696,6 +3711,9 @@ impl<F: Factory + 'static> Factory for PersistentFactory<F> {
         let identity = Rc::as_ptr(&self.access).cast::<()>();
         let access: Rc<dyn PersistentFactoryAccess> = self.access.clone();
         Some(PersistentFactoryContext { access, identity })
+    }
+    fn render_frame_id(&self) -> Option<u64> {
+        self.borrow().render_frame_id()
     }
 
     fn is_render_context(&self) -> bool {

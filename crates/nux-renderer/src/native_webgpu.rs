@@ -151,6 +151,9 @@ impl Factory for NativeWebGpuFactory {
     fn supports_layer_mask(&self) -> bool {
         self.core.supports_layer_mask()
     }
+    fn render_frame_id(&self) -> Option<u64> {
+        self.core.render_frame_id()
+    }
     // The device's, not the core's: a canvas goes through no check of the core's
     // number, which stays at upstream's 2,048.
     fn max_texture_size(&self) -> u32 {
