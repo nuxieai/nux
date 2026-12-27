@@ -102,6 +102,21 @@ component App
 ",
         ),
         (
+            "nuxie/realtime",
+            "\
+use watchTopic from \"nuxie/realtime\"
+
+event client started()
+
+component App
+  resource live_tick = watchTopic(\"support\", \"inbox\")
+  on started
+    go
+  action go
+    exit
+",
+        ),
+        (
             "nuxie/messages",
             "\
 use push from \"nuxie/messages\"

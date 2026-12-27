@@ -1,0 +1,5 @@
+// nuxie/realtime — host = "nuxie/experience@1"
+// Live invalidation counter for customer- or public-scoped App realtime topics.
+// Pass the returned revision counter into a resource ask to auto-refresh on push.
+
+source watchTopic(tool: string, topic: string): number  needs cloud, realtime.<tool>.<topic>

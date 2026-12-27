@@ -2558,3 +2558,152 @@ required = [
     assert_eq!(explain_lib_code, CLEAN, "{explain_lib_out}");
     assert!(explain_lib_out.contains("customerRecord"), "{explain_lib_out}");
 }
+
+#[test]
+fn nux_check_enforces_nuxie_realtime_capabilities_and_standalone_refusal() {
+    let dir = TempDir::new("nuxie-realtime");
+    dir.write(
+        "main.pr",
+        r#"use watchTopic from "nuxie/realtime"
+
+shape ChatMessage
+  id: string
+  body: string
+
+shape ThreadMessages
+  messages: ChatMessage[]
+
+source listMessages(thread_id: string, tick: number): ThreadMessages  needs cloud, functions.support.list_messages
+
+routes nav
+  chat "/"
+
+event client started()
+
+component App
+  state thread_id = "t1"
+  resource live_tick = watchTopic("support", "inbox")
+  resource messages = listMessages(thread_id=thread_id, tick=live_tick)
+
+  on started
+    open
+
+  action open
+    nav = push(nav, path("chat"))
+
+  view
+    for e in stack(nav) key=e.id
+      Chat(tick=live_tick, count=length(messages.messages))
+
+component Chat
+  props
+    tick: number
+    count: number
+
+  view
+    column
+      text `rev ${tick}` id="tick"
+      text `${count} messages` id="count"
+"#,
+    );
+    dir.write(
+        "main.test.pr",
+        r#"test "nuxie/realtime runs cleanly with given and answers"
+  provide ui, cloud, realtime.support.inbox, functions.support.list_messages
+  given live_tick = 1
+  given messages = ThreadMessages(messages=[ChatMessage(id="m1", body="Hello")])
+  event started
+  expect text "tick" == "rev 1"
+  expect text "count" == "1 messages"
+
+test "watchTopic answers triggers dependent refetch"
+  provide ui, cloud, realtime.support.inbox, functions.support.list_messages
+  event started
+  expect called watchTopic tool="support" topic="inbox"
+  expect called listMessages thread_id="t1" tick=0
+  listMessages answers messages=[ChatMessage(id="m1", body="Initial")]
+  expect text "count" == "1 messages"
+  watchTopic answers 2
+  expect text "tick" == "rev 2"
+  expect called listMessages thread_id="t1" tick=2
+  listMessages answers messages=[ChatMessage(id="m1", body="Hi"), ChatMessage(id="m2", body="New")]
+  expect text "count" == "2 messages"
+"#,
+    );
+    dir.write(
+        "nux.toml",
+        r#"[app]
+platform = "nuxie"
+
+[capabilities]
+required = [
+  "realtime.support.inbox",
+  "functions.support.list_messages",
+]
+"#,
+    );
+    let dir_s = dir.path.to_str().unwrap();
+
+    // 1. Complete `[capabilities].required` passes `nux check` and `.test.pr`.
+    let (code, out) = call(&["check", dir_s]);
+    assert_eq!(code, CLEAN, "expected clean nux check:\n{out}");
+
+    // 2. Omitting `realtime.support.inbox` refuses with `capability.undeclared`.
+    dir.write(
+        "nux.toml",
+        r#"[app]
+platform = "nuxie"
+
+[capabilities]
+required = [
+  "functions.support.list_messages",
+]
+"#,
+    );
+    let (code, out) = call(&["check", dir_s, "--json"]);
+    assert_eq!(code, REFUSED, "missing realtime capability must refuse:\n{out}");
+    assert!(
+        out.contains("capability.undeclared") && out.contains("realtime.support.inbox"),
+        "{out}"
+    );
+
+    // 3. `--standalone` refuses `"nuxie/realtime"`.
+    dir.write(
+        "nux.toml",
+        r#"[app]
+platform = "nuxie"
+
+[capabilities]
+required = [
+  "realtime.support.inbox",
+  "functions.support.list_messages",
+]
+"#,
+    );
+    let (code, out) = call(&["check", dir_s, "--standalone", "--json"]);
+    assert_eq!(code, REFUSED, "--standalone must refuse nuxie/realtime:\n{out}");
+    assert!(out.contains("standalone.platform_library"), "{out}");
+
+    // 4. `nux explain nuxie/realtime` documents `watchTopic` and its `needs` clause.
+    let (explain_code, explain_out) = call(&["explain", "nuxie/realtime"]);
+    assert_eq!(explain_code, CLEAN, "{explain_out}");
+    assert!(
+        explain_out.contains("watchTopic") && explain_out.contains("realtime.<tool>.<topic>"),
+        "{explain_out}"
+    );
+
+    // 5. Dynamic `topic` refuses with `capability.dynamic_argument`.
+    dir.write(
+        "main.pr",
+        r#"use watchTopic from "nuxie/realtime"
+
+component App
+  state topic_name = "inbox"
+  resource live_tick = watchTopic("support", topic_name)
+"#,
+    );
+    dir.write("main.test.pr", "");
+    let (dyn_code, dyn_out) = call(&["check", dir_s, "--json"]);
+    assert_eq!(dyn_code, REFUSED, "dynamic topic must refuse:\n{dyn_out}");
+    assert!(dyn_out.contains("capability.dynamic_argument"), "{dyn_out}");
+}

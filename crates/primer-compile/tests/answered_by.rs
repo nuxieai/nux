@@ -174,3 +174,25 @@ fn w54_function_externs_are_answered_by_structured_function_targets() {
     let decoded = primer_plan::decode_plan(&encoded).expect("decode function-targeted plan");
     assert_eq!(decoded, *plan.tables());
 }
+
+const REALTIME: &str = "\
+use watchTopic from \"nuxie/realtime\"
+
+event client started()
+
+component App
+  resource live_tick = watchTopic(\"support\", \"inbox\")
+
+  on started
+    noop
+
+  action noop
+    exit
+";
+
+#[test]
+fn nuxie_realtime_watch_topic_is_answered_by_library() {
+    let files = [("main.pr", REALTIME)];
+    let plan = compile(&files, "main", &HEADER).unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
+    assert_eq!(rows(&plan), [row("watchTopic", Place::Server, true, "library nuxie/realtime")]);
+}

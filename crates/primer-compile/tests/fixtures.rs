@@ -446,6 +446,14 @@ fn the_library_texts_read_into_their_declarations() {
         assert_eq!(need_texts(&source.needs), ["cloud", expected_cap]);
     }
 
+    let realtime = clean(shipped("nuxie/realtime"));
+    assert_eq!(names(&realtime), ["watchTopic"]);
+    let Some(Declaration::Send(watch)) = realtime.declarations.first() else { panic!() };
+    assert!(watch.source);
+    assert!(watch.place.is_none());
+    assert!(watch.answer.is_some());
+    assert_eq!(need_texts(&watch.needs), ["cloud", "realtime.<tool>.<topic>"]);
+
     let messages = clean(shipped("nuxie/messages"));
     assert_eq!(names(&messages), ["push", "email", "sms"]);
     for decl in &messages.declarations {
