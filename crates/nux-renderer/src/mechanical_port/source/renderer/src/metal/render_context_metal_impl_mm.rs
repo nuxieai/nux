@@ -3088,6 +3088,33 @@ pub mod source_execution {
         pub fn unmap(&mut self) {
             unsafe { (&mut *self.base).unmap() };
         }
+        /// Allocates a fresh shared `MTLBuffer` backing for `slot`, orphaning
+        /// the previous GPU-in-use backing (still retained by any uncommitted
+        /// `MTLCommandBuffer`) so CPU writes never alias uncommitted draws or
+        /// panic when a mid-frame split is blocked by an active ORE borrow.
+        pub fn replace_slot_with_fresh_backing<E: MetalExecution>(
+            &mut self,
+            metal: &mut E,
+            slot: usize,
+        ) -> bool {
+            let size = self.base.sizeInBytes();
+            let Some(entry) = self.m_buffers.get_mut(slot) else {
+                return false;
+            };
+            let handle = gpu_call(
+                metal,
+                self.m_gpu.handle(),
+                "newBufferWithLength:options:",
+                vec![u(size as u64), u(0)],
+            )
+            .and_then(|handle| metal.take_owned(handle, MetalObjectKind::Buffer));
+            let Some(fresh) = handle else {
+                return false;
+            };
+            unsafe { ManuallyDrop::drop(entry) };
+            *entry = ManuallyDrop::new(fresh);
+            true
+        }
     }
 
     impl Drop for RenderBufferMetal {

@@ -6140,12 +6140,104 @@ fragment float4 fs_main(texture2d<float> tex [[texture(0)]], sampler samp [[samp
         context.notify_external_command_buffers_committed();
         assert_eq!(enqueued_sub.wait(), Ok(()));
 
-        // 3. If a caller commits a suspended external CB directly behind ORE's
+        // 3. Post-`end_frame_external()` upload before caller commits must
+        //    serialize via blit on the pending CB so an earlier blit on that
+        //    CB cannot clobber the newer upload when the CB executes!
+        let tex = context
+            .makeTexture(&TextureDesc {
+                r#type: TextureType::texture2D,
+                format: TextureFormat::rgba8unorm,
+                width: 2,
+                height: 2,
+                depthOrArrayLayers: 1,
+                numMipmaps: 1,
+                sampleCount: 1,
+                ..TextureDesc::default()
+            })
+            .expect("uploadable texture");
+        let tex_metal = tex
+            .downcast_ref::<TextureMetal>()
+            .expect("TextureMetal");
+        let pending_cb = queue.commandBuffer().expect("pending external CB");
+        assert!(context.begin_frame_with_external_command_buffer(
+            &FrameDescriptor::new(0, 2),
+            pending_cb.clone(),
+        ));
+        tex_metal.markBound();
+        let old_px = [255_u8, 0, 0, 255].repeat(4);
+        tex_metal
+            .upload(&TextureDataDesc {
+                data: Some(&old_px),
+                dataSize: old_px.len() as u32,
+                bytesPerRow: 8,
+                rowsPerImage: 2,
+                mipLevel: 0,
+                layer: 0,
+                x: 0,
+                y: 0,
+                z: 0,
+                width: 2,
+                height: 2,
+                depth: 1,
+            })
+            .expect("intra-CB blit upload #1");
+        let pending_sub = context
+            .end_frame_external()
+            .expect("finalized external submission");
+        // Now upload newer pixels BEFORE committing `pending_cb`: must blit
+        // AFTER upload #1 on `pending_cb`, not race via CPU `replaceRegion`.
+        let new_px = [0_u8, 255, 0, 255].repeat(4);
+        tex_metal
+            .upload(&TextureDataDesc {
+                data: Some(&new_px),
+                dataSize: new_px.len() as u32,
+                bytesPerRow: 8,
+                rowsPerImage: 2,
+                mipLevel: 0,
+                layer: 0,
+                x: 0,
+                y: 0,
+                z: 0,
+                width: 2,
+                height: 2,
+                depth: 1,
+            })
+            .expect("post-finalize pre-commit blit upload #2");
+        pending_cb.commit();
+        context.notify_external_command_buffers_committed();
+        assert_eq!(pending_sub.wait(), Ok(()));
+        if let Some(mtl_tex) = tex_metal.mtlTexture()
+            && mtl_tex.storageMode() != objc2_metal::MTLStorageMode::Private
+        {
+            let mut readback = [0_u8; 16];
+            unsafe {
+                mtl_tex.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                    std::ptr::NonNull::new(readback.as_mut_ptr().cast()).expect("nonnull"),
+                    8,
+                    objc2_metal::MTLRegion {
+                        origin: objc2_metal::MTLOrigin { x: 0, y: 0, z: 0 },
+                        size: objc2_metal::MTLSize {
+                            width: 2,
+                            height: 2,
+                            depth: 1,
+                        },
+                    },
+                    0,
+                );
+            }
+            assert_eq!(
+                &readback[0..4],
+                &[0, 255, 0, 255],
+                "upload #2 after end_frame_external must win over earlier blit #1"
+            );
+        }
+
+        // 4. If a caller commits a suspended external CB directly behind ORE's
         //    back, `end_frame_external()` must NOT call `addCompletedHandler:`
         //    post-commit; it drains and retires cleanly under MTL_DEBUG_LAYER=1.
         let cb = queue.commandBuffer().expect("external CB");
         assert!(context.begin_frame_with_external_command_buffer(
-            &FrameDescriptor::new(0, 2),
+            &FrameDescriptor::new(0, 3),
             cb.clone(),
         ));
         assert!(context.suspend_external_command_buffer());
