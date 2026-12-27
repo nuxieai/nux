@@ -486,3 +486,39 @@ fn worker_failure_drains_nested_observers_and_notifies_waiters() {
     );
     assert_eq!(unsafe { nux_executor_release(executor) }, NuxStatus::Ok);
 }
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn worker_thread_runs_at_user_interactive_qos_on_apple() {
+    // From Apple SDK `<pthread/pthread.h>` and `<pthread/qos.h>`:
+    // `pthread_t` is `struct _opaque_pthread_t *` (`*mut c_void`).
+    unsafe extern "C" {
+        fn pthread_self() -> *mut c_void;
+        fn pthread_get_qos_class_np(
+            thread: *mut c_void,
+            qos_class: *mut std::ffi::c_uint,
+            relative_priority: *mut std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+
+    let executor = create();
+    let (tx, rx) = mpsc::channel();
+    let (ctx, released) = task(move || {
+        let mut qos_class: std::ffi::c_uint = 0;
+        let mut relative_priority: std::ffi::c_int = -1;
+        let rc = unsafe {
+            pthread_get_qos_class_np(pthread_self(), &mut qos_class, &mut relative_priority)
+        };
+        let _ = tx.send((rc, qos_class, relative_priority));
+    });
+    assert_eq!(
+        unsafe { nux_executor_submit(executor, ctx, Some(invoke), Some(release)) },
+        NuxStatus::Ok
+    );
+    let observed = rx.recv_timeout(Duration::from_secs(5));
+    assert_eq!(observed, Ok((0, QOS_CLASS_USER_INTERACTIVE, 0)));
+    assert_eq!(unsafe { nux_executor_close(executor) }, NuxStatus::Ok);
+    assert!(wait(executor, 5000));
+    assert_eq!(released.recv_timeout(Duration::from_secs(5)), Ok(()));
+    assert_eq!(unsafe { nux_executor_release(executor) }, NuxStatus::Ok);
+}

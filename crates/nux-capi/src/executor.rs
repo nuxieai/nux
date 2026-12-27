@@ -6,6 +6,32 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, ThreadId};
 use std::time::Duration;
 
+#[cfg(target_vendor = "apple")]
+const QOS_CLASS_USER_INTERACTIVE: std::ffi::c_uint = 0x21;
+
+/// Promote the dedicated native runtime worker thread to
+/// `QOS_CLASS_USER_INTERACTIVE` on Apple platforms so iOS/macOS schedule
+/// rendering and scripting on performance cores rather than relegating an
+/// unspecified-QoS thread to efficiency cores.
+#[cfg(target_vendor = "apple")]
+fn promote_worker_thread_qos() {
+    // From Apple SDK `<sys/qos.h>` / `<pthread/qos.h>`:
+    // `int pthread_set_qos_class_self_np(qos_class_t __qos_class, int __relative_priority);`
+    // where `qos_class_t` is `unsigned int` and `QOS_CLASS_USER_INTERACTIVE == 0x21`.
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(
+            qos_class: std::ffi::c_uint,
+            relative_priority: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+    // Best-effort scheduling hint; executor startup should still succeed if an
+    // environment disallows changing the thread QoS class.
+    let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn promote_worker_thread_qos() {}
+
 /// Invoked without executor locks. Must not unwind or throw across C.
 pub type NuxExecutorCallback = Option<unsafe extern "C" fn(*mut c_void)>;
 
@@ -133,6 +159,7 @@ pub unsafe extern "C" fn nux_executor_new(out: *mut *const NuxExecutor) -> NuxSt
         let spawn = thread::Builder::new()
             .name("com.nuxie.runtime.native".into())
             .spawn(move || {
+                promote_worker_thread_qos();
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     worker_shared.lock().worker = Some(thread::current().id());
                     if ready_tx.send(()).is_ok() {
