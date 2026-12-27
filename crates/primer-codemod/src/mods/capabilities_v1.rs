@@ -56,7 +56,7 @@ impl Codemod for CapabilitiesV1 {
             .iter()
             .map(|table| table.name.text.as_str())
             .collect();
-        let top_level_here_bound = is_locally_bound(ctx.parsed, "here");
+        let top_level_here_bound = is_value_bound_top_level(ctx.parsed, "here");
 
         for decl in &ctx.parsed.file.declarations {
             match decl {
@@ -713,6 +713,36 @@ fn migrate_single_task(
     }
 
     true
+}
+
+fn is_value_bound_top_level(parsed: &primer_compile::syntax::Parsed, symbol: &str) -> bool {
+    if parsed
+        .file
+        .uses
+        .iter()
+        .any(|used| used.names.iter().any(|n| n.local().text == symbol))
+    {
+        return true;
+    }
+    if parsed.file.tables.iter().any(|table| table.name.text == symbol) {
+        return true;
+    }
+    parsed.file.declarations.iter().any(|decl| match decl {
+        Declaration::Resource(d) => d.name.text == symbol,
+        Declaration::Derive(d) => d.name.text == symbol,
+        Declaration::Function(d) => d.name.text == symbol,
+        Declaration::Shape(d) => d.name.text == symbol,
+        Declaration::Send(d) => d.name.text == symbol,
+        Declaration::Operation(d) => d.name.text == symbol,
+        Declaration::Component(_)
+        | Declaration::Style(_)
+        | Declaration::Event(_)
+        | Declaration::Keyframes(_)
+        | Declaration::Haptic(_)
+        | Declaration::Tag(_)
+        | Declaration::Theme(_)
+        | Declaration::Font(_) => false,
+    })
 }
 
 fn component_declares_name(comp: &Component, target: &str) -> bool {
@@ -1608,5 +1638,32 @@ component App
                 report.reviews
             );
         }
+
+        // Non-value declarations named `here` (e.g. `haptic`, `keyframes`) do not
+        // bind `here` in the value namespace, so legacy presence reads still migrate.
+        let non_value_src = "\
+haptic here = \"success\"
+
+component App
+  derive away = not here
+";
+        let report = run_codemod(
+            codemod,
+            &[("main.pr".to_owned(), non_value_src.to_owned())],
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("non-value haptic declaration should not block here migration");
+        assert!(report.reviews.is_empty(), "{:?}", report.reviews);
+        assert_eq!(report.files.len(), 1);
+        assert!(
+            report.files[0].after.contains("use app from \"nux/app\""),
+            "{}",
+            report.files[0].after
+        );
+        assert!(
+            report.files[0].after.contains("derive away = not app.open"),
+            "{}",
+            report.files[0].after
+        );
     }
 }
