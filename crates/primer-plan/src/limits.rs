@@ -122,11 +122,12 @@ pub const MAX_REQUESTS: u32 = 64;
 /// step, and is looked at at most once more than the tasks that fire.
 pub const MAX_TASKS: u32 = 64;
 
-/// The most actions one step runs: the event's; one for the owed action it
-/// settles (the entry's `do` or its `else`), of which a record owes at
-/// most one; and one per task firing, its action, since a task fires at
-/// most once in a step.
-pub const MAX_STEP_ACTIONS: u32 = 1 + 1 + MAX_TASKS;
+/// The most actions one step runs: the event's; one for an owed entry it
+/// settles (the entry's `do` or its `else`), of which a record owes at most
+/// one; up to one per task for owed tasks settled in the step; and up to one
+/// per task firing in the step (a rearmed timed task can both settle a prior
+/// owed obligation and fire its new arming in one step).
+pub const MAX_STEP_ACTIONS: u32 = 1 + 1 + 2 * MAX_TASKS;
 
 /// The most effects one step returns: a `note` when a record starts; for
 /// each request of each action it runs at most three (a `go` with `replace`
