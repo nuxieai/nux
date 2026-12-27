@@ -216,7 +216,19 @@ pub struct StepResult {
 /// returns the record exactly as it came, with no effects, and the view as
 /// settled against it (on the server, empty).
 pub fn step(plan: &Plan, record: Record, view: View, event: Event) -> StepResult {
-    run(plan, record, view, event, false, false, &[], &[]).0
+    run(plan, record, view, event, false, false, &[], &[], None).0
+}
+
+/// Like [`step`], enforcing an optional [`crate::CapabilityGate`] across task
+/// arming/firing, owed delivery settlement, and scene/action dispatch.
+pub fn step_with_gate(
+    plan: &Plan,
+    record: Record,
+    view: View,
+    event: Event,
+    gate: Option<&crate::CapabilityGate>,
+) -> StepResult {
+    run(plan, record, view, event, false, false, &[], &[], gate).0
 }
 
 /// Standalone local relaunch variant of [`step`]: resumes an already-presented
@@ -225,7 +237,7 @@ pub fn step(plan: &Plan, record: Record, view: View, event: Event) -> StepResult
 /// writes for surviving pages while stripping spurious `Pop`/`Scene` effects
 /// for instances that were never mounted on the fresh host.
 pub fn step_local_restore(plan: &Plan, record: Record, view: View, event: Event) -> StepResult {
-    run(plan, record, view, event, true, false, &[], &[]).0
+    run(plan, record, view, event, true, false, &[], &[], None).0
 }
 
 /// Runs [`step`] (or [`step_local_restore`] when `restoring_local` is `true`)
@@ -247,7 +259,7 @@ pub fn step_observing_server_reads(
     watch_armed_tasks: &[TaskId],
 ) -> (StepResult, bool) {
     let (res, _, saw_non_current) =
-        run(plan, record, view, event, restoring_local, true, watch_active_reads, watch_armed_tasks);
+        run(plan, record, view, event, restoring_local, true, watch_active_reads, watch_armed_tasks, None);
     (res, saw_non_current)
 }
 
@@ -256,7 +268,7 @@ pub fn step_observing_server_reads(
 /// check refuses the event, or whose record ends before step 11, does not
 /// reach it.
 pub fn view_trips(plan: &Plan, record: Record, view: View, event: Event) -> Option<FaultCode> {
-    run(plan, record, view, event, false, false, &[], &[]).1
+    run(plan, record, view, event, false, false, &[], &[], None).1
 }
 
 /// The step, the fault its step 11 tripped in, and whether any watched server
@@ -272,6 +284,7 @@ fn run(
     observe_server_reads: bool,
     watch_active_reads: &[ReadId],
     watch_armed_tasks: &[TaskId],
+    gate: Option<&crate::CapabilityGate>,
 ) -> (StepResult, Option<FaultCode>, bool) {
     // The budget comes first; everything after charges it.
     let mut budget = Budget::for_limits(plan.limits());
@@ -334,6 +347,8 @@ fn run(
         has_web_surface,
         pending_web_open: false,
         step_writes: EncodedMap::new(),
+        gate,
+        gate_blocked_task: false,
     };
     stepping.before = if restoring_local {
         Vec::new()
@@ -1441,6 +1456,12 @@ struct Stepping<'p, 'o> {
     /// rolls back every write from the full handoff step (including same-step
     /// settlement tasks).
     step_writes: EncodedMap<SlotId, Value>,
+    /// Optional per-plan capability gate (used by test harnesses for `provide`).
+    gate: Option<&'o crate::CapabilityGate>,
+    /// Set to `true` when the final task pass saw at least one unsatisfied
+    /// non-spent task whose `when` holds but was blocked by `gate`, keeping
+    /// the record alive until a later `provide` grants its capabilities.
+    gate_blocked_task: bool,
 }
 
 /// An entry's `do` come up, for run or owe: its arguments, the moment its
@@ -1508,6 +1529,8 @@ impl<'p, 'o> Stepping<'p, 'o> {
             watch_active_reads: &[],
             watch_armed_tasks: &[],
             saw_non_current_server_read: false,
+            gate: None,
+            gate_blocked_task: false,
         };
         stepping.before = stepping.router_entries();
         stepping
@@ -1945,6 +1968,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
             && !self.record.awaits()
             && !self.record.armed()
             && self.record.owed.is_empty()
+            && !self.gate_blocked_task
         {
             let t = self.t;
             let waits_for_answer = self
@@ -2167,9 +2191,10 @@ impl<'p, 'o> Stepping<'p, 'o> {
         };
         let reads = record.state.reads(Some(env), &[], &[]);
         let fired = vec![false; task_count];
-        let none = |_: ActionId| false;
+        let none = |_: TaskId, _: ActionId| false;
         let no_owed_ready = |_: TaskId| false;
-        let looked = tasks::pass(t, &reads, now, &fired, &none, false, &no_owed_ready, phone, own, &from, &mut record.tasks, budget);
+        let mut gate_blocked = false;
+        let looked = tasks::pass(t, &reads, now, &fired, &none, false, &no_owed_ready, phone, own, self.gate, &mut gate_blocked, &from, &mut record.tasks, budget);
         match looked {
             Ok(_) => {
                 self.note_server_reads();
@@ -2290,6 +2315,11 @@ impl<'p, 'o> Stepping<'p, 'o> {
                 return true;
             }
         };
+        if let Some((action, _)) = root
+            && self.gate.is_some_and(|g| !g.action_allowed(action))
+        {
+            return false;
+        }
         // The view's commit: nothing from here on fails.
         let Some(view) = index.and_then(|i| self.view.instances.get_mut(i)) else {
             return false;
@@ -2822,10 +2852,22 @@ impl<'p, 'o> Stepping<'p, 'o> {
     /// a record that loads) is dropped.
     fn owed_verdict(&self, at: OwedAt) -> Verdict {
         let deadline = self.record.owed.deadline(self.t, self.record.entry, at, self.record.open);
-        match self.owed_rows(at) {
-            Some((action, _)) => verdict(self.situation(Source::Owed, action, deadline)),
-            None => Verdict::Drop,
+        let Some((action, _)) = self.owed_rows(at) else {
+            return Verdict::Drop;
+        };
+        let mut v = verdict(self.situation(Source::Owed, action, deadline));
+        if v == Verdict::Run
+            && let Some(gate) = self.gate
+        {
+            let allowed = match at {
+                OwedAt::Entry => gate.action_allowed(action),
+                OwedAt::Task(task) => gate.task_can_run(task) && gate.action_allowed(action),
+            };
+            if !allowed {
+                v = Verdict::Owe;
+            }
         }
+        v
     }
 
     /// The action the owed item at `at` runs and its `else`.
@@ -3004,6 +3046,9 @@ impl<'p, 'o> Stepping<'p, 'o> {
     /// `run`, for an action that settles the owed action at `settling`: it
     /// leaves the list as part of the commit, before the requests apply.
     fn run_settling(&mut self, action: ActionId, args: Args, settling: Option<OwedAt>, budget: &mut Budget) -> bool {
+        if self.gate.is_some_and(|g| !g.action_allowed(action)) {
+            return false;
+        }
         self.told = 0;
         let transaction = Transaction {
             action,
@@ -3276,7 +3321,19 @@ impl<'p, 'o> Stepping<'p, 'o> {
             let base = self.situation(Source::Task, ActionId(0), None);
             let plan = self.plan;
             let t = self.t;
-            let runs = move |action: ActionId| {
+            let gate = self.gate;
+            let runs = move |task: TaskId, action: ActionId| {
+                if let Some(gate) = gate {
+                    if !gate.task_can_run(task) || !gate.action_allowed(action) {
+                        return false;
+                    }
+                    // When an active `provide` override explicitly satisfies a
+                    // non-UI task (e.g. `provide device` without `ui`), let it
+                    // run even while `app.open` (`here`) is false.
+                    if !plan.presents(action) {
+                        return true;
+                    }
+                }
                 verdict(Situation {
                     needs_client: t.actions.get(action.index()).is_some_and(ActionRow::needs_client),
                     presents: plan.presents(action),
@@ -3299,7 +3356,8 @@ impl<'p, 'o> Stepping<'p, 'o> {
             let own = tasks::Own { entry: record.entry };
             // Every arming here is from `now`: only `arm_given`'s look may
             // arm from a given value's moment.
-            let turn = match tasks::pass(t, &reads, now, &fired_tasks, &runs, true, &owed_ready, phone, own, &[], &mut record.tasks, budget) {
+            let mut gate_blocked = false;
+            let turn = match tasks::pass(t, &reads, now, &fired_tasks, &runs, true, &owed_ready, phone, own, gate, &mut gate_blocked, &[], &mut record.tasks, budget) {
                 Err(_) => Turn::Fault(budget.take_fault().code),
                 Ok(tasks::Pass::Fires(task, armed, due)) => Turn::Task(task, armed, due),
                 Ok(tasks::Pass::Owe { task, from, armed, due }) => Turn::OweTask { task, from, armed, due },
@@ -3312,6 +3370,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
                     },
                 },
             };
+            self.gate_blocked_task = gate_blocked;
             self.note_server_reads();
             match turn {
                 Turn::Fault(code) => {

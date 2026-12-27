@@ -701,3 +701,204 @@ test \"leading provide none must not start at-rest task\"
     let neg_tested = test_folder(&neg_built, &neg_files, "provide-at-rest-neg");
     assert!(!passed(&neg_tested), "leading provide none must prevent at-rest task startup");
 }
+
+#[test]
+fn provide_gates_in_experience_tasks_device_only_tasks_shared_rest_and_scene_handlers() {
+    // 1. In-experience task requiring `device` is held under `provide ui` and
+    //    fires once `provide ui, device` grants it.
+    let in_exp_main = "\
+event client started()
+
+component App
+  state ready: boolean = false
+  state marked: boolean = false
+
+  on started
+    arm
+
+  task watch  when ready  needs device
+    change(mark)
+
+  action arm
+    ready = true
+
+  action mark
+    marked = true
+";
+    let in_exp_test = "\
+test \"provide ui blocks in-experience device task until provide ui, device\"
+  provide ui
+  event started
+  expect state ready == true
+  expect state marked == false
+  provide ui, device
+  expect state marked == true
+";
+    let files = [("main.pr", in_exp_main), ("main.test.pr", in_exp_test)];
+    let Compiled::Built(built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("in-experience task program compiles");
+    };
+    let tested = test_folder(&built, &files, "provide-in-exp-task");
+    let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&tested), "provide-in-exp-task failures:\n{}", failures.join("\n\n"));
+
+    // 2. Device-only at-rest task starts under `provide device` (without `ui`),
+    //    keeping `app.open == false`, and stays blocked under `provide ui`.
+    let dev_rest_main = "\
+use app, device from \"nux/app\"
+
+component App
+  state marked: boolean = false
+  state saw_open: boolean = true
+
+  task watch  when device.onLine  needs device
+    change(mark)
+
+  action mark
+    saw_open = app.open
+    marked = true
+";
+    let dev_rest_pass = "\
+test \"provide device starts device-only at-rest task with app.open false\"
+  provide device
+  expect state marked == true
+  expect state saw_open == false
+";
+    let files = [("main.pr", dev_rest_main), ("main.test.pr", dev_rest_pass)];
+    let Compiled::Built(built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("device-only rest task program compiles");
+    };
+    let tested = test_folder(&built, &files, "provide-dev-rest-pass");
+    let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&tested), "provide-dev-rest-pass failures:\n{}", failures.join("\n\n"));
+
+    let dev_rest_blocked = "\
+test \"provide ui blocks device-only at-rest task\"
+  provide ui
+  expect state marked == true
+";
+    let files = [("main.pr", dev_rest_main), ("main.test.pr", dev_rest_blocked)];
+    let Compiled::Built(built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("device-only rest blocked program compiles");
+    };
+    let tested = test_folder(&built, &files, "provide-dev-rest-blocked");
+    assert!(!passed(&tested), "provide ui must block device-only at-rest task");
+
+    // 3. Shared `On::Rest(None)` runs the eligible `needs ui` task while
+    //    holding the sibling `needs ui, device` task until `device` is provided.
+    let shared_rest_main = "\
+use app from \"nux/app\"
+
+component App
+  state a_ran: boolean = false
+  state b_ran: boolean = false
+
+  task blocked  when app.open  needs ui, device
+    change(run_a)
+
+  task allowed  when app.open  needs ui
+    change(run_b)
+
+  action run_a
+    a_ran = true
+
+  action run_b
+    b_ran = true
+";
+    let shared_rest_test = "\
+test \"shared on-rest runs eligible task and holds blocked sibling\"
+  provide ui
+  expect state b_ran == true
+  expect state a_ran == false
+  provide ui, device
+  expect state a_ran == true
+";
+    let files = [("main.pr", shared_rest_main), ("main.test.pr", shared_rest_test)];
+    let Compiled::Built(built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("shared rest program compiles");
+    };
+    let tested = test_folder(&built, &files, "provide-shared-rest");
+    let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&tested), "provide-shared-rest failures:\n{}", failures.join("\n\n"));
+
+    // 4. UI-triggered scene handler bound to root action declaring `needs device`
+    //    is blocked under `provide ui` and executes after `provide ui, device`.
+    let scene_main = "\
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  state ran: boolean = false
+
+  on started
+    open
+
+  action open
+    nav = push(nav, path(\"home\"))
+
+  action run_device  needs device
+    ran = true
+
+  view
+    for e in stack(nav) key=e.id
+      Home(go=run_device)
+
+component Home
+  props
+    go: action
+
+  view
+    button id=\"go\" press=go
+      text \"Go\"
+";
+    let scene_test = "\
+test \"scene handler respects provide override on root action\"
+  provide ui
+  event started
+  expect route home
+  tap \"go\"
+  expect state ran == false
+  provide ui, device
+  tap \"go\"
+  expect state ran == true
+";
+    let files = [("main.pr", scene_main), ("main.test.pr", scene_test)];
+    let Compiled::Built(built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("scene handler provide program compiles");
+    };
+    let tested = test_folder(&built, &files, "provide-scene-handler");
+    let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&tested), "provide-scene-handler failures:\n{}", failures.join("\n\n"));
+}

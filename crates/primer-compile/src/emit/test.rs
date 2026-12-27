@@ -111,6 +111,10 @@ pub struct CompiledTest {
     /// Canonical capability names required by each root `task`, keyed by task
     /// name, used by test runners to enforce `provide` overrides.
     pub task_needs: Vec<(String, Vec<String>)>,
+    /// Canonical capability names required by each root `action`, keyed by
+    /// action name, used by test runners to enforce `provide` overrides on
+    /// scene handlers and other action dispatches.
+    pub action_needs: Vec<(String, Vec<String>)>,
 }
 
 /// The kinds of compiled story: a test that plays a person, a `take` that
@@ -667,9 +671,17 @@ impl<'p> Emit<'p> {
                 (t.name.text.clone(), t.needs.clone())
             })
             .collect();
+        let action_needs: Vec<(String, Vec<String>)> = self
+            .m()
+            .each(&root.actions)
+            .map(|a| {
+                self.meter.charge(a.name.text.len().saturating_add(a.needs.len()));
+                (a.name.text.clone(), a.needs.clone())
+            })
+            .collect();
         let mut out = Vec::new();
         for test in self.m().each(&root.tests) {
-            if let Ok(test) = self.test(test, &times, connection, &hearing_needs, &task_needs) {
+            if let Ok(test) = self.test(test, &times, connection, &hearing_needs, &task_needs, &action_needs) {
                 out.push(test);
             }
         }
@@ -699,6 +711,7 @@ impl<'p> Emit<'p> {
         connection: Option<ResourceId>,
         hearing_needs: &[(String, Vec<String>)],
         task_needs: &[(String, Vec<String>)],
+        action_needs: &[(String, Vec<String>)],
     ) -> Result<CompiledTest, Stop> {
         let mut now: i64 = 0;
         let mut given: BTreeMap<RowKey, Value> = BTreeMap::new();
@@ -758,6 +771,14 @@ impl<'p> Emit<'p> {
                 (task.clone(), caps.clone())
             })
             .collect();
+        let action_needs = self
+            .m()
+            .each(action_needs)
+            .map(|(action, caps)| {
+                self.meter.charge(action.len().saturating_add(caps.len()));
+                (action.clone(), caps.clone())
+            })
+            .collect();
         Ok(CompiledTest {
             name: test.name.text.clone(),
             file,
@@ -773,6 +794,7 @@ impl<'p> Emit<'p> {
             duration_ms: test.duration_ms,
             hearing_needs,
             task_needs,
+            action_needs,
         })
     }
 

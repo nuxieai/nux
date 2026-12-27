@@ -378,11 +378,13 @@ fn look(
     reads: &Reads,
     now: Moment,
     fired: &[bool],
-    runs: &dyn Fn(ActionId) -> bool,
+    runs: &dyn Fn(TaskId, ActionId) -> bool,
     allow_owe: bool,
     owed_ready: &dyn Fn(TaskId) -> bool,
     phone: Phone,
     own: Own,
+    gate: Option<&crate::CapabilityGate>,
+    gate_blocked: &mut bool,
     from: Option<Moment>,
     task: TaskId,
     row: &TaskRow,
@@ -429,6 +431,22 @@ fn look(
             });
         }
         _ => {}
+    }
+    if let Some(gate) = gate
+        && !gate.task_can_arm(task)
+    {
+        let (holds, when_horizon) = read_when(t, reads, task, row, budget)?;
+        if holds && held.state != TaskState::Spent {
+            *gate_blocked = true;
+        }
+        if held.state != TaskState::Spent {
+            held.state = TaskState::Idle;
+            held.key = None;
+        }
+        return Ok(Look::Keep {
+            again: false,
+            horizon: when_horizon,
+        });
     }
     let (holds, when_horizon) = read_when(t, reads, task, row, budget)?;
     if !holds {
@@ -496,7 +514,7 @@ fn look(
                 _ => at,
             },
         };
-        if runs(row.action) && !expired {
+        if runs(task, row.action) && !expired {
             held.state = match row.schedule {
                 Schedule::Every(_) => TaskState::Armed { at, due: None },
                 _ => TaskState::Spent,
@@ -558,11 +576,13 @@ pub(crate) fn pass(
     reads: &Reads,
     now: Moment,
     fired: &[bool],
-    runs: &dyn Fn(ActionId) -> bool,
+    runs: &dyn Fn(TaskId, ActionId) -> bool,
     allow_owe: bool,
     owed_ready: &dyn Fn(TaskId) -> bool,
     phone: Phone,
     own: Own,
+    gate: Option<&crate::CapabilityGate>,
+    gate_blocked: &mut bool,
     from: &[Option<Moment>],
     tasks: &mut [TaskRecord],
     budget: &mut Budget,
@@ -572,7 +592,7 @@ pub(crate) fn pass(
     for (index, (row, held)) in t.tasks.iter().zip(tasks.iter_mut()).enumerate() {
         let task = TaskId(u32::try_from(index).unwrap_or(u32::MAX));
         let given = from.get(index).copied().flatten();
-        match look(t, reads, now, fired, runs, allow_owe, owed_ready, phone, own, given, task, row, held, budget)? {
+        match look(t, reads, now, fired, runs, allow_owe, owed_ready, phone, own, gate, gate_blocked, given, task, row, held, budget)? {
             Look::Fires { armed, due } => return Ok(Pass::Fires(task, armed, due)),
             Look::Owe { from, armed, due } => return Ok(Pass::Owe { task, from, armed, due }),
             Look::Keep { again: arm, horizon: h } => {

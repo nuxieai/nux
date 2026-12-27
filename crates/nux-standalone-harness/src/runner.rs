@@ -5,11 +5,12 @@ use core::fmt;
 
 use nux_client_host::{CATCH_UP_LIMIT, CatchUp, Device, device_resource};
 use nux_machine::{
-    CommandValue, Declined, Effect, Ending, Environment, Event, EventKind, FactKnown,
-    Failure as MachineFailure, FailureCode, Heard, Held as MachineHeld, HeldAnswer, Instance, Key,
-    Known, KnownFact, KnownItem, Marks, Moment, OnStack, Place as Placed, Record, RecordId, Reply,
-    ResourceState, Saved, Sent, Shown as MachineShown, Side, Step, SwipeDoes, Trigger, View, begin,
-    begin_at_rest, noted, page, rested, step, swipe_would,
+    CapabilityGate, CommandValue, Declined, Effect, Ending, Environment, Event, EventKind,
+    FactKnown, Failure as MachineFailure, FailureCode, Heard, Held as MachineHeld, HeldAnswer,
+    Instance, Key, Known, KnownFact, KnownItem, Marks, Moment, OnStack, Place as Placed, Record,
+    RecordId, Reply, ResourceState, Saved, Sent, Shown as MachineShown, Side, Step, SwipeDoes,
+    Trigger, View, begin, begin_at_rest_with_gate, noted, page, rested_with_gate, step_with_gate,
+    swipe_would,
 };
 use primer_compile::syntax::Span;
 use primer_compile::{
@@ -934,6 +935,9 @@ struct StandaloneSession<'a> {
     /// Canonical capability names required by each root `task` (by task name),
     /// from `CompiledTest::task_needs`.
     task_needs: &'a [(String, Vec<String>)],
+    /// Canonical capability names required by each root `action` (by action
+    /// name), from `CompiledTest::action_needs`.
+    action_needs: &'a [(String, Vec<String>)],
 }
 
 impl<'a> StandaloneSession<'a> {
@@ -979,6 +983,7 @@ impl<'a> StandaloneSession<'a> {
             provided_declined: Vec::new(),
             hearing_needs: &test.hearing_needs,
             task_needs: &test.task_needs,
+            action_needs: &test.action_needs,
         })
     }
 
@@ -996,6 +1001,13 @@ impl<'a> StandaloneSession<'a> {
             .map_or(&[], |(_, caps)| caps.as_slice())
     }
 
+    fn action_required(&self, name: &str) -> &'a [String] {
+        self.action_needs
+            .iter()
+            .find(|(action, _)| action == name)
+            .map_or(&[], |(_, caps)| caps.as_slice())
+    }
+
     fn missing_provided(&self, required: &[String]) -> Vec<String> {
         let Some(caps) = &self.provided_capabilities else {
             return Vec::new();
@@ -1005,6 +1017,49 @@ impl<'a> StandaloneSession<'a> {
             .filter(|cap| !caps.contains(cap.as_str()))
             .cloned()
             .collect()
+    }
+
+    fn capability_gate(&self) -> Option<CapabilityGate> {
+        self.provided_capabilities.as_ref()?;
+        let t = self.plan.tables();
+        let mut task_can_arm = Vec::with_capacity(t.tasks.len());
+        let mut task_can_run = Vec::with_capacity(t.tasks.len());
+        for row in &t.tasks {
+            let task_name = t.string(row.name).unwrap_or("");
+            let missing = self.missing_provided(self.task_required(task_name));
+            let can_run = missing.is_empty();
+            let can_arm = can_run || (row.within.is_some() && missing.as_slice() == ["ui"]);
+            task_can_arm.push(can_arm);
+            task_can_run.push(can_run);
+        }
+        let mut action_allowed = Vec::with_capacity(t.actions.len());
+        for row in &t.actions {
+            let action_name = t.string(row.name).unwrap_or("");
+            let missing = self.missing_provided(self.action_required(action_name));
+            action_allowed.push(missing.is_empty());
+        }
+        Some(CapabilityGate {
+            task_can_arm,
+            task_can_run,
+            action_allowed,
+        })
+    }
+
+    fn has_eligible_non_ui_rest_task(&self) -> bool {
+        let Some(gate) = self.capability_gate() else {
+            return false;
+        };
+        let t = self.plan.tables();
+        t.tasks.iter().enumerate().any(|(idx, row)| {
+            let task_id = primer_plan::TaskId(u32::try_from(idx).unwrap_or(u32::MAX));
+            let starts_client = row
+                .starts
+                .and_then(|e| t.entries.get(e.index()))
+                .is_some_and(|e| e.starts == Place::Client);
+            let task_name = t.string(row.name).unwrap_or("");
+            let needs_ui = self.task_required(task_name).iter().any(|c| c == "ui");
+            starts_client && !needs_ui && gate.task_can_arm(task_id)
+        })
     }
 
     fn record(&self) -> Option<&Record> {
@@ -1172,8 +1227,9 @@ impl<'a> StandaloneSession<'a> {
             _ => None,
         };
         let kind_for_check = event.kind.clone();
+        let gate = self.capability_gate();
         let view = core::mem::take(&mut self.device.alive.view);
-        let result = step(self.plan, copy, view, event);
+        let result = step_with_gate(self.plan, copy, view, event, gate.as_ref());
         let unchanged = before_saved.as_ref().is_some_and(|before| *before == result.record.save());
         if unchanged && let Some(before) = before_saved.as_ref() {
             let refused = match &kind_for_check {
@@ -1288,6 +1344,13 @@ impl<'a> StandaloneSession<'a> {
             return Ok(());
         }
         if !self.device.is_open() {
+            if self.device.running() && self.provided_capabilities.is_some() {
+                if let Some(event) = self.event_envelope(EventKind::Known { items: changed }) {
+                    self.deliver(event)?;
+                }
+            } else if try_rest && !self.device.running() && self.has_eligible_non_ui_rest_task() {
+                self.try_begin_at_rest()?;
+            }
             return Ok(());
         }
         if self.device.running() {
@@ -1301,12 +1364,16 @@ impl<'a> StandaloneSession<'a> {
     }
 
     fn try_begin_at_rest(&mut self) -> Result<(), Vec<String>> {
-        if self.device.running() || !self.device.is_open() {
+        if self.device.running() {
+            return Ok(());
+        }
+        if !self.device.is_open() && !self.has_eligible_non_ui_rest_task() {
             return Ok(());
         }
         let id = self.device.start_id(RecordId(7));
         let known = self.device.known().clone();
-        match begin_at_rest(
+        let gate = self.capability_gate();
+        match begin_at_rest_with_gate(
             self.plan,
             &self.device.disk.counts,
             self.device.marks(),
@@ -1316,58 +1383,14 @@ impl<'a> StandaloneSession<'a> {
             self.clock,
             id,
             None,
+            gate.as_ref(),
         ) {
             Ok((begun, marks)) => {
-                if self.provided_capabilities.is_some()
-                    && let EventKind::Start { entry, .. } = &begun.event.kind
-                {
-                    let t = self.plan.tables();
-                    let prev_held = &self.device.marks().held;
-                    let blocked: Option<(String, Vec<String>)> =
-                        match t.entries.get(entry.index()).map(|r| r.on) {
-                            Some(primer_plan::On::Rest(Some(task_id))) => {
-                                let task_name = t
-                                    .tasks
-                                    .get(task_id.index())
-                                    .and_then(|row| t.string(row.name))
-                                    .unwrap_or("?");
-                                let missing = self.missing_provided(self.task_required(task_name));
-                                (!missing.is_empty()).then(|| (task_name.to_owned(), missing))
-                            }
-                            Some(primer_plan::On::Rest(None)) => t
-                                .tasks
-                                .iter()
-                                .enumerate()
-                                .filter(|(idx, row)| {
-                                    row.starts == Some(*entry)
-                                        && marks.held.get(*idx) == Some(&true)
-                                        && prev_held.get(*idx) != Some(&true)
-                                })
-                                .find_map(|(_, row)| {
-                                    let task_name = t.string(row.name).unwrap_or("?");
-                                    let missing =
-                                        self.missing_provided(self.task_required(task_name));
-                                    (!missing.is_empty()).then(|| (task_name.to_owned(), missing))
-                                }),
-                            _ => None,
-                        };
-                    if let Some((task_name, missing)) = blocked {
-                        let list = missing
-                            .iter()
-                            .map(|cap| format!("`{cap}`"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        self.provided_declined.push(format!(
-                            "task `{task_name}` requires {list}, which is not provided by the active `provide` override"
-                        ));
-                        return Ok(());
-                    }
-                }
                 *self.device.marks_mut() = marks;
                 self.finish_begun(begun)?;
             }
             Err(why) => {
-                if let Some(after) = rested(
+                if let Some(after) = rested_with_gate(
                     self.plan,
                     &self.device.disk.counts,
                     self.device.marks(),
@@ -1375,6 +1398,7 @@ impl<'a> StandaloneSession<'a> {
                     &self.held_answers,
                     Side::Client,
                     self.clock,
+                    gate.as_ref(),
                 ) {
                     *self.device.marks_mut() = after;
                 }
@@ -3743,18 +3767,26 @@ fn run_one(
                 let set: std::collections::BTreeSet<String> = caps.iter().cloned().collect();
                 let has_ui = set.contains("ui");
                 session.provided_capabilities = Some(set);
-                if has_ui {
-                    if session.device.is_open() {
-                        if !session.device.running() {
+                if has_ui && !session.device.is_open() {
+                    session.app_opens(&mut times)
+                } else if !has_ui && session.device.is_open() {
+                    session.app_closes().and_then(|()| {
+                        if !session.device.running() && session.has_eligible_non_ui_rest_task() {
                             session.try_begin_at_rest()
                         } else {
                             Ok(())
                         }
+                    })
+                } else if session.device.running() {
+                    if let Some(event) =
+                        session.event_envelope(EventKind::Known { items: Vec::new() })
+                    {
+                        session.deliver(event).map(|_| ())
                     } else {
-                        session.app_opens(&mut times)
+                        Ok(())
                     }
                 } else {
-                    session.app_closes()
+                    session.try_begin_at_rest()
                 }
             }
             Act::AppCloses => session.app_closes(),

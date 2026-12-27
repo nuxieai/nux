@@ -2077,8 +2077,9 @@ pub(crate) fn schedule(
     // A task of its own `on rest` row is looked at as every pass looks at
     // it: in a record of that row, until it has fired (`tasks::Own`).
     let own = tasks::Own { entry: Some(entry) };
-    let anywhere = |action: ActionId| !t.actions.get(action.index()).is_some_and(primer_plan::ActionRow::needs_client);
+    let anywhere = |_: TaskId, action: ActionId| !t.actions.get(action.index()).is_some_and(primer_plan::ActionRow::needs_client);
     let no_owed_ready = |_: TaskId| false;
+    let mut gate_blocked = false;
     let (tasks_quiet, task_horizon) = match tasks::pass(
         t,
         &reads,
@@ -2089,6 +2090,8 @@ pub(crate) fn schedule(
         &no_owed_ready,
         tasks::Phone::Either,
         own,
+        None,
+        &mut gate_blocked,
         &[],
         &mut tasks_after,
         budget,
