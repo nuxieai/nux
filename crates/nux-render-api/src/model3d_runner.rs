@@ -7,7 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use crate::compact_hash_map::{CompactU64HashMap, SliceSlotInterner};
 
@@ -342,6 +342,13 @@ impl Model3dSurfaceState {
     }
 }
 
+/// Observer notified synchronously whenever [`SharedModel3dAssetCache`] evicts
+/// or clears uploaded glTF GPU assets so even idle `<scene3d>` surfaces drop
+/// cached Group 0 / shadow bind groups that retain those texture views.
+pub(crate) trait Model3dAssetEvictionObserver {
+    fn on_shared_model_assets_evicted(&self);
+}
+
 /// Shared uploaded glTF GPU resource cache (`asset_id -> UploadedModelAsset`)
 /// shared between [`Model3dGpuCache`] and [`crate::Scene3dGpuCache`] within a scene
 /// so rendering the same `.glb` through both `<model3d>` and `<scene3d>` reuses
@@ -350,6 +357,7 @@ impl Model3dSurfaceState {
 pub struct SharedModel3dAssetCache(
     pub(crate) Rc<RefCell<CompactU64HashMap<u32, UploadedModelAsset>>>,
     pub(crate) Rc<Cell<u64>>,
+    Rc<RefCell<Vec<Weak<dyn Model3dAssetEvictionObserver>>>>,
 );
 
 impl SharedModel3dAssetCache {
@@ -366,9 +374,29 @@ impl SharedModel3dAssetCache {
         self.1.get()
     }
 
-    #[inline]
+    pub(crate) fn register_eviction_observer(
+        &self,
+        observer: Weak<dyn Model3dAssetEvictionObserver>,
+    ) {
+        let mut observers = self.2.borrow_mut();
+        observers.retain(|w| w.strong_count() > 0);
+        if !observers.iter().any(|w| Weak::ptr_eq(w, &observer)) {
+            observers.push(observer);
+        }
+    }
+
     pub(crate) fn bump_eviction_generation(&self) {
         self.1.set(self.1.get().wrapping_add(1));
+        if let Ok(mut observers) = self.2.try_borrow_mut() {
+            observers.retain(|w| {
+                if let Some(obs) = w.upgrade() {
+                    obs.on_shared_model_assets_evicted();
+                    true
+                } else {
+                    false
+                }
+            });
+        }
     }
 
     pub(crate) fn remove_asset(&self, asset_id: u32) -> Option<UploadedModelAsset> {
@@ -383,6 +411,7 @@ impl SharedModel3dAssetCache {
         let mut map = self.0.borrow_mut();
         if !map.is_empty() {
             map.clear();
+            drop(map);
             self.bump_eviction_generation();
         }
     }

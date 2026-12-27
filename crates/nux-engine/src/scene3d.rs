@@ -791,6 +791,8 @@ pub struct InstanceBatchEntry {
     pub gpu_batch_id: u64,
     /// Tracks whether this batch currently has a live GPU vertex buffer on the surface.
     pub gpu_uploaded: bool,
+    /// Tracks whether this batch populated `Scene3dEntry::batch_polarity_cache` on the CPU.
+    pub polarity_cached: bool,
     /// Monotonic revision bumped on every mutation to `data` or `active_count`.
     pub revision: u64,
 }
@@ -1777,6 +1779,7 @@ impl Scene3dWorld {
             entry.dirty = true;
             entry.gpu_batch_id = gpu_batch_id;
             entry.gpu_uploaded = false;
+            entry.polarity_cached = false;
             entry.revision = 1;
             reused
         } else {
@@ -1794,6 +1797,7 @@ impl Scene3dWorld {
                 dirty: true,
                 gpu_batch_id,
                 gpu_uploaded: false,
+                polarity_cached: false,
                 revision: 1,
             });
             idx
@@ -1815,13 +1819,15 @@ impl Scene3dWorld {
         entry.alive = false;
         let gpu_batch_id = entry.gpu_batch_id;
         let was_uploaded = entry.gpu_uploaded;
+        let was_polarity_cached = entry.polarity_cached;
         entry.gpu_uploaded = false;
+        entry.polarity_cached = false;
         self.total_batch_instances = self.total_batch_instances.saturating_sub(entry.max_count);
         entry.max_count = 0;
         entry.active_count = 0;
         entry.data = Vec::new();
         self.free_batches.push(h.slot);
-        if was_uploaded && gpu_batch_id != 0 {
+        if (was_uploaded || was_polarity_cached) && gpu_batch_id != 0 {
             self.evicted_gpu_batch_ids.push(gpu_batch_id);
         }
         self.material_binding_revision = self.material_binding_revision.wrapping_add(1);
@@ -4028,6 +4034,7 @@ impl Scene3dEntry {
         w.evicted_gpu_mesh_ids.clear();
         for b in &mut w.batches {
             b.gpu_uploaded = false;
+            b.polarity_cached = false;
         }
         w.evicted_gpu_batch_ids.clear();
     }
@@ -8920,6 +8927,7 @@ impl Scene3dTable {
         // fallback draw packets ever reaching `execute_pass`.
         let max_rebuilds = w.materials.len().saturating_mul(2).saturating_add(1);
         let mut rebuild_attempt = 0usize;
+        let mut polarity_cached_batch_slots: Vec<usize> = Vec::new();
         let (
             referenced_model_ids,
             dyn_streams,
@@ -9693,6 +9701,9 @@ impl Scene3dTable {
                         b.revision,
                     );
                     polarity_cache.insert(b.gpu_batch_id, computed);
+                    if !b.polarity_cached {
+                        polarity_cached_batch_slots.push(bi);
+                    }
                 }
                 match polarity_cache.get(&b.gpu_batch_id) {
                     Some(pol) if !pol.has_non_finite => {
@@ -10759,8 +10770,12 @@ impl Scene3dTable {
         drop(w);
         drop(reg);
 
-        if !rendered_mesh_slots.is_empty() || !rendered_cached_batch_slots.is_empty() {
+        if !rendered_mesh_slots.is_empty()
+            || !rendered_cached_batch_slots.is_empty()
+            || !polarity_cached_batch_slots.is_empty()
+        {
             let surface_ref = &self.entries[id.as_usize()].surface;
+            let polarity_ref = &self.entries[id.as_usize()].batch_polarity_cache;
             let mut w_up = world_rc.borrow_mut();
             for slot in rendered_mesh_slots {
                 if let Some(m) = w_up.meshes.get_mut(slot)
@@ -10776,6 +10791,14 @@ impl Scene3dTable {
                     && surface_ref.has_instance_batch(b.gpu_batch_id)
                 {
                     b.gpu_uploaded = true;
+                }
+            }
+            for slot in polarity_cached_batch_slots {
+                if let Some(b) = w_up.batches.get_mut(slot)
+                    && b.alive
+                    && polarity_ref.contains_key(&b.gpu_batch_id)
+                {
+                    b.polarity_cached = true;
                 }
             }
         }
@@ -22580,6 +22603,7 @@ end
                 dirty: false,
                 gpu_batch_id: 1,
                 gpu_uploaded: false,
+                polarity_cached: false,
                 revision: 1,
             });
 
@@ -22618,6 +22642,7 @@ end
                 dirty: false,
                 gpu_batch_id: 2,
                 gpu_uploaded: false,
+                polarity_cached: false,
                 revision: 1,
             });
         }
@@ -22908,6 +22933,7 @@ end
                 dirty: false,
                 gpu_batch_id: 1,
                 gpu_uploaded: false,
+                polarity_cached: false,
                 revision: 1,
             });
         }
@@ -23736,5 +23762,53 @@ end
             assert!(draws[2].is_additive && draws[2].instance_count == 1);
             assert!(draws[3].blend_enabled && !draws[3].is_additive && draws[3].instance_count == 1);
         }
+
+        // Case D: Mixed-winding opaque batch renders through custom streams (so `gpu_uploaded`
+        // remains `false`), populates `batch_polarity_cache` (`pos_indices` + `neg_indices`),
+        // and MUST evict its polarity cache entry when destroyed!
+        let (mixed_handle, mixed_gpu_id) = {
+            let mut w = tbl.entry(sid).unwrap().world.borrow_mut();
+            let mb = w
+                .spawn_batch(EntityGeometrySource::Mesh(mesh_h), 2, None)
+                .expect("mixed polarity batch");
+            let mut m_pos = model_math::IDENTITY;
+            m_pos[14] = -12.0;
+            let mut m_neg = model_math::IDENTITY;
+            m_neg[0] = -1.0;
+            m_neg[14] = -14.0;
+            let slot = mb.slot as usize;
+            w.batches[slot].write_matrix(0, &m_pos).unwrap();
+            w.batches[slot].write_matrix(1, &m_neg).unwrap();
+            w.batches[slot].active_count = 2;
+            w.dirty_render = true;
+            (mb, w.batches[slot].gpu_batch_id)
+        };
+        tbl.render_scene3d_to_canvas(sid, 64.0, 64.0, &models, &shaders, &videos, &mut factory);
+        {
+            let w = tbl.entry(sid).unwrap().world.borrow();
+            let b = &w.batches[mixed_handle.slot as usize];
+            assert!(
+                !b.gpu_uploaded,
+                "mixed-winding batch uses custom streams and never uploads a cached base VB"
+            );
+            assert!(b.polarity_cached);
+            assert!(
+                tbl.entries[sid.as_usize()]
+                    .batch_polarity_cache
+                    .contains_key(&mixed_gpu_id),
+                "mixed-winding batch must populate batch_polarity_cache"
+            );
+        }
+        {
+            let mut w = tbl.entry(sid).unwrap().world.borrow_mut();
+            w.destroy_batch(mixed_handle);
+        }
+        tbl.render_scene3d_to_canvas(sid, 64.0, 64.0, &models, &shaders, &videos, &mut factory);
+        assert!(
+            !tbl.entries[sid.as_usize()]
+                .batch_polarity_cache
+                .contains_key(&mixed_gpu_id),
+            "destroying a non-GPU-uploaded mixed-winding batch must evict its batch_polarity_cache entry"
+        );
     }
 }
