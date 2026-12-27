@@ -170,6 +170,10 @@ pub(super) struct ActionWork {
     /// Inferred built-in core capabilities (`ui`, `device`, `cloud`, `host_ui`,
     /// `draft`) required by this action directly or transitively.
     pub core_needs: crate::capabilities::CoreNeeds,
+    /// Whether this action (or any action it calls / binds) explicitly declared
+    /// `needs cloud` on an `action` header (distinct from server/cloud externs
+    /// which standalone mode already refuses at their own declarations).
+    pub declared_cloud: bool,
     /// Inferred static domain capabilities required by this action directly or
     /// transitively (checked when an explicit `needs` clause is written).
     pub domain_needs: std::collections::BTreeSet<String>,
@@ -192,6 +196,7 @@ impl ActionWork {
             handing: Handing::default(),
             awaited: Vec::new(),
             core_needs: crate::capabilities::CoreNeeds::default(),
+            declared_cloud: false,
             domain_needs: std::collections::BTreeSet::new(),
         }
     }
@@ -292,6 +297,19 @@ impl<'a> Checker<'a> {
                 work.client = true;
                 work.core_needs.device = true;
             }
+            // Collect core and domain capabilities required by any `resource`
+            // or asked `source` reads in this action's expressions (directly
+            // or through derives, facts, and functions).
+            let mut expr_core = crate::capabilities::CoreNeeds::default();
+            let mut expr_domain = BTreeSet::new();
+            self.steps_expr_needs(component, &work.steps, &mut expr_core, &mut expr_domain);
+            work.core_needs.merge(expr_core);
+            for cap in self.meter.each(expr_domain) {
+                work.domain_needs.insert(cap);
+            }
+            if work.core_needs.cloud {
+                work.reaches_server = true;
+            }
             // A root action holding a `push`, a `replace`, a `go` or an `open`
             // anywhere in its lines may show a component that was not
             // showing, wherever its stack goes: the plan counts it as
@@ -319,7 +337,9 @@ impl<'a> Checker<'a> {
             writes.sort_unstable(); // unmetered: charged above, as long as the list
             writes.dedup();
             let (mut client, mut server) = (work.client, work.server);
+            let mut reaches_server = work.reaches_server;
             let mut core_needs = work.core_needs;
+            let mut declared_cloud = work.declared_cloud;
             let mut domain_needs = work.domain_needs.clone();
             // A line that runs an action is written as its lines.
             for line in self.meter.each(&work.lines) {
@@ -329,6 +349,8 @@ impl<'a> Checker<'a> {
                         Home::Server => server = true,
                         Home::Either => {}
                     }
+                    reaches_server |= callee.reaches_server;
+                    declared_cloud |= callee.declared_cloud;
                     core_needs.merge(callee.core_needs);
                     for cap in self.meter.each(&callee.domain_needs) {
                         domain_needs.insert(cap.clone());
@@ -343,6 +365,8 @@ impl<'a> Checker<'a> {
                     if callee.home == Home::Client {
                         client = true;
                     }
+                    reaches_server |= callee.reaches_server;
+                    declared_cloud |= callee.declared_cloud;
                     core_needs.merge(callee.core_needs);
                     if callee.handing.presents() {
                         core_needs.ui = true;
@@ -401,8 +425,11 @@ impl<'a> Checker<'a> {
                             core_needs.merge(declared_core);
                             if declared_core.needs_client() {
                                 client = true;
-                            } else if declared_core.cloud {
+                            }
+                            if declared_core.cloud {
                                 server = true;
+                                reaches_server = true;
+                                declared_cloud = true;
                             }
                         }
                     }
@@ -435,7 +462,9 @@ impl<'a> Checker<'a> {
                 work.in_place = in_place;
                 work.handing = handing;
                 work.home = home;
+                work.reaches_server = reaches_server || core_needs.cloud;
                 work.core_needs = core_needs;
+                work.declared_cloud = declared_cloud;
                 work.domain_needs = domain_needs;
             }
         }
@@ -1396,9 +1425,7 @@ impl<'a> Checker<'a> {
         }
         if let Some(needs) = &info.needs {
             work.core_needs.merge(crate::capabilities::CoreNeeds::from_declared(needs));
-            for id in self.meter.each(needs.static_domain_ids()) {
-                work.domain_needs.insert(id);
-            }
+            self.resolve_call_domain_needs(needs, &info.signature.parameters, &bound.arguments, &mut work.domain_needs);
         } else {
             match place {
                 Side::Client | Side::Web => work.core_needs.device = true,
@@ -1743,9 +1770,7 @@ impl<'a> Checker<'a> {
                     }
                     if let Some(needs) = &info.needs {
                         work.core_needs.merge(crate::capabilities::CoreNeeds::from_declared(needs));
-                        for id in self.meter.each(needs.static_domain_ids()) {
-                            work.domain_needs.insert(id);
-                        }
+                        self.resolve_call_domain_needs(needs, &info.signature.parameters, &bound.arguments, &mut work.domain_needs);
                     } else {
                         match info.place {
                             Side::Client | Side::Web => work.core_needs.device = true,
@@ -2799,6 +2824,24 @@ impl<'a> Checker<'a> {
             } else {
                 None
             };
+            if let Some(needs) = &declared_needs
+                && needs.has_core(crate::capabilities::CoreCapability::Cloud)
+            {
+                self.needs_server = true;
+                if self.standalone {
+                    let message = format!(
+                        "`{} {name}  needs cloud` requires a remote server, which is not available in standalone mode",
+                        words::ON
+                    );
+                    self.refuse(
+                        file,
+                        needs.span,
+                        ids::STANDALONE_SERVER_DECLARATION,
+                        message,
+                        ids::STANDALONE_SERVER_DECLARATION.remedy(),
+                    );
+                }
+            }
             let within = if let Some(dur) = hearing.within {
                 if navigate || side != Side::Server {
                     let message = format!(
@@ -3117,6 +3160,7 @@ impl<'a> Checker<'a> {
                 syn::Runs::Every(length) => Schedule::Every(length),
                 syn::Runs::Change => Schedule::Change,
             };
+            let task_phone_flag = phone.is_some() || decl_needs_device;
             let within = if let Some(dur) = written.within {
                 if matches!(schedule, Schedule::Change) {
                     let message = format!(
@@ -3132,6 +3176,15 @@ impl<'a> Checker<'a> {
                         dur.written()
                     );
                     self.refuse(file, dur.span, ids::TASK_LENGTH, message, ids::TASK_LENGTH.remedy());
+                    None
+                } else if task_phone_flag {
+                    let message = format!(
+                        "a task that reads device state or declares `needs device` arms only on-device and cannot use `{} {}`: use `needs ui, device` for an on-device timer, or mirror the value into `state` via `change(...)` and use `{}` on a second task",
+                        words::WITHIN,
+                        dur.written(),
+                        words::WITHIN
+                    );
+                    self.refuse(file, dur.span, ids::TASK_DEVICE_TIMER, message, ids::TASK_DEVICE_TIMER.remedy());
                     None
                 } else if !duration_millis(&dur).is_some_and(|ms| (1..=primer_plan::limits::MAX_GOAL_WITHIN_MS).contains(&ms)) {
                     let message = format!(
@@ -3172,6 +3225,7 @@ impl<'a> Checker<'a> {
             if let (Some((read, in_when)), false) = (phone, matches!(schedule, Schedule::Change))
                 && !decl_needs_device
                 && !decl_needs_ui
+                && written.within.is_none()
             {
                 let name = self.phone_fact_name(read.fact);
                 let message = format!(
@@ -3182,7 +3236,6 @@ impl<'a> Checker<'a> {
                 found.also.extend(self.phone_fact_declared(read.fact)); // unmetered: at most one
                 self.raise(found);
             }
-            let task_phone_flag = phone.is_some() || decl_needs_device;
             let Some(action) = self.task_action(&mut cx, &written.action, true) else { continue };
             let action_needs_client = self
                 .components
@@ -3962,8 +4015,47 @@ impl<'a> Checker<'a> {
         false
     }
 
+    /// Whether `condition` holds whenever `app.open` is true (`app.open`,
+    /// `app.open or x`, `app.open == true`, `app.open != false`, or `not y`
+    /// where `y` only holds while away). Used by `only_while_away` to apply
+    /// De Morgan's law safely without confusing `not (app.open and ready)`
+    /// with absence.
+    fn holds_when_here(&self, condition: &out::Expr) -> bool {
+        let mut work = vec![condition];
+        while let Some(expr) = work.pop() {
+            if !self.meter.charge(1) {
+                return false;
+            }
+            match &expr.kind {
+                out::ExprKind::Read(out::Read::Here) => return true,
+                out::ExprKind::Binary { operator: syn::Operator::Or, left, right } => {
+                    work.push(right);
+                    work.push(left);
+                }
+                out::ExprKind::Binary { operator: syn::Operator::Equal, left, right } => {
+                    if (matches!(left.kind, out::ExprKind::Read(out::Read::Here)) && matches!(right.kind, out::ExprKind::Boolean(true)))
+                        || (matches!(right.kind, out::ExprKind::Read(out::Read::Here)) && matches!(left.kind, out::ExprKind::Boolean(true)))
+                    {
+                        return true;
+                    }
+                }
+                out::ExprKind::Binary { operator: syn::Operator::NotEqual, left, right } => {
+                    if (matches!(left.kind, out::ExprKind::Read(out::Read::Here)) && matches!(right.kind, out::ExprKind::Boolean(false)))
+                        || (matches!(right.kind, out::ExprKind::Read(out::Read::Here)) && matches!(left.kind, out::ExprKind::Boolean(false)))
+                    {
+                        return true;
+                    }
+                }
+                out::ExprKind::Not(inner) if self.only_while_away(inner) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Whether `condition` can hold only while `app.open` is false (`not app.open`,
-    /// `app.open == false`, `app.open != true`, or an `and` with such a side).
+    /// `not (app.open or x)`, `app.open == false`, `app.open != true`, or an
+    /// `and` with such a side).
     fn only_while_away(&self, condition: &out::Expr) -> bool {
         let mut work = vec![condition];
         while let Some(expr) = work.pop() {
@@ -3971,7 +4063,7 @@ impl<'a> Checker<'a> {
                 return false;
             }
             match &expr.kind {
-                out::ExprKind::Not(inner) if self.only_while_here(inner) => return true,
+                out::ExprKind::Not(inner) if self.holds_when_here(inner) => return true,
                 out::ExprKind::Binary { operator: syn::Operator::Equal, left, right } => {
                     if (matches!(left.kind, out::ExprKind::Read(out::Read::Here)) && matches!(right.kind, out::ExprKind::Boolean(false)))
                         || (matches!(right.kind, out::ExprKind::Read(out::Read::Here)) && matches!(left.kind, out::ExprKind::Boolean(false)))
@@ -3996,6 +4088,140 @@ impl<'a> Checker<'a> {
         false
     }
 
+    /// Collects core and domain capabilities required by any `resource` or
+    /// asked `source` read inside `steps` (following derives, facts, and
+    /// helper function bodies once each).
+    fn steps_expr_needs(
+        &self,
+        component: usize,
+        steps: &[Step],
+        core: &mut crate::capabilities::CoreNeeds,
+        domain: &mut BTreeSet<String>,
+    ) {
+        let comp = self.components.get(component);
+        let mut seen_derives = vec![false; comp.map_or(0, |c| c.derive_values.len())]; // unmetered: bounded by component derives
+        let mut seen_facts = vec![false; self.facts.len()]; // unmetered: bounded by program facts
+        let mut seen_fns = vec![false; self.functions.len()]; // unmetered: bounded by program functions
+        let mut expr_stack: Vec<&out::Expr> = Vec::new();
+        let mut step_stack: Vec<&Step> = self.meter.each(steps.iter()).collect();
+        while let Some(step) = step_stack.pop() {
+            if !self.meter.charge(1) {
+                return;
+            }
+            match step {
+                Step::Assign { value, .. } | Step::Let { value, .. } => expr_stack.push(value),
+                Step::If { condition, then, otherwise, .. } => {
+                    expr_stack.push(condition);
+                    step_stack.extend(self.meter.each(then.iter()));
+                    step_stack.extend(self.meter.each(otherwise.iter().flatten()));
+                }
+                Step::Match { subject, cases, .. } => {
+                    expr_stack.push(subject);
+                    for case in self.meter.each(cases) {
+                        step_stack.extend(self.meter.each(case.steps.iter()));
+                    }
+                }
+                Step::Haptic { preset, intensity, .. } => {
+                    expr_stack.push(preset);
+                    if let Some(intensity) = intensity {
+                        expr_stack.push(intensity);
+                    }
+                }
+                Step::SendInto { arguments, .. } | Step::Send { arguments, .. } => {
+                    for arg in self.meter.each(arguments) {
+                        expr_stack.push(&arg.value);
+                    }
+                }
+                Step::Action { arguments, .. } | Step::Prop { arguments, .. } => {
+                    for arg in self.meter.each(arguments) {
+                        expr_stack.push(arg);
+                    }
+                }
+                Step::Request { .. } | Step::Clear { .. } | Step::Refresh { .. } | Step::Fire { .. } => {}
+            }
+        }
+        while let Some(expr) = expr_stack.pop() {
+            if !self.meter.charge(1) {
+                return;
+            }
+            match &expr.kind {
+                out::ExprKind::Read(out::Read::Resource(res_id)) => {
+                    if !self.is_app_resource(res_id.0)
+                        && let Some(res_info) = self.resources.get(res_id.0)
+                    {
+                        if let Some(needs) = &res_info.needs {
+                            core.merge(crate::capabilities::CoreNeeds::from_declared(needs));
+                            for id in self.meter.each(needs.static_domain_ids()) {
+                                domain.insert(id);
+                            }
+                        } else {
+                            match res_info.side {
+                                Side::Client | Side::Web => core.device = true,
+                                Side::Server => core.cloud = true,
+                            }
+                        }
+                    }
+                }
+                out::ExprKind::Read(out::Read::Asked(read_idx)) => {
+                    if let Some(read) = comp.and_then(|c| c.reads.get(*read_idx))
+                        && let Some(ext) = self.externs.get(read.source.0)
+                    {
+                        if let Some(needs) = &ext.needs {
+                            core.merge(crate::capabilities::CoreNeeds::from_declared(needs));
+                            self.resolve_call_domain_needs(
+                                needs,
+                                &ext.signature.parameters,
+                                &read.arguments,
+                                domain,
+                            );
+                        } else {
+                            match ext.place {
+                                Side::Client | Side::Web => core.device = true,
+                                Side::Server => core.cloud = true,
+                            }
+                        }
+                    }
+                }
+                out::ExprKind::Read(out::Read::Derive(derive_idx)) => {
+                    if let Some(flag) = seen_derives.get_mut(*derive_idx)
+                        && !*flag
+                    {
+                        *flag = true;
+                        if let Some(Some(derive_expr)) = comp.and_then(|c| c.derive_values.get(*derive_idx)) {
+                            expr_stack.push(derive_expr);
+                        }
+                    }
+                }
+                out::ExprKind::Read(out::Read::Fact(fact_id)) => {
+                    if let Some(flag) = seen_facts.get_mut(fact_id.0)
+                        && !*flag
+                    {
+                        *flag = true;
+                        if let Some(Some(fact_expr)) = self.facts.get(fact_id.0).map(|f| &f.value) {
+                            expr_stack.push(fact_expr);
+                        }
+                    }
+                }
+                out::ExprKind::Call(out::Call::Function { function, arguments }) => {
+                    for arg in self.meter.each(arguments) {
+                        expr_stack.push(&arg.value);
+                    }
+                    if let Some(flag) = seen_fns.get_mut(function.0)
+                        && !*flag
+                    {
+                        *flag = true;
+                        if let Some(Some(body)) = self.functions.get(function.0).map(|f| &f.body) {
+                            expr_stack.push(body);
+                        }
+                    }
+                }
+                _ => {
+                    expr.each_part(&mut |part| expr_stack.push(part));
+                }
+            }
+        }
+    }
+
     /// The rules that follow from a task or an `event server` running while
     /// the person is away (`task.here`, `event.away`, `event.reads_device`),
     /// and whether the program ever needs the server. What runs while she
@@ -4007,6 +4233,7 @@ impl<'a> Checker<'a> {
         let file = info.file;
         let meter = self.meter;
         let homes: Vec<Home> = meter.each(info.actions.iter()).map(|work| work.home).collect();
+        let cloud_actions: Vec<bool> = meter.each(info.actions.iter()).map(|work| work.declared_cloud).collect();
         let lines: Vec<Vec<usize>> = meter.each(info.actions.iter()).map(|work| work.lines.clone()).collect();
         let binds: Vec<Vec<BindAt>> = meter.each(info.actions.iter()).map(|work| work.binds.clone()).collect();
         let reaches: Vec<bool> = meter.each(info.actions.iter()).map(|work| work.reaches_server).collect();
@@ -4015,16 +4242,21 @@ impl<'a> Checker<'a> {
         let mut within_non_client = Vec::new();
         let mut task_else_needs_client = Vec::new();
         let mut standalone_away = Vec::new();
+        let mut standalone_cloud_hearings = Vec::new();
         for task in self.meter.each(info.tasks.iter()) {
             let away_only = self.only_while_away(&task.when);
             let action_needs_client = homes.get(task.action) == Some(&Home::Client);
+            let action_needs_cloud = cloud_actions.get(task.action).copied().unwrap_or(false)
+                || task.otherwise.is_some_and(|a| cloud_actions.get(a).copied().unwrap_or(false));
             let written_within = self
                 .meter
                 .each(info.task_syntax.iter())
                 .find(|syn_task| syn_task.span == task.span)
                 .and_then(|syn_task| syn_task.schedule.as_ref())
                 .is_some_and(|schedule| schedule.within.is_some());
-            if self.standalone && (away_only || task.needs_cloud || task.starts == Some(Side::Server)) {
+            if self.standalone
+                && (away_only || task.needs_cloud || action_needs_cloud || task.starts == Some(Side::Server))
+            {
                 standalone_away.push((task.when.span, task.name.text.clone()));
             }
             if let Some(within) = task.within {
@@ -4060,8 +4292,12 @@ impl<'a> Checker<'a> {
         // whether or not she is in the app: it shows no component or reads
         // device state unless it declares a finite `within <dur>` window.
         let mut event_away = Vec::new();
+        let mut event_within_non_client = Vec::new();
         let mut event_else_needs_client = Vec::new();
         for (hearing, _, written) in self.meter.each(&info.hearings) {
+            if self.standalone && cloud_actions.get(hearing.action).copied().unwrap_or(false) {
+                standalone_cloud_hearings.push((*written, hearing.event.text.clone(), hearing.action));
+            }
             if hearing.side != Side::Server {
                 continue;
             }
@@ -4071,6 +4307,9 @@ impl<'a> Checker<'a> {
                 .find(|syn_h| syn_h.span == hearing.span)
                 .is_some_and(|syn_h| syn_h.within.is_some());
             if let Some(within) = hearing.within {
+                if homes.get(hearing.action) != Some(&Home::Client) {
+                    event_within_non_client.push((within.span, hearing.event.text.clone(), hearing.action));
+                }
                 if let Some(else_act) = hearing.otherwise
                     && homes.get(else_act) == Some(&Home::Client)
                 {
@@ -4086,8 +4325,8 @@ impl<'a> Checker<'a> {
                 event_away.push((*written, hearing.event.text.clone(), hearing.action));
             }
         }
-        // What a task (or its `else`) can run, through lines and the `then` of
-        // each mutation sent into.
+        // What a task or hearing (or its `else`) can run, through lines and
+        // the `then` of each mutation sent into.
         let mut seeds: Vec<usize> = self.meter.each(&info.tasks).map(|task| task.action).collect();
         for task in self.meter.each(&info.tasks) {
             if let Some(else_act) = task.otherwise {
@@ -4095,6 +4334,7 @@ impl<'a> Checker<'a> {
             }
         }
         for (hearing, _, _) in self.meter.each(&info.hearings) {
+            seeds.push(hearing.action);
             if let Some(else_act) = hearing.otherwise {
                 seeds.push(else_act);
             }
@@ -4152,6 +4392,32 @@ impl<'a> Checker<'a> {
                 found.also.push(Seen { file, at: name.span, note: format!("`{}` needs `ui` or `device`", name.text) });
             }
             self.raise(found);
+        }
+        // unmetered: at most one for each `on` line
+        for (at, event, action) in event_within_non_client {
+            let actions = self.components.get(root).map(|info| info.action_syntax.as_slice()).unwrap_or_default();
+            let act_name = actions.get(action).map_or("this action", |a| a.name.text.as_str());
+            let message = format!(
+                "`{}` on `{} {event}` is only for actions that need `ui` or `device` (`{act_name}` can already run on the server while away): add `needs ui` on `action {act_name}` to hold delivery, or remove `{}`",
+                words::WITHIN,
+                words::ON,
+                words::WITHIN
+            );
+            let mut found = Raised::new(file, at, ids::EVENT_AWAY, message, ids::EVENT_AWAY.remedy());
+            if let Some(name) = actions.get(action).map(|action| &action.name) {
+                found.also.push(Seen { file, at: name.span, note: format!("`{}` does not need `ui` or `device`", name.text) });
+            }
+            self.raise(found);
+        }
+        // unmetered: at most one for each `on` line
+        for (at, event, action) in standalone_cloud_hearings {
+            let actions = self.components.get(root).map(|info| info.action_syntax.as_slice()).unwrap_or_default();
+            let act_name = actions.get(action).map_or("this action", |a| a.name.text.as_str());
+            let message = format!(
+                "`{} {event}` runs `{act_name}`, which requires `cloud` and is not available in standalone mode",
+                words::ON
+            );
+            self.refuse(file, at, ids::STANDALONE_SERVER_DECLARATION, message, ids::STANDALONE_SERVER_DECLARATION.remedy());
         }
         // unmetered: at most one for each `on` line
         for (at, event, action) in event_else_needs_client {
