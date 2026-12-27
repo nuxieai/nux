@@ -24,7 +24,7 @@ use crate::emit_css::{
 use crate::emit_expr::{BodyScope, EmitCtx, emit_action_body, emit_expr, emit_value};
 use crate::json::{css_color, js_number, js_string, sanitize_js_comment};
 use crate::keys;
-use crate::{WasmIslandNode, WebDomError};
+use crate::{ElementSourceAttr, WasmIslandNode, WebDomError};
 
 /// Returns `true` when `objects` represents an explicit `<scroll>` tag (whose
 /// inner scroll-content box uses `DISPLAY_FLOW_ROOT = 4`), as opposed to a
@@ -54,9 +54,10 @@ pub(crate) fn validate_supported_view_handlers(
     allow_library_widgets: bool,
 ) -> Result<(), WebDomError> {
     let empty_modals = BTreeSet::new();
+    let empty_sources = BTreeMap::new();
     for (idx, comp) in tables.components.iter().enumerate() {
         let comp_id = ComponentId(u32::try_from(idx).unwrap_or(0));
-        let comp_idx = ComponentIndex::build(tables, comp_id, comp, &empty_modals);
+        let comp_idx = ComponentIndex::build(tables, comp_id, comp, &empty_modals, &empty_sources);
         let is_complex_animator = tables
             .motions
             .iter()
@@ -412,6 +413,7 @@ pub fn emit_components(
     css: &mut CssEmitter,
     collector: &mut ViewManifestCollector,
     ctx: &mut EmitCtx,
+    element_sources: &BTreeMap<(u32, u32), ElementSourceAttr>,
 ) -> String {
     // Collect modal command targets (`commandfor` with `command="show-modal" | "close"`)
     // per component first so local instance-scoped overlays never leak into
@@ -451,7 +453,17 @@ pub fn emit_components(
     let mut out = String::new();
     for (idx, comp) in tables.components.iter().enumerate() {
         let comp_id = ComponentId(u32::try_from(idx).unwrap_or(0));
-        emit_component(tables, comp_id, comp, &plan_modal_targets, css, collector, ctx, &mut out);
+        emit_component(
+            tables,
+            comp_id,
+            comp,
+            &plan_modal_targets,
+            element_sources,
+            css,
+            collector,
+            ctx,
+            &mut out,
+        );
     }
     out
 }
@@ -485,7 +497,12 @@ pub fn emit_fill_expr(tables: &Tables, fill: Fill, is_stack_entry: bool, ctx: &m
 }
 
 struct ComponentIndex<'a> {
+    comp_id: ComponentId,
     comp_name: &'a str,
+    /// Per-component 0-based element ordinal matching `primer_map::ElementKey::element`.
+    el_ordinals: BTreeMap<ElementId, u32>,
+    /// Optional caller-supplied source attribution metadata keyed by `(comp_id.0, ordinal)`.
+    element_sources: &'a BTreeMap<(u32, u32), ElementSourceAttr>,
     /// `ObjectId` -> `ElementId` owning it.
     obj_to_el: BTreeMap<ObjectId, ElementId>,
     /// `ElementId` -> all `ObjectId`s carried by its `ElementObjectRow`s.
@@ -530,10 +547,14 @@ impl<'a> ComponentIndex<'a> {
         comp_id: ComponentId,
         comp: &'a ComponentRow,
         plan_modal_targets: &BTreeSet<&'a str>,
+        element_sources: &'a BTreeMap<(u32, u32), ElementSourceAttr>,
     ) -> Self {
         let comp_name = tables.string(comp.name).unwrap_or("Component");
         let mut idx = Self {
+            comp_id,
             comp_name,
+            el_ordinals: BTreeMap::new(),
+            element_sources,
             obj_to_el: BTreeMap::new(),
             el_objects_ids: BTreeMap::new(),
             el_children: BTreeMap::new(),
@@ -554,12 +575,15 @@ impl<'a> ComponentIndex<'a> {
         let mut local_ids: BTreeSet<&'a str> = BTreeSet::new();
         let mut overlay_refs: BTreeSet<&'a str> = BTreeSet::new();
         let mut local_modal_refs: BTreeSet<&'a str> = BTreeSet::new();
+        let mut comp_element_ordinal: u32 = 0;
 
         for (e_i, el) in tables.elements.iter().enumerate() {
             if el.component != comp_id {
                 continue;
             }
             let el_id = ElementId(u32::try_from(e_i).unwrap_or(0));
+            idx.el_ordinals.insert(el_id, comp_element_ordinal);
+            comp_element_ordinal = comp_element_ordinal.saturating_add(1);
             let objs = element_objects(tables, el);
             if let Some(root) = objs.first() {
                 if let Some(name) = find_text(tables, object_constants(tables, root), keys::PROP_COMPONENT_NAME) {
@@ -801,12 +825,13 @@ fn emit_component(
     comp_id: ComponentId,
     comp: &ComponentRow,
     plan_modal_targets: &BTreeSet<&str>,
+    element_sources: &BTreeMap<(u32, u32), ElementSourceAttr>,
     css: &mut CssEmitter,
     collector: &mut ViewManifestCollector,
     ctx: &mut EmitCtx,
     out: &mut String,
 ) {
-    let idx = ComponentIndex::build(tables, comp_id, comp, plan_modal_targets);
+    let idx = ComponentIndex::build(tables, comp_id, comp, plan_modal_targets, element_sources);
     let c_num = comp_id.index();
     if !idx.scoped_overlay_ids.is_empty() {
         let _ = writeln!(out, "let _ovSeq_{c_num} = 0;");
@@ -4004,9 +4029,38 @@ fn push_app_element_props_inner(
             }
         }
 
+        push_element_source_attrs(idx, el_id, props);
         push_app_desktop_event_props(tables, handlers, skip_keydown, props, ctx);
     }
     push_presentation_motion_props(tables, idx, el_id, props, ctx);
+}
+
+fn push_element_source_attrs(
+    idx: &ComponentIndex<'_>,
+    el_id: ElementId,
+    props: &mut Vec<String>,
+) {
+    if idx.element_sources.is_empty() {
+        return;
+    }
+    let Some(&ordinal) = idx.el_ordinals.get(&el_id) else {
+        return;
+    };
+    let Some(meta) = idx.element_sources.get(&(idx.comp_id.0, ordinal)) else {
+        return;
+    };
+    if !meta.src.is_empty() && !props.iter().any(|p| p.starts_with("\"data-pr-src\":")) {
+        props.push(format!("\"data-pr-src\": {}", js_string(&meta.src)));
+    }
+    if !meta.tag.is_empty() && !props.iter().any(|p| p.starts_with("\"data-pr-tag\":")) {
+        props.push(format!("\"data-pr-tag\": {}", js_string(&meta.tag)));
+    }
+    if let Some(ref component) = meta.component
+        && !component.is_empty()
+        && !props.iter().any(|p| p.starts_with("\"data-pr-component\":"))
+    {
+        props.push(format!("\"data-pr-component\": {}", js_string(component)));
+    }
 }
 
 fn push_app_desktop_event_props(
@@ -4116,6 +4170,7 @@ fn emit_host_module_element(
             dom_attrs.push(format!("{}: {}", js_string(entry.name), entry.html_val_js));
         }
     }
+    push_element_source_attrs(idx, el_id, &mut dom_attrs);
     if let Some(tap_cb) = emit_handler_callback(tables, handlers, primer_plan::TAP_EVENT, "[]", ctx) {
         dom_attrs.push(format!("onClick: (e) => ({tap_cb})(e)"));
     }

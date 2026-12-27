@@ -4272,3 +4272,163 @@ component Home
         bundle.module_js
     );
 }
+
+#[test]
+fn opt_in_element_sources_emit_data_pr_attrs_on_dom_and_library_widgets() {
+    use primer_compile::{
+        CatalogSpec, CheckOptions, ExternalPackages, Header, check_with_options, emit_for_host,
+    };
+    use primer_web_dom::ElementSourceAttr;
+    use std::collections::BTreeMap;
+
+    let widget_lib_pr = "\
+shape GridRow
+  id: string
+  label: string
+
+tag acme-grid host=\"acme-ui\"
+  rows: GridRow[]
+  event on_select(id: string)
+";
+    let app_pr = "\
+use GridRow, acme-grid from \"acme/ui\"
+
+routes nav
+  home \"/\"
+
+component App
+  state show_banner = true
+  state items = [GridRow(id=\"r1\", label=\"Alpha\")]
+
+  action select_row(id: string)
+    show_banner = not show_banner
+
+  view
+    for e in stack(nav) key=e.id
+      Home(show_banner=show_banner, items=items, on_pick=select_row)
+
+component Home
+  props
+    show_banner: boolean
+    items: GridRow[]
+    on_pick: action(string)
+
+  view
+    column id=\"home_root\"
+      text \"Overview\"
+      if show_banner
+        button id=\"cta\" press=on_pick(\"r1\")
+          text \"Inspect\"
+      for row in items key=row.id
+        text row.label
+      acme-grid rows=items on_select=on_pick
+";
+
+    let files = [("main.pr", app_pr)];
+    let checked = check_with_options(
+        &files,
+        CheckOptions {
+            external: ExternalPackages {
+                prefixes: &["acme"],
+                modules: &[("acme/ui", widget_lib_pr)],
+                ..Default::default()
+            },
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("app should check:\n{}", r.text(&files)));
+
+    let header = Header {
+        app: "source-attr-test",
+        experience: "source-attr-test",
+        version: 1,
+    };
+    let host = emit_for_host(&checked, &files, &header).expect("emit_for_host");
+
+    // 1. Default empty `element_sources` produces byte-identical output and omits all `data-pr-src`.
+    let baseline_a = compile_plan_with_options(
+        &host.plan,
+        &CompileOptions {
+            allow_host_features: false,
+            allow_library_widgets: true,
+            ..CompileOptions::default()
+        },
+    )
+    .expect("baseline compile A");
+    let baseline_b = compile_plan_with_options(
+        &host.plan,
+        &CompileOptions {
+            allow_host_features: false,
+            allow_library_widgets: true,
+            element_sources: BTreeMap::new(),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("baseline compile B");
+    assert_eq!(baseline_a.module_js, baseline_b.module_js);
+    assert_eq!(baseline_a.styles_css, baseline_b.styles_css);
+    assert!(!baseline_a.module_js.contains("data-pr-src"));
+    assert!(!baseline_a.module_js.contains("data-pr-tag"));
+    assert!(!baseline_a.module_js.contains("data-pr-component"));
+
+    // 2. Populate `element_sources` from `host.map` using `ElementKey` `(component.0, element)`.
+    let mut element_sources = BTreeMap::new();
+    for comp in &host.map.components {
+        for el in &comp.elements {
+            let file_path = host
+                .map
+                .files
+                .get(el.at.file as usize)
+                .map_or("main.pr", |f| f.path.as_str());
+            let line = el.at.span.start.line.max(1);
+            element_sources.insert(
+                (el.key.component.0, el.key.element),
+                ElementSourceAttr {
+                    src: format!("tools/demo/{file_path}:{line}"),
+                    tag: el.tag.clone(),
+                    component: Some(comp.name.clone()),
+                },
+            );
+        }
+    }
+
+    let attributed = compile_plan_with_options(
+        &host.plan,
+        &CompileOptions {
+            allow_host_features: false,
+            allow_library_widgets: true,
+            element_sources,
+            ..CompileOptions::default()
+        },
+    )
+    .expect("attributed compile with allow_host_features=false");
+
+    // Regular DOM elements (root column, text, conditional button inside `if`) carry attributes.
+    assert!(
+        attributed.module_js.contains("\"data-pr-tag\": \"column\"")
+            && attributed.module_js.contains("\"data-pr-tag\": \"button\"")
+            && attributed.module_js.contains("\"data-pr-tag\": \"text\"")
+            && attributed.module_js.contains("\"data-pr-component\": \"Home\"")
+            && attributed.module_js.contains("\"data-pr-src\": \"tools/demo/main.pr:"),
+        "expected data-pr-src/tag/component on regular & conditional DOM elements:\n{}",
+        attributed.module_js
+    );
+
+    // Library widget (`acme-grid`) carries `data-pr-src`, `data-pr-tag`, and `data-pr-component`
+    // in its `hostModule(..., { attrs: { ... } })` options even with `allow_host_features: false`.
+    let widget_start = attributed
+        .module_js
+        .find("hostModule(\"acme-grid\",")
+        .expect("acme-grid hostModule call");
+    let widget_slice = &attributed.module_js[widget_start..];
+    assert!(
+        widget_slice.contains("attrs: {")
+            && widget_slice.contains("\"data-pr-tag\": \"acme-grid\"")
+            && widget_slice.contains("\"data-pr-component\": \"Home\"")
+            && widget_slice.contains("\"data-pr-src\": \"tools/demo/main.pr:"),
+        "expected data-pr-src/tag/component on library widget root attrs:\n{widget_slice}"
+    );
+}

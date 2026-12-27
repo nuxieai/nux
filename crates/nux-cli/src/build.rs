@@ -1099,6 +1099,7 @@ fn compile_web_dom_files(
         embed_styles_css: false,
         allow_host_features,
         allow_library_widgets,
+        element_sources: BTreeMap::new(),
     };
     let bundle = primer_web_dom::compile_plan_with_options(built.loaded_plan(), &web_dom_options)
         .map_err(|error| not_written(&dir, &error.to_string()))?;
