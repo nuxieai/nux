@@ -54,6 +54,7 @@ impl Writer {
 pub struct SerializingFactory {
     writer: Rc<RefCell<Writer>>,
     canvases: Rc<RefCell<SerializingCanvases>>,
+    frame_id: u64,
     next_paint_id: u64,
     next_path_id: u64,
     next_buffer_id: u64,
@@ -142,6 +143,7 @@ impl SerializingFactory {
         Self {
             writer: Rc::new(RefCell::new(Writer::new())),
             canvases: Rc::new(RefCell::new(SerializingCanvases::default())),
+            frame_id: 0,
             next_paint_id: 0,
             next_path_id: 0,
             next_buffer_id: 0,
@@ -202,6 +204,7 @@ impl SerializingFactory {
     }
 
     pub fn add_frame(&mut self) {
+        self.frame_id = self.frame_id.wrapping_add(1);
         super::increment_artboard_draw_frame_id();
         self.writer.borrow_mut().varuint(FRAME);
     }
@@ -244,7 +247,7 @@ impl Factory for SerializingFactory {
         true
     }
     fn render_frame_id(&self) -> Option<u64> {
-        Some(super::artboard_draw_frame_id())
+        Some(self.frame_id)
     }
     fn make_image_mesh_instances(&mut self, count: usize) -> ImageMeshInstancesHandle {
         let id = self.next_image_mesh_instances_id;
@@ -1094,4 +1097,30 @@ fn serializing_buffer(buffer: Option<&dyn RenderBuffer>) -> &SerializingRenderBu
 #[allow(dead_code)]
 fn _path_verb_wire_values_are_stable(verb: PathVerb) -> u64 {
     verb as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serializing_factory_render_frame_ids_are_local_per_factory() {
+        let mut a = SerializingFactory::new();
+        let mut b = SerializingFactory::new();
+        assert_eq!(a.render_frame_id(), Some(0));
+        assert_eq!(b.render_frame_id(), Some(0));
+
+        b.add_frame();
+        b.add_frame();
+        assert_eq!(b.render_frame_id(), Some(2));
+        assert_eq!(
+            a.render_frame_id(),
+            Some(0),
+            "advancing factory B must not advance factory A's render_frame_id"
+        );
+
+        a.add_frame();
+        assert_eq!(a.render_frame_id(), Some(1));
+        assert_eq!(b.render_frame_id(), Some(2));
+    }
 }

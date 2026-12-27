@@ -94,6 +94,9 @@ impl Factory for AndroidVulkanFactory {
     fn supports_layer_mask(&self) -> bool {
         Factory::supports_layer_mask(&self.session)
     }
+    fn render_frame_id(&self) -> Option<u64> {
+        Factory::render_frame_id(&self.session)
+    }
     fn make_image_mesh_instances(
         &mut self,
         count: usize,

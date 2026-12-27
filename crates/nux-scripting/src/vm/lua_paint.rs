@@ -858,9 +858,12 @@ struct ParsedPaintDefinition {
     blend_mode: BlendMode,
     gradient: Option<ScriptedGradient>,
     gradient_transform: Mat2D,
-    /// True when a `color` field appeared after a non-nil `gradient` during raw
-    /// table iteration so `Paint.with` preserves the original setter order where
-    /// `color(...)` overrides `shader(...)`.
+    /// True whenever the definition table explicitly contained a `gradient` key
+    /// (even with a non-Gradient value like `false`, which invokes `shader(None)`).
+    saw_gradient_field: bool,
+    /// True when a `color` field appeared after an explicit `gradient` field
+    /// during raw table iteration so `Paint.with` preserves the original setter
+    /// order where `color(...)` overrides `shader(...)` and vice versa.
     color_after_gradient: bool,
 }
 
@@ -876,6 +879,7 @@ impl Default for ParsedPaintDefinition {
             blend_mode: BlendMode::SrcOver,
             gradient: None,
             gradient_transform: Mat2D::IDENTITY,
+            saw_gradient_field: false,
             color_after_gradient: false,
         }
     }
@@ -897,7 +901,9 @@ impl ParsedPaintDefinition {
 
     #[inline]
     fn is_cacheable(&self) -> bool {
-        self.gradient.is_none() && self.gradient_transform == Mat2D::IDENTITY
+        !self.saw_gradient_field
+            && self.gradient.is_none()
+            && self.gradient_transform == Mat2D::IDENTITY
     }
 
     fn apply_parsed_field(&mut self, parsed: ParsedPaintField) {
@@ -910,7 +916,7 @@ impl ParsedPaintDefinition {
             ParsedPaintField::Update(PaintUpdate::Feather(v)) => self.feather = v,
             ParsedPaintField::Update(PaintUpdate::Color(v)) => {
                 self.color = v;
-                if self.gradient.is_some() {
+                if self.saw_gradient_field {
                     self.color_after_gradient = true;
                 }
             }
@@ -919,6 +925,7 @@ impl ParsedPaintDefinition {
             }
             ParsedPaintField::Gradient(g) => {
                 self.gradient = g;
+                self.saw_gradient_field = true;
                 self.color_after_gradient = false;
             }
         }
@@ -1443,22 +1450,23 @@ fn paint_with(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     };
     let gradient_for_apply = parsed.gradient.clone();
     let gradient_transform = parsed.gradient_transform;
+    let saw_gradient_field = parsed.saw_gradient_field;
     let color_after_gradient = parsed.color_after_gradient;
     let render_paint = match crate::luau::with_lent_vm_result(ctx, move || {
         let mut render_paint = render_paint;
         apply_paint_non_color_diff(&mut *render_paint, PaintCacheKey::DEFAULT, key);
-        if color_after_gradient {
-            if let Some(grad) = gradient_for_apply.as_ref() {
-                render_paint.shader(Some(&*grad.shader));
-            }
-            render_paint.color(key.color);
-        } else {
-            if key.color != PaintCacheKey::DEFAULT.color {
+        if saw_gradient_field {
+            if color_after_gradient {
+                render_paint.shader(gradient_for_apply.as_ref().map(|g| &*g.shader));
                 render_paint.color(key.color);
+            } else {
+                if key.color != PaintCacheKey::DEFAULT.color {
+                    render_paint.color(key.color);
+                }
+                render_paint.shader(gradient_for_apply.as_ref().map(|g| &*g.shader));
             }
-            if let Some(grad) = gradient_for_apply.as_ref() {
-                render_paint.shader(Some(&*grad.shader));
-            }
+        } else if key.color != PaintCacheKey::DEFAULT.color {
+            render_paint.color(key.color);
         }
         if gradient_transform != Mat2D::IDENTITY {
             render_paint.shader_transform(gradient_transform);
@@ -1643,10 +1651,16 @@ fn detach_shared_paint_and_apply(
     };
     let gradient_for_apply = snapshot.gradient.clone();
     let gradient_transform = snapshot.gradient_transform;
+    let is_gradient_write = matches!(&parsed, ParsedPaintField::Gradient(_));
     let fresh = match crate::luau::with_lent_vm_result(ctx, move || {
         let mut fresh = fresh;
         apply_paint_key_diff(&mut *fresh, PaintCacheKey::DEFAULT, target_key);
-        if let Some(grad) = gradient_for_apply.as_ref() {
+        if is_gradient_write {
+            // Preserve explicit `p.gradient = nil` (shader(None)) side effects
+            // (e.g. RiveRenderPaint resetting simple color to opaque black) so
+            // CoW detachment matches uncached `apply_paint_gradient` identically.
+            fresh.shader(gradient_for_apply.as_ref().map(|g| &*g.shader));
+        } else if let Some(grad) = gradient_for_apply.as_ref() {
             fresh.shader(Some(&*grad.shader));
         }
         if gradient_transform != Mat2D::IDENTITY {
@@ -3768,5 +3782,164 @@ mod host_ctx_regression_tests {
         if last_t2 == "color" {
             assert_eq!(*sources[3].borrow(), PaintSource::Solid(0xff00_0000));
         }
+    }
+
+    #[test]
+    fn cow_detach_gradient_clear_and_explicit_non_gradient_preserve_shader_none_effect() {
+        use nux_render_api::*;
+        use std::any::Any;
+
+        /// Models `RiveRenderPaint`: `shader(None)` resets solid color to opaque black.
+        struct ShaderClearTrackingPaint {
+            color: Rc<RefCell<ColorInt>>,
+            shader_none_calls: Rc<RefCell<usize>>,
+        }
+
+        impl RenderPaint for ShaderClearTrackingPaint {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn style(&mut self, _: RenderPaintStyle) {}
+            fn color(&mut self, value: ColorInt) {
+                *self.color.borrow_mut() = value;
+            }
+            fn thickness(&mut self, _: f32) {}
+            fn join(&mut self, _: StrokeJoin) {}
+            fn cap(&mut self, _: StrokeCap) {}
+            fn feather(&mut self, _: f32) {}
+            fn blend_mode(&mut self, _: BlendMode) {}
+            fn shader(&mut self, shader: Option<&dyn RenderShader>) {
+                if shader.is_none() {
+                    *self.shader_none_calls.borrow_mut() += 1;
+                    *self.color.borrow_mut() = 0xff00_0000;
+                }
+            }
+            fn shader_transform(&mut self, _: Mat2D) {}
+            fn invalidate_stroke(&mut self) {}
+        }
+
+        struct ShaderClearTrackingFactory {
+            inner: NullFactory,
+            paints: Rc<RefCell<Vec<(Rc<RefCell<ColorInt>>, Rc<RefCell<usize>>)>>>,
+        }
+
+        impl Factory for ShaderClearTrackingFactory {
+            fn make_render_buffer(
+                &mut self,
+                kind: RenderBufferType,
+                flags: RenderBufferFlags,
+                size: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(kind, flags, size)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                radius: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_radial_gradient(cx, cy, radius, colors, stops)
+            }
+            fn make_render_path(&mut self, path: RawPath, fill: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(path, fill)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                let color = Rc::new(RefCell::new(0xff00_0000));
+                let shader_none_calls = Rc::new(RefCell::new(0));
+                self.paints
+                    .borrow_mut()
+                    .push((Rc::clone(&color), Rc::clone(&shader_none_calls)));
+                Box::new(ShaderClearTrackingPaint {
+                    color,
+                    shader_none_calls,
+                })
+            }
+            fn decode_image(
+                &mut self,
+                data: &[u8],
+            ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(data)
+            }
+        }
+
+        let vm = ScriptVm::new();
+        let paints = Rc::new(RefCell::new(Vec::new()));
+        let mut factory = PersistentFactory::new(ShaderClearTrackingFactory {
+            inner: NullFactory::new(),
+            paints: Rc::clone(&paints),
+        });
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+
+        vm.eval::<()>(
+            r#"
+            -- 1. Cached Paint.with handle detached via `p.gradient = nil`
+            local cached_keep = Paint.with({ color = 0xffff0000 })
+            local cached_clear = Paint.with({ color = 0xffff0000 })
+            cached_clear.gradient = nil
+
+            -- 2. Explicit `gradient = false` in Paint.with must match Paint.new():copy(...)
+            local t1 = { color = 0xff112233, gradient = false }
+            local _w1 = Paint.with(t1)
+            local _c1 = Paint.new():copy(t1)
+
+            local t2 = {}
+            t2.gradient = false
+            t2.thickness = 2
+            t2.color = 0xff445566
+            local _w2 = Paint.with(t2)
+            local _c2 = Paint.new():copy(t2)
+
+            local _ = cached_keep
+            "#,
+        )
+        .unwrap();
+
+        let paints = paints.borrow();
+        // Paint allocations:
+        // [0] cached_keep (shared cached color 0xffff0000)
+        // [1] cached_clear (CoW detached after `cached_clear.gradient = nil`)
+        // [2] _w1, [3] Paint.new(), [4] _c1
+        // [5] _w2, [6] Paint.new(), [7] _c2
+        assert_eq!(paints.len(), 8);
+        assert_eq!(
+            *paints[0].0.borrow(),
+            0xffff_0000,
+            "resident cached paint must remain untouched"
+        );
+        assert_eq!(
+            *paints[1].0.borrow(),
+            0xff00_0000,
+            "CoW detach for `p.gradient = nil` must invoke shader(None) and reset backend color"
+        );
+        assert_eq!(*paints[1].1.borrow(), 1);
+        assert_eq!(
+            *paints[2].0.borrow(),
+            *paints[4].0.borrow(),
+            "Paint.with(t1) must match Paint.new():copy(t1)"
+        );
+        assert_eq!(
+            *paints[5].0.borrow(),
+            *paints[7].0.borrow(),
+            "Paint.with(t2) must match Paint.new():copy(t2)"
+        );
     }
 }
