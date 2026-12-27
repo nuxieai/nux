@@ -29,7 +29,7 @@ use nux_render_api::{
     Factory, PersistentFactory, RecordingFactory, ShaderUniformValue, UniformField,
     UniformFieldKind,
 };
-use primer_compile::Asset;
+use primer_compile::{Asset, ResolvedMedia};
 use primer_folder::{
     Built, Compiled, Folder, SceneAsset, compile_script_asset, compile_shader_asset_for_spec,
 };
@@ -46,7 +46,10 @@ use nux_scene_driver::{
 use primer_plan::property::Written;
 use serde_json::{Map, Number, Value as JsonValue};
 
-use crate::check::{HEADER, Loaded, load};
+use crate::check::{
+    HEADER, Loaded, OwnedResolvedMedia, load, load_resolved_media, on_disk,
+    unresolved_model3d_standins,
+};
 use crate::said::{self, Said};
 use crate::{CLEAN, REFUSED, WRONG};
 
@@ -1158,6 +1161,7 @@ fn open_headless_file(
         .iter()
         .map(|(p, text)| (p.as_str(), text.as_str()))
         .collect();
+    let unresolved_model3d = unresolved_model3d_standins(built, &loaded.assets);
 
     for asset in &built.scene_assets {
         match asset {
@@ -1172,7 +1176,7 @@ fn open_headless_file(
                 }
             }
             SceneAsset::Font { path } => {
-                let bytes = fs::read(folder.join(path)).unwrap_or_else(|_| FALLBACK_FONT.to_vec());
+                let bytes = fs::read(on_disk(folder, path)).unwrap_or_else(|_| FALLBACK_FONT.to_vec());
                 let font = HbFont::decode(&bytes)
                     .or_else(|| HbFont::decode(FALLBACK_FONT))
                     .ok_or_else(|| format!("could not decode font `{path}`"))?;
@@ -1181,7 +1185,7 @@ fn open_headless_file(
             SceneAsset::Picture { path, width, height } => {
                 let w = if *width > 0 { *width as f32 } else { 1.0 };
                 let h = if *height > 0 { *height as f32 } else { 1.0 };
-                let decoded = fs::read(folder.join(path))
+                let decoded = fs::read(on_disk(folder, path))
                     .ok()
                     .and_then(|bytes| factory.decode_image(&bytes).ok());
                 if let Some(img) = decoded {
@@ -1211,7 +1215,7 @@ fn open_headless_file(
                     .get(path.as_str())
                     .copied()
                     .map(str::to_owned)
-                    .or_else(|| fs::read_to_string(folder.join(path)).ok())
+                    .or_else(|| fs::read_to_string(on_disk(folder, path)).ok())
                     .ok_or_else(|| format!("missing shader source `{path}`"))?;
                 let spec = built.shader_specs.get(path).copied();
                 let rstb = compile_shader_asset_for_spec(&wgsl, spec)
@@ -1222,9 +1226,19 @@ fn open_headless_file(
                 file.register_shader(path.as_str(), rstb);
             }
             SceneAsset::Model3d { path } => {
-                let bytes = fs::read(folder.join(path))
+                if unresolved_model3d.contains(path.as_str()) {
+                    continue;
+                }
+                let disk_path = on_disk(folder, path);
+                let meta = fs::symlink_metadata(&disk_path)
                     .map_err(|e| format!("could not read 3D model `{path}`: {e}"))?;
-                file.register_model3d(path.as_str(), bytes);
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(format!("could not read 3D model `{path}`: it is not a regular file"));
+                }
+                let bytes = fs::read(&disk_path)
+                    .map_err(|e| format!("could not read 3D model `{path}`: {e}"))?;
+                file.register_model3d_validated(path.as_str(), &bytes)
+                    .map_err(|e| format!("invalid 3D model `{path}`: {e}"))?;
             }
             SceneAsset::Audio { .. } => {}
             SceneAsset::Script { path } => {
@@ -1232,7 +1246,7 @@ fn open_headless_file(
                     .get(path.as_str())
                     .copied()
                     .map(str::to_owned)
-                    .or_else(|| fs::read_to_string(folder.join(path)).ok())
+                    .or_else(|| fs::read_to_string(on_disk(folder, path)).ok())
                     .ok_or_else(|| format!("missing script source `{path}`"))?;
                 let bytecode = compile_script_asset(&luau)
                     .map_err(|e| format!("failed to compile script `{path}`: {e}"))?;
@@ -2657,14 +2671,22 @@ pub(crate) fn run_eval(
         .iter()
         .map(|(p, kind, bytes)| Asset { path: p.as_str(), kind: *kind, bytes: *bytes })
         .collect();
+    let owned_media = load_resolved_media(folder, &loaded.assets);
+    let resolved_media: Vec<ResolvedMedia<'_>> = owned_media
+        .iter()
+        .map(OwnedResolvedMedia::as_resolved)
+        .collect();
     let drawings = crate::symbols::symbol_drawings();
-    let built = match primer_folder::compile(&Folder {
-        root,
-        header: HEADER,
-        files: &handed,
-        assets: &rows,
-        drawings: &drawings,
-    }) {
+    let built = match primer_folder::compile_with_media(
+        &Folder {
+            root,
+            header: HEADER,
+            files: &handed,
+            assets: &rows,
+            drawings: &drawings,
+        },
+        &resolved_media,
+    ) {
         Compiled::Built(built) => built,
         Compiled::Refused(refused) => {
             if emit_json {
@@ -3032,4 +3054,125 @@ fn write_eval_text(out: &mut dyn Write, payload: &JsonValue) {
 pub(crate) fn bad_flag_value(out: &mut dyn Write, json: bool, message: String) -> i32 {
     let _ = WRONG;
     said::say(out, json, &[Said::about_line(&said::NO_VALUE, message)])
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    fn minimal_glb() -> Vec<u8> {
+        let mut bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let json_str = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            bin.len()
+        );
+        let mut json = json_str.into_bytes();
+        while json.len() % 4 != 0 {
+            json.push(b' ');
+        }
+        let total = 12usize
+            .saturating_add(8)
+            .saturating_add(json.len())
+            .saturating_add(8)
+            .saturating_add(bin.len());
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        glb
+    }
+
+    #[test]
+    fn open_headless_file_errors_when_non_standin_model3d_is_missing_on_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "nux-ask-eval-missing-model3d-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("media")).unwrap();
+        fs::write(dir.join("media/vanished.glb"), minimal_glb()).unwrap();
+        fs::write(
+            dir.join("main.pr"),
+            r#"use model3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Page()
+
+component Page
+  view
+    model3d "media/vanished.glb" id="vanished" width=120 height=120
+"#,
+        )
+        .unwrap();
+
+        let loaded = load(&dir).expect("load folder");
+        let handed: Vec<(&str, &str)> = loaded
+            .files
+            .iter()
+            .map(|(p, text)| (p.as_str(), text.as_str()))
+            .collect();
+        let rows: Vec<Asset<'_>> = loaded
+            .assets
+            .iter()
+            .map(|(p, kind, bytes)| Asset { path: p.as_str(), kind: *kind, bytes: *bytes })
+            .collect();
+        let drawings = crate::symbols::symbol_drawings();
+        let Compiled::Built(built) = primer_folder::compile_with_media(
+            &Folder {
+                root: primer_folder::ROOT,
+                header: HEADER,
+                files: &handed,
+                assets: &rows,
+                drawings: &drawings,
+            },
+            &[],
+        ) else {
+            panic!("expected folder to compile while media/vanished.glb exists");
+        };
+
+        // Remove the direct on-disk model before opening the headless engine file.
+        fs::remove_file(dir.join("media/vanished.glb")).unwrap();
+
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        let mut script_host = EngineScriptHost::new();
+        let err = match open_headless_file(
+            &dir,
+            &built,
+            &loaded,
+            DEFAULT_VIEWPORT,
+            &mut factory,
+            &mut script_host,
+        ) {
+            Ok(_) => panic!("missing non-standin GLB must return an error"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("could not read 3D model `media/vanished.glb`"),
+            "unexpected error message: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

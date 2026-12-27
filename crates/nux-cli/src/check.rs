@@ -35,7 +35,7 @@
 //!
 //! [`tested`]: crate::tested
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
@@ -849,6 +849,13 @@ fn bytes_match_media_extension(path: &str, bytes: &[u8]) -> bool {
     }
 }
 
+/// Resolves a forward-slash-separated relative Experience asset path onto
+/// `folder` on the host filesystem.
+pub(crate) fn on_disk(folder: &Path, path: &str) -> PathBuf {
+    path.split('/')
+        .fold(folder.to_path_buf(), |at, part| at.join(part))
+}
+
 fn verify_media_asset(
     folder: &Path,
     asset_path: &str,
@@ -860,9 +867,7 @@ fn verify_media_asset(
         return cached;
     }
     let ok = (|| {
-        let disk_path = asset_path
-            .split('/')
-            .fold(folder.to_path_buf(), |at, part| at.join(part));
+        let disk_path = on_disk(folder, asset_path);
         let Ok(meta) = fs::symlink_metadata(&disk_path) else {
             return false;
         };
@@ -1209,6 +1214,28 @@ pub(crate) fn compiled_with_libraries_and_runner(
     Checked { files, library_files: libraries.module_texts(), outcome }
 }
 
+/// Stand-in paths for unresolved `nuxie/media` `model3d(...)` steps that do
+/// not correspond to any real file present in `folder_assets`.
+pub(crate) fn unresolved_model3d_standins<'a>(
+    built: &'a primer_folder::Built,
+    folder_assets: &[(String, AssetKind, u64)],
+) -> BTreeSet<&'a str> {
+    let folder_asset_paths: BTreeSet<&str> = folder_assets
+        .iter()
+        .map(|(path, _, _)| path.as_str())
+        .collect();
+    built
+        .media_steps
+        .iter()
+        .filter(|step| {
+            step.kind == primer_compile::MediaKind::Model3d
+                && step.chosen.is_none()
+                && !folder_asset_paths.contains(step.address.as_str())
+        })
+        .map(|step| step.address.as_str())
+        .collect()
+}
+
 /// Validates every referenced `.glb` 3D model in `built` (both shipped views
 /// and recording artboards) using the full `nux_model3d::read` parser so
 /// structurally valid `.glb` containers with corrupt glTF JSON, accessors, or
@@ -1222,17 +1249,8 @@ pub(crate) fn validate_model3d_assets(
     use primer_compile::syntax::{Pos, Span};
     use primer_folder::SceneAsset;
 
-    let mut seen = std::collections::BTreeSet::new();
-    let unresolved_model3d_standins: std::collections::BTreeSet<&str> = built
-        .media_steps
-        .iter()
-        .filter(|step| step.kind == primer_compile::MediaKind::Model3d && step.chosen.is_none())
-        .map(|step| step.address.as_str())
-        .collect();
-    let folder_asset_paths: std::collections::BTreeSet<&str> = folder_assets
-        .iter()
-        .map(|(path, _, _)| path.as_str())
-        .collect();
+    let mut seen = BTreeSet::new();
+    let unresolved = unresolved_model3d_standins(built, folder_assets);
     let mut refusals = Vec::new();
     let all_assets = built
         .scene_assets
@@ -1242,15 +1260,13 @@ pub(crate) fn validate_model3d_assets(
         let SceneAsset::Model3d { path } = asset else {
             continue;
         };
-        if unresolved_model3d_standins.contains(path.as_str())
-            && !folder_asset_paths.contains(path.as_str())
-        {
+        if unresolved.contains(path.as_str()) {
             continue;
         }
         if !seen.insert(path.as_str()) {
             continue;
         }
-        let disk_path = folder.join(path);
+        let disk_path = on_disk(folder, path);
         let error = match fs::read(&disk_path) {
             Ok(bytes) => primer_folder::validate_model3d_asset(&bytes).err(),
             Err(err) => Some(err.to_string()),
