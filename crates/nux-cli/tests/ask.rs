@@ -1975,3 +1975,374 @@ fn explain_registers_haptics_recipe() {
         "expected haptics in explain --json recipes list"
     );
 }
+
+#[test]
+fn primer_ask_resolves_media_lock_model3d_and_handles_direct_and_missing_glbs() {
+    let base = std::env::temp_dir().join(format!(
+        "primer-ask-model3d-media-lock-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+
+    // 1. Experience using `"nuxie/media"` `model3d(...)` in both `<model3d>` and `<scene3d>`.
+    let media_dir = base.join("media-lock-app");
+    fs::create_dir_all(media_dir.join("scripts")).expect("mkdir scripts");
+    fs::write(
+        media_dir.join("media.pr"),
+        r#"use model3d, Model3D from "nuxie/media"
+
+source server compass(): Model3D
+  let mesh = model3d(model="tripo3d/h3.1/text-to-3d", prompt="brass compass")
+  mesh
+"#,
+    )
+    .expect("write media.pr");
+    fs::write(
+        media_dir.join("scripts/stage.luau"),
+        r#"
+type Inputs = {
+    hero: Input<Model3d>,
+}
+type Events = {
+    loaded: Event<string>,
+}
+return function(scene: Scene3D<Inputs, Events>)
+    local spawned = false
+    return {
+        update = function(self: Inputs)
+            if not spawned and self.hero ~= nil then
+                spawned = true
+                scene:spawn(self.hero)
+                local clips = self.hero:clips()
+                local first = if clips and #clips > 0 then clips[1] else "none"
+                scene:emit("loaded", first)
+            end
+        end,
+    }
+end
+"#,
+    )
+    .expect("write stage.luau");
+    fs::write(
+        media_dir.join("main.pr"),
+        r#"use compass from "media"
+use model3d, scene3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource hero = compass()
+  state clip_name = "pending"
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action on_loaded(name: string)
+    clip_name = name
+
+  view
+    for e in stack(nav) key=e.id
+      Page(model=hero.address, clip_name=clip_name, on_loaded=on_loaded)
+
+component Page
+  props
+    model: string
+    clip_name: string
+    on_loaded: action(string)
+
+  view
+    column width=390 height=844 gap=8
+      text clip_name id="clip_label"
+      model3d model id="compass" width=180 height=180 yaw=20 auto-rotate=60
+      scene3d "scripts/stage.luau" id="stage" width=200 height=200 hero=model loaded=on_loaded
+"#,
+    )
+    .expect("write main.pr");
+
+    let media_dir_str = media_dir.to_string_lossy().into_owned();
+
+    // 1a. Discover compiler recipe via `nux check --json`.
+    let mut check_out = Vec::new();
+    let check_code = run(&os(&["check", &media_dir_str, "--json"]), &mut check_out);
+    assert_eq!(check_code, CLEAN, "check failed: {}", String::from_utf8_lossy(&check_out));
+    let check_json: serde_json::Value = serde_json::from_slice(&check_out).expect("check json");
+    let recipe = check_json["media_steps"][0]["recipe"]
+        .as_str()
+        .expect("model3d recipe hash")
+        .to_owned();
+
+    // 1b. Before `media.lock` exists (unresolved stand-in), `nux ask` succeeds cleanly
+    //     like `nux check` instead of crashing with `No such file or directory`.
+    let mut unresolved_in_out = Vec::new();
+    let unresolved_in_code = run(
+        &os(&["ask", &media_dir_str, "--inputs", "compass", "--json"]),
+        &mut unresolved_in_out,
+    );
+    assert_eq!(
+        unresolved_in_code,
+        CLEAN,
+        "unresolved stand-in --inputs failed: {}",
+        String::from_utf8_lossy(&unresolved_in_out)
+    );
+    let mut unresolved_stage_out = Vec::new();
+    let unresolved_stage_code = run(
+        &os(&["ask", &media_dir_str, "--inputs", "stage", "--json"]),
+        &mut unresolved_stage_out,
+    );
+    assert_eq!(
+        unresolved_stage_code,
+        CLEAN,
+        "unresolved stand-in scene3d --inputs failed: {}",
+        String::from_utf8_lossy(&unresolved_stage_out)
+    );
+    let unresolved_stage_json: serde_json::Value =
+        serde_json::from_slice(&unresolved_stage_out).expect("unresolved stage json");
+    assert_eq!(
+        unresolved_stage_json["diagnostics"]["entityCount"].as_u64(),
+        Some(0),
+        "unresolved model3d should defer scene3d spawn cleanly: {unresolved_stage_json}"
+    );
+
+    // 1c. With `media.lock` pointing to an unmaterialized `.nuxie/media/<hash>.glb`,
+    //     `nux ask` still falls back cleanly to the stand-in (matching `nux check`).
+    let glb_bytes = minimal_glb_with_material_and_animation();
+    let glb_hash = nux_bundle_verify::sha256_hex(&glb_bytes);
+    let glb_chosen = format!("sha256:{glb_hash}");
+    let glb_rel = format!(".nuxie/media/{glb_hash}.glb");
+    let lock_json = serde_json::json!({
+        "schema": "nuxie.media-lock.v1",
+        "entries": {
+            recipe.as_str(): {
+                "chosen": glb_chosen,
+                "made": [glb_chosen],
+                "contentType": "model/gltf-binary"
+            }
+        }
+    })
+    .to_string();
+    fs::write(media_dir.join("media.lock"), &lock_json).expect("write media.lock");
+
+    let mut unmat_out = Vec::new();
+    let unmat_code = run(
+        &os(&["ask", &media_dir_str, "--bounds", "compass", "--viewport", "390x844", "--json"]),
+        &mut unmat_out,
+    );
+    assert_eq!(
+        unmat_code,
+        CLEAN,
+        "unmaterialized media.lock --bounds failed: {}",
+        String::from_utf8_lossy(&unmat_out)
+    );
+
+    // 1d. Materialize `.nuxie/media/<hash>.glb`: `--inputs`, `--bounds`, and `--eval`
+    //     ALL succeed AND load the real `.glb` into `nux-engine` (verified via `scene3d`
+    //     spawning the model and reading its `"Float"` animation clip).
+    let glb_full = media_dir.join(&glb_rel);
+    fs::create_dir_all(glb_full.parent().expect("media parent")).expect("mkdir .nuxie/media");
+    fs::write(&glb_full, &glb_bytes).expect("write .nuxie/media/<hash>.glb");
+
+    let mut inputs_out = Vec::new();
+    let inputs_code = run(
+        &os(&["ask", &media_dir_str, "--inputs", "compass", "--at", "0,0.5,1.0", "--json"]),
+        &mut inputs_out,
+    );
+    assert_eq!(
+        inputs_code,
+        CLEAN,
+        "resolved media.lock --inputs failed: {}",
+        String::from_utf8_lossy(&inputs_out)
+    );
+    let inputs_json: serde_json::Value = serde_json::from_slice(&inputs_out).expect("inputs json");
+    assert_eq!(inputs_json["kind"], "model3d");
+    let samples = inputs_json["samples"].as_array().expect("samples");
+    assert_eq!(samples.len(), 3);
+    assert!((samples[0]["values"]["yaw"].as_f64().unwrap() - 20.0).abs() < 0.5, "got {inputs_json}");
+    assert!((samples[1]["values"]["yaw"].as_f64().unwrap() - 50.0).abs() < 1.5, "got {inputs_json}");
+    assert!((samples[2]["values"]["yaw"].as_f64().unwrap() - 80.0).abs() < 1.5, "got {inputs_json}");
+
+    let mut bounds_out = Vec::new();
+    let bounds_code = run(
+        &os(&["ask", &media_dir_str, "--bounds", "compass", "--viewport", "390x844", "--json"]),
+        &mut bounds_out,
+    );
+    assert_eq!(
+        bounds_code,
+        CLEAN,
+        "resolved media.lock --bounds failed: {}",
+        String::from_utf8_lossy(&bounds_out)
+    );
+    let bounds_json: serde_json::Value = serde_json::from_slice(&bounds_out).expect("bounds json");
+    assert!((bounds_json["width"].as_f64().unwrap() - 180.0).abs() < 0.5, "got {bounds_json}");
+    assert!((bounds_json["height"].as_f64().unwrap() - 180.0).abs() < 0.5, "got {bounds_json}");
+    assert!((bounds_json["inside"].as_f64().unwrap() - 1.0).abs() < 1e-4, "got {bounds_json}");
+
+    let mut eval_out = Vec::new();
+    let eval_code = run(
+        &os(&[
+            "ask",
+            &media_dir_str,
+            "--eval",
+            r#"{"scene3d":"stage","read":"inputs","readTexts":["clip_label"]}"#,
+            "--viewport",
+            "390x844",
+        ]),
+        &mut eval_out,
+    );
+    assert_eq!(
+        eval_code,
+        CLEAN,
+        "resolved media.lock --eval failed: {}",
+        String::from_utf8_lossy(&eval_out)
+    );
+    let eval_json: serde_json::Value = serde_json::from_slice(&eval_out).expect("eval json");
+    assert_eq!(eval_json["kind"], "scene3d");
+    assert_eq!(eval_json["values"]["hero"].as_str(), Some(glb_rel.as_str()));
+    assert_eq!(
+        eval_json["diagnostics"]["entityCount"].as_u64(),
+        Some(1),
+        "expected resolved .nuxie/media/<hash>.glb to spawn in scene3d: {eval_json}"
+    );
+    assert_eq!(
+        eval_json["texts"]["clip_label"].as_str(),
+        Some("Float"),
+        "expected resolved GLB animation clip 'Float' to be readable in scene3d: {eval_json}"
+    );
+
+    // 1e. Materialized `media.lock` blob with valid GLB header + matching SHA-256 but
+    //     corrupt glTF JSON must be refused rather than silently succeeding with an empty scene.
+    let bad_json = b"{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[999]}]}   ";
+    let mut corrupt_glb = Vec::new();
+    corrupt_glb.extend_from_slice(b"glTF");
+    corrupt_glb.extend_from_slice(&2u32.to_le_bytes());
+    corrupt_glb.extend_from_slice(&(20u32 + bad_json.len() as u32).to_le_bytes());
+    corrupt_glb.extend_from_slice(&(bad_json.len() as u32).to_le_bytes());
+    corrupt_glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    corrupt_glb.extend_from_slice(bad_json);
+    let corrupt_hash = nux_bundle_verify::sha256_hex(&corrupt_glb);
+    let corrupt_chosen = format!("sha256:{corrupt_hash}");
+    let corrupt_rel = format!(".nuxie/media/{corrupt_hash}.glb");
+    fs::write(media_dir.join(&corrupt_rel), &corrupt_glb).expect("write corrupt .glb");
+    let corrupt_lock_json = serde_json::json!({
+        "schema": "nuxie.media-lock.v1",
+        "entries": {
+            recipe.as_str(): {
+                "chosen": corrupt_chosen,
+                "made": [corrupt_chosen],
+                "contentType": "model/gltf-binary"
+            }
+        }
+    })
+    .to_string();
+    fs::write(media_dir.join("media.lock"), &corrupt_lock_json).expect("write corrupt media.lock");
+
+    let mut corrupt_out = Vec::new();
+    let corrupt_code = run(
+        &os(&["ask", &media_dir_str, "--inputs", "stage", "--json"]),
+        &mut corrupt_out,
+    );
+    let corrupt_text = String::from_utf8_lossy(&corrupt_out);
+    assert_eq!(
+        corrupt_code,
+        REFUSED,
+        "corrupt materialized GLB must be refused: {corrupt_text}"
+    );
+    assert!(
+        corrupt_text.contains(&corrupt_rel) && corrupt_text.contains("invalid 3D model"),
+        "expected invalid 3D model error naming `{corrupt_rel}`: {corrupt_text}"
+    );
+
+    // 2. Direct on-disk `media/<path>.glb` continues to work on `--inputs`, `--bounds`, and `--eval`.
+    let direct_dir = base.join("direct-media-glb");
+    fs::create_dir_all(direct_dir.join("media")).expect("mkdir direct media");
+    fs::write(direct_dir.join("media/direct.glb"), &glb_bytes).expect("write direct.glb");
+    fs::write(
+        direct_dir.join("main.pr"),
+        r#"use model3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Page()
+
+component Page
+  view
+    model3d "media/direct.glb" id="direct_model" width=150 height=150 yaw=30
+"#,
+    )
+    .expect("write direct main.pr");
+
+    let direct_dir_str = direct_dir.to_string_lossy().into_owned();
+    let mut direct_out = Vec::new();
+    let direct_code = run(
+        &os(&["ask", &direct_dir_str, "--inputs", "direct_model", "--json"]),
+        &mut direct_out,
+    );
+    assert_eq!(
+        direct_code,
+        CLEAN,
+        "direct media/direct.glb --inputs failed: {}",
+        String::from_utf8_lossy(&direct_out)
+    );
+    let direct_json: serde_json::Value = serde_json::from_slice(&direct_out).expect("direct json");
+    assert_eq!(direct_json["kind"], "model3d");
+    assert!((direct_json["values"]["yaw"].as_f64().unwrap() - 30.0).abs() < 0.5, "got {direct_json}");
+
+    // 3. Truly missing `.glb` (neither on disk nor in `media.lock` / `.nuxie/media/`)
+    //    returns REFUSED with a clear error naming the missing path.
+    let missing_dir = base.join("missing-glb");
+    fs::create_dir_all(&missing_dir).expect("mkdir missing");
+    fs::write(
+        missing_dir.join("main.pr"),
+        r#"use model3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Page()
+
+component Page
+  view
+    model3d "media/missing.glb" id="missing_model" width=150 height=150
+"#,
+    )
+    .expect("write missing main.pr");
+
+    let missing_dir_str = missing_dir.to_string_lossy().into_owned();
+    let mut missing_out = Vec::new();
+    let missing_code = run(
+        &os(&["ask", &missing_dir_str, "--inputs", "missing_model", "--json"]),
+        &mut missing_out,
+    );
+    let missing_text = String::from_utf8_lossy(&missing_out);
+    assert_eq!(missing_code, REFUSED, "missing GLB must be refused: {missing_text}");
+    assert!(
+        missing_text.contains("media/missing.glb"),
+        "expected missing GLB error to name `media/missing.glb`: {missing_text}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
