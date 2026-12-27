@@ -1292,13 +1292,22 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
                 && inv_green[2].abs_diff(255) <= 2,
             "inverted overlapping green vector pixel mismatch: BGRA={inv_green:?}"
         );
-        // - (80, 16): blue shader over green vector (z-order!) -> inverted RGB(255, 255, 55) => BGRA(55, 255, 255, 255)
-        let inv_blue = px(80, 16);
+        // - (72, 16): interior of blue shader [64, 96) overlapping green bar [32, 80) (z-order!)
+        //   -> inverted RGB(255, 255, 55) => BGRA(55, 255, 255, 255)
+        let inv_blue_overlap = px(72, 16);
+        assert!(
+            inv_blue_overlap[0].abs_diff(55) <= 2
+                && inv_blue_overlap[1].abs_diff(255) <= 2
+                && inv_blue_overlap[2].abs_diff(255) <= 2,
+            "inverted blue shader over green vector overlap pixel mismatch: BGRA={inv_blue_overlap:?}"
+        );
+        // - (84, 16): blue shader extending past green bar inside clip [64, 96) -> inverted blue
+        let inv_blue = px(84, 16);
         assert!(
             inv_blue[0].abs_diff(55) <= 2
                 && inv_blue[1].abs_diff(255) <= 2
                 && inv_blue[2].abs_diff(255) <= 2,
-            "inverted overlapping blue shader pixel mismatch: BGRA={inv_blue:?}"
+            "inverted blue shader pixel mismatch: BGRA={inv_blue:?}"
         );
         // - (110, 16): past x=96 overflow-hidden clip -> MUST remain un-inverted white background!
         let clipped_out = px(110, 16);

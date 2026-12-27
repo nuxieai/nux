@@ -3,8 +3,8 @@ use super::{
     canvas_schedule::{live_segments, schedule_canvases},
     deferred_cmd::replay_render_commands_with_optional_factory,
     deferred_session::{
-        DeferredSegment, DeferredSession, SegmentTarget, U64SlotMap, segment_samples_canvas,
-        wrap_pod_matches_canvas,
+        DeferredSegment, DeferredSession, OreCanvasTracker, SegmentTarget, U64SlotMap,
+        segment_samples_canvas,
     },
     gpu_census::{GpuCensus, take_gpu_census},
     render_handle::{CANVAS_HANDLE_FLAG, CANVAS_HANDLE_MASK, INVALID_RENDER_HANDLE},
@@ -15,10 +15,7 @@ use nux_ore_metal::context::{RenderTargetInfo, ReplayCaps};
 use nux_ore_metal::gpu_resource::AnyResourceHandle;
 use nux_ore_metal::ore_cmd::{
     ore_command_buffer::OreCommandReader,
-    ore_commands::{
-        CommandType, DestroyResourcePOD, WrapCanvasViewMode, WrapCanvasViewPOD,
-        ore_payload_size_of, packTargetSize,
-    },
+    ore_commands::{CommandType, DestroyResourcePOD, packTargetSize},
 };
 use nux_render_api::*;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
@@ -142,10 +139,10 @@ pub fn take_frame(session: &mut DeferredSession) -> DeferredFrame {
 pub struct DeferredReplayer {
     pub table: ResourceTable,
     pub ore: OreResident,
-    /// Tracks live ORE `wrapCanvasView` handles (non-target) mapped to
-    /// `(generation, render_image_identity)` so drawless-clear deferral
-    /// conservatively detects cross-frame persistent ORE canvas handles.
-    wrapped_canvas_handles: HashMap<u32, (u32, usize)>,
+    /// Tracks live ORE `wrapCanvasView` handles and `makeBindGroup` handles that
+    /// retain canvas views so drawless-clear deferral detects cross-frame and
+    /// bind-group-retained ORE canvas consumers.
+    ore_canvas_tracker: OreCanvasTracker,
     stats: ReplayStats,
 }
 impl DeferredReplayer {
@@ -172,19 +169,14 @@ impl DeferredReplayer {
             }
             let pod: DestroyResourcePOD = reader.read();
             self.ore.destroy(pod.handle, pod.generation);
-            if self
-                .wrapped_canvas_handles
-                .get(&pod.handle)
-                .is_some_and(|&(g, _)| g == pod.generation)
-            {
-                self.wrapped_canvas_handles.remove(&pod.handle);
-            }
+            self.ore_canvas_tracker
+                .record_destroy(pod.handle, pod.generation);
         }
     }
     pub fn reset(&mut self) {
         self.table = ResourceTable::default();
         self.ore = OreResident::default();
-        self.wrapped_canvas_handles.clear();
+        self.ore_canvas_tracker.clear();
     }
     pub fn gpu_census(&self) -> GpuCensus {
         take_gpu_census(&self.table, &self.ore)
@@ -351,8 +343,10 @@ impl DeferredReplayer {
                                     canvas_img_id,
                                     commands,
                                     ore_commands,
+                                    ore_blobs,
                                     ore_cursor,
-                                    &self.wrapped_canvas_handles,
+                                    &self.ore_canvas_tracker,
+                                    &canvas_image,
                                 ) {
                                     if segment.starts_frame || !segment.restore_state {
                                         canvas_state.insert(segment.target_id, vec![Vec::new()]);
@@ -462,7 +456,7 @@ impl DeferredReplayer {
                                 &ore_commands[ore_cursor..end],
                                 ore_blobs,
                                 &mut self.ore,
-                                &mut self.wrapped_canvas_handles,
+                                &mut self.ore_canvas_tracker,
                                 &self.table,
                                 ore_reals,
                                 &content_canvas,
@@ -492,7 +486,7 @@ impl DeferredReplayer {
                         &ore_commands[ore_cursor..],
                         ore_blobs,
                         &mut self.ore,
-                        &mut self.wrapped_canvas_handles,
+                        &mut self.ore_canvas_tracker,
                         &self.table,
                         ore_reals,
                         &content_canvas,
@@ -532,7 +526,7 @@ impl DeferredReplayer {
                         &ore_commands[ore_cursor..],
                         ore_blobs,
                         &mut self.ore,
-                        &mut self.wrapped_canvas_handles,
+                        &mut self.ore_canvas_tracker,
                         &self.table,
                         ore_reals,
                         &content_canvas,
@@ -597,7 +591,7 @@ impl DeferredReplayer {
                     ore_commands,
                     ore_blobs,
                     &mut self.ore,
-                    &mut self.wrapped_canvas_handles,
+                    &mut self.ore_canvas_tracker,
                     &self.table,
                     ore_reals,
                     &content_canvas,
@@ -634,7 +628,7 @@ impl DeferredReplayer {
                     ore_commands,
                     ore_blobs,
                     &mut self.ore,
-                    &mut self.wrapped_canvas_handles,
+                    &mut self.ore_canvas_tracker,
                     &self.table,
                     ore_reals,
                     &content_canvas,
@@ -735,16 +729,15 @@ fn can_defer_drawless_canvas_clear(
     canvas_img_identity: Option<usize>,
     commands: &[u8],
     ore_commands: &[u8],
+    ore_blobs: &[u8],
     mut ore_cursor: usize,
-    wrapped_canvas_handles: &HashMap<u32, (u32, usize)>,
+    ore_canvas_tracker: &OreCanvasTracker,
+    canvas_image: &RefCell<&mut dyn FnMut(u32) -> Option<Rc<dyn RenderImage>>>,
 ) -> bool {
     let Some(img_id) = canvas_img_identity else {
         return false;
     };
-    let mut live_handles: Vec<(u32, u32)> = wrapped_canvas_handles
-        .iter()
-        .filter_map(|(&handle, &(gen, id))| (id == img_id).then_some((handle, gen)))
-        .collect();
+    let mut tracker = ore_canvas_tracker.clone();
 
     let remaining = segments
         .get(seg_index.saturating_add(1)..)
@@ -766,33 +759,14 @@ fn can_defer_drawless_canvas_clear(
                 let end = (next_seg.end as usize).min(ore_commands.len());
                 if end > ore_cursor {
                     let slice = ore_commands.get(ore_cursor..end).unwrap_or(&[]);
-                    let mut reader = OreCommandReader::new(slice, &[]);
-                    while let Some(kind) = reader.next::<CommandType>() {
-                        match kind {
-                            CommandType::destroyResource => {
-                                let pod: DestroyResourcePOD = reader.read();
-                                live_handles.retain(|&(h, g)| {
-                                    !(h == pod.handle && g == pod.generation)
-                                });
-                            }
-                            CommandType::wrapCanvasView => {
-                                let pod: WrapCanvasViewPOD = reader.read();
-                                if wrap_pod_matches_canvas(&pod, canvas_id) {
-                                    return false;
-                                }
-                            }
-                            CommandType::beginRenderPass
-                            | CommandType::makeBindGroup
-                            | CommandType::makeTextureView => {
-                                if !live_handles.is_empty() {
-                                    return false;
-                                }
-                                reader.skip(ore_payload_size_of(kind));
-                            }
-                            _ => {
-                                reader.skip(ore_payload_size_of(kind));
-                            }
-                        }
+                    let deps = tracker.scan_slice(slice, ore_blobs, &mut |id| {
+                        canvas_image.borrow_mut()(id).map(|img| img.image_identity())
+                    });
+                    if deps.has_unknown_dep
+                        || deps.read_canvases.contains(&img_id)
+                        || deps.written_canvases.contains(&img_id)
+                    {
+                        return false;
                     }
                     ore_cursor = end;
                 }
@@ -801,47 +775,6 @@ fn can_defer_drawless_canvas_clear(
         }
     }
     false
-}
-
-fn record_ore_canvas_wraps(
-    commands: &[u8],
-    wrapped_canvas_handles: &mut HashMap<u32, (u32, usize)>,
-    canvas_image: &RefCell<&mut dyn FnMut(u32) -> Option<Rc<dyn RenderImage>>>,
-) {
-    let mut reader = OreCommandReader::new(commands, &[]);
-    while let Some(kind) = reader.next::<CommandType>() {
-        match kind {
-            CommandType::wrapCanvasView => {
-                let pod: WrapCanvasViewPOD = reader.read();
-                if pod.mode == WrapCanvasViewMode::targetView as u32 {
-                    continue;
-                }
-                let lookup_id = if pod.mode == WrapCanvasViewMode::imageView as u32 {
-                    if pod.canvasId & CANVAS_HANDLE_FLAG == 0 {
-                        continue;
-                    }
-                    pod.canvasId & CANVAS_HANDLE_MASK
-                } else {
-                    pod.canvasId
-                };
-                if let Some(img) = canvas_image.borrow_mut()(lookup_id) {
-                    wrapped_canvas_handles.insert(pod.id, (pod.generation, img.image_identity()));
-                }
-            }
-            CommandType::destroyResource => {
-                let pod: DestroyResourcePOD = reader.read();
-                if wrapped_canvas_handles
-                    .get(&pod.handle)
-                    .is_some_and(|&(g, _)| g == pod.generation)
-                {
-                    wrapped_canvas_handles.remove(&pod.handle);
-                }
-            }
-            _ => {
-                reader.skip(ore_payload_size_of(kind));
-            }
-        }
-    }
 }
 
 fn record_canvas_state_ops(frames: &mut Vec<Vec<u8>>, bytes: &[u8]) {
@@ -898,7 +831,7 @@ fn replay_ore_slice(
     commands: &[u8],
     blobs: &[u8],
     ore: &mut OreResident,
-    wrapped_canvas_handles: &mut HashMap<u32, (u32, usize)>,
+    ore_canvas_tracker: &mut OreCanvasTracker,
     table: &ResourceTable,
     reals: &[AnyResourceHandle],
     content_canvas: &RefCell<&mut dyn FnMut(u32) -> Option<RenderCanvasHandle>>,
@@ -945,7 +878,9 @@ fn replay_ore_slice(
                     .and_then(|image| image.ore_texture_info())
             },
         );
-        record_ore_canvas_wraps(commands, wrapped_canvas_handles, canvas_image);
+        let _ = ore_canvas_tracker.scan_slice(commands, blobs, &mut |id| {
+            canvas_image.borrow_mut()(id).map(|img| img.image_identity())
+        });
         real.borrow().setRenderTarget(None);
         sink.borrow_mut().end_ore_frame();
         sink.borrow_mut().after_ore_frame();
@@ -969,7 +904,7 @@ fn open_screen_and_ore(
     commands: &[u8],
     blobs: &[u8],
     ore: &mut OreResident,
-    wrapped_canvas_handles: &mut HashMap<u32, (u32, usize)>,
+    ore_canvas_tracker: &mut OreCanvasTracker,
     table: &ResourceTable,
     reals: &[AnyResourceHandle],
     content_canvas: &RefCell<&mut dyn FnMut(u32) -> Option<RenderCanvasHandle>>,
@@ -1018,7 +953,9 @@ fn open_screen_and_ore(
                             .and_then(|image| image.ore_texture_info())
                     },
                 );
-                record_ore_canvas_wraps(commands, wrapped_canvas_handles, canvas_image);
+                let _ = ore_canvas_tracker.scan_slice(commands, blobs, &mut |id| {
+                    canvas_image.borrow_mut()(id).map(|img| img.image_identity())
+                });
                 real.borrow().setRenderTarget(None);
                 sink.borrow_mut().end_ore_frame();
                 ore.releaseFrameTargets();

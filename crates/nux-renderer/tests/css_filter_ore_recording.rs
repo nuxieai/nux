@@ -1477,4 +1477,427 @@ fn drawless_canvas_clear_defers_safely_and_skips_noop_preserve_splits() {
             "cross-frame persistent ORE canvas handle must prevent deferring clear past ORE render pass"
         );
     }
+
+    // E. Bind-group-retained canvas view safety (even AFTER original wrapped view is destroyed!):
+    //    Frame 0 wraps `scene`, binds it into `bg`, and drops the view handle so Frame 1 drains
+    //    `destroyResource(view)` before Frame 1 draws. `bg` still retains the GPU view in Metal;
+    //    Frame 1 must NOT defer `scene`'s drawless clear past an ORE pass calling `setBindGroup(bg)`.
+    {
+        use nux_ore_metal::types::{
+            BindGroupDesc, BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind, RenderPassDesc,
+            StageVisibility, TexEntry,
+        };
+        let mut session = DeferredSession::with_caps(ReplayCaps::default());
+        let mut replayer = DeferredReplayer::default();
+        let scene = make_canvas(128, 128);
+        let scratch = make_canvas(64, 64);
+        let (path, paint) = make_draw(&mut session);
+
+        let (retained_bg, retained_layout, scratch_view) = {
+            let scene_view = {
+                let info = nux_render_api::canvas_texture_info(&scene);
+                unsafe { session.ore_context.borrow_mut().wrapCanvasTextureInfo(info) }
+                    .expect("wrapped scene view")
+            };
+            let scratch_view = {
+                let info = nux_render_api::canvas_texture_info(&scratch);
+                unsafe { session.ore_context.borrow_mut().wrapCanvasTextureInfo(info) }
+                    .expect("wrapped scratch view")
+            };
+            let mut ore = session.ore_context.borrow_mut();
+            let entry = BindGroupLayoutEntry {
+                binding: 0,
+                kind: BindingKind::sampledTexture,
+                visibility: StageVisibility {
+                    mask: StageVisibility::kFragment,
+                },
+                ..Default::default()
+            };
+            let layout = ore
+                .makeBindGroupLayout(&BindGroupLayoutDesc {
+                    groupIndex: 0,
+                    entries: Some(&[entry]),
+                    entryCount: 1,
+                    label: None,
+                })
+                .expect("bgl");
+            let tex = [TexEntry {
+                slot: 0,
+                view: Some(&scene_view),
+            }];
+            let bg = ore
+                .makeBindGroup(&BindGroupDesc {
+                    layout: Some(&layout),
+                    textures: &tex,
+                    textureCount: 1,
+                    ..Default::default()
+                })
+                .expect("bg");
+            // Drop `scene_view` immediately while retaining `bg`!
+            drop(scene_view);
+            (bg, layout, scratch_view)
+        };
+        session.flush_interleaved_ore();
+        let frame0 = take_frame(&mut session);
+        let events0 = Rc::new(RefCell::new(Vec::new()));
+        let mut sink0 = InspectSink {
+            factory: PersistentFactory::new(RecordingFactory::new()),
+            events: Rc::clone(&events0),
+            clear_transforms: Rc::new(RefCell::new(Vec::new())),
+            ore: ReplayStubOre::new(),
+        };
+        replayer.replay_frame(&frame0, &mut sink0);
+
+        // Frame 1: `reset_frame()` has queued `destroyResource(scene_view)` at byte 0 of Frame 1!
+        // Open `scene` drawless -> ORE runs render pass targeting `scratch` with `setBindGroup(retained_bg)`
+        // -> `scene` draws. Even though `scene_view` was destroyed, `retained_bg` still samples `scene`!
+        {
+            let mut r = session.begin_canvas_content(scene.clone(), 0xFF77_8899).unwrap();
+            r.transform(Mat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+        }
+        session.end_canvas_content(&scene);
+        {
+            let mut ore = session.ore_context.borrow_mut();
+            let mut desc = RenderPassDesc::default();
+            desc.colorCount = 1;
+            desc.colorAttachments[0].view = Some(&scratch_view);
+            if let Some(mut pass) = ore.beginRenderPass(&desc, None) {
+                pass.setBindGroup(0, Some(&retained_bg), None, 0);
+                pass.finish();
+            }
+        }
+        session.flush_interleaved_ore();
+        {
+            let mut r = session.resume_canvas_content(scene.clone()).unwrap();
+            r.draw_path(path.as_ref(), paint.as_ref());
+        }
+        session.end_canvas_content(&scene);
+        drop((retained_bg, retained_layout, scratch_view));
+
+        let frame1 = take_frame(&mut session);
+        let events1 = Rc::new(RefCell::new(Vec::new()));
+        let mut sink1 = InspectSink {
+            factory: PersistentFactory::new(RecordingFactory::new()),
+            events: Rc::clone(&events1),
+            clear_transforms: Rc::new(RefCell::new(Vec::new())),
+            ore: ReplayStubOre::new(),
+        };
+        replayer.replay_frame(&frame1, &mut sink1);
+        assert_eq!(
+            events1.borrow().as_slice(),
+            &[
+                "clear:0xff778899",
+                "end_canvas",
+                "begin_ore",
+                "end_ore",
+                "preserve",
+                "end_canvas",
+                "begin_screen",
+            ],
+            "bind group retaining a canvas view after the original view handle is destroyed must block drawless clear deferral"
+        );
+    }
+}
+
+#[test]
+fn hoist_rejects_unrelated_unflushed_mid_canvas_ore_and_retained_bind_group_cross_canvas_hazards() {
+    use nux_ore_metal::types::{
+        BindGroupDesc, BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind, BufferDesc,
+        BufferUsage, RenderPassDesc, StageVisibility, TexEntry,
+    };
+    use nux_render_api::{BlendMode, ImageSampler};
+    use nux_renderer::deferred::cmd::deferred_replayer::take_frame;
+    use nux_renderer::deferred::cmd::deferred_session::SegmentTarget;
+
+    let make_canvas = |w: u32, h: u32| -> RenderCanvasHandle {
+        let img: Rc<dyn RenderImage> =
+            Rc::from(NullFactory::new().decode_image(&[]).expect("null img"));
+        Rc::new(RefCell::new(Box::new(DummyCanvas(w, h, img))))
+    };
+
+    // 1. Finding 1 regression: Open canvas `outer` samples `canvas_x`, then an unrelated
+    //    unflushed ORE pass clears `canvas_x` via a retained view (created in Frame 0), then
+    //    an independent producer `canvas_y` calls `hoist_independent_ore`.
+    //    Because `[active_ore_start .. ore_begin]` contains non-destroy commands, hoisting
+    //    MUST fall back to chronological `flush_interleaved_ore` so `outer` samples original
+    //    `canvas_x` BEFORE the clear runs!
+    {
+        let mut session = DeferredSession::with_caps(ReplayCaps::default());
+        let outer = make_canvas(128, 128);
+        let canvas_x = make_canvas(64, 64);
+        let canvas_y = make_canvas(64, 64);
+
+        // Frame 0: retain a colorView for `canvas_x`.
+        let retained_x_view = {
+            let info = nux_render_api::canvas_texture_info(&canvas_x);
+            unsafe { session.ore_context.borrow_mut().wrapCanvasTextureInfo(info) }
+                .expect("wrapped canvas_x view")
+        };
+        let _frame0 = take_frame(&mut session);
+
+        // Frame 1: open `outer`, sample `canvas_x`, record unflushed clear of `canvas_x`,
+        // then record independent producer `canvas_y`.
+        let mut outer_r = session.begin_canvas_content(outer.clone(), 0).unwrap();
+        outer_r.draw_image(
+            Some(canvas_x.borrow().render_image().as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            BlendMode::SrcOver,
+            1.0,
+        );
+        // Unflushed mid-canvas pass clearing `canvas_x` via `retained_x_view` (no new wrapCanvasView!).
+        {
+            let mut ore = session.ore_context.borrow_mut();
+            let mut desc = RenderPassDesc::default();
+            desc.colorCount = 1;
+            desc.colorAttachments[0].view = Some(&retained_x_view);
+            if let Some(mut pass) = ore.beginRenderPass(&desc, None) {
+                pass.finish();
+            }
+        }
+        // Independent producer `canvas_y`:
+        let ore_begin = session.begin_independent_ore();
+        {
+            let _ = session.ore_context.borrow_mut().makeBuffer(&BufferDesc {
+                size: 16,
+                usage: BufferUsage::uniform,
+                immutable: false,
+                data: None,
+                label: None,
+            });
+        }
+        session.hoist_independent_ore(&canvas_y, ore_begin);
+        outer_r.draw_image(
+            Some(canvas_y.borrow().render_image().as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            BlendMode::SrcOver,
+            1.0,
+        );
+        drop(outer_r);
+        session.end_canvas_content(&outer);
+        drop(retained_x_view);
+
+        let frame1 = take_frame(&mut session);
+        let first_outer = frame1
+            .segments
+            .iter()
+            .position(|s| s.target == SegmentTarget::Canvas && s.starts_frame)
+            .expect("initial outer canvas segment");
+        let ore_pos = frame1
+            .segments
+            .iter()
+            .position(|s| s.target == SegmentTarget::Ore)
+            .expect("ore segment");
+        assert!(
+            first_outer < ore_pos,
+            "unrelated unflushed mid-canvas ORE prefix must NOT be hoisted ahead of the open canvas; segments={:?}",
+            frame1.segments
+        );
+    }
+
+    // 2. Finding 2 regression: Frame 0 wraps `canvas_a` and binds it into `bg_a`, then drops
+    //    `view_a`. Frame 1 runs an earlier ORE batch, draws `canvas_a`, opens `canvas_b`, and
+    //    records an ORE pass inside `canvas_b` that calls `setBindGroup(bg_a)` (no new
+    //    wrapCanvasView/makeBindGroup). Cross-canvas commutation MUST NOT move that pass ahead
+    //    of `canvas_a`!
+    {
+        let mut session = DeferredSession::with_caps(ReplayCaps::default());
+        let canvas_a = make_canvas(64, 64);
+        let canvas_b = make_canvas(64, 64);
+        let prod_out = make_canvas(64, 64);
+        let pre_out = make_canvas(64, 64);
+
+        let (bg_a, bgl_a, prod_view) = {
+            let view_a = {
+                let info = nux_render_api::canvas_texture_info(&canvas_a);
+                unsafe { session.ore_context.borrow_mut().wrapCanvasTextureInfo(info) }
+                    .expect("view_a")
+            };
+            let prod_view = {
+                let info = nux_render_api::canvas_texture_info(&prod_out);
+                unsafe { session.ore_context.borrow_mut().wrapCanvasTextureInfo(info) }
+                    .expect("prod_view")
+            };
+            let mut ore = session.ore_context.borrow_mut();
+            let entry = BindGroupLayoutEntry {
+                binding: 0,
+                kind: BindingKind::sampledTexture,
+                visibility: StageVisibility {
+                    mask: StageVisibility::kFragment,
+                },
+                ..Default::default()
+            };
+            let bgl = ore
+                .makeBindGroupLayout(&BindGroupLayoutDesc {
+                    groupIndex: 0,
+                    entries: Some(&[entry]),
+                    entryCount: 1,
+                    label: None,
+                })
+                .expect("bgl");
+            let tex = [TexEntry {
+                slot: 0,
+                view: Some(&view_a),
+            }];
+            let bg = ore
+                .makeBindGroup(&BindGroupDesc {
+                    layout: Some(&bgl),
+                    textures: &tex,
+                    textureCount: 1,
+                    ..Default::default()
+                })
+                .expect("bg_a");
+            drop(view_a);
+            (bg, bgl, prod_view)
+        };
+        let _frame0 = take_frame(&mut session);
+
+        // Frame 1:
+        // (i) Canvas A opens, hoists an unrelated `pre_out` pass (creating `prev_ore_idx`),
+        //     and closes Canvas A.
+        let mut a_r = session.begin_canvas_content(canvas_a.clone(), 0).unwrap();
+        let b0 = session.begin_independent_ore();
+        {
+            let _ = session.ore_context.borrow_mut().makeBuffer(&BufferDesc {
+                size: 16,
+                usage: BufferUsage::uniform,
+                immutable: false,
+                data: None,
+                label: None,
+            });
+        }
+        session.hoist_independent_ore(&pre_out, b0);
+        a_r.draw_image(
+            Some(pre_out.borrow().render_image().as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            BlendMode::SrcOver,
+            1.0,
+        );
+        drop(a_r);
+        session.end_canvas_content(&canvas_a);
+
+        // (ii) Canvas B opens; producer inside B uses `bg_a` (sampling Canvas A via retained bind group!).
+        let mut b_r = session.begin_canvas_content(canvas_b.clone(), 0).unwrap();
+        let b1 = session.begin_independent_ore();
+        {
+            let mut ore = session.ore_context.borrow_mut();
+            let mut desc = RenderPassDesc::default();
+            desc.colorCount = 1;
+            desc.colorAttachments[0].view = Some(&prod_view);
+            if let Some(mut pass) = ore.beginRenderPass(&desc, None) {
+                pass.setBindGroup(0, Some(&bg_a), None, 0);
+                pass.finish();
+            }
+        }
+        session.hoist_independent_ore(&prod_out, b1);
+        b_r.draw_image(
+            Some(prod_out.borrow().render_image().as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            BlendMode::SrcOver,
+            1.0,
+        );
+        drop(b_r);
+        session.end_canvas_content(&canvas_b);
+        drop((bg_a, bgl_a, prod_view));
+
+        let frame1 = take_frame(&mut session);
+        let ore_positions: Vec<usize> = frame1
+            .segments
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (s.target == SegmentTarget::Ore).then_some(i))
+            .collect();
+        let canvas_positions: Vec<usize> = frame1
+            .segments
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (s.target == SegmentTarget::Canvas).then_some(i))
+            .collect();
+        assert_eq!(
+            ore_positions.len(),
+            2,
+            "producer sampling Canvas A via retained bind group must NOT commute ahead of Canvas A; segments={:?}",
+            frame1.segments
+        );
+        assert!(
+            canvas_positions[0] < ore_positions[1] && ore_positions[1] < canvas_positions[1],
+            "second ORE pass must stay strictly AFTER Canvas A and BEFORE Canvas B; segments={:?}",
+            frame1.segments
+        );
+    }
+
+    // 3. Finding 4 regression: Incremental sampled-canvas tracking handles hundreds of
+    //    independent producers without rescanning and still catches a WAR conflict accurately.
+    {
+        let mut session = DeferredSession::with_caps(ReplayCaps::default());
+        let outer = make_canvas(256, 256);
+        let war_target = make_canvas(32, 32);
+        let mut outer_r = session.begin_canvas_content(outer.clone(), 0).unwrap();
+
+        let mut targets = Vec::with_capacity(400);
+        for i in 0..400 {
+            let t = make_canvas(16, 16);
+            let ore_begin = session.begin_independent_ore();
+            let _ = session.ore_context.borrow_mut().makeBuffer(&BufferDesc {
+                size: 16,
+                usage: BufferUsage::uniform,
+                immutable: false,
+                data: None,
+                label: None,
+            });
+            session.hoist_independent_ore(&t, ore_begin);
+            outer_r.draw_image(
+                Some(t.borrow().render_image().as_ref()),
+                ImageSampler::LINEAR_CLAMP,
+                BlendMode::SrcOver,
+                1.0,
+            );
+            if i == 200 {
+                outer_r.draw_image(
+                    Some(war_target.borrow().render_image().as_ref()),
+                    ImageSampler::LINEAR_CLAMP,
+                    BlendMode::SrcOver,
+                    1.0,
+                );
+            }
+            targets.push(t);
+        }
+        // Now overwrite `war_target` (which was sampled at i == 200): MUST trigger WAR flush!
+        let war_begin = session.begin_independent_ore();
+        let _ = session.ore_context.borrow_mut().makeBuffer(&BufferDesc {
+            size: 16,
+            usage: BufferUsage::uniform,
+            immutable: false,
+            data: None,
+            label: None,
+        });
+        session.hoist_independent_ore(&war_target, war_begin);
+        outer_r.draw_image(
+            Some(war_target.borrow().render_image().as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            BlendMode::SrcOver,
+            1.0,
+        );
+        drop(outer_r);
+        session.end_canvas_content(&outer);
+
+        let frame = take_frame(&mut session);
+        let ore_count = frame
+            .segments
+            .iter()
+            .filter(|s| s.target == SegmentTarget::Ore)
+            .count();
+        let preserve_count = frame
+            .segments
+            .iter()
+            .filter(|s| s.target == SegmentTarget::Canvas && s.preserve_contents)
+            .count();
+        assert_eq!(
+            ore_count, 2,
+            "400 independent producers should merge into 1 hoisted ORE slice plus 1 WAR-flushed slice"
+        );
+        assert_eq!(
+            preserve_count, 1,
+            "only the WAR-conflicting producer should split the open canvas"
+        );
+    }
 }

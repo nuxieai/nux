@@ -22,6 +22,9 @@ impl ForeignImageRegistry {
     pub fn image_at(&self, id: u32) -> Option<&Rc<dyn RenderImage>> {
         self.images.get(id as usize)
     }
+    pub fn id_for_identity(&self, img_identity: usize) -> Option<u32> {
+        self.ids.get(&(img_identity as u64)).copied()
+    }
     pub fn images(&self) -> &[Rc<dyn RenderImage>] {
         &self.images
     }
