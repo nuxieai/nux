@@ -153,6 +153,18 @@ impl TextureMetal {
         }
     }
 
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    pub(crate) fn checkUncommittedRecordingHazard(
+        &self,
+    ) -> crate::mechanical_port::source::renderer::include::rive::renderer::ore::ore_context_metal_hpp::UncommittedTextureHazard
+    {
+        if let Some(pipelining) = self.m_pipelining.as_ref() {
+            pipelining.check_uncommitted_texture_hazard(self.nativeTextureIdentity())
+        } else {
+            crate::mechanical_port::source::renderer::include::rive::renderer::ore::ore_context_metal_hpp::UncommittedTextureHazard::None
+        }
+    }
+
     // ~TextureMetal() override = default; // ARC releases m_mtlTexture
     // Rust's default drop glue releases the retained native texture owner
     // before the remaining source-shaped fields.

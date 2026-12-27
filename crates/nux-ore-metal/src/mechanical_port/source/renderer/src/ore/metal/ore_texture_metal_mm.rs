@@ -23,7 +23,14 @@ use core::ffi::c_void;
 use std::ptr::NonNull;
 
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-use objc2_metal::{MTLOrigin, MTLRegion, MTLResource, MTLSize, MTLTexture};
+use objc2::runtime::ProtocolObject;
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+use objc2_metal::{
+    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLDevice, MTLOrigin,
+    MTLRegion, MTLResource, MTLResourceOptions, MTLSize, MTLStorageMode, MTLTexture,
+};
+
+use crate::mechanical_port::source::renderer::include::rive::renderer::ore::ore_context_metal_hpp::UncommittedTextureHazard;
 
 // namespace rive::ore
 
@@ -104,18 +111,141 @@ impl TextureMetal {
         // texture before performing a CPU-immediate `replaceRegion` write.
         self.waitForInFlightReads();
 
-        let bytes = NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>())
-            .expect("TextureDataDesc data must be non-null");
+        // If this texture was already bound (sampled or rendered to) in the
+        // currently open or suspended uncommitted command buffer, a CPU
+        // `replaceRegion` would race earlier passes on that same command
+        // buffer. Serialize the upload in GPU order via a staging blit encoder
+        // on the active command buffer instead of splitting or stalling.
+        match self.checkUncommittedRecordingHazard() {
+            UncommittedTextureHazard::None => {
+                let bytes = NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>())
+                    .ok_or(TextureUploadError::NullData)?;
+                unsafe {
+                    texture.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                        region,
+                        data.mipLevel as usize,
+                        data.layer as usize,
+                        bytes,
+                        data.bytesPerRow as usize,
+                        mtlBytesPerImage,
+                    );
+                }
+                Ok(())
+            }
+            UncommittedTextureHazard::ActiveRenderPass => Err(TextureUploadError::Validation(
+                "upload: cannot upload to an in-use texture while a Metal render pass is active on the same command buffer".into(),
+            )),
+            UncommittedTextureHazard::ActiveCommandBuffer(command_buffer) => {
+                self.uploadViaBlitEncoder(
+                    &command_buffer,
+                    texture,
+                    bytes,
+                    required,
+                    region,
+                    data.mipLevel as usize,
+                    data.layer as usize,
+                    row_bytes,
+                    if self.base.r#type() == TextureType::texture3D {
+                        mtlBytesPerImage
+                    } else {
+                        0
+                    },
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn uploadViaBlitEncoder(
+        &self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        bytes: &[u8],
+        required: usize,
+        region: MTLRegion,
+        destination_level: usize,
+        destination_slice: usize,
+        source_bytes_per_row: usize,
+        source_bytes_per_image: usize,
+    ) -> Result<(), TextureUploadError> {
+        if required == 0
+            || region.size.width == 0
+            || region.size.height == 0
+            || region.size.depth == 0
+        {
+            return Err(TextureUploadError::Validation(
+                "upload: empty region cannot be uploaded during active command buffer".into(),
+            ));
+        }
+        if texture.sampleCount() > 1 {
+            return Err(TextureUploadError::Validation(
+                "upload: multisampled texture upload during active command buffer is unsupported"
+                    .into(),
+            ));
+        }
+        if self.base.r#type() != TextureType::texture3D && region.size.depth != 1 {
+            return Err(TextureUploadError::Validation(
+                "upload: non-3D texture blit upload requires region depth == 1".into(),
+            ));
+        }
+        if command_buffer.status() != objc2_metal::MTLCommandBufferStatus::NotEnqueued {
+            return Err(TextureUploadError::Validation(
+                "upload: active command buffer is no longer NotEnqueued for blit upload".into(),
+            ));
+        }
+        if matches!(
+            self.format(),
+            TextureFormat::depth16unorm
+                | TextureFormat::depth24plusStencil8
+                | TextureFormat::depth32float
+                | TextureFormat::depth32floatStencil8
+        ) {
+            return Err(TextureUploadError::Validation(
+                "upload: depth/stencil texture upload during active command buffer is unsupported"
+                    .into(),
+            ));
+        }
+        let device = texture.device();
+        let staging = device
+            .newBufferWithLength_options(required, MTLResourceOptions::StorageModeShared)
+            .ok_or_else(|| {
+                TextureUploadError::Validation(
+                    "upload: failed to allocate Metal staging buffer for intra-CB texture upload"
+                        .into(),
+                )
+            })?;
         unsafe {
-            texture.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
-                region,
-                data.mipLevel as usize,
-                data.layer as usize,
-                bytes,
-                data.bytesPerRow as usize,
-                mtlBytesPerImage,
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                staging.contents().as_ptr().cast::<u8>(),
+                required,
             );
         }
+        let encoder = command_buffer.blitCommandEncoder().ok_or_else(|| {
+            TextureUploadError::Validation(
+                "upload: failed to create Metal blit encoder for intra-CB texture upload".into(),
+            )
+        })?;
+        unsafe {
+            encoder
+                .copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    &staging,
+                    0,
+                    source_bytes_per_row,
+                    source_bytes_per_image,
+                    region.size,
+                    texture,
+                    destination_slice,
+                    destination_level,
+                    region.origin,
+                );
+        }
+        #[cfg(target_os = "macos")]
+        if texture.storageMode() == MTLStorageMode::Managed {
+            encoder.synchronizeResource(ProtocolObject::from_ref(texture));
+        }
+        encoder.endEncoding();
+        self.markBound();
         Ok(())
     }
 }

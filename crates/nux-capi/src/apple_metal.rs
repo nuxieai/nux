@@ -2998,6 +2998,221 @@ mod tests {
             assert_eq!(px[3], 0xff, "A mismatch: {px:?}");
         });
     }
+
+    #[test]
+    fn multi_slice_ore_pipelined_frames_zero_mid_frame_stalls_and_single_cb() {
+        use nux::render_api::{
+            BlendMode, Factory, FillRule, ImageSampler, RawPath, RenderCanvas, RenderPaintStyle,
+            Renderer,
+        };
+        use objc2::rc::autoreleasepool;
+        use objc2_core_foundation::CGSize;
+        use objc2_metal::{MTLBuffer, MTLDevice, MTLPixelFormat, MTLResourceOptions};
+        use objc2_quartz_core::CAMetalLayer;
+        use std::sync::{Condvar, Mutex};
+
+        let Ok(mut factory) = NativeMetalFactory::new(32, 32) else {
+            return;
+        };
+        let layer = CAMetalLayer::new();
+        layer.setDevice(Some(&factory.retained_metal_device()));
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        layer.setFramebufferOnly(false);
+        layer.setDrawableSize(CGSize::new(32.0, 32.0));
+        layer.setMaximumDrawableCount(3);
+
+        let mut canvases: Vec<_> = (0..3)
+            .map(|_| factory.make_metal_render_canvas(32, 32).expect("canvas"))
+            .collect();
+        let mut raw = RawPath::new();
+        raw.move_to(0.0, 0.0);
+        raw.line_to(32.0, 0.0);
+        raw.line_to(32.0, 32.0);
+        raw.line_to(0.0, 32.0);
+        raw.close();
+        let rect = factory.make_render_path(raw, FillRule::NonZero);
+
+        // Mirror `NuxMachineInFlightFrameGate(maxInFlight: 3)` with 6 ORE slices
+        // interleaved with 3 offscreen canvases every display frame.
+        struct Gate {
+            in_flight: Mutex<usize>,
+            cvar: Condvar,
+        }
+        let gate = Arc::new(Gate {
+            in_flight: Mutex::new(0),
+            cvar: Condvar::new(),
+        });
+        let completed = Arc::new(AtomicUsize::new(0));
+        const TOTAL_FRAMES: usize = 12;
+        const SLICES_PER_FRAME: usize = 6;
+
+        let initial_serial = factory
+            .with_ore_context(|ore| ore.currentSerial())
+            .unwrap_or(0);
+        let initial_waits = factory
+            .with_ore_context(|ore| ore.slot_wait_count())
+            .unwrap_or(0);
+
+        let mut submitted = 0_usize;
+        for frame_idx in 0..TOTAL_FRAMES {
+            {
+                let mut count = gate.in_flight.lock().expect("gate lock");
+                while *count >= 3 {
+                    count = gate.cvar.wait(count).expect("gate wait");
+                }
+                *count += 1;
+            }
+            let color = 0xff00_0000
+                | (((frame_idx * 17 + 30) & 0xff) as u32) << 16
+                | (((frame_idx * 11 + 90) & 0xff) as u32) << 8
+                | (((frame_idx * 7 + 150) & 0xff) as u32);
+            let mut paint = factory.make_render_paint();
+            paint.style(RenderPaintStyle::Fill);
+            paint.color(color);
+
+            let presented = autoreleasepool(|_| {
+                let Some(drawable) = layer.nextDrawable() else {
+                    let mut count = gate.in_flight.lock().expect("gate lock");
+                    *count -= 1;
+                    gate.cvar.notify_all();
+                    return false;
+                };
+                factory.begin_frame_command_batch();
+                for slice_idx in 0..SLICES_PER_FRAME {
+                    if slice_idx < canvases.len() {
+                        let mut cf = canvases[slice_idx]
+                            .begin_frame(0x0000_0000)
+                            .expect("canvas frame");
+                        cf.renderer().draw_path(rect.as_ref(), paint.as_ref());
+                        cf.finish().expect("batched canvas finish");
+                    }
+                    if factory.begin_batch_ore_frame().expect("ORE slice") {
+                        factory.end_batch_ore_frame();
+                    }
+                }
+                let mut screen = factory
+                    .begin_drawable_frame(&drawable, 0xff00_0000)
+                    .expect("screen frame");
+                for canvas in &canvases {
+                    let img = canvas.render_image();
+                    screen.draw_image(
+                        Some(img.as_ref()),
+                        ImageSampler::LINEAR_CLAMP,
+                        BlendMode::SrcOver,
+                        1.0,
+                    );
+                }
+                let gate_cb = Arc::clone(&gate);
+                let completed_cb = Arc::clone(&completed);
+                screen
+                    .finish_with_readback_and_completion(
+                        None,
+                        Some(Box::new(move || {
+                            completed_cb.fetch_add(1, Ordering::Release);
+                            let mut count = gate_cb.in_flight.lock().expect("gate lock");
+                            *count -= 1;
+                            gate_cb.cvar.notify_all();
+                        })),
+                    )
+                    .expect("multi-slice pipelined present");
+                assert_eq!(
+                    factory.last_frame_command_buffer_count(),
+                    1,
+                    "frame {frame_idx} with {SLICES_PER_FRAME} ORE slices + 3 canvases must coalesce into 1 CB"
+                );
+                true
+            });
+            if !presented {
+                break;
+            }
+            submitted += 1;
+        }
+
+        factory.wait_for_gpu().expect("drain all multi-slice frames");
+        if submitted > 0 {
+            assert_eq!(submitted, TOTAL_FRAMES);
+            let (final_serial, final_waits, peak_in_flight) = factory
+                .with_ore_context(|ore| {
+                    (
+                        ore.currentSerial(),
+                        ore.slot_wait_count(),
+                        ore.peak_in_flight_frames(),
+                    )
+                })
+                .expect("ORE stats");
+            assert_eq!(
+                final_serial,
+                initial_serial + submitted as u64,
+                "each 6-slice frame must consume exactly 1 ORE serial (not 6)"
+            );
+            assert!(
+                peak_in_flight <= 3,
+                "ORE peak in-flight frames must stay <= 3, got {peak_in_flight}"
+            );
+            assert_eq!(
+                final_waits, initial_waits,
+                "3-deep host-gated 6-slice frames must have 0 mid-frame ORE wait_for_slot() stalls"
+            );
+        }
+        assert_eq!(completed.load(Ordering::Acquire), submitted);
+        assert!(!factory.has_async_gpu_error());
+
+        // Final readback verifying pixel correctness after 12 multi-slice pipelined frames.
+        autoreleasepool(|_| {
+            let Some(drawable) = layer.nextDrawable() else {
+                return;
+            };
+            let stride = 256_usize;
+            let readback_buf = factory
+                .retained_metal_device()
+                .newBufferWithLength_options(stride * 32, MTLResourceOptions::StorageModeShared)
+                .expect("readback buffer");
+            let readback = NativeMetalReadback::new(&drawable.texture(), &readback_buf, stride)
+                .expect("readback");
+            let mut paint = factory.make_render_paint();
+            paint.style(RenderPaintStyle::Fill);
+            paint.color(0xff40_a0d0);
+            factory.begin_frame_command_batch();
+            for slice_idx in 0..SLICES_PER_FRAME {
+                if slice_idx < canvases.len() {
+                    let mut cf = canvases[slice_idx]
+                        .begin_frame(0x0000_0000)
+                        .expect("canvas");
+                    cf.renderer().draw_path(rect.as_ref(), paint.as_ref());
+                    cf.finish().expect("canvas finish");
+                }
+                if factory.begin_batch_ore_frame().expect("ORE slice") {
+                    factory.end_batch_ore_frame();
+                }
+            }
+            let mut screen = factory
+                .begin_drawable_frame(&drawable, 0xff00_0000)
+                .expect("screen");
+            let img = canvases[2].render_image();
+            screen.draw_image(
+                Some(img.as_ref()),
+                ImageSampler::LINEAR_CLAMP,
+                BlendMode::SrcOver,
+                1.0,
+            );
+            screen
+                .finish_with_readback(Some(&readback))
+                .expect("final readback");
+            assert_eq!(factory.last_frame_command_buffer_count(), 1);
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    readback_buf.contents().as_ptr().cast::<u8>(),
+                    stride * 32,
+                )
+            };
+            // BGRA8 for ARGB 0xff40_a0d0 -> [0xd0, 0xa0, 0x40, 0xff]
+            let px = &bytes[16 * stride + 16 * 4..16 * stride + 16 * 4 + 4];
+            assert!((px[0] as i32 - 0xd0).abs() <= 2, "B mismatch: {px:?}");
+            assert!((px[1] as i32 - 0xa0).abs() <= 2, "G mismatch: {px:?}");
+            assert!((px[2] as i32 - 0x40).abs() <= 2, "R mismatch: {px:?}");
+            assert_eq!(px[3], 0xff, "A mismatch: {px:?}");
+        });
+    }
 }
 
 /// Run `present` for one video of a player imported through this renderer's

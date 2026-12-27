@@ -23,6 +23,7 @@ use std::rc::{Rc, Weak as RcWeak};
 use std::sync::Weak;
 
 use crate::mechanical_port::source::renderer::include::rive::renderer::gpu_resource_hpp::AnyResourceHandle;
+use crate::mechanical_port::source::renderer::include::rive::renderer::ore::ore_context_metal_hpp::ActiveRenderPassGuard;
 #[cfg(test)]
 use crate::mechanical_port::source::renderer::include::rive::renderer::ore::ore_types_hpp::IndexFormat;
 use crate::mechanical_port::source::renderer::include::rive::renderer::ore::ore_types_hpp::RenderPassDesc;
@@ -118,6 +119,9 @@ pub(crate) struct RenderPassMetalState {
     pub(crate) m_mtlPrimitiveType: NativeMetalPrimitiveType,
     // rcp<Pipeline> m_currentPipeline;
     pub(crate) m_currentPipeline: ManuallyDrop<Option<AnyResourceHandle>>,
+    // RAII guard tracking whether this pass currently holds an open Metal
+    // render encoder on the active command buffer.
+    pub(crate) m_activePassGuard: ManuallyDrop<Option<ActiveRenderPassGuard>>,
 }
 
 impl Drop for RenderPassMetalState {
@@ -127,6 +131,7 @@ impl Drop for RenderPassMetalState {
             self.finish();
         }
         unsafe {
+            ManuallyDrop::drop(&mut self.m_activePassGuard);
             ManuallyDrop::drop(&mut self.m_currentPipeline);
             ManuallyDrop::drop(&mut self.m_mtlIndexBuffer);
             ManuallyDrop::drop(&mut self.m_mtlCommandBuffer);
@@ -191,6 +196,7 @@ impl RenderPassMetalState {
             m_mtlIndexBufferOffset: 0,
             m_mtlPrimitiveType: NativeMetalPrimitiveType::Triangle,
             m_currentPipeline: ManuallyDrop::new(None),
+            m_activePassGuard: ManuallyDrop::new(None),
         }
     }
 
@@ -275,10 +281,12 @@ impl RenderPassMetal {
         encoder: NativeMetalEncoder,
         commandBuffer: NativeMetalCommandBuffer,
         desc: &RenderPassDesc<'_>,
+        activePassGuard: Option<ActiveRenderPassGuard>,
     ) {
         let mut state = self.inner.borrowState();
         *state.m_mtlEncoder = encoder;
         *state.m_mtlCommandBuffer = commandBuffer;
+        *state.m_activePassGuard = activePassGuard;
         state.base.populateAttachmentMetadata(desc);
     }
 }
