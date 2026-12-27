@@ -1,6 +1,6 @@
 #![cfg(feature = "luau-host")]
 
-use nux_render_api::{PersistentFactory, RecordingFactory};
+use nux_render_api::{Factory, PersistentFactory, RecordingFactory};
 use nux_scripting::{NoopScriptHost, ScriptInstance};
 use nux_scripting::vm::ScriptVm;
 
@@ -49,6 +49,504 @@ fn dirty_shared_path_rebuild_across_callbacks_in_one_frame_uses_a_fresh_render_p
     assert!(stream.contains("drawPath path={id=1,"), "{stream}");
     assert!(stream.contains("drawPath path={id=2,"), "{stream}");
     assert!(stream.contains("drawPath path={id=3,"), "{stream}");
+}
+
+#[test]
+fn same_frame_reset_allocates_fresh_path_and_cross_frame_reset_reuses_backend_path() {
+    let vm = ScriptVm::new();
+    let mut factory = PersistentFactory::new(RecordingFactory::new());
+    vm.install_render_factory(&mut factory).unwrap();
+    vm.install_rive_globals().unwrap();
+    let chunk = vm
+        .load(
+            "path-frame-reuse",
+            r#"
+            local path = Path.new()
+            local paint = Paint.new()
+            local step = 0
+            return function(_)
+                return {
+                    draw = function(self, renderer)
+                        step += 1
+                        if step == 1 then
+                            -- Frame 1: draw -> reset -> draw in the SAME frame must allocate two backend paths.
+                            path:reset()
+                            path:moveTo(Vector(0, 0))
+                            path:lineTo(Vector(10, 0))
+                            path:lineTo(Vector(10, 10))
+                            path:close()
+                            renderer:drawPath(path, paint)
+
+                            path:reset()
+                            path:moveTo(Vector(20, 20))
+                            path:lineTo(Vector(40, 20))
+                            path:lineTo(Vector(40, 40))
+                            path:close()
+                            renderer:drawPath(path, paint)
+                        elseif step == 2 then
+                            -- Frame 2: reset -> draw on a new frame must reuse id=2 via rewind().
+                            path:reset()
+                            path:moveTo(Vector(5, 5))
+                            path:lineTo(Vector(15, 5))
+                            path:lineTo(Vector(15, 25))
+                            path:close()
+                            renderer:drawPath(path, paint)
+                        else
+                            -- Frame 3: clean draw first, THEN same-frame reset -> draw must NOT rewind id=2!
+                            renderer:drawPath(path, paint)
+                            path:reset()
+                            path:moveTo(Vector(100, 100))
+                            path:lineTo(Vector(120, 100))
+                            path:close()
+                            renderer:drawPath(path, paint)
+                        end
+                    end,
+                }
+            end
+            "#,
+        )
+        .unwrap();
+    let generator: nux_scripting::luau::Function = chunk.call(()).unwrap();
+    let table: nux_scripting::luau::Table = generator.call(nux_scripting::luau::Value::Nil).unwrap();
+    let mut instance = vm.script_instance_from_table(table);
+    let mut host = NoopScriptHost;
+    let mut renderer = factory.borrow().make_renderer();
+
+    // Frame 1
+    vm.advance_render_frame();
+    instance
+        .call_draw(&mut factory, &mut renderer, &mut host)
+        .unwrap();
+    // Frame 2
+    vm.advance_render_frame();
+    instance
+        .call_draw(&mut factory, &mut renderer, &mut host)
+        .unwrap();
+    // Frame 3 (clean draw followed by same-frame reset + draw)
+    vm.advance_render_frame();
+    instance
+        .call_draw(&mut factory, &mut renderer, &mut host)
+        .unwrap();
+
+    let stream = factory.borrow().stream();
+    let make_empty_count = stream
+        .lines()
+        .filter(|line| line.starts_with("makeEmptyRenderPath "))
+        .count();
+    let draws: Vec<&str> = stream
+        .lines()
+        .filter(|line| line.starts_with("drawPath "))
+        .collect();
+    assert_eq!(
+        make_empty_count, 3,
+        "expected exactly 3 backend paths (Frame1 #1, Frame1 #2, Frame3 #2), got {make_empty_count}:\n{stream}"
+    );
+    assert_eq!(draws.len(), 5, "{stream}");
+    // Frame 1 draw #1: id=1 (0,0 -> 10,0 -> 10,10)
+    assert!(draws[0].contains("path={id=1,"), "{}", draws[0]);
+    assert!(draws[0].contains("points=[(0,0),(10,0),(10,10)]"), "{}", draws[0]);
+    // Frame 1 draw #2: id=2 (20,20 -> 40,20 -> 40,40)
+    assert!(draws[1].contains("path={id=2,"), "{}", draws[1]);
+    assert!(draws[1].contains("points=[(20,20),(40,20),(40,40)]"), "{}", draws[1]);
+    // Frame 2 draw #1: REUSED id=2 with new geometry (5,5 -> 15,5 -> 15,25)
+    assert!(draws[2].contains("path={id=2,"), "{}", draws[2]);
+    assert!(draws[2].contains("points=[(5,5),(15,5),(15,25)]"), "{}", draws[2]);
+    assert!(!draws[2].contains("(40,40)"), "{}", draws[2]);
+    // Frame 3 draw #1 (clean): id=2 (5,5 -> 15,5 -> 15,25)
+    assert!(draws[3].contains("path={id=2,"), "{}", draws[3]);
+    assert!(draws[3].contains("points=[(5,5),(15,5),(15,25)]"), "{}", draws[3]);
+    // Frame 3 draw #2 (same-frame reset after clean draw!): FRESH id=3 (100,100 -> 120,100)
+    assert!(draws[4].contains("path={id=3,"), "{}", draws[4]);
+    assert!(draws[4].contains("points=[(100,100),(120,100)]"), "{}", draws[4]);
+}
+
+#[test]
+fn deferred_session_path_reuse_and_paint_cache_correctness_and_churn() {
+    use nux_render_api::{BlendMode, PersistentFactoryContext, StrokeCap, StrokeJoin};
+    use nux_renderer::deferred::cmd::{
+        command_stream::CommandReader,
+        deferred_replayer::{DeferredFrameSink, DeferredReplayer, take_frame},
+        deferred_session::{DeferredSession, ReplayCaps},
+        render_commands::{RenderCmd, payload_size_of},
+        render_replay::RendererOwner,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Default, Debug)]
+    struct DeferredCmdCounts {
+        make_path: usize,
+        make_empty_path: usize,
+        path_rewind: usize,
+        make_paint: usize,
+        paint_setters: usize,
+        destroy_resource: usize,
+        resource_new_version: usize,
+        draw_path: usize,
+        command_bytes: usize,
+        blob_bytes: usize,
+    }
+
+    fn count_deferred_commands(commands: &[u8], blobs: &[u8]) -> DeferredCmdCounts {
+        let mut counts = DeferredCmdCounts {
+            command_bytes: commands.len(),
+            blob_bytes: blobs.len(),
+            ..DeferredCmdCounts::default()
+        };
+        let mut reader = CommandReader::new(commands, blobs);
+        while let Some(op) = reader.next_u8() {
+            let cmd = RenderCmd::from_byte(op).expect("valid RenderCmd opcode");
+            match cmd {
+                RenderCmd::MakePath => counts.make_path += 1,
+                RenderCmd::MakeEmptyPath => counts.make_empty_path += 1,
+                RenderCmd::PathRewind => counts.path_rewind += 1,
+                RenderCmd::MakePaint => counts.make_paint += 1,
+                RenderCmd::PaintStyle
+                | RenderCmd::PaintColor
+                | RenderCmd::PaintThickness
+                | RenderCmd::PaintJoin
+                | RenderCmd::PaintCap
+                | RenderCmd::PaintStrokePosition
+                | RenderCmd::PaintFeather
+                | RenderCmd::PaintAdditiveness
+                | RenderCmd::PaintBlendMode
+                | RenderCmd::PaintShader
+                | RenderCmd::PaintShaderTransform => counts.paint_setters += 1,
+                RenderCmd::DestroyResource => counts.destroy_resource += 1,
+                RenderCmd::ResourceNewVersion => counts.resource_new_version += 1,
+                RenderCmd::DrawPath => counts.draw_path += 1,
+                _ => {}
+            }
+            reader.skip(payload_size_of(cmd));
+        }
+        counts
+    }
+
+    struct RecordingSink {
+        factory: PersistentFactory<RecordingFactory>,
+    }
+
+    impl DeferredFrameSink for RecordingSink {
+        fn factory(&mut self) -> PersistentFactoryContext {
+            self.factory
+                .persistent_context()
+                .expect("persistent context")
+        }
+        fn render_context(&mut self) -> Option<PersistentFactoryContext> {
+            self.factory.persistent_context()
+        }
+        fn begin_screen_frame(&mut self, _target: u64) -> Option<RendererOwner> {
+            let renderer = self.factory.borrow().make_renderer();
+            Some(Rc::new(RefCell::new(Box::new(renderer))))
+        }
+    }
+
+    // --- 1. Full attribute fidelity + CoW isolation + same-frame eviction safety ---
+    let session = DeferredSession::with_caps(ReplayCaps::default());
+    let mut factory = PersistentFactory::new(session.clone());
+    let vm = ScriptVm::new();
+    vm.install_render_factory(&mut factory).unwrap();
+    vm.install_rive_globals().unwrap();
+    let chunk = vm
+        .load(
+            "paint-and-path-fidelity",
+            r#"
+            local p = Path.new()
+            local frame = 0
+            return function(_)
+                return {
+                    draw = function(self, renderer)
+                        frame += 1
+                        if frame == 1 then
+                            -- Same-frame draw -> reset -> draw with distinct cached paints + CoW mutation
+                            p:reset()
+                            p:moveTo(Vector(0, 0))
+                            p:lineTo(Vector(10, 0))
+                            p:lineTo(Vector(10, 10))
+                            p:close()
+
+                            local a = Paint.with({
+                                style = "stroke",
+                                color = 0xff112233,
+                                thickness = 3.5,
+                                join = "round",
+                                cap = "square",
+                                feather = 2.25,
+                                blendMode = "additive",
+                            })
+                            local b = Paint.with({
+                                style = "stroke",
+                                color = 0xff112233,
+                                thickness = 3.5,
+                                join = "round",
+                                cap = "square",
+                                feather = 2.25,
+                                blendMode = "additive",
+                            })
+                            -- Mutate `a` via CoW: `b` and subsequent `Paint.with` must remain intact!
+                            a.color = 0xffff0000
+                            a.blendMode = "multiply"
+                            a.style = "fill"
+                            renderer:drawPath(p, a)
+
+                            p:reset()
+                            p:moveTo(Vector(50, 50))
+                            p:lineTo(Vector(60, 50))
+                            p:close()
+                            renderer:drawPath(p, b)
+
+                            -- Same-frame eviction safety: > 256 unique paints in one frame must all replay exact colors.
+                            for i = 1, 300 do
+                                local c = 0xff000000 + i
+                                renderer:drawPath(p, Paint.with({ style = "fill", color = c }))
+                            end
+                        else
+                            -- Frame 2: cross-frame Path:reset() + repeated cached paint hit
+                            p:reset()
+                            p:moveTo(Vector(1, 2))
+                            p:lineTo(Vector(3, 4))
+                            p:close()
+                            local hit = Paint.with({
+                                style = "stroke",
+                                color = 0xff112233,
+                                thickness = 3.5,
+                                join = "round",
+                                cap = "square",
+                                feather = 2.25,
+                                blendMode = "additive",
+                            })
+                            renderer:drawPath(p, hit)
+                        end
+                    end,
+                }
+            end
+            "#,
+        )
+        .unwrap();
+    let generator: nux_scripting::luau::Function = chunk.call(()).unwrap();
+    let table: nux_scripting::luau::Table = generator.call(nux_scripting::luau::Value::Nil).unwrap();
+    let mut instance = vm.script_instance_from_table(table);
+    let mut host = NoopScriptHost;
+
+    let mut replayer = DeferredReplayer::default();
+    let mut sink = RecordingSink {
+        factory: PersistentFactory::new(RecordingFactory::new()),
+    };
+
+    // Frame 1
+    vm.advance_render_frame();
+    let mut screen = session.make_screen_renderer(0);
+    instance
+        .call_draw(&mut factory, screen.as_mut(), &mut host)
+        .unwrap();
+    drop(screen);
+    let frame1 = take_frame(&mut factory.borrow_mut());
+    replayer.replay_frame(&frame1, &mut sink);
+    assert_eq!(replayer.dropped_draws(), 0);
+
+    let f1_stream = sink.factory.borrow().stream();
+    let f1_draws: Vec<&str> = f1_stream
+        .lines()
+        .filter(|line| line.starts_with("drawPath "))
+        .collect();
+    assert_eq!(f1_draws.len(), 302, "{f1_stream}");
+    // Draw 0: mutated `a` (CoW detached) with first path (0,0 -> 10,0 -> 10,10)
+    assert!(
+        f1_draws[0].contains("points=[(0,0),(10,0),(10,10)]")
+            && f1_draws[0].contains("style=fill,color=0xffff0000")
+            && f1_draws[0].contains(&format!("blendMode={}", BlendMode::Multiply as u8)),
+        "{}",
+        f1_draws[0]
+    );
+    // Draw 1: untouched cached `b` with second path (50,50 -> 60,50)
+    let expected_cached_paint = format!(
+        "style=stroke,color=0xff112233,thickness=3.5,join={},cap={},feather=2.25,blendMode={},shader=0",
+        StrokeJoin::Round as u32,
+        StrokeCap::Square as u32,
+        BlendMode::Additive as u8
+    );
+    assert!(
+        f1_draws[1].contains("points=[(50,50),(60,50)]")
+            && f1_draws[1].contains(&expected_cached_paint),
+        "expected {expected_cached_paint}, got: {}",
+        f1_draws[1]
+    );
+    // Draws 2..302: all 300 same-frame unique paints replayed with exact colors (zero same-frame recycle corruption)
+    for (idx, line) in f1_draws[2..].iter().enumerate() {
+        let expected_color = format!("style=fill,color=0x{:08x}", 0xff00_0000u32 + (idx as u32) + 1);
+        assert!(
+            line.contains(&expected_color),
+            "same-frame draw {idx} color corrupted: expected {expected_color}, got {line}"
+        );
+    }
+
+    // Frame 2: cross-frame Path:reset() must emit PathRewind (0 MakeEmptyPath!) and Paint.with must be a cache HIT (0 MakePaint!)
+    vm.advance_render_frame();
+    let mut screen = session.make_screen_renderer(0);
+    instance
+        .call_draw(&mut factory, screen.as_mut(), &mut host)
+        .unwrap();
+    drop(screen);
+    let frame2 = take_frame(&mut factory.borrow_mut());
+    let f2_counts = count_deferred_commands(&frame2.commands, &frame2.blobs);
+    assert_eq!(f2_counts.make_empty_path, 0, "{f2_counts:?}");
+    assert_eq!(f2_counts.make_path, 0, "{f2_counts:?}");
+    assert_eq!(f2_counts.path_rewind, 1, "{f2_counts:?}");
+    assert_eq!(f2_counts.resource_new_version, 0, "{f2_counts:?}");
+    assert_eq!(f2_counts.draw_path, 1, "{f2_counts:?}");
+    replayer.replay_frame(&frame2, &mut sink);
+    assert_eq!(replayer.dropped_draws(), 0);
+    let f2_stream = sink.factory.borrow().stream();
+    let last_draw = f2_stream
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("drawPath "))
+        .expect("frame 2 draw");
+    assert!(
+        last_draw.contains("points=[(1,2),(3,4)]")
+            && last_draw.contains(&expected_cached_paint),
+        "frame 2 replay mismatch: {last_draw}"
+    );
+
+    // --- 2. Long-running toto-intro R4-style animation loop (60 frames x 54 reset paths + 195 Paint.with) ---
+    let session2 = DeferredSession::with_caps(ReplayCaps::default());
+    let mut factory2 = PersistentFactory::new(session2.clone());
+    let vm2 = ScriptVm::new();
+    vm2.install_render_factory(&mut factory2).unwrap();
+    vm2.install_rive_globals().unwrap();
+    let chunk2 = vm2
+        .load(
+            "toto-intro-r4-repro",
+            r#"
+            local paths = {}
+            for i = 1, 54 do
+                paths[i] = Path.new()
+            end
+            local frame = 0
+            local PALETTE = { 0xffff5a36, 0xffffc857, 0xff4ecdc4, 0xff2b2d42, 0xffffffff, 0x33000000 }
+            return function(_)
+                return {
+                    draw = function(self, renderer)
+                        frame += 1
+                        -- 54 cross-frame Path:reset() rebuilds
+                        for i = 1, 54 do
+                            local p = paths[i]
+                            p:reset()
+                            local x = (frame + i) * 2
+                            p:moveTo(Vector(x, 0))
+                            p:lineTo(Vector(x + 20, 0))
+                            p:lineTo(Vector(x + 20, 20))
+                            p:close()
+                            -- Repeated palette fill
+                            local fill = Paint.with({ style = "fill", color = PALETTE[(i % #PALETTE) + 1] })
+                            renderer:drawPath(p, fill)
+                            -- Repeated card border stroke
+                            local stroke = Paint.with({
+                                style = "stroke",
+                                thickness = 2,
+                                join = "round",
+                                cap = "round",
+                                color = 0xffffffff,
+                            })
+                            renderer:drawPath(p, stroke)
+                        end
+                        -- 48 feathered trails with animating alpha (unique color every frame!)
+                        for i = 1, 48 do
+                            local alpha = ((frame * 7 + i * 3) % 200) + 20
+                            local color = Color.rgba(255, 190, 90, alpha)
+                            local trail = Paint.with({ style = "fill", color = color, feather = 12 })
+                            renderer:drawPath(paths[(i % 54) + 1], trail)
+                        end
+                        -- 39 additional animating solid fills (total 54 + 54 + 48 + 39 = 195 Paint.with / frame)
+                        for i = 1, 39 do
+                            local r = (frame * 5 + i * 4) % 256
+                            local g = (frame * 3 + i * 7) % 256
+                            local color = Color.rgba(r, g, 200, 255)
+                            local pnt = Paint.with({ style = "fill", color = color })
+                            renderer:drawPath(paths[(i % 54) + 1], pnt)
+                        end
+                    end,
+                }
+            end
+            "#,
+        )
+        .unwrap();
+    let generator2: nux_scripting::luau::Function = chunk2.call(()).unwrap();
+    let table2: nux_scripting::luau::Table =
+        generator2.call(nux_scripting::luau::Value::Nil).unwrap();
+    let mut instance2 = vm2.script_instance_from_table(table2);
+    let mut replayer2 = DeferredReplayer::default();
+    let mut sink2 = RecordingSink {
+        factory: PersistentFactory::new(RecordingFactory::new()),
+    };
+
+    let mut steady_make_path = 0usize;
+    let mut steady_path_rewind = 0usize;
+    let mut steady_make_paint = 0usize;
+    let mut steady_paint_setters = 0usize;
+    let mut steady_destroy = 0usize;
+    let mut steady_cmd_bytes = 0usize;
+    let mut steady_blob_bytes = 0usize;
+    let mut max_live_paints = 0usize;
+
+    for frame_idx in 0..60usize {
+        vm2.advance_render_frame();
+        let mut screen = session2.make_screen_renderer(0);
+        instance2
+            .call_draw(&mut factory2, screen.as_mut(), &mut host)
+            .unwrap();
+        drop(screen);
+        let frame = take_frame(&mut factory2.borrow_mut());
+        let counts = count_deferred_commands(&frame.commands, &frame.blobs);
+        replayer2.replay_frame(&frame, &mut sink2);
+        assert_eq!(replayer2.dropped_draws(), 0);
+        let live_paints = replayer2
+            .table
+            .paints
+            .objects
+            .iter()
+            .filter(|o| o.is_some())
+            .count();
+        max_live_paints = max_live_paints.max(live_paints);
+        if frame_idx >= 10 {
+            steady_make_path += counts.make_path + counts.make_empty_path;
+            steady_path_rewind += counts.path_rewind;
+            steady_make_paint += counts.make_paint;
+            steady_paint_setters += counts.paint_setters;
+            steady_destroy += counts.destroy_resource;
+            steady_cmd_bytes += counts.command_bytes;
+            steady_blob_bytes += counts.blob_bytes;
+        }
+    }
+
+    let steady_frames = 50usize;
+    let avg_make_path = steady_make_path as f64 / steady_frames as f64;
+    let avg_path_rewind = steady_path_rewind as f64 / steady_frames as f64;
+    let avg_make_paint = steady_make_paint as f64 / steady_frames as f64;
+    let avg_paint_setters = steady_paint_setters as f64 / steady_frames as f64;
+    let avg_destroy = steady_destroy as f64 / steady_frames as f64;
+    let avg_cmd_bytes = steady_cmd_bytes as f64 / steady_frames as f64;
+    let avg_blob_bytes = steady_blob_bytes as f64 / steady_frames as f64;
+    eprintln!(
+        "toto-intro R4 repro (50 steady frames): makePath={avg_make_path:.2}/f pathRewind={avg_path_rewind:.2}/f makePaint={avg_make_paint:.2}/f paintSetters={avg_paint_setters:.2}/f destroy={avg_destroy:.2}/f cmdBytes={avg_cmd_bytes:.1}B/f blobBytes={avg_blob_bytes:.1}B/f maxLivePaints={max_live_paints}"
+    );
+
+    // Path reuse: zero MakePath / MakeEmptyPath in steady state (54 PathRewind/frame instead!)
+    assert_eq!(steady_make_path, 0);
+    assert_eq!(steady_path_rewind, 54 * steady_frames);
+    // Paint cache + recycle pool: dramatic reduction in MakePaint & DestroyResource, strictly bounded memory
+    assert!(
+        avg_make_paint < 1.0,
+        "expected steady-state MakePaint < 1/f (was 195/f), got {avg_make_paint:.2}/f"
+    );
+    assert!(
+        avg_destroy < 1.0,
+        "expected steady-state DestroyResource < 1/f (was 249/f), got {avg_destroy:.2}/f"
+    );
+    assert!(
+        max_live_paints <= 384,
+        "live backend paints must remain strictly bounded (<= 384), got {max_live_paints}"
+    );
 }
 mod support;
 use support::ScriptVmSourceTestExt as _;

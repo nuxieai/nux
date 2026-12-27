@@ -23,7 +23,7 @@ impl PersistentRenderContext {
     /// adapter for callers whose existing interfaces still carry `factory`.
     /// A different pointer is rejected: backend resources cannot migrate
     /// between the device/factory domains of one scripting VM.
-    pub(crate) fn install(&self, factory: &mut dyn RenderFactory) -> Result<()> {
+    pub(crate) fn install(&self, factory: &mut dyn RenderFactory) -> Result<bool> {
         let candidate = factory.persistent_context().ok_or_else(|| {
             Error::runtime("scripted files require a PersistentFactory renderer context")
         })?;
@@ -32,9 +32,9 @@ impl PersistentRenderContext {
         match installed.as_ref() {
             None => {
                 *installed = Some(candidate);
-                Ok(())
+                Ok(true)
             }
-            Some(current) if current.identity() == candidate_identity => Ok(()),
+            Some(current) if current.identity() == candidate_identity => Ok(false),
             Some(_) => Err(Error::runtime(
                 "scripting VM is already bound to a different persistent render context",
             )),
@@ -48,10 +48,26 @@ impl PersistentRenderContext {
     /// [`with_factory`](Self::with_factory)'s ordinary error instead of
     /// reaching a factory from another device domain. (The host's
     /// `route_to_import_factory` has no error channel to report it sooner.)
-    pub(crate) fn adopt(&self, factory: &mut dyn RenderFactory) {
+    ///
+    /// Returns `true` when the installed factory context changed. Comparing
+    /// pointer identities while both `installed` and `candidate` are alive
+    /// guarantees ABA-freedom even if a prior factory is dropped and a new
+    /// factory is later allocated at the same address.
+    pub(crate) fn adopt(&self, factory: &mut dyn RenderFactory) -> bool {
+        let candidate = factory.persistent_context();
         if let Ok(mut installed) = self.context.try_borrow_mut() {
-            *installed = factory.persistent_context();
+            let same = match (installed.as_ref(), candidate.as_ref()) {
+                (Some(prev), Some(next)) => prev.identity() == next.identity(),
+                (None, None) => true,
+                _ => false,
+            };
+            if same {
+                return false;
+            }
+            *installed = candidate;
+            return true;
         }
+        false
     }
 
     /// Verify a callback adapter still carries the factory installed before

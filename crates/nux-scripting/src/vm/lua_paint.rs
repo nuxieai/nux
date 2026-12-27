@@ -2,7 +2,11 @@
 // /Users/levi/dev/oss/rive-runtime/src/lua/renderer/lua_paint.cpp
 // Installed directly on `nux_luau_vm`'s tagged plain userdata + direct-field
 // `GETTABLEKS` getters + `HostCtx` functions (modeled on `lua_mat2d.rs`).
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 
 use crate::luau::vm::{self, HostCtx, HostError};
 use crate::luau::{AnyUserData, Error, Lua, Result};
@@ -22,6 +26,456 @@ use super::renderer::{ScriptedGradient, ensure_gradient_tag, push_gradient};
 const PAINT_USERDATA_TAG: u8 = super::userdata_tags::PAINT;
 const PAINT_DATA_USERDATA_TAG: u8 = super::userdata_tags::PAINT_DATA;
 const PAINT_METHODS_KEY: &str = "nuxie.paint.methods";
+
+/// Maximum resident entries in the per-VM `Paint.with` cache.
+const PAINT_CACHE_CAPACITY: usize = 256;
+/// Maximum detached prior-frame paints retained for in-place cross-frame reuse
+/// when Luau's incremental GC collects transient `Paint.with` handles after
+/// eviction.
+const PAINT_FREE_POOL_CAPACITY: usize = 128;
+/// Maximum LRU tail entries scanned when searching for an unreferenced
+/// prior-frame paint to recycle in place.
+const PAINT_CACHE_RECYCLE_SCAN: usize = 16;
+const NONE_SLOT: u16 = u16::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PaintCacheKey {
+    style: u8,
+    color: ColorInt,
+    thickness_bits: u32,
+    join: u8,
+    cap: u8,
+    feather_bits: u32,
+    blend_mode: u8,
+}
+
+impl PaintCacheKey {
+    const DEFAULT: Self = Self {
+        style: RenderPaintStyle::Fill as u8,
+        color: 0xff00_0000,
+        thickness_bits: 1.0_f32.to_bits(),
+        join: StrokeJoin::Miter as u8,
+        cap: StrokeCap::Butt as u8,
+        feather_bits: 0.0_f32.to_bits(),
+        blend_mode: BlendMode::SrcOver as u8,
+    };
+
+    #[inline]
+    fn from_fields(
+        style: RenderPaintStyle,
+        color: ColorInt,
+        thickness: f32,
+        join: StrokeJoin,
+        cap: StrokeCap,
+        feather: f32,
+        blend_mode: BlendMode,
+    ) -> Self {
+        Self {
+            style: style as u8,
+            color,
+            thickness_bits: thickness.to_bits(),
+            join: join as u8,
+            cap: cap as u8,
+            feather_bits: feather.to_bits(),
+            blend_mode: blend_mode as u8,
+        }
+    }
+
+    #[inline]
+    fn same_non_color(&self, other: &Self) -> bool {
+        self.style == other.style
+            && self.thickness_bits == other.thickness_bits
+            && self.join == other.join
+            && self.cap == other.cap
+            && self.feather_bits == other.feather_bits
+            && self.blend_mode == other.blend_mode
+    }
+}
+
+pub(super) struct SharedRenderPaint {
+    pub(super) paint: RefCell<Box<dyn RenderPaintTrait>>,
+    /// Most recent `render_frame_id` in which this backend paint was created,
+    /// updated, or passed to `renderer:drawPath`. Recycling in place is only
+    /// permitted when `Rc::strong_count == 1` and `last_used_frame_id != current_frame`.
+    last_used_frame_id: Cell<u64>,
+}
+
+impl SharedRenderPaint {
+    fn new(paint: Box<dyn RenderPaintTrait>, frame_id: u64) -> Self {
+        Self {
+            paint: RefCell::new(paint),
+            last_used_frame_id: Cell::new(frame_id),
+        }
+    }
+
+    #[inline]
+    pub(super) fn mark_used(&self, frame_id: u64) {
+        self.last_used_frame_id.set(frame_id);
+    }
+
+    #[inline]
+    fn last_used_frame_id(&self) -> u64 {
+        self.last_used_frame_id.get()
+    }
+}
+
+struct PaintCacheSlot {
+    key: PaintCacheKey,
+    paint: Rc<SharedRenderPaint>,
+    prev: u16,
+    next: u16,
+}
+
+/// Bounded per-VM Copy-on-Write cache + cross-frame recycle pool for
+/// gradient-less `Paint.with(...)` handles.
+///
+/// Repeated `Paint.with(...)` definitions hit in O(1) with zero factory or
+/// deferred wire ops. Unique animating-color definitions recycle unreferenced
+/// prior-frame backend paints in place, emitting only the changed setter op
+/// (e.g. a single `PaintColor`) instead of `MakePaint` + full setters + GC
+/// `DestroyResource`.
+pub(super) struct PaintCache {
+    factory_epoch: u64,
+    index: HashMap<PaintCacheKey, u16>,
+    slots: Vec<Option<PaintCacheSlot>>,
+    free_slots: Vec<u16>,
+    free_pool: Vec<(PaintCacheKey, Rc<SharedRenderPaint>)>,
+    head: u16,
+    tail: u16,
+}
+
+impl Default for PaintCache {
+    fn default() -> Self {
+        Self {
+            factory_epoch: 0,
+            index: HashMap::new(),
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            free_pool: Vec::new(),
+            head: NONE_SLOT,
+            tail: NONE_SLOT,
+        }
+    }
+}
+
+impl PaintCache {
+    pub(super) fn clear(&mut self) {
+        self.factory_epoch = 0;
+        self.index.clear();
+        self.slots.clear();
+        self.free_slots.clear();
+        self.free_pool.clear();
+        self.head = NONE_SLOT;
+        self.tail = NONE_SLOT;
+    }
+
+    fn drain_for_factory(&mut self, factory_epoch: u64) -> Vec<Rc<SharedRenderPaint>> {
+        if self.factory_epoch == factory_epoch {
+            return Vec::new();
+        }
+        self.factory_epoch = factory_epoch;
+        self.index.clear();
+        self.free_slots.clear();
+        self.head = NONE_SLOT;
+        self.tail = NONE_SLOT;
+        let mut stale = Vec::with_capacity(self.slots.len().saturating_add(self.free_pool.len()));
+        for slot in self.slots.drain(..).flatten() {
+            stale.push(slot.paint);
+        }
+        for (_, paint) in self.free_pool.drain(..) {
+            stale.push(paint);
+        }
+        stale
+    }
+
+    fn unlink(&mut self, idx: u16) {
+        let (prev, next) = match self.slots.get_mut(usize::from(idx)) {
+            Some(Some(slot)) => {
+                let prev = slot.prev;
+                let next = slot.next;
+                slot.prev = NONE_SLOT;
+                slot.next = NONE_SLOT;
+                (prev, next)
+            }
+            _ => return,
+        };
+        if prev != NONE_SLOT {
+            if let Some(Some(prev_slot)) = self.slots.get_mut(usize::from(prev)) {
+                prev_slot.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if next != NONE_SLOT {
+            if let Some(Some(next_slot)) = self.slots.get_mut(usize::from(next)) {
+                next_slot.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+    }
+
+    fn push_front(&mut self, idx: u16) {
+        let old_head = self.head;
+        if let Some(Some(slot)) = self.slots.get_mut(usize::from(idx)) {
+            slot.prev = NONE_SLOT;
+            slot.next = old_head;
+        }
+        if old_head != NONE_SLOT {
+            if let Some(Some(head_slot)) = self.slots.get_mut(usize::from(old_head)) {
+                head_slot.prev = idx;
+            }
+        } else {
+            self.tail = idx;
+        }
+        self.head = idx;
+    }
+
+    fn move_to_front(&mut self, idx: u16) {
+        if self.head == idx {
+            return;
+        }
+        self.unlink(idx);
+        self.push_front(idx);
+    }
+
+    fn remove_slot(&mut self, idx: u16) -> Option<(PaintCacheKey, Rc<SharedRenderPaint>)> {
+        self.unlink(idx);
+        let slot = self.slots.get_mut(usize::from(idx))?.take()?;
+        self.index.remove(&slot.key);
+        self.free_slots.push(idx);
+        Some((slot.key, slot.paint))
+    }
+
+    fn lookup_or_take_recyclable(
+        &mut self,
+        factory_epoch: u64,
+        key: PaintCacheKey,
+        current_frame: u64,
+    ) -> (PaintCacheLookup, Vec<Rc<SharedRenderPaint>>) {
+        let stale = self.drain_for_factory(factory_epoch);
+        if let Some(&idx) = self.index.get(&key) {
+            self.move_to_front(idx);
+            if let Some(Some(slot)) = self.slots.get(usize::from(idx)) {
+                slot.paint.mark_used(current_frame);
+                return (PaintCacheLookup::Hit(Rc::clone(&slot.paint)), stale);
+            }
+        }
+
+        // Prefer an exact-key match or recycling a detached prior-frame paint
+        // returned by Lua GC so animating colors do not emit MakePaint /
+        // DestroyResource even when GC sweeps several frames after eviction.
+        let mut fallback_free: Option<usize> = None;
+        let mut same_non_color_free: Option<usize> = None;
+        for (i, (old_key, paint)) in self.free_pool.iter().enumerate() {
+            if *old_key == key {
+                let (old_key, paint) = self.free_pool.swap_remove(i);
+                return (PaintCacheLookup::Recycled(old_key, paint), stale);
+            }
+            if Rc::strong_count(paint) != 1 || paint.last_used_frame_id() == current_frame {
+                continue;
+            }
+            if same_non_color_free.is_none() && old_key.same_non_color(&key) {
+                same_non_color_free = Some(i);
+            } else if fallback_free.is_none() {
+                fallback_free = Some(i);
+            }
+        }
+        if let Some(i) = same_non_color_free.or(fallback_free) {
+            let (old_key, paint) = self.free_pool.swap_remove(i);
+            return (PaintCacheLookup::Recycled(old_key, paint), stale);
+        }
+
+        // Once the cache is at capacity, scan up to PAINT_CACHE_RECYCLE_SCAN
+        // oldest LRU entries for an unreferenced prior-frame paint to recycle
+        // in place.
+        if self.index.len() >= PAINT_CACHE_CAPACITY {
+            let mut cur = self.tail;
+            let mut fallback_slot: Option<u16> = None;
+            for _ in 0..PAINT_CACHE_RECYCLE_SCAN {
+                if cur == NONE_SLOT {
+                    break;
+                }
+                let (prev, recyclable, same_non_color) = match self.slots.get(usize::from(cur)) {
+                    Some(Some(slot)) => {
+                        let recyclable = Rc::strong_count(&slot.paint) == 1
+                            && slot.paint.last_used_frame_id() != current_frame;
+                        (slot.prev, recyclable, slot.key.same_non_color(&key))
+                    }
+                    _ => break,
+                };
+                if recyclable {
+                    if same_non_color {
+                        if let Some((old_key, paint)) = self.remove_slot(cur) {
+                            return (PaintCacheLookup::Recycled(old_key, paint), stale);
+                        }
+                    } else if fallback_slot.is_none() {
+                        fallback_slot = Some(cur);
+                    }
+                }
+                cur = prev;
+            }
+            if let Some(idx) = fallback_slot
+                && let Some((old_key, paint)) = self.remove_slot(idx)
+            {
+                return (PaintCacheLookup::Recycled(old_key, paint), stale);
+            }
+        }
+
+        (PaintCacheLookup::Miss, stale)
+    }
+
+    fn insert(
+        &mut self,
+        factory_epoch: u64,
+        key: PaintCacheKey,
+        paint: Rc<SharedRenderPaint>,
+    ) -> Vec<Rc<SharedRenderPaint>> {
+        let mut to_drop = self.drain_for_factory(factory_epoch);
+        if let Some(&existing_idx) = self.index.get(&key) {
+            if let Some(Some(slot)) = self.slots.get_mut(usize::from(existing_idx)) {
+                let prev = std::mem::replace(&mut slot.paint, paint);
+                to_drop.push(prev);
+            }
+            self.move_to_front(existing_idx);
+            return to_drop;
+        }
+        let idx = if let Some(idx) = self.free_slots.pop() {
+            idx
+        } else if self.slots.len() < PAINT_CACHE_CAPACITY
+            && let Ok(next_idx) = u16::try_from(self.slots.len())
+        {
+            self.slots.push(None);
+            next_idx
+        } else {
+            let tail = self.tail;
+            if let Some((_, evicted)) = self.remove_slot(tail) {
+                to_drop.push(evicted);
+            }
+            match self.free_slots.pop() {
+                Some(idx) => idx,
+                None => {
+                    to_drop.push(paint);
+                    return to_drop;
+                }
+            }
+        };
+        if let Some(slot_ref) = self.slots.get_mut(usize::from(idx)) {
+            *slot_ref = Some(PaintCacheSlot {
+                key,
+                paint,
+                prev: NONE_SLOT,
+                next: NONE_SLOT,
+            });
+            self.index.insert(key, idx);
+            self.push_front(idx);
+        }
+        to_drop
+    }
+
+    fn return_dropped_paint(
+        &mut self,
+        factory_epoch: u64,
+        key: PaintCacheKey,
+        paint: Rc<SharedRenderPaint>,
+    ) {
+        if self.factory_epoch == factory_epoch
+            && factory_epoch != 0
+            && self.free_pool.len() < PAINT_FREE_POOL_CAPACITY
+        {
+            self.free_pool.push((key, paint));
+        }
+    }
+}
+
+enum PaintCacheLookup {
+    Hit(Rc<SharedRenderPaint>),
+    Recycled(PaintCacheKey, Rc<SharedRenderPaint>),
+    Miss,
+}
+
+#[inline]
+fn decode_style(value: u8) -> RenderPaintStyle {
+    match value {
+        0 => RenderPaintStyle::Stroke,
+        _ => RenderPaintStyle::Fill,
+    }
+}
+
+#[inline]
+fn decode_join(value: u8) -> StrokeJoin {
+    match value {
+        1 => StrokeJoin::Round,
+        2 => StrokeJoin::Bevel,
+        _ => StrokeJoin::Miter,
+    }
+}
+
+#[inline]
+fn decode_cap(value: u8) -> StrokeCap {
+    match value {
+        1 => StrokeCap::Round,
+        2 => StrokeCap::Square,
+        _ => StrokeCap::Butt,
+    }
+}
+
+#[inline]
+fn decode_blend_mode(value: u8) -> BlendMode {
+    match value {
+        12 => BlendMode::Additive,
+        14 => BlendMode::Screen,
+        15 => BlendMode::Overlay,
+        16 => BlendMode::Darken,
+        17 => BlendMode::Lighten,
+        18 => BlendMode::ColorDodge,
+        19 => BlendMode::ColorBurn,
+        20 => BlendMode::HardLight,
+        21 => BlendMode::SoftLight,
+        22 => BlendMode::Difference,
+        23 => BlendMode::Exclusion,
+        24 => BlendMode::Multiply,
+        25 => BlendMode::Hue,
+        26 => BlendMode::Saturation,
+        27 => BlendMode::Color,
+        28 => BlendMode::Luminosity,
+        _ => BlendMode::SrcOver,
+    }
+}
+
+/// Apply ONLY the properties that differ between `from` and `to` onto `paint`.
+/// Used both to initialize a fresh `RenderPaint` (with `from = PaintCacheKey::DEFAULT`)
+/// without emitting redundant default-value ops and to recycle a prior-frame
+/// cached paint in place with minimal diff commands.
+fn apply_paint_key_diff(
+    paint: &mut dyn RenderPaintTrait,
+    from: PaintCacheKey,
+    to: PaintCacheKey,
+) {
+    if from.style != to.style {
+        paint.style(decode_style(to.style));
+    }
+    if from.color != to.color {
+        paint.color(to.color);
+    }
+    if from.thickness_bits != to.thickness_bits {
+        paint.thickness(f32::from_bits(to.thickness_bits));
+    }
+    if from.join != to.join {
+        paint.join(decode_join(to.join));
+    }
+    if from.cap != to.cap {
+        paint.cap(decode_cap(to.cap));
+    }
+    if from.feather_bits != to.feather_bits {
+        paint.feather(f32::from_bits(to.feather_bits));
+    }
+    if from.blend_mode != to.blend_mode {
+        let mode = decode_blend_mode(to.blend_mode);
+        paint.blend_mode(mode);
+        paint.additiveness(nux_kernels::blend_mode::additiveness_for(mode, 255));
+    }
+}
 
 struct PaintTagInstalled;
 struct PaintDataTagInstalled;
@@ -217,6 +671,7 @@ fn apply_paint_update_direct(
 ) -> std::result::Result<(), HostError> {
     let render_paint = Rc::clone(&this.render_paint);
     let mut paint = render_paint
+        .paint
         .try_borrow_mut()
         .map_err(|_| paint_in_use_err())?;
     apply_cached_paint_update(this, update);
@@ -229,11 +684,12 @@ fn apply_paint_update_direct(
 #[inline(never)]
 fn apply_paint_gradient(
     ctx: &mut HostCtx<'_>,
-    render_paint: &Rc<RefCell<Box<dyn RenderPaintTrait>>>,
+    render_paint: &Rc<SharedRenderPaint>,
     gradient_slot: &GradientSlot,
     gradient: Option<ScriptedGradient>,
 ) -> std::result::Result<(), HostError> {
     let mut paint = render_paint
+        .paint
         .try_borrow_mut()
         .map_err(|_| paint_in_use_err())?;
     let prev_gradient = {
@@ -320,7 +776,14 @@ pub(super) type GradientSlot = Rc<RefCell<Option<ScriptedGradient>>>;
 
 pub(super) struct ScriptedPaint {
     context: RendererBindings,
-    pub(super) render_paint: Rc<RefCell<Box<dyn RenderPaintTrait>>>,
+    pub(super) render_paint: Rc<SharedRenderPaint>,
+    /// True while `render_paint` originated from the per-VM `Paint.with` cache.
+    /// Mutating this handle detaches into a private `RenderPaint` (Copy-on-Write)
+    /// when shared, and dropping an evicted last owner returns the backend paint
+    /// to the VM's bounded recycle pool.
+    shared_cached: bool,
+    factory_epoch: u64,
+    writing: Cell<bool>,
     style: RenderPaintStyle,
     color: ColorInt,
     thickness: f32,
@@ -330,6 +793,178 @@ pub(super) struct ScriptedPaint {
     blend_mode: BlendMode,
     gradient: GradientSlot,
     gradient_transform: Mat2D,
+}
+
+impl Drop for ScriptedPaint {
+    fn drop(&mut self) {
+        if !self.shared_cached || self.factory_epoch == 0 {
+            return;
+        }
+        // Only return to the recycle pool if this handle is the sole remaining
+        // owner (evicted from the cache map) and the factory epoch still matches.
+        if Rc::strong_count(&self.render_paint) == 1
+            && let Ok(mut cache) = self.context.paint_cache().try_borrow_mut()
+        {
+            let key = PaintCacheKey::from_fields(
+                self.style,
+                self.color,
+                self.thickness,
+                self.join,
+                self.cap,
+                self.feather,
+                self.blend_mode,
+            );
+            cache.return_dropped_paint(self.factory_epoch, key, Rc::clone(&self.render_paint));
+        }
+    }
+}
+
+struct PaintWriteGuard(Rc<RefCell<ScriptedPaint>>);
+
+impl Drop for PaintWriteGuard {
+    fn drop(&mut self) {
+        if let Ok(this) = self.0.try_borrow() {
+            this.writing.set(false);
+        }
+    }
+}
+
+fn enter_paint_write_guard(
+    cell: &Rc<RefCell<ScriptedPaint>>,
+) -> std::result::Result<PaintWriteGuard, HostError> {
+    let this = cell.try_borrow().map_err(|_| paint_in_use_err())?;
+    if this.writing.replace(true) {
+        return Err(paint_in_use_err());
+    }
+    Ok(PaintWriteGuard(Rc::clone(cell)))
+}
+
+struct ParsedPaintDefinition {
+    style: RenderPaintStyle,
+    color: ColorInt,
+    thickness: f32,
+    join: StrokeJoin,
+    cap: StrokeCap,
+    feather: f32,
+    blend_mode: BlendMode,
+    gradient: Option<ScriptedGradient>,
+    gradient_transform: Mat2D,
+}
+
+impl Default for ParsedPaintDefinition {
+    fn default() -> Self {
+        Self {
+            style: RenderPaintStyle::Fill,
+            color: 0xff00_0000,
+            thickness: 1.0,
+            join: StrokeJoin::Miter,
+            cap: StrokeCap::Butt,
+            feather: 0.0,
+            blend_mode: BlendMode::SrcOver,
+            gradient: None,
+            gradient_transform: Mat2D::IDENTITY,
+        }
+    }
+}
+
+impl ParsedPaintDefinition {
+    #[inline]
+    fn cache_key(&self) -> PaintCacheKey {
+        PaintCacheKey::from_fields(
+            self.style,
+            self.color,
+            self.thickness,
+            self.join,
+            self.cap,
+            self.feather,
+            self.blend_mode,
+        )
+    }
+
+    #[inline]
+    fn is_cacheable(&self) -> bool {
+        self.gradient.is_none() && self.gradient_transform == Mat2D::IDENTITY
+    }
+
+    fn apply_parsed_field(&mut self, parsed: ParsedPaintField) {
+        match parsed {
+            ParsedPaintField::Update(PaintUpdate::Style(v)) => self.style = v,
+            ParsedPaintField::Update(PaintUpdate::Join(v)) => self.join = v,
+            ParsedPaintField::Update(PaintUpdate::Cap(v)) => self.cap = v,
+            ParsedPaintField::Update(PaintUpdate::Thickness(v)) => self.thickness = v,
+            ParsedPaintField::Update(PaintUpdate::BlendMode(v)) => self.blend_mode = v,
+            ParsedPaintField::Update(PaintUpdate::Feather(v)) => self.feather = v,
+            ParsedPaintField::Update(PaintUpdate::Color(v)) => self.color = v,
+            ParsedPaintField::Update(PaintUpdate::GradientTransform(v)) => {
+                self.gradient_transform = v;
+            }
+            ParsedPaintField::Gradient(g) => self.gradient = g,
+        }
+    }
+}
+
+#[inline(never)]
+fn parse_paint_definition_vm(
+    ctx: &mut HostCtx<'_>,
+    definition: &vm::Table,
+) -> std::result::Result<ParsedPaintDefinition, HostError> {
+    let pairs = definition.pairs::<vm::Value, vm::Value>(ctx)?;
+    let mut parsed = ParsedPaintDefinition::default();
+    for (key, value) in pairs {
+        let field = match key {
+            vm::Value::String(s) => s.with_bytes(ctx, |bytes| {
+                if std::str::from_utf8(bytes).is_err() {
+                    return Err(HostError::raw("error converting Lua string to UTF-8"));
+                }
+                Ok(match_paint_field(bytes).filter(|field| !matches!(field, PaintField::Copy)))
+            })??,
+            // Match facade `String::from_lua`: numbers coerce to strings and
+            // do not match any Paint field name, so ignore them cleanly.
+            vm::Value::Integer(_) | vm::Value::Number(_) => None,
+            other => {
+                if let Some(grad) = parsed.gradient.take() {
+                    let _ = crate::luau::with_lent_vm_result(ctx, move || {
+                        drop(grad);
+                        Ok(())
+                    });
+                }
+                return Err(HostError::raw(format!(
+                    "error converting Lua {} to String",
+                    other.type_name()
+                )));
+            }
+        };
+        let Some(field) = field else {
+            continue;
+        };
+        match parse_paint_field_update(ctx, field, &value, false) {
+            Ok(Some(update)) => {
+                let prev_grad = if matches!(update, ParsedPaintField::Gradient(_)) {
+                    parsed.gradient.take()
+                } else {
+                    None
+                };
+                parsed.apply_parsed_field(update);
+                if let Some(prev) = prev_grad {
+                    crate::luau::with_lent_vm_result(ctx, move || {
+                        drop(prev);
+                        Ok(())
+                    })?;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if let Some(grad) = parsed.gradient.take() {
+                    let _ = crate::luau::with_lent_vm_result(ctx, move || {
+                        drop(grad);
+                        Ok(())
+                    });
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(parsed)
 }
 
 enum ParsedPaintField {
@@ -393,12 +1028,15 @@ fn parse_paint_field_update(
 }
 
 impl ScriptedPaint {
-    fn from_render_paint(render_paint: Box<dyn RenderPaintTrait>) -> Self {
+    fn from_render_paint(render_paint: Box<dyn RenderPaintTrait>, frame_id: u64) -> Self {
         Self {
             context: RendererBindings::default(),
-            render_paint: Rc::new(RefCell::new(render_paint)),
+            render_paint: Rc::new(SharedRenderPaint::new(render_paint, frame_id)),
+            shared_cached: false,
+            factory_epoch: 0,
+            writing: Cell::new(false),
             style: RenderPaintStyle::Fill,
-            color: 0xff000000,
+            color: 0xff00_0000,
             thickness: 1.0,
             join: StrokeJoin::Miter,
             cap: StrokeCap::Butt,
@@ -409,9 +1047,34 @@ impl ScriptedPaint {
         }
     }
 
+    fn from_definition(
+        context: RendererBindings,
+        render_paint: Rc<SharedRenderPaint>,
+        shared_cached: bool,
+        factory_epoch: u64,
+        def: ParsedPaintDefinition,
+    ) -> Self {
+        Self {
+            context,
+            render_paint,
+            shared_cached,
+            factory_epoch,
+            writing: Cell::new(false),
+            style: def.style,
+            color: def.color,
+            thickness: def.thickness,
+            join: def.join,
+            cap: def.cap,
+            feather: def.feather,
+            blend_mode: def.blend_mode,
+            gradient: Rc::new(RefCell::new(def.gradient)),
+            gradient_transform: def.gradient_transform,
+        }
+    }
+
     #[cfg(test)]
     fn new(factory: &mut dyn RenderFactory) -> Self {
-        Self::from_render_paint(factory.make_render_paint())
+        Self::from_render_paint(factory.make_render_paint(), 0)
     }
 
     fn with_context(mut self, context: RendererBindings) -> Self {
@@ -422,6 +1085,7 @@ impl ScriptedPaint {
     fn from_render_paint_and_snapshot(
         mut render_paint: Box<dyn RenderPaintTrait>,
         snapshot: PaintSnapshot,
+        frame_id: u64,
     ) -> Self {
         render_paint.style(snapshot.style);
         render_paint.color(snapshot.color);
@@ -440,7 +1104,10 @@ impl ScriptedPaint {
         render_paint.shader_transform(snapshot.gradient_transform);
         Self {
             context: snapshot.context,
-            render_paint: Rc::new(RefCell::new(render_paint)),
+            render_paint: Rc::new(SharedRenderPaint::new(render_paint, frame_id)),
+            shared_cached: false,
+            factory_epoch: 0,
+            writing: Cell::new(false),
             style: snapshot.style,
             color: snapshot.color,
             thickness: snapshot.thickness,
@@ -456,7 +1123,7 @@ impl ScriptedPaint {
     #[cfg(test)]
     fn copy_from(factory: &mut dyn RenderFactory, source: &Self) -> Self {
         let snapshot = PaintSnapshot::from_paint(source);
-        Self::from_render_paint_and_snapshot(factory.make_render_paint(), snapshot)
+        Self::from_render_paint_and_snapshot(factory.make_render_paint(), snapshot, 0)
     }
 
     #[inline(never)]
@@ -467,36 +1134,34 @@ impl ScriptedPaint {
     ) -> std::result::Result<(), HostError> {
         let pairs = definition.pairs::<vm::Value, vm::Value>(ctx)?;
         for (key, value) in pairs {
-            match key {
-                vm::Value::String(s) => {
-                    let bytes = s.as_bytes(ctx)?;
-                    if std::str::from_utf8(&bytes).is_err() {
+            let field = match key {
+                vm::Value::String(s) => s.with_bytes(ctx, |bytes| {
+                    if std::str::from_utf8(bytes).is_err() {
                         return Err(HostError::raw("error converting Lua string to UTF-8"));
                     }
-                    let Some(field) = match_paint_field(&bytes)
-                        .filter(|field| !matches!(field, PaintField::Copy))
-                    else {
-                        continue;
-                    };
-                    match parse_paint_field_update(ctx, field, &value, false)? {
-                        Some(ParsedPaintField::Update(update)) => {
-                            apply_paint_update_direct(ctx, self, update)?;
-                        }
-                        Some(ParsedPaintField::Gradient(gradient)) => {
-                            apply_paint_gradient(ctx, &self.render_paint, &self.gradient, gradient)?;
-                        }
-                        None => {}
-                    }
-                }
+                    Ok(match_paint_field(bytes).filter(|field| !matches!(field, PaintField::Copy)))
+                })??,
                 // Match facade `String::from_lua`: numbers coerce to strings and
                 // do not match any Paint field name, so ignore them cleanly.
-                vm::Value::Integer(_) | vm::Value::Number(_) => {}
+                vm::Value::Integer(_) | vm::Value::Number(_) => None,
                 other => {
                     return Err(HostError::raw(format!(
                         "error converting Lua {} to String",
                         other.type_name()
                     )));
                 }
+            };
+            let Some(field) = field else {
+                continue;
+            };
+            match parse_paint_field_update(ctx, field, &value, false)? {
+                Some(ParsedPaintField::Update(update)) => {
+                    apply_paint_update_direct(ctx, self, update)?;
+                }
+                Some(ParsedPaintField::Gradient(gradient)) => {
+                    apply_paint_gradient(ctx, &self.render_paint, &self.gradient, gradient)?;
+                }
+                None => {}
             }
         }
         Ok(())
@@ -505,7 +1170,7 @@ impl ScriptedPaint {
     #[cfg(test)]
     fn set_blend_mode(&mut self, blend_mode: BlendMode) {
         self.blend_mode = blend_mode;
-        if let Ok(mut paint) = self.render_paint.try_borrow_mut() {
+        if let Ok(mut paint) = self.render_paint.paint.try_borrow_mut() {
             paint.blend_mode(blend_mode);
             paint.additiveness(
                 nux_kernels::blend_mode::additiveness_for(blend_mode, 255),
@@ -593,12 +1258,13 @@ fn push_scripted_paint(
 
 fn paint_new(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let bindings = crate::luau::facade_app_data::<RendererBindings>(ctx).unwrap_or_default();
+    let frame_id = bindings.render_frame_id();
     let render_paint = crate::luau::with_lent_vm_result(ctx, || {
         bindings
             .with_factory_borrowed(|factory| Ok(factory.make_render_paint()))
             .map_err(|e| HostError::raw(e.to_string()))
     })?;
-    let paint = ScriptedPaint::from_render_paint(render_paint).with_context(bindings);
+    let paint = ScriptedPaint::from_render_paint(render_paint, frame_id).with_context(bindings);
     push_scripted_paint(ctx, paint)
 }
 
@@ -612,23 +1278,180 @@ fn drop_paint_in_script_boundary(
     })
 }
 
+fn drop_shared_paints_in_script_boundary(
+    ctx: &mut HostCtx<'_>,
+    paints: Vec<Rc<SharedRenderPaint>>,
+) -> std::result::Result<(), HostError> {
+    if paints.is_empty() {
+        return Ok(());
+    }
+    crate::luau::with_lent_vm_result(ctx, move || {
+        drop(paints);
+        Ok(())
+    })
+}
+
+fn drop_shared_paint_in_script_boundary(
+    ctx: &mut HostCtx<'_>,
+    paint: Rc<SharedRenderPaint>,
+) -> std::result::Result<(), HostError> {
+    crate::luau::with_lent_vm_result(ctx, move || {
+        drop(paint);
+        Ok(())
+    })
+}
+
 fn paint_with(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let definition = match ctx.value(1)? {
         vm::Value::Table(table) => table,
         _ => return Err(ctx.type_error(1, "table")),
     };
+    let parsed = parse_paint_definition_vm(ctx, &definition)?;
     let bindings = crate::luau::facade_app_data::<RendererBindings>(ctx).unwrap_or_default();
-    let render_paint = crate::luau::with_lent_vm_result(ctx, || {
+    let frame_id = bindings.render_frame_id();
+    let factory_epoch = bindings.factory_epoch();
+    let key = parsed.cache_key();
+
+    if parsed.is_cacheable() && factory_epoch != 0 {
+        let (lookup, stale) = bindings
+            .paint_cache()
+            .try_borrow_mut()
+            .map(|mut cache| cache.lookup_or_take_recyclable(factory_epoch, key, frame_id))
+            .unwrap_or((PaintCacheLookup::Miss, Vec::new()));
+        drop_shared_paints_in_script_boundary(ctx, stale)?;
+
+        match lookup {
+            PaintCacheLookup::Hit(shared) => {
+                let paint = ScriptedPaint::from_definition(
+                    bindings,
+                    shared,
+                    true,
+                    factory_epoch,
+                    parsed,
+                );
+                return push_scripted_paint(ctx, paint);
+            }
+            PaintCacheLookup::Recycled(old_key, recycled) => {
+                if old_key != key {
+                    let update_res = crate::luau::with_lent_vm_result(ctx, || {
+                        let mut paint = recycled
+                            .paint
+                            .try_borrow_mut()
+                            .map_err(|_| paint_in_use_err())?;
+                        apply_paint_key_diff(&mut **paint, old_key, key);
+                        Ok(())
+                    });
+                    if let Err(err) = update_res {
+                        drop_shared_paint_in_script_boundary(ctx, recycled)?;
+                        return Err(err);
+                    }
+                }
+                recycled.mark_used(frame_id);
+                let cache_clone = Rc::clone(&recycled);
+                let paint = ScriptedPaint::from_definition(
+                    bindings.clone(),
+                    recycled,
+                    true,
+                    factory_epoch,
+                    parsed,
+                );
+                if let Err(err) = push_scripted_paint(ctx, paint) {
+                    drop_shared_paint_in_script_boundary(ctx, cache_clone)?;
+                    return Err(err);
+                }
+                let evicted = bindings
+                    .paint_cache()
+                    .try_borrow_mut()
+                    .map(|mut cache| cache.insert(factory_epoch, key, cache_clone))
+                    .unwrap_or_default();
+                drop_shared_paints_in_script_boundary(ctx, evicted)?;
+                return Ok(1);
+            }
+            PaintCacheLookup::Miss => {
+                let mut render_paint = crate::luau::with_lent_vm_result(ctx, || {
+                    bindings
+                        .with_factory_borrowed(|factory| Ok(factory.make_render_paint()))
+                        .map_err(|e| HostError::raw(e.to_string()))
+                })?;
+                let render_paint = crate::luau::with_lent_vm_result(ctx, move || {
+                    apply_paint_key_diff(&mut *render_paint, PaintCacheKey::DEFAULT, key);
+                    Ok(render_paint)
+                })?;
+                let shared = Rc::new(SharedRenderPaint::new(render_paint, frame_id));
+                let cache_clone = Rc::clone(&shared);
+                let paint = ScriptedPaint::from_definition(
+                    bindings.clone(),
+                    shared,
+                    true,
+                    factory_epoch,
+                    parsed,
+                );
+                if let Err(err) = push_scripted_paint(ctx, paint) {
+                    drop_shared_paint_in_script_boundary(ctx, cache_clone)?;
+                    return Err(err);
+                }
+                let evicted = bindings
+                    .paint_cache()
+                    .try_borrow_mut()
+                    .map(|mut cache| cache.insert(factory_epoch, key, cache_clone))
+                    .unwrap_or_default();
+                drop_shared_paints_in_script_boundary(ctx, evicted)?;
+                return Ok(1);
+            }
+        }
+    }
+
+    // Uncached path: paints carrying a gradient, non-identity gradientTransform,
+    // or constructed before a persistent factory is installed.
+    let render_paint = match crate::luau::with_lent_vm_result(ctx, || {
         bindings
             .with_factory_borrowed(|factory| Ok(factory.make_render_paint()))
             .map_err(|e| HostError::raw(e.to_string()))
-    })?;
-    let mut paint = ScriptedPaint::from_render_paint(render_paint).with_context(bindings);
-    if let Err(err) = paint.apply_definition_vm(ctx, &definition) {
-        drop_paint_in_script_boundary(ctx, paint)?;
+    }) {
+        Ok(paint) => paint,
+        Err(err) => {
+            if let Some(grad) = parsed.gradient {
+                let _ = crate::luau::with_lent_vm_result(ctx, move || {
+                    drop(grad);
+                    Ok(())
+                });
+            }
+            return Err(err);
+        }
+    };
+    let gradient_for_apply = parsed.gradient.clone();
+    let gradient_transform = parsed.gradient_transform;
+    let render_paint = match crate::luau::with_lent_vm_result(ctx, move || {
+        let mut render_paint = render_paint;
+        apply_paint_key_diff(&mut *render_paint, PaintCacheKey::DEFAULT, key);
+        if let Some(grad) = gradient_for_apply.as_ref() {
+            render_paint.shader(Some(&*grad.shader));
+        }
+        if gradient_transform != Mat2D::IDENTITY {
+            render_paint.shader_transform(gradient_transform);
+        }
+        drop(gradient_for_apply);
+        Ok(render_paint)
+    }) {
+        Ok(paint) => paint,
+        Err(err) => {
+            if let Some(grad) = parsed.gradient {
+                let _ = crate::luau::with_lent_vm_result(ctx, move || {
+                    drop(grad);
+                    Ok(())
+                });
+            }
+            return Err(err);
+        }
+    };
+    let shared = Rc::new(SharedRenderPaint::new(render_paint, frame_id));
+    let guard_clone = Rc::clone(&shared);
+    let paint = ScriptedPaint::from_definition(bindings, shared, false, 0, parsed);
+    if let Err(err) = push_scripted_paint(ctx, paint) {
+        drop_shared_paint_in_script_boundary(ctx, guard_clone)?;
         return Err(err);
     }
-    push_scripted_paint(ctx, paint)
+    Ok(1)
 }
 
 fn paint_copy(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -648,6 +1471,7 @@ fn paint_copy(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
             .map_err(|_| HostError::new("Paint is in use"))?;
         PaintSnapshot::from_paint(&this)
     };
+    let frame_id = snapshot.context.render_frame_id();
     let render_paint = crate::luau::with_lent_vm_result(ctx, || {
         snapshot
             .context
@@ -658,6 +1482,7 @@ fn paint_copy(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
         Ok(ScriptedPaint::from_render_paint_and_snapshot(
             render_paint,
             snapshot,
+            frame_id,
         ))
     })?;
     if let Some(definition) = definition
@@ -728,6 +1553,124 @@ fn paint_index(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
 }
 
 #[inline(never)]
+fn detach_shared_paint_and_apply(
+    ctx: &mut HostCtx<'_>,
+    cell: &Rc<RefCell<ScriptedPaint>>,
+    parsed: ParsedPaintField,
+) -> std::result::Result<(), HostError> {
+    let mut snapshot = {
+        let this = cell.try_borrow().map_err(|_| paint_in_use_err())?;
+        PaintSnapshot::from_paint(&this)
+    };
+    match &parsed {
+        ParsedPaintField::Update(PaintUpdate::Style(v)) => snapshot.style = *v,
+        ParsedPaintField::Update(PaintUpdate::Join(v)) => snapshot.join = *v,
+        ParsedPaintField::Update(PaintUpdate::Cap(v)) => snapshot.cap = *v,
+        ParsedPaintField::Update(PaintUpdate::Thickness(v)) => snapshot.thickness = *v,
+        ParsedPaintField::Update(PaintUpdate::BlendMode(v)) => snapshot.blend_mode = *v,
+        ParsedPaintField::Update(PaintUpdate::Feather(v)) => snapshot.feather = *v,
+        ParsedPaintField::Update(PaintUpdate::Color(v)) => snapshot.color = *v,
+        ParsedPaintField::Update(PaintUpdate::GradientTransform(v)) => {
+            snapshot.gradient_transform = *v;
+        }
+        ParsedPaintField::Gradient(g) => snapshot.gradient = g.clone(),
+    }
+    let frame_id = snapshot.context.render_frame_id();
+    let target_key = PaintCacheKey::from_fields(
+        snapshot.style,
+        snapshot.color,
+        snapshot.thickness,
+        snapshot.join,
+        snapshot.cap,
+        snapshot.feather,
+        snapshot.blend_mode,
+    );
+    let fresh = match crate::luau::with_lent_vm_result(ctx, || {
+        snapshot
+            .context
+            .with_factory_borrowed(|factory| Ok(factory.make_render_paint()))
+            .map_err(|e| HostError::raw(e.to_string()))
+    }) {
+        Ok(paint) => paint,
+        Err(err) => {
+            if let Some(grad) = snapshot.gradient.take() {
+                let _ = crate::luau::with_lent_vm_result(ctx, move || {
+                    drop(grad);
+                    Ok(())
+                });
+            }
+            if let ParsedPaintField::Gradient(Some(grad)) = parsed {
+                let _ = crate::luau::with_lent_vm_result(ctx, move || {
+                    drop(grad);
+                    Ok(())
+                });
+            }
+            return Err(err);
+        }
+    };
+    let gradient_for_apply = snapshot.gradient.clone();
+    let gradient_transform = snapshot.gradient_transform;
+    let fresh = match crate::luau::with_lent_vm_result(ctx, move || {
+        let mut fresh = fresh;
+        apply_paint_key_diff(&mut *fresh, PaintCacheKey::DEFAULT, target_key);
+        if let Some(grad) = gradient_for_apply.as_ref() {
+            fresh.shader(Some(&*grad.shader));
+        }
+        if gradient_transform != Mat2D::IDENTITY {
+            fresh.shader_transform(gradient_transform);
+        }
+        drop(gradient_for_apply);
+        Ok(fresh)
+    }) {
+        Ok(paint) => paint,
+        Err(err) => {
+            if let Some(grad) = snapshot.gradient.take() {
+                let _ = crate::luau::with_lent_vm_result(ctx, move || {
+                    drop(grad);
+                    Ok(())
+                });
+            }
+            if let ParsedPaintField::Gradient(Some(grad)) = parsed {
+                let _ = crate::luau::with_lent_vm_result(ctx, move || {
+                    drop(grad);
+                    Ok(())
+                });
+            }
+            return Err(err);
+        }
+    };
+    let (old_paint, prev_gradient) = {
+        let mut this = cell.try_borrow_mut().map_err(|_| paint_in_use_err())?;
+        let old_paint = std::mem::replace(
+            &mut this.render_paint,
+            Rc::new(SharedRenderPaint::new(fresh, frame_id)),
+        );
+        this.shared_cached = false;
+        this.factory_epoch = 0;
+        let prev_grad = match parsed {
+            ParsedPaintField::Update(update) => {
+                apply_cached_paint_update(&mut this, update);
+                None
+            }
+            ParsedPaintField::Gradient(grad) => {
+                let mut slot = this
+                    .gradient
+                    .try_borrow_mut()
+                    .map_err(|_| HostError::new("Gradient is in use"))?;
+                std::mem::replace(&mut *slot, grad)
+            }
+        };
+        (old_paint, prev_grad)
+    };
+    crate::luau::with_lent_vm_result(ctx, move || {
+        drop(prev_gradient);
+        drop(snapshot.gradient);
+        drop(old_paint);
+        Ok(())
+    })
+}
+
+#[inline(never)]
 fn update_paint_field(
     ctx: &mut HostCtx<'_>,
     cell: &Rc<RefCell<ScriptedPaint>>,
@@ -738,6 +1681,7 @@ fn update_paint_field(
         Rc::clone(&this.render_paint)
     };
     let mut paint = render_paint
+        .paint
         .try_borrow_mut()
         .map_err(|_| paint_in_use_err())?;
     {
@@ -768,16 +1712,39 @@ fn paint_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
             })
     })?;
     let field = field?;
-    match parse_paint_field_update(ctx, field, &value, true)? {
-        Some(ParsedPaintField::Update(update)) => update_paint_field(ctx, &cell, update)?,
-        Some(ParsedPaintField::Gradient(gradient)) => {
+    let Some(parsed) = parse_paint_field_update(ctx, field, &value, true)? else {
+        return Ok(0);
+    };
+    let _write_guard = enter_paint_write_guard(&cell)?;
+    let needs_cow_detach = {
+        let mut this = cell.try_borrow_mut().map_err(|_| paint_in_use_err())?;
+        if this.shared_cached {
+            if Rc::strong_count(&this.render_paint) > 1 {
+                true
+            } else {
+                // Evicted from cache and no other Lua handle shares it: claim
+                // exclusive ownership without allocating a new backend paint.
+                this.shared_cached = false;
+                this.factory_epoch = 0;
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if needs_cow_detach {
+        detach_shared_paint_and_apply(ctx, &cell, parsed)?;
+        return Ok(0);
+    }
+    match parsed {
+        ParsedPaintField::Update(update) => update_paint_field(ctx, &cell, update)?,
+        ParsedPaintField::Gradient(gradient) => {
             let (render_paint, gradient_slot) = {
                 let this = cell.try_borrow().map_err(|_| paint_in_use_err())?;
                 (Rc::clone(&this.render_paint), Rc::clone(&this.gradient))
             };
             apply_paint_gradient(ctx, &render_paint, &gradient_slot, gradient)?;
         }
-        None => {}
     }
     Ok(0)
 }
@@ -1071,7 +2038,7 @@ mod upstream_blend_mode_tests {
     }
 
     fn recorded(paint: &ScriptedPaint) -> std::cell::Ref<'_, RecordingPaint> {
-        std::cell::Ref::map(paint.render_paint.borrow(), |paint| {
+        std::cell::Ref::map(paint.render_paint.paint.borrow(), |paint| {
             paint
                 .as_any()
                 .downcast_ref::<RecordingPaint>()
@@ -1955,11 +2922,43 @@ mod host_ctx_regression_tests {
             .unwrap();
         assert!(!ok_with);
         assert!(!ok_copy);
+        // Invalid `Paint.with` definitions reject during parsing before allocating
+        // a backend `RenderPaint`, while `paint:copy` allocates first and drops
+        // inside the lent VM boundary.
+        {
+            let seen = seen.borrow();
+            assert_eq!(
+                seen.len(),
+                1,
+                "expected only failed paint:copy to drop a backend paint, got: {seen:?}"
+            );
+            assert_eq!(seen[0].as_deref(), Ok("drop-ok"));
+        }
+
+        // Also verify `Paint.with` drops any backend paint it *does* allocate
+        // (e.g. userdata OOM after `make_render_paint`) inside the lent VM boundary.
+        let trigger: crate::luau::Function = vm
+            .eval(
+                r#"
+                local def = { color = 0xff112233 }
+                return function()
+                    return pcall(Paint.with, def)
+                end
+                "#,
+            )
+            .unwrap();
+        let used = vm.lua().used_memory();
+        let prev_limit = vm.lua().set_memory_limit(used.saturating_add(16)).unwrap();
+        let outcome: crate::luau::Result<(bool, crate::luau::Value)> = trigger.call(());
+        let _ = vm.lua().set_memory_limit(prev_limit);
+        if let Ok((ok, _)) = outcome {
+            assert!(!ok, "Paint.with must fail at tight memory limit");
+        }
         let seen = seen.borrow();
         assert_eq!(
             seen.len(),
             2,
-            "expected 2 dropped failed paints, got: {seen:?}"
+            "expected failed Paint.with post-allocation drop inside lent VM, got: {seen:?}"
         );
         for entry in seen.iter() {
             assert_eq!(entry.as_deref(), Ok("drop-ok"));
@@ -2202,5 +3201,367 @@ mod host_ctx_regression_tests {
         }
         let after: i32 = vm.eval("return 21 + 21").unwrap();
         assert_eq!(after, 42);
+    }
+
+    #[test]
+    fn paint_cache_recycles_blend_mode_and_resets_additiveness() {
+        use super::ScriptedPaint;
+        use nux_render_api::*;
+        use std::any::Any;
+
+        struct TrackingPaint {
+            blend: BlendMode,
+            additiveness: f32,
+            color: ColorInt,
+        }
+        impl RenderPaint for TrackingPaint {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn style(&mut self, _: RenderPaintStyle) {}
+            fn color(&mut self, value: ColorInt) {
+                self.color = value;
+            }
+            fn thickness(&mut self, _: f32) {}
+            fn join(&mut self, _: StrokeJoin) {}
+            fn cap(&mut self, _: StrokeCap) {}
+            fn feather(&mut self, _: f32) {}
+            fn additiveness(&mut self, value: f32) {
+                self.additiveness = value;
+            }
+            fn blend_mode(&mut self, value: BlendMode) {
+                self.blend = value;
+            }
+            fn shader(&mut self, _: Option<&dyn RenderShader>) {}
+            fn shader_transform(&mut self, _: Mat2D) {}
+            fn invalidate_stroke(&mut self) {}
+        }
+
+        struct TrackingFactory {
+            inner: NullFactory,
+            created: Rc<std::cell::Cell<usize>>,
+        }
+        impl Factory for TrackingFactory {
+            fn make_render_buffer(
+                &mut self,
+                kind: RenderBufferType,
+                flags: RenderBufferFlags,
+                size: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(kind, flags, size)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                radius: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_radial_gradient(cx, cy, radius, colors, stops)
+            }
+            fn make_render_path(&mut self, path: RawPath, fill: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(path, fill)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.created.set(self.created.get() + 1);
+                Box::new(TrackingPaint {
+                    blend: BlendMode::SrcOver,
+                    additiveness: 0.0,
+                    color: 0xff00_0000,
+                })
+            }
+            fn decode_image(
+                &mut self,
+                data: &[u8],
+            ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(data)
+            }
+        }
+
+        let vm = ScriptVm::new();
+        let created = Rc::new(std::cell::Cell::new(0));
+        let mut factory = PersistentFactory::new(TrackingFactory {
+            inner: NullFactory::new(),
+            created: Rc::clone(&created),
+        });
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+
+        // Fill all 256 cache slots with Additive paints on frame 1.
+        vm.advance_render_frame();
+        vm.eval::<()>(
+            r#"
+            for i = 1, 256 do
+                local _ = Paint.with({ color = 0xff000000 + i, blendMode = "additive" })
+            end
+            "#,
+        )
+        .unwrap();
+        vm.lua().gc_collect().unwrap();
+        assert_eq!(created.get(), 256);
+
+        // Advance to frame 2 and request a SrcOver paint: must recycle an additive
+        // paint in place (no new make_render_paint) and reset additiveness to 0.0!
+        vm.advance_render_frame();
+        let recycled_ud: crate::luau::AnyUserData = vm
+            .eval(r#"return Paint.with({ color = 0xffabcdef, blendMode = "srcOver" })"#)
+            .unwrap();
+        assert_eq!(
+            created.get(),
+            256,
+            "expected cross-frame LRU recycle without allocating a 257th paint"
+        );
+        let scripted = recycled_ud.borrow::<ScriptedPaint>().unwrap();
+        let backend = scripted.render_paint.paint.borrow();
+        let tracked = backend
+            .as_any()
+            .downcast_ref::<TrackingPaint>()
+            .expect("TrackingPaint");
+        assert_eq!(tracked.color, 0xffab_cdef);
+        assert_eq!(tracked.blend, BlendMode::SrcOver);
+        assert_eq!(
+            tracked.additiveness, 0.0,
+            "recycling an additive paint into srcOver must reset additiveness to 0.0"
+        );
+    }
+
+    #[test]
+    fn paint_cache_clears_when_factory_context_changes() {
+        use nux_render_api::*;
+        use std::cell::Cell;
+
+        struct CountingFactory {
+            inner: NullFactory,
+            created: Rc<Cell<usize>>,
+        }
+        impl Factory for CountingFactory {
+            fn make_render_buffer(
+                &mut self,
+                kind: RenderBufferType,
+                flags: RenderBufferFlags,
+                size: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(kind, flags, size)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                radius: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_radial_gradient(cx, cy, radius, colors, stops)
+            }
+            fn make_render_path(&mut self, path: RawPath, fill: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(path, fill)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.created.set(self.created.get() + 1);
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                data: &[u8],
+            ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(data)
+            }
+        }
+
+        let vm = ScriptVm::new();
+        let created_a = Rc::new(Cell::new(0));
+        let created_b = Rc::new(Cell::new(0));
+        let mut factory_a = PersistentFactory::new(CountingFactory {
+            inner: NullFactory::new(),
+            created: Rc::clone(&created_a),
+        });
+        let mut factory_b = PersistentFactory::new(CountingFactory {
+            inner: NullFactory::new(),
+            created: Rc::clone(&created_b),
+        });
+        vm.install_render_factory(&mut factory_a).unwrap();
+        vm.install_rive_globals().unwrap();
+
+        vm.eval::<()>(
+            r#"
+            local a1 = Paint.with({ color = 0xff123456 })
+            local a2 = Paint.with({ color = 0xff123456 })
+            "#,
+        )
+        .unwrap();
+        assert_eq!(created_a.get(), 1);
+        assert_eq!(created_b.get(), 0);
+
+        // Re-routing the VM's bindings to factory B must invalidate factory A's cache.
+        crate::vm::lua_renderer_library::RendererBindings::for_lua(vm.lua())
+            .expect("bindings")
+            .route_to_import_factory(&mut factory_b);
+
+        vm.eval::<()>(
+            r#"
+            local b1 = Paint.with({ color = 0xff123456 })
+            local b2 = Paint.with({ color = 0xff123456 })
+            "#,
+        )
+        .unwrap();
+        assert_eq!(created_a.get(), 1);
+        assert_eq!(
+            created_b.get(),
+            1,
+            "switching factory domains must allocate from factory B, never serve factory A's cached paint"
+        );
+    }
+
+    #[test]
+    fn reentrant_cow_detach_write_is_rejected_without_desyncing_cached_paint() {
+        use nux_render_api::*;
+        use std::any::Any;
+
+        struct ReenteringCowPaint {
+            lua: crate::luau::Lua,
+            nested_outcomes: Rc<RefCell<Vec<bool>>>,
+        }
+        impl RenderPaint for ReenteringCowPaint {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn style(&mut self, _: RenderPaintStyle) {}
+            fn color(&mut self, _: ColorInt) {}
+            fn thickness(&mut self, value: f32) {
+                if (value - 9.0).abs() < f32::EPSILON
+                    && let Ok(hook) = self.lua.globals().get::<crate::luau::Function>("reenter_cow")
+                    && let Ok(ok_color) = hook.call::<bool>(())
+                {
+                    self.nested_outcomes.borrow_mut().push(ok_color);
+                }
+            }
+            fn join(&mut self, _: StrokeJoin) {}
+            fn cap(&mut self, _: StrokeCap) {}
+            fn feather(&mut self, _: f32) {}
+            fn blend_mode(&mut self, _: BlendMode) {}
+            fn shader(&mut self, _: Option<&dyn RenderShader>) {}
+            fn shader_transform(&mut self, _: Mat2D) {}
+            fn invalidate_stroke(&mut self) {}
+        }
+
+        struct ReenteringCowFactory {
+            inner: NullFactory,
+            lua: crate::luau::Lua,
+            nested_outcomes: Rc<RefCell<Vec<bool>>>,
+        }
+        impl Factory for ReenteringCowFactory {
+            fn make_render_buffer(
+                &mut self,
+                kind: RenderBufferType,
+                flags: RenderBufferFlags,
+                size: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(kind, flags, size)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                radius: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_radial_gradient(cx, cy, radius, colors, stops)
+            }
+            fn make_render_path(&mut self, path: RawPath, fill: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(path, fill)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                Box::new(ReenteringCowPaint {
+                    lua: self.lua.clone(),
+                    nested_outcomes: Rc::clone(&self.nested_outcomes),
+                })
+            }
+            fn decode_image(
+                &mut self,
+                data: &[u8],
+            ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(data)
+            }
+        }
+
+        let vm = ScriptVm::new();
+        let nested_outcomes = Rc::new(RefCell::new(Vec::new()));
+        let mut factory = PersistentFactory::new(ReenteringCowFactory {
+            inner: NullFactory::new(),
+            lua: vm.lua().clone(),
+            nested_outcomes: Rc::clone(&nested_outcomes),
+        });
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+
+        let (p1_color, p1_thick, p2_color, p2_thick): (u32, f32, u32, f32) = vm
+            .eval(
+                r#"
+                local p1 = Paint.with({ color = 0xff112233, thickness = 2 })
+                local p2 = Paint.with({ color = 0xff112233, thickness = 2 })
+                function reenter_cow()
+                    local ok = pcall(function() p1.color = 0xff00ff00 end)
+                    return ok
+                end
+                p1.thickness = 9
+                return p1.color, p1.thickness, p2.color, p2.thickness
+                "#,
+            )
+            .unwrap();
+        assert_eq!(nested_outcomes.borrow().as_slice(), &[false]);
+        assert_eq!(p1_color, 0xff11_2233);
+        assert_eq!(p1_thick, 9.0);
+        assert_eq!(p2_color, 0xff11_2233);
+        assert_eq!(p2_thick, 2.0);
     }
 }
