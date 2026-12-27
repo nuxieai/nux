@@ -7576,6 +7576,9 @@ impl Scene {
         // `dt == 0`, and driver settle) observes final layout dimensions and
         // animated inputs with zero duplicate `advance` calls or intermediate-size pops.
         if !self.scene3d.is_empty() && layout.taffy_ran {
+            if run_scene3d_advance {
+                self.scene3d.prepare_frame_dt(dt, &self.tree);
+            }
             let mut any_resized = false;
             for (sid, snode) in self.scene3d.alive_nodes() {
                 if self.tree.any_in_ancestry_has_flag(
