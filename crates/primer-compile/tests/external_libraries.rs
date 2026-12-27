@@ -2548,4 +2548,51 @@ component App
         op_needs.write.as_ref().expect("edit").text,
         "needs srv.read, cloud"
     );
+
+    // 5. Round 2 regressions: operator-prefixed domains (`in-app.read`) in indented
+    //    `needs` clauses AND types named `needs` in declaration headers (`: needs`).
+    let round2_lib = "\
+shape needs
+  ok: boolean
+
+source fetch_in_app(): needs
+  needs in-app.read
+";
+    let round2_main = "\
+use needs, fetch_in_app from \"acme/r2\"
+
+resource client flag: needs
+
+export operation check_in_app(): needs
+  needs in-app.read
+  let res = fetch_in_app()
+  needs(ok=flag.ok and res.ok)
+
+export operation pure_needs(): needs
+  needs(ok=true)
+
+event client started()
+
+component App
+  on started
+    done
+  action done
+    exit
+";
+    let round2_checked = check_with_options(
+        &[("main.pr", round2_main)],
+        CheckOptions {
+            external: ExternalPackages {
+                prefixes: &["acme"],
+                modules: &[("acme/r2", round2_lib)],
+                ..Default::default()
+            },
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&["in-app.read"]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("operator-prefixed domain and shape named `needs` must compile: {r:#?}"));
+    assert_eq!(round2_checked.required_capabilities, vec!["in-app.read"]);
 }

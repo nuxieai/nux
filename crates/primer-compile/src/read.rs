@@ -4040,6 +4040,8 @@ fn split_trailing_needs(text: &str, origin: Pos) -> (&str, Option<(&str, Pos)>) 
     let mut escaped = false;
     let mut depth: usize = 0;
     let mut ready = false;
+    let mut expect_type = false;
+    let mut in_type = false;
     let mut seen_tag_kw = false;
     let mut in_tag_name = false;
     let mut prev_space = false;
@@ -4079,10 +4081,16 @@ fn split_trailing_needs(text: &str, origin: Pos) -> (&str, Option<(&str, Pos)>) 
         match ch {
             '"' | '`' => {
                 in_quote = Some(ch);
+                if expect_type {
+                    in_type = true;
+                }
                 prev_space = false;
             }
             '(' | '[' | '<' => {
                 depth = depth.saturating_add(1);
+                if expect_type {
+                    in_type = true;
+                }
                 prev_space = false;
             }
             ')' | ']' | '>' => {
@@ -4092,8 +4100,10 @@ fn split_trailing_needs(text: &str, origin: Pos) -> (&str, Option<(&str, Pos)>) 
                 }
                 prev_space = false;
             }
-            ':' if depth == 0 && matches!(mode, NeedsSplitAfter::Colon) => {
-                ready = true;
+            ':' if depth == 0 && matches!(mode, NeedsSplitAfter::Colon | NeedsSplitAfter::CloseParen) => {
+                expect_type = true;
+                in_type = false;
+                ready = false;
                 prev_space = false;
             }
             '=' if depth == 0 && matches!(mode, NeedsSplitAfter::Colon) => {
@@ -4103,11 +4113,21 @@ fn split_trailing_needs(text: &str, origin: Pos) -> (&str, Option<(&str, Pos)>) 
             '\n' => {
                 line = line.saturating_add(1);
                 col = 1;
+                if expect_type && in_type && depth == 0 {
+                    expect_type = false;
+                    in_type = false;
+                    ready = true;
+                }
                 prev_space = true;
                 i = i.saturating_add(1);
                 continue;
             }
             ' ' | '\t' => {
+                if expect_type && in_type && depth == 0 {
+                    expect_type = false;
+                    in_type = false;
+                    ready = true;
+                }
                 if in_tag_name {
                     in_tag_name = false;
                     ready = true;
@@ -4115,6 +4135,9 @@ fn split_trailing_needs(text: &str, origin: Pos) -> (&str, Option<(&str, Pos)>) 
                 prev_space = true;
             }
             _ => {
+                if expect_type {
+                    in_type = true;
+                }
                 if matches!(mode, NeedsSplitAfter::TagName) && !ready {
                     let rest = text.get(byte_idx..).unwrap_or("");
                     if (!seen_tag_kw && (prev_space || i == 0)) && rest.starts_with(words::TAG) {
@@ -4243,11 +4266,15 @@ fn is_indented_needs_line(line: &Line) -> bool {
     if !first.is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
         return false;
     }
-    let word_end = after
-        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+    let token_end = after
+        .find([' ', '\t', ','])
         .unwrap_or(after.len());
-    let word = after.get(..word_end).unwrap_or("");
-    !matches!(word, words::AND | words::OR | words::IN)
+    let token = after.get(..token_end).unwrap_or("");
+    let ends_with_comma = after.as_bytes().get(token_end) == Some(&b',');
+    if !ends_with_comma && matches!(token, words::AND | words::OR | words::IN) {
+        return false;
+    }
+    true
 }
 
 fn read_indented_needs(line: &Line) -> Read<NeedsClause> {
