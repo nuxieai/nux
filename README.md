@@ -241,7 +241,7 @@ Every command accepts `--json`, making it straightforward to drive `nux` from co
 | `nux check <dir>` | Compiles all `.pr` files, validates assets/WGSL/GLB, and runs all `.test.pr` tests |
 | `nux test <dir>` | Runs `.test.pr` stories and `take` blocks headlessly (`--filter <pattern>` supported) |
 | `nux build <dir> <out>` | Compiles to format-38 `plan.bin` + content-addressed assets (`--archive`, `--web-dom`, `--sign-key`) |
-| `nux fix <paths...>` | Applies machine-applicable compiler fixes across `.pr` files (`--write` / `--diff`) |
+| `nux fix <folder>` | Applies machine-applicable compiler fixes across an `[app]` folder (`--write` / `--diff`) |
 | `nux migrate <id> <paths...>` | Runs versioned Primer codemods (`capabilities-v1`, etc.) across `.pr` files and Markdown (`--write`, `--verify`, `--markdown`) |
 | `nux keygen <out.pem>` | Generates a fresh Ed25519 signing keypair and prints its `nuxpub1:...` public key |
 | `nux sign <bundle>` | Signs or co-signs (`--append`) a `.nux` directory or archive |
