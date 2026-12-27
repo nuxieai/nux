@@ -113,6 +113,31 @@ pub trait DeferredCanvasHost {
     /// Marks an interleaved ORE synchronization boundary so subsequent canvas
     /// or screen draws sample ORE outputs written before this call.
     fn flush_interleaved_ore(&mut self) {}
+
+    /// Returns the current ORE command stream byte offset when the host supports
+    /// hoisting independent ORE producer passes ahead of an open offscreen canvas.
+    fn begin_independent_ore(&self) -> Option<u32> {
+        None
+    }
+
+    /// Synchronizes an independent ORE producer pass (`<shader>` without
+    /// `layer_canvas`, `<scene3d>`, `<model3d>`) whose ORE commands started at
+    /// `ore_begin` (from [`Self::begin_independent_ore`]) and write solely to
+    /// `output_canvas` without reading the currently open offscreen canvas.
+    ///
+    /// Hosts that support hoisting place the independent ORE slice immediately
+    /// before the open offscreen canvas segment (merging adjacent independent
+    /// slices into one pre-canvas batch) instead of splitting the open canvas
+    /// with a `preserve_contents` round-trip. Falls back to
+    /// [`Self::flush_interleaved_ore`] if hoisting is unsupported or a
+    /// write-after-read hazard is detected.
+    fn hoist_independent_ore(
+        &mut self,
+        _output_canvas: &RenderCanvasHandle,
+        _ore_begin: Option<u32>,
+    ) {
+        self.flush_interleaved_ore();
+    }
 }
 
 #[cfg(test)]
