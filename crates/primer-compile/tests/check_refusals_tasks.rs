@@ -654,3 +654,218 @@ test \"bad provide\"
         "expected capability.invalid_annotation: {err:#?}"
     );
 }
+
+#[test]
+fn codex_round1_regressions_for_capabilities_hearings_timers_and_standalone() {
+    use primer_compile::{CatalogSpec, CheckOptions, check_with_options};
+
+    let header = Header { app: "app", experience: "r1", version: 1 };
+
+    // 1. P1-2: `on invited  needs ui  within 1h  else expired` targeting a state-only action
+    //    is refused unless the action itself needs client (`needs ui`).
+    let hearing_non_client = "\
+event server invited()
+
+component App
+  state seen = false  persist
+  state lapsed = false  persist
+
+  on invited  needs ui  within 1h  else expired
+    note
+
+  action note
+    seen = true
+
+  action expired
+    lapsed = true
+";
+    refused(hearing_non_client, "event.away", "1h");
+    let hearing_with_action_ui = hearing_non_client.replace("action note", "action note  needs ui");
+    let checked_h = check(&[("main.pr", &hearing_with_action_ui)], "main").expect("action with needs ui passes");
+    let plan_h = emit(&checked_h, &header).expect("emits cleanly");
+    assert!(plan_h.tables().actions[0].needs_client());
+    assert_eq!(plan_h.tables().entries[0].within, Some(3_600_000));
+
+    // 2. P1-4: `needs device` timer combined with `within` is refused during checking
+    //    (never producing an unloadable plan with both `phone` and `within`).
+    let device_within = "\
+routes nav
+  offer \"/\"
+
+event client started()
+
+component App
+  state armed = false  persist
+  on started
+    arm
+  task t  when armed  needs device
+    after(1h, show)  within 6h
+  action arm
+    armed = true
+  action show
+    nav = push(nav, path(\"offer\"))
+  view
+    for e in stack(nav) key=e.id
+      Offer
+
+component Offer
+  view
+    text \"Offer\"
+";
+    refused(device_within, "task.device_timer", "6h");
+
+    // 3. P2-6: `not (app.open and ready)` is NOT away-only (De Morgan), while
+    //    `not (app.open or ready)` IS away-only.
+    let de_morgan_ok = "\
+use app from \"nux/app\"
+
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  state ready = false  persist
+  on started
+    open
+  task w  when not (app.open and ready)  needs ui
+    change(open)
+  task legacy_ok  when here and not (here and ready)
+    change(open)
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+    clean(&[("main.pr", de_morgan_ok)]);
+    let de_morgan_away = "\
+use app from \"nux/app\"
+
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  state ready = false  persist
+  on started
+    open
+  task bad  when not (app.open or ready)
+    change(open)
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+    refused(de_morgan_away, "task.here", "not (app.open or ready)");
+
+    // 4. P2-7: Action inference collects resource & derived resource capabilities
+    //    (both domain caps like `flags.read` and core caps like `cloud` on `last_seen`).
+    let res_caps_missing = "\
+resource enabled: boolean  needs device, flags.read
+
+event client started()
+
+component App
+  state flag = false
+  derive flag_copy = enabled
+  on started
+    check_flag
+  action check_flag  needs device
+    flag = flag_copy
+";
+    let res_err = refusals_of(&[("main.pr", res_caps_missing)]);
+    assert_eq!(res_err.iter().map(|r| r.id).collect::<Vec<_>>(), vec!["action.needs"]);
+    assert!(res_err[0].message.contains("`flags.read`"), "{}", res_err[0].message);
+    clean(&[(
+        "main.pr",
+        &res_caps_missing.replace("action check_flag  needs device", "action check_flag  needs device, flags.read"),
+    )]);
+
+    let cloud_res_missing = "\
+use last_seen from \"nuxie/person\"
+
+event client started()
+
+component App
+  state saw_last = false
+  on started
+    peek
+  action peek  needs ui
+    saw_last = last_seen != none
+";
+    let cloud_res_err = refusals_of(&[("main.pr", cloud_res_missing)]);
+    assert_eq!(cloud_res_err.iter().map(|r| r.id).collect::<Vec<_>>(), vec!["action.needs"]);
+    assert!(cloud_res_err[0].message.contains("`cloud`"), "{}", cloud_res_err[0].message);
+    clean(&[(
+        "main.pr",
+        &cloud_res_missing.replace("needs ui", "needs ui, cloud"),
+    )]);
+
+    // 5. P2-8: Parameterized send/extern capability patterns resolve concrete string literals
+    //    for `action.needs` checking.
+    let param_send = "\
+shape Ack
+  ok: boolean
+
+send log(name: string)  needs audit.<name>
+send save(kind: string): Ack  needs store.<kind>
+
+event client started()
+
+component App
+  mutation saved: Ack
+  on started
+    arm
+  action arm  needs ui
+    log(name=\"foo\")
+    send saved = save(kind=\"bar\")
+";
+    let param_err = refusals_of(&[("main.pr", param_send)]);
+    assert_eq!(param_err.iter().map(|r| r.id).collect::<Vec<_>>(), vec!["action.needs"]);
+    assert!(param_err[0].message.contains("`audit.foo`"), "{}", param_err[0].message);
+    assert!(param_err[0].message.contains("`store.bar`"), "{}", param_err[0].message);
+    clean(&[(
+        "main.pr",
+        &param_send.replace("action arm  needs ui", "action arm  needs ui, audit.foo, store.bar"),
+    )]);
+
+    // 6. P2-9: Action declaring `needs cloud` sets `needs_server` and is refused in standalone tasks.
+    let standalone_cloud_action = "\
+event client started()
+
+component App
+  state armed = false  persist
+  state done = false  persist
+  on started
+    arm
+  task run_cloud  when armed
+    change(go)
+  action arm
+    armed = true
+  action go  needs cloud
+    done = true
+";
+    let nuxie_checked = check(&[("main.pr", standalone_cloud_action)], "main").expect("valid in Nuxie mode");
+    assert!(nuxie_checked.needs_server, "action declaring `needs cloud` must set needs_server");
+    let standalone_err = check_with_options(
+        &[("main.pr", standalone_cloud_action)],
+        CheckOptions { catalog: CatalogSpec::STANDALONE, ..CheckOptions::default() },
+        "main",
+    )
+    .expect_err("standalone must refuse task running `needs cloud` action");
+    assert_eq!(
+        standalone_err.refusals.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec!["standalone.server_only_task"]
+    );
+}

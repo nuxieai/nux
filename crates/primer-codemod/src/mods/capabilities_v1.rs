@@ -3,18 +3,18 @@
 //!    `client` extern keywords on library `resource`, `source`, `send`, and
 //!    `tag` declarations to first-class brace-free `needs` clauses.
 //! 2. Migrates legacy `here` / `not here` presence checks to `needs ui` on
-//!    tasks (`when here`, `when <cond> and here`, `when here and <cond>`) and
-//!    `app.open` (+ `use app from "nux/app"`) for remaining expressions such as
-//!    `not here` or `since(here)`.
+//!    tasks (`when here`, `when <cond> and here`, `when here and <cond>`) when
+//!    the schedule does not already declare `within`, and `app.open` (using any
+//!    existing alias or importing `app` from `"nux/app"`) for remaining
+//!    expressions such as `not here`, `since(here)`, or parenthesized groups.
 //! 3. Emits `ManualReview` items for unmarked timed tasks targeting a local UI
-//!    action that must choose between `needs ui` (foreground timer) and
-//!    `within <dur>` (wall-clock timer with owed delivery).
+//!    action and for `here` sites where the target `app` identifier is shadowed.
 
 use std::collections::BTreeSet;
 
 use primer_compile::syntax::{
     Attribute, Comment, Component, Declaration, Expr, ExprKind, Member, Node, OperationStep,
-    Operator, Pos, Runs, Side, Span, Step, Task, TemplatePart,
+    Operator, Pattern, Pos, Runs, Side, Span, Step, Task, TemplatePart,
 };
 
 use crate::ast_edit::{add_use_import, delete_lines, is_locally_bound, line_text};
@@ -164,44 +164,60 @@ impl Codemod for CapabilitiesV1 {
             }
         }
 
-        // Rewrite all remaining `here` references (e.g. `not here`, `since(here)`)
-        // to `app.open` and import `app` from `"nux/app"`.
-        let mut remaining_here = Vec::new();
+        // Resolve the local identifier for `nux/app`'s `app` resource: reuse
+        // any existing import (including `use app as presence from "nux/app"`),
+        // otherwise default to `app` unless already bound at top level.
+        let existing_app_alias: Option<&str> = ctx.parsed.file.uses.iter().find_map(|u| {
+            if u.from.text != "nux/app" {
+                return None;
+            }
+            u.names
+                .iter()
+                .find(|n| n.name.text == "app")
+                .map(|n| n.local().text.as_str())
+        });
+        let target_ident = existing_app_alias.unwrap_or("app");
+        let top_level_collision =
+            existing_app_alias.is_none() && is_locally_bound(ctx.parsed, target_ident);
+
+        // Rewrite all remaining `here` references (e.g. `not here`, `since(here)`,
+        // parenthesized groups, or `within` tasks) to `<target_ident>.open`,
+        // tracking lexical shadowing per component/action/function/block.
+        let mut remaining_here: Vec<(Span, bool)> = Vec::new();
         for decl in &ctx.parsed.file.declarations {
-            collect_here_in_declaration(decl, &handled_here_spans, &mut remaining_here);
+            let mut scope = ShadowScope::new(target_ident, top_level_collision);
+            collect_here_in_declaration(decl, &handled_here_spans, &mut scope, &mut remaining_here);
         }
         if !remaining_here.is_empty() {
-            let app_imported_from_nux_app = ctx.parsed.file.uses.iter().any(|u| {
-                u.from.text == "nux/app"
-                    && u.names
-                        .iter()
-                        .any(|n| n.name.text == "app" && n.local().text == "app")
-            });
-            if !app_imported_from_nux_app && is_locally_bound(ctx.parsed, "app") {
-                for span in remaining_here {
+            let mut rewrote_any = false;
+            let replacement = format!("{target_ident}.open");
+            for (span, shadowed) in remaining_here {
+                if shadowed {
                     reviews.push(ManualReview {
                         file: ctx.path.to_owned(),
                         at: span,
                         code: "capabilities-v1.app_name_collision",
-                        message: "cannot rewrite `here` to `app.open` because `app` is already bound in this file".to_owned(),
+                        message: format!(
+                            "cannot rewrite `here` to `{replacement}` because `{target_ident}` is shadowed in this scope"
+                        ),
                         suggestion: Some(
-                            "Import `app as app_state from \"nux/app\"` and replace `here` with `app_state.open`."
+                            "Import `app as app_state from \"nux/app\"` (or rename the shadowing binding) and replace `here` with `app_state.open`."
                                 .to_owned(),
                         ),
                     });
-                }
-            } else {
-                for span in remaining_here {
+                } else {
                     edits.push(
-                        FileEdit::new(span, "app.open")
+                        FileEdit::new(span, replacement.clone())
                             .with_label("capabilities-v1.here-to-app-open"),
                     );
+                    rewrote_any = true;
                 }
-                if !app_imported_from_nux_app
-                    && let Some(use_edit) = add_use_import(ctx.parsed, ctx.source, "nux/app", "app")
-                {
-                    edits.push(use_edit.with_label("capabilities-v1.import-app"));
-                }
+            }
+            if rewrote_any
+                && existing_app_alias.is_none()
+                && let Some(use_edit) = add_use_import(ctx.parsed, ctx.source, "nux/app", "app")
+            {
+                edits.push(use_edit.with_label("capabilities-v1.import-app"));
             }
         }
 
@@ -215,6 +231,36 @@ impl Codemod for CapabilitiesV1 {
     }
 }
 
+struct ShadowScope<'a> {
+    target: &'a str,
+    depth: usize,
+}
+
+impl<'a> ShadowScope<'a> {
+    fn new(target: &'a str, initially_shadowed: bool) -> Self {
+        Self { target, depth: usize::from(initially_shadowed) }
+    }
+
+    fn is_shadowed(&self) -> bool {
+        self.depth > 0
+    }
+
+    fn enter_name(&mut self, name: &str) -> bool {
+        if name == self.target {
+            self.depth = self.depth.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn exit_name(&mut self, entered: bool) {
+        if entered {
+            self.depth = self.depth.saturating_sub(1);
+        }
+    }
+}
+
 fn span_key(span: Span) -> (u32, u32, u32, u32) {
     (span.start.line, span.start.column, span.end.line, span.end.column)
 }
@@ -223,46 +269,160 @@ fn is_bare_here(expr: &Expr) -> bool {
     matches!(&expr.kind, ExprKind::Name(name) if name == "here")
 }
 
-/// Returns true if `expr` is `here` or a conjunction consisting solely of `here`.
-fn is_only_here(expr: &Expr) -> bool {
-    match &expr.kind {
-        ExprKind::Name(name) => name == "here",
-        ExprKind::Binary { operator: Operator::And, left, right } => {
-            is_only_here(left) && is_only_here(right)
+/// Converts a 1-based `(line, column)` [`Pos`] to a UTF-8 byte offset in `source`.
+fn pos_to_byte(source: &str, pos: Pos) -> Option<usize> {
+    if pos.line == 0 || pos.column == 0 {
+        return None;
+    }
+    let mut cur_line: u32 = 1;
+    let mut cur_col: u32 = 1;
+    for (byte_idx, ch) in source.char_indices() {
+        if cur_line == pos.line && cur_col == pos.column {
+            return Some(byte_idx);
         }
-        _ => false,
+        if ch == '\n' {
+            cur_line = cur_line.saturating_add(1);
+            cur_col = 1;
+        } else {
+            cur_col = cur_col.saturating_add(1);
+        }
+    }
+    if cur_line == pos.line && cur_col == pos.column {
+        Some(source.len())
+    } else {
+        None
     }
 }
 
-/// Marks every `Name("here")` span inside `expr` as handled.
-fn mark_all_here(expr: &Expr, handled: &mut BTreeSet<(u32, u32, u32, u32)>) {
-    match &expr.kind {
-        ExprKind::Name(name) if name == "here" => {
-            handled.insert(span_key(expr.span));
+/// Converts a UTF-8 byte offset in `source` back to a 1-based [`Pos`].
+fn byte_to_pos(source: &str, target_byte: usize) -> Option<Pos> {
+    let prefix = source.get(..target_byte)?;
+    let mut line: u32 = 1;
+    let mut col: u32 = 1;
+    for ch in prefix.chars() {
+        if ch == '\n' {
+            line = line.saturating_add(1);
+            col = 1;
+        } else {
+            col = col.saturating_add(1);
         }
-        ExprKind::Binary { left, right, .. } => {
-            mark_all_here(left, handled);
-            mark_all_here(right, handled);
-        }
-        _ => {}
     }
+    Some(Pos::new(line, col))
+}
+
+/// Returns whether `expr_span` in `source` is immediately enclosed by grouping
+/// parentheses `(...)`.
+fn is_wrapped_in_parens(source: &str, span: Span) -> bool {
+    let Some(start) = pos_to_byte(source, span.start) else {
+        return false;
+    };
+    let Some(end) = pos_to_byte(source, span.end) else {
+        return false;
+    };
+    let before = source.get(..start).unwrap_or("").trim_end_matches([' ', '\t']);
+    let after = source.get(end..).unwrap_or("").trim_start_matches([' ', '\t']);
+    before.ends_with('(') && after.starts_with(')')
+}
+
+/// Computes a balanced, parenthesis-free deletion span for removing `and here`
+/// (`delete_right = true`) or `here and ` (`delete_right = false`) from a
+/// conjunctive expression `left and right`.
+///
+/// Because `primer-compile` does not retain grouping parentheses as separate
+/// AST nodes, `left.span` and `right.span` exclude surrounding `(` / `)`. This
+/// helper inspects the actual source text between `left.span.end` and
+/// `right.span.start`, locates the `and` operator outside any parens belonging
+/// to `left` or `right`, and fails closed (`None`) if the candidate deletion
+/// would touch any parenthesis (in which case the caller falls back to
+/// rewriting `here` to `app.open`).
+fn conjunctive_delete_span(
+    source: &str,
+    left: &Expr,
+    right: &Expr,
+    delete_right: bool,
+) -> Option<Span> {
+    let left_start = pos_to_byte(source, left.span.start)?;
+    let left_end = pos_to_byte(source, left.span.end)?;
+    let right_start = pos_to_byte(source, right.span.start)?;
+    let right_end = pos_to_byte(source, right.span.end)?;
+    if left_end > right_start {
+        return None;
+    }
+    // If the `here` operand itself is wrapped in parens (e.g. `(here) and a`),
+    // fall back to `app.open` rather than trying to peel outer parens.
+    let here_span = if delete_right { right.span } else { left.span };
+    if is_wrapped_in_parens(source, here_span) {
+        return None;
+    }
+
+    let between = source.get(left_end..right_start)?;
+    // Find the standalone `and` keyword between `left` and `right`.
+    let mut and_rel_start: Option<usize> = None;
+    for (idx, _) in between.match_indices("and") {
+        let before_ok = idx == 0
+            || between
+                .get(..idx)
+                .and_then(|s| s.chars().next_back())
+                .is_some_and(|c| !c.is_alphanumeric() && c != '_');
+        let after_idx = idx.saturating_add(3);
+        let after_ok = after_idx == between.len()
+            || between
+                .get(after_idx..)
+                .and_then(|s| s.chars().next())
+                .is_some_and(|c| !c.is_alphanumeric() && c != '_');
+        if before_ok && after_ok {
+            and_rel_start = Some(idx);
+            break;
+        }
+    }
+    let and_rel_start = and_rel_start?;
+    let and_rel_end = and_rel_start.saturating_add(3);
+
+    let (del_start, del_end) = if delete_right {
+        // Skip any closing `)` belonging to `left`: start deleting at the
+        // whitespace immediately preceding `and`.
+        let pre_and = between.get(..and_rel_start)?;
+        let ws_offset = pre_and.trim_end_matches([' ', '\t']).len();
+        (left_end.saturating_add(ws_offset), right_end)
+    } else {
+        // Keep any opening `(` belonging to `right`: stop deleting right after
+        // the whitespace immediately following `and`.
+        let post_and = between.get(and_rel_end..)?;
+        let ws_len = post_and.len().saturating_sub(post_and.trim_start_matches([' ', '\t']).len());
+        (left_start, left_end.saturating_add(and_rel_end).saturating_add(ws_len))
+    };
+
+    let deleted = source.get(del_start..del_end)?;
+    // Fail-closed invariant: never delete across any parenthesis or newline.
+    if deleted.contains('(') || deleted.contains(')') || deleted.contains('\n') {
+        return None;
+    }
+    Some(Span::new(
+        byte_to_pos(source, del_start)?,
+        byte_to_pos(source, del_end)?,
+    ))
 }
 
 /// Collects `(delete_span, here_span)` pairs for every top-level conjunctive
-/// `and here` / `here and` term inside `expr`.
-fn collect_conjunctive_here(expr: &Expr, out: &mut Vec<(Span, Span)>) {
+/// `and here` / `here and` term inside `expr` that can be safely removed
+/// without disturbing grouping parentheses.
+fn collect_conjunctive_here(source: &str, expr: &Expr, out: &mut Vec<(Span, Span)>) {
     let ExprKind::Binary { operator: Operator::And, left, right } = &expr.kind else {
         return;
     };
-    if is_bare_here(right) && !is_only_here(left) {
-        out.push((Span::new(left.span.end, right.span.end), right.span));
-        collect_conjunctive_here(left, out);
-    } else if is_bare_here(left) && !is_only_here(right) {
-        out.push((Span::new(left.span.start, right.span.start), left.span));
-        collect_conjunctive_here(right, out);
+    if is_bare_here(right) && !is_bare_here(left) {
+        if let Some(del_span) = conjunctive_delete_span(source, left, right, true) {
+            out.push((del_span, right.span));
+        }
+        collect_conjunctive_here(source, left, out);
+    } else if is_bare_here(left) && !is_bare_here(right) {
+        if let Some(del_span) = conjunctive_delete_span(source, left, right, false) {
+            out.push((del_span, left.span));
+        }
+        collect_conjunctive_here(source, right, out);
     } else {
-        collect_conjunctive_here(left, out);
-        collect_conjunctive_here(right, out);
+        collect_conjunctive_here(source, left, out);
+        collect_conjunctive_here(source, right, out);
     }
 }
 
@@ -383,8 +543,9 @@ fn migrate_component_tasks(
 }
 
 /// Rewrites `when here` / `when <cond> and here` / `when here and <cond>` on
-/// `task` into `needs ui`. Returns `true` if `needs ui` was added (or already
-/// present and satisfied).
+/// `task` into `needs ui` when the task's schedule does not already use
+/// `within <dur>` (which conflicts with `needs ui`). Returns `true` if
+/// `needs ui` was added (or already satisfied).
 fn migrate_single_task(
     ctx: &FileContext<'_>,
     task: &Task,
@@ -394,15 +555,20 @@ fn migrate_single_task(
     let Some(when_expr) = &task.when else {
         return false;
     };
+    // Keep schedules that already declare `within <dur>` valid: do not convert
+    // `here` into `needs ui` (let the general pass rewrite `here` to `app.open`).
+    if task.schedule.as_ref().is_some_and(|s| s.within.is_some()) {
+        return false;
+    }
     let has_needs_ui = task.needs.items.iter().any(|item| item.pattern == "ui");
 
-    if is_only_here(when_expr) {
+    if is_bare_here(when_expr) && !is_wrapped_in_parens(ctx.source, when_expr.span) {
         let Some((ws_start, kw_start)) =
             find_keyword_before(ctx.source, when_expr.span.start, "when")
         else {
             return false;
         };
-        mark_all_here(when_expr, handled_here_spans);
+        handled_here_spans.insert(span_key(when_expr.span));
         if has_needs_ui {
             edits.push(
                 FileEdit::new(Span::new(ws_start, when_expr.span.end), "")
@@ -444,7 +610,7 @@ fn migrate_single_task(
     }
 
     let mut deletions = Vec::new();
-    collect_conjunctive_here(when_expr, &mut deletions);
+    collect_conjunctive_here(ctx.source, when_expr, &mut deletions);
     if deletions.is_empty() {
         return false;
     }
@@ -506,35 +672,67 @@ fn migrate_single_task(
     true
 }
 
+fn component_declares_name(comp: &Component, target: &str) -> bool {
+    comp.members.iter().any(|member| match member {
+        Member::Props { fields, .. } => fields.iter().any(|f| f.name.text == target),
+        Member::State(s) => s.name.text == target,
+        Member::Derive(d) => d.name.text == target,
+        Member::Action(a) => a.name.text == target,
+        Member::Mutation(m) => m.name.text == target,
+        Member::Asked(a) => a.name.text == target,
+        Member::Resource(r) => r.name.text == target,
+        Member::Send(s) => s.name.text == target,
+        _ => false,
+    })
+}
+
 fn collect_here_in_declaration(
     decl: &Declaration,
     handled: &BTreeSet<(u32, u32, u32, u32)>,
-    out: &mut Vec<Span>,
+    scope: &mut ShadowScope<'_>,
+    out: &mut Vec<(Span, bool)>,
 ) {
     match decl {
         Declaration::Component(comp) => {
+            let entered_comp = if component_declares_name(comp, scope.target) {
+                scope.enter_name(scope.target)
+            } else {
+                false
+            };
             for member in &comp.members {
                 match member {
                     Member::State(s) => {
-                        collect_here_in_expr(&s.value, handled, out);
+                        collect_here_in_expr(&s.value, handled, scope, out);
                     }
-                    Member::Derive(d) => collect_here_in_expr(&d.value, handled, out),
-                    Member::Action(a) => collect_here_in_steps(&a.steps, handled, out),
-                    Member::View { nodes, .. } => collect_here_in_nodes(nodes, handled, out),
+                    Member::Derive(d) => collect_here_in_expr(&d.value, handled, scope, out),
+                    Member::Action(a) => {
+                        let entered_params: Vec<bool> = a
+                            .receives
+                            .iter()
+                            .map(|p| scope.enter_name(&p.name.text))
+                            .collect();
+                        collect_here_in_steps(&a.steps, handled, scope, out);
+                        for entered in entered_params.into_iter().rev() {
+                            scope.exit_name(entered);
+                        }
+                    }
+                    Member::View { nodes, .. } => {
+                        collect_here_in_nodes(nodes, handled, scope, out);
+                    }
                     Member::Task(t) => {
                         if let Some(when) = &t.when {
-                            collect_here_in_expr(when, handled, out);
+                            collect_here_in_expr(when, handled, scope, out);
                         }
                         if let Some(key) = &t.key {
-                            collect_here_in_expr(key, handled, out);
+                            collect_here_in_expr(key, handled, scope, out);
                         }
                     }
-                    Member::Asked(asked) => collect_here_in_expr(&asked.call, handled, out),
+                    Member::Asked(asked) => collect_here_in_expr(&asked.call, handled, scope, out),
                     Member::Animator(anim) => {
                         for layer in &anim.layers {
-                            collect_here_in_attributes(&layer.attributes, handled, out);
+                            collect_here_in_attributes(&layer.attributes, handled, scope, out);
                             for line in &layer.lines {
-                                collect_here_in_attributes(&line.attributes, handled, out);
+                                collect_here_in_attributes(&line.attributes, handled, scope, out);
                             }
                         }
                     }
@@ -549,29 +747,58 @@ fn collect_here_in_declaration(
                     | Member::Mutation(_) => {}
                 }
             }
+            scope.exit_name(entered_comp);
         }
-        Declaration::Derive(d) => collect_here_in_expr(&d.value, handled, out),
-        Declaration::Function(f) => collect_here_in_expr(&f.body, handled, out),
-        Declaration::Operation(op) => collect_here_in_op_steps(&op.steps, handled, out),
+        Declaration::Derive(d) => collect_here_in_expr(&d.value, handled, scope, out),
+        Declaration::Function(f) => {
+            let entered_params: Vec<bool> = f
+                .parameters
+                .iter()
+                .map(|p| scope.enter_name(&p.name.text))
+                .collect();
+            collect_here_in_expr(&f.body, handled, scope, out);
+            for entered in entered_params.into_iter().rev() {
+                scope.exit_name(entered);
+            }
+        }
+        Declaration::Operation(op) => {
+            let entered_params: Vec<bool> = op
+                .parameters
+                .iter()
+                .map(|p| scope.enter_name(&p.name.text))
+                .collect();
+            collect_here_in_op_steps(&op.steps, handled, scope, out);
+            for entered in entered_params.into_iter().rev() {
+                scope.exit_name(entered);
+            }
+        }
         Declaration::Send(s) => {
             if let Some(body) = &s.body {
-                collect_here_in_steps(&body.steps, handled, out);
+                let entered_params: Vec<bool> = s
+                    .parameters
+                    .iter()
+                    .map(|p| scope.enter_name(&p.name.text))
+                    .collect();
+                collect_here_in_steps(&body.steps, handled, scope, out);
+                for entered in entered_params.into_iter().rev() {
+                    scope.exit_name(entered);
+                }
             }
         }
         Declaration::Style(s) => {
-            collect_here_in_attributes(&s.attributes, handled, out);
+            collect_here_in_attributes(&s.attributes, handled, scope, out);
             for part in &s.parts {
-                collect_here_in_attributes(&part.attributes, handled, out);
+                collect_here_in_attributes(&part.attributes, handled, scope, out);
             }
         }
         Declaration::Keyframes(kf) => {
-            collect_here_in_attributes(&kf.attributes, handled, out);
+            collect_here_in_attributes(&kf.attributes, handled, scope, out);
             for frame in &kf.frames {
-                collect_here_in_attributes(&frame.attributes, handled, out);
+                collect_here_in_attributes(&frame.attributes, handled, scope, out);
             }
             for heading in &kf.headings {
                 for frame in &heading.frames {
-                    collect_here_in_attributes(&frame.attributes, handled, out);
+                    collect_here_in_attributes(&frame.attributes, handled, scope, out);
                 }
             }
         }
@@ -588,48 +815,59 @@ fn collect_here_in_declaration(
 fn collect_here_in_attributes(
     attrs: &[Attribute],
     handled: &BTreeSet<(u32, u32, u32, u32)>,
-    out: &mut Vec<Span>,
+    scope: &mut ShadowScope<'_>,
+    out: &mut Vec<(Span, bool)>,
 ) {
     for attr in attrs {
-        collect_here_in_expr(&attr.value, handled, out);
+        collect_here_in_expr(&attr.value, handled, scope, out);
     }
 }
 
 fn collect_here_in_nodes(
     nodes: &[Node],
     handled: &BTreeSet<(u32, u32, u32, u32)>,
-    out: &mut Vec<Span>,
+    scope: &mut ShadowScope<'_>,
+    out: &mut Vec<(Span, bool)>,
 ) {
     for node in nodes {
         match node {
             Node::Element(el) => {
                 if let Some(args) = &el.arguments {
                     for arg in args {
-                        collect_here_in_expr(&arg.value, handled, out);
+                        collect_here_in_expr(&arg.value, handled, scope, out);
                     }
                 }
                 if let Some(content) = &el.content {
-                    collect_here_in_expr(content, handled, out);
+                    collect_here_in_expr(content, handled, scope, out);
                 }
-                collect_here_in_attributes(&el.attributes, handled, out);
-                collect_here_in_nodes(&el.children, handled, out);
+                collect_here_in_attributes(&el.attributes, handled, scope, out);
+                collect_here_in_nodes(&el.children, handled, scope, out);
             }
             Node::If { condition, then, otherwise, .. } => {
-                collect_here_in_expr(condition, handled, out);
-                collect_here_in_nodes(then, handled, out);
+                collect_here_in_expr(condition, handled, scope, out);
+                collect_here_in_nodes(then, handled, scope, out);
                 if let Some(otherwise) = otherwise {
-                    collect_here_in_nodes(&otherwise.nodes, handled, out);
+                    collect_here_in_nodes(&otherwise.nodes, handled, scope, out);
                 }
             }
-            Node::For { list, attributes, body, .. } => {
-                collect_here_in_expr(list, handled, out);
-                collect_here_in_attributes(attributes, handled, out);
-                collect_here_in_nodes(body, handled, out);
+            Node::For { item, index, list, attributes, body, .. } => {
+                collect_here_in_expr(list, handled, scope, out);
+                let e1 = scope.enter_name(&item.text);
+                let e2 = index.as_ref().is_some_and(|i| scope.enter_name(&i.text));
+                collect_here_in_attributes(attributes, handled, scope, out);
+                collect_here_in_nodes(body, handled, scope, out);
+                scope.exit_name(e2);
+                scope.exit_name(e1);
             }
             Node::Match { value, cases, .. } => {
-                collect_here_in_expr(value, handled, out);
+                collect_here_in_expr(value, handled, scope, out);
                 for case in cases {
-                    collect_here_in_nodes(&case.nodes, handled, out);
+                    let entered = match &case.pattern {
+                        Pattern::Some(name) => scope.enter_name(&name.text),
+                        _ => false,
+                    };
+                    collect_here_in_nodes(&case.nodes, handled, scope, out);
+                    scope.exit_name(entered);
                 }
             }
         }
@@ -639,76 +877,105 @@ fn collect_here_in_nodes(
 fn collect_here_in_steps(
     steps: &[Step],
     handled: &BTreeSet<(u32, u32, u32, u32)>,
-    out: &mut Vec<Span>,
+    scope: &mut ShadowScope<'_>,
+    out: &mut Vec<(Span, bool)>,
 ) {
+    let mut let_entered = Vec::new();
     for step in steps {
         match step {
-            Step::Assign { value, .. } | Step::Let { value, .. } => {
-                collect_here_in_expr(value, handled, out);
+            Step::Assign { value, .. } => {
+                collect_here_in_expr(value, handled, scope, out);
+            }
+            Step::Let { name, value, .. } => {
+                collect_here_in_expr(value, handled, scope, out);
+                let_entered.push(scope.enter_name(&name.text));
             }
             Step::Call { call, .. } | Step::Send { call, .. } => {
-                collect_here_in_expr(call, handled, out);
+                collect_here_in_expr(call, handled, scope, out);
             }
             Step::Haptic { preset, intensity, .. } => {
-                collect_here_in_expr(preset, handled, out);
+                collect_here_in_expr(preset, handled, scope, out);
                 if let Some(intensity) = intensity {
-                    collect_here_in_expr(intensity, handled, out);
+                    collect_here_in_expr(intensity, handled, scope, out);
                 }
             }
             Step::If { condition, then, otherwise, .. } => {
-                collect_here_in_expr(condition, handled, out);
-                collect_here_in_steps(then, handled, out);
+                collect_here_in_expr(condition, handled, scope, out);
+                collect_here_in_steps(then, handled, scope, out);
                 if let Some(otherwise) = otherwise {
-                    collect_here_in_steps(&otherwise.steps, handled, out);
+                    collect_here_in_steps(&otherwise.steps, handled, scope, out);
                 }
             }
             Step::Match { value, cases, .. } => {
-                collect_here_in_expr(value, handled, out);
+                collect_here_in_expr(value, handled, scope, out);
                 for case in cases {
-                    collect_here_in_steps(&case.steps, handled, out);
+                    let entered = match &case.pattern {
+                        Pattern::Some(name) => scope.enter_name(&name.text),
+                        _ => false,
+                    };
+                    collect_here_in_steps(&case.steps, handled, scope, out);
+                    scope.exit_name(entered);
                 }
             }
             Step::Refresh { .. } | Step::Fire { .. } => {}
         }
+    }
+    for entered in let_entered.into_iter().rev() {
+        scope.exit_name(entered);
     }
 }
 
 fn collect_here_in_op_steps(
     steps: &[OperationStep],
     handled: &BTreeSet<(u32, u32, u32, u32)>,
-    out: &mut Vec<Span>,
+    scope: &mut ShadowScope<'_>,
+    out: &mut Vec<(Span, bool)>,
 ) {
+    let mut let_entered = Vec::new();
     for step in steps {
         match step {
-            OperationStep::Let { value, .. } | OperationStep::Expr { value, .. } => {
-                collect_here_in_expr(value, handled, out);
+            OperationStep::Let { name, value, .. } => {
+                collect_here_in_expr(value, handled, scope, out);
+                let_entered.push(scope.enter_name(&name.text));
+            }
+            OperationStep::Expr { value, .. } => {
+                collect_here_in_expr(value, handled, scope, out);
             }
             OperationStep::If { condition, then, otherwise, .. } => {
-                collect_here_in_expr(condition, handled, out);
-                collect_here_in_op_steps(then, handled, out);
+                collect_here_in_expr(condition, handled, scope, out);
+                collect_here_in_op_steps(then, handled, scope, out);
                 if let Some(otherwise) = otherwise {
-                    collect_here_in_op_steps(&otherwise.steps, handled, out);
+                    collect_here_in_op_steps(&otherwise.steps, handled, scope, out);
                 }
             }
             OperationStep::Match { subject, cases, .. } => {
-                collect_here_in_expr(subject, handled, out);
+                collect_here_in_expr(subject, handled, scope, out);
                 for case in cases {
-                    collect_here_in_op_steps(&case.steps, handled, out);
+                    let entered = match &case.pattern {
+                        Pattern::Some(name) => scope.enter_name(&name.text),
+                        _ => false,
+                    };
+                    collect_here_in_op_steps(&case.steps, handled, scope, out);
+                    scope.exit_name(entered);
                 }
             }
         }
+    }
+    for entered in let_entered.into_iter().rev() {
+        scope.exit_name(entered);
     }
 }
 
 fn collect_here_in_expr(
     expr: &Expr,
     handled: &BTreeSet<(u32, u32, u32, u32)>,
-    out: &mut Vec<Span>,
+    scope: &mut ShadowScope<'_>,
+    out: &mut Vec<(Span, bool)>,
 ) {
     match &expr.kind {
         ExprKind::Name(name) if name == "here" => {
             if !handled.contains(&span_key(expr.span)) {
-                out.push(expr.span);
+                out.push((expr.span, scope.is_shadowed()));
             }
         }
         ExprKind::Name(_)
@@ -725,43 +992,50 @@ fn collect_here_in_expr(
         ExprKind::Template(parts) => {
             for part in parts {
                 if let TemplatePart::Value(val) = part {
-                    collect_here_in_expr(val, handled, out);
+                    collect_here_in_expr(val, handled, scope, out);
                 }
             }
         }
         ExprKind::List(items) => {
             for item in items {
-                collect_here_in_expr(item, handled, out);
+                collect_here_in_expr(item, handled, scope, out);
             }
         }
-        ExprKind::Field { of, .. }
-        | ExprKind::Not(of)
-        | ExprKind::Negative(of)
-        | ExprKind::Lambda { value: of, .. } => {
-            collect_here_in_expr(of, handled, out);
+        ExprKind::Field { of, .. } | ExprKind::Not(of) | ExprKind::Negative(of) => {
+            collect_here_in_expr(of, handled, scope, out);
+        }
+        ExprKind::Lambda { receives, value } => {
+            let entered = scope.enter_name(&receives.text);
+            collect_here_in_expr(value, handled, scope, out);
+            scope.exit_name(entered);
         }
         ExprKind::Index { of, index, .. } => {
-            collect_here_in_expr(of, handled, out);
-            collect_here_in_expr(index, handled, out);
+            collect_here_in_expr(of, handled, scope, out);
+            collect_here_in_expr(index, handled, scope, out);
         }
         ExprKind::Call { arguments, .. } => {
             for arg in arguments {
-                collect_here_in_expr(&arg.value, handled, out);
+                collect_here_in_expr(&arg.value, handled, scope, out);
             }
         }
         ExprKind::Binary { left, right, .. } => {
-            collect_here_in_expr(left, handled, out);
-            collect_here_in_expr(right, handled, out);
+            collect_here_in_expr(left, handled, scope, out);
+            collect_here_in_expr(right, handled, scope, out);
         }
         ExprKind::If { condition, then, otherwise } => {
-            collect_here_in_expr(condition, handled, out);
-            collect_here_in_expr(then, handled, out);
-            collect_here_in_expr(otherwise, handled, out);
+            collect_here_in_expr(condition, handled, scope, out);
+            collect_here_in_expr(then, handled, scope, out);
+            collect_here_in_expr(otherwise, handled, scope, out);
         }
         ExprKind::Match { value, cases, .. } => {
-            collect_here_in_expr(value, handled, out);
+            collect_here_in_expr(value, handled, scope, out);
             for case in cases {
-                collect_here_in_expr(&case.value, handled, out);
+                let entered = match &case.pattern {
+                    Pattern::Some(name) => scope.enter_name(&name.text),
+                    _ => false,
+                };
+                collect_here_in_expr(&case.value, handled, scope, out);
+                scope.exit_name(entered);
             }
         }
     }
@@ -1046,6 +1320,87 @@ component App
     ready = false
 "
         );
+    }
+
+    #[test]
+    fn preserves_parentheses_existing_within_and_aliased_or_shadowed_app() {
+        let codemod = find_codemod("capabilities-v1").expect("registered");
+        // 1. Parenthesized conjunctions keep balanced grouping.
+        let grouped = "\
+routes nav
+  offer \"/\"
+
+component App
+  state ready = false
+  state pending = false
+
+  task a  when here and (ready or pending)
+    after(5m, show)
+
+  task b  when (ready or pending) and here
+    after(5m, show)
+
+  task c  when here and ready
+    after(1h, show)  within 6h
+
+  action show
+    nav = push(nav, path(\"offer\"))
+";
+        let files = vec![("main.pr".to_owned(), grouped.to_owned())];
+        let report = run_codemod(
+            codemod,
+            &files,
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("grouped idempotent");
+        assert!(report.reviews.is_empty(), "{:?}", report.reviews);
+        let after = &report.files[0].after;
+        assert!(after.contains("task a  when (ready or pending)  needs ui"), "{after}");
+        assert!(after.contains("task b  when (ready or pending)  needs ui"), "{after}");
+        assert!(after.contains("task c  when app.open and ready\n    after(1h, show)  within 6h"), "{after}");
+        assert!(primer_compile::read(after).refusals.is_empty(), "must parse cleanly:\n{after}");
+
+        // 2. Existing `use app as presence from "nux/app"` rewrites to `presence.open`.
+        let aliased = "\
+use app as presence from \"nux/app\"
+
+component App
+  state missed = false
+  task gone  when not here
+    change(mark)
+  action mark
+    missed = true
+";
+        let aliased_report = run_codemod(
+            codemod,
+            &[("main.pr".to_owned(), aliased.to_owned())],
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("aliased idempotent");
+        assert!(aliased_report.reviews.is_empty(), "{:?}", aliased_report.reviews);
+        assert!(
+            aliased_report.files[0].after.contains("when not presence.open"),
+            "{}",
+            aliased_report.files[0].after
+        );
+        assert_eq!(aliased_report.files[0].after.matches("from \"nux/app\"").count(), 1);
+
+        // 3. Component-level `state app = false` shadows `app` and emits ManualReview instead of breaking.
+        let shadowed = "\
+component App
+  state app = false
+  action mark
+    app = here
+";
+        let shadowed_report = run_codemod(
+            codemod,
+            &[("main.pr".to_owned(), shadowed.to_owned())],
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("shadowed idempotent");
+        assert!(shadowed_report.files.is_empty(), "must not corrupt shadowed binding");
+        assert_eq!(shadowed_report.reviews.len(), 1);
+        assert_eq!(shadowed_report.reviews[0].code, "capabilities-v1.app_name_collision");
     }
 
     #[test]

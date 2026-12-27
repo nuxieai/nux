@@ -1417,6 +1417,58 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Resolves domain capability IDs from `needs` at a call site with bound
+    /// `arguments`, substituting static string literal `<param>` segments when
+    /// present. Used by action-level `needs` inference in `check/flow.rs`.
+    pub(super) fn resolve_call_domain_needs(
+        &self,
+        needs: &DeclaredNeeds,
+        parameters: &[FieldDecl],
+        arguments: &[out::Argument],
+        into: &mut BTreeSet<String>,
+    ) {
+        for pat in self.meter.each(&needs.domain) {
+            if let Some(cap_id) = pat.static_id() {
+                into.insert(cap_id.to_owned());
+                continue;
+            }
+            let mut resolved = String::new();
+            let mut complete = true;
+            for segment in self.meter.each(&pat.segments) {
+                match segment {
+                    CapabilitySegment::Literal(lit) => resolved.push_str(lit),
+                    CapabilitySegment::Param(param_name) => {
+                        let param_pos = self
+                            .meter
+                            .each(parameters.iter().enumerate())
+                            .find(|(_, field)| field.name.text == *param_name)
+                            .map(|(idx, _)| idx);
+                        let Some(param_pos) = param_pos else {
+                            complete = false;
+                            break;
+                        };
+                        let arg = self
+                            .meter
+                            .each(arguments)
+                            .find(|arg| arg.to == To::Parameter(param_pos));
+                        match arg.map(|a| &a.value.kind) {
+                            Some(ExprKind::Text(val)) if is_valid_capability_segment(val) => {
+                                resolved.push_str(val);
+                            }
+                            _ => {
+                                complete = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if complete && is_valid_capability_id(&resolved) {
+                into.insert(resolved);
+            }
+        }
+    }
+
     fn validate_needs_params(
         &self,
         needs: &DeclaredNeeds,

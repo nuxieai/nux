@@ -443,3 +443,76 @@ test \"owed task expires into else action when return misses within window\"
         .collect();
     assert!(passed(&tested), "owed-task failures:\n{}", failures.join("\n\n"));
 }
+
+#[test]
+fn provide_none_blocks_ui_while_provide_ui_allows_presentation() {
+    let main = "\
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    open
+
+  action open  needs ui
+    nav = push(nav, path(\"home\"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Welcome\" id=\"title\"
+";
+    let test_blocks = "\
+test \"provide none prevents UI route from opening\"
+  provide none
+  event started
+  expect route none
+
+test \"provide ui allows UI route to open\"
+  provide ui
+  event started
+  expect route home
+  expect text \"title\" == \"Welcome\"
+";
+    let files = [("main.pr", main), ("main.test.pr", test_blocks)];
+    let Compiled::Built(built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("provide test program compiles");
+    };
+    let tested = test_folder(&built, &files, "provide-ui");
+    let failures: Vec<String> = tested
+        .iter()
+        .filter_map(|t| t.failure.as_ref().map(ToString::to_string))
+        .collect();
+    assert!(passed(&tested), "provide-ui failures:\n{}", failures.join("\n\n"));
+
+    // Negative assertion: expecting `home` after `provide none` must FAIL.
+    let test_negative = "\
+test \"provide none fails expect route home\"
+  provide none
+  event started
+  expect route home
+";
+    let neg_files = [("main.pr", main), ("main.test.pr", test_negative)];
+    let Compiled::Built(neg_built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &neg_files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("negative provide program compiles");
+    };
+    let neg_tested = test_folder(&neg_built, &neg_files, "provide-neg");
+    assert!(!passed(&neg_tested), "provide none must not satisfy expect route home");
+}

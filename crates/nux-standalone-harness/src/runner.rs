@@ -925,6 +925,9 @@ struct StandaloneSession<'a> {
     scroll_snap_indices: Vec<((Instance, Vec<Step>, ObjectId), u32)>,
     /// Optional explicit capability override configured by `provide ...` steps.
     provided_capabilities: Option<std::collections::BTreeSet<String>>,
+    /// Reasons an event could not start due to `provide` restrictions (reported
+    /// if a later `expect` asserts the Experience started).
+    provided_declined: Vec<String>,
 }
 
 impl<'a> StandaloneSession<'a> {
@@ -967,6 +970,7 @@ impl<'a> StandaloneSession<'a> {
             last_step_declined: None,
             scroll_snap_indices: Vec::new(),
             provided_capabilities: None,
+            provided_declined: Vec::new(),
         })
     }
 
@@ -1059,7 +1063,7 @@ impl<'a> StandaloneSession<'a> {
     }
 
     fn no_experience_lines(&self) -> Vec<String> {
-        if self.not_begun.is_empty() {
+        if self.not_begun.is_empty() && self.provided_declined.is_empty() {
             vec!["no Experience has started: nothing starts on what this test gave".to_owned()]
         } else {
             core::iter::once("no Experience has started".to_owned())
@@ -1068,6 +1072,7 @@ impl<'a> StandaloneSession<'a> {
                         .iter()
                         .map(|(trigger, side, why)| describe_declined(self.plan, trigger, *side, *why)),
                 )
+                .chain(self.provided_declined.iter().cloned())
                 .collect()
         }
     }
@@ -1335,6 +1340,18 @@ impl<'a> StandaloneSession<'a> {
                 continue;
             };
             let entry = EntryId(entry_u32);
+            if let Some(caps) = &self.provided_capabilities
+                && !caps.contains("ui")
+                && let Some(row) = t.entries.get(idx)
+                && matches!(&row.on, primer_plan::On::Event(ev) if t.string(*ev) == Some(name))
+                && row.within.is_none()
+                && t.actions.get(row.action.index()).is_some_and(primer_plan::ActionRow::needs_client)
+            {
+                self.provided_declined.push(format!(
+                    "event `{name}` requires `ui`, which is not provided by the active `provide` override"
+                ));
+                return Ok(());
+            }
             let id = self.device.start_id(RecordId(7));
             match begin(
                 self.plan,
@@ -3568,8 +3585,14 @@ fn run_one(
                 Err(err) => Err(err),
             },
             Act::Provide(caps) => {
-                session.provided_capabilities = Some(caps.iter().cloned().collect());
-                Ok(())
+                let set: std::collections::BTreeSet<String> = caps.iter().cloned().collect();
+                let has_ui = set.contains("ui");
+                session.provided_capabilities = Some(set);
+                if has_ui {
+                    session.app_opens(&mut times)
+                } else {
+                    session.app_closes()
+                }
             }
             Act::AppCloses => session.app_closes(),
             Act::AppOpens => session.app_opens(&mut times),
