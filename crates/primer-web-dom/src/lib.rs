@@ -1219,6 +1219,9 @@ fn assemble_module_js(
     // Route & stack route metadata
     let mut route_tables = String::new();
     emit_route_tables(tables, &mut route_tables);
+    if tables.router.is_some() {
+        emit_route_push_helper(&mut route_tables);
+    }
     compact_js_lines(&mut out, &route_tables);
 
     // Validation rules tables
@@ -1330,6 +1333,98 @@ fn emit_route_tables(tables: &Tables, out: &mut String) {
         );
     }
     out.push_str("];\n\n");
+}
+
+fn emit_route_push_helper(out: &mut String) {
+    out.push_str(
+        r##"function resolveRoutePush(route, params, query) {
+  if (typeof route !== "string") return null;
+  const trimmed = route.trim();
+  if (!trimmed) return null;
+  const hashIdx = trimmed.indexOf("#");
+  const noHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const qIdx = noHash.indexOf("?");
+  const rawPath = (qIdx >= 0 ? noHash.slice(0, qIdx) : noHash).trim();
+  if (!rawPath) return null;
+  const rawQuery = typeof query === "string" && query.length > 0 ? query : (qIdx >= 0 ? noHash.slice(qIdx + 1) : "");
+  const qHashIdx = rawQuery.indexOf("#");
+  const cleanQuery = (qHashIdx >= 0 ? rawQuery.slice(0, qHashIdx) : rawQuery).replace(/^\?/, "");
+  const splitSegs = (p) => {
+    let s = p;
+    if (s.startsWith("/")) s = s.slice(1);
+    if (s.endsWith("/")) s = s.slice(0, -1);
+    return s === "" ? [] : s.split("/");
+  };
+  const decodeSeg = (s) => {
+    try { return decodeURIComponent(s); } catch { return null; }
+  };
+  const readParam = (name, pos) => {
+    if (Array.isArray(params)) {
+      const v = params[pos];
+      return typeof v === "string" && v.length > 0 ? v : null;
+    }
+    if (params && typeof params === "object" && Object.prototype.hasOwnProperty.call(params, name)) {
+      const v = params[name];
+      return typeof v === "string" && v.length > 0 ? v : null;
+    }
+    return null;
+  };
+  const matchByName = (name) => {
+    const idx = ROUTE_NAMES.indexOf(name);
+    if (idx < 0) return null;
+    const patSegs = splitSegs(STACK_ROUTES[idx].path);
+    const vals = [];
+    for (let i = 0; i < patSegs.length; i += 1) {
+      if (patSegs[i].startsWith(":")) {
+        const v = readParam(patSegs[i].slice(1), vals.length);
+        if (v === null) return null;
+        vals.push(v);
+      }
+    }
+    return [idx, vals, cleanQuery];
+  };
+  const matchByPath = (pathStr) => {
+    const rawSegs = splitSegs(pathStr);
+    const segs = [];
+    for (let i = 0; i < rawSegs.length; i += 1) {
+      const d = decodeSeg(rawSegs[i]);
+      if (d === null) return null;
+      segs.push(d);
+    }
+    for (let r = 0; r < STACK_ROUTES.length; r += 1) {
+      const patSegs = splitSegs(STACK_ROUTES[r].path);
+      if (patSegs.length !== segs.length) continue;
+      const vals = [];
+      let ok = true;
+      for (let i = 0; i < patSegs.length; i += 1) {
+        const pat = patSegs[i];
+        const seg = segs[i];
+        if (pat.startsWith(":")) {
+          const resolved = rawSegs[i] === pat ? readParam(pat.slice(1), vals.length) : seg;
+          if (resolved === null || resolved.length === 0) { ok = false; break; }
+          vals.push(resolved);
+        } else if (pat !== seg) {
+          ok = false; break;
+        }
+      }
+      if (ok) return [r, vals, cleanQuery];
+    }
+    return null;
+  };
+  if (rawPath.startsWith("/")) {
+    const byPath = matchByPath(rawPath);
+    if (byPath) return byPath;
+    const stripped = splitSegs(rawPath);
+    if (stripped.length === 1) {
+      const d = decodeSeg(stripped[0]);
+      if (d !== null) return matchByName(d);
+    }
+    return null;
+  }
+  return matchByName(rawPath) ?? matchByPath("/" + rawPath);
+}
+"##,
+    );
 }
 
 fn emit_timing_half_js(half: TimingHalf) -> String {
@@ -1736,13 +1831,42 @@ fn emit_instance_api(tables: &Tables, ctx: &mut EmitCtx, out: &mut String) {
     out.push_str("    getDerive(name) { const idx = deriveByName[name]; return idx === undefined ? undefined : derives[idx].peek(); },\n");
     if let Some(router) = tables.router {
         let r_slot = router.slot.index();
+        let path_sym = ctx.use_rt("routerPath");
+        if let Some(nav_entry_id) = router.navigate
+            && let Some(entry) = tables.entries.get(nav_entry_id.index())
+        {
+            let a_idx = entry.action.index();
+            let guard_check = match entry.if_ {
+                Some(code) => format!(
+                    " if (!Boolean({})) return false;",
+                    emit_expr(tables, code, BodyScope::RootExpr, ctx)
+                ),
+                None => String::new(),
+            };
+            let _ = writeln!(
+                out,
+                "    pushRoute(route, params, query) {{ if (endedSig.peek()) return false; const _r = resolveRoutePush(route, params, query); if (!_r) return false;{guard_check} actions[{a_idx}]({path_sym}(_r[0], _r[1], _r[2])); return true; }},"
+            );
+        } else {
+            let open_sym = ctx.use_rt("routerOpen");
+            let _ = writeln!(
+                out,
+                "    pushRoute(route, params, query) {{ if (endedSig.peek()) return false; const _r = resolveRoutePush(route, params, query); if (!_r) return false; slots[{r_slot}].set({open_sym}(slots[{r_slot}].peek(), {path_sym}(_r[0], _r[1], _r[2]), STACK_ROUTES)); return true; }},"
+            );
+        }
         let entries_sym = ctx.use_rt("routerEntries");
         let route_sym = ctx.use_rt("routerEntryRoute");
         let _ = writeln!(
             out,
             "    getRoutes() {{ return {entries_sym}(slots[{r_slot}].peek()).map((e) => {route_sym}(e, ROUTE_NAMES)); }},"
         );
+    } else if !tables.routes.is_empty() {
+        out.push_str(
+            "    pushRoute(route, _params, _query) { if (endedSig.peek() || typeof route !== \"string\") return false; const _raw = route.trim().split(\"#\", 1)[0].split(\"?\", 1)[0].trim(); if (!_raw) return false; const _rootIdx = ROUTE_NAMES.indexOf(\"home\") >= 0 ? ROUTE_NAMES.indexOf(\"home\") : (ROUTE_NAMES.indexOf(\"index\") >= 0 ? ROUTE_NAMES.indexOf(\"index\") : 0); let _idx = ROUTE_NAMES.indexOf(_raw); if (_idx < 0 && _raw.startsWith(\"/\")) { let _t = _raw.slice(1); if (_t.endsWith(\"/\")) _t = _t.slice(0, -1); if (_t === \"\") _idx = _rootIdx; else if (!_t.includes(\"/\")) _idx = ROUTE_NAMES.indexOf(_t); } if (_idx < 0) return false; const _cur = presented.peek(); if (_cur.length > 0 && _cur[_cur.length - 1].route === _idx) return true; if (_idx === _rootIdx && _cur.length > 0 && _cur[0].route === _rootIdx) { presented.set([_cur[0]]); return true; } presentRoute(_idx, false); return true; },\n",
+        );
+        out.push_str("    getRoutes() { return presented.peek().map((p) => ROUTE_NAMES[p.route] ?? \"\"); },\n");
     } else {
+        out.push_str("    pushRoute() { return false; },\n");
         out.push_str("    getRoutes() { return presented.peek().map((p) => ROUTE_NAMES[p.route] ?? \"\"); },\n");
     }
     out.push_str("    isEnded() { return endedSig.peek(); },\n");
