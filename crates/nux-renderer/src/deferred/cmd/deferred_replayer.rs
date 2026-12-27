@@ -963,7 +963,7 @@ fn replay_ore_slice(
                     .and_then(|image| image.ore_texture_info())
             },
         );
-        let _ = ore_canvas_tracker.scan_slice(commands, blobs, &mut |id| {
+        ore_canvas_tracker.advance_slice(commands, blobs, &mut |id| {
             canvas_image.borrow_mut()(id).map(|img| img.image_identity())
         });
         real.borrow().setRenderTarget(None);
@@ -1038,7 +1038,7 @@ fn open_screen_and_ore(
                             .and_then(|image| image.ore_texture_info())
                     },
                 );
-                let _ = ore_canvas_tracker.scan_slice(commands, blobs, &mut |id| {
+                ore_canvas_tracker.advance_slice(commands, blobs, &mut |id| {
                     canvas_image.borrow_mut()(id).map(|img| img.image_identity())
                 });
                 real.borrow().setRenderTarget(None);

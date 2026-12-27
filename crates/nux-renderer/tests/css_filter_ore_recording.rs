@@ -1974,14 +1974,56 @@ fn hoist_and_defer_handle_nested_ore_passes_pending_prefix_retained_paints_and_r
                 .expect("nested pass");
             inner.finish();
         }
-        // Calling hoist while enclosing pass is still open MUST NOT split or panic!
+        // Calling hoist while enclosing pass is still open MUST flush ONLY the completed
+        // nested pass prefix (which `hoistNestedRenderPass` moved ahead of `enclosing_pass`)
+        // so `outer_r.draw_image(nested_out)` observes `nested_out` BEFORE `enclosing_pass`
+        // finishes, WITHOUT splitting the unfinished enclosing pass!
         session.hoist_independent_ore(&nested_out, nested_begin);
-        assert!(
-            session
-                .recorded_segments()
-                .iter()
-                .all(|s| s.target != SegmentTarget::Ore),
-            "hoist_independent_ore must not split an unfinished enclosing ORE pass"
+        let ore_segs_mid: Vec<_> = session
+            .recorded_segments()
+            .into_iter()
+            .filter(|s| s.target == SegmentTarget::Ore)
+            .collect();
+        assert_eq!(
+            ore_segs_mid.len(),
+            1,
+            "completed nested pass must be synchronized before canvas draw even while enclosing pass is open"
+        );
+        // Verify the flushed ORE slice has balanced beginRenderPass/finish (did NOT split enclosing pass!).
+        {
+            use nux_ore_metal::ore_cmd::{
+                ore_command_buffer::OreCommandReader,
+                ore_commands::{CommandType, ore_payload_size_of},
+            };
+            let stream = session.ore_context.borrow().stream();
+            let stream = stream.borrow();
+            let bytes = stream.command_bytes();
+            let slice = &bytes[ore_segs_mid[0].begin as usize..ore_segs_mid[0].end as usize];
+            let mut reader = OreCommandReader::new(slice, &[]);
+            let mut depth = 0i32;
+            let mut passes = 0usize;
+            while let Some(kind) = reader.next::<CommandType>() {
+                if kind == CommandType::beginRenderPass {
+                    depth += 1;
+                    passes += 1;
+                } else if kind == CommandType::finish {
+                    depth -= 1;
+                }
+                reader.skip(ore_payload_size_of(kind));
+            }
+            assert_eq!(passes, 1, "exactly the completed nested pass should be in the flushed slice");
+            assert_eq!(depth, 0, "flushed ORE slice must not split the unfinished enclosing pass");
+            assert!(
+                (ore_segs_mid[0].end as usize) < bytes.len(),
+                "unfinished enclosing pass bytes must remain after the flushed prefix"
+            );
+        }
+        // Composite `nested_out` into `outer` BEFORE `enclosing_pass.finish()`!
+        outer_r.draw_image(
+            Some(nested_out.borrow().render_image().as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            BlendMode::SrcOver,
+            1.0,
         );
         enclosing_pass.finish();
 
@@ -2271,6 +2313,409 @@ fn hoist_and_defer_handle_nested_ore_passes_pending_prefix_retained_paints_and_r
             first_outer < ore_pos,
             "imported REAL_RESOURCE_FLAG handle must conservatively block hoisting ahead of open canvas; segments={:?}",
             frame.segments
+        );
+    }
+
+    // 6. Round 3 Finding 2 regression: When `canvas_stack` is non-empty and a retained screen
+    //    renderer temporarily switches routing to Screen, an independent producer recorded
+    //    before the open canvas next draws MUST establish an explicit ORE boundary before the
+    //    resumed canvas segment.
+    {
+        let mut session = DeferredSession::with_caps(ReplayCaps::default());
+        let outer = make_canvas(128, 128);
+        let sh_out = make_canvas(64, 64);
+        let screen = session.screen_renderer(0);
+        let mut raw = nux_render_api::RawPath::default();
+        raw.move_to(0.0, 0.0);
+        raw.line_to(16.0, 0.0);
+        raw.line_to(16.0, 16.0);
+        raw.close();
+        let path = session.make_render_path(raw, nux_render_api::FillRule::NonZero);
+        let paint = session.make_render_paint();
+
+        let mut outer_r = session.begin_canvas_content(outer.clone(), 0).unwrap();
+        outer_r.draw_path(path.as_ref(), paint.as_ref());
+        // Retained screen renderer draws -> switches active route to Screen while `outer` is still on `canvas_stack`!
+        screen.borrow_mut().draw_path(path.as_ref(), paint.as_ref());
+        // Independent producer runs while active route is Screen, BEFORE `outer_r` composites it:
+        let ore_begin = session.begin_independent_ore();
+        {
+            let _ = session.ore_context.borrow_mut().makeBuffer(&BufferDesc {
+                size: 16,
+                usage: BufferUsage::uniform,
+                immutable: false,
+                data: None,
+                label: None,
+            });
+        }
+        session.hoist_independent_ore(&sh_out, ore_begin);
+        // `outer_r` composites `sh_out` -> routes back to `outer` canvas!
+        outer_r.draw_image(
+            Some(sh_out.borrow().render_image().as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            BlendMode::SrcOver,
+            1.0,
+        );
+        drop(outer_r);
+        session.end_canvas_content(&outer);
+
+        let frame = take_frame(&mut session);
+        let ore_pos = frame
+            .segments
+            .iter()
+            .position(|s| s.target == SegmentTarget::Ore)
+            .expect("producer must emit an explicit ORE segment while canvas_stack is non-empty");
+        let last_canvas = frame
+            .segments
+            .iter()
+            .rposition(|s| s.target == SegmentTarget::Canvas)
+            .expect("resumed canvas segment");
+        assert!(
+            ore_pos < last_canvas,
+            "ORE producer must execute BEFORE the resumed canvas segment that composites it; segments={:?}",
+            frame.segments
+        );
+    }
+
+    // 7. Round 3 Finding 3 regression: `makeTextureView` derived from an imported
+    //    `REAL_RESOURCE_FLAG` texture must propagate `UnknownCanvas` to bind groups/passes
+    //    that consume that local view handle.
+    {
+        use nux_ore_metal::ore_cmd::{
+            ore_commands::{BeginRenderPassCmd, ColorAttachmentPOD, CommandType, MakeResourcePOD},
+            ore_handle::REAL_RESOURCE_FLAG,
+            ore_resource_commands::TextureViewDescPOD,
+        };
+        let mut session = DeferredSession::with_caps(ReplayCaps::default());
+        let outer = make_canvas(128, 128);
+        let sh_out = make_canvas(64, 64);
+
+        let mut outer_r = session.begin_canvas_content(outer.clone(), 0).unwrap();
+        let mut raw = nux_render_api::RawPath::default();
+        raw.move_to(0.0, 0.0);
+        raw.line_to(16.0, 0.0);
+        raw.line_to(16.0, 16.0);
+        raw.close();
+        let path = session.make_render_path(raw, nux_render_api::FillRule::NonZero);
+        let paint = session.make_render_paint();
+        outer_r.draw_path(path.as_ref(), paint.as_ref());
+
+        let ore_begin = session.begin_independent_ore();
+        {
+            let stream = session.ore_context.borrow().stream();
+            let mut s = stream.borrow_mut();
+            let local_view_id = 999u32;
+            s.appendOpcode(CommandType::makeTextureView);
+            s.appendPayload(&MakeResourcePOD {
+                id: local_view_id,
+                generation: 1,
+            });
+            s.appendPayload(&TextureViewDescPOD {
+                texture: REAL_RESOURCE_FLAG | 7,
+                ..Default::default()
+            });
+            let mut pass = BeginRenderPassCmd {
+                colorCount: 1,
+                ..Default::default()
+            };
+            pass.colors[0] = ColorAttachmentPOD {
+                view: local_view_id,
+                ..Default::default()
+            };
+            s.append(CommandType::beginRenderPass, &pass);
+            s.appendOpcode(CommandType::finish);
+        }
+        session.hoist_independent_ore(&sh_out, ore_begin);
+        outer_r.draw_image(
+            Some(sh_out.borrow().render_image().as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            BlendMode::SrcOver,
+            1.0,
+        );
+        drop(outer_r);
+        session.end_canvas_content(&outer);
+
+        let frame = take_frame(&mut session);
+        let first_outer = frame
+            .segments
+            .iter()
+            .position(|s| s.target == SegmentTarget::Canvas && s.starts_frame)
+            .expect("outer clear segment");
+        let ore_pos = frame
+            .segments
+            .iter()
+            .position(|s| s.target == SegmentTarget::Ore)
+            .expect("ore segment");
+        assert!(
+            first_outer < ore_pos,
+            "makeTextureView of imported REAL_RESOURCE_FLAG texture must conservatively block hoisting; segments={:?}",
+            frame.segments
+        );
+    }
+
+    // 8. Round 3 Finding 4 regression: Retained cross-frame `DeferredRenderPaint` drawn
+    //    BEFORE and AFTER a mutation (`ResourceNewVersion`) when another canvas occupies
+    //    Frame 0's old foreign slot must keep binding the original canvas image on replay!
+    {
+        use nux_render_api::{
+            FillRule, RawPath, RenderBuffer, RenderPaint, RenderPath, RenderPaintStyle,
+            RenderShader, StrokeCap, StrokeJoin, StrokePosition,
+        };
+        struct InspectPaint {
+            bound_img: Option<usize>,
+        }
+        impl RenderPaint for InspectPaint {
+            fn style(&mut self, _: RenderPaintStyle) {}
+            fn color(&mut self, _: u32) {}
+            fn thickness(&mut self, _: f32) {}
+            fn join(&mut self, _: StrokeJoin) {}
+            fn cap(&mut self, _: StrokeCap) {}
+            fn stroke_position(&mut self, _: StrokePosition) {}
+            fn feather(&mut self, _: f32) {}
+            fn additiveness(&mut self, _: f32) {}
+            fn blend_mode(&mut self, _: BlendMode) {}
+            fn shader(&mut self, _: Option<&dyn RenderShader>) {}
+            fn shader_transform(&mut self, _: Mat2D) {}
+            fn modulated_image(
+                &mut self,
+                image: Option<&dyn RenderImage>,
+                _: ImageSampler,
+                _: Mat2D,
+            ) {
+                self.bound_img = image.map(|img| img.image_identity());
+            }
+            fn invalidate_stroke(&mut self) {}
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        struct InspectFactory(NullFactory);
+        impl Factory for InspectFactory {
+            fn make_render_buffer(
+                &mut self,
+                t: nux_render_api::RenderBufferType,
+                f: nux_render_api::RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.0.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[u32],
+                s: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.0.make_linear_gradient(sx, sy, ex, ey, c, s)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[u32],
+                s: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.0.make_radial_gradient(cx, cy, r, c, s)
+            }
+            fn make_render_path(&mut self, r: RawPath, f: FillRule) -> Box<dyn RenderPath> {
+                self.0.make_render_path(r, f)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.0.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                Box::new(InspectPaint { bound_img: None })
+            }
+            fn decode_image(
+                &mut self,
+                b: &[u8],
+            ) -> Result<Box<dyn RenderImage>, nux_render_api::ImageDecodeError> {
+                self.0.decode_image(b)
+            }
+        }
+        struct CapturePaintImagesSink {
+            factory: PersistentFactory<InspectFactory>,
+            bound_identities: Rc<RefCell<Vec<usize>>>,
+        }
+        struct PaintInspectRenderer(Rc<RefCell<Vec<usize>>>);
+        impl Renderer for PaintInspectRenderer {
+            fn save(&mut self) {}
+            fn restore(&mut self) {}
+            fn transform(&mut self, _: Mat2D) {}
+            fn clip_path(&mut self, _: &dyn RenderPath) {}
+            fn modulate_opacity(&mut self, _: f32) {}
+            fn draw_path(&mut self, _: &dyn RenderPath, paint: &dyn RenderPaint) {
+                if let Some(insp) = paint.as_any().downcast_ref::<InspectPaint>() {
+                    if let Some(id) = insp.bound_img {
+                        self.0.borrow_mut().push(id);
+                    }
+                }
+            }
+            fn draw_image(
+                &mut self,
+                _: Option<&dyn RenderImage>,
+                _: ImageSampler,
+                _: BlendMode,
+                _: f32,
+            ) {
+            }
+            fn draw_image_mesh(
+                &mut self,
+                _: Option<&dyn RenderImage>,
+                _: ImageSampler,
+                _: Option<&dyn RenderBuffer>,
+                _: Option<&dyn RenderBuffer>,
+                _: Option<&dyn RenderBuffer>,
+                _: u32,
+                _: u32,
+                _: BlendMode,
+                _: f32,
+            ) {
+            }
+        }
+        impl DeferredFrameSink for CapturePaintImagesSink {
+            fn factory(&mut self) -> PersistentFactoryContext {
+                self.factory.persistent_context().expect("ctx")
+            }
+            fn render_context(&mut self) -> Option<PersistentFactoryContext> {
+                self.factory.persistent_context()
+            }
+            fn begin_screen_frame(&mut self, _: u64) -> Option<RendererOwner> {
+                Some(Rc::new(RefCell::new(
+                    Box::new(PaintInspectRenderer(Rc::clone(&self.bound_identities)))
+                        as Box<dyn Renderer>,
+                )))
+            }
+            fn begin_canvas_content(&mut self, _: RenderCanvasHandle, _: u32) -> Option<RendererOwner> {
+                Some(Rc::new(RefCell::new(
+                    Box::new(PaintInspectRenderer(Rc::clone(&self.bound_identities)))
+                        as Box<dyn Renderer>,
+                )))
+            }
+            fn begin_canvas_content_preserving(&mut self, _: RenderCanvasHandle) -> Option<RendererOwner> {
+                Some(Rc::new(RefCell::new(
+                    Box::new(PaintInspectRenderer(Rc::clone(&self.bound_identities)))
+                        as Box<dyn Renderer>,
+                )))
+            }
+        }
+
+        let mut session = DeferredSession::with_caps(ReplayCaps::default());
+        let mut replayer = DeferredReplayer::default();
+        let canvas_a = make_canvas(64, 64);
+        let canvas_b = make_canvas(64, 64);
+        let canvas_c = make_canvas(64, 64);
+        let img_a_id = canvas_a.borrow().render_image().image_identity();
+
+        let mut raw = RawPath::default();
+        raw.move_to(0.0, 0.0);
+        raw.line_to(16.0, 0.0);
+        raw.line_to(16.0, 16.0);
+        raw.close();
+        let path = session.make_render_path(raw, FillRule::NonZero);
+        let mut paint = session.make_render_paint();
+
+        // Frame 0: register `canvas_b` (slot 0), `canvas_c` (slot 1), then bind `canvas_a` (slot 2!).
+        let _ = session.canvases().borrow_mut().image_draw_id(canvas_b.borrow().render_image().as_ref());
+        let _ = session.canvases().borrow_mut().image_draw_id(canvas_c.borrow().render_image().as_ref());
+        paint.modulated_image(
+            Some(canvas_a.borrow().render_image().as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            Mat2D::IDENTITY,
+        );
+        let frame0 = take_frame(&mut session);
+        let bound = Rc::new(RefCell::new(Vec::new()));
+        let mut sink0 = CapturePaintImagesSink {
+            factory: PersistentFactory::new(InspectFactory(NullFactory::new())),
+            bound_identities: Rc::clone(&bound),
+        };
+        replayer.replay_frame(&frame0, &mut sink0);
+
+        // Frame 1: `canvas_b` takes slot 0 -> draw with retained `paint` (`canvas_a` re-registers
+        // at slot 1) -> `canvas_c` takes slot 2 (Frame 0's old slot for `canvas_a`!) -> mutate
+        // `paint.color(...)` (triggers `ResourceNewVersion`) -> draw again!
+        let mut b_r = session.begin_canvas_content(canvas_b.clone(), 0).unwrap();
+        b_r.draw_path(path.as_ref(), paint.as_ref());
+        let _ = session.canvases().borrow_mut().image_draw_id(canvas_c.borrow().render_image().as_ref());
+        paint.color(0xFF11_2233);
+        b_r.draw_path(path.as_ref(), paint.as_ref());
+        drop(b_r);
+        session.end_canvas_content(&canvas_b);
+
+        let frame1 = take_frame(&mut session);
+        bound.borrow_mut().clear();
+        replayer.replay_frame(&frame1, &mut sink0);
+        assert_eq!(
+            bound.borrow().as_slice(),
+            &[img_a_id, img_a_id],
+            "both pre-mutation and post-mutation draws of a retained paint must bind original canvas A (not slot-2 occupant canvas C)"
+        );
+    }
+
+    // 9. Round 3 Finding 5 regression: 200 sibling offscreen canvases each hoisting an
+    //    independent producer commute into ONE ORE slice in O(1) per sibling, and a 201st
+    //    producer reading one of them still stops commuting!
+    {
+        let mut session = DeferredSession::with_caps(ReplayCaps::default());
+        let mut siblings = Vec::with_capacity(200);
+        let mut outputs = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let cap = make_canvas(32, 32);
+            let out = make_canvas(16, 16);
+            let mut r = session.begin_canvas_content(cap.clone(), 0).unwrap();
+            let b = session.begin_independent_ore();
+            let _ = session.ore_context.borrow_mut().makeBuffer(&BufferDesc {
+                size: 16,
+                usage: BufferUsage::uniform,
+                immutable: false,
+                data: None,
+                label: None,
+            });
+            session.hoist_independent_ore(&out, b);
+            r.draw_image(
+                Some(out.borrow().render_image().as_ref()),
+                ImageSampler::LINEAR_CLAMP,
+                BlendMode::SrcOver,
+                1.0,
+            );
+            drop(r);
+            session.end_canvas_content(&cap);
+            siblings.push(cap);
+            outputs.push(out);
+        }
+        // 201st sibling reads sibling[100] via wrapCanvasView -> must NOT commute before sibling[100]!
+        let cap_last = make_canvas(32, 32);
+        let out_last = make_canvas(16, 16);
+        let mut r = session.begin_canvas_content(cap_last.clone(), 0).unwrap();
+        let b = session.begin_independent_ore();
+        {
+            let info = nux_render_api::canvas_texture_info(&siblings[100]);
+            let _ = session.ore_context.borrow_mut().recordWrapCanvasImage(info);
+        }
+        session.hoist_independent_ore(&out_last, b);
+        r.draw_image(
+            Some(out_last.borrow().render_image().as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            BlendMode::SrcOver,
+            1.0,
+        );
+        drop(r);
+        session.end_canvas_content(&cap_last);
+
+        let frame = take_frame(&mut session);
+        let ore_positions: Vec<usize> = frame
+            .segments
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (s.target == SegmentTarget::Ore).then_some(i))
+            .collect();
+        assert_eq!(
+            ore_positions,
+            vec![0, 201],
+            "all 200 independent siblings must commute into segment 0, and the dependent 201st producer must stay at segment 201"
         );
     }
 }

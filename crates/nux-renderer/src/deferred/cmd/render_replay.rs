@@ -123,6 +123,7 @@ pub struct PaintShadow {
     pub shader: u32,
     pub transform: Mat2D,
     pub image: u32,
+    pub foreign_image: Option<Rc<dyn RenderImage>>,
     pub image_sampler: ImageSampler,
     pub image_matrix: Mat2D,
 }
@@ -141,6 +142,7 @@ impl Default for PaintShadow {
             shader: u32::MAX,
             transform: Mat2D::IDENTITY,
             image: u32::MAX,
+            foreign_image: None,
             image_sampler: ImageSampler::default(),
             image_matrix: Mat2D::IDENTITY,
         }
@@ -183,6 +185,9 @@ impl ResourceTable {
                 self.paints.destroy(id, generation);
                 if self.paints.get(id).is_none() {
                     self.mark_paint_image_pending(id, false);
+                    if let Some(shadow) = self.paint_shadows.get_mut(id as usize) {
+                        shadow.foreign_image = None;
+                    }
                 }
             }
             ResourceKind::Shader => self.shaders.destroy(id, generation),
