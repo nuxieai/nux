@@ -28,7 +28,7 @@ use crate::mechanical_port::source::renderer::src::ore::metal::ore_buffer_metal_
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 use std::thread::JoinHandle;
@@ -1437,8 +1437,11 @@ pub struct ContextMetalMembers {
 pub(crate) const MAX_PREWARMED_METAL_LIBRARIES: usize = 64;
 
 /// Maximum cached prewarmed Metal render pipelines per `ContextMetal`.
+/// Sized at 3x `MAX_PREWARMED_METAL_LIBRARIES` so each cached shader library
+/// can retain default, instanced (`vs_main_instanced`), and dynamic
+/// `AlphaBlend` PSOs simultaneously without premature LRU eviction.
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-pub(crate) const MAX_PREWARMED_METAL_PIPELINES: usize = 64;
+pub(crate) const MAX_PREWARMED_METAL_PIPELINES: usize = 192;
 
 /// Maximum concurrent background worker threads compiling Metal shader
 /// libraries and canonical PSOs per `ContextMetal`.
@@ -1507,10 +1510,29 @@ pub(crate) struct MetalPrewarmPsoKey {
 }
 
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum MetalPrewarmPriority {
+    /// Opportunistically cached on a synchronous `makeShaderModule` / `makePipeline` miss.
+    SyncMiss = 0,
+    /// Speculative prewarm (dynamic `AlphaBlend`, secondary `instanced`, deferred routes).
+    Speculative = 1,
+    /// Active mounted Frame-0 shader/PSO variant.
+    Active = 2,
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 pub(crate) enum MetalPrewarmLibraryState {
     Pending,
     Compiling,
     Ready(Result<SendSyncMetalLibrary, String>),
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) struct MetalPrewarmLibraryEntry {
+    pub(crate) state: MetalPrewarmLibraryState,
+    /// Admission priority governing eviction: lower-priority misses or
+    /// speculative prewarms never evict higher-priority entries.
+    pub(crate) priority: MetalPrewarmPriority,
 }
 
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
@@ -1521,9 +1543,28 @@ pub(crate) enum MetalPrewarmPipelineState {
 }
 
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) struct MetalPrewarmPipelineEntry {
+    pub(crate) state: MetalPrewarmPipelineState,
+    /// Admission priority governing eviction: lower-priority misses or
+    /// speculative prewarms never evict higher-priority active PSOs.
+    pub(crate) priority: MetalPrewarmPriority,
+    /// Strongly retain the owning `MTLLibrary` object(s) while this PSO key
+    /// lives in `pipelines` so raw library pointers cannot suffer ABA even
+    /// when a PSO is cached directly by `makePipeline` (bypassing `libraries`).
+    pub(crate) _vertex_lib: SendSyncMetalLibrary,
+    pub(crate) _fragment_lib: Option<SendSyncMetalLibrary>,
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 pub(crate) enum MetalPrewarmJob {
-    Library(Arc<str>),
+    Library {
+        priority: MetalPrewarmPriority,
+        seq: u64,
+        source: Arc<str>,
+    },
     Pipeline {
+        priority: MetalPrewarmPriority,
+        seq: u64,
         source: Arc<str>,
         hint: ShaderPrewarmPipelineHint,
         key: MetalPrewarmPsoKey,
@@ -1531,13 +1572,25 @@ pub(crate) enum MetalPrewarmJob {
 }
 
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+impl MetalPrewarmJob {
+    pub(crate) fn sort_key(&self) -> (std::cmp::Reverse<MetalPrewarmPriority>, u64) {
+        match self {
+            Self::Library { priority, seq, .. } | Self::Pipeline { priority, seq, .. } => {
+                (std::cmp::Reverse(*priority), *seq)
+            }
+        }
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 pub(crate) struct MetalShaderPrewarmerInner {
-    pub(crate) libraries: HashMap<Arc<str>, MetalPrewarmLibraryState>,
+    pub(crate) libraries: HashMap<Arc<str>, MetalPrewarmLibraryEntry>,
     pub(crate) library_lru: VecDeque<Arc<str>>,
-    pub(crate) pending_hints: HashMap<Arc<str>, Vec<ShaderPrewarmPipelineHint>>,
-    pub(crate) pipelines: HashMap<MetalPrewarmPsoKey, MetalPrewarmPipelineState>,
+    pub(crate) pending_hints: HashMap<Arc<str>, Vec<(u64, ShaderPrewarmPipelineHint)>>,
+    pub(crate) pipelines: HashMap<MetalPrewarmPsoKey, MetalPrewarmPipelineEntry>,
     pub(crate) pipeline_lru: VecDeque<MetalPrewarmPsoKey>,
     pub(crate) queue: VecDeque<MetalPrewarmJob>,
+    pub(crate) next_submit_seq: u64,
     pub(crate) shutdown: bool,
 }
 
@@ -1546,12 +1599,14 @@ pub(crate) struct MetalShaderPrewarmerState {
     pub(crate) device: SendSyncMetalDevice,
     pub(crate) inner: Mutex<MetalShaderPrewarmerInner>,
     pub(crate) cv: Condvar,
+    pub(crate) pso_compile_count: AtomicUsize,
 }
 
-/// Bounded lazy background compiler for `MTLLibrary` and canonical
-/// `MTLRenderPipelineState` objects owned by a [`ContextMetal`].
+/// Bounded lazy background compiler and single-flight cache for `MTLLibrary`
+/// and `MTLRenderPipelineState` objects owned by a [`ContextMetal`].
 ///
-/// Spawns zero threads until [`ContextApi::prewarmShaderSource`] is called,
+/// Spawns zero background worker threads until [`ContextApi::prewarmShaderSource`]
+/// is called, coalesces concurrent library/PSO compiles for identical keys,
 /// keeps libraries strongly retained while any dependent PSO key is cached to
 /// prevent pointer ABA, and joins all workers cleanly on `Drop`.
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]

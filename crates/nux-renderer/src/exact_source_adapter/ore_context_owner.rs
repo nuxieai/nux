@@ -222,6 +222,9 @@ impl ContextApi for OwnedContext {
     fn hasShaderPrewarmCapacity(&self) -> bool {
         self.context.borrow().hasShaderPrewarmCapacity()
     }
+    fn hasSpeculativeShaderPrewarmCapacity(&self) -> bool {
+        self.context.borrow().hasSpeculativeShaderPrewarmCapacity()
+    }
     fn prewarmShaderSource(
         &mut self,
         code: &[u8],

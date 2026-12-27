@@ -3514,6 +3514,7 @@ fn entity_set_material(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
             w.slot_materials[i].remove(&sidx);
         }
     }
+    w.material_binding_revision = w.material_binding_revision.wrapping_add(1);
     w.dirty_render = true;
     Ok(0)
 }
@@ -4139,6 +4140,7 @@ fn batch_op(ctx: &mut HostCtx<'_>, op: u8) -> Result<usize, HostError> {
             let mut w = state.world.borrow_mut();
             if w.batch_alive(h) {
                 w.batches[h.slot as usize].material = mh;
+                w.material_binding_revision = w.material_binding_revision.wrapping_add(1);
                 w.dirty_render = true;
             }
             Ok(0)
@@ -5105,6 +5107,7 @@ fn scene_spawn(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
             }
             if let Some(m) = mat_opt {
                 w.default_material[i] = Some(m);
+                w.material_binding_revision = w.material_binding_revision.wrapping_add(1);
             }
             if let Some(c) = tint_opt {
                 w.tint[i] = c;
