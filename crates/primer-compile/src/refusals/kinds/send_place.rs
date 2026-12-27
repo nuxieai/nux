@@ -9,8 +9,8 @@ pub(crate) const ORDER: u32 = 63;
 pub const SEND_PLACE: Kind = Kind {
     id: "send.place",
     unit: Unit::Place,
-    rule: "A `send` declares the capabilities it requires (`send ping()  needs device` or `needs cloud`), or uses `send server` when declaring server-side steps.",
-    fix: "Add a `needs` clause (for example `needs device` or `needs cloud`).",
+    rule: "A `send` or `source` declares `needs` capabilities (`needs device`, `needs cloud`), or uses `send server` / `source server` for server-side steps.",
+    fix: "Add a `needs` clause (for example `needs device` or `needs cloud`) for a host extern, or use `send server` / `source server` when declaring indented server steps.",
     wrong: wrong(main!("\
 send ping()
 
