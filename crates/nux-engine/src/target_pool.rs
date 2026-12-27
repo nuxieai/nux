@@ -237,13 +237,17 @@ impl OffscreenTargetPool {
             .checked_mul(u64::from(height))
             .and_then(|px| px.checked_mul(4))?;
         let bucket_cap = max_bucket_bytes.min(self.max_bytes);
+        // Reserve 1/8 of the pool budget (8 MiB of 64 MiB) as a simultaneous-growth
+        // safety margin before granting bucketed slack so sibling captures growing
+        // together near the pool limit cannot starve later siblings on the same frame.
+        let slack_ceiling = self.max_bytes.saturating_sub(self.max_bytes / 8);
         let projected_exact = self
             .prev_frame_exact_bytes
             .max(self.curr_frame_exact_bytes.saturating_add(exact_bytes));
         let remaining_pool_slack = if self.pressure_exact_only_frames > 0 {
             0
         } else {
-            self.max_bytes
+            slack_ceiling
                 .saturating_sub(projected_exact)
                 .saturating_sub(self.curr_frame_slack_bytes)
         };
@@ -711,40 +715,54 @@ mod tests {
         assert_eq!((tight.1, tight.2), (204, 200));
         assert_eq!(reuse_host.allocations, 2);
 
-        // Pool-wide slack reservation + pressure fallback (Codex P2 regression):
-        // Four sibling captures growing 2000x2000 -> 2001x2001 (64.06 MB total <= 64 MiB)
-        // must NEVER starve the fourth capture with bucket slack on the first three.
-        let mut quad_pool = OffscreenTargetPool::new();
-        let mut quad_host = CountingHost { allocations: 0 };
-        let per_filter_cap = MAX_POOL_TARGET_BYTES - 2001u64 * 2001 * 4;
-        quad_pool.begin_frame();
-        let mut f0_handles = Vec::new();
-        for _ in 0..4 {
-            let (c, w, h) = quad_pool
-                .acquire_for_isolation_with_cap(&mut quad_host, 2000, 2000, 4096, per_filter_cap)
-                .expect("frame 0 2000x2000 capture must fit");
-            assert_eq!((w, h), (2000, 2000));
-            f0_handles.push(c);
-        }
-        drop(f0_handles);
-        for _ in 0..4 {
+        // Pool-wide slack reservation + pressure fallback (Codex P1/P2 regressions):
+        // Four sibling captures growing 2026x2026 -> 2027x2027 (65.74 MB total <= 64 MiB,
+        // leaving only 1.37 MB headroom) must NEVER starve the fourth capture on Frame 1
+        // or any subsequent frame.
+        for &(start_dim, grow_dim) in &[(2000u32, 2001u32), (2026u32, 2027u32)] {
+            let mut quad_pool = OffscreenTargetPool::new();
+            let mut quad_host = CountingHost { allocations: 0 };
+            let per_filter_cap = MAX_POOL_TARGET_BYTES - u64::from(grow_dim) * u64::from(grow_dim) * 4;
             quad_pool.begin_frame();
-            let mut handles = Vec::new();
-            for idx in 0..4 {
+            let mut f0_handles = Vec::new();
+            for _ in 0..4 {
                 let (c, w, h) = quad_pool
                     .acquire_for_isolation_with_cap(
                         &mut quad_host,
-                        2001,
-                        2001,
+                        start_dim,
+                        start_dim,
                         4096,
                         per_filter_cap,
                     )
-                    .unwrap_or_else(|| panic!("sibling filter #{idx} must not be starved"));
-                assert!(w >= 2001 && h >= 2001);
-                handles.push(c);
+                    .expect("frame 0 sibling capture must fit");
+                assert_eq!((w, h), (start_dim, start_dim));
+                f0_handles.push(c);
             }
-            drop(handles);
+            drop(f0_handles);
+            for _ in 0..4 {
+                quad_pool.begin_frame();
+                let mut handles = Vec::new();
+                for idx in 0..4 {
+                    let (c, w, h) = quad_pool
+                        .acquire_for_isolation_with_cap(
+                            &mut quad_host,
+                            grow_dim,
+                            grow_dim,
+                            4096,
+                            per_filter_cap,
+                        )
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "sibling filter #{idx} ({start_dim}->{grow_dim}) must not be starved"
+                            )
+                        });
+                    assert!(w >= grow_dim && h >= grow_dim);
+                    handles.push(c);
+                }
+                drop(handles);
+            }
         }
+        let per_filter_cap = MAX_POOL_TARGET_BYTES - 2001u64 * 2001 * 4;
 
         // Sudden 4th sibling mounting on the same frame 3 siblings took bucket slack:
         // pressure recovery restores exact-sized leases on the next frame so all 4 succeed.

@@ -9323,16 +9323,23 @@ pub(crate) fn draw_subrect_image(
     let bw = backing_w as f32;
     let bh = backing_h as f32;
 
-    // Build a 4x4 clamped-UV mesh expanded by a small outer skirt and clip it to
-    // the exact logical rect `[0..logical_w, 0..logical_h]` via Rive's analytic
-    // path clip so rotated, sheared, or fractionally positioned composites retain
-    // identical sub-pixel antialiased edge coverage to exact-size `draw_image`
-    // while strictly clamping bilinear UVs to `[0.5 / backing, (active - 0.5) / backing]`.
+    // Build a 4x4 clamped-UV mesh expanded by a generous constant-UV outer skirt
+    // and clip it to the exact logical rect `[0..logical_w, 0..logical_h]` via
+    // Rive's analytic path clip (`clipPathImplSource` / `midpointFanPatches`) so
+    // rotated, sheared, scaled-ancestor-captured, and fractionally positioned
+    // composites retain identical sub-pixel antialiased edge & corner coverage to
+    // exact-size `draw_image` while clamping bilinear UVs strictly to
+    // `[0.5 / backing, (active - 0.5) / backing]`.
+    // Because the skirt carries constant edge UVs (`u_lo`/`u_hi`, `v_lo`/`v_hi`)
+    // and is clipped to `[0..logical_w, 0..logical_h]`, sizing it with
+    // `max(4.0 / world_scale, logical * 0.25, 4.0)` guarantees full AA fringe
+    // coverage even inside a highly scaled ancestor's offscreen capture whose
+    // `capture_xform` cancels the ancestor scale.
     let m = world.values();
     let world_scale_x = m[0].hypot(m[1]).max(1e-3);
     let world_scale_y = m[2].hypot(m[3]).max(1e-3);
-    let skirt_x = (2.0 / world_scale_x).min(logical_w.max(2.0));
-    let skirt_y = (2.0 / world_scale_y).min(logical_h.max(2.0));
+    let skirt_x = (4.0 / world_scale_x).max(logical_w * 0.25).max(4.0);
+    let skirt_y = (4.0 / world_scale_y).max(logical_h * 0.25).max(4.0);
 
     let x_lo = logical_w * (0.5 / aw).min(0.5);
     let x_hi = logical_w * ((aw - 0.5).max(0.5) / aw).min(1.0);
@@ -9428,24 +9435,17 @@ pub(crate) fn draw_subrect_image(
     }
     ibuf.unmap();
 
+    // Always include a collinear edge midpoint so Rive takes `clipPathImplSource`
+    // (`midpointFanPatches` winding coverage) rather than `clipRectImplSource`
+    // (`min(edge_x, edge_y)` SDF), matching exact-size `draw_image()` corner
+    // antialiasing on rotated, sheared, AND fractionally translated rectangles.
     let mut clip_raw = RawPath::default();
-    if m[1].abs() < 1e-6 && m[2].abs() < 1e-6 {
-        clip_raw.add_rect(
-            Aabb::new(0.0, 0.0, logical_w, logical_h),
-            nux_kernels::math::path_types::PathDirection::Clockwise,
-        );
-    } else {
-        // Under rotation/shear, include a collinear edge midpoint so Rive takes
-        // `clipPathImplSource` (exact `midpointFanPatches` winding coverage)
-        // rather than `clipRectImplSource` (`min(edge_x, edge_y)` SDF), matching
-        // exact-size `draw_image()` corner antialiasing pixel-for-pixel.
-        clip_raw.move_to(0.0, 0.0);
-        clip_raw.line_to(logical_w * 0.5, 0.0);
-        clip_raw.line_to(logical_w, 0.0);
-        clip_raw.line_to(logical_w, logical_h);
-        clip_raw.line_to(0.0, logical_h);
-        clip_raw.close();
-    }
+    clip_raw.move_to(0.0, 0.0);
+    clip_raw.line_to(logical_w * 0.5, 0.0);
+    clip_raw.line_to(logical_w, 0.0);
+    clip_raw.line_to(logical_w, logical_h);
+    clip_raw.line_to(0.0, logical_h);
+    clip_raw.close();
     let clip_rp = make_nonzero_render_path(factory, &clip_raw);
 
     renderer.save();

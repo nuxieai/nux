@@ -2969,5 +2969,159 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
         );
         free_player(r_anim, f_anim, ab_anim, p_anim);
         free_player(r_ref, f_ref, ab_ref, p_ref);
+
+        // --- Case 6: Fractional axis-aligned position (30.2, 24.3) corner AA parity ---
+        let build_frac_sat_scene = |w: f32, h: f32, color: u32| -> Vec<u8> {
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            b.create(1, LAYOUT_COMPONENT, Some(WireObjectRef::Loaded(0)), None)
+                .create(2, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(1)), None)
+                .set_unsigned(WireObjectRef::Id(2), DISPLAY, 1)
+                .set_unsigned(WireObjectRef::Id(2), WIDTH_KIND, 1)
+                .set_number(WireObjectRef::Id(2), WIDTH_KIND + 1, CANVAS_W as f32)
+                .set_unsigned(WireObjectRef::Id(2), HEIGHT_KIND, 1)
+                .set_number(WireObjectRef::Id(2), HEIGHT_KIND + 1, CANVAS_H as f32)
+                .create(3, FILL, Some(WireObjectRef::Id(1)), None)
+                .create(4, SOLID_COLOR, Some(WireObjectRef::Id(3)), None)
+                .set_color(WireObjectRef::Id(4), SOLID_COLOR_VALUE, 0xFF10_1010)
+                .create(
+                    10,
+                    LAYOUT_COMPONENT,
+                    Some(WireObjectRef::Loaded(0)),
+                    Some(WireObjectRef::Id(1)),
+                )
+                .create(11, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(10)), None)
+                .set_unsigned(WireObjectRef::Id(11), DISPLAY, 1)
+                .set_unsigned(WireObjectRef::Id(11), POSITION, 2)
+                .set_unsigned(WireObjectRef::Id(11), INSET_LEFT_KIND, 1)
+                .set_number(WireObjectRef::Id(11), INSET_LEFT_KIND + 1, 30.2)
+                .set_unsigned(WireObjectRef::Id(11), INSET_TOP_KIND, 1)
+                .set_number(WireObjectRef::Id(11), INSET_TOP_KIND + 1, 24.3)
+                .set_unsigned(WireObjectRef::Id(11), WIDTH_KIND, 1)
+                .set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, w)
+                .set_unsigned(WireObjectRef::Id(11), HEIGHT_KIND, 1)
+                .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, h)
+                .create(12, FILL, Some(WireObjectRef::Id(10)), None)
+                .create(13, SOLID_COLOR, Some(WireObjectRef::Id(12)), None)
+                .set_color(WireObjectRef::Id(13), SOLID_COLOR_VALUE, color)
+                .create(14, TYPE_BOX_FILTER, Some(WireObjectRef::Id(10)), None)
+                .set_number(WireObjectRef::Id(14), PROP_FILTER_SATURATE, 0.9);
+            b.finish()
+        };
+        let (r_anim, f_anim, ab_anim, p_anim) = make_player(false);
+        apply_nxcb_batch(p_anim, build_frac_sat_scene(170.0, 110.0, 0xFFFF_00FF));
+        let _ = render_rect_layout_scale_readback(r_anim, p_anim, CANVAS_W, CANVAS_H, 1.0);
+        let mut b_frac_shrink = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+        b_frac_shrink
+            .set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, 110.0)
+            .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, 80.0)
+            .set_color(WireObjectRef::Id(13), SOLID_COLOR_VALUE, 0xFF00_DC00);
+        apply_nxcb_batch(p_anim, b_frac_shrink.finish());
+        let (frac_anim_px, frac_anim_stride) =
+            render_rect_layout_scale_readback(r_anim, p_anim, CANVAS_W, CANVAS_H, 1.0);
+        let (r_ref, f_ref, ab_ref, p_ref) = make_player(false);
+        apply_nxcb_batch(p_ref, build_frac_sat_scene(110.0, 80.0, 0xFF00_DC00));
+        let (frac_ref_px, frac_ref_stride) =
+            render_rect_layout_scale_readback(r_ref, p_ref, CANVAS_W, CANVAS_H, 1.0);
+        let (diff, dx, dy) = max_pixel_diff(
+            &frac_anim_px,
+            frac_anim_stride,
+            &frac_ref_px,
+            frac_ref_stride,
+        );
+        assert!(
+            diff <= 2,
+            "fractional-position bucketed filter diverged at corner: max_diff={diff} at ({dx},{dy})"
+        );
+        free_player(r_anim, f_anim, ab_anim, p_anim);
+        free_player(r_ref, f_ref, ab_ref, p_ref);
+
+        // --- Case 7: Rotated filtered child inside a 10x scaled filtered parent ---
+        // Verifies the clamped-UV skirt covers the full AA fringe inside an enclosing
+        // offscreen capture whose `capture_xform` cancels the ancestor's 10x scale.
+        const PROP_SCALE_X: u16 = 16;
+        const PROP_SCALE_Y: u16 = 17;
+        let build_scaled_parent_scene = |child_w: f32, child_h: f32, color: u32| -> Vec<u8> {
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            b.create(1, LAYOUT_COMPONENT, Some(WireObjectRef::Loaded(0)), None)
+                .create(2, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(1)), None)
+                .set_unsigned(WireObjectRef::Id(2), DISPLAY, 1)
+                .set_unsigned(WireObjectRef::Id(2), WIDTH_KIND, 1)
+                .set_number(WireObjectRef::Id(2), WIDTH_KIND + 1, CANVAS_W as f32)
+                .set_unsigned(WireObjectRef::Id(2), HEIGHT_KIND, 1)
+                .set_number(WireObjectRef::Id(2), HEIGHT_KIND + 1, CANVAS_H as f32)
+                .create(3, FILL, Some(WireObjectRef::Id(1)), None)
+                .create(4, SOLID_COLOR, Some(WireObjectRef::Id(3)), None)
+                .set_color(WireObjectRef::Id(4), SOLID_COLOR_VALUE, 0xFF10_1010)
+                // 10x scaled filtered parent (18x12 pt -> 180x120 screen px)
+                .create(
+                    10,
+                    LAYOUT_COMPONENT,
+                    Some(WireObjectRef::Loaded(0)),
+                    Some(WireObjectRef::Id(1)),
+                )
+                .set_number(WireObjectRef::Id(10), PROP_SCALE_X, 10.0)
+                .set_number(WireObjectRef::Id(10), PROP_SCALE_Y, 10.0)
+                .create(11, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(10)), None)
+                .set_unsigned(WireObjectRef::Id(11), DISPLAY, 1)
+                .set_unsigned(WireObjectRef::Id(11), POSITION, 2)
+                .set_unsigned(WireObjectRef::Id(11), INSET_LEFT_KIND, 1)
+                .set_number(WireObjectRef::Id(11), INSET_LEFT_KIND + 1, 10.0)
+                .set_unsigned(WireObjectRef::Id(11), INSET_TOP_KIND, 1)
+                .set_number(WireObjectRef::Id(11), INSET_TOP_KIND + 1, 10.0)
+                .set_unsigned(WireObjectRef::Id(11), WIDTH_KIND, 1)
+                .set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, 18.0)
+                .set_unsigned(WireObjectRef::Id(11), HEIGHT_KIND, 1)
+                .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, 12.0)
+                .create(12, TYPE_BOX_FILTER, Some(WireObjectRef::Id(10)), None)
+                .set_number(WireObjectRef::Id(12), PROP_FILTER_SATURATE, 0.95)
+                // Rotated filtered child inside the 10x scaled parent
+                .create(
+                    20,
+                    LAYOUT_COMPONENT,
+                    Some(WireObjectRef::Loaded(0)),
+                    Some(WireObjectRef::Id(10)),
+                )
+                .set_number(WireObjectRef::Id(20), PROP_ROTATION, 0.15)
+                .create(21, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(20)), None)
+                .set_unsigned(WireObjectRef::Id(21), DISPLAY, 1)
+                .set_unsigned(WireObjectRef::Id(21), POSITION, 2)
+                .set_unsigned(WireObjectRef::Id(21), INSET_LEFT_KIND, 1)
+                .set_number(WireObjectRef::Id(21), INSET_LEFT_KIND + 1, 2.0)
+                .set_unsigned(WireObjectRef::Id(21), INSET_TOP_KIND, 1)
+                .set_number(WireObjectRef::Id(21), INSET_TOP_KIND + 1, 2.0)
+                .set_unsigned(WireObjectRef::Id(21), WIDTH_KIND, 1)
+                .set_number(WireObjectRef::Id(21), WIDTH_KIND + 1, child_w)
+                .set_unsigned(WireObjectRef::Id(21), HEIGHT_KIND, 1)
+                .set_number(WireObjectRef::Id(21), HEIGHT_KIND + 1, child_h)
+                .create(22, FILL, Some(WireObjectRef::Id(20)), None)
+                .create(23, SOLID_COLOR, Some(WireObjectRef::Id(22)), None)
+                .set_color(WireObjectRef::Id(23), SOLID_COLOR_VALUE, color)
+                .create(24, TYPE_BOX_FILTER, Some(WireObjectRef::Id(20)), None)
+                .set_number(WireObjectRef::Id(24), PROP_FILTER_SATURATE, 0.9);
+            b.finish()
+        };
+        let (r_anim, f_anim, ab_anim, p_anim) = make_player(false);
+        apply_nxcb_batch(p_anim, build_scaled_parent_scene(14.0, 9.0, 0xFFFF_00FF));
+        let _ = render_rect_layout_scale_readback(r_anim, p_anim, CANVAS_W, CANVAS_H, 1.0);
+        let mut b_sc_shrink = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+        b_sc_shrink
+            .set_number(WireObjectRef::Id(21), WIDTH_KIND + 1, 10.0)
+            .set_number(WireObjectRef::Id(21), HEIGHT_KIND + 1, 7.0)
+            .set_color(WireObjectRef::Id(23), SOLID_COLOR_VALUE, 0xFF00_DC00);
+        apply_nxcb_batch(p_anim, b_sc_shrink.finish());
+        let (sc_anim_px, sc_anim_stride) =
+            render_rect_layout_scale_readback(r_anim, p_anim, CANVAS_W, CANVAS_H, 1.0);
+        let (r_ref, f_ref, ab_ref, p_ref) = make_player(false);
+        apply_nxcb_batch(p_ref, build_scaled_parent_scene(10.0, 7.0, 0xFF00_DC00));
+        let (sc_ref_px, sc_ref_stride) =
+            render_rect_layout_scale_readback(r_ref, p_ref, CANVAS_W, CANVAS_H, 1.0);
+        let (diff, dx, dy) =
+            max_pixel_diff(&sc_anim_px, sc_anim_stride, &sc_ref_px, sc_ref_stride);
+        assert!(
+            diff <= 2,
+            "rotated bucketed child inside 10x scaled filtered parent diverged: max_diff={diff} at ({dx},{dy})"
+        );
+        free_player(r_anim, f_anim, ab_anim, p_anim);
+        free_player(r_ref, f_ref, ab_ref, p_ref);
     });
 }
