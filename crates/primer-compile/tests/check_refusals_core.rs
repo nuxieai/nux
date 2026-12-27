@@ -1129,6 +1129,7 @@ fn since_written_as_other_languages_write_it() {
 #[test]
 fn since_of_a_case_name_is_handed_the_fact() {
     let app_use = "use app from \"nux/app\"\n\n";
+    let alias_use = "use app as presence from \"nux/app\"\n\n";
     let fact = "use app from \"nux/app\"\nderive ready = app.open\n\n";
     let rows = [
         (
@@ -1136,6 +1137,24 @@ fn since_of_a_case_name_is_handed_the_fact() {
             app_use,
             "match some(app.open) { case some(h) => since(h), case none => none }",
             Some("match some(app.open) { case some(h) => since(app.open), case none => none }"),
+        ),
+        (
+            "aliased presence.open",
+            alias_use,
+            "match some(presence.open) { case some(h) => since(h), case none => none }",
+            Some("match some(presence.open) { case some(h) => since(presence.open), case none => none }"),
+        ),
+        (
+            "app.open hidden by case name",
+            app_use,
+            "match some(app.open) { case some(app) => since(app), case none => none }",
+            None,
+        ),
+        (
+            "aliased presence.open hidden by case name",
+            alias_use,
+            "match some(presence.open) { case some(presence) => since(presence), case none => none }",
+            None,
         ),
         (
             "a fact",
@@ -1159,7 +1178,13 @@ fn since_of_a_case_name_is_handed_the_fact() {
                 assert_eq!(edited, by_hand, "{what}");
                 clean(&[("main.pr", &edited)]);
             }
-            (None, None) => {}
+            (None, None) => {
+                assert!(refusal.fix.contains("Rename "), "{what}: shadowed fix must advise renaming first: {}", refusal.fix);
+                if what == "aliased presence.open hidden by case name" {
+                    assert!(refusal.fix.contains("`presence.open`"), "{what}: must reference alias: {}", refusal.fix);
+                    assert!(!refusal.fix.contains("`app.open`"), "{what}: must not reference shadowed default name: {}", refusal.fix);
+                }
+            }
             (write, _) => panic!("{what}: {write:?}"),
         }
     }

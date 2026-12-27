@@ -144,9 +144,9 @@ component App
     nav = push(nav, path("intro"))
   task t_reveal when step == 0
     after(100ms, do_reveal)
-  task t_sheet when step == 1 and here
+  task t_sheet when step == 1  needs ui
     after(100ms, do_open_sheet)
-  task t_detail when step == 2 and here
+  task t_detail when step == 2  needs ui
     after(100ms, do_push_detail)
   action do_reveal
     settled = true

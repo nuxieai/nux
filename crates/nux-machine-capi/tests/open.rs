@@ -1555,7 +1555,7 @@ component Root
     mark
   action mark
     asked = true
-  task route_on_count  when asked and shown > 0 and here
+  task route_on_count  when asked and shown > 0  needs ui
     change(present)
   action present
     nav = push(nav, path(\"home\"))
@@ -1800,7 +1800,7 @@ component Root
     open
   action open
     nav = push(nav, path(\"home\"))
-  task announce  when here
+  task announce  needs ui
     change(once(greet))
   action greet
     notify_server()
@@ -2235,7 +2235,7 @@ component Root
   action request
     asked = true
 
-  task show  when asked and not pending(headline) and here
+  task show  when asked and not pending(headline)  needs ui
     change(present)
 
   action present
