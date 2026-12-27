@@ -923,6 +923,8 @@ struct StandaloneSession<'a> {
     /// Tracks the latest 0-based snap index for uncontrolled snapped `<scroll>`
     /// containers (when `index=` is not bound) during deterministic test runs.
     scroll_snap_indices: Vec<((Instance, Vec<Step>, ObjectId), u32)>,
+    /// Optional explicit capability override configured by `provide ...` steps.
+    provided_capabilities: Option<std::collections::BTreeSet<String>>,
 }
 
 impl<'a> StandaloneSession<'a> {
@@ -964,6 +966,7 @@ impl<'a> StandaloneSession<'a> {
             step_seq: 0,
             last_step_declined: None,
             scroll_snap_indices: Vec::new(),
+            provided_capabilities: None,
         })
     }
 
@@ -3564,6 +3567,10 @@ fn run_one(
                 }
                 Err(err) => Err(err),
             },
+            Act::Provide(caps) => {
+                session.provided_capabilities = Some(caps.iter().cloned().collect());
+                Ok(())
+            }
             Act::AppCloses => session.app_closes(),
             Act::AppOpens => session.app_opens(&mut times),
             Act::Offline => {

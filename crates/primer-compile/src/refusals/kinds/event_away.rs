@@ -5,12 +5,13 @@ use super::super::helpers::*;
 
 pub(crate) const ORDER: u32 = 70;
 
-/// What an `event server` runs, through what it calls, shows a component.
+/// What an `event server` runs, through what it calls, needs `ui` or `device`
+/// without a finite `within <dur>` owed delivery window.
 pub const EVENT_AWAY: Kind = Kind {
     id: "event.away",
     unit: Unit::Place,
-    rule: "An event the server receives can arrive while she is away, so its action shows no component.",
-    fix: "Set a state in the action, and show the component from a task that waits for her: `task show when asked and here` with `change(open)`.",
+    rule: "An `event server` can arrive while the person is away, so its action cannot need `ui` or `device` unless the `on` line declares a finite `within <dur>` delivery window.",
+    fix: "Add `needs ui  within <dur>` (and optional `else <fallback>`) on the `on` line, or set state and present from a `change(...)` task.",
     wrong: wrong(main!("\
 routes nav
   sorry \"/\"
@@ -38,14 +39,9 @@ routes nav
 event server refunded()
 
 component App
-  state asked = false
-  on refunded
+  on refunded  needs ui  within 3d
     begin
   action begin
-    asked = true
-  task show  when asked and here
-    change(open)
-  action open
     nav = push(nav, path(\"sorry\"))
   view
     for e in stack(nav) key=e.id

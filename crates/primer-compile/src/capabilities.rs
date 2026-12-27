@@ -167,6 +167,47 @@ impl DeclaredNeeds {
             .find_map(|cap| self.core_span(cap).map(|span| (span, cap)))
     }
 
+    /// Returns canonical string names of all declared core and static domain
+    /// capabilities in deterministic sorted, deduplicated order.
+    pub fn canonical_names(&self) -> Vec<String> {
+        let mut out = BTreeSet::new();
+        for (_, cap) in &self.core {
+            out.insert(cap.as_str().to_owned());
+        }
+        for pat in &self.domain {
+            if let Some(id) = pat.static_id() {
+                out.insert(id.to_owned());
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Returns static domain capability IDs declared in this clause.
+    pub fn static_domain_ids(&self) -> Vec<String> {
+        self.domain
+            .iter()
+            .filter_map(|pat| pat.static_id().map(str::to_owned))
+            .collect()
+    }
+
+    /// Computes inferred capabilities missing from this declared `needs` clause
+    /// (`inferred \ declared`), in canonical order (domain caps sorted, then
+    /// core caps).
+    pub fn missing_against(&self, inferred_core: CoreNeeds, inferred_domain: &BTreeSet<String>) -> Vec<String> {
+        let mut missing = Vec::new();
+        for id in inferred_domain {
+            if !self.domain.iter().any(|pat| pat.static_id() == Some(id.as_str())) {
+                missing.push(id.clone());
+            }
+        }
+        for cap in inferred_core.iter() {
+            if !self.has_core(cap) {
+                missing.push(cap.as_str().to_owned());
+            }
+        }
+        missing
+    }
+
     /// Validates that an explicit `client`/`server` side does not contradict
     /// core placement capabilities (`cloud` vs `ui`/`device`/`host_ui`).
     pub fn validate_side_consistency(&self, place: Side) -> Option<(Span, String)> {
@@ -196,6 +237,61 @@ impl DeclaredNeeds {
                 ))
             }
         }
+    }
+}
+
+/// Bitset of inferred or declared built-in core capabilities (`ui`, `device`,
+/// `cloud`, `host_ui`, `draft`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CoreNeeds {
+    pub ui: bool,
+    pub device: bool,
+    pub cloud: bool,
+    pub host_ui: bool,
+    pub draft: bool,
+}
+
+impl CoreNeeds {
+    pub fn from_declared(needs: &DeclaredNeeds) -> Self {
+        Self {
+            ui: needs.has_core(CoreCapability::Ui),
+            device: needs.has_core(CoreCapability::Device),
+            cloud: needs.has_core(CoreCapability::Cloud),
+            host_ui: needs.has_core(CoreCapability::HostUi),
+            draft: needs.has_core(CoreCapability::Draft),
+        }
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.ui |= other.ui;
+        self.device |= other.device;
+        self.cloud |= other.cloud;
+        self.host_ui |= other.host_ui;
+        self.draft |= other.draft;
+    }
+
+    pub fn needs_client(self) -> bool {
+        self.ui || self.device || self.host_ui
+    }
+
+    pub fn iter(self) -> Vec<CoreCapability> {
+        let mut out = Vec::new();
+        if self.ui {
+            out.push(CoreCapability::Ui);
+        }
+        if self.device {
+            out.push(CoreCapability::Device);
+        }
+        if self.cloud {
+            out.push(CoreCapability::Cloud);
+        }
+        if self.host_ui {
+            out.push(CoreCapability::HostUi);
+        }
+        if self.draft {
+            out.push(CoreCapability::Draft);
+        }
+        out
     }
 }
 

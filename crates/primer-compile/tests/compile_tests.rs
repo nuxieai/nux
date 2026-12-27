@@ -81,6 +81,7 @@ fn carried_within_limits(tests: &[CompiledTest]) {
                 | Act::Type { .. }
                 | Act::Slide { .. }
                 | Act::Select { .. }
+                | Act::Provide(_)
                 | Act::AppCloses
                 | Act::AppOpens
                 | Act::Offline
@@ -170,6 +171,7 @@ fn shown(plan: &Plan, act: &Act) -> String {
         Act::ExpectText { element, words } => format!("expect text {} == {words:?}", element_shown(plan, element)),
         Act::ExpectHas(element) => format!("expect has {}", element_shown(plan, element)),
         Act::ExpectMissing(element) => format!("expect missing {}", element_shown(plan, element)),
+        Act::Provide(caps) => format!("provide {}", caps.join(", ")),
         Act::AppCloses => "app closes".to_string(),
         Act::AppOpens => "app opens".to_string(),
         Act::Offline => "offline".to_string(),
@@ -835,8 +837,8 @@ fn a_step_carries_at_most_what_one_value_holds() {
 
 /// The words a step of a test begins with, written out here, so a change
 /// to the reader's table shows as a difference from this one.
-const STEP_WORDS: [&str; 25] = [
-    "given", "clock", "event", "wait", "tap", "press", "type", "slide", "select", "app", "offline", "online", "on", "expect", "call", "swipe", "flick", "scroll", "drag", "pull", "back", "navigate", "size", "prefer", "text-size",
+const STEP_WORDS: [&str; 26] = [
+    "given", "provide", "clock", "event", "wait", "tap", "press", "type", "slide", "select", "app", "offline", "online", "on", "expect", "call", "swipe", "flick", "scroll", "drag", "pull", "back", "navigate", "size", "prefer", "text-size",
 ];
 
 /// The words no value is named (`check::names`): `exit`, `since`,

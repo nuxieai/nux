@@ -3,6 +3,7 @@
 use super::Kind;
 
 mod action_held;
+mod action_needs;
 mod action_not_state;
 mod action_per_run;
 mod action_recursive;
@@ -546,6 +547,7 @@ pub mod public {
     pub use super::READ;
     pub use super::Written;
     pub use super::action_held::ACTION_HELD;
+    pub use super::action_needs::ACTION_NEEDS;
     pub use super::action_not_state::ACTION_NOT_STATE;
     pub use super::action_per_run::ACTION_PER_RUN;
     pub use super::action_recursive::ACTION_RECURSIVE;
@@ -1090,6 +1092,7 @@ pub(crate) mod internal {
 
 pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(action_held::ORDER), action_held::ACTION_HELD),
+    (Some(action_needs::ORDER), action_needs::ACTION_NEEDS),
     (Some(action_not_state::ORDER), action_not_state::ACTION_NOT_STATE),
     (Some(action_per_run::ORDER), action_per_run::ACTION_PER_RUN),
     (Some(action_recursive::ORDER), action_recursive::ACTION_RECURSIVE),
@@ -1719,6 +1722,7 @@ pub const AT_EACH_PLACE: &[Kind] = &[
 #[cfg(test)]
 pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/action_held.rs", action_held::ACTION_HELD),
+    ("src/refusals/kinds/action_needs.rs", action_needs::ACTION_NEEDS),
     ("src/refusals/kinds/action_not_state.rs", action_not_state::ACTION_NOT_STATE),
     ("src/refusals/kinds/action_per_run.rs", action_per_run::ACTION_PER_RUN),
     ("src/refusals/kinds/action_recursive.rs", action_recursive::ACTION_RECURSIVE),
@@ -2672,6 +2676,7 @@ super::written_places! {
 const _: () = {
     let _: &[&str] = super::written::SHARED;
     let _: u32 = action_held::ORDER;
+    let _: u32 = action_needs::ORDER;
     let _: u32 = action_not_state::ORDER;
     let _: &[&str] = action_not_state::WRITTEN;
     let _: u32 = action_per_run::ORDER;

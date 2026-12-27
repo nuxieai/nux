@@ -727,7 +727,7 @@ fn a_task_after_the_next_time_of_day() {
     let [Member::Task(task)] = members(&file) else { panic!() };
     assert_eq!(task.name.text, "due");
     assert_eq!(task.span, span(2, 3, 3, 34));
-    assert_eq!(tree(&task.when), "offer_due");
+    assert_eq!(task.when.as_ref().map(tree).as_deref(), Some("offer_due"));
     assert!(task.key.is_none());
     let schedule = task.schedule.as_ref().expect("a schedule");
     assert_eq!(schedule.span, span(3, 5, 3, 34));
@@ -739,7 +739,7 @@ fn a_task_after_the_next_time_of_day() {
 fn a_task_after_a_length_with_a_key() {
     let file = clean("component Root\n  task settle  when name != asked  key=name\n    after(300ms, ask)\n");
     let [Member::Task(task)] = members(&file) else { panic!() };
-    assert_eq!(tree(&task.when), "(!= name asked)");
+    assert_eq!(task.when.as_ref().map(tree).as_deref(), Some("(!= name asked)"));
     assert_eq!(task.key.as_ref().map(tree).as_deref(), Some("name"));
     let schedule = task.schedule.as_ref().expect("a schedule");
     assert_eq!(schedule.runs, Runs::After(Duration { span: span(3, 11, 3, 16), count: 300, unit: Unit::Milliseconds }));
@@ -753,7 +753,7 @@ fn a_task_every_length_and_one_on_change() {
     let runs = |task: &primer_compile::syntax::Task| task.schedule.as_ref().map(|schedule| schedule.runs);
     assert_eq!(runs(tick), Some(Runs::Every(Duration { span: span(3, 11, 3, 13), count: 1, unit: Unit::Hours })));
     assert_eq!(tick.schedule.as_ref().map(|schedule| tree(&schedule.action)).as_deref(), Some("check"));
-    assert_eq!(tree(&show.when), "(and ready here)");
+    assert_eq!(show.when.as_ref().map(tree).as_deref(), Some("(and ready here)"));
     assert_eq!(runs(show), Some(Runs::Change));
     assert_eq!(show.schedule.as_ref().map(|schedule| tree(&schedule.action)).as_deref(), Some("show_offer"));
 }

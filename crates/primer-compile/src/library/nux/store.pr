@@ -21,9 +21,9 @@ shape ReviewOutcome
 shape StoreSheetOutcome
   status: enum<"completed", "canceled", "unavailable">
 
-source client product(ios: option<string>, android: option<string>, web: option<string>): Product
-send client purchase(product: Product): Purchase
-send client restore(): Purchase
-send client requestReview(): ReviewOutcome
-send client manageSubscriptions(product_id: option<string>): StoreSheetOutcome
-send client redeemOfferCode(): StoreSheetOutcome
+source product(ios: option<string>, android: option<string>, web: option<string>): Product  needs device
+send purchase(product: Product): Purchase  needs ui, device
+send restore(): Purchase  needs ui, device
+send requestReview(): ReviewOutcome  needs ui, device
+send manageSubscriptions(product_id: option<string>): StoreSheetOutcome  needs ui, device
+send redeemOfferCode(): StoreSheetOutcome  needs ui, device

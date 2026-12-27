@@ -334,3 +334,67 @@ component App
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn capabilities_v1_migrates_here_and_not_here_and_passes_nux_check() {
+    let dir = temp_dir("capabilities-v1-here");
+    let main_pr = dir.join("main.pr");
+    fs::write(
+        &main_pr,
+        "\
+routes nav
+  offer \"/\"
+
+event client started()
+
+component App
+  state ready = false  persist
+
+  on started
+    arm
+
+  task greet  when here
+    change(show)
+
+  task show_when_ready  when ready and here
+    after(5m, show)
+
+  task lapse  when ready and not here
+    after(6h, give_up)
+
+  action arm
+    ready = true
+
+  action show
+    nav = push(nav, path(\"offer\"))
+
+  action give_up
+    ready = false
+
+  view
+    for e in stack(nav) key=e.id
+      Offer
+
+component Offer
+  view
+    text \"Offer\"
+",
+    )
+    .expect("write main.pr");
+
+    let dir_str = dir.to_str().expect("path");
+    let (mig_code, mig_out) = invoke(&["migrate", "capabilities-v1", dir_str, "--verify", "--write"]);
+    assert_eq!(mig_code, CLEAN, "migrate failed:\n{mig_out}");
+
+    let migrated = fs::read_to_string(&main_pr).expect("read migrated");
+    assert!(migrated.contains("use app from \"nux/app\""), "{migrated}");
+    assert!(migrated.contains("task greet  needs ui"), "{migrated}");
+    assert!(migrated.contains("task show_when_ready  when ready  needs ui"), "{migrated}");
+    assert!(migrated.contains("task lapse  when ready and not app.open"), "{migrated}");
+    assert!(!migrated.contains("here"), "{migrated}");
+
+    let (check_code, check_out) = invoke(&["check", dir_str]);
+    assert_eq!(check_code, CLEAN, "post-migrate check failed:\n{check_out}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

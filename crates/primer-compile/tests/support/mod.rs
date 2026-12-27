@@ -663,7 +663,7 @@ impl Walk<'_> {
                 self.fills(&at, route.component, &route.fills, None);
             }
         }
-        for TaskDecl { span: _, name: task, when, key, schedule: _, action, only_here: _, phone: _, starts: _, once: _, waits, open } in tasks {
+        for TaskDecl { span: _, name: task, when, key, schedule: _, action, only_here: _, phone: _, starts: _, once: _, waits, open, within: _, otherwise: _, needs_cloud: _ } in tasks {
             let at = format!("{name} task {}", task.text);
             self.expr(&at, when);
             if !matches!(when.ty, Ty::Boolean) {
@@ -813,6 +813,7 @@ impl Walk<'_> {
             TestDoes::ClockTo(_)
             | TestDoes::ClockBy(_)
             | TestDoes::Wait(_)
+            | TestDoes::Provide(_)
             | TestDoes::AppCloses
             | TestDoes::AppOpens
             | TestDoes::Offline

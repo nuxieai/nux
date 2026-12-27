@@ -87,6 +87,8 @@ component App
 ";
 
 const AWAY_TASK_MAIN: &str = "\
+use app from \"nux/app\"
+
 event client started()
 
 component App
@@ -94,7 +96,7 @@ component App
   state done = false
   on started
     arm
-  task follow_up  when armed
+  task follow_up  when armed and not app.open
     after(1h, finish)
   action arm
     armed = true

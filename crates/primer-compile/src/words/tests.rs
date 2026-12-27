@@ -655,8 +655,16 @@ impl Found {
     }
 
     fn task(&mut self, task: &syn::Task) {
-        self.at(WHEN, Place::Task);
-        self.value(&task.when);
+        if let Some(when) = &task.when {
+            self.at(WHEN, Place::Task);
+            self.value(when);
+        }
+        if !task.needs.is_empty() {
+            self.at(NEEDS, Place::Top);
+            if task.needs.items.len() > 1 {
+                self.at(COMMA, Place::Mark);
+            }
+        }
         if let Some(key) = &task.key {
             self.at(KEY, Place::Task);
             self.at(EQUALS, Place::Mark);
@@ -674,6 +682,13 @@ impl Found {
                 self.unit(length.unit);
             }
             syn::Runs::Change => self.at(CHANGE, Place::Task),
+        }
+        if let Some(within) = &schedule.within {
+            self.at(WITHIN, Place::Top);
+            self.unit(within.unit);
+        }
+        if schedule.otherwise.is_some() {
+            self.at(ELSE, Place::Step);
         }
         if schedule.once.is_some() {
             self.at(ONCE, Place::Task);
@@ -732,6 +747,12 @@ impl Found {
             syn::Does::Back => step_words(self, &[BACK]),
             syn::Does::Navigate { refused: false, .. } => step_words(self, &[NAVIGATE]),
             syn::Does::Navigate { refused: true, .. } => step_words(self, &[NAVIGATE, REFUSED]),
+            syn::Does::Provide(needs) => {
+                step_words(self, &[PROVIDE]);
+                if needs.items.len() > 1 {
+                    self.at(COMMA, Place::Mark);
+                }
+            }
             syn::Does::AppCloses => step_words(self, &[APP, CLOSES]),
             syn::Does::AppOpens => step_words(self, &[APP, OPENS]),
             syn::Does::ExpectRoute(Some(_)) => step_words(self, &[EXPECT, ROUTE]),
@@ -1016,6 +1037,12 @@ impl Found {
                     self.at(CLOSE, Place::Mark);
                     self.fields(&action.receives);
                 }
+                if !action.needs.is_empty() {
+                    self.at(NEEDS, Place::Top);
+                    if action.needs.items.len() > 1 {
+                        self.at(COMMA, Place::Mark);
+                    }
+                }
                 self.steps(&action.steps);
             }
             syn::Member::View { nodes, .. } => {
@@ -1038,6 +1065,19 @@ impl Found {
             }
             syn::Member::Hearing(hearing) => {
                 self.at(ON, Place::Root);
+                if !hearing.needs.is_empty() {
+                    self.at(NEEDS, Place::Top);
+                    if hearing.needs.items.len() > 1 {
+                        self.at(COMMA, Place::Mark);
+                    }
+                }
+                if let Some(within) = &hearing.within {
+                    self.at(WITHIN, Place::Top);
+                    self.unit(within.unit);
+                }
+                if hearing.otherwise.is_some() {
+                    self.at(ELSE, Place::Step);
+                }
                 match hearing.limit {
                     syn::Limit::None => {}
                     syn::Limit::Once(_) => {

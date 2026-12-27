@@ -490,11 +490,21 @@ impl<'p> Emit<'p> {
                 }
             }
             Read::Resource(resource) => {
-                if program.resources.get(resource.0).is_none() {
+                let Some(declared) = program.resources.get(resource.0) else {
                     return Err(self.fault("a resource the program does not declare"));
-                }
+                };
                 self.known_here(cx)?;
-                self.host_read(code, Asked::Resource(resource.0), ty)?;
+                let is_app = declared.name.text == crate::library::APP.1
+                    && program
+                        .files
+                        .get(declared.file.0)
+                        .is_some_and(|file| file.shipped && file.path == crate::library::APP.0);
+                if is_app {
+                    code.i(Instr::AppOpen);
+                    code.of(Instr::Record(1), ty);
+                } else {
+                    self.host_read(code, Asked::Resource(resource.0), ty)?;
+                }
             }
             // An enum's value, held as its word.
             Read::Value { of, value } => {

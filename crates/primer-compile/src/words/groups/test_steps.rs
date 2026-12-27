@@ -11,6 +11,9 @@ pub(crate) const ORDER: u32 = 18;
 
 pub(crate) const GIVEN: &str = "given";
 
+/// `provide drafts.read, experiments.read`: sets the capability environment in a test.
+pub(crate) const PROVIDE: &str = "provide";
+
 pub(crate) const CLOCK: &str = "clock";
 
 pub(crate) const TO: &str = "to";
@@ -143,6 +146,7 @@ pub(crate) const SLIDE: &str = "slide";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StepWord {
     Given,
+    Provide,
     Clock,
     Event,
     Tap,
@@ -176,6 +180,7 @@ pub(crate) enum StepWord {
 /// these (`check::names`).
 pub(crate) const STEP_WORDS: &[(&str, StepWord)] = &[
     (GIVEN, StepWord::Given),
+    (PROVIDE, StepWord::Provide),
     (CLOCK, StepWord::Clock),
     (EVENT, StepWord::Event),
     (TAP, StepWord::Tap),
@@ -214,6 +219,7 @@ pub(crate) fn step_word(name: &str) -> Option<StepWord> {
 
 pub(crate) const WORDS: &[Word] = &[
     word(GIVEN, Place::Step, "Before the first step, says what a read answers as the test begins: `given pro = false`, or one field, `given who.plan = \"free\"`.", WEEKLY),
+    word(PROVIDE, Place::Step, "Sets the capabilities provided to the program during a test: `provide drafts.read, experiments.read` or `provide none`.", PROVIDE_EXAMPLE),
     word(CLOCK, Place::Step, "Moves the person's clock: `to` a time of day, or `+` a length of time.", EVENING),
     word(TO, Place::Step, "After `clock`, moves the clock forward to the next time it shows the time of day written after it.", EVENING),
     word(PLUS, Place::Step, "After `clock`, moves the clock on by the length of time written straight after it: `clock +2d`.", EVENING),

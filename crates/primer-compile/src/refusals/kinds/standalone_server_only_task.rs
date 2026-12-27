@@ -5,16 +5,16 @@ use super::super::helpers::*;
 
 pub(crate) const ORDER: u32 = 465;
 
-/// A root `task` that can run while the person is away (requiring a server
-/// scheduler) while compiling for the standalone target (`--standalone` /
-/// `platform = "standalone"`).
+/// A root `task` that requires a remote cloud scheduler (`when not app.open`
+/// or `needs cloud`) while compiling for the standalone target (`--standalone`).
 pub const STANDALONE_SERVER_ONLY_TASK: Kind = Kind {
     id: "standalone.server_only_task",
     unit: Unit::Place,
-    rule: "A standalone Experience has no Nuxie server to fire tasks while the person is away; every root `task` in standalone mode must hold only while `here`.",
-    fix: "Gate the task's `when` condition on `here` (for example `when ready and here`), or target `--platform nuxie`.",
+    rule: "A standalone Experience has no remote cloud scheduler; a root `task` in standalone mode cannot declare `needs cloud` or require `not app.open`.",
+    fix: "Remove `needs cloud` / `not app.open` (use `needs ui` for foreground tasks), or target `--platform nuxie`.",
     wrong: wrong_standalone(
         main!("\
+use app from \"nux/app\"
 event client started()
 
 component App
@@ -24,7 +24,7 @@ component App
   on started
     arm
 
-  task follow_up  when armed
+  task follow_up  when armed and not app.open
     after(1h, finish)
 
   action arm
@@ -33,8 +33,8 @@ component App
   action finish
     fired = true
 "),
-        "armed",
-        1,
+        "armed and not app.open",
+        0,
         Stage::Checking,
     ),
     right: main!("\
@@ -47,7 +47,7 @@ component App
   on started
     arm
 
-  task follow_up  when armed and here
+  task follow_up  when armed  needs ui
     after(1h, finish)
 
   action arm

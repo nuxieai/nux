@@ -3905,11 +3905,33 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Whether `resource` is `nux/app`'s built-in `app` presence resource
+    /// (`shape App { open: boolean }`), which lowers `app.open` directly to
+    /// `Instr::AppOpen` and is readable on both client and server.
+    pub(super) fn is_app_resource(&self, resource: usize) -> bool {
+        self.resources.get(resource).is_some_and(|info| {
+            info.syntax.name.text == crate::library::APP.1
+                && self
+                    .files
+                    .get(info.file)
+                    .is_some_and(|file| file.shipped && file.path == crate::library::APP.0)
+        })
+    }
+
     /// The side whose host hands a resource in, written straight after
     /// `resource` or inferred from its `needs` clause (`needs cloud` =>
-    /// `server`, otherwise `client`). One with neither is refused
+    /// `server`, otherwise `client`). `nux/app`'s built-in `app` resource has
+    /// neither and is readable on both sides. One with neither is refused
     /// (`resource.place`).
     fn resource_place(&mut self, file: usize, resource: &syn::Resource) -> Side {
+        if resource.name.text == crate::library::APP.1
+            && self
+                .files
+                .get(file)
+                .is_some_and(|info| info.shipped && info.path == crate::library::APP.0)
+        {
+            return Side::Client;
+        }
         match resource.place {
             Some(place) => place.side,
             None if !resource.needs.is_empty() => {
@@ -5974,7 +5996,7 @@ impl<'a> Checker<'a> {
                 out::Read::Resource(resource) => self
                     .resources
                     .get(resource.0)
-                    .filter(|info| info.side == Side::Client)
+                    .filter(|info| info.side == Side::Client && !self.is_app_resource(resource.0))
                     .map(|_| PhoneRead { fact: PhoneFact::Resource(resource.0), at }),
                 out::Read::Derive(index) => through(Self::walked(Walked::Derive(*index), walk)),
                 out::Read::Fact(fact) => through(Self::walked(Walked::Fact(fact.0), walk)),

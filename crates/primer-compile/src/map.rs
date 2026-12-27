@@ -1892,6 +1892,7 @@ fn prop_origin(prop: usize, props: &[MapProp]) -> Origin {
 fn take_step_kind(does: &syn::Does) -> &'static str {
     match does {
         syn::Does::Given { .. } => "given",
+        syn::Does::Provide(_) => "provide",
         syn::Does::ClockTo(_) | syn::Does::ClockBy(_) => "clock",
         syn::Does::Heard { .. } => "event",
         syn::Does::Wait(_) => "wait",

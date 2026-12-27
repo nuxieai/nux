@@ -1,2 +1,2 @@
-send client play_audio(src: string, volume: option<number>, pitch: option<number>, loop: option<boolean>)
-send client stop_audio(src: option<string>)
+send play_audio(src: string, volume: option<number>, pitch: option<number>, loop: option<boolean>)  needs device
+send stop_audio(src: option<string>)  needs device

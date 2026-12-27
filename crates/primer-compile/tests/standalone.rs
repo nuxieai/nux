@@ -282,22 +282,23 @@ component App
 }
 
 #[test]
-fn standalone_refuses_background_and_away_tasks_but_allows_here_tasks() {
+fn standalone_refuses_away_and_cloud_tasks_but_allows_pure_and_ui_tasks() {
     let away_cases = [
         (
-            "after without here",
+            "not app.open",
             "\
+use app from \"nux/app\"
+
 event client started()
 
 component App
-  state armed = false
   state done = false
   on started
-    arm
-  task follow_up  when armed
-    after(1h, finish)
-  action arm
-    armed = true
+    noop
+  task away_job  when not app.open
+    change(finish)
+  action noop
+    done = false
   action finish
     done = true
 ",
@@ -320,21 +321,21 @@ component App
 ",
         ),
         (
-            "every without here",
+            "explicit needs cloud",
             "\
 event client started()
 
 component App
-  state running = false
-  state ticks = 0
+  state armed = false
+  state done = false
   on started
-    start
-  task heartbeat  when running
-    every(10m, tick)
-  action start
-    running = true
-  action tick
-    ticks = ticks + 1
+    arm
+  task cloud_job  when armed  needs cloud
+    after(1h, finish)
+  action arm
+    armed = true
+  action finish
+    done = true
 ",
         ),
     ];
@@ -355,28 +356,71 @@ component App
         );
     }
 
-    // A task gated on `here` runs strictly on client and compiles cleanly in standalone mode.
-    let client_task = "\
+    // Pure state/clock timers and foreground `needs ui` tasks compile cleanly in standalone mode.
+    let portable_cases = [
+        (
+            "pure after timer",
+            "\
 event client started()
 
 component App
-  state armed = false
-  state done = false
+  state armed = false  persist
+  state done = false  persist
   on started
     arm
-  task in_app_timer  when armed and here
+  task follow_up  when armed
+    after(1h, finish)
+  action arm
+    armed = true
+  action finish
+    done = true
+",
+        ),
+        (
+            "pure every timer",
+            "\
+event client started()
+
+component App
+  state running = false  persist
+  state ticks = 0  persist
+  on started
+    start
+  task heartbeat  when running
+    every(10m, tick)
+  action start
+    running = true
+  action tick
+    ticks = ticks + 1
+",
+        ),
+        (
+            "foreground needs ui timer",
+            "\
+event client started()
+
+component App
+  state armed = false  persist
+  state done = false  persist
+  on started
+    arm
+  task in_app_timer  when armed  needs ui
     after(2s, finish)
   action arm
     armed = true
   action finish
     done = true
-";
-    let checked = check_with_options(&[("main.pr", client_task)], standalone_opts(), "main")
-        .expect("task gated on `here` must compile in standalone mode");
-    assert!(!checked.needs_server);
-    let (plan, server, _) = emit_with_server(&checked, &HEADER).expect("emit succeeds");
-    assert!(server.is_none());
-    assert!(plan.tables().entries.iter().all(|e| e.starts == Place::Client));
+",
+        ),
+    ];
+    for (label, src) in portable_cases {
+        let checked = check_with_options(&[("main.pr", src)], standalone_opts(), "main")
+            .unwrap_or_else(|e| panic!("{label} must compile in standalone mode: {}", e.text(&[("main.pr", src)])));
+        assert!(!checked.needs_server, "{label} must not need server");
+        let (plan, server, _) = emit_with_server(&checked, &HEADER).expect("emit succeeds");
+        assert!(server.is_none(), "{label} must emit no server bytecode");
+        assert!(plan.tables().entries.iter().all(|e| e.starts == Place::Client));
+    }
 }
 
 #[test]

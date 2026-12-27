@@ -1,10 +1,10 @@
-resource server last_seen: option<moment>
+resource last_seen: option<moment>  needs cloud
 derive away = match last_seen { case some(last_seen) => since(last_seen), case none => 0s }
-source server customer()
-source server access(name: string): boolean
-source server count(event: string, within: option<duration>): number
-source server sum(event: string, property: string, within: option<duration>): number
-source server last(event: string): option<moment>
-send server track(name: string, props?)
-send server update_customer(attributes)
-send server unset_customer(names: string[])
+source customer()  needs cloud
+source access(name: string): boolean  needs cloud
+source count(event: string, within: option<duration>): number  needs cloud
+source sum(event: string, property: string, within: option<duration>): number  needs cloud
+source last(event: string): option<moment>  needs cloud
+send track(name: string, props?)  needs cloud
+send update_customer(attributes)  needs cloud
+send unset_customer(names: string[])  needs cloud

@@ -214,6 +214,8 @@ pub enum Act {
     Slide { element: Element, value: f64 },
     /// The person chooses `value` in the `select` on the instance on top.
     Select { element: Element, value: String },
+    /// Sets the capabilities provided to the test runtime (`provide ...`).
+    Provide(Vec<String>),
     AppCloses,
     AppOpens,
     Offline,
@@ -806,6 +808,12 @@ impl<'p> Emit<'p> {
             }
             TestDoes::ExpectHas(element) => Act::ExpectHas(self.test_element(element)?),
             TestDoes::ExpectMissing(element) => Act::ExpectMissing(self.test_element(element)?),
+            TestDoes::Provide(caps) => {
+                for cap in self.m().each(caps) {
+                    self.meter.charge(cap.len());
+                }
+                Act::Provide(caps.clone())
+            }
             TestDoes::AppCloses => Act::AppCloses,
             TestDoes::AppOpens => Act::AppOpens,
             TestDoes::Offline => Act::Offline,
@@ -1889,6 +1897,7 @@ impl<'p> Emit<'p> {
             | Act::Scheme { .. }
             | Act::Motion { .. }
             | Act::TextSize(_)
+            | Act::Provide(_)
             | Act::On(_)
             | Act::ExpectRoute(_)
             | Act::ExpectEntry(_)
