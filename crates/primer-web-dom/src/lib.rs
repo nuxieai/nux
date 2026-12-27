@@ -49,6 +49,18 @@ use crate::emit_view::{
 use crate::json::{js_number, js_string};
 pub use crate::emit_css::sample_spring_linear_css;
 
+/// Optional source attribution metadata stamped onto one compiled DOM element
+/// or library widget root when passed via [`CompileOptions::element_sources`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElementSourceAttr {
+    /// Relative source location, e.g. `"main.pr:42"` or `"tools/experiments/main.pr:42"`.
+    pub src: String,
+    /// Written Primer tag name, e.g. `"button"`, `"text"`, or `"ui-chart"`.
+    pub tag: String,
+    /// Optional declaring Primer component name, e.g. `"ExperimentCard"`.
+    pub component: Option<String>,
+}
+
 /// Options controlling emitted web DOM bundle output.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompileOptions {
@@ -76,6 +88,12 @@ pub struct CompileOptions {
     /// and their typed props when lowering a `PRMP` plan to Web DOM,
     /// independently of [`Self::allow_host_features`]. Defaults to `false`.
     pub allow_library_widgets: bool,
+    /// Optional map of `(component_id, element_ordinal_in_component)` (matching
+    /// `primer_map::ElementKey`) to source attribution metadata. When present,
+    /// emitted DOM elements and library widget roots receive `data-pr-src`,
+    /// `data-pr-tag`, and (when present) `data-pr-component` independently of
+    /// [`Self::allow_host_features`]. Defaults to empty (zero overhead).
+    pub element_sources: BTreeMap<(u32, u32), ElementSourceAttr>,
 }
 
 /// Errors produced when decoding or compiling a `PRMP` plan to web DOM output.
@@ -997,7 +1015,13 @@ fn compile_plan_inner(
     let mut collector = ViewManifestCollector::default();
     let mut emit_ctx = EmitCtx::new();
 
-    let components_js = emit_components(tables, &mut css, &mut collector, &mut emit_ctx);
+    let components_js = emit_components(
+        tables,
+        &mut css,
+        &mut collector,
+        &mut emit_ctx,
+        &options.element_sources,
+    );
     css.emit_motion_keyframes(tables);
     let styles_css = css.finish();
 
