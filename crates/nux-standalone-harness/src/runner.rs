@@ -1299,6 +1299,10 @@ impl<'a> StandaloneSession<'a> {
     }
 
     fn update_device_resource(&mut self) -> Result<(), Vec<String>> {
+        self.update_device_resource_with_rest(true)
+    }
+
+    fn update_device_resource_with_rest(&mut self, try_rest: bool) -> Result<(), Vec<String>> {
         let Some(row) = self.connection else {
             return Ok(());
         };
@@ -1321,10 +1325,16 @@ impl<'a> StandaloneSession<'a> {
             changed: self.clock,
         };
         self.device.learns_connection(item.clone());
-        if self.device.is_open() && self.device.running() {
+        if self.device.running() && (self.device.is_open() || self.provided_capabilities.is_some())
+        {
             if let Some(event) = self.event_envelope(EventKind::Known { items: vec![item] }) {
                 self.deliver(event)?;
             }
+        } else if try_rest
+            && !self.device.running()
+            && (self.device.is_open() || self.has_eligible_non_ui_rest_task())
+        {
+            self.try_begin_at_rest()?;
         }
         Ok(())
     }
@@ -1528,7 +1538,7 @@ impl<'a> StandaloneSession<'a> {
     }
 
     fn due_by(&self, to: Moment) -> Option<Moment> {
-        if !self.device.is_open() {
+        if !self.device.is_open() && self.provided_capabilities.is_none() {
             return None;
         }
         self.record()?.wake().filter(|at| *at <= to)
@@ -1536,7 +1546,7 @@ impl<'a> StandaloneSession<'a> {
 
     fn set_clock(&mut self, to: Moment) -> Result<(), Vec<String>> {
         self.clock = to;
-        if !self.device.is_open() {
+        if !self.device.is_open() && self.provided_capabilities.is_none() {
             return Ok(());
         }
         if let Some(wake) = self.record().and_then(Record::wake)
@@ -3370,7 +3380,7 @@ fn run_one(
             initial_items.push(item);
         }
     }
-    if let Err(found) = session.update_device_resource() {
+    if let Err(found) = session.update_device_resource_with_rest(false) {
         return Tested {
             name: test.name.clone(),
             kind,

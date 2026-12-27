@@ -2885,7 +2885,13 @@ impl<'p, 'o> Stepping<'p, 'o> {
             return false;
         };
         let deadline = owed_task_deadline(self.t, task, from, self.record.open);
-        match verdict(self.situation(Source::Start { within: true }, row.action, deadline)) {
+        let mut v = verdict(self.situation(Source::Start { within: true }, row.action, deadline));
+        if v == Verdict::Run
+            && self.gate.is_some_and(|g| !g.task_can_run(task) || !g.action_allowed(row.action))
+        {
+            v = Verdict::Owe;
+        }
+        match v {
             Verdict::Run => {
                 self.say_started();
                 self.firing = Some((task, armed, due));
@@ -2912,7 +2918,11 @@ impl<'p, 'o> Stepping<'p, 'o> {
     /// when the record ended.
     fn run_or_owe(&mut self, due: Due, source: Source, budget: &mut Budget) -> bool {
         let deadline = owed_deadline(self.t, self.record.entry, due.from, self.record.open);
-        match verdict(self.situation(source, due.action, deadline)) {
+        let mut v = verdict(self.situation(source, due.action, deadline));
+        if v == Verdict::Run && self.gate.is_some_and(|g| !g.action_allowed(due.action)) {
+            v = if deadline.is_some() { Verdict::Owe } else { Verdict::Drop };
+        }
+        match v {
             Verdict::Run => self.run(due.action, Args::Values(due.args), budget),
             Verdict::RunElse => self.run_else(due.else_, None, budget),
             // `owe` only with a deadline. The entry's is owed by the
@@ -2936,7 +2946,10 @@ impl<'p, 'o> Stepping<'p, 'o> {
     /// at once when nothing runs. `true` when the record ended.
     fn run_else(&mut self, else_: Option<ActionId>, settling: Option<OwedAt>, budget: &mut Budget) -> bool {
         match else_ {
-            Some(action) if verdict(self.situation(Source::Else, action, None)) == Verdict::Run => {
+            Some(action)
+                if verdict(self.situation(Source::Else, action, None)) == Verdict::Run
+                    && self.gate.is_none_or(|g| g.action_allowed(action)) =>
+            {
                 self.say_started();
                 self.run_settling(action, Args::Values(Vec::new()), settling, budget)
             }
@@ -3047,6 +3060,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
     /// leaves the list as part of the commit, before the requests apply.
     fn run_settling(&mut self, action: ActionId, args: Args, settling: Option<OwedAt>, budget: &mut Budget) -> bool {
         if self.gate.is_some_and(|g| !g.action_allowed(action)) {
+            self.leave_owed(settling);
             return false;
         }
         self.told = 0;

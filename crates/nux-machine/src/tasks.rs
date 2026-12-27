@@ -436,10 +436,11 @@ fn look(
         && !gate.task_can_arm(task)
     {
         let (holds, when_horizon) = read_when(t, reads, task, row, budget)?;
-        if holds && held.state != TaskState::Spent {
+        if !holds {
+            held.state = TaskState::Idle;
+            held.key = None;
+        } else if held.state != TaskState::Spent {
             *gate_blocked = true;
-        }
-        if held.state != TaskState::Spent {
             held.state = TaskState::Idle;
             held.key = None;
         }

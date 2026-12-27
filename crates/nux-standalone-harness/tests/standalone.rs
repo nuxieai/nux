@@ -902,3 +902,267 @@ test \"scene handler respects provide override on root action\"
     let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
     assert!(passed(&tested), "provide-scene-handler failures:\n{}", failures.join("\n\n"));
 }
+
+#[test]
+fn provide_handles_device_timers_spent_reset_denied_fallback_owed_debt_and_offline() {
+    // 1. Device-only timer fires on clock advance under `provide device`.
+    let dev_timer_main = "\
+use device from \"nux/app\"
+
+component App
+  state marked: boolean = false
+
+  task watch  when device.onLine  needs device
+    after(1m, mark)
+
+  action mark
+    marked = true
+";
+    let dev_timer_test = "\
+test \"device-only timer wakes under provide device\"
+  provide device
+  expect state marked == false
+  clock +2m
+  expect state marked == true
+";
+    let files = [("main.pr", dev_timer_main), ("main.test.pr", dev_timer_test)];
+    let Compiled::Built(built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("dev timer compiles");
+    };
+    let tested = test_folder(&built, &files, "provide-dev-timer");
+    let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&tested), "provide-dev-timer failures:\n{}", failures.join("\n\n"));
+
+    // 2. Spent `when app.open needs ui` task resets when `provide none` drops
+    //    `app.open`, so the next `provide ui` fires it again.
+    let spent_reset_main = "\
+use app from \"nux/app\"
+
+routes nav
+  home \"/\"
+
+component App
+  state count: number = 0  persist
+
+  task greet  when app.open  needs ui
+    change(bump)
+
+  action bump
+    count = count + 1
+    nav = go(nav, path(\"home\"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\"
+";
+    let spent_reset_test = "\
+test \"spent ui task resets when provide none makes when false\"
+  provide ui
+  expect state count == 1
+  provide none
+  clock +1s
+  provide ui
+  expect state count == 2
+";
+    let files = [("main.pr", spent_reset_main), ("main.test.pr", spent_reset_test)];
+    let built = match compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(built) => built,
+        Compiled::Refused(refused) => panic!("spent reset refused:\n{}", refused.text(&files)),
+    };
+    let tested = test_folder(&built, &files, "provide-spent-reset");
+    let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&tested), "provide-spent-reset failures:\n{}", failures.join("\n\n"));
+
+    // 3. Expired owed task whose `else` action lacks a capability settles cleanly
+    //    without faulting `action.check`.
+    let denied_else_main = "\
+routes nav
+  home \"/\"
+  offer \"/offer\"
+
+event client started()
+
+component App
+  state armed: boolean = false
+  state expired: boolean = false
+
+  on started
+    open
+
+  task offer_due  when armed
+    after(1m, show_offer)  within 5m  else expire
+
+  action open
+    armed = true
+    nav = push(nav, path(\"home\"))
+
+  action show_offer
+    nav = push(nav, path(\"offer\"))
+
+  action expire  needs audit.write
+    expired = true
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == \"home\"
+        Home
+      if e.name == \"offer\"
+        Offer
+
+component Home
+  view
+    text \"Home\"
+
+component Offer
+  view
+    text \"Offer\"
+";
+    let denied_else_test = "\
+test \"expired owed task with denied else settles without fault\"
+  provide ui
+  event started
+  expect route home
+  provide none
+  clock +7m
+  provide ui
+  expect route home
+  expect state expired == false
+";
+    let files = [("main.pr", denied_else_main), ("main.test.pr", denied_else_test)];
+    let built = match compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(built) => built,
+        Compiled::Refused(refused) => panic!("denied else refused:\n{}", refused.text(&files)),
+    };
+    let tested = test_folder(&built, &files, "provide-denied-else");
+    let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&tested), "provide-denied-else failures:\n{}", failures.join("\n\n"));
+
+    // 4. Newly owed timed task stays owed when `provide none` + `app opens`
+    //    denies `show` via gate, then runs once `provide ui` grants `ui`.
+    let owed_debt_main = "\
+routes nav
+  offer \"/offer\"
+
+event client started()
+
+component App
+  state armed: boolean = false
+
+  on started
+    arm
+
+  task offer_due  when armed
+    after(1m, show_offer)  within 5m
+
+  action arm
+    armed = true
+
+  action show_offer
+    nav = push(nav, path(\"offer\"))
+
+  view
+    for e in stack(nav) key=e.id
+      Offer
+
+component Offer
+  view
+    text \"Offer\"
+";
+    let owed_debt_test = "\
+test \"newly owed task preserved when gate denies execution after app opens\"
+  provide none
+  event started
+  app opens
+  clock +2m
+  expect route none
+  provide ui
+  expect route offer
+";
+    let files = [("main.pr", owed_debt_main), ("main.test.pr", owed_debt_test)];
+    let Compiled::Built(built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("owed debt compiles");
+    };
+    let tested = test_folder(&built, &files, "provide-owed-debt");
+    let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&tested), "provide-owed-debt failures:\n{}", failures.join("\n\n"));
+
+    // 5. Connectivity changes (`offline`) propagate to device-only tasks while closed.
+    let offline_main = "\
+use device from \"nux/app\"
+
+event client started()
+
+component App
+  state ready: boolean = false
+  state went_offline: boolean = false
+  state kept: boolean = false
+
+  on started
+    arm
+
+  task keepalive  when ready  needs device
+    after(1h, noop)
+
+  task watch_offline  when ready and not device.onLine  needs device
+    change(mark_offline)
+
+  action arm  needs device
+    ready = true
+
+  action noop
+    kept = true
+
+  action mark_offline
+    went_offline = true
+";
+    let offline_test = "\
+test \"offline propagates to device-only task under provide device\"
+  provide device
+  event started
+  expect state ready == true
+  expect state went_offline == false
+  offline
+  expect state went_offline == true
+";
+    let files = [("main.pr", offline_main), ("main.test.pr", offline_test)];
+    let Compiled::Built(built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("offline device task compiles");
+    };
+    let tested = test_folder(&built, &files, "provide-offline-dev");
+    let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&tested), "provide-offline-dev failures:\n{}", failures.join("\n\n"));
+}
