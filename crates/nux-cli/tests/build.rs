@@ -367,3 +367,112 @@ component Launch
     assert_eq!(code, WRONG, "{text}");
     assert!(text.contains("command.flag_twice"), "{text}");
 }
+
+#[test]
+fn check_and_build_ignore_opaque_metadata_tables_in_nux_toml() {
+    let main_src = r##"routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home  presentation="cover"
+
+component Home
+  view
+    column width="100%" height="100%"
+      text "Hello" id="greeting"
+"##;
+    let test_src = r##"test "opens home"
+  event opened
+  expect text "greeting" == "Hello"
+"##;
+    let base_toml = r##"[app]
+name = "ai-queue"
+version = "1.0.0"
+host = "nuxie/workspace@1"
+"##;
+    let meta_toml = r##"[app]
+name = "ai-queue"
+version = "1.0.0"
+host = "nuxie/workspace@1"
+
+[metadata.nuxie.functions.list_queue]
+entry = "api/list_queue.ts"
+mode = "read"
+exposure = ["workspace"]
+auth = "staff"
+needs = ["records.read", "secrets.FAL_API_KEY"]
+allowed_hosts = ["api.fal.ai"]
+timeout_ms = 10000
+
+[metadata.nuxie.triggers.fal_callback]
+kind = "webhook"
+slug = "fal-callback"
+function = "list_queue"
+mode = "sync"
+
+[metadata.other]
+enabled = true
+"##;
+
+    let without_meta = Folder::texts(&[
+        ("nux.toml", base_toml),
+        ("main.pr", main_src),
+        ("main.test.pr", test_src),
+    ]);
+    let with_meta = Folder::texts(&[
+        ("nux.toml", meta_toml),
+        ("main.pr", main_src),
+        ("main.test.pr", test_src),
+    ]);
+
+    let run_check = |dir: &Path| -> (String, i32) {
+        let args = vec![OsString::from("check"), dir.as_os_str().to_os_string()];
+        let mut written = Vec::new();
+        let code = run(&args, &mut written);
+        (String::from_utf8(written).unwrap(), code)
+    };
+
+    let (check_out, check_code) = run_check(&with_meta.path);
+    assert_eq!(check_code, CLEAN, "nux check must pass with [metadata.*]:\n{check_out}");
+
+    let out_base = without_meta.path.join("out");
+    let out_meta = with_meta.path.join("out");
+    let (b1, c1) = build(&without_meta, &out_base, &["--experience", "ai-queue"]);
+    assert_eq!(c1, CLEAN, "{b1}");
+    let (b2, c2) = build(&with_meta, &out_meta, &["--experience", "ai-queue"]);
+    assert_eq!(c2, CLEAN, "{b2}");
+
+    assert_eq!(
+        fs::read(out_base.join("plan.bin")).unwrap(),
+        fs::read(out_meta.join("plan.bin")).unwrap(),
+        "[metadata.*] must not alter compiled plan bytes"
+    );
+    assert_eq!(
+        fs::read(out_base.join("manifest.json")).unwrap(),
+        fs::read(out_meta.join("manifest.json")).unwrap(),
+        "[metadata.*] must not alter compiled manifest"
+    );
+
+    // Unknown top-level section and malformed metadata are still refused by `nux check`.
+    let bad_typo = Folder::texts(&[
+        ("nux.toml", "[app]\nname = \"ai-queue\"\n[metadata_typo]\na = 1\n"),
+        ("main.pr", main_src),
+    ]);
+    let (typo_out, typo_code) = run_check(&bad_typo.path);
+    assert_eq!(typo_code, WRONG, "unknown top-level section must be refused:\n{typo_out}");
+
+    let bad_dup = Folder::texts(&[
+        ("nux.toml", "[app]\nname = \"ai-queue\"\n[metadata.nuxie.functions.q]\na = 1\na = 2\n"),
+        ("main.pr", main_src),
+    ]);
+    let (dup_out, dup_code) = run_check(&bad_dup.path);
+    assert_eq!(dup_code, WRONG, "duplicate metadata key must be refused:\n{dup_out}");
+}
