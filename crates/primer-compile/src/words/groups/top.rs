@@ -141,7 +141,7 @@ pub(crate) const WORDS: &[Word] = &[
     word(
         NEEDS,
         Place::Top,
-        "Declares capabilities required by a host `resource`, `source`, `send`, `tag`, or `export operation`: `source diff(head: number): Summary  needs drafts.read`.",
+        "Declares capabilities required by an extern, tag, task, action, or `export operation`: `needs drafts.read, draft`.",
         NEEDS_EXAMPLE,
     ),
     word(DERIVE, Place::Top, "Declares a value worked out from others, which any component of the file can read and nothing writes.", STREAK),
