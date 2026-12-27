@@ -392,7 +392,7 @@ routes nav
 
 event client started()
 
-resource client owned: map(enum<\"annual\", \"monthly\", \"yearly\">, boolean)
+resource owned: map(enum<\"annual\", \"monthly\", \"yearly\">, boolean)  needs client
 
 component App
   state due = false
@@ -511,8 +511,8 @@ event client started()
 shape Lamp
   lamp: number
   label: string
-source client variant_of(name: string)
-source server look(name: string): Lamp
+source variant_of(name: string)  needs client
+source look(name: string): Lamp  needs server
 
 component App
   resource headline: enum<\"calm\", \"sleep\"> = variant_of(name=\"headline\")
@@ -689,12 +689,12 @@ routes nav
 
 event client started()
 
-resource client notes: map(enum<\"annual\", \"monthly\">, string)
+resource notes: map(enum<\"annual\", \"monthly\">, string)  needs client
 shape Answered
   note: string
 shape Customer
   plan: option<string>
-send client ask(): Answered
+send ask(): Answered  needs client
 
 component App
   resource who: Customer = customer()
@@ -764,7 +764,7 @@ fn carrying_many(count: usize, steps: &str) -> Tested {
         "\
 event client started()
 
-resource client note: string
+resource note: string  needs client
 shape Answered
 {fields}send client ask(): Answered
 
@@ -859,7 +859,7 @@ fn answering(name: &str, steps: &str) -> Tested {
         "\
 event client started()
 
-send client {name}(): Landing
+send {name}(): Landing  needs client
 shape Landing
   got_it: boolean
 
@@ -937,7 +937,7 @@ fn a_send_s_name_begins_only_the_step_that_answers_it() {
         if STEP_WORDS.contains(name) || VALUE_WORDS.contains(name) {
             // A call or a step written with the word is the word's own form,
             // or refused by the reader, so the declaration is checked alone.
-            let declared = format!("send client {name}(): Landing\nshape Landing\n  got_it: boolean\ncomponent App\n");
+            let declared = format!("send {name}(): Landing  needs client\nshape Landing\n  got_it: boolean\ncomponent App\n");
             let refusals = check(&[("main.pr", &declared)], "main").err().unwrap_or_else(|| panic!("a send named `{name}` compiled")).refusals;
             let named = format!("`{name}` is a word of the language");
             let at_declaration = |refusal: &&refusals::Refusal| {
@@ -984,9 +984,9 @@ shape Done
 shape Code
   code: string
   label: string
-send client redeem(code: string, count: number): Done
-send client ping(): Done
-resource client codes: map(enum<\"annual\", \"monthly\", \"lifetime\">, Code)
+send redeem(code: string, count: number): Done  needs client
+send ping(): Done  needs client
+resource codes: map(enum<\"annual\", \"monthly\", \"lifetime\">, Code)  needs client
 
 component App
   resource yearly = product(ios=\"app.yearly\", android=\"app:yearly\")
@@ -1111,7 +1111,7 @@ event client started()
 shape Availability
   taken: boolean
 
-source server check_username(name: string): Availability
+source check_username(name: string): Availability  needs server
 
 component Signup
   state name = \"ada\"
@@ -1182,9 +1182,9 @@ fn a_resource_s_bodies_ask_the_host_as_a_derive_s_body_does() {
     let program = |derive: &str, when: &str, until: &str| {
         format!(
             "use count from \"nuxie/person\"\n\
-             resource client flag: boolean\n\
+             resource flag: boolean  needs client\n\
              shape Availability\n  taken: boolean\n\
-             source server check_username(name: string): Availability\n\
+             source check_username(name: string): Availability  needs server\n\
              component App\n  resource bought = count(\"purchase\")\n  state name = \"ada\"\n  derive d = {derive}\n  \
              resource check = check_username(name=name)  when {when}\n  \
              task w  when {until}  needs ui\n    change(leave)\n  \

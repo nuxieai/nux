@@ -13,7 +13,7 @@
 //!
 //! Capabilities fall into two cleanly separated classes:
 //! - [`CoreCapability`]: built-in execution/effect capabilities (`ui`,
-//!   `device`, `cloud`, `host_ui`, `draft`) checked against the runtime context
+//!   `client`, `server`, `host_ui`, `draft`) checked against the runtime context
 //!   and used to derive `OperationMode` (`read` vs `stage_draft`). These never
 //!   leak into domain manifest allowlists (`[capabilities].required`).
 //! - [`CapabilityPattern`]: dotted domain capability identifiers or `<param>`
@@ -45,10 +45,10 @@ pub const MAX_IMPORTED_LIBRARIES: usize = 1024;
 pub enum CoreCapability {
     /// Active foreground view / navigation / haptic surface.
     Ui,
-    /// Customer device-local state, store, and OS APIs.
-    Device,
-    /// Connected server / cloud execution (absent in standalone mode).
-    Cloud,
+    /// Customer app/client runtime state, store, and OS APIs.
+    Client,
+    /// Connected server execution (absent in standalone mode).
+    Server,
     /// Trusted Workspace shell UI intent (forbidden in headless `export operation`).
     HostUi,
     /// Active mutable Draft scope (marks an `export operation` as `stage_draft`).
@@ -60,8 +60,8 @@ impl CoreCapability {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Ui => "ui",
-            Self::Device => "device",
-            Self::Cloud => "cloud",
+            Self::Client => "client",
+            Self::Server => "server",
             Self::HostUi => "host_ui",
             Self::Draft => "draft",
         }
@@ -71,8 +71,8 @@ impl CoreCapability {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "ui" => Some(Self::Ui),
-            "device" => Some(Self::Device),
-            "cloud" => Some(Self::Cloud),
+            "client" => Some(Self::Client),
+            "server" => Some(Self::Server),
             "host_ui" => Some(Self::HostUi),
             "draft" => Some(Self::Draft),
             _ => None,
@@ -121,7 +121,7 @@ impl CapabilityPattern {
 pub struct DeclaredNeeds {
     /// Span of the entire `needs` clause.
     pub span: Span,
-    /// Built-in core capabilities (`ui`, `device`, `cloud`, `host_ui`, `draft`),
+    /// Built-in core capabilities (`ui`, `client`, `server`, `host_ui`, `draft`),
     /// each paired with its source span.
     pub core: Vec<(Span, CoreCapability)>,
     /// Dotted domain capabilities or `<param>` templates.
@@ -149,9 +149,9 @@ impl DeclaredNeeds {
         self.has_core(CoreCapability::Draft)
     }
 
-    /// Whether this declaration requires the cloud/server runtime (`needs cloud`).
-    pub fn is_cloud(&self) -> bool {
-        self.has_core(CoreCapability::Cloud)
+    /// Whether this declaration requires the server runtime (`needs server`).
+    pub fn is_server(&self) -> bool {
+        self.has_core(CoreCapability::Server)
     }
 
     /// First domain pattern using a `<param>` placeholder, if any.
@@ -160,9 +160,9 @@ impl DeclaredNeeds {
     }
 
     /// First core capability forbidden inside a headless `export operation`
-    /// (`host_ui`, `ui`, or `device`), with its source span.
+    /// (`host_ui`, `ui`, or `client`), with its source span.
     pub fn forbidden_operation_core(&self) -> Option<(Span, CoreCapability)> {
-        [CoreCapability::HostUi, CoreCapability::Ui, CoreCapability::Device]
+        [CoreCapability::HostUi, CoreCapability::Ui, CoreCapability::Client]
             .into_iter()
             .find_map(|cap| self.core_span(cap).map(|span| (span, cap)))
     }
@@ -217,22 +217,21 @@ impl DeclaredNeeds {
         missing
     }
 
-    /// Validates that an explicit `client`/`server` side does not contradict
-    /// core placement capabilities (`cloud` vs `ui`/`device`/`host_ui`).
+    /// Validates that core placement capabilities on an extern do not
+    /// contradict each other (`server` vs `ui`/`client`/`host_ui`).
     pub fn validate_side_consistency(&self, place: Side) -> Option<(Span, String)> {
         match place {
             Side::Client | Side::Web => {
-                let span = self.core_span(CoreCapability::Cloud)?;
+                let span = self.core_span(CoreCapability::Server)?;
                 Some((
                     span,
-                    "`needs cloud` cannot be declared on a `client` declaration; drop `client` or use `server`"
-                        .to_owned(),
+                    "`needs server` cannot be combined with client capabilities".to_owned(),
                 ))
             }
             Side::Server => {
                 let (span, cap) = [
                     CoreCapability::Ui,
-                    CoreCapability::Device,
+                    CoreCapability::Client,
                     CoreCapability::HostUi,
                 ]
                 .into_iter()
@@ -240,7 +239,7 @@ impl DeclaredNeeds {
                 Some((
                     span,
                     format!(
-                        "`needs {}` cannot be declared on a `server` declaration",
+                        "`needs {}` cannot be combined with `needs server`",
                         cap.as_str()
                     ),
                 ))
@@ -249,13 +248,13 @@ impl DeclaredNeeds {
     }
 }
 
-/// Bitset of inferred or declared built-in core capabilities (`ui`, `device`,
-/// `cloud`, `host_ui`, `draft`).
+/// Bitset of inferred or declared built-in core capabilities (`ui`, `client`,
+/// `server`, `host_ui`, `draft`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CoreNeeds {
     pub ui: bool,
-    pub device: bool,
-    pub cloud: bool,
+    pub client: bool,
+    pub server: bool,
     pub host_ui: bool,
     pub draft: bool,
 }
@@ -264,8 +263,8 @@ impl CoreNeeds {
     pub fn from_declared(needs: &DeclaredNeeds) -> Self {
         Self {
             ui: needs.has_core(CoreCapability::Ui),
-            device: needs.has_core(CoreCapability::Device),
-            cloud: needs.has_core(CoreCapability::Cloud),
+            client: needs.has_core(CoreCapability::Client),
+            server: needs.has_core(CoreCapability::Server),
             host_ui: needs.has_core(CoreCapability::HostUi),
             draft: needs.has_core(CoreCapability::Draft),
         }
@@ -273,14 +272,14 @@ impl CoreNeeds {
 
     pub fn merge(&mut self, other: Self) {
         self.ui |= other.ui;
-        self.device |= other.device;
-        self.cloud |= other.cloud;
+        self.client |= other.client;
+        self.server |= other.server;
         self.host_ui |= other.host_ui;
         self.draft |= other.draft;
     }
 
     pub fn needs_client(self) -> bool {
-        self.ui || self.device || self.host_ui
+        self.ui || self.client || self.host_ui
     }
 
     pub fn iter(self) -> Vec<CoreCapability> {
@@ -288,11 +287,11 @@ impl CoreNeeds {
         if self.ui {
             out.push(CoreCapability::Ui);
         }
-        if self.device {
-            out.push(CoreCapability::Device);
+        if self.client {
+            out.push(CoreCapability::Client);
         }
-        if self.cloud {
-            out.push(CoreCapability::Cloud);
+        if self.server {
+            out.push(CoreCapability::Server);
         }
         if self.host_ui {
             out.push(CoreCapability::HostUi);
@@ -314,12 +313,12 @@ impl CoreNeeds {
     }
 }
 
-/// Whether a raw syntax `NeedsClause` lists the core `cloud` capability.
-pub(crate) fn clause_has_cloud(clause: &NeedsClause) -> bool {
+/// Whether a raw syntax `NeedsClause` lists the core `server` capability.
+pub(crate) fn clause_has_server(clause: &NeedsClause) -> bool {
     clause
         .items
         .iter()
-        .any(|item| item.pattern == CoreCapability::Cloud.as_str())
+        .any(|item| item.pattern == CoreCapability::Server.as_str())
 }
 
 /// Formats a non-empty list of capability names as a `needs a, b` clause
@@ -429,7 +428,7 @@ pub fn parse_capability_pattern(pattern: &str) -> Result<Vec<CapabilitySegment>,
     if !pattern.contains('<') && !pattern.contains('>') {
         if !is_valid_capability_id(pattern) {
             return Err(format!(
-                "invalid capability identifier `{pattern}` (expected a core capability like `ui`, `device`, `cloud`, `host_ui`, `draft`, or a lowercase dotted id like `drafts.read`)"
+                "invalid capability identifier `{pattern}` (expected a core capability like `ui`, `client`, `server`, `host_ui`, `draft`, or a lowercase dotted id like `drafts.read`)"
             ));
         }
         return Ok(vec![CapabilitySegment::Literal(pattern.to_owned())]);

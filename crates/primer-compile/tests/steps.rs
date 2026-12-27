@@ -179,11 +179,11 @@ shape Booking
   seats: Seat[]
   upgrade: option<enum<\"gold\", \"silver\", \"bronze\">>
 
-send server warm(m: enum<\"calm\", \"busy\">): Weather
+send warm(m: enum<\"calm\", \"busy\">): Weather  needs server
   Weather(mood=m)
 
 
-send server book(tier: enum<\"gold\", \"silver\", \"bronze\">, upgrade: option<enum<\"gold\", \"silver\", \"bronze\">>): Booking
+send book(tier: enum<\"gold\", \"silver\", \"bronze\">, upgrade: option<enum<\"gold\", \"silver\", \"bronze\">>): Booking  needs server
   Booking(seats=[Seat(tier=tier, row=1)], upgrade=upgrade)
 
 component App
@@ -262,8 +262,8 @@ fn one_name(word: &str, name: &str, other: &str) -> String {
 /// test calls `work`, `b`'s, which the root's file brings in.
 #[test]
 fn two_sends_with_steps_of_one_name_are_refused() {
-    let a = format!("{DONE}\nsend server work(): Done\n  Done(ok=true)\n");
-    let b = format!("{DONE}\nsend server work(): Done\n  Done(ok=false)\n");
+    let a = format!("{DONE}\nsend work(): Done  needs server\n  Done(ok=true)\n");
+    let b = format!("{DONE}\nsend work(): Done  needs server\n  Done(ok=false)\n");
     let main = format!("use work from \"b\"\n\n{ROOT}");
     let files = [("main.pr", main.as_str()), ("main.test.pr", "test \"b's work\"\n  call work\n"), ("a.pr", a.as_str()), ("b.pr", b.as_str())];
     assert_eq!(refusals_of(&files), [("host.one_name".to_owned(), "b".to_owned(), "send".to_owned(), one_name("send", "work", "a"))]);
@@ -273,8 +273,8 @@ fn two_sends_with_steps_of_one_name_are_refused() {
 /// and steps of the same name: the host knows both by the name alone.
 #[test]
 fn a_told_send_and_an_answered_send_with_steps_of_one_name_are_refused() {
-    let a = "send server note(text: string)\nsend server work(text: string)\n  note(text=text)\n";
-    let b = format!("{DONE}\nsend server work(text: string): Done\n  Done(ok=true)\n");
+    let a = "send note(text: string)  needs server\nsend work(text: string)  needs server\n  note(text=text)\n";
+    let b = format!("{DONE}\nsend work(text: string): Done  needs server\n  Done(ok=true)\n");
     let files = [("main.pr", ROOT), ("a.pr", a), ("b.pr", b.as_str())];
     assert_eq!(refusals_of(&files), [("host.one_name".to_owned(), "a".to_owned(), "send".to_owned(), one_name("send", "work", "b"))]);
 }
@@ -296,8 +296,8 @@ component App
   action start
     send done = work()
 ";
-    let a = format!("{DONE}\nsend server work(): Done\n");
-    let b = format!("{DONE}\nsend server work(): Done\n  Done(ok=true)\n");
+    let a = format!("{DONE}\nsend work(): Done  needs server\n");
+    let b = format!("{DONE}\nsend work(): Done  needs server\n  Done(ok=true)\n");
     let files = [("main.pr", main), ("a.pr", a.as_str()), ("b.pr", b.as_str())];
     assert_eq!(refusals_of(&files), [("host.one_name".to_owned(), "b".to_owned(), "send".to_owned(), one_name("send", "work", "a"))]);
 }
@@ -307,9 +307,9 @@ component App
 /// call is refused where it is written.
 #[test]
 fn a_step_that_calls_another_declaration_than_the_entry_of_its_name_is_refused() {
-    let a = format!("{DONE}\nsend server x(): Done\n");
-    let b = format!("{DONE}\nsend server x(): Done\n  Done(ok=true)\n");
-    let c = "use x, Done from \"a\"\n\nsend server start(): Done\n  let d = x()\n  d\n";
+    let a = format!("{DONE}\nsend x(): Done  needs server\n");
+    let b = format!("{DONE}\nsend x(): Done  needs server\n  Done(ok=true)\n");
+    let c = "use x, Done from \"a\"\n\nsend start(): Done  needs server\n  let d = x()\n  d\n";
     let files = [("main.pr", ROOT), ("a.pr", a.as_str()), ("b.pr", b.as_str()), ("c.pr", c)];
     assert_eq!(refusals_of(&files), [("host.one_name".to_owned(), "c".to_owned(), "let".to_owned(), one_name("send", "x", "b"))]);
 }
@@ -343,22 +343,22 @@ const TABLE_DECLS: &str = "\
 shape Contact
   id: string
 
-send server note(text: string)
-send server log(text: string)
+send note(text: string)  needs server
+send log(text: string)  needs server
   note(text=text)
-send server create(email: string): Contact
-send server make(email: string): Contact
+send create(email: string): Contact  needs server
+send make(email: string): Contact  needs server
   Contact(id=email)
-source server lookup(email: string): Contact
-source client nearby(email: string): Contact
-send client ask(email: string): Contact
-send client ping(text: string)
-send server keep_contact(c: Contact)
-send server keep_text(t: string)
-send server keep_number(n: number)
+source lookup(email: string): Contact  needs server
+source nearby(email: string): Contact  needs client
+send ask(email: string): Contact  needs client
+send ping(text: string)  needs client
+send keep_contact(c: Contact)  needs server
+send keep_text(t: string)  needs server
+send keep_number(n: number)  needs server
 derive limit = 3
 fn twice(x: number): number = x * 2
-resource server rate: number
+resource rate: number  needs server
 ";
 
 /// The program that writes `x`, of type `ty`, at `position` in a send's
@@ -371,11 +371,11 @@ fn table_program(x: &str, ty: &str, position: &str) -> String {
         _ => (format!("keep_text(t={x})"), x.to_string()),
     };
     let body = match position {
-        "let" => format!("send server probe(email: string)\n  let given = \"x\"\n  let v = {x}\n"),
-        "own" => format!("send server probe(email: string)\n  let given = \"x\"\n  {x}\n"),
-        "arg" => format!("send server probe(email: string)\n  let given = \"x\"\n  {keep}\n"),
-        "cond" => format!("send server probe(email: string)\n  let given = \"x\"\n  if {cond}\n    note(text=\"y\")\n"),
-        _ => format!("send server probe(email: string): Contact\n  let given = \"x\"\n  {x}\n"),
+        "let" => format!("send probe(email: string)  needs server\n  let given = \"x\"\n  let v = {x}\n"),
+        "own" => format!("send probe(email: string)  needs server\n  let given = \"x\"\n  {x}\n"),
+        "arg" => format!("send probe(email: string)  needs server\n  let given = \"x\"\n  {keep}\n"),
+        "cond" => format!("send probe(email: string)  needs server\n  let given = \"x\"\n  if {cond}\n    note(text=\"y\")\n"),
+        _ => format!("send probe(email: string): Contact  needs server\n  let given = \"x\"\n  {x}\n"),
     };
     format!("{TABLE_DECLS}\n{body}\n{ROOT}")
 }
@@ -470,9 +470,9 @@ fn a_name_spelled_near_one_a_step_reaches_is_answered_as_that_name_written() {
 /// the root to ask it from.
 #[test]
 fn a_let_of_steps_spelled_near_a_source_of_the_server_gets_the_edit_to_it() {
-    let main = format!("source server lookup(email: string): number
+    let main = format!("source lookup(email: string): number  needs server
 
-send server probe(email: string)
+send probe(email: string)  needs server
   let result = lookupp(email=email)
 
 {ROOT}");
@@ -504,10 +504,10 @@ shape Contact
   id: string
 
 fn twice(x: number): number = x * 2
-send server keep_contact(c: Contact)
-send server keep_text(t: string)
-send server keep_number(n: number)
-send server keep_maybe(c: option<Contact>)
+send keep_contact(c: Contact)  needs server
+send keep_text(t: string)  needs server
+send keep_number(n: number)  needs server
+send keep_maybe(c: option<Contact>)  needs server
 ";
 
 /// `lines` indented by `by` spaces, each line.
@@ -546,8 +546,8 @@ fn each_form_of_value_reads_the_same_as_the_last_line_and_as_a_let() {
     let params = "email: string, vip: boolean, tier: enum<\"gold\", \"silver\">";
     let mut wrong = Vec::new();
     for (form, lines, ty) in FORMS {
-        let last = format!("{FORM_DECLS}\nsend server probe({params}): Contact\n{}\n{ROOT}", indented(lines, 2));
-        let in_steps = format!("{FORM_DECLS}\nsend server probe({params})\n  let v =\n{}  {}\n\n{ROOT}", indented(lines, 4), keep(ty));
+        let last = format!("{FORM_DECLS}\nsend probe({params}): Contact  needs server\n{}\n{ROOT}", indented(lines, 2));
+        let in_steps = format!("{FORM_DECLS}\nsend probe({params})  needs server\n  let v =\n{}  {}\n\n{ROOT}", indented(lines, 4), keep(ty));
         let in_action = format!(
             "event client started()\n\n{FORM_DECLS}\ncomponent App\n  on started\n    begin\n  action begin\n    let email = \"a\"\n    let vip = true\n    let tier = \"gold\"\n    let v =\n{}    {}\n",
             indented(lines, 6),
@@ -568,14 +568,14 @@ fn each_form_of_value_reads_the_same_as_the_last_line_and_as_a_let() {
 #[test]
 fn a_block_if_last_is_refused_with_the_conditional_value_to_write() {
     let main = format!(
-        "{FORM_DECLS}\nsend server probe(vip: boolean): Contact\n  if vip\n    Contact(id=\"vip\")\n  else\n    Contact(id=\"regular\")\n\n{ROOT}"
+        "{FORM_DECLS}\nsend probe(vip: boolean): Contact  needs server\n  if vip\n    Contact(id=\"vip\")\n  else\n    Contact(id=\"regular\")\n\n{ROOT}"
     );
     let refusals = refusals_of(&[("main.pr", main.as_str())]);
     let (id, file, at, message) = &refusals[0];
     assert_eq!((id.as_str(), file.as_str(), at.as_str()), ("steps.answer", "main", "if"), "{refusals:#?}");
     assert!(message.contains("`condition ? one : other`"), "{message}");
     let fixed = format!(
-        "{FORM_DECLS}\nsend server probe(vip: boolean): Contact\n  vip ? Contact(id=\"vip\") : Contact(id=\"regular\")\n\n{ROOT}"
+        "{FORM_DECLS}\nsend probe(vip: boolean): Contact  needs server\n  vip ? Contact(id=\"vip\") : Contact(id=\"regular\")\n\n{ROOT}"
     );
     assert_eq!(said(&fixed), "ok");
 }
@@ -589,13 +589,13 @@ event client started()
 shape Done
   ok: boolean
 
-send server lookup(): Done
+send lookup(): Done  needs server
 
-send server inner(): Done
+send inner(): Done  needs server
   let d = lookup()
   d
 
-send server outer(): Done
+send outer(): Done  needs server
   let d = inner()
   d
 
@@ -646,7 +646,7 @@ fn the_two_plans_agree_on_which_names_are_steps() {
 /// answer in a mutation of the type written.
 #[test]
 fn a_let_of_a_source_with_no_answer_type_states_its_own() {
-    let crm = format!("{}source server find_contact(email: string)\n", CONNECTOR[2].1);
+    let crm = format!("{}source find_contact(email: string)  needs server\n", CONNECTOR[2].1);
     let main = CONNECTOR[0].1.replacen(
         "  let contact = create_contact(email=email, source=\"coach_offer\")\n",
         "  let contact: Contact = find_contact(email=email)\n",

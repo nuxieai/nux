@@ -104,10 +104,10 @@ fn an_entry_is_a_value_and_is_not_joined_saved_or_sent() {
     for (anchor, members, lines, label, marked) in refused_cases {
         refused_marked(&entry_formed(members, lines, label), "entry.value", anchor, marked);
     }
-    let sent = entry_read("", "", "\"x\"").replace("component App\n", "send server tell(at: Entry)\n\ncomponent App\n");
+    let sent = entry_read("", "", "\"x\"").replace("component App\n", "send tell(at: Entry)  needs server\n\ncomponent App\n");
     refused_marked(&sent, "entry.value", "tell(at: ", "|Entry");
     // What a source is handed: refused where the host is handed it.
-    let asked = entry_read("", "", "\"x\"").replace("component App\n", "source server told(at: Entry): string\n\ncomponent App\n");
+    let asked = entry_read("", "", "\"x\"").replace("component App\n", "source told(at: Entry): string  needs server\n\ncomponent App\n");
     refused_first_marked(&asked, "entry.value", "told(at: ", "|Entry");
     // A shape's field may be an entry, and a shape that holds one, itself
     // or in a shape it holds, is what an entry is: it checks clean and is
@@ -131,7 +131,7 @@ fn an_entry_is_a_value_and_is_not_joined_saved_or_sent() {
             panic!("the plan is written and loads\n{source}\n{refused:#?}");
         }
     }
-    let sent = boxed("", "", "\"x\"").replace("component App\n", "send server tell(at: Outer)\n\ncomponent App\n");
+    let sent = boxed("", "", "\"x\"").replace("component App\n", "send tell(at: Outer)  needs server\n\ncomponent App\n");
     refused_marked(&sent, "entry.value", "tell(at: ", "|Outer");
     let kept = boxed("\n  state kept: Box = Box(x=\"a\")  persist\n", "", "\"x\"");
     refused_marked(&kept, "entry.value", "state kept", "|persist");
@@ -178,10 +178,10 @@ fn a_router_is_handed_on_and_not_compared_held_or_sent() {
         refused_marked(&entry_read(members, lines, "\"x\""), "router.value", anchor, marked);
     }
     let declared: [(&str, &str, &str); 4] = [
-        ("send server tell(at: Router)\n\n", "tell(at: ", "|Router"),
+        ("send tell(at: Router)  needs server\n\n", "tell(at: ", "|Router"),
         ("shape Box\n  at: Router\n\n", "shape Box", "|Router"),
-        ("source server f(at: Router): number\n\n", "f(at: ", "|Router"),
-        ("source client f(at: number): Router\n\n", "f(at: number): ", "|Router"),
+        ("source f(at: Router): number  needs server\n\n", "f(at: ", "|Router"),
+        ("source f(at: number): Router  needs client\n\n", "f(at: number): ", "|Router"),
     ];
     for (top, anchor, marked) in declared {
         let source = entry_read("", "", "\"x\"").replace("component App\n", &format!("{top}component App\n"));
@@ -202,7 +202,7 @@ fn a_router_is_handed_on_and_not_compared_held_or_sent() {
 fn a_read_states_no_router_or_entry() {
     let read = |ty: &str| {
         entry_read(&format!("\n  resource held: {ty} = quote()\n"), "", "\"x\"")
-            .replace("component App\n", "source server quote()\n\nshape Box\n  n: number\n  at: Entry\n\ncomponent App\n")
+            .replace("component App\n", "source quote()  needs server\n\nshape Box\n  n: number\n  at: Entry\n\ncomponent App\n")
     };
     use refusals::Written::{EntryValueHost, RouterValueHost};
     let cases = [
@@ -1069,8 +1069,8 @@ event client started()
 
 event server refunded()
 
-resource client late: boolean
-resource client tag: string
+resource late: boolean  needs client
+resource tag: string  needs client
 
 component App
   on started
@@ -1241,7 +1241,7 @@ fn every_place_the_loader_refuses_an_entry_or_a_router_the_checker_refuses_first
             },
         }
     };
-    let asked = "send server ask(): Answer\n";
+    let asked = "send ask(): Answer  needs server\n";
     let asking = "  action ask_now\n    send got = ask()\n";
     // (the place, its fill with `{T}` for the type and `{start}` for its
     // start, whether it needs a start, what refuses it: `None` for the
@@ -1259,13 +1259,13 @@ fn every_place_the_loader_refuses_an_entry_or_a_router_the_checker_refuses_first
             Some("syntax.after_end"),
         ),
         ("an event an `on` hears", &[("{top}", "event client went(at: {T})\n"), ("{members}", "  on went\n    take\n")], false, None),
-        ("a resource of the device", &[("{top}", "resource client held: {T}\n")], false, None),
-        ("a resource of the server", &[("{top}", "resource server held: {T}\n")], false, None),
-        ("a source's answer", &[("{top}", "source server look(): {T}\n")], false, None),
-        ("a send's answer", &[("{top}", "send server save(): {T}\n")], false, None),
-        ("a device send's answer", &[("{top}", "send client save(): {T}\n")], false, None),
-        ("a device source's answer", &[("{top}", "source client look(): {T}\n")], false, None),
-        ("what a send hands the server", &[("{top}", "send server tell(at: Answer, row: {T})\n")], false, None),
+        ("a resource of the device", &[("{top}", "resource held: {T}  needs client\n")], false, None),
+        ("a resource of the server", &[("{top}", "resource held: {T}  needs server\n")], false, None),
+        ("a source's answer", &[("{top}", "source look(): {T}  needs server\n")], false, None),
+        ("a send's answer", &[("{top}", "send save(): {T}  needs server\n")], false, None),
+        ("a device send's answer", &[("{top}", "send save(): {T}  needs client\n")], false, None),
+        ("a device source's answer", &[("{top}", "source look(): {T}  needs client\n")], false, None),
+        ("what a send hands the server", &[("{top}", "send tell(at: Answer, row: {T})  needs server\n")], false, None),
         ("a state of the root marked `persist`", &[("{members}", "  state held: {T} = {start}  persist\n")], true, None),
         ("a state of a component marked `persist`", &[("{page}", "  state held: {T} = {start}  persist\n")], true, Some("persist.root")),
         ("a second router state of the root marked `persist`", &[("{members}", "  state other: Router = nav  persist\n")], false, Some("state.start_not_fixed")),
@@ -1340,7 +1340,7 @@ shape Plain
 shape Answer
   ok: boolean
 
-source server look(q: string): Answer
+source look(q: string): Answer  needs server
 
 fn same(x: string): string = x
 

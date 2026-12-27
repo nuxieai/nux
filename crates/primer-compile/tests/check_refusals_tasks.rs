@@ -75,7 +75,7 @@ fn a_task_whose_action_sends_to_the_client_needs_here() {
     let program = |when: &str| {
         let root = BASE.split("\ncomponent Home").next().unwrap();
         format!(
-            "send client buzz()\n{root}  state ready = false\n  task w  when {when}\n    after(1h, nudge)\n  action nudge\n    ping\n  action ping\n    buzz()\n\ncomponent Home\n  props\n    close: action\n"
+            "send buzz()  needs client\n{root}  state ready = false\n  task w  when {when}\n    after(1h, nudge)\n  action nudge\n    ping\n  action ping\n    buzz()\n\ncomponent Home\n  props\n    close: action\n"
         )
     };
     clean(&[("main.pr", &program("ready  needs ui"))]);
@@ -88,7 +88,7 @@ fn a_task_whose_action_sends_to_the_client_needs_here() {
 /// root.
 fn reading_the_device(lines: &str) -> String {
     format!(
-        "use product from \"nux/store\"\nresource client late: boolean\nresource client seen: boolean\n\ncomponent App\n  resource pro = product(ios=\"app.pro\", android=\"pro\")\n  state ready = false\n  derive pro_owned = pro.owned\n{lines}  action mark\n    ready = true\n  action leave\n    exit\n"
+        "use product from \"nux/store\"\nresource late: boolean  needs client\nresource seen: boolean  needs client\n\ncomponent App\n  resource pro = product(ios=\"app.pro\", android=\"pro\")\n  state ready = false\n  derive pro_owned = pro.owned\n{lines}  action mark\n    ready = true\n  action leave\n    exit\n"
     )
 }
 
@@ -122,7 +122,7 @@ fn a_task_that_reads_what_only_the_device_knows_needs_here() {
     refused(&timed_task("pro_owned"), "task.device_timer", "after(10s, mark)");
     let keyed = reading_the_device("  task w  when ready key=late\n    after(10s, mark)\n");
     refused(&keyed, "task.device_timer", "after(10s, mark)");
-    assert!(message_of(&timed_task("pro_owned")).contains("this task's `when` reads `pro`, which only the person's device knows"));
+    assert!(message_of(&timed_task("pro_owned")).contains("this task's `when` reads `pro`, which only the client knows"));
     assert!(message_of(&timed_task("not seen")).contains("reads `seen`"));
     assert!(message_of(&keyed).contains("this task's key reads `late`"));
 }
@@ -138,9 +138,9 @@ fn a_task_that_reads_what_only_the_device_knows_has_no_timer() {
     for schedule in ["after(10s, mark)", "every(1h, mark)", "after(next 18:00, mark)"] {
         refused(&task(schedule), "task.device_timer", schedule);
     }
-    assert!(message_of(&task("after(10s, mark)")).contains("add `needs device`"));
+    assert!(message_of(&task("after(10s, mark)")).contains("add `needs client`"));
     // Fix 1: declare `needs device` on the task.
-    let marked = reading_the_device("  task w  when pro.owned  needs device\n    after(10s, leave)\n");
+    let marked = reading_the_device("  task w  when pro.owned  needs client\n    after(10s, leave)\n");
     clean(&[("main.pr", &marked)]);
     // Fix 2: `change` sets state, and a second task is timed from it.
     let fixed = reading_the_device(
@@ -162,7 +162,7 @@ fn what_a_server_event_runs_reads_nothing_only_the_device_knows() {
         let source = reading_the_device(&format!(
             "  state asked = false\n  on lapsed\n    begin\n  task check  when asked  needs ui\n    change(open)\n{lines}  action open\n    asked = false\n    nav = push(nav, path(\"home\"))\n"
         ));
-        let sends = if lines.contains("save()") { "shape Saved\n  id: string\nsend server save(): Saved\n" } else { "" };
+        let sends = if lines.contains("save()") { "shape Saved\n  id: string\nsend save(): Saved  needs server\n" } else { "" };
         let source = source.replacen("\ncomponent App\n", &format!("{sends}routes nav\n  home \"/home\"\n\nevent {side} lapsed()\n\ncomponent App\n"), 1);
         format!("{source}  view\n    for e in stack(nav) key=e.id\n      Home\n\ncomponent Home\n")
     };
@@ -341,9 +341,9 @@ component App
     let bad_steps = "\
 use app from \"nux/app\"
 
-send server notify(flag: boolean)
+send notify(flag: boolean)  needs server
 
-send server run()
+send run()  needs server
   notify(flag=app.open)
 
 event client started()
@@ -572,7 +572,7 @@ action open  needs ui
   action buy
     needs
       ui
-      device
+      client
     send bought = purchase(pro)",
     );
     clean(&[("main.pr", &ok)]);
@@ -581,12 +581,12 @@ action open  needs ui
     let missing_ui = base.replace(
         "{actions}",
         "\
-action open  needs cloud
+action open  needs server
     nav = push(nav, path(\"home\"))",
     );
     refused_nth(&missing_ui, "action.needs", "open", 1);
 
-    // Missing `device` on an action calling `purchase` (`needs ui, device`) refuses with `action.needs`.
+    // Missing `client` on an action calling `purchase` (`needs ui, client`) refuses with `action.needs`.
     let missing_device = base.replace(
         "{actions}",
         "\
@@ -596,7 +596,7 @@ action open  needs ui
     );
     let err = refusals_of(&[("main.pr", &missing_device)]);
     assert_eq!(err.iter().map(|r| r.id).collect::<Vec<_>>(), vec!["action.needs"]);
-    assert!(err[0].message.contains("`device`"), "{}", err[0].message);
+    assert!(err[0].message.contains("`client`"), "{}", err[0].message);
 }
 
 #[test]
@@ -624,7 +624,7 @@ component Home
 ";
     let test_ok = "\
 test \"provide capabilities\"
-  provide ui, device, drafts.read
+  provide ui, client, drafts.read
   event started
   expect route home
   provide none
@@ -634,7 +634,7 @@ test \"provide capabilities\"
         .unwrap_or_else(|e| panic!("provide test must compile: {e:#?}"));
     assert!(matches!(
         &tests[0].steps[0].act,
-        Act::Provide(caps) if caps == &vec!["device".to_owned(), "drafts.read".to_owned(), "ui".to_owned()]
+        Act::Provide(caps) if caps == &vec!["client".to_owned(), "drafts.read".to_owned(), "ui".to_owned()]
     ));
     assert!(matches!(
         &tests[0].steps[3].act,
@@ -697,7 +697,7 @@ component App
   state armed = false  persist
   on started
     arm
-  task t  when armed  needs device
+  task t  when armed  needs client
     after(1h, show)  within 6h
   action arm
     armed = true
@@ -769,7 +769,7 @@ component Home
     // 4. P2-7: Action inference collects resource & derived resource capabilities
     //    (both domain caps like `flags.read` and core caps like `cloud` on `last_seen`).
     let res_caps_missing = "\
-resource enabled: boolean  needs device, flags.read
+resource enabled: boolean  needs client, flags.read
 
 event client started()
 
@@ -778,7 +778,7 @@ component App
   derive flag_copy = enabled
   on started
     check_flag
-  action check_flag  needs device
+  action check_flag  needs client
     flag = flag_copy
 ";
     let res_err = refusals_of(&[("main.pr", res_caps_missing)]);
@@ -786,7 +786,7 @@ component App
     assert!(res_err[0].message.contains("`flags.read`"), "{}", res_err[0].message);
     clean(&[(
         "main.pr",
-        &res_caps_missing.replace("action check_flag  needs device", "action check_flag  needs device, flags.read"),
+        &res_caps_missing.replace("action check_flag  needs client", "action check_flag  needs client, flags.read"),
     )]);
 
     let cloud_res_missing = "\
@@ -803,10 +803,10 @@ component App
 ";
     let cloud_res_err = refusals_of(&[("main.pr", cloud_res_missing)]);
     assert_eq!(cloud_res_err.iter().map(|r| r.id).collect::<Vec<_>>(), vec!["action.needs"]);
-    assert!(cloud_res_err[0].message.contains("`cloud`"), "{}", cloud_res_err[0].message);
+    assert!(cloud_res_err[0].message.contains("`server`"), "{}", cloud_res_err[0].message);
     clean(&[(
         "main.pr",
-        &cloud_res_missing.replace("needs ui", "needs ui, cloud"),
+        &cloud_res_missing.replace("needs ui", "needs ui, server"),
     )]);
 
     // 5. P2-8: Parameterized send/extern capability patterns resolve concrete string literals
@@ -850,17 +850,17 @@ component App
     change(go)
   action arm
     armed = true
-  action go  needs cloud
+  action go  needs server
     done = true
 ";
     let nuxie_checked = check(&[("main.pr", standalone_cloud_action)], "main").expect("valid in Nuxie mode");
-    assert!(nuxie_checked.needs_server, "action declaring `needs cloud` must set needs_server");
+    assert!(nuxie_checked.needs_server, "action declaring `needs server` must set needs_server");
     let standalone_err = check_with_options(
         &[("main.pr", standalone_cloud_action)],
         CheckOptions { catalog: CatalogSpec::STANDALONE, ..CheckOptions::default() },
         "main",
     )
-    .expect_err("standalone must refuse task running `needs cloud` action");
+    .expect_err("standalone must refuse task running `needs server` action");
     assert_eq!(
         standalone_err.refusals.iter().map(|r| r.id).collect::<Vec<_>>(),
         vec!["standalone.server_only_task"]
@@ -899,7 +899,7 @@ component App
   on started
     ping
 
-  action ping  needs device
+  action ping  needs client
     refresh enabled
 ";
     let err = check_with_options(&[("main.pr", refresh_missing)], opts(), "main")
@@ -907,7 +907,7 @@ component App
     assert_eq!(err.refusals.iter().map(|r| r.id).collect::<Vec<_>>(), vec!["action.needs"]);
     assert!(err.refusals[0].message.contains("flags.beta"), "{}", err.refusals[0].message);
 
-    let refresh_ok = refresh_missing.replace("action ping  needs device", "action ping  needs flags.beta");
+    let refresh_ok = refresh_missing.replace("action ping  needs client", "action ping  needs flags.beta");
     check_with_options(&[("main.pr", &refresh_ok)], opts(), "main")
         .expect("refresh with matching needs compiles");
 

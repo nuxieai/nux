@@ -1,10 +1,10 @@
 shape Track
   id: string
 
-send server find_track(n: number): Track
-send server log_track(n: number)
+send find_track(n: number): Track  needs server
+send log_track(n: number)  needs server
 
-send server grow_library(n: number)
+send grow_library(n: number)  needs server
   if n > 0
     let found_0 = find_track(n=n)
   log_track(n=n)

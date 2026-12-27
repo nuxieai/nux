@@ -1544,7 +1544,7 @@ end
 fn scene3d_media_audio_input_emits_resolved_and_reactive_audio_commands_end_to_end() {
     let media_pr = r#"use audio, Audio from "nuxie/media"
 
-source server mood_sfx(mood: enum<"calm", "hype">): Audio
+source mood_sfx(mood: enum<"calm", "hype">): Audio  needs server
   let prompt = mood == "calm" ? "soft ceramic chime" : "bright celebratory chime"
   let clip = audio(model="elevenlabs/sound-effects/v3", prompt=prompt)
   clip

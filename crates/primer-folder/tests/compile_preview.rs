@@ -201,7 +201,7 @@ fn compiled_shader_cache_skips_recompilation_across_full_and_preview_and_invalid
 
 #[test]
 fn compile_preview_with_media_and_packages_matches_full_compile_and_supports_empty_root() {
-    let ext_mod = r#"resource client account_tier: string
+    let ext_mod = r#"resource account_tier: string  needs client
 "#;
     let packages = ExternalPackages {
         prefixes: &["acme"],

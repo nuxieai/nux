@@ -316,7 +316,7 @@ shape Price
 
 fn label_of(t: string): string = t
 fn quoted(x: number): string = <RETURN>
-send server report(reason: string)
+send report(reason: string)  needs server
 
 component App
   state count = 1
@@ -470,7 +470,7 @@ const BY_NAME: &[ByName] = &[
     },
     ByName {
         what: "a send",
-        text: "event client opened()\n\nsend server note(lamp: number, lamb: number)\n\ncomponent App\n  on opened\n    begin\n  action begin\n    note(<ARGS>)\n    exit\n",
+        text: "event client opened()\n\nsend note(lamp: number, lamb: number)  needs server\n\ncomponent App\n  on opened\n    begin\n  action begin\n    note(<ARGS>)\n    exit\n",
         tests: "",
         right: "lamp=1, lamb=2",
         declares: "note",
@@ -478,7 +478,7 @@ const BY_NAME: &[ByName] = &[
     },
     ByName {
         what: "a send into a mutation",
-        text: "event client opened()\n\nshape Got\n  ok: boolean\nsend client ask(lamp: number, lamb: number): Got\n\ncomponent App\n  mutation got: Got\n  on opened\n    begin\n  action begin\n    send got = ask(<ARGS>)\n",
+        text: "event client opened()\n\nshape Got\n  ok: boolean\nsend ask(lamp: number, lamb: number): Got  needs client\n\ncomponent App\n  mutation got: Got\n  on opened\n    begin\n  action begin\n    send got = ask(<ARGS>)\n",
         tests: "",
         right: "lamp=1, lamb=2",
         declares: "ask",
@@ -486,7 +486,7 @@ const BY_NAME: &[ByName] = &[
     },
     ByName {
         what: "a test's answer",
-        text: "event client opened()\n\nshape Pair\n  lamp: number\n  lamb: number\nsend client ask(): Pair\n\ncomponent App\n  mutation got: Pair\n  on opened\n    begin\n  action begin\n    send got = ask()\n",
+        text: "event client opened()\n\nshape Pair\n  lamp: number\n  lamb: number\nsend ask(): Pair  needs client\n\ncomponent App\n  mutation got: Pair\n  on opened\n    begin\n  action begin\n    send got = ask()\n",
         tests: "test \"it answers\"\n  event opened\n  ask answers <ARGS>\n  expect ended\n",
         right: "lamp=1 lamb=2",
         declares: "Pair",

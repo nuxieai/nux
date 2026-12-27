@@ -21,7 +21,7 @@ shape Customer
 shape Layout
   cells: number[][][][][][][][][][][][][][][][][][][][][][][][][][][][][][]
 
-source client layout(): Layout
+source layout(): Layout  needs client
 
 component Stillwater
   resource who: Customer = customer()

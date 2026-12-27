@@ -46,12 +46,12 @@ shape Answer
 shape Region
   code: string
 
-source server check(code: string): Answer
-source server again(ok: boolean): Answer
-source client nearby(code: string): Answer
+source check(code: string): Answer  needs server
+source again(ok: boolean): Answer  needs server
+source nearby(code: string): Answer  needs client
 
-resource server region: Region
-resource client locale: Region
+resource region: Region  needs server
+resource locale: Region  needs client
 
 component App
   state code = \"SPRING\"
@@ -138,7 +138,7 @@ fn bare_resource_client_device_is_reserved_for_nux_app() {
 shape CustomDevice
   code: string
 
-resource client device: CustomDevice
+resource device: CustomDevice  needs client
 event client opened()
 
 component App
@@ -176,7 +176,7 @@ event client opened()
 shape Balance
   amount: number
 
-resource server balance: Balance  transient
+resource balance: Balance  transient  needs server
 
 component App
   on opened

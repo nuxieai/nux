@@ -17,7 +17,7 @@ shape Audio
   address: string
   seconds: number
 
-source picture(model: string, prompt: option<string>, settings?, references?): Picture  needs cloud
-source video(model: string, prompt: option<string>, settings?, references?): Video  needs cloud
-source model3d(model: string, prompt: option<string>, settings?, references?): Model3D  needs cloud
-source audio(model: string, prompt: option<string>, settings?, references?): Audio  needs cloud
+source picture(model: string, prompt: option<string>, settings?, references?): Picture  needs server
+source video(model: string, prompt: option<string>, settings?, references?): Video  needs server
+source model3d(model: string, prompt: option<string>, settings?, references?): Model3D  needs server
+source audio(model: string, prompt: option<string>, settings?, references?): Audio  needs server

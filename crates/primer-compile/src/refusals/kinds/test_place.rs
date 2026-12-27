@@ -16,9 +16,9 @@ pub const TEST_PLACE: Kind = Kind {
     wrong: wrong_in(tested!("\
 event client started()
 
-send server post_message(text: string)
+send post_message(text: string)  needs server
 
-send server book_call(email: string)
+send book_call(email: string)  needs server
   post_message(text=email)
 
 component App
@@ -34,9 +34,9 @@ test \"booking tells sales\"
     right: tested!("\
 event client started()
 
-send server post_message(text: string)
+send post_message(text: string)  needs server
 
-send server book_call(email: string)
+send book_call(email: string)  needs server
   post_message(text=email)
 
 component App

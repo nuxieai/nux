@@ -888,8 +888,8 @@ impl<'a> Checker<'a> {
             Takes::Component | Takes::Element => (Written::UnknownComponent, format!("declare `{} {name}`", words::COMPONENT), Some(format!("declare `{} {name}` {top}", words::COMPONENT)), "name a component in reach"),
             Takes::Extern => (
                 Written::UnknownExtern,
-                format!("declare `{} {} {name}(…): Answer` at the top of {here}", words::SEND, words::CLIENT),
-                Some(format!("declare `{} {} {name}(…): Answer` {top}", words::SEND, words::CLIENT)),
+                format!("declare `{} {name}(…): Answer  {} {}` at the top of {here}", words::SEND, words::NEEDS, words::CLIENT),
+                Some(format!("declare `{} {name}(…): Answer  {} {}` {top}", words::SEND, words::NEEDS, words::CLIENT)),
                 "name a send with an answer type in reach",
             ),
             Takes::Pending => (Written::UnknownMutation, format!("declare `{} {name}: Answer` in the root", words::MUTATION), None, "name a mutation of the root"),
@@ -901,14 +901,14 @@ impl<'a> Checker<'a> {
             ),
             Takes::Source => (
                 Written::UnknownSource,
-                format!("declare `{} {} {name}(…): Answer` at the top of {here}", words::SOURCE, words::SERVER),
-                Some(format!("declare `{} {} {name}(…): Answer` {top}", words::SOURCE, words::SERVER)),
+                format!("declare `{} {name}(…): Answer  {} {}` at the top of {here}", words::SOURCE, words::NEEDS, words::SERVER),
+                Some(format!("declare `{} {name}(…): Answer  {} {}` {top}", words::SOURCE, words::NEEDS, words::SERVER)),
                 "name a source in reach",
             ),
             Takes::Sent => (
                 Written::UnknownSent,
-                format!("declare `{} {} {name}(…)` at the top of {here}", words::SEND, words::SERVER),
-                Some(format!("declare `{} {} {name}(…)` {top}", words::SEND, words::SERVER)),
+                format!("declare `{} {name}(…)  {} {}` at the top of {here}", words::SEND, words::NEEDS, words::SERVER),
+                Some(format!("declare `{} {name}(…)  {} {}` {top}", words::SEND, words::NEEDS, words::SERVER)),
                 "name a send in reach",
             ),
         };

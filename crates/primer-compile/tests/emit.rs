@@ -144,7 +144,7 @@ event client started()
 
 shape Checked
   days: number
-send client check(code: string): Checked
+send check(code: string): Checked  needs client
 
 component App
   state days = 0
@@ -839,7 +839,7 @@ fn a_plain_read_of_a_client_resource_is_its_value_or_empty() {
     let source = "\
 event client started()
 
-resource client owned: map(enum<\"annual\", \"monthly\">, boolean)
+resource owned: map(enum<\"annual\", \"monthly\">, boolean)  needs client
 
 component App
   state paid = false
@@ -1438,8 +1438,8 @@ component App
 /// host of a program's own file ever answered by.
 #[test]
 fn a_handed_in_resource_makes_the_row_a_host_function_with_no_parameters_made() {
-    let source = "resource client when: option<moment>
-resource server year: number
+    let source = "resource when: option<moment>  needs client
+resource year: number  needs server
 
 event client started()
 
@@ -1543,7 +1543,7 @@ fn a_task_that_could_run_from_the_start_is_standing() {
     // A `match` over a host fact whose cases can be true at start is
     // standing; one gated on a state that starts false waits on that state.
     waits_as(
-        "use last_seen from \"nuxie/person\"\nresource server started_at: moment\n",
+        "use last_seen from \"nuxie/person\"\nresource started_at: moment  needs server\n",
         READY,
         "match last_seen { case some(t) => since(t) >= 3d, case none => since(started_at) >= 3d }",
         None,
@@ -1579,7 +1579,7 @@ fn the_answer_that_helps_follows_each_not() {
     waits_as("use app from \"nux/app\"\n", READY, "ready and app.open == false", Some("ready"));
     waits_as("use app from \"nux/app\"\n", READY, "not (ready or app.open)", None);
     waits_as("use app from \"nux/app\"\n", "  state ready = false\n  state gone = true\n", "ready and not (gone and app.open)", Some("ready"));
-    waits_as("resource server paid: option<boolean>\n", READY, "ready and (paid == some(true)) == ready", Some("ready"));
+    waits_as("resource paid: option<boolean>  needs server\n", READY, "ready and (paid == some(true)) == ready", Some("ready"));
     waits_as("use app from \"nux/app\"\n", READY, "(ready ? app.open : false)", Some("(ready ? true : false)"));
 }
 
@@ -1595,7 +1595,7 @@ fn a_clock_part_is_kept_as_written() {
         "ready and app.open and (match made { case some(made) => since(made), case none => 0s }) < 1d",
         Some("ready and (match made { case some(made) => since(made), case none => 0s }) < 1d"),
     );
-    let seen = "resource server seen_at: moment\n";
+    let seen = "resource seen_at: moment  needs server\n";
     waits_as(seen, READY, "ready and since(seen_at) < 2h", Some("ready and since(seen_at) < 2h"));
     let finished = "  state ready = false\n  state finished = false\n";
     waits_as("use away from \"nuxie/person\"\n", finished, "finished and away >= 3d", Some("finished and away >= 3d"));
@@ -1629,7 +1629,7 @@ const FINISHED: &str = "  state ready = false\n  state finished = false\n";
 /// `nuxie/person`'s `last_seen` and `away` as the library writes them,
 /// with `away` taking `last_seen` apart with `match`.
 const PERSON_MATCH: &str =
-    "resource server last_seen: option<moment>\nderive away = match last_seen { case some(last_seen) => since(last_seen), case none => 0s }\n";
+    "resource last_seen: option<moment>  needs server\nderive away = match last_seen { case some(last_seen) => since(last_seen), case none => 0s }\n";
 
 /// The plan of [`waiting_program`] with `when` and the states
 /// [`FINISHED`], reading `away` from `person`, a file of the program, or
@@ -1725,14 +1725,14 @@ struct TwoWays<'a> {
 /// the oracle, instruction for instruction.
 #[test]
 fn a_match_reads_what_it_matched_where_its_case_names_are_read() {
-    let seen_option = "resource server last_seen: option<moment>\n";
-    let two_option = "resource server last_seen: option<moment>\nresource server first_seen: option<moment>\n";
+    let seen_option = "resource last_seen: option<moment>  needs server\n";
+    let two_option = "resource last_seen: option<moment>  needs server\nresource first_seen: option<moment>  needs server\n";
     let made_option = format!("{FINISHED}  state made: option<moment> = none\n");
-    let visit_option = "shape Visit\n  at: option<moment>\nresource server visit: option<Visit>\n";
+    let visit_option = "shape Visit\n  at: option<moment>\nresource visit: option<Visit>  needs server\n";
     let late_match = format!("{FINISHED}  derive late = match last_seen {{ case some(l) => since(l), case none => 0s }}\n");
     let there = format!("{FINISHED}  derive there = last_seen != none ? 1d : 0s\n");
     let there_match = format!("{FINISHED}  derive there = match last_seen {{ case some(l) => 1d, case none => 0s }}\n");
-    let ask = "shape Availability\n  taken: boolean\nsource server check_username(name: string): Availability\n";
+    let ask = "shape Availability\n  taken: boolean\nsource check_username(name: string): Availability  needs server\n";
     let asks_option = format!("{ask}{seen_option}");
     let asked_match = format!(
         "{FINISHED}  resource taken = check_username(name=\"ada\")  when (match last_seen {{ case some(l) => since(l), case none => 0s }}) >= 3d\n"
@@ -1812,7 +1812,7 @@ fn a_match_reads_what_it_matched_where_its_case_names_are_read() {
 
 /// A program's lines before its component for the call parts: a send and
 /// a source it asks.
-const CALLS: &str = "shape Checked\n  days: number\nsend client check(code: string): Checked\n\nshape Availability\n  taken: boolean\nsource server check_username(name: string): Availability\n";
+const CALLS: &str = "shape Checked\n  days: number\nsend check(code: string): Checked  needs client\n\nshape Availability\n  taken: boolean\nsource check_username(name: string): Availability  needs server\n";
 
 /// The states for the call parts: a mutation `checked` an action sends
 /// into, and a resource `taken` the root asks.
@@ -1842,7 +1842,7 @@ fn a_part_that_reads_a_call_waits_while_the_call_is_out() {
     // comparison is true then, and the task is standing.
     waits_as(CALLS, CALL_STATES, "failed(checked) == taken.taken", None);
     // A part that reads a fact as well is a fact part, replaced whole.
-    let fact = format!("resource server paid: option<boolean>\n{CALLS}");
+    let fact = format!("resource paid: option<boolean>  needs server\n{CALLS}");
     waits_as(&fact, CALL_STATES, "ready and (paid == some(true)) == (checked != none)", Some("ready"));
     // `checked == none` is true at the start, so the task is standing.
     waits_as(CALLS, CALL_STATES, "checked == none", None);
@@ -1894,7 +1894,7 @@ fn a_derive_outside_any_component_is_followed_for_the_start() {
     waits_as(person, finished, "finished and away >= 3d", Some("finished and away >= 3d"));
     waits_as("derive always = true\n", READY, "always", None);
     waits_as("derive always = true\n", READY, "ready and always", Some("ready and always"));
-    let pro = "resource server paid: option<boolean>\nderive pro = paid == some(true)\n";
+    let pro = "resource paid: option<boolean>  needs server\nderive pro = paid == some(true)\n";
     waits_as(pro, READY, "ready and pro", Some("ready"));
     waits_as(pro, READY, "pro", None);
 }
@@ -2130,10 +2130,10 @@ fn many_derives_of_one_large_text_check_within_the_work() {
 /// in an `if`, the part is kept, and the plan loads as compiled.
 #[test]
 fn a_clock_part_over_any_operand_is_kept_and_loads() {
-    let profile = "shape Profile\n  created_at: moment\nresource server profile: Profile\n";
+    let profile = "shape Profile\n  created_at: moment\nresource profile: Profile  needs server\n";
     let when = "ready and since(profile.created_at) < 2h";
     waits_as(profile, READY, when, Some(when));
-    let maybe = "use app from \"nux/app\"\nshape Profile\n  created_at: option<moment>\nresource server profile: Profile\n";
+    let maybe = "use app from \"nux/app\"\nshape Profile\n  created_at: option<moment>\nresource profile: Profile  needs server\n";
     let made = "  state ready = false\n  state made: option<moment> = none\n";
     let when = "ready and (match profile.created_at { case some(c) => since(c), case none => match made { case some(m) => since(m), case none => 0s } }) < 2h";
     waits_as(maybe, made, when, Some(when));
@@ -2345,7 +2345,7 @@ shape Key
   id: string
 shape Found
   title: string
-source server lookup(key)
+source lookup(key)  needs server
 
 component App
   state id = \"calm\"

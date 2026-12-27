@@ -7,7 +7,7 @@ event client purchase_opened()
 shape Bought
   status: enum<"completed", "failed", "canceled">
 
-send client purchase(plan: string): Bought
+send purchase(plan: string): Bought  needs client
 
 component Purchase
   state declined = false

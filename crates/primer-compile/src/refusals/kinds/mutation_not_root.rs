@@ -22,7 +22,7 @@ event client started()
 shape Pong
   ok: boolean
 
-send ping(): Pong  needs device
+send ping(): Pong  needs client
 
 component App
   on started
@@ -45,7 +45,7 @@ event client started()
 shape Pong
   ok: boolean
 
-send ping(): Pong  needs device
+send ping(): Pong  needs client
 
 component App
   mutation pong: Pong

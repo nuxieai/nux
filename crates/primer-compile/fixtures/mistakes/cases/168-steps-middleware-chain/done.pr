@@ -1,30 +1,30 @@
-send server log_check(plan: string)
+send log_check(plan: string)  needs server
 
-send server check_1(plan: string)
+send check_1(plan: string)  needs server
   check_2(plan=plan)
 
-send server check_2(plan: string)
+send check_2(plan: string)  needs server
   check_3(plan=plan)
 
-send server check_3(plan: string)
+send check_3(plan: string)  needs server
   check_4(plan=plan)
 
-send server check_4(plan: string)
+send check_4(plan: string)  needs server
   check_5(plan=plan)
 
-send server check_5(plan: string)
+send check_5(plan: string)  needs server
   check_6(plan=plan)
 
-send server check_6(plan: string)
+send check_6(plan: string)  needs server
   check_7(plan=plan)
 
-send server check_7(plan: string)
+send check_7(plan: string)  needs server
   check_8(plan=plan)
 
-send server check_8(plan: string)
+send check_8(plan: string)  needs server
   check_9(plan=plan)
 
-send server check_9(plan: string)
+send check_9(plan: string)  needs server
   log_check(plan=plan)
 
 component Done

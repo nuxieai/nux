@@ -652,14 +652,14 @@ fn action_recursive() {
 #[test]
 fn only_a_prop_is_declared_holding_an_action() {
     // What a source answers, and a resource.
-    refused("source client f(): action\ncomponent App\n", "action.held", "action");
-    refused("resource client r: action\ncomponent App\n", "action.held", "action");
-    refused("resource client r: map(enum<\"x\", \"y\">, action)\ncomponent App\n", "action.held", "map(");
+    refused("source f(): action  needs client\ncomponent App\n", "action.held", "action");
+    refused("resource r: action  needs client\ncomponent App\n", "action.held", "action");
+    refused("resource r: map(enum<\"x\", \"y\">, action)  needs client\ncomponent App\n", "action.held", "map(");
     // What a send, a send with an answer type, a source and an action
     // are handed.
-    refused("send server s(x: action)\ncomponent App\n", "action.held", "action)");
-    refused("shape R\n  ok: boolean\nsend client e(x: action): R\ncomponent App\n", "action.held", "action)");
-    refused("source client f(x: action): number\ncomponent App\n", "action.held", "action)");
+    refused("send s(x: action)  needs server\ncomponent App\n", "action.held", "action)");
+    refused("shape R\n  ok: boolean\nsend e(x: action): R  needs client\ncomponent App\n", "action.held", "action)");
+    refused("source f(x: action): number  needs client\ncomponent App\n", "action.held", "action)");
     refused("component App\n  action a(x: option<action>)\n    exit\n", "action.held", "option<action>");
     // A shape's field, which is also what an answer carries.
     refused("shape S\n  runs: action[]\ncomponent App\n", "action.held", "action[]");
@@ -704,8 +704,8 @@ fn an_action_is_not_read_as_a_value() {
 /// declaration names.
 #[test]
 fn a_rest_parameter_is_refused() {
-    refused("send server log(name: string, …fields)\ncomponent App\n", "parameter.rest", "…fields");
-    refused("source server look(…names: string): boolean\ncomponent App\n", "parameter.rest", "…names");
+    refused("send log(name: string, …fields)  needs server\ncomponent App\n", "parameter.rest", "…fields");
+    refused("source look(…names: string): boolean  needs server\ncomponent App\n", "parameter.rest", "…names");
     refused("fn pick(…values: number): number = 1\ncomponent App\n", "parameter.rest", "…values");
     refused("event client opened(…fields)\ncomponent App\n", "parameter.rest", "…fields");
 }
@@ -715,11 +715,11 @@ fn a_rest_parameter_is_refused() {
 /// written in place checks clean.
 #[test]
 fn enum_alone_lists_no_values() {
-    refused("resource client r: map(enum, number)\ncomponent App\n", "enum.member_unquoted", "enum");
-    refused("source client f(p: enum): number\ncomponent App\n", "enum.member_unquoted", "enum");
-    refused("source client f(): map(enum, number)\ncomponent App\n", "enum.member_unquoted", "enum");
-    refused("shape R\n  ok: boolean\nsend client e(x: map(enum, number)): R\ncomponent App\n", "enum.member_unquoted", "enum");
-    let source = "resource client c: map(enum<\"x\", \"y\">, number[])\nresource client d: number[]\ncomponent App\n  derive three = c[\"x\"]\n  derive four = d\n";
+    refused("resource r: map(enum, number)  needs client\ncomponent App\n", "enum.member_unquoted", "enum");
+    refused("source f(p: enum): number  needs client\ncomponent App\n", "enum.member_unquoted", "enum");
+    refused("source f(): map(enum, number)  needs client\ncomponent App\n", "enum.member_unquoted", "enum");
+    refused("shape R\n  ok: boolean\nsend e(x: map(enum, number)): R  needs client\ncomponent App\n", "enum.member_unquoted", "enum");
+    let source = "resource c: map(enum<\"x\", \"y\">, number[])  needs client\nresource d: number[]  needs client\ncomponent App\n  derive three = c[\"x\"]\n  derive four = d\n";
     clean(&[("main.pr", source)]);
 }
 
@@ -728,11 +728,11 @@ fn enum_alone_lists_no_values() {
 #[test]
 fn a_handed_in_resource_names_its_side_first() {
     let since = "component App\n  derive gone = match since(seen) { case some(d) => d, case none => 0s }\n";
-    clean(&[("main.pr", &format!("resource server seen: boolean\n{since}"))]);
+    clean(&[("main.pr", &format!("resource seen: boolean  needs server\n{since}"))]);
     refused("resource seen: boolean\ncomponent App\n", "resource.place", "seen");
 }
 
-const PING: &str ="shape Pong\n  ok: boolean\nsend client ping(): Pong\n";
+const PING: &str ="shape Pong\n  ok: boolean\nsend ping(): Pong  needs client\n";
 
 /// A name means one thing at the place it is written: what one resolver
 /// finds there, a value an action receives first, then the component's
@@ -784,10 +784,10 @@ fn name_reserved() {
     refused("component App\n  action pick(exit: number)\n    exit\n", "name.reserved", "exit");
     refused("shape map\n  id: string\ncomponent App\n", "name.reserved", "map");
     refused("fn f(since: number): number = since\ncomponent App\n", "name.reserved", "since");
-    refused("send client exit()\ncomponent App\n", "name.reserved", "exit");
+    refused("send exit()  needs client\ncomponent App\n", "name.reserved", "exit");
     // A send with an answer type is named in a test's steps, so a word
     // that begins a step is reserved for it.
-    refused("shape R\n  ok: boolean\nsend client app(): R\ncomponent App\n", "name.reserved", "app()");
+    refused("shape R\n  ok: boolean\nsend app(): R  needs client\ncomponent App\n", "name.reserved", "app()");
     refused("component App\n  state none = 1\n", "name.reserved", "none");
     let refusals = refusals_of(&[("main.pr", "component App\n  state exit = 1\n")]);
     assert!(refusals.iter().all(|refusal| refusal.message.contains("`exit` is a word of the language")), "{refusals:#?}");
@@ -817,7 +817,7 @@ fn a_value_named_like_a_type_word_is_a_value() {
 /// the program with the edit put in place checks clean.
 #[test]
 fn an_enums_values_are_quoted_wherever_it_is_written() {
-    let lib = "fn get(): enum<\"first\", \"secret\"> = \"first\"\nfn put(e: enum<\"first\", \"secret\">): boolean = true\nresource client table: map(enum<\"first\", \"secret\">, number)\n";
+    let lib = "fn get(): enum<\"first\", \"secret\"> = \"first\"\nfn put(e: enum<\"first\", \"secret\">): boolean = true\nresource table: map(enum<\"first\", \"secret\">, number)  needs client\n";
     let pick = "component Pick\n  props\n    chosen: enum<\"first\", \"secret\">\n";
     let with = |main: &str| [("main.pr", main.to_string()), ("lib.pr", lib.to_string()), ("pick.pr", pick.to_string())];
     let cases = [
@@ -913,7 +913,7 @@ fn values_that_agree_give_one_type_in_either_order() {
 
 #[test]
 fn a_server_send_into_a_mutation_is_clean() {
-    let source = "shape Checked\n  valid: boolean\nsend server check(code: string): Checked\ncomponent App\n  mutation checked: Checked  then b\n  action a\n    send checked = check(\"x\")\n  action b\n    exit\n";
+    let source = "shape Checked\n  valid: boolean\nsend check(code: string): Checked  needs server\ncomponent App\n  mutation checked: Checked  then b\n  action a\n    send checked = check(\"x\")\n  action b\n    exit\n";
     clean(&[("main.pr", source)]);
 }
 
@@ -921,7 +921,7 @@ fn a_server_send_into_a_mutation_is_clean() {
 fn fact_history_args() {
     // A function handed what a host answers is no more fixed than the
     // host's answer.
-    let source = "use count from \"nuxie/person\"\nresource server label: string\nfn wrapped(x: string): string = x\ncomponent App\n  resource d = count(wrapped(label))\n";
+    let source = "use count from \"nuxie/person\"\nresource label: string  needs server\nfn wrapped(x: string): string = x\ncomponent App\n  resource d = count(wrapped(label))\n";
     refused(source, "fact.history_args", "label))");
     // What a count counts is fixed when the plan is made, so her device
     // counts it with no connection: a name in a state is not.
@@ -1209,7 +1209,7 @@ fn a_member_named_like_a_value_hides_no_value() {
 fn a_let_takes_no_name_at_the_top_of_the_file() {
     let with = |name: &str| {
         format!(
-            "event client started()\n\nresource client data: option<number>\nresource client other: option<number>\n\ncomponent App\n  state result = 0\n  on started\n    leave\n  action leave\n    exit\n  action pick\n    let {name} = other\n    result = match data {{ case some(d) => d + 1, case none => 0 }}\n"
+            "event client started()\n\nresource data: option<number>  needs client\nresource other: option<number>  needs client\n\ncomponent App\n  state result = 0\n  on started\n    leave\n  action leave\n    exit\n  action pick\n    let {name} = other\n    result = match data {{ case some(d) => d + 1, case none => 0 }}\n"
         )
     };
     refused_nth(&with("data"), "name.declared_twice", "data", 1);
@@ -1225,7 +1225,7 @@ fn a_resource_s_bodies_are_checked_as_a_derive_s_body_is() {
     let program = |derive: &str, argument: &str, when: &str| {
         format!(
             "shape Availability\n  taken: boolean\n\
-             source server check_username(name: string): Availability\n\
+             source check_username(name: string): Availability  needs server\n\
              component App\n  state name = \"ada\"\n  derive d = {derive}\n  \
              resource check = check_username(name={argument})  when {when}\n  \
              action leave\n    exit\n"

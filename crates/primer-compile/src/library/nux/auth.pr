@@ -16,9 +16,9 @@ shape BiometricCapability
 shape BiometricResult
   status: enum<"authenticated", "canceled", "fallback", "failed", "unavailable">
 
-source biometricCapability(): BiometricCapability  needs device
-send signInWithApple(scopes: option<enum<"email", "full_name">[]>): AuthCredential  needs ui, device
-send signInWithGoogle(auto_select: option<boolean>): AuthCredential  needs ui, device
-send authenticatePasskey(challenge: option<string>): AuthCredential  needs ui, device
-send authenticateWeb(url: string, callback_scheme: string, ephemeral: option<boolean>): WebAuthResult  needs ui, device
-send authenticateBiometric(reason: string, allow_passcode: option<boolean>): BiometricResult  needs ui, device
+source biometricCapability(): BiometricCapability  needs client
+send signInWithApple(scopes: option<enum<"email", "full_name">[]>): AuthCredential  needs ui, client
+send signInWithGoogle(auto_select: option<boolean>): AuthCredential  needs ui, client
+send authenticatePasskey(challenge: option<string>): AuthCredential  needs ui, client
+send authenticateWeb(url: string, callback_scheme: string, ephemeral: option<boolean>): WebAuthResult  needs ui, client
+send authenticateBiometric(reason: string, allow_passcode: option<boolean>): BiometricResult  needs ui, client

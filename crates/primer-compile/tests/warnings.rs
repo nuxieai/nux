@@ -2058,12 +2058,12 @@ shape Deck
   card_a: Picture
   card_b: Picture
 
-source server build_chain(): Picture
+source build_chain(): Picture  needs server
   let base = picture(model="nano-banana-2", prompt="rough pencil sketch of a lantern")
   let final_shot = picture(model="nano-banana-2/edit", prompt="painted glowing lantern", references=RefUrls(image_urls=[base.address]))
   final_shot
 
-source server build_deck(): Deck
+source build_deck(): Deck  needs server
   let a = picture(model="nano-banana-2", prompt="amber glass prism")
   let b = picture(model="nano-banana-2", prompt="cobalt glass prism")
   Deck(card_a=a, card_b=b)
@@ -2571,16 +2571,16 @@ fn media_unused_resource_traces_send_server_params_nested_sends_and_also_attribu
 shape RefUrls
   image_urls: string[]
 
-send server inner_remix(prompt: string, base: string): Picture
+send inner_remix(prompt: string, base: string): Picture  needs server
   let tpl = picture(model="nano-banana-2", prompt="fixed studio lighting reference")
   let made = picture(model="nano-banana-2/edit", prompt=prompt, references=RefUrls(image_urls=[base, tpl.address]))
   made
 
-send server outer_remix(prompt: string, base: string): Picture
+send outer_remix(prompt: string, base: string): Picture  needs server
   let out = inner_remix(prompt=prompt, base=base)
   out
 
-send server orphan_send(prompt: string): Picture
+send orphan_send(prompt: string): Picture  needs server
   let unused_tpl = picture(model="nano-banana-2", prompt="never referenced send template")
   let made = picture(model="nano-banana-2", prompt=prompt)
   made
@@ -2591,7 +2591,7 @@ use outer_remix from "sends"
 shape Profile
   label: string
 
-source server load_profile(): Profile
+source load_profile(): Profile  needs server
 
 routes nav
   home "/"
@@ -2819,11 +2819,11 @@ preview "Only Preview"
     //    skipped by BOTH `unused_media_resources` and `warnings` (exact parity!).
     let lib_media = r#"use picture, Picture from "nuxie/media"
 
-source server kit_hero(): Picture
+source kit_hero(): Picture  needs server
   let still = picture(model="nano-banana-2", prompt="external kit hero")
   still
 
-send server lib_send(note: string): Picture
+send lib_send(note: string): Picture  needs server
   let lib_tpl = picture(model="nano-banana-2", prompt="library send template")
   let made = picture(model="nano-banana-2", prompt=note)
   made

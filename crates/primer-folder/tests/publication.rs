@@ -654,9 +654,9 @@ routes nav
 shape UserProfile
   name: string
 
-resource client user_profile: UserProfile
+resource user_profile: UserProfile  needs client
 event client onboarding_started(source: string, campaign: string)
-send client save_onboarding(name: string)
+send save_onboarding(name: string)  needs client
 
 component App
   on onboarding_started
@@ -785,7 +785,7 @@ routes nav
 shape Region
   code: string
 
-resource client region: Region
+resource region: Region  needs client
 event client opened()
 
 component App
@@ -931,7 +931,7 @@ use picture, video, Video from \"nuxie/media\"
 shape VidRef
   image_url: string
 
-source server coast(): Video
+source coast(): Video  needs server
   let still = picture(model=\"xai/grok-imagine-image-2.0\", prompt=\"windy cliff\")
   let clip = video(model=\"alibaba/happy-horse/v1.1/image-to-video\", prompt=\"gale\", references=VidRef(image_url=still.address))
   clip
@@ -1907,7 +1907,7 @@ shape SfxSettings
   duration_seconds: number
   loop: boolean
 
-source server sfx(prompt: string, seconds: number, loop: boolean): Audio
+source sfx(prompt: string, seconds: number, loop: boolean): Audio  needs server
   let clip = audio(
     model="elevenlabs/sound-effects/v3",
     prompt=prompt,

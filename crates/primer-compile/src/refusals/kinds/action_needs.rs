@@ -20,7 +20,7 @@ routes nav
   home \"/\"
 
 component App
-  action show  needs cloud
+  action show  needs server
     track(\"seen\")
     nav = push(nav, path(\"home\"))
   view
@@ -40,7 +40,7 @@ routes nav
   home \"/\"
 
 component App
-  action show  needs ui, cloud
+  action show  needs ui, server
     track(\"seen\")
     nav = push(nav, path(\"home\"))
   view

@@ -1297,7 +1297,7 @@ mod tests {
         let answers = free_person(&plan_of(&format!("use access from \"nuxie/person\"\n\n{body}"))).answers;
         assert_eq!(answers.len(), 1, "{answers:?}");
         assert_eq!(answers[0].value, Value::Bool(false));
-        assert!(free_person(&plan_of(&format!("source server access(name: string): boolean\n\n{body}"))).answers.is_empty());
+        assert!(free_person(&plan_of(&format!("source access(name: string): boolean  needs server\n\n{body}"))).answers.is_empty());
     }
 
     /// Oracle: the fixture reads `enum<"calm", "sleep">`, so its first
@@ -1410,7 +1410,7 @@ mod tests {
     #[test]
     fn world_override_preserves_changed_and_became_true_across_pre_start_wait() {
         let plan = plan_of(
-            "resource server ready: boolean\n\nevent client go()\n\ncomponent App\n  state waited = 0ms\n  on go\n    start\n  action start\n    waited = match since(ready) { case some(d) => d, case none => 0ms }\n",
+            "resource ready: boolean  needs server\n\nevent client go()\n\ncomponent App\n  state waited = 0ms\n  on go\n    start\n  action start\n    waited = match since(ready) { case some(d) => d, case none => 0ms }\n",
         );
         assert!(!plan.tables().facts.is_empty(), "expected a compiled fact row");
 
@@ -1436,7 +1436,7 @@ mod tests {
     #[test]
     fn world_override_preserves_fact_holds_on_repeated_true_and_false_history() {
         let plan = plan_of(
-            "resource server ready: boolean\n\nevent client go()\n\ncomponent App\n  state waited = 0ms\n  on go\n    start\n  action start\n    waited = match since(ready) { case some(d) => d, case none => 0ms }\n",
+            "resource ready: boolean  needs server\n\nevent client go()\n\ncomponent App\n  state waited = 0ms\n  on go\n    start\n  action start\n    waited = match since(ready) { case some(d) => d, case none => 0ms }\n",
         );
         let mut world = World::new();
         let fact = KnownFact::Fact(primer_plan::FactId(0));

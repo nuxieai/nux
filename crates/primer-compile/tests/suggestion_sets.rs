@@ -202,18 +202,18 @@ const PLACES: &[Place] = &[
     place("what a state's option holds", "<APP>", "  state probe: option<{}> = none\n", TYPE),
     place("what a state's list holds", "<APP>", "  state probe: {}[] = []\n", TYPE),
     place("a parameter's type, of a send with an answer type", "<EPARAM>", ", probe: {}", TYPE),
-    place("a send's parameter's type", "<TOP>", "send server probe_send(x: {})\n", TYPE),
+    place("a send's parameter's type", "<TOP>", "send probe_send(x: {})  needs server\n", TYPE),
     place("a function's parameter's type", "<TOP>", "fn probe_fn(x: {}): number = 1\n", TYPE),
-    place("what a source answers", "<TOP>", "source client probe_src(x: number): {}\n", TYPE),
+    place("what a source answers", "<TOP>", "source probe_src(x: number): {}  needs client\n", TYPE),
     place("a map's key, in a parameter", "<TOP>", "fn probe_fn(x: map({}, number)): number = 1\n", TYPE),
-    place("a map's key, a resource's whole type", "<TOP>", "resource client probe_r: map({}, number)\n", TYPE),
-    place("a map's key, inside a resource's type", "<TOP>", "resource client probe_r: map(enum<\"annual\", \"monthly\">, map({}, number))\n", TYPE),
-    place("a list in a map's key", "<TOP>", "resource client probe_r: map({}[], number)\n", TYPE),
+    place("a map's key, a resource's whole type", "<TOP>", "resource probe_r: map({}, number)  needs client\n", TYPE),
+    place("a map's key, inside a resource's type", "<TOP>", "resource probe_r: map(enum<\"annual\", \"monthly\">, map({}, number))  needs client\n", TYPE),
+    place("a list in a map's key", "<TOP>", "resource probe_r: map({}[], number)  needs client\n", TYPE),
     place("a map's value", "<TOP>", "fn probe_fn(x: map(enum<\"annual\", \"monthly\">, {})): number = 1\n", TYPE),
     place("a shape's field's type", "<FIELD>", "  probe_f: {}\n", TYPE),
     place("what an action receives", "<APP>", "  action probe(x: {})\n    exit\n", TYPE),
-    place("a resource's type", "<TOP>", "resource client probe_r: {}\n", TYPE),
-    place("what a resource's list holds", "<TOP>", "resource client probe_r: {}[]\n", TYPE),
+    place("a resource's type", "<TOP>", "resource probe_r: {}  needs client\n", TYPE),
+    place("what a resource's list holds", "<TOP>", "resource probe_r: {}[]  needs client\n", TYPE),
 ];
 
 /// Where the word goes, before it is written.
@@ -470,9 +470,9 @@ fn each_place_suggests_from_exactly_what_it_takes() {
 const OTHER: &str = "\
 shape Spot
   y: number
-resource client level_count: number
-send client ping(): Spot
-send server notify()
+resource level_count: number  needs client
+send ping(): Spot  needs client
+send notify()  needs server
 fn third_of(x: number): number = x / 3
 derive start_count = 1
 component Panel
@@ -483,9 +483,9 @@ component Panel
 /// file.
 const ELSEWHERE: &[(&str, &str)] = &[
     ("Spot", "shape Spot\n  z: number\n"),
-    ("level_count", "resource client level_count: number\n"),
-    ("ping", "shape Mark\n  m: number\nsend server ping(): Mark\n"),
-    ("notify", "send server notify()\n"),
+    ("level_count", "resource level_count: number  needs client\n"),
+    ("ping", "shape Mark\n  m: number\nsend ping(): Mark  needs server\n"),
+    ("notify", "send notify()  needs server\n"),
     ("third_of", "fn third_of(x: number): number = x\n"),
     ("start_count", "derive start_count = 2\n"),
     ("Panel", "component Panel\n"),

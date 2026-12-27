@@ -21,7 +21,7 @@ event client started()
 shape Free
   ok: boolean
 
-source server check(name: string): Free
+source check(name: string): Free  needs server
 
 component App
   on started
@@ -44,7 +44,7 @@ event client started()
 shape Free
   ok: boolean
 
-source server check(name: string): Free
+source check(name: string): Free  needs server
 
 component App
   resource free = check(name=\"ada\")

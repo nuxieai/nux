@@ -302,17 +302,17 @@ fn the_library_texts_read_into_their_declarations() {
     for index in [5, 6] {
         let Some(Declaration::Send(send)) = store.declarations.get(index) else { panic!() };
         assert!(send.place.is_none());
-        assert_eq!(need_texts(&send.needs), ["ui", "device"]);
+        assert_eq!(need_texts(&send.needs), ["ui", "client"]);
         assert!(matches!(send.answer.as_ref().map(|answer| &answer.kind), Some(TypeKind::Named(name)) if name == "Purchase"));
     }
     let Some(Declaration::Send(review)) = store.declarations.get(7) else { panic!() };
     assert!(review.place.is_none());
-    assert_eq!(need_texts(&review.needs), ["ui", "device"]);
+    assert_eq!(need_texts(&review.needs), ["ui", "client"]);
     assert!(matches!(review.answer.as_ref().map(|answer| &answer.kind), Some(TypeKind::Named(name)) if name == primer_compile::library::REVIEW_OUTCOME_SHAPE));
     for index in [8, 9] {
         let Some(Declaration::Send(sheet)) = store.declarations.get(index) else { panic!() };
         assert!(sheet.place.is_none());
-        assert_eq!(need_texts(&sheet.needs), ["ui", "device"]);
+        assert_eq!(need_texts(&sheet.needs), ["ui", "client"]);
         assert!(matches!(sheet.answer.as_ref().map(|answer| &answer.kind), Some(TypeKind::Named(name)) if name == primer_compile::library::STORE_SHEET_OUTCOME_SHAPE));
     }
 

@@ -103,7 +103,7 @@ const PLACES: &[Place] = &[
         what: "a parameter of a send with an answer type",
         files: &[(
             "main.pr",
-            "shape Got\n  ok: boolean\nsend client purchase_it(product_id: string, other{2}: option<string>): Got\ncomponent App\n  mutation got: Got\n  action start\n    send got = purchase_it({}=\"x\")\n",
+            "shape Got\n  ok: boolean\nsend purchase_it(product_id: string, other{2}: option<string>): Got  needs client\ncomponent App\n  mutation got: Got\n  action start\n    send got = purchase_it({}=\"x\")\n",
         )],
         meant: "product_id",
         id: "call.arguments",
@@ -113,7 +113,7 @@ const PLACES: &[Place] = &[
         what: "a mutation sent into",
         files: &[(
             "main.pr",
-            "shape Got\n  ok: boolean\nsend client purchase_it(): Got\ncomponent App\n  mutation bought_it: Got\n  mutation other{2}: Got\n  action start\n    send {} = purchase_it()\n",
+            "shape Got\n  ok: boolean\nsend purchase_it(): Got  needs client\ncomponent App\n  mutation bought_it: Got\n  mutation other{2}: Got\n  action start\n    send {} = purchase_it()\n",
         )],
         meant: "bought_it",
         id: "name.unknown",
@@ -367,7 +367,7 @@ const HIDDEN: &[(&str, &str, &str)] = &[
     ),
     (
         "a send into a mutation, hidden by a state",
-        "shape Got\n  ok: boolean\nsend client purchase_it(): Got\ncomponent App\n  state purchase_it = 1\n  mutation got: Got\n  action start\n    send got = {}()\n",
+        "shape Got\n  ok: boolean\nsend purchase_it(): Got  needs client\ncomponent App\n  state purchase_it = 1\n  mutation got: Got\n  action start\n    send got = {}()\n",
         "purchase_it",
     ),
     (
@@ -644,7 +644,7 @@ const MIXED: &[Mixed] = &[
     },
     Mixed {
         what: "a call for a value",
-        program: "<top>resource client started_at: moment\ncomponent App\n  derive shown = {}\n",
+        program: "<top>resource started_at: moment  needs client\ncomponent App\n  derive shown = {}\n",
         form: "%(x=4)",
         kinds: &[kind("a function", &[("<top>", "fn @(x: number): number = x\n")]), kind("a shape", &[("<top>", "shape @\n  x: number\n")])],
         out: &[],
@@ -698,7 +698,7 @@ const MIXED: &[Mixed] = &[
     },
     Mixed {
         what: "a resource's type",
-        program: "<top>resource client r: {}\ncomponent App\n",
+        program: "<top>resource r: {}  needs client\ncomponent App\n",
         form: "%",
         kinds: &[SHAPE],
         out: &[],
@@ -707,7 +707,7 @@ const MIXED: &[Mixed] = &[
     },
     Mixed {
         what: "a name given to a send with an answer type",
-        program: "<top>shape Got\n  ok: boolean\nsend client purchase_it(<params>): Got\ncomponent App\n  mutation got: Got\n  action start\n    send got = purchase_it({})\n",
+        program: "<top>shape Got\n  ok: boolean\nsend purchase_it(<params>): Got  needs client\ncomponent App\n  mutation got: Got\n  action start\n    send got = purchase_it({})\n",
         form: "%",
         kinds: &[Kind { what: "a parameter", parts: &[("<params>", "@: option<string>")], value: "=some(\"x\")" }],
         out: &[],
@@ -818,7 +818,7 @@ fn the_sets_of_near_names_are_tried_in_order() {
     assert!(refusal.write.is_none(), "{refusal:#?}");
     assert_eq!((refusal.id, refusal.written), ("name.unknown", Some(Written::CallableRead)), "{refusal:#?}");
     // A name the place takes in reach comes before a library's.
-    let taken = "component App\n  resource free = produc(ios=\"a\", android=\"b\")\n\nsource client produce(ios: string, android: string): number\n";
+    let taken = "component App\n  resource free = produc(ios=\"a\", android=\"b\")\n\nsource produce(ios: string, android: string): number  needs client\n";
     gives_edit("a source in reach beside a library's", taken, "produc", "produce");
     // A library's name the place takes comes before a name of another
     // kind in reach.
@@ -858,12 +858,12 @@ const OTHER_KINDS: [(&str, &str, &str); 10] = [
     ("function", "total", "fn total(): number = 1\n"),
     ("shape", "Total", "shape Total\n  n: option<number>\n"),
     ("derive", "total", "derive total = 3\n"),
-    ("source of the server", "total", "source server total(): number\n"),
-    ("source of the app", "total", "source client total(): number\n"),
-    ("send with an answer type", "total", "send server total(): number\n"),
-    ("send with no answer type", "total", "send server total()\n"),
+    ("source of the server", "total", "source total(): number  needs server\n"),
+    ("source of the app", "total", "source total(): number  needs client\n"),
+    ("send with an answer type", "total", "send total(): number  needs server\n"),
+    ("send with no answer type", "total", "send total()  needs server\n"),
     ("event", "total", "event client total()\n"),
-    ("resource a host hands in", "total", "resource server total: number\n"),
+    ("resource a host hands in", "total", "resource total: number  needs server\n"),
     ("component", "Total", "component Total\n  view\n    text \"x\"\n"),
 ];
 
@@ -889,7 +889,7 @@ const OTHER_PLACES: [OtherPlace; 34] = [
     OtherPlace::line("a state written", "    {w} = 1\n"),
     OtherPlace::line("a resource refreshed", "    refresh {w}\n"),
     OtherPlace { what: "a send sent into a mutation", top: "", member: "  mutation m: number\n", line: "    send m = {w}()\n", after: "", pane: "", test: "" },
-    OtherPlace { what: "a mutation sent into", top: "send server ask(): number\n\n", member: "", line: "    send {w} = ask()\n", after: "", pane: "", test: "" },
+    OtherPlace { what: "a mutation sent into", top: "send ask(): number  needs server\n\n", member: "", line: "    send {w} = ask()\n", after: "", pane: "", test: "" },
     OtherPlace::root("what an event hears", "  on started\n    {w}\n"),
     OtherPlace::root("what a mutation runs once it lands", "  mutation m: number  then {w}\n"),
     OtherPlace::root("what a task's schedule runs", "  state due = false\n  task w  when due\n    after(1h, {w})\n"),
@@ -898,8 +898,8 @@ const OTHER_PLACES: [OtherPlace; 34] = [
     OtherPlace::pane("what a change runs", "  state s = \"\"\n  view\n    input id=\"i\" value=s change={w} label=\"L\" type=\"email\"\n"),
     OtherPlace::pane("an action prop a use fills", "  view\n    Card(go={w})\n\ncomponent Card\n  props\n    go: action\n  view\n    text \"x\"\n"),
     OtherPlace::root("the source a resource asks", "  resource r: number = {w}()\n"),
-    OtherPlace::top("a `let` of steps, a call", "send server probe()\n  let v = {w}()\n\n"),
-    OtherPlace::top("a `let` of steps, a value", "send server probe()\n  let v = {w}\n\n"),
+    OtherPlace::top("a `let` of steps, a call", "send probe()  needs server\n  let v = {w}()\n\n"),
+    OtherPlace::top("a `let` of steps, a value", "send probe()  needs server\n  let v = {w}\n\n"),
     OtherPlace::test("a test's answer", "  {w} answers 1\n"),
     OtherPlace::test("a test's failure", "  {w} fails\n"),
     OtherPlace::called("a called test's answer", "  {w} answers 1\n"),
@@ -937,7 +937,7 @@ const ROUTES: &str = "routes nav\n  home \"/home\"\n\n";
 
 /// What a test that starts with `call` calls: a send whose steps send
 /// `tell` and wait for nothing, which the root sends.
-const PROBE: &str = "send server tell(text: string)\n\nsend server probe()\n  tell(text=\"a\")\n\n";
+const PROBE: &str = "send tell(text: string)  needs server\n\nsend probe()  needs server\n  tell(text=\"a\")\n\n";
 
 impl OtherPlace {
     const fn top(what: &'static str, top: &'static str) -> Self {
@@ -1072,13 +1072,13 @@ const IN_REACH: [(&str, &str, &str, &str, &str); 39] = [
     ("a shape", "Total", "shape Total\n  n: option<number>\n\n", "", ""),
     ("a fact", "total", "derive total = 3\n\n", "", ""),
     ("a state of a list", "total", "", "  state total: number[] = []\n", ""),
-    ("a source of the server", "total", "source server total(): number\n\n", "", ""),
-    ("a source of the app", "total", "source client total(): number\n\n", "", ""),
-    ("a send with an answer type", "total", "send server total(): number\n\n", "", ""),
-    ("a send with no answer type", "total", "send server total()\n\n", "", ""),
+    ("a source of the server", "total", "source total(): number  needs server\n\n", "", ""),
+    ("a source of the app", "total", "source total(): number  needs client\n\n", "", ""),
+    ("a send with an answer type", "total", "send total(): number  needs server\n\n", "", ""),
+    ("a send with no answer type", "total", "send total()  needs server\n\n", "", ""),
     ("an event", "total", "event client total()\n\n", "", ""),
-    ("a resource a host hands in", "total", "resource server total: number\n\n", "", ""),
-    ("a resource that may be none", "total", "resource server total: option<number>\n\n", "", ""),
+    ("a resource a host hands in", "total", "resource total: number  needs server\n\n", "", ""),
+    ("a resource that may be none", "total", "resource total: option<number>  needs server\n\n", "", ""),
     ("a component", "Total", "", "", "\ncomponent Total\n  view\n    text \"x\"\n"),
     ("a state", "total", "", "  state total = 1\n", ""),
     ("a state that may be none", "total", "", "  state total: option<number> = none\n", ""),
@@ -1086,7 +1086,7 @@ const IN_REACH: [(&str, &str, &str, &str, &str); 39] = [
     ("a mutation", "total", "", "  mutation total: number\n", ""),
     ("an action", "total", "", "  action total\n    exit\n", ""),
     ("an action that takes a value", "total", "", "  action total(n: number)\n    exit\n", ""),
-    ("a resource asking a source", "total", "source server fetch(): number\n\n", "  resource total: number = fetch()\n", ""),
+    ("a resource asking a source", "total", "source fetch(): number  needs server\n\n", "  resource total: number = fetch()\n", ""),
     ("a count", "count", "use count from \"nuxie/person\"\n\n", "", ""),
     ("a resource asking a count", "total", "use count from \"nuxie/person\"\n\n", "  resource total: number = count(\"x\")\n", ""),
     ("the person", "customer", "use customer from \"nuxie/person\"\n\n", "", ""),
@@ -1281,7 +1281,7 @@ fn a_name_of_another_file_the_place_would_still_refuse_is_not_offered() {
 #[test]
 fn a_test_s_answer_spelled_near_a_source_of_another_file_names_its_use_line() {
     let main = "event client started()\n\ncomponent App\n  on started\n    leave\n  action leave\n    exit\n";
-    let other = "source server lookup(): number\n";
+    let other = "source lookup(): number  needs server\n";
     let refused_at = |word: &str| {
         let test = format!("test \"t\"\n  event started\n  {word} answers 1\n");
         let refused = compile(&[("main.pr", main), ("other.pr", other), ("main.test.pr", test.as_str())]).expect_err("the word is refused");

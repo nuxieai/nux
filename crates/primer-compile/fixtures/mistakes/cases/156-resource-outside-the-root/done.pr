@@ -1,7 +1,7 @@
 shape Streak
   days: number
 
-source server streak(): Streak
+source streak(): Streak  needs server
 
 component Done
   props

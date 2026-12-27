@@ -161,7 +161,7 @@ routes nav
   form \"/\"
 
 event client opened()
-send client submitted(note: string, enabled: boolean)
+send submitted(note: string, enabled: boolean)  needs client
 
 component App
   state note: string = \"\"
@@ -404,7 +404,7 @@ component Nudge
 ";
     let test_file = "\
 test \"owed task delivers on return within window and foreground timer resets on close\"
-  provide ui, device
+  provide ui, client
   event started
   expect route home
   expect state saw_open == true
@@ -533,13 +533,13 @@ component App
   on ping
     check
 
-  action check  needs device
+  action check  needs client
     saw_open = app.open
     ran = true
 ";
     let device_pass = "\
-test \"provide device runs device-only action with app.open false\"
-  provide device
+test \"provide client runs client-only action with app.open false\"
+  provide client
   event ping
   expect state ran == true
   expect state saw_open == false
@@ -562,7 +562,7 @@ test \"provide device runs device-only action with app.open false\"
     assert!(passed(&tested), "provide-device-pass failures:\n{}", failures.join("\n\n"));
 
     let device_blocked = "\
-test \"provide ui blocks device-only action\"
+test \"provide ui blocks client-only action\"
   provide ui
   event ping
   expect state ran == true
@@ -578,7 +578,7 @@ test \"provide ui blocks device-only action\"
         panic!("device blocked program compiles");
     };
     let blocked_tested = test_folder(&blocked_built, &blocked_files, "provide-device-blocked");
-    assert!(!passed(&blocked_tested), "provide ui must block action declaring needs device");
+    assert!(!passed(&blocked_tested), "provide ui must block action declaring needs client");
 
     // 2. `on started  needs ui` on a state-only action: blocked under
     //    `provide none`, allowed under `provide ui`.
@@ -716,7 +716,7 @@ component App
   on started
     arm
 
-  task watch  when ready  needs device
+  task watch  when ready  needs client
     change(mark)
 
   action arm
@@ -726,12 +726,12 @@ component App
     marked = true
 ";
     let in_exp_test = "\
-test \"provide ui blocks in-experience device task until provide ui, device\"
+test \"provide ui blocks in-experience client task until provide ui, client\"
   provide ui
   event started
   expect state ready == true
   expect state marked == false
-  provide ui, device
+  provide ui, client
   expect state marked == true
 ";
     let files = [("main.pr", in_exp_main), ("main.test.pr", in_exp_test)];
@@ -757,7 +757,7 @@ component App
   state marked: boolean = false
   state saw_open: boolean = true
 
-  task watch  when device.onLine  needs device
+  task watch  when device.onLine  needs client
     change(mark)
 
   action mark
@@ -765,8 +765,8 @@ component App
     marked = true
 ";
     let dev_rest_pass = "\
-test \"provide device starts device-only at-rest task with app.open false\"
-  provide device
+test \"provide client starts client-only at-rest task with app.open false\"
+  provide client
   expect state marked == true
   expect state saw_open == false
 ";
@@ -785,7 +785,7 @@ test \"provide device starts device-only at-rest task with app.open false\"
     assert!(passed(&tested), "provide-dev-rest-pass failures:\n{}", failures.join("\n\n"));
 
     let dev_rest_blocked = "\
-test \"provide ui blocks device-only at-rest task\"
+test \"provide ui blocks client-only at-rest task\"
   provide ui
   expect state marked == true
 ";
@@ -800,7 +800,7 @@ test \"provide ui blocks device-only at-rest task\"
         panic!("device-only rest blocked program compiles");
     };
     let tested = test_folder(&built, &files, "provide-dev-rest-blocked");
-    assert!(!passed(&tested), "provide ui must block device-only at-rest task");
+    assert!(!passed(&tested), "provide ui must block client-only at-rest task");
 
     // 3. Shared `On::Rest(None)` runs the eligible `needs ui` task while
     //    holding the sibling `needs ui, device` task until `device` is provided.
@@ -811,7 +811,7 @@ component App
   state a_ran: boolean = false
   state b_ran: boolean = false
 
-  task blocked  when app.open  needs ui, device
+  task blocked  when app.open  needs ui, client
     change(run_a)
 
   task allowed  when app.open  needs ui
@@ -828,7 +828,7 @@ test \"shared on-rest runs eligible task and holds blocked sibling\"
   provide ui
   expect state b_ran == true
   expect state a_ran == false
-  provide ui, device
+  provide ui, client
   expect state a_ran == true
 ";
     let files = [("main.pr", shared_rest_main), ("main.test.pr", shared_rest_test)];
@@ -862,7 +862,7 @@ component App
   action open
     nav = push(nav, path(\"home\"))
 
-  action run_device  needs device
+  action run_device  needs client
     ran = true
 
   view
@@ -884,7 +884,7 @@ test \"scene handler respects provide override on root action\"
   expect route home
   tap \"go\"
   expect state ran == false
-  provide ui, device
+  provide ui, client
   tap \"go\"
   expect state ran == true
 ";
@@ -912,15 +912,15 @@ use device from \"nux/app\"
 component App
   state marked: boolean = false
 
-  task watch  when device.onLine  needs device
+  task watch  when device.onLine  needs client
     after(1m, mark)
 
   action mark
     marked = true
 ";
     let dev_timer_test = "\
-test \"device-only timer wakes under provide device\"
-  provide device
+test \"device-only timer wakes under provide client\"
+  provide client
   expect state marked == false
   clock +2m
   expect state marked == true
@@ -1128,13 +1128,13 @@ component App
   on started
     arm
 
-  task keepalive  when ready  needs device
+  task keepalive  when ready  needs client
     after(1h, noop)
 
-  task watch_offline  when ready and not device.onLine  needs device
+  task watch_offline  when ready and not device.onLine  needs client
     change(mark_offline)
 
-  action arm  needs device
+  action arm  needs client
     ready = true
 
   action noop
@@ -1144,8 +1144,8 @@ component App
     went_offline = true
 ";
     let offline_test = "\
-test \"offline propagates to device-only task under provide device\"
-  provide device
+test \"offline propagates to device-only task under provide client\"
+  provide client
   event started
   expect state ready == true
   expect state went_offline == false
@@ -1230,7 +1230,7 @@ component Home
         text "Capture"
 "#;
     let test_file = r#"test "given hydrates nuxie/records resources under provide"
-  provide ui, cloud, records.customer.wrapped_2026, records.public.campaigns
+  provide ui, server, records.customer.wrapped_2026, records.public.campaigns
   given wrapped = some(Wrapped2026(total_workouts=42, archetype="Trailblazer"))
   given campaigns = [CampaignCard(headline="Winter Drop", creator_name=some("Maya"), offer_product_id="pro_yearly")]
   event started
@@ -1241,7 +1241,7 @@ component Home
   expect state seen_archetype == "Trailblazer"
 
 test "answers none and list values resolve dynamically"
-  provide ui, cloud, records.customer.wrapped_2026, records.public.campaigns
+  provide ui, server, records.customer.wrapped_2026, records.public.campaigns
   event started
   expect route home
   customerRecord answers none
@@ -1252,7 +1252,7 @@ test "answers none and list values resolve dynamically"
   expect state seen_archetype == "none"
 
 test "answers some and fails settle cleanly"
-  provide ui, cloud, records.customer.wrapped_2026, records.public.campaigns
+  provide ui, server, records.customer.wrapped_2026, records.public.campaigns
   event started
   customerRecord answers some(Wrapped2026(total_workouts=10, archetype="Sprinter"))
   publicRecords fails "offline"
@@ -1261,14 +1261,14 @@ test "answers some and fails settle cleanly"
   expect text "campaign_status" == "Campaigns unavailable"
 
 test "missing records capability blocks action reading customerRecord"
-  provide ui, cloud
+  provide ui, server
   given wrapped = some(Wrapped2026(total_workouts=7, archetype="Blocked"))
   given campaigns = []
   event started
   expect route home
   tap "capture"
   expect state seen_archetype == ""
-  provide ui, cloud, records.customer.wrapped_2026
+  provide ui, server, records.customer.wrapped_2026
   tap "capture"
   expect state seen_archetype == "Blocked"
 "#;
@@ -1301,8 +1301,8 @@ shape SendAck
   ok: boolean
   message_id: option<string>
 
-source listMessages(thread_id: string): ThreadMessages  needs cloud, functions.support.list_messages
-send sendMessage(thread_id: string, body: string): SendAck  needs cloud, functions.support.send_message
+source listMessages(thread_id: string): ThreadMessages  needs server, functions.support.list_messages
+send sendMessage(thread_id: string, body: string): SendAck  needs server, functions.support.send_message
 
 routes nav
   chat "/"
@@ -1367,7 +1367,7 @@ component Chat
         text "Send"
 "#;
     let test_file = r#"test "function target source and send succeed with provide, answers, and expect called"
-  provide ui, cloud, functions.support.list_messages, functions.support.send_message
+  provide ui, server, functions.support.list_messages, functions.support.send_message
   event started
   expect route chat
   expect called listMessages thread_id="t1"
@@ -1381,7 +1381,7 @@ component Chat
   expect text "status" == "Ready"
 
 test "function target send failure surfaces through failed(sent)"
-  provide ui, cloud, functions.support.list_messages, functions.support.send_message
+  provide ui, server, functions.support.list_messages, functions.support.send_message
   event started
   listMessages answers messages=[]
   type "draft" "Retry me"
@@ -1392,13 +1392,13 @@ test "function target send failure surfaces through failed(sent)"
   expect text "status" == "Send failed"
 
 test "provide gates functions.support.send_message until explicitly granted"
-  provide ui, cloud, functions.support.list_messages
+  provide ui, server, functions.support.list_messages
   event started
   listMessages answers messages=[]
   type "draft" "Blocked first"
   tap "send_btn"
   expect not called sendMessage
-  provide ui, cloud, functions.support.list_messages, functions.support.send_message
+  provide ui, server, functions.support.list_messages, functions.support.send_message
   tap "send_btn"
   expect called sendMessage thread_id="t1" body="Blocked first"
   sendMessage answers ok=true message_id=none
@@ -1431,7 +1431,7 @@ shape ChatMessage
 shape ThreadMessages
   messages: ChatMessage[]
 
-source listMessages(thread_id: string, tick: number): ThreadMessages  needs cloud, functions.support.list_messages
+source listMessages(thread_id: string, tick: number): ThreadMessages  needs server, functions.support.list_messages
 
 routes nav
   chat "/"
@@ -1479,7 +1479,7 @@ component Chat
         text "Capture"
 "#;
     let test_file = r#"test "given hydrates live_tick and passes revision into dependent resource"
-  provide ui, cloud, realtime.support.inbox, functions.support.list_messages
+  provide ui, server, realtime.support.inbox, functions.support.list_messages
   given live_tick = 1
   given thread = ThreadMessages(messages=[ChatMessage(id="m1", body="Hello")])
   event started
@@ -1490,7 +1490,7 @@ component Chat
   expect state seen_tick == 1
 
 test "watchTopic answers bumps revision and triggers dependent resource refetch"
-  provide ui, cloud, realtime.support.inbox, functions.support.list_messages
+  provide ui, server, realtime.support.inbox, functions.support.list_messages
   event started
   expect route chat
   expect called watchTopic tool="support" topic="inbox"
@@ -1506,21 +1506,21 @@ test "watchTopic answers bumps revision and triggers dependent resource refetch"
   expect state seen_tick == 2
 
 test "watchTopic failure surfaces through failed(live_tick)"
-  provide ui, cloud, realtime.support.inbox, functions.support.list_messages
+  provide ui, server, realtime.support.inbox, functions.support.list_messages
   event started
   watchTopic fails "offline"
   expect state failed(live_tick)
   expect text "tick" == "Realtime offline"
 
 test "missing realtime capability blocks action reading live_tick until provided"
-  provide ui, cloud, functions.support.list_messages
+  provide ui, server, functions.support.list_messages
   given live_tick = 5
   given thread = ThreadMessages(messages=[])
   event started
   expect route chat
   tap "capture"
   expect state seen_tick == 0
-  provide ui, cloud, realtime.support.inbox, functions.support.list_messages
+  provide ui, server, realtime.support.inbox, functions.support.list_messages
   tap "capture"
   expect state seen_tick == 5
 "#;

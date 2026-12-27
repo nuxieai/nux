@@ -211,10 +211,10 @@ fn each_drawn_file_is_written_by_its_hash() {
 }
 
 /// A program with a server program, `book_call`'s steps.
-const BOOKING: &str = "event client started()\n\nsend server post_message(text: string)\n\nsend server book_call(email: string)\n  post_message(text=email)\n\ncomponent App\n  on started\n    book\n  action book\n    book_call(email=\"ana@example.com\")\n";
+const BOOKING: &str = "event client started()\n\nsend post_message(text: string)  needs server\n\nsend book_call(email: string)  needs server\n  post_message(text=email)\n\ncomponent App\n  on started\n    book\n  action book\n    book_call(email=\"ana@example.com\")\n";
 
 /// The same program with no steps under `book_call`, so no server program.
-const TOLD: &str = "event client started()\n\nsend server book_call(email: string)\n\ncomponent App\n  on started\n    book\n  action book\n    book_call(email=\"ana@example.com\")\n";
+const TOLD: &str = "event client started()\n\nsend book_call(email: string)  needs server\n\ncomponent App\n  on started\n    book\n  action book\n    book_call(email=\"ana@example.com\")\n";
 
 /// The names in a folder `nux build` wrote, in order.
 fn names_in(out: &Path) -> Vec<String> {

@@ -5,7 +5,7 @@ routes nav
 
 event client offer_requested()
 
-send server book_call(email: string): Contact
+send book_call(email: string): Contact  needs server
   let contact = create_contact(email=email, source="coach_offer")
   post_message(channel="#sales", text=`New coach call: ${contact.id}`)
   contact

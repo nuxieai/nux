@@ -12,7 +12,7 @@ pub(crate) const ORDER: u32 = 58;
 pub const TASK_HERE: Kind = Kind {
     id: "task.here",
     unit: Unit::Place,
-    rule: "A timed task (`after`, `after(next)`, or `every`) whose action needs `ui` or `device` must choose either `needs ui` on the task (a foreground timer that ticks only while the app is open) or `within <dur> [else <act>]` on its schedule (a wall-clock timer with finite owed delivery). A `change` task whose `when` requires `not app.open` cannot run an action that needs `ui`.",
+    rule: "A timed task (`after`, `after(next)`, or `every`) whose action needs `ui` or `client` must choose either `needs ui` on the task (a foreground timer that ticks only while the app is open) or `within <dur> [else <act>]` on its schedule (a wall-clock timer with finite owed delivery). A `change` task whose `when` requires `not app.open` cannot run an action that needs `ui`.",
     fix: "Add `needs ui` on the task for a foreground timer (`task show  when ready  needs ui`), or add `within <dur>` on the schedule for owed delivery (`after(10m, open)  within 6h`).",
     wrong: wrong(main!("\
 routes nav

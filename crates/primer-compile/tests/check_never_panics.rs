@@ -133,7 +133,7 @@ fn loops_never_panic() {
         &[("main.pr", "derive a = a\ncomponent App\n")],
         &[("main.pr", "component App\n  state s = s\n  derive d = d\n")],
         &[("main.pr", "component App\n  action a\n    a\n")],
-        &[("main.pr", "shape R\n  ok: boolean\nsend client x(): R\ncomponent App\n  mutation m: R  then a\n  action a\n    send m = x()\n")],
+        &[("main.pr", "shape R\n  ok: boolean\nsend x(): R  needs client\ncomponent App\n  mutation m: R  then a\n  action a\n    send m = x()\n")],
         &[("main.pr", "routes nav\n  r \"/\"\n\ncomponent App\n  view\n    for e in stack(nav) key=e.id\n      App\n")],
         // What runs later, reading what is out of its reach.
         &[(
@@ -197,7 +197,7 @@ fn a_match_of_very_many_cases_is_flat() {
     let refusals = checked_on_a_small_stack(256 << 10, vec![("main.pr".to_string(), action)]);
     assert_eq!(refusals.iter().map(|refusal| refusal.id).collect::<Vec<_>>(), ["match.subject"], "{refusals:#?}");
     let tells: String = (0..count).map(|i| format!("    {i} -> told(n={i})\n")).collect();
-    let steps = format!("send server told(n: number)\nsend server note(n: number)\n  match n\n{tells}    else -> told(n=0)\ncomponent App\n");
+    let steps = format!("send told(n: number)  needs server\nsend note(n: number)  needs server\n  match n\n{tells}    else -> told(n=0)\ncomponent App\n");
     let refusals = checked_on_a_small_stack(256 << 10, vec![("main.pr".to_string(), steps)]);
     assert_eq!(refusals.iter().map(|refusal| refusal.id).collect::<Vec<_>>(), ["match.subject"], "{refusals:#?}");
     let shows: String = (0..count).map(|i| format!("        {i} -> text \"{i}\"\n")).collect();

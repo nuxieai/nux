@@ -291,16 +291,16 @@ fn compiles(source: &str) {
 /// refused where it is written, and `m[k]` gives the value itself.
 #[test]
 fn a_map_has_no_at() {
-    let at = "resource client prices: map(enum<\"small\", \"large\">, number)\ncomponent App\n  derive small = prices.at(\"small\") + 1\n";
+    let at = "resource prices: map(enum<\"small\", \"large\">, number)  needs client\ncomponent App\n  derive small = prices.at(\"small\") + 1\n";
     refused_at(at, "map.no_at", "prices.at", 0);
-    compiles("resource client prices: map(enum<\"small\", \"large\">, number)\ncomponent App\n  derive small = prices[\"small\"] + 1\n");
+    compiles("resource prices: map(enum<\"small\", \"large\">, number)  needs client\ncomponent App\n  derive small = prices[\"small\"] + 1\n");
 }
 
 /// The maps every program below reads: one of plain values and one of
 /// values that may be `none`, keyed by the state `size`.
 const MAPS: &str = "\
-resource client prices: map(enum<\"small\", \"large\">, number)
-resource client offers: map(enum<\"small\", \"large\">, option<number>)
+resource prices: map(enum<\"small\", \"large\">, number)  needs client
+resource offers: map(enum<\"small\", \"large\">, option<number>)  needs client
 component App
   state size: enum<\"small\", \"large\"> = \"small\"
 ";
@@ -365,7 +365,7 @@ fn a_map_read_with_at_is_given_no_edit_where_the_program_with_it_is_refused() {
 /// A program of `count` maps, `p0` on, each read with `.at` by a derive of
 /// its own, `d0` on, as `read` writes it from the map's name.
 fn many_maps(count: usize, read: impl Fn(usize) -> String) -> String {
-    let maps: String = (0..count).map(|n| format!("resource client p{n}: map(enum<\"small\", \"large\">, number)\n")).collect();
+    let maps: String = (0..count).map(|n| format!("resource p{n}: map(enum<\"small\", \"large\">, number)  needs client\n")).collect();
     let derives: String = (0..count).map(|n| format!("  derive d{n} = {}\n", read(n))).collect();
     format!("{maps}component App\n{derives}")
 }
@@ -1001,7 +1001,7 @@ fn a_case_name_is_checked_and_submitted_as_itself() {
 fn steps_that_wait_inside_a_case_read_both_names_after() {
     let program = |name: &str| {
         format!(
-            "shape Contact\n  id: string\n\nsend server create_contact(email: string, source: string): Contact\nsend server keep_text(t: string)\n\nsend server probe(email: string, note: option<string>)\n  let tag = \"plain\"\n  match note\n    case some({name})\n      let made = create_contact(email=email, source={name})\n      keep_text(t=`${{made.id}} ${{{name}}}`)\n    case none\n      keep_text(t=tag)\n  keep_text(t=tag)\n\nevent client started()\n\ncomponent App\n  on started\n    leave\n  action leave\n    exit\n"
+            "shape Contact\n  id: string\n\nsend create_contact(email: string, source: string): Contact  needs server\nsend keep_text(t: string)  needs server\n\nsend probe(email: string, note: option<string>)  needs server\n  let tag = \"plain\"\n  match note\n    case some({name})\n      let made = create_contact(email=email, source={name})\n      keep_text(t=`${{made.id}} ${{{name}}}`)\n    case none\n      keep_text(t=tag)\n  keep_text(t=tag)\n\nevent client started()\n\ncomponent App\n  on started\n    leave\n  action leave\n    exit\n"
         )
     };
     let server = |source: &str| {
@@ -1232,21 +1232,21 @@ const MARKED: &[Marked] = &[
     Marked {
         what: "a read of a source that states no answer holds no entry",
         id: "entry.value",
-        holes: &[("{top}", "source server quote()\n"), ("{members}", "  resource held: {T} = quote()\n")],
+        holes: &[("{top}", "source quote()  needs server\n"), ("{members}", "  resource held: {T} = quote()\n")],
         anchor: "resource held: ",
         forms: &[("option<Entry>", ""), ("option<Entry>[]", ""), ("option<Box>", "")],
     },
     Marked {
         what: "a read of a source that states no answer holds no router",
         id: "router.value",
-        holes: &[("{top}", "source server quote()\n"), ("{members}", "  resource held: {T} = quote()\n")],
+        holes: &[("{top}", "source quote()  needs server\n"), ("{members}", "  resource held: {T} = quote()\n")],
         anchor: "resource held: ",
         forms: &[("option<Router>", "")],
     },
     Marked {
         what: "a send is handed no entry",
         id: "entry.value",
-        holes: &[("{top}", "send server tell(at: {T})\n")],
+        holes: &[("{top}", "send tell(at: {T})  needs server\n")],
         anchor: "tell(at: ",
         forms: &[("option<Entry>", ""), ("option<Box>", "")],
     },
@@ -1617,13 +1617,13 @@ fn every_edit_an_option_form_offers_holds() {
         ),
         (
             "an `else` arm that sends into the matched mutation",
-            "shape Receipt\n  id: string\n\nsend client purchase(): Receipt\n\ncomponent App\n  mutation bought: Receipt\n  action act\n    match bought\n      case none => exit\n      else\n        send bought = purchase()\n".to_string(),
+            "shape Receipt\n  id: string\n\nsend purchase(): Receipt  needs client\n\ncomponent App\n  mutation bought: Receipt\n  action act\n    match bought\n      case none => exit\n      else\n        send bought = purchase()\n".to_string(),
             "match.case_form",
             Offered::Edit("case some(bought_value)"),
         ),
         (
             "an `else` arm that refreshes the matched resource",
-            "shape Account\n  id: string\n\nsource server fetch(): option<Account>\n\ncomponent App\n  resource account: option<Account> = fetch()\n  action act\n    match account\n      case none => exit\n      else\n        refresh account\n".to_string(),
+            "shape Account\n  id: string\n\nsource fetch(): option<Account>  needs server\n\ncomponent App\n  resource account: option<Account> = fetch()\n  action act\n    match account\n      case none => exit\n      else\n        refresh account\n".to_string(),
             "match.case_form",
             Offered::Edit("case some(account_value)"),
         ),
@@ -1762,9 +1762,9 @@ fn a_question_mark_after_a_question_mark_is_an_option_inside_an_option() {
 /// form, with no spurious `name.wrong_role`.
 #[test]
 fn an_else_that_sends_or_refreshes_the_value_matched_hides_no_member() {
-    let sent = "shape Receipt\n  id: string\n\nsend client purchase(): Receipt\n\ncomponent App\n  mutation bought: Receipt\n  action act\n    match bought\n      case none => exit\n      else\n        send bought = purchase()\n";
+    let sent = "shape Receipt\n  id: string\n\nsend purchase(): Receipt  needs client\n\ncomponent App\n  mutation bought: Receipt\n  action act\n    match bought\n      case none => exit\n      else\n        send bought = purchase()\n";
     refused_at(sent, "match.case_form", "else", 0);
-    let refreshed = "shape Account\n  id: string\n\nsource server fetch(): option<Account>\n\ncomponent App\n  resource account: option<Account> = fetch()\n  action act\n    match account\n      case none => exit\n      else\n        refresh account\n";
+    let refreshed = "shape Account\n  id: string\n\nsource fetch(): option<Account>  needs server\n\ncomponent App\n  resource account: option<Account> = fetch()\n  action act\n    match account\n      case none => exit\n      else\n        refresh account\n";
     refused_at(refreshed, "match.case_form", "else", 0);
 }
 
@@ -1782,7 +1782,7 @@ fn refusals_never_tell_authors_to_write_removed_option_forms() {
     assert!(refused[0].message.contains("age: option<number>  required"), "{refused:#?}");
     assert!(!refused[0].message.contains("number?"), "{refused:#?}");
 
-    let steps = "shape Answer\n  n: number\n\nsend server compute(x: option<number>): Answer\n  match x\n    case some(v)\n      let y = v\n    case none\n      let y = 0\n\ncomponent App\n";
+    let steps = "shape Answer\n  n: number\n\nsend compute(x: option<number>): Answer  needs server\n  match x\n    case some(v)\n      let y = v\n    case none\n      let y = 0\n\ncomponent App\n";
     let refused = support::refused(&[("main.pr", steps)], "main");
     let answer = refused.iter().find(|r| r.id == "steps.answer").expect("steps.answer");
     assert!(answer.message.contains("case some(v) => value"), "{answer:#?}");

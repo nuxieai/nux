@@ -18,7 +18,7 @@ event client onboarding_completed()
 shape Seats
   left: number
 
-send server seats_left(plan: enum<"annual", "monthly", "annual_offer">): Seats
+send seats_left(plan: enum<"annual", "monthly", "annual_offer">): Seats  needs server
 
 shape Customer
   plan: option<string>

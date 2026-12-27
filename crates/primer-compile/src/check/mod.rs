@@ -3884,14 +3884,28 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Where a send or source runs, written straight after `send`/`source`
-    /// (`send.place`), or inferred from a `needs` clause on a host extern with
-    /// no server step body (`needs cloud` => `server`, otherwise `client`).
+    /// Where a send or source runs, inferred from its `needs` clause
+    /// (`needs server` => `server`, otherwise `client`). Legacy side-first
+    /// placement (`send server` / `send client`) and missing `needs` are
+    /// refused with `send.place`.
     fn place(&mut self, file: usize, send: &syn::Send) -> Side {
         match &send.place {
-            Some(at) => at.side,
-            None if !send.needs.is_empty() && (send.body.is_none() || !crate::capabilities::clause_has_cloud(&send.needs)) => {
-                if crate::capabilities::clause_has_cloud(&send.needs) {
+            Some(at) => {
+                let side_word = match at.side {
+                    Side::Server => words::SERVER,
+                    Side::Client => words::CLIENT,
+                    Side::Web => words::WEB,
+                };
+                let message = format!(
+                    "`{}` writes `{side_word}` before its name: declare capabilities with `{} {side_word}` instead",
+                    send.name.text,
+                    words::NEEDS
+                );
+                self.refuse(file, at.span, ids::SEND_PLACE, message, ids::SEND_PLACE.remedy());
+                at.side
+            }
+            None if !send.needs.is_empty() => {
+                if crate::capabilities::clause_has_server(&send.needs) {
                     Side::Server
                 } else {
                     Side::Client
@@ -3918,11 +3932,11 @@ impl<'a> Checker<'a> {
         })
     }
 
-    /// The side whose host hands a resource in, written straight after
-    /// `resource` or inferred from its `needs` clause (`needs cloud` =>
-    /// `server`, otherwise `client`). `nux/app`'s built-in `app` resource has
-    /// neither and is readable on both sides. One with neither is refused
-    /// (`resource.place`).
+    /// The side whose host hands a resource in, inferred from its `needs`
+    /// clause (`needs server` => `server`, otherwise `client`). `nux/app`'s
+    /// built-in `app` resource has no `needs` and is readable on both sides.
+    /// Legacy side-first placement (`resource client` / `resource server`) and
+    /// missing `needs` are refused with `resource.place`.
     fn resource_place(&mut self, file: usize, resource: &syn::Resource) -> Side {
         if resource.name.text == crate::library::APP.1
             && self
@@ -3933,16 +3947,29 @@ impl<'a> Checker<'a> {
             return Side::Client;
         }
         match resource.place {
-            Some(place) => place.side,
+            Some(at) => {
+                let side_word = match at.side {
+                    Side::Server => words::SERVER,
+                    Side::Client => words::CLIENT,
+                    Side::Web => words::WEB,
+                };
+                let message = format!(
+                    "`{}` writes `{side_word}` before its name: declare capabilities with `{} {side_word}` instead",
+                    resource.name.text,
+                    words::NEEDS
+                );
+                self.refuse(file, at.span, ids::RESOURCE_PLACE, message, ids::RESOURCE_PLACE.remedy());
+                at.side
+            }
             None if !resource.needs.is_empty() => {
-                if crate::capabilities::clause_has_cloud(&resource.needs) {
+                if crate::capabilities::clause_has_server(&resource.needs) {
                     Side::Server
                 } else {
                     Side::Client
                 }
             }
             None => {
-                let message = format!("`{}` says no side whose host hands it in", resource.name.text);
+                let message = format!("`{}` says no capability that provides it", resource.name.text);
                 self.refuse(file, resource.name.span, ids::RESOURCE_PLACE, message, ids::RESOURCE_PLACE.remedy());
                 Side::Client
             }

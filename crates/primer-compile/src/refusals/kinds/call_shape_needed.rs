@@ -15,7 +15,7 @@ pub const CALL_SHAPE_NEEDED: Kind = Kind {
     wrong: wrong(main!("\
 event client started()
 
-send server log(name: string, props?)
+send log(name: string, props?)  needs server
 
 component App
   on started
@@ -27,7 +27,7 @@ component App
     right: main!("\
 event client started()
 
-send server log(name: string, props?)
+send log(name: string, props?)  needs server
 
 shape Bought
   plan: string

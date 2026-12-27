@@ -30,13 +30,13 @@ shape Chosen
 shape Done
   ok: boolean
 
-send server log(name: string, props?)
-source server lookup(key): Found
-send server hold(plan: string): Ticket
-send server noted(name: string, extra: option<Bought>)
-send client track(props): Done
+send log(name: string, props?)  needs server
+source lookup(key): Found  needs server
+send hold(plan: string): Ticket  needs server
+send noted(name: string, extra: option<Bought>)  needs server
+send track(props): Done  needs client
 
-send server checkout(plan: string): Ticket
+send checkout(plan: string): Ticket  needs server
   log("checkout_started")
   let first = hold(plan=plan)
   log("checkout_bought", props=Bought(plan=first.id))

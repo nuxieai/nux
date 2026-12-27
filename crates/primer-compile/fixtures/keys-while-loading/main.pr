@@ -1,7 +1,7 @@
 use Names from "names"
 
-resource client first: string
-resource client second: string
+resource first: string  needs client
+resource second: string  needs client
 
 routes nav
   names "/"

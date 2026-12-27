@@ -13,8 +13,8 @@ routes nav
   offer "/"
   done "/done"
 
-resource client member_name: string
-send client analytics_ping(screen: string)
+resource member_name: string  needs client
+send analytics_ping(screen: string)  needs client
 event client opened()
 
 component App

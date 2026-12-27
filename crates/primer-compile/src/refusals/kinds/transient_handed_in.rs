@@ -16,7 +16,7 @@ pub const TRANSIENT_HANDED_IN: Kind = Kind {
 shape Balance
   amount: number
 
-resource balance: Balance  transient  needs cloud
+resource balance: Balance  transient  needs server
 
 component App
 "), "transient", 0, Stage::Checking),
@@ -24,7 +24,7 @@ component App
 shape Balance
   amount: number
 
-resource balance: Balance  needs cloud
+resource balance: Balance  needs server
 
 component App
 "),

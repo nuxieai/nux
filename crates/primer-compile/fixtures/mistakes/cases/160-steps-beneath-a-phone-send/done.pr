@@ -1,7 +1,7 @@
-send client track_finish(plan: string)
+send track_finish(plan: string)  needs client
   log_finish(plan=plan)
 
-send server log_finish(plan: string)
+send log_finish(plan: string)  needs server
 
 component Done
   props

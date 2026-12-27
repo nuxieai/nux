@@ -1,4 +1,4 @@
-send server sync_library(page: number)
+send sync_library(page: number)  needs server
   sync_library(page=page + 1)
 
 component Done

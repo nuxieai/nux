@@ -10,7 +10,7 @@ pub(crate) const ORDER: u32 = 71;
 pub const EVENT_READS_DEVICE: Kind = Kind {
     id: "event.reads_device",
     unit: Unit::Place,
-    rule: "An event the server receives is run on the server, and the server is never told what only her device knows: a `needs device` resource, such as `device`, or a read of a `needs device` source, such as `product`. What its `on` line runs reads none of these.",
+    rule: "An event the server receives is run on the server, and the server is never told what only her client knows: a `needs client` resource, such as `client`, or a read of a `needs client` source, such as `product`. What its `on` line runs reads none of these.",
     fix: "Set a state in the action, and read it where her device runs: `asked = true` in the action, `task check  when asked  needs ui` with `change(open)`, and `if not pro.owned` in `open`.",
     wrong: wrong(main!("\
 use product from \"nux/store\"

@@ -36,7 +36,7 @@ const OFFER: &str = "use device from \"nux/app\"\n\nroutes nav\n  paywall \"/\"\
 const EVENING: &str = "event client started()\n\ncomponent Evening\n  state shown = false\n\n  on started\n    arm\n\n  action arm\n    shown = false\n\n  task evening  when not shown\n    after(next 18:00, show)\n\n  action show\n    shown = true\n";
 
 /// A plan with a server program: `book_call` has steps the server runs.
-const BOOKING: &str = "event client started()\n\nsend server post_message(text: string)\n\nsend server book_call(email: string)\n  post_message(text=email)\n\ncomponent App\n  on started\n    book\n  action book\n    book_call(email=\"ana@example.com\")\n";
+const BOOKING: &str = "event client started()\n\nsend post_message(text: string)  needs server\n\nsend book_call(email: string)  needs server\n  post_message(text=email)\n\ncomponent App\n  on started\n    book\n  action book\n    book_call(email=\"ana@example.com\")\n";
 
 /// What `nux_machine_session_open` gave: the status, the session (NULL
 /// unless it opened), the plan's name, and the refusal's text.
@@ -381,7 +381,7 @@ shape Answered
   ok: boolean
   note: option<string>
 
-send client order(item: Item, count: number, wait: duration, gift: option<string>, tags: string[]): Answered
+send order(item: Item, count: number, wait: duration, gift: option<string>, tags: string[]): Answered  needs client
 
 component App
   state left = \"\"
@@ -699,7 +699,7 @@ event client go()
 shape Reply
   ok: boolean
 
-send server create_contact(email: string, retries: number, vip: boolean, note: option<string>): Reply
+send create_contact(email: string, retries: number, vip: boolean, note: option<string>): Reply  needs server
 
 component App
   state done = false
@@ -1231,9 +1231,9 @@ shape Profile
   name: string
   note: option<string>
 
-resource client profile: Profile
-resource client flag: boolean
-send client local_ping(tag: string)
+resource profile: Profile  needs client
+resource flag: boolean  needs client
+send local_ping(tag: string)  needs client
 event client go()
 
 component Root
@@ -1788,7 +1788,7 @@ component Home
     // 3. A separate `change(once(greet))` server task owns its own `On::Rest(Some(task))` entry
     //    and must NOT mark an unrelated client-only `on go` entry as server-dependent.
     let isolated_task_pr = "\
-send server notify_server()
+send notify_server()  needs server
 
 routes nav
   home \"/\"
@@ -1889,7 +1889,7 @@ use count from \"nuxie/person\"
 shape Reply
   ok: boolean
 
-send client local_check(): Reply
+send local_check(): Reply  needs client
 
 routes nav
   home \"/\"
@@ -2444,7 +2444,7 @@ shape Ack
   ok: boolean
 
 event client opened()
-send server submit(v: string): Ack
+send submit(v: string): Ack  needs server
 
 component Root
   mutation m: Ack

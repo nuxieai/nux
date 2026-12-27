@@ -1,9 +1,9 @@
 shape Contact
   id: string
 
-send server create_contact(email: string): Contact
+send create_contact(email: string): Contact  needs server
 
-send server finish_signup(email: string)
+send finish_signup(email: string)  needs server
   create_contact(email=email)
 
 component Done

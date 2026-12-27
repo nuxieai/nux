@@ -326,15 +326,15 @@ Running `nux check --standalone` (or setting `platform = "standalone"` in `nux.t
 
 ### Your own libraries (`nux.toml`) & capabilities (`needs` / `provide`)
 
-You can declare custom host hooks directly in `.pr` files using `needs` to specify their required capabilities (`needs device`, `needs ui`, `needs cloud`, or domain capabilities like `needs drafts.read`), or share reusable Primer packages via `nux.toml`:
+You can declare custom host hooks directly in `.pr` files using `needs` to specify their required capabilities (`needs client`, `needs ui`, `needs server`, or domain capabilities like `needs drafts.read`), or share reusable Primer packages via `nux.toml`:
 
 ```primer
-resource member_name: string  needs device
-source check_handle(handle: string): Availability  needs device
-send record_upgrade(tier: string)  needs ui, device
+resource member_name: string  needs client
+source check_handle(handle: string): Availability  needs client
+send record_upgrade(tier: string)  needs ui, client
 ```
 
-In `.test.pr` files, `provide ui, device` (or `provide none`) configures which capabilities are available during a test. Share reusable packages via `nux.toml`:
+In `.test.pr` files, `provide ui, client` (or `provide none`) configures which capabilities are available during a test. Share reusable packages via `nux.toml`:
 
 ```toml
 [app]

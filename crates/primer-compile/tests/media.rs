@@ -173,7 +173,7 @@ use picture, Picture from \"nuxie/media\"
 shape Ref
   source: string
 
-source server chain(): Picture
+source chain(): Picture  needs server
   let base = picture(model=\"xai/grok-imagine-image-2.0\", prompt=\"mountain lake\")
   let styled = picture(model=\"xai/grok-imagine-image-2.0\", prompt=\"in watercolor\", references=Ref(source=base.address))
   styled
@@ -257,7 +257,7 @@ fn runtime_input_beneath_source_server_is_refused_with_send_fix() {
     let source = "\
 use picture, Picture from \"nuxie/media\"
 
-source server hero(topic: string): Picture
+source hero(topic: string): Picture  needs server
   let still = picture(model=\"xai/grok-imagine-image-2.0\", prompt=topic)
   still
 
@@ -269,7 +269,7 @@ component App
     let refused = check_in_with_media(&files, &[], &[], &[], "main").expect_err("runtime input refused");
     assert_eq!(refused.refusals.len(), 1, "{refused:#?}");
     assert_eq!(refused.refusals[0].id, "media.runtime_input");
-    assert!(refused.refusals[0].message.contains("send server"), "{}", refused.refusals[0].message);
+    assert!(refused.refusals[0].message.contains("send make_picture(wish: string): Picture  needs server"), "{}", refused.refusals[0].message);
     assert!(refused.refusals[0].message.contains("mutation"), "{}", refused.refusals[0].message);
 }
 
@@ -430,7 +430,7 @@ shape One
 fn scene(goal: enum<\"calm\", \"sleep\", \"focus\">): string =
   goal == \"calm\" ? \"a still lake at dawn\" : (goal == \"sleep\" ? \"a quiet bedroom at night\" : \"a tidy desk by a window\")
 
-source server poster_for(goal: enum<\"calm\", \"sleep\", \"focus\">): Picture
+source poster_for(goal: enum<\"calm\", \"sleep\", \"focus\">): Picture  needs server
   let base = picture(model=\"xai/grok-imagine-image-2.0\", prompt=`${scene(goal)}, soft painted light.`)
   let clean = picture(model=\"pixelcut/background-removal\", references=One(image_url=base.address))
   clean
@@ -494,7 +494,7 @@ component Page
     let pair_source = "\
 use picture, Picture from \"nuxie/media\"
 
-source server card(goal: enum<\"calm\", \"sleep\">, dark: boolean): Picture
+source card(goal: enum<\"calm\", \"sleep\">, dark: boolean): Picture  needs server
   let made = picture(model=\"xai/grok-imagine-image-2.0\", prompt=`${goal} scene, ${dark ? \"night\" : \"day\"}`)
   made
 
@@ -535,11 +535,11 @@ fn send_server_calling_source_chain_with_enum_expands_at_publish() {
     let source = "\
 use picture, Picture from \"nuxie/media\"
 
-source server poster_for(goal: enum<\"calm\", \"sleep\">): Picture
+source poster_for(goal: enum<\"calm\", \"sleep\">): Picture  needs server
   let made = picture(model=\"xai/grok-imagine-image-2.0\", prompt=`${goal} poster`)
   made
 
-send server fetch_poster(goal: enum<\"calm\", \"sleep\">): Picture
+send fetch_poster(goal: enum<\"calm\", \"sleep\">): Picture  needs server
   let made = poster_for(goal=goal)
   made
 
@@ -665,7 +665,7 @@ use picture, Picture from \"nuxie/media\"
 
 fn style_note(mood: string): string = `${mood}, natural light`
 
-source server hero(topic: string): Picture
+source hero(topic: string): Picture  needs server
   let note = style_note(mood=\"calm\")
   let still = picture(model=\"xai/grok-imagine-image-2.0\", prompt=`${topic}, ${note}`)
   still
@@ -684,7 +684,7 @@ component App
 use picture, Picture from \"nuxie/media\"
 use track from \"nuxie/person\"
 
-source server hero(topic: string): Picture
+source hero(topic: string): Picture  needs server
   track(\"hero_built\")
   let still = picture(model=\"xai/grok-imagine-image-2.0\", prompt=topic)
   still
@@ -695,11 +695,11 @@ component App
     let track_files = [("main.pr", with_track)];
     let refused = check_in_with_media(&track_files, &[], &[], &[], "main").expect_err("track beneath source server refused");
     assert_eq!(refused.refusals[0].id, "steps.place", "{refused:#?}");
-    assert!(refused.refusals[0].message.contains("send server"), "{}", refused.refusals[0].message);
+    assert!(refused.refusals[0].message.contains("needs server"), "{}", refused.refusals[0].message);
 
     // 3. A `source server` body with no maker at all is refused with `steps.place`.
     let no_maker = "\
-source server greeting(topic: string): string
+source greeting(topic: string): string  needs server
   let full = `hello ${topic}`
   full
 
@@ -719,7 +719,7 @@ use customer from \"nuxie/person\"
 shape Who
   city: string
 
-source server hero(): Picture
+source hero(): Picture  needs server
   let who: Who = customer()
   let still = picture(model=\"xai/grok-imagine-image-2.0\", prompt=who.city)
   still
@@ -730,7 +730,7 @@ component App
     let customer_files = [("main.pr", with_customer)];
     let refused = check_in_with_media(&customer_files, &[], &[], &[], "main").expect_err("customer() beneath source server refused");
     assert_eq!(refused.refusals[0].id, "steps.place", "{refused:#?}");
-    assert!(refused.refusals[0].message.contains("send server"), "{}", refused.refusals[0].message);
+    assert!(refused.refusals[0].message.contains("needs server"), "{}", refused.refusals[0].message);
 }
 
 #[test]
@@ -837,7 +837,7 @@ fn picture_in_send_server_emits_library_extern_in_server_program() {
     let source = "\
 use picture, Picture from \"nuxie/media\"
 
-send server make_sticker(wish: string): Picture
+send make_sticker(wish: string): Picture  needs server
   let made = picture(model=\"xai/grok-imagine-image-2.0\", prompt=wish)
   made
 
@@ -893,7 +893,7 @@ shape Styled
 shape Made
   address: string
 
-send server make_keepsake()
+send make_keepsake()  needs server
   let who: Customer = customer()
   let style = picture(model=\"xai/grok-imagine-image-2.0\", prompt=\"Flat paper cutout, warm palette, no lettering.\")
   let made = picture(model=\"xai/grok-imagine-image-2.0\", prompt=`${match who.favorite_place { case some(place) => place, case none => \"a quiet beach\" }} at dusk, in the style of the reference.`, references=Styled(image_urls=[style.address]))
@@ -962,7 +962,7 @@ fn send_server_with_only_publish_asset_omits_picture_extern() {
     let source = "\
 use picture, Picture from \"nuxie/media\"
 
-send server banner(): Picture
+send banner(): Picture  needs server
   let still = picture(model=\"xai/grok-imagine-image-2.0\", prompt=\"Warm morning hills, no lettering.\")
   still
 
@@ -1006,11 +1006,11 @@ fn send_server_calling_source_chain_with_runtime_input_is_refused() {
     let source = "\
 use picture, Picture from \"nuxie/media\"
 
-source server hero(topic: string): Picture
+source hero(topic: string): Picture  needs server
   let still = picture(model=\"xai/grok-imagine-image-2.0\", prompt=topic)
   still
 
-send server sticker(wish: string): Picture
+send sticker(wish: string): Picture  needs server
   let made = hero(topic=wish)
   made
 
@@ -1040,7 +1040,7 @@ use picture, Picture from \"nuxie/media\"
 shape One
   image_url: string
 
-send server cutout_sticker(wish: string): Picture
+send cutout_sticker(wish: string): Picture  needs server
   let raw = picture(model=\"xai/grok-imagine-image-2.0\", prompt=wish)
   let clean = picture(model=\"pixelcut/background-removal\", references=One(image_url=raw.address))
   clean
@@ -1073,7 +1073,7 @@ fn doubling_prompt_is_refused_by_work_budget_and_ordinary_chain_charge_is_small(
     let mut doubled = String::new();
     doubled.push_str("use picture, Picture from \"nuxie/media\"\n\n");
     doubled.push_str("fn double(s: string): string = `${s}${s}`\n\n");
-    doubled.push_str("source server blowup(): Picture\n");
+    doubled.push_str("source blowup(): Picture  needs server\n");
     doubled.push_str("  let s0 = \"a\"\n");
     for i in 1..=40 {
         doubled.push_str(&format!("  let s{i} = double(s=s{})\n", i - 1));
@@ -1098,7 +1098,7 @@ use picture, Picture from \"nuxie/media\"
 shape One
   image_url: string
 
-source server hero(topic: string): Picture
+source hero(topic: string): Picture  needs server
   let still = picture(model=\"xai/grok-imagine-image-2.0\", prompt=`${topic}, crisp morning mist`)
   let clean = picture(model=\"pixelcut/background-removal\", references=One(image_url=still.address))
   clean
@@ -1242,7 +1242,7 @@ fn every_copying_form_in_media_evaluation_is_charged_to_work_budget() {
     // 1. `let` binding read twice (40 doublings).
     let mut let_double = String::new();
     let_double.push_str("use picture, Picture from \"nuxie/media\"\n\n");
-    let_double.push_str("source server blowup(): Picture\n");
+    let_double.push_str("source blowup(): Picture  needs server\n");
     let_double.push_str("  let s0 = \"a\"\n");
     for i in 1..=40 {
         let_double.push_str(&format!("  let s{i} = `${{s{}}}${{s{}}}`\n", i - 1, i - 1));
@@ -1254,7 +1254,7 @@ fn every_copying_form_in_media_evaluation_is_charged_to_work_budget() {
     // 2a. `match` arm binding doubling text 40 times.
     let mut match_text = String::new();
     match_text.push_str("use picture, Picture from \"nuxie/media\"\n\n");
-    match_text.push_str("source server blowup(): Picture\n");
+    match_text.push_str("source blowup(): Picture  needs server\n");
     match_text.push_str("  let m0 = \"a\"\n");
     for i in 1..=40 {
         match_text.push_str(&format!(
@@ -1277,7 +1277,7 @@ fn every_copying_form_in_media_evaluation_is_charged_to_work_budget() {
         pure_match.push_str(&format!("shape N{i}\n  a: N{}\n  b: N{}\n", i - 1, i - 1));
     }
     pure_match.push_str("shape Wrap\n  tree: option<N24>\n");
-    pure_match.push_str("\nsource server blowup(): Picture\n");
+    pure_match.push_str("\nsource blowup(): Picture  needs server\n");
     pure_match.push_str("  let tree: option<N24> = ");
     for i in 0..24 {
         if i == 0 {
@@ -1302,7 +1302,7 @@ fn every_copying_form_in_media_evaluation_is_charged_to_work_budget() {
     let mut shape_field = String::new();
     shape_field.push_str("use picture, Picture from \"nuxie/media\"\n\n");
     shape_field.push_str("shape Box\n  text: string\n\n");
-    shape_field.push_str("source server blowup(): Picture\n");
+    shape_field.push_str("source blowup(): Picture  needs server\n");
     shape_field.push_str("  let b0 = Box(text=\"a\")\n");
     for i in 1..=40 {
         shape_field.push_str(&format!(
@@ -1322,7 +1322,7 @@ fn every_copying_form_in_media_evaluation_is_charged_to_work_budget() {
     for i in 1..=14 {
         list_double.push_str(&format!("shape L{i}\n  items: L{}[]\n", i - 1));
     }
-    list_double.push_str("\nsource server blowup(): Picture\n");
+    list_double.push_str("\nsource blowup(): Picture  needs server\n");
     list_double.push_str(&format!("  let l0 = L0(x=\"{}\")\n", "a".repeat(256)));
     for i in 1..=14 {
         list_double.push_str(&format!("  let l{i} = L{i}(items=[l{}, l{}])\n", i - 1, i - 1));
@@ -1335,7 +1335,7 @@ fn every_copying_form_in_media_evaluation_is_charged_to_work_budget() {
     let mut fn_double = String::new();
     fn_double.push_str("use picture, Picture from \"nuxie/media\"\n\n");
     fn_double.push_str("fn dup(s: string): string = `${s}${s}`\n\n");
-    fn_double.push_str("source server blowup(): Picture\n");
+    fn_double.push_str("source blowup(): Picture  needs server\n");
     fn_double.push_str("  let f0 = \"a\"\n");
     for i in 1..=40 {
         fn_double.push_str(&format!("  let f{i} = dup(s=f{})\n", i - 1));
@@ -1347,12 +1347,12 @@ fn every_copying_form_in_media_evaluation_is_charged_to_work_budget() {
     // 6. Call argument to a `source server` chain (4 stages x 10 doublings = 40 doublings).
     let mut chain_double = String::new();
     chain_double.push_str("use picture, Picture from \"nuxie/media\"\n\n");
-    chain_double.push_str("source server leaf(p0: string): Picture\n");
+    chain_double.push_str("source leaf(p0: string): Picture  needs server\n");
     chain_double.push_str("  let still = picture(model=\"xai/grok-imagine-image-2.0\", prompt=p0)\n");
     chain_double.push_str("  still\n\n");
     for stage in (0..4).rev() {
         let next = if stage == 3 { "leaf".to_owned() } else { format!("stage{}", stage + 1) };
-        chain_double.push_str(&format!("source server stage{stage}(p0: string): Picture\n"));
+        chain_double.push_str(&format!("source stage{stage}(p0: string): Picture  needs server\n"));
         for i in 1..=10 {
             chain_double.push_str(&format!("  let p{i} = `${{p{}}}${{p{}}}`\n", i - 1, i - 1));
         }
@@ -1365,7 +1365,7 @@ fn every_copying_form_in_media_evaluation_is_charged_to_work_budget() {
     // 7. Template doubling (40 doublings).
     let mut tmpl_double = String::new();
     tmpl_double.push_str("use picture, Picture from \"nuxie/media\"\n\n");
-    tmpl_double.push_str("source server blowup(): Picture\n");
+    tmpl_double.push_str("source blowup(): Picture  needs server\n");
     tmpl_double.push_str("  let t0 = \"a\"\n");
     for i in 1..=40 {
         tmpl_double.push_str(&format!("  let t{i} = `${{t{}}}${{t{}}}`\n", i - 1, i - 1));
@@ -1384,7 +1384,7 @@ fn every_copying_form_in_media_evaluation_is_charged_to_work_budget() {
     }
     send_double.push_str("shape SendWrap\n  tree: option<R24>\n");
     send_double.push_str("shape Out\n  address: string\n");
-    send_double.push_str("\nsend server blowup(wish: string)\n");
+    send_double.push_str("\nsend blowup(wish: string)  needs server\n");
     send_double.push_str("  let tree: option<R24> = ");
     for i in 0..24 {
         if i == 0 {
@@ -1420,7 +1420,7 @@ use track from \"nuxie/person\"
 shape Out
   address: string
 
-send server sticker(fancy: boolean)
+send sticker(fancy: boolean)  needs server
   if fancy
     let made = picture(model=\"xai/grok-imagine-image-2.0\", prompt=\"A gold star.\")
     track(\"sticker\", props=Out(address=made.address))
@@ -1456,11 +1456,11 @@ use track from \"nuxie/person\"
 shape Out
   address: string
 
-source server star(desc: string): Picture
+source star(desc: string): Picture  needs server
   let still = picture(model=\"xai/grok-imagine-image-2.0\", prompt=desc)
   still
 
-send server badge(fancy: boolean)
+send badge(fancy: boolean)  needs server
   if fancy
     let made = star(desc=\"A gold star.\")
     track(\"badge\", props=Out(address=made.address))
@@ -1496,7 +1496,7 @@ use track from \"nuxie/person\"
 shape Out
   address: string
 
-send server medal(note: option<string>)
+send medal(note: option<string>)  needs server
   match note
     case some(label)
       let made = picture(model=\"xai/grok-imagine-image-2.0\", prompt=\"A gold medal.\")
@@ -1553,7 +1553,7 @@ fn source_server_20_booleans_with_large_dead_literal_hits_work_limit_without_clo
         "\
 use picture, Picture from \"nuxie/media\"
 
-source server poster({params}): Picture
+source poster({params}): Picture  needs server
   let unused = false ? \"{big_literal}\" : \"\"
   let made = picture(model=\"xai/grok-imagine-image-2.0\", prompt=`{prompt_parts}${{unused}}`)
   made
@@ -1582,7 +1582,7 @@ routes nav
 
 event client opened()
 
-send server make_sticker(wish: string): Picture
+send make_sticker(wish: string): Picture  needs server
   let made = picture(model="xai/grok-imagine-image-2.0", prompt=wish)
   made
 
@@ -2219,11 +2219,11 @@ routes nav
 
 event client opened()
 
-source server make_a(a: enum<"a0", "a1", "a2", "a3", "a4">, b: enum<"b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7">): Picture
+source make_a(a: enum<"a0", "a1", "a2", "a3", "a4">, b: enum<"b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7">): Picture  needs server
   let p = picture(model="xai/grok-imagine-image-2.0", prompt=`tile A ${a} ${b}`)
   p
 
-source server make_b(a: enum<"a0", "a1", "a2", "a3", "a4">, c: enum<"c0", "c1", "c2", "c3", "c4">): Picture
+source make_b(a: enum<"a0", "a1", "a2", "a3", "a4">, c: enum<"c0", "c1", "c2", "c3", "c4">): Picture  needs server
   let p = picture(model="xai/grok-imagine-image-2.0", prompt=`tile B ${a} ${c}`)
   p
 
@@ -3838,7 +3838,7 @@ fn video_poster_uses_own_dimensions_and_bytes_for_picture_limits() {
     let source = "\
 use video, Video from \"nuxie/media\"
 
-source server intro(): Video
+source intro(): Video  needs server
   let clip = video(model=\"alibaba/happy-horse/v1.1/image-to-video\", prompt=\"waves\")
   clip
 
@@ -3916,7 +3916,7 @@ routes nav
 
 event client opened()
 
-source server intro(): Video
+source intro(): Video  needs server
   let made = video(model="alibaba/happy-horse/v1.1/image-to-video", prompt="Gentle ocean waves")
   made
 
@@ -4005,7 +4005,7 @@ shape RigRefs
 shape RigSettings
   enable_animation: boolean
 
-source server hero_rig(): Model3D
+source hero_rig(): Model3D  needs server
   let front = picture(model="xai/grok-imagine-image-2.0", prompt="studio front view of a stylized brass compass")
   let mesh = model3d(model="tripo3d/h3.1/multiview-to-3d", references=TurnaroundRefs(front_image_url=front.address))
   let rigged = model3d(model="fal-ai/meshy/rigging", settings=RigSettings(enable_animation=true), references=RigRefs(model_url=mesh.address))
@@ -4181,7 +4181,7 @@ component Page
     let bad_media = r#"
 use model3d, Model3D from "nuxie/media"
 
-source server compass(): Model3D
+source compass(): Model3D  needs server
   let mesh = model3d(model="tripo3d/h3.1/text-to-3d", prompt="brass compass")
   mesh
 "#;
@@ -4282,7 +4282,7 @@ shape SfxSettings
 shape VideoRef
   video_url: string
 
-source server sfx(prompt: string, seconds: number, loop: boolean): Audio
+source sfx(prompt: string, seconds: number, loop: boolean): Audio  needs server
   let clip = audio(
     model="elevenlabs/sound-effects/v3",
     prompt=prompt,
@@ -4290,7 +4290,7 @@ source server sfx(prompt: string, seconds: number, loop: boolean): Audio
   )
   clip
 
-source server mood_sfx(mood: enum<"calm", "hype">): Audio
+source mood_sfx(mood: enum<"calm", "hype">): Audio  needs server
   let tone = mood == "calm" ? "soft ceramic chime" : "crisp celebratory sparkle"
   let clip = audio(
     model="elevenlabs/sound-effects/v3",
@@ -4299,7 +4299,7 @@ source server mood_sfx(mood: enum<"calm", "hype">): Audio
   )
   clip
 
-source server foley_for_clip(): Audio
+source foley_for_clip(): Audio  needs server
   let vid = video(model="xai/grok-imagine-video", prompt="wax seal melting")
   let foley = audio(
     model="fal-ai/mmaudio-v2",
@@ -4539,11 +4539,11 @@ component Home
 fn nux_audio_refuses_bare_audio_record_missing_non_audio_wrong_media_kind_and_dynamic_src() {
     let media_pr = r#"use audio, Audio, picture, Picture from "nuxie/media"
 
-source server sfx(): Audio
+source sfx(): Audio  needs server
   let clip = audio(model="elevenlabs/sound-effects/v3", prompt="crisp click")
   clip
 
-source server art(): Picture
+source art(): Picture  needs server
   let still = picture(model="nano-banana-2", prompt="moonlit lake")
   still
 "#;
@@ -4622,7 +4622,7 @@ component App
 fn audio_passed_into_visual_sinks_is_refused_as_asset_kind() {
     let media_pr = r#"use audio, Audio from "nuxie/media"
 
-source server sfx(): Audio
+source sfx(): Audio  needs server
   let clip = audio(model="elevenlabs/sound-effects/v3", prompt="crisp click")
   clip
 "#;
@@ -4752,7 +4752,7 @@ component Screen
 fn two_audio_steps_sharing_same_resolved_blob_both_stay_marked_used() {
     let media_pr = r#"use audio, Audio from "nuxie/media"
 
-source server sfx(prompt: string): Audio
+source sfx(prompt: string): Audio  needs server
   let clip = audio(model="elevenlabs/sound-effects/v3", prompt=prompt)
   clip
 "#;
@@ -4823,7 +4823,7 @@ component App
 fn unreachable_play_audio_action_does_not_mark_media_used_or_bundle_assets() {
     let media_pr = r#"use audio, Audio from "nuxie/media"
 
-source server sfx(prompt: string): Audio
+source sfx(prompt: string): Audio  needs server
   let clip = audio(model="elevenlabs/sound-effects/v3", prompt=prompt)
   clip
 "#;

@@ -1,3 +1,3 @@
-send push(template: string, data?)  needs cloud
-send email(template: string, data?)  needs cloud
-send sms(template: string, data?)  needs cloud
+send push(template: string, data?)  needs server
+send email(template: string, data?)  needs server
+send sms(template: string, data?)  needs server

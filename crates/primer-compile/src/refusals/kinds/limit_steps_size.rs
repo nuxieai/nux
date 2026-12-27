@@ -18,10 +18,10 @@ event client started()
 shape Mark
   id: string
 
-send server marked(n: number): Mark
-send server noted(n: number)
+send marked(n: number): Mark  needs server
+send noted(n: number)  needs server
 
-send server grow(n: number)
+send grow(n: number)  needs server
   if n > 0
     let a0 = marked(n=n)
   noted(n=n)
@@ -165,10 +165,10 @@ event client started()
 shape Mark
   id: string
 
-send server marked(n: number): Mark
-send server noted(n: number)
+send marked(n: number): Mark  needs server
+send noted(n: number)  needs server
 
-send server grow(n: number)
+send grow(n: number)  needs server
   if n > 0
     let a0 = marked(n=n)
   noted(n=n)

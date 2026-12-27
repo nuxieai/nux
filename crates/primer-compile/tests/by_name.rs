@@ -139,7 +139,7 @@ const PLACES: &[Place] = &[
         needs: true,
         value: "1",
         between: ", ",
-        build: |declared, args| format!("{OPENED}send server note({})\n\ncomponent App\n{ON}  action begin\n    note({args})\n    exit\n", typed(declared, "number")),
+        build: |declared, args| format!("{OPENED}send note({})  needs server\n\ncomponent App\n{ON}  action begin\n    note({args})\n    exit\n", typed(declared, "number")),
         tests: None,
     },
     Place {
@@ -149,7 +149,7 @@ const PLACES: &[Place] = &[
         between: ", ",
         build: |declared, args| {
             format!(
-                "{OPENED}shape Got\n  ok: boolean\nsend client ask({}): Got\n\ncomponent App\n  mutation got: Got\n{ON}  action begin\n    send got = ask({args})\n",
+                "{OPENED}shape Got\n  ok: boolean\nsend ask({}): Got  needs client\n\ncomponent App\n  mutation got: Got\n{ON}  action begin\n    send got = ask({args})\n",
                 typed(declared, "number")
             )
         },
@@ -162,7 +162,7 @@ const PLACES: &[Place] = &[
         between: " ",
         build: |declared, _| {
             let fields: String = declared.iter().map(|name| format!("  {name}: number\n")).collect();
-            format!("{OPENED}shape Pair\n{fields}send client ask(): Pair\n\ncomponent App\n  mutation got: Pair\n{ON}  action begin\n    send got = ask()\n")
+            format!("{OPENED}shape Pair\n{fields}send ask(): Pair  needs client\n\ncomponent App\n  mutation got: Pair\n{ON}  action begin\n    send got = ask()\n")
         },
         tests: Some(|args| {
             let given = if args.is_empty() { String::new() } else { format!(" {args}") };

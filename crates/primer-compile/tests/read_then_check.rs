@@ -124,7 +124,7 @@ component App
     exit
 ",
     ),
-    ("other.pr", "derive twice = 2\nshape Pong\n  ok: boolean\nsend client ping(): Pong\n"),
+    ("other.pr", "derive twice = 2\nshape Pong\n  ok: boolean\nsend ping(): Pong  needs client\n"),
 ];
 
 /// A program where a name at the top of a file is shadowed, with another
@@ -577,7 +577,7 @@ fn mistakes_in_two_members_of_one_component_are_both_refused() {
 #[test]
 fn a_send_below_a_refused_line_of_its_action_is_held() {
     let main = "use ping from \"other\"\n\nevent client opened()\n\ncomponent App\n  state count = 0\n  on opened\n    call\n  action call\n    count = 1\n    send missing = ping()\n";
-    let other = ("other.pr", "shape Pong\n  ok: boolean\nsend client ping(): Pong\n");
+    let other = ("other.pr", "shape Pong\n  ok: boolean\nsend ping(): Pong  needs client\n");
     // Alone, the mutation's name is refused.
     let alone = check(&[("main.pr", main), other], "main").expect_err("refused");
     let ids: Vec<&str> = alone.refusals.iter().map(|refusal| refusal.id).collect();
@@ -593,11 +593,11 @@ fn a_send_below_a_refused_line_of_its_action_is_held() {
 /// its side, so a mistake elsewhere in the file is refused beside it.
 #[test]
 fn a_refused_resource_with_its_side_first_declares_its_name() {
-    let text = "resource client seen: number = 0\n\ncomponent App\n  derive next = missing\n";
+    let text = "resource seen: number = 0  needs client\n\ncomponent App\n  derive next = missing\n";
     let refused = check(&[("main.pr", text)], "main").expect_err("refused");
     let ids: Vec<&str> = refused.refusals.iter().map(|refusal| refusal.id).collect();
     assert!(ids.contains(&"name.unknown"), "{refused:#?}");
-    let send = "send client ping() = 0\n\ncomponent App\n  derive next = missing\n";
+    let send = "send ping() = 0  needs client\n\ncomponent App\n  derive next = missing\n";
     let refused = check(&[("main.pr", send)], "main").expect_err("refused");
     let ids: Vec<&str> = refused.refusals.iter().map(|refusal| refusal.id).collect();
     assert!(ids.contains(&"name.unknown"), "{refused:#?}");
@@ -619,7 +619,7 @@ fn a_declaration_of_the_top_among_fields_declares_its_names() {
     // The words that start a declaration of the top of a file, or a test.
     const TOP_WORDS: [&str; 12] = ["use", "component", "enum", "shape", "resource", "send", "source", "fn", "derive", "style", "theme", "test"];
     // Malformed members that start with a word a component also takes.
-    const MEMBER_LINES: [&str; 6] = ["enum Mood sad ===", "derive twice = 2 ===", "resource seen: number = 0 ===", "send client ping() ===", "source client pong() ===", "test \"opens\" ==="];
+    const MEMBER_LINES: [&str; 6] = ["enum Mood sad ===", "derive twice = 2 ===", "resource seen: number = 0 ===", "send ping() ===  needs client", "source pong() ===  needs client", "test \"opens\" ==="];
     let main = "use Home from \"home\"\n\nroutes nav\n  home \"/\"\n\nevent client started()\n\ncomponent App\n  on started\n    open\n  action open\n    nav = push(nav, path(\"home\"))\n  action leave\n    exiit\n  view\n    for e in stack(nav) key=e.id\n      Home(close=leave)\n";
     let home = |top: &str, props: &str| {
         format!("{top}component Home\n  props\n    close: action\n{props}  view\n    column background-color=\"edge\" class=Card\n      text \"Hi\" color=\"ink\"\n")

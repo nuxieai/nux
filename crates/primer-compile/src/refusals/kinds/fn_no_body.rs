@@ -21,7 +21,7 @@ component App
   derive shown = 1
 "), "fn", 0, Stage::Checking),
     right: main!("\
-source server price(code: string): number
+source price(code: string): number  needs server
 
 component App
   resource price_now = price(code=\"SPRING\")

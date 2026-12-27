@@ -18,7 +18,7 @@ event client onboarding_completed()
 shape Customer
   plan: option<string>
 
-send client save_answers(history: number[][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][])
+send save_answers(history: number[][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][])  needs client
 
 component Stillwater
   resource who: Customer = customer()

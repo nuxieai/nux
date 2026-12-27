@@ -18,7 +18,7 @@ event client onboarding_completed()
 shape Customer
   plan: option<string>
 
-resource client plan_names: map(enum<"annual", "monthly", "annual_offer">, string)
+resource plan_names: map(enum<"annual", "monthly", "annual_offer">, string)  needs client
 
 component Stillwater
   resource who: Customer = customer()

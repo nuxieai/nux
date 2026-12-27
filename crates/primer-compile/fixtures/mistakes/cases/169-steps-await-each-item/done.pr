@@ -1,9 +1,9 @@
 shape Item
   id: string
 
-send server fetch_item(n: number): Item
+send fetch_item(n: number): Item  needs server
 
-send server sync_all()
+send sync_all()  needs server
   let item_1 = fetch_item(n=1)
   let item_2 = fetch_item(n=2)
   let item_3 = fetch_item(n=3)

@@ -15,7 +15,7 @@ routes nav
 
 event client onboarding_completed()
 
-source server variant_of(name: string)
+source variant_of(name: string)  needs server
 
 shape Customer
   plan: option<string>

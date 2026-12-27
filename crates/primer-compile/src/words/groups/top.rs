@@ -37,12 +37,12 @@ pub(crate) const SHAPE: &str = "shape";
 
 pub(crate) const RESOURCE: &str = "resource";
 
-/// `send notify(text: string)  needs cloud` (or `send server` with a step body)
+/// `send notify(text: string)  needs server` (with optional indented server steps)
 /// at the top of a file, and the line `send booking = book(slot=slot)` that
 /// sends into a mutation.
 pub(crate) const SEND: &str = "send";
 
-/// `source check(name: string): Answer  needs cloud`: what a host answers
+/// `source check(name: string): Answer  needs server`: what a host answers
 /// without changing anything, which a `resource` of the root asks.
 pub(crate) const SOURCE: &str = "source";
 
@@ -129,9 +129,9 @@ pub(crate) const WORDS: &[Word] = &[
         NAVIGATED,
     ),
     word(SHAPE, Place::Top, "Declares a shape: a record whose fields are the `name: type` lines beneath it.", STREAK),
-    word(RESOURCE, Place::Top, "Declares a value a host hands in with its `needs` capability: `resource year: Year  needs cloud` or `needs device`.", HOST),
-    word(SEND, Place::Top, "Declares a host call: `send log(name: string, props?)  needs cloud`; `: Type` gives its answer, and `send server` takes steps.", HOST),
-    word(SOURCE, Place::Top, "Declares what a host answers: `source check(code): Answer  needs cloud`; a read hands `code` a shape. Leave `: Answer` out and each read writes it.", HOST),
+    word(RESOURCE, Place::Top, "Declares a host resource with `needs`: `resource year: Year  needs server` or `needs client`.", HOST),
+    word(SEND, Place::Top, "Declares a host call or server step block: `send log(name: string, props?)  needs server`; `: Type` gives its answer.", HOST),
+    word(SOURCE, Place::Top, "Declares a host query or server media steps: `source check(code): Answer  needs server`; omit `: Type` for typed reads.", HOST),
     word(FN, Place::Top, "Declares a function: its parameters and type, then `=` and the value it works out.", STREAK),
     word(
         OPERATION,
@@ -142,7 +142,7 @@ pub(crate) const WORDS: &[Word] = &[
     word(
         NEEDS,
         Place::Top,
-        "Declares capabilities required by an extern, tag, task, action, or `export operation`: `needs drafts.read, draft`.",
+        "Declares capabilities on an extern, tag, task, action, or `export operation`: `needs client`, `needs server`, or `needs drafts.read`.",
         NEEDS_EXAMPLE,
     ),
     word(DERIVE, Place::Top, "Declares a value worked out from others, which any component of the file can read and nothing writes.", STREAK),

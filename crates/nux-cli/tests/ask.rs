@@ -1991,7 +1991,7 @@ fn primer_ask_resolves_media_lock_model3d_and_handles_direct_and_missing_glbs() 
         media_dir.join("media.pr"),
         r#"use model3d, Model3D from "nuxie/media"
 
-source server compass(): Model3D
+source compass(): Model3D  needs server
   let mesh = model3d(model="tripo3d/h3.1/text-to-3d", prompt="brass compass")
   mesh
 "#,

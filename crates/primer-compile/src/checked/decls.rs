@@ -574,9 +574,9 @@ pub struct TaskDecl {
     /// Optional fallback root action (`else <action>`) run when `within`
     /// expires while away.
     pub otherwise: Option<usize>,
-    /// Whether the task explicitly declared `needs cloud` (requiring a server
+    /// Whether the task explicitly declared `needs server` (requiring a server
     /// runtime and refused in standalone mode).
-    pub needs_cloud: bool,
+    pub needs_server: bool,
     /// Canonical sorted capability names required to arm and run this task.
     pub needs: Vec<String>,
 }

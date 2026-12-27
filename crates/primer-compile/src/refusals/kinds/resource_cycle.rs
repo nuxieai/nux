@@ -18,7 +18,7 @@ pub const RESOURCE_CYCLE: Kind = Kind {
 shape Free
   ok: boolean
 
-source server check(name: string): Free
+source check(name: string): Free  needs server
 
 component App
   state name = \"ada\"
@@ -28,7 +28,7 @@ component App
 shape Free
   ok: boolean
 
-source server check(name: string): Free
+source check(name: string): Free  needs server
 
 component App
   state name = \"ada\"

@@ -203,7 +203,7 @@ fn standalone_refuses_every_server_declaration_kind_without_cascades() {
         (
             "source server",
             "\
-source server price(id: string): number
+source price(id: string): number  needs server
 
 event client started()
 
@@ -218,7 +218,7 @@ component App
         (
             "send server",
             "\
-send server notify(id: string)
+send notify(id: string)  needs server
 
 event client started()
 
@@ -233,7 +233,7 @@ component App
         (
             "resource server",
             "\
-resource server tier: string
+resource tier: string  needs server
 
 event client started()
 
@@ -262,9 +262,9 @@ component App
         (
             "send server steps",
             "\
-send server inner(x: string)
+send inner(x: string)  needs server
 
-send server outer(x: string)
+send outer(x: string)  needs server
   inner(x=x)
 
 event client started()
@@ -341,7 +341,7 @@ component App
 ",
         ),
         (
-            "explicit needs cloud",
+            "explicit needs server",
             "\
 event client started()
 
@@ -350,7 +350,7 @@ component App
   state done = false
   on started
     arm
-  task cloud_job  when armed  needs cloud
+  task cloud_job  when armed  needs server
     after(1h, finish)
   action arm
     armed = true
@@ -481,9 +481,9 @@ use Profile, save_profile from \"acme/account\"
 routes nav
   home \"/\"
 
-resource client initial_name: string
+resource initial_name: string  needs client
 event client started()
-send client done_hook(label: string)
+send done_hook(label: string)  needs client
 
 component App
   state step = 0  persist
@@ -529,7 +529,7 @@ component Home
 shape Profile
   name: string
 
-send client save_profile(profile: Profile)
+send save_profile(profile: Profile)  needs client
 ";
     let external = ExternalPackages {
         prefixes: &["acme"],

@@ -16,7 +16,7 @@ pub const SEND_READ: Kind = Kind {
 shape Free
   ok: boolean
 
-send server check(name: string): Free
+send check(name: string): Free  needs server
 
 component App
   state name = \"ada\"
@@ -26,7 +26,7 @@ component App
 shape Free
   ok: boolean
 
-source server check(name: string): Free
+source check(name: string): Free  needs server
 
 component App
   state name = \"ada\"

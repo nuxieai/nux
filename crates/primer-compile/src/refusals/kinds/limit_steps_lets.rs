@@ -18,9 +18,9 @@ event client started()
 shape Mark
   id: string
 
-send server marked(n: number): Mark
+send marked(n: number): Mark  needs server
 
-send server many(n: number)
+send many(n: number)  needs server
   let a0 = marked(n=n)
   let a1 = marked(n=n)
   let a2 = marked(n=n)
@@ -99,9 +99,9 @@ event client started()
 shape Mark
   id: string
 
-send server marked(n: number): Mark
+send marked(n: number): Mark  needs server
 
-send server many(n: number)
+send many(n: number)  needs server
   let a0 = marked(n=n)
 
 component App

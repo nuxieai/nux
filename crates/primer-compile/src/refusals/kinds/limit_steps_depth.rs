@@ -15,33 +15,33 @@ pub const LIMIT_STEPS_DEPTH: Kind = Kind {
     wrong: wrong(main!("\
 event client started()
 
-send server noted(n: number)
+send noted(n: number)  needs server
 
-send server s1(n: number)
+send s1(n: number)  needs server
   s2(n=n)
 
-send server s2(n: number)
+send s2(n: number)  needs server
   s3(n=n)
 
-send server s3(n: number)
+send s3(n: number)  needs server
   s4(n=n)
 
-send server s4(n: number)
+send s4(n: number)  needs server
   s5(n=n)
 
-send server s5(n: number)
+send s5(n: number)  needs server
   s6(n=n)
 
-send server s6(n: number)
+send s6(n: number)  needs server
   s7(n=n)
 
-send server s7(n: number)
+send s7(n: number)  needs server
   s8(n=n)
 
-send server s8(n: number)
+send s8(n: number)  needs server
   s9(n=n)
 
-send server s9(n: number)
+send s9(n: number)  needs server
   noted(n=n)
 
 component App
@@ -53,33 +53,33 @@ component App
     right: main!("\
 event client started()
 
-send server noted(n: number)
+send noted(n: number)  needs server
 
-send server s1(n: number)
+send s1(n: number)  needs server
   noted(n=n)
 
-send server s2(n: number)
+send s2(n: number)  needs server
   s3(n=n)
 
-send server s3(n: number)
+send s3(n: number)  needs server
   s4(n=n)
 
-send server s4(n: number)
+send s4(n: number)  needs server
   s5(n=n)
 
-send server s5(n: number)
+send s5(n: number)  needs server
   s6(n=n)
 
-send server s6(n: number)
+send s6(n: number)  needs server
   s7(n=n)
 
-send server s7(n: number)
+send s7(n: number)  needs server
   s8(n=n)
 
-send server s8(n: number)
+send s8(n: number)  needs server
   s9(n=n)
 
-send server s9(n: number)
+send s9(n: number)  needs server
   noted(n=n)
 
 component App
