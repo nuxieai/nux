@@ -716,6 +716,16 @@ impl Scene3dSurfaceState {
         self.cached_instance_vbs.contains_key(&batch_id)
     }
 
+    /// Drops cached Group 1 bind groups that retain user `RenderImage`s and
+    /// wrapped GPU texture views (called synchronously when the image asset
+    /// registry replaces or unregisters an image so superseded textures are
+    /// never pinned across frames).
+    pub fn clear_user_texture_bind_groups(&mut self) {
+        for entries in &mut self.cached_bg1 {
+            entries.retain(|e| e._retained_images.is_empty());
+        }
+    }
+
     /// Releases all GPU render targets and dynamic scratch buffers (e.g. on `Sleep`).
     pub fn release_targets(&mut self) {
         self.color = None;
@@ -7272,6 +7282,15 @@ mod tests {
             .expect("frame 2 hits cached bg1");
         assert_eq!(spy.borrow().wrap_attempts, 2);
         assert_eq!(spy.borrow().bg1_allocs, 2);
+
+        // Clearing user-texture bind groups (called synchronously when the image
+        // registry unregisters/replaces an asset) immediately releases retained
+        // `RenderImage`s and wrapped GPU views even while the surface is idle!
+        idle_surface.clear_user_texture_bind_groups();
+        assert!(
+            idle_surface.cached_bg1.iter().all(Vec::is_empty),
+            "clear_user_texture_bind_groups must drop image-retaining Group 1 entries synchronously"
+        );
 
         // Evicting shared model asset 700 (even via a sibling `Model3dGpuCache` while
         // `idle_surface` NEVER executes another pass!) MUST synchronously clear
