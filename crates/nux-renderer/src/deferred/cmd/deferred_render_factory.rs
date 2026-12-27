@@ -375,11 +375,13 @@ pub const fn screen_target_id(target: u64) -> u64 {
 pub struct ShadowState {
     transform: Mat2D,
     modulated_opacity: f32,
+    has_clip: bool,
 }
 impl ShadowState {
     const REPLAY_START: Self = Self {
         transform: Mat2D::IDENTITY,
         modulated_opacity: 1.0,
+        has_clip: false,
     };
 }
 
@@ -518,6 +520,9 @@ impl Renderer for DeferredRenderer {
             .last()
             .map(|state| state.modulated_opacity)
     }
+    fn has_active_clip(&self) -> Option<bool> {
+        self.shadow.borrow().last().map(|state| state.has_clip)
+    }
     fn transform(&mut self, transform: Mat2D) {
         if !self.route() {
             return;
@@ -583,6 +588,9 @@ impl Renderer for DeferredRenderer {
         if !self.route() {
             return;
         }
+        if let Some(top) = self.shadow.borrow_mut().last_mut() {
+            top.has_clip = true;
+        }
         self.buffer.lock().unwrap().append(
             RenderCmd::ClipPath,
             &ClipPathPod {
@@ -599,6 +607,9 @@ impl Renderer for DeferredRenderer {
         }
         if !self.route() {
             return;
+        }
+        if let Some(top) = self.shadow.borrow_mut().last_mut() {
+            top.has_clip = true;
         }
         self.buffer.lock().unwrap().append(
             RenderCmd::ClipStroke,

@@ -7950,6 +7950,43 @@ impl Scene3dTable {
         (0..self.entries.len()).any(|i| self.effective_owes_time(Scene3dId(i as u32), tree))
     }
 
+    /// Predicts `(pixel_w, pixel_h, provably_opaque)` for direct `backdrop-filter`
+    /// sampling over `<scene3d>`.
+    ///
+    /// A `<scene3d>` is provably opaque ONLY when its clear color has `alpha >= 1.0`
+    /// and it has no alive custom `Material3d` shaders (the built-in PBR shader writes
+    /// `alpha = 1.0` on opaque draws, and `AlphaBlend`/`Additive` blend states preserve
+    /// `dst_alpha = 1.0`).
+    pub(crate) fn predict_direct_backdrop_info(
+        &self,
+        id: Scene3dId,
+        width: f32,
+        height: f32,
+    ) -> Option<(u32, u32, bool)> {
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let e = self
+            .entries
+            .get(id.as_usize())
+            .filter(|e| e.alive && e.initialized)?;
+        let res_scale = e.resolution_scale.clamp(0.25, 2.0);
+        let w = e.world.borrow();
+        let display_scale = w.pixel_ratio.clamp(0.5, 4.0);
+        let pixel_w = ((width * res_scale * display_scale).round() as u32)
+            .clamp(1, MAX_SCENE3D_TARGET_DIMENSION);
+        let pixel_h = ((height * res_scale * display_scale).round() as u32)
+            .clamp(1, MAX_SCENE3D_TARGET_DIMENSION);
+        let provably_opaque = w
+            .background
+            .is_some_and(|bg| bg[3].is_finite() && bg[3] >= 1.0 - (0.5 / 255.0))
+            && !w
+                .materials
+                .iter()
+                .any(|m| m.alive && m.shader_asset_id != u32::MAX);
+        Some((pixel_w, pixel_h, provably_opaque))
+    }
+
     /// Render one `<scene3d>` entry into its offscreen ORE target and composite
     /// into `renderer` scaled to `(width, height)`.
     #[allow(clippy::too_many_arguments)]
@@ -7966,9 +8003,81 @@ impl Scene3dTable {
         renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
     ) -> bool {
+        self.draw_scene3d_returning_output(
+            id,
+            world_xform,
+            width,
+            height,
+            opacity,
+            models,
+            shaders,
+            videos,
+            renderer,
+            factory,
+        )
+        .is_some()
+    }
+
+    pub(crate) fn composite_scene3d_canvas(
+        rendered: &crate::shader::RenderedOreCanvas,
+        world_xform: Mat2D,
+        width: f32,
+        height: f32,
+        opacity: f32,
+        renderer: &mut dyn Renderer,
+    ) {
+        let pixel_w = rendered.active_width.max(1);
+        let pixel_h = rendered.active_height.max(1);
+        let sx = width / pixel_w as f32;
+        let sy = height / pixel_h as f32;
+        #[allow(clippy::arithmetic_side_effects)]
+        let xform = world_xform * Mat2D::from_scale(sx, sy);
+        renderer.save();
+        renderer.transform(RenderMat2D(*xform.values()));
+        let img = rendered.canvas.borrow().render_image();
+        renderer.draw_image(
+            Some(img.as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            BlendMode::SrcOver,
+            opacity.clamp(0.0, 1.0),
+        );
+        renderer.restore();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_scene3d_returning_output(
+        &mut self,
+        id: Scene3dId,
+        world_xform: Mat2D,
+        width: f32,
+        height: f32,
+        opacity: f32,
+        models: &Model3dTable,
+        shaders: &ShaderTable,
+        videos: &VideoTable,
+        renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+    ) -> Option<crate::shader::RenderedOreCanvas> {
+        let rendered =
+            self.render_scene3d_to_canvas(id, width, height, models, shaders, videos, factory)?;
+        Self::composite_scene3d_canvas(&rendered, world_xform, width, height, opacity, renderer);
+        Some(rendered)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_scene3d_to_canvas(
+        &mut self,
+        id: Scene3dId,
+        width: f32,
+        height: f32,
+        models: &Model3dTable,
+        shaders: &ShaderTable,
+        videos: &VideoTable,
+        factory: &mut dyn Factory,
+    ) -> Option<crate::shader::RenderedOreCanvas> {
         let _ = (models, shaders);
         if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
-            return false;
+            return None;
         }
         // Drain any destroyed procedural meshes and cached instance batches from the surface GPU cache.
         if let Some(e_mut) = self.entries.get_mut(id.as_usize()).filter(|e| e.alive) {
@@ -7986,13 +8095,10 @@ impl Scene3dTable {
                 e_mut.surface.invalidate_instance_batch(bid);
             }
         }
-        let Some(e) = self
+        let e = self
             .entries
             .get(id.as_usize())
-            .filter(|e| e.alive && e.initialized)
-        else {
-            return false;
-        };
+            .filter(|e| e.alive && e.initialized)?;
         let res_scale = e.resolution_scale.clamp(0.25, 2.0);
         let display_scale = e.world.borrow().pixel_ratio.clamp(0.5, 4.0);
         let pixel_w = ((width * res_scale * display_scale).round() as u32)
@@ -8034,19 +8140,11 @@ impl Scene3dTable {
             {
                 let img = canvas.borrow().render_image();
                 if img.width() == pixel_w && img.height() == pixel_h {
-                    let sx = width / pixel_w as f32;
-                    let sy = height / pixel_h as f32;
-                    let xform = world_xform * Mat2D::from_scale(sx, sy);
-                    renderer.save();
-                    renderer.transform(RenderMat2D(*xform.values()));
-                    renderer.draw_image(
-                        Some(img.as_ref()),
-                        ImageSampler::LINEAR_CLAMP,
-                        BlendMode::SrcOver,
-                        opacity.clamp(0.0, 1.0),
-                    );
-                    renderer.restore();
-                    return true;
+                    return Some(crate::shader::RenderedOreCanvas {
+                        canvas: canvas.clone(),
+                        active_width: pixel_w,
+                        active_height: pixel_h,
+                    });
                 }
             }
         }
@@ -10054,22 +10152,13 @@ impl Scene3dTable {
             {
                 host.borrow_mut().hoist_independent_ore(&canvas, ore_begin);
             }
-            let sx = width / pixel_w as f32;
-            let sy = height / pixel_h as f32;
-            let xform = world_xform * Mat2D::from_scale(sx, sy);
-            renderer.save();
-            renderer.transform(RenderMat2D(*xform.values()));
-            let img = canvas.borrow().render_image();
-            renderer.draw_image(
-                Some(img.as_ref()),
-                ImageSampler::LINEAR_CLAMP,
-                BlendMode::SrcOver,
-                opacity.clamp(0.0, 1.0),
-            );
-            renderer.restore();
-            return true;
+            return Some(crate::shader::RenderedOreCanvas {
+                canvas,
+                active_width: pixel_w,
+                active_height: pixel_h,
+            });
         }
-        false
+        None
     }
 }
 

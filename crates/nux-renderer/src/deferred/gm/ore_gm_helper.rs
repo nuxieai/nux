@@ -279,6 +279,13 @@ impl Renderer for FrameRenderer {
             .as_mut()
             .and_then(|frame| frame.renderer().current_modulated_opacity())
     }
+    fn has_active_clip(&self) -> Option<bool> {
+        self.0
+            .try_borrow_mut()
+            .ok()?
+            .as_mut()
+            .and_then(|frame| frame.renderer().has_active_clip())
+    }
 }
 
 pub(super) struct GmHost {

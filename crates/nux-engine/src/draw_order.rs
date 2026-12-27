@@ -30,7 +30,7 @@ use crate::model3d::Model3dTable;
 use crate::nxcb::BorrowedValue;
 use crate::scene3d::Scene3dTable;
 use crate::script::ScriptTable;
-use crate::shader::ShaderTable;
+use crate::shader::{RenderedOreCanvas, ShaderTable};
 use crate::shape::{PaintKind, ShapeTable, color_modulate_opacity};
 use crate::target_pool::OffscreenTargetPool;
 use crate::text::TextTable;
@@ -2433,6 +2433,93 @@ struct CoalescedBackdrop {
     source_capture_xform: Mat2D,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectOreProducerKey {
+    Shader { node: NodeIdx, shader_id: ShaderId },
+    ShaderEffect { node: NodeIdx, shader_id: ShaderId },
+    Scene3d { node: NodeIdx, scene3d_id: Scene3dId },
+    Model3d { node: NodeIdx, model_id: Model3dId },
+}
+
+struct DirectOreProducerSpec {
+    key: DirectOreProducerKey,
+    /// Pre-reserved offscreen capture canvas for a planned `ShaderEffect`
+    /// producer so `SceneTex` elision never commits to a capture that fails to
+    /// allocate at draw time.
+    reserved_capture: Option<(u32, u32, RenderCanvasHandle)>,
+    /// Retained ORE canvas recorded at runtime once this producer executes
+    /// (or pre-rendered during planning for opaque `Scene3d` producers occluding
+    /// earlier overlapping paint).
+    rendered: Option<RenderedOreCanvas>,
+    /// True when `rendered` was already produced during planning (so `DrawOp::Scene3d`
+    /// composites it directly without re-running `execute_pass`).
+    pre_rendered: bool,
+    /// True when a planned `ShaderEffect` fell back to a root-viewport unshaded
+    /// capture canvas whose texel origin matches root `SceneTex` (`(0, 0)`),
+    /// rather than the effect's local origin.
+    use_scene_px_origin: bool,
+}
+
+struct DirectOreBackdropJob {
+    producer_idx: usize,
+    /// Snapped ROI bounds `[px0, py0, px1, py1]` in root viewport `SceneTex` pixels.
+    scene_px_rect: [f32; 4],
+    /// Mapped integer pixel origin `(ox, oy)` inside the producer's active texture.
+    ore_px_origin: (f32, f32),
+    out_w: u32,
+    out_h: u32,
+}
+
+/// Frame-local plan allowing `DrawOrder::draw` to elide full-viewport `SceneTex`
+/// root promotion and sample directly from already-rendered retained ORE outputs
+/// when every active visible `backdrop-filter:` element is provably pixel-equivalent.
+struct DirectOreBackdropState {
+    scene_xform: Mat2D,
+    scene_scale: f32,
+    min_decimation_k: u32,
+    producers: Vec<DirectOreProducerSpec>,
+    jobs: NodeMap<DirectOreBackdropJob>,
+}
+
+impl DirectOreBackdropState {
+    fn take_reserved_capture(
+        &mut self,
+        key: DirectOreProducerKey,
+        target_w: u32,
+        target_h: u32,
+    ) -> Option<RenderCanvasHandle> {
+        let slot = self.producers.iter_mut().find(|p| p.key == key)?;
+        if slot
+            .reserved_capture
+            .as_ref()
+            .is_some_and(|(w, h, _)| *w == target_w && *h == target_h)
+        {
+            slot.reserved_capture.take().map(|(_, _, c)| c)
+        } else {
+            None
+        }
+    }
+
+    fn pre_rendered_producer(&self, key: DirectOreProducerKey) -> Option<&RenderedOreCanvas> {
+        self.producers
+            .iter()
+            .find(|p| p.key == key && p.pre_rendered)
+            .and_then(|p| p.rendered.as_ref())
+    }
+
+    fn record_producer(
+        &mut self,
+        key: DirectOreProducerKey,
+        output: RenderedOreCanvas,
+        use_scene_px_origin: bool,
+    ) {
+        if let Some(slot) = self.producers.iter_mut().find(|p| p.key == key) {
+            slot.rendered = Some(output);
+            slot.use_scene_px_origin = use_scene_px_origin;
+        }
+    }
+}
+
 /// Failure modes for [`DrawOrder::draw_into_backdrop_root`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackdropRootDrawError {
@@ -2569,6 +2656,10 @@ struct ActiveOffscreenCapture {
     /// preventing duplicate `end_canvas_content` calls and allowing borrowed draws
     /// to propagate failure cleanly to the caller.
     resume_failed: bool,
+    /// True when a planned `ShaderEffect` capture failed to open at its local
+    /// dimensions and fell back to a root-viewport unshaded capture so direct
+    /// `backdrop-filter` elements can still blur the visible unshaded subtree.
+    fallback_unshaded: bool,
 }
 
 impl ActiveOffscreenCapture {
@@ -2646,6 +2737,7 @@ fn push_offscreen_capture(
         finished: false,
         borrowed: false,
         resume_failed: false,
+        fallback_unshaded: false,
     });
 }
 
@@ -3772,6 +3864,7 @@ impl DrawOrder {
             &mut clip_stack,
             &mut stats,
             true,
+            None,
         );
         self.interleaved_backdrop_splits = stats.backdrop_splits;
         self.interleaved_effect_stack = effect_stack;
@@ -4770,8 +4863,12 @@ impl DrawOrder {
         let mut effect_stack = Vec::new();
         let mut clip_stack = Vec::new();
         // Auto-promote the root Backdrop Root into a pooled full-viewport `SceneTex`
-        // ONLY on frames with >= 1 active `backdrop-filter:` (zero overhead otherwise).
+        // ONLY on frames with >= 1 active `backdrop-filter:` (zero overhead otherwise),
+        // eliding `SceneTex` entirely when every active visible `backdrop-filter:` can
+        // sample directly from an already-rendered retained ORE texture with provable
+        // pixel equivalence.
         let needs_scene_tex = filters.has_any_active_backdrop_filter(tree, flights);
+        let mut direct_backdrop = None;
         if needs_scene_tex
             && factory.ore().is_some()
             && let Some(host) = factory.canvas_content_host()
@@ -4787,26 +4884,71 @@ impl DrawOrder {
                 .get(NodeIdx::ROOT.as_usize())
                 .copied()
                 .unwrap_or(0.0);
-            if vw > 0.0
-                && vh > 0.0
-                && let Some(cap) = self.begin_clamped_offscreen_capture(host, vw, vh, Mat2D::default())
-            {
-                push_offscreen_capture(
-                    &mut effect_stack,
-                    CaptureKind::BackdropRoot {
-                        node: NodeIdx::ROOT,
-                    },
-                    Some(cap),
+            if vw > 0.0 && vh > 0.0 {
+                direct_backdrop = self.plan_direct_ore_backdrop(
+                    tree,
+                    transforms,
+                    layout,
+                    shapes,
+                    texts,
+                    media,
+                    videos,
+                    shaders,
+                    filters,
+                    models,
+                    scene3d,
+                    input,
+                    flights,
+                    &host,
+                    renderer,
+                    factory,
                     vw,
                     vh,
-                    None,
-                    0,
-                    0,
-                    Mat2D::default(),
-                    1.0,
-                    1.0,
                 );
+                if direct_backdrop.is_none()
+                    && let Some(cap) =
+                        self.begin_clamped_offscreen_capture(host, vw, vh, Mat2D::default())
+                {
+                    push_offscreen_capture(
+                        &mut effect_stack,
+                        CaptureKind::BackdropRoot {
+                            node: NodeIdx::ROOT,
+                        },
+                        Some(cap),
+                        vw,
+                        vh,
+                        None,
+                        0,
+                        0,
+                        Mat2D::default(),
+                        1.0,
+                        1.0,
+                    );
+                }
             }
+        }
+        // When eliding `SceneTex`, preserve its implicit `[0..vw, 0..vh]` root
+        // viewport clip so oversized producers/draws stay clipped identically.
+        let pushed_direct_viewport_clip = direct_backdrop.is_some();
+        if pushed_direct_viewport_clip {
+            let vw = transforms
+                .width
+                .get(NodeIdx::ROOT.as_usize())
+                .copied()
+                .unwrap_or(0.0);
+            let vh = transforms
+                .height
+                .get(NodeIdx::ROOT.as_usize())
+                .copied()
+                .unwrap_or(0.0);
+            let mut clip_raw = RawPath::default();
+            clip_raw.add_rect(
+                Aabb::new(0.0, 0.0, vw, vh),
+                nux_kernels::math::path_types::PathDirection::Clockwise,
+            );
+            let clip_rp = make_nonzero_render_path(factory, &clip_raw);
+            renderer.save();
+            renderer.clip_path(clip_rp.as_ref());
         }
         self.allow_occlusion_culling = !needs_scene_tex && factory.ore().is_some();
         self.draw_ctx(
@@ -4830,8 +4972,12 @@ impl DrawOrder {
             &mut effect_stack,
             &mut clip_stack,
             &mut stats,
+            direct_backdrop.as_mut(),
         );
         self.allow_occlusion_culling = false;
+        if pushed_direct_viewport_clip {
+            renderer.restore();
+        }
         if effect_stack.last().is_some_and(|c| {
             c.kind
                 == CaptureKind::BackdropRoot {
@@ -4928,6 +5074,7 @@ impl DrawOrder {
             finished: false,
             borrowed: true,
             resume_failed: false,
+            fallback_unshaded: false,
         });
 
         let mut null_renderer = NullRenderer::new();
@@ -4952,6 +5099,7 @@ impl DrawOrder {
             &mut effect_stack,
             &mut clip_stack,
             &mut stats,
+            None,
         );
         let resume_failed = effect_stack
             .first()
@@ -5017,6 +5165,7 @@ impl DrawOrder {
                     videos,
                     shaders,
                     filters,
+                    input,
                     flights,
                     factory,
                     effect_stack,
@@ -5058,6 +5207,7 @@ impl DrawOrder {
                 clip_stack,
                 stats,
                 false,
+                None,
             );
         }
     }
@@ -5262,6 +5412,227 @@ impl DrawOrder {
         }
     }
 
+    /// Analyzes the root paint-order stream before allocating full-viewport
+    /// `SceneTex` to determine whether every active visible `backdrop-filter:`
+    /// element can sample directly from an already-rendered retained ORE texture
+    /// (`<shader>`, `<shader-effect>`, `<scene3d>`, `<model3d>`) with provable
+    /// pixel equivalence.
+    ///
+    /// Returns `None` (falling back seamlessly to standard `SceneTex` promotion)
+    /// whenever ANY strict correctness invariant cannot be guaranteed.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_direct_ore_backdrop(
+        &mut self,
+        tree: &TreeTable,
+        transforms: &TransformTable,
+        layout: &LayoutTable,
+        shapes: &ShapeTable,
+        texts: &TextTable,
+        media: &MediaTable,
+        videos: &VideoTable,
+        shaders: &ShaderTable,
+        filters: &FilterTable,
+        models: &Model3dTable,
+        scene3d: &mut Scene3dTable,
+        input: &InputTable,
+        flights: &FlightTable,
+        host: &DeferredCanvasHostHandle,
+        renderer: &dyn Renderer,
+        factory: &mut dyn Factory,
+        vw: f32,
+        vh: f32,
+    ) -> Option<DirectOreBackdropState> {
+        if filters.reduce_transparency() {
+            return None;
+        }
+        // Require a host that explicitly reports Screen recording state
+        // (`Some(false)`) and a renderer that explicitly tracks clip, opacity,
+        // and transform state with no inherited clip and full opacity.
+        if host.borrow().is_recording_canvas_content() != Some(false) {
+            return None;
+        }
+        if renderer.has_active_clip() != Some(false) {
+            return None;
+        }
+        let mod_opacity = renderer.current_modulated_opacity()?;
+        if !mod_opacity.is_finite() || mod_opacity < 1.0 - (0.5 / 255.0) {
+            return None;
+        }
+        let dest_xform = renderer.current_transform()?;
+        let max_dim = host.borrow().max_canvas_dim().max(1);
+        let dpi = self.pixel_ratio.max(1.0);
+        let mut req_w = (vw * dpi).ceil();
+        let mut req_h = (vh * dpi).ceil();
+        let longest = req_w.max(req_h);
+        if longest > max_dim as f32 {
+            let fit = max_dim as f32 / longest;
+            req_w = (req_w * fit).floor();
+            req_h = (req_h * fit).floor();
+        }
+        let scene_w = req_w.max(1.0).min(max_dim as f32) as u32;
+        let scene_h = req_h.max(1.0).min(max_dim as f32) as u32;
+        let scene_sx = scene_w as f32 / vw;
+        let scene_sy = scene_h as f32 / vh;
+        if !scene_sx.is_finite() || !scene_sy.is_finite() || scene_sx <= 0.0 || scene_sy <= 0.0 {
+            return None;
+        }
+        // Destination pixel grid must match `SceneTex`'s scale up to an integer
+        // pixel translation (no rotation/skew, no scale mismatch, no half-pixel
+        // centering offset such as `centered_contain_transform` on odd dimensions).
+        let dm = dest_xform.0;
+        if !dm.iter().all(|v| v.is_finite())
+            || dm[1].abs() > 1e-5
+            || dm[2].abs() > 1e-5
+            || dm[0] <= 1e-5
+            || dm[3] <= 1e-5
+            || (dm[0] * vw - scene_w as f32).abs() > 1e-2
+            || (dm[3] * vh - scene_h as f32).abs() > 1e-2
+            || (dm[4] - dm[4].round()).abs() > 1e-2
+            || (dm[5] - dm[5].round()).abs() > 1e-2
+        {
+            return None;
+        }
+        let scene_xform = Mat2D::from_scale(scene_sx, scene_sy);
+        let scene_scale = (scene_sx + scene_sy) * 0.5;
+        let min_decimation_k = if factory.gpu_canvas_shader_profile()
+            == nux_render_api::GpuCanvasShaderProfile::TrustedVulkanSpirV
+        {
+            2
+        } else {
+            0
+        };
+
+        let (planned_candidates, planned_jobs) = {
+            let mut planner = DirectOreBackdropPlanner {
+                ctxs: &self.ctxs,
+                tree,
+                transforms,
+                layout,
+                shapes,
+                texts,
+                media,
+                videos,
+                shaders,
+                filters,
+                models,
+                scene3d,
+                input,
+                flights,
+                dpi,
+                max_dim,
+                scene_w,
+                scene_h,
+                scene_sx,
+                scene_sy,
+                scene_xform,
+                scene_scale,
+                min_decimation_k,
+                active_clips: Vec::new(),
+                painted_draws: Vec::new(),
+                candidates: Vec::new(),
+                jobs: Vec::new(),
+                seen_shaders: Vec::new(),
+                seen_scene3ds: Vec::new(),
+                seen_models: Vec::new(),
+                isolation_stack: Vec::new(),
+            };
+            if !planner.walk_ctx(StackingCtxId::ROOT, 0) {
+                return None;
+            }
+            if planner.jobs.is_empty() {
+                return None;
+            }
+            (planner.candidates, planner.jobs)
+        };
+
+        // Compact only referenced producers into the runtime state, pre-reserving
+        // any required `ShaderEffect` captures and pre-rendering opaque `Scene3d`
+        // producers that rely on occluding earlier overlapping paint before
+        // committing to elide `SceneTex`.
+        let mut used_map: Vec<Option<usize>> = vec![None; planned_candidates.len()];
+        let mut producers: Vec<DirectOreProducerSpec> = Vec::new();
+        let mut opaque_scene3d_prechecks: Vec<(usize, Scene3dId, f32, f32)> = Vec::new();
+        let mut remapped_jobs: NodeMap<DirectOreBackdropJob> = NodeMap::new();
+        for (node, mut job) in planned_jobs {
+            let new_idx = if let Some(existing) = used_map.get(job.producer_idx).copied().flatten()
+            {
+                existing
+            } else {
+                let cand = planned_candidates.get(job.producer_idx)?;
+                let reserved_capture = if let Some((tw, th)) = cand.capture_target_px {
+                    let Some(canvas) = self.target_pool.acquire(&mut *host.borrow_mut(), tw, th)
+                    else {
+                        for spec in &producers {
+                            if let Some((_, _, h)) = spec.reserved_capture.as_ref() {
+                                self.target_pool.release_unused(h);
+                            }
+                        }
+                        return None;
+                    };
+                    Some((tw, th, canvas))
+                } else {
+                    None
+                };
+                let idx = producers.len();
+                if cand.needs_opaque_precheck
+                    && let Some((scene3d_id, w, h)) = cand.scene3d_dims
+                {
+                    opaque_scene3d_prechecks.push((idx, scene3d_id, w, h));
+                }
+                producers.push(DirectOreProducerSpec {
+                    key: cand.key,
+                    reserved_capture,
+                    rendered: None,
+                    pre_rendered: false,
+                    use_scene_px_origin: false,
+                });
+                if let Some(slot) = used_map.get_mut(job.producer_idx) {
+                    *slot = Some(idx);
+                }
+                idx
+            };
+            job.producer_idx = new_idx;
+            remapped_jobs.insert(node, job);
+        }
+
+        // Pre-render opaque `Scene3d` producers that cover earlier overlapping paint
+        // so any runtime budget failure (aggregate GPU or submitted-index cap) aborts
+        // elision cleanly and falls back to `SceneTex` to blur the visible background.
+        if !opaque_scene3d_prechecks.is_empty() {
+            scene3d.flush_ore_before_draw = false;
+            let mut any_prerendered = false;
+            for (prod_idx, scene3d_id, w, h) in opaque_scene3d_prechecks {
+                if let Some(output) = scene3d.render_scene3d_to_canvas(
+                    scene3d_id, w, h, models, shaders, videos, factory,
+                ) {
+                    if let Some(spec) = producers.get_mut(prod_idx) {
+                        spec.rendered = Some(output);
+                        spec.pre_rendered = true;
+                        any_prerendered = true;
+                    }
+                } else {
+                    for spec in &producers {
+                        if let Some((_, _, h)) = spec.reserved_capture.as_ref() {
+                            self.target_pool.release_unused(h);
+                        }
+                    }
+                    if any_prerendered && host.borrow().supports_interleaved_ore() {
+                        host.borrow_mut().flush_interleaved_ore();
+                    }
+                    return None;
+                }
+            }
+        }
+
+        Some(DirectOreBackdropState {
+            scene_xform,
+            scene_scale,
+            min_decimation_k,
+            producers,
+            jobs: remapped_jobs,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_ctx(
         &mut self,
@@ -5285,6 +5656,7 @@ impl DrawOrder {
         effect_stack: &mut Vec<ActiveOffscreenCapture>,
         clip_stack: &mut Vec<ActiveClip>,
         stats: &mut DrawStats,
+        mut direct_backdrop: Option<&mut DirectOreBackdropState>,
     ) {
         let len = self
             .ctxs
@@ -5371,7 +5743,8 @@ impl DrawOrder {
             }
             // Coalesce consecutive non-overlapping sibling `backdrop-filter` contexts
             // into one mid-canvas Backdrop Root split (`UNIV-5890`).
-            if let DrawOp::ChildCtx(cid) = op
+            if direct_backdrop.is_none()
+                && let DrawOp::ChildCtx(cid) = op
                 && let Some(batch) = self
                     .ctxs
                     .get(ctx_id.as_usize())
@@ -5390,6 +5763,7 @@ impl DrawOrder {
                             videos,
                             shaders,
                             filters,
+                            input,
                             flights,
                             factory,
                             effect_stack,
@@ -5432,6 +5806,7 @@ impl DrawOrder {
                 clip_stack,
                 stats,
                 false,
+                direct_backdrop.as_deref_mut(),
             );
             i = i.saturating_add(1);
         }
@@ -5503,6 +5878,46 @@ impl DrawOrder {
     }
 
     #[inline(never)]
+    #[allow(clippy::type_complexity)]
+    fn begin_offscreen_capture_with_canvas(
+        host: DeferredCanvasHostHandle,
+        canvas: RenderCanvasHandle,
+        w: f32,
+        h: f32,
+        world: Mat2D,
+        target_w: u32,
+        target_h: u32,
+    ) -> Option<(
+        DeferredCanvasHostHandle,
+        RenderCanvasHandle,
+        Box<dyn Renderer>,
+        Mat2D,
+        f32,
+        f32,
+    )> {
+        let mut cap_renderer = host
+            .borrow_mut()
+            .begin_canvas_content(canvas.clone(), 0x0000_0000)?;
+        let sx = target_w as f32 / w;
+        let sy = target_h as f32 / h;
+        let inv_world = RenderMat2D(*world.values())
+            .invert()
+            .unwrap_or(RenderMat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+        let inv_mat = Mat2D::new(
+            inv_world.0[0],
+            inv_world.0[1],
+            inv_world.0[2],
+            inv_world.0[3],
+            inv_world.0[4],
+            inv_world.0[5],
+        );
+        #[allow(clippy::arithmetic_side_effects)]
+        let capture_xform = Mat2D::from_scale(sx, sy) * inv_mat;
+        cap_renderer.transform(RenderMat2D(*capture_xform.values()));
+        Some((host, canvas, cap_renderer, capture_xform, sx, sy))
+    }
+
+    #[allow(clippy::type_complexity)]
     fn begin_offscreen_capture(
         &mut self,
         host: DeferredCanvasHostHandle,
@@ -5522,25 +5937,7 @@ impl DrawOrder {
         let canvas = self
             .target_pool
             .acquire(&mut *host.borrow_mut(), target_w, target_h)?;
-        let mut cap_renderer = host
-            .borrow_mut()
-            .begin_canvas_content(canvas.clone(), 0x0000_0000)?;
-        let sx = target_w as f32 / w;
-        let sy = target_h as f32 / h;
-        let inv_world = RenderMat2D(*world.values())
-            .invert()
-            .unwrap_or(RenderMat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
-        let inv_mat = Mat2D::new(
-            inv_world.0[0],
-            inv_world.0[1],
-            inv_world.0[2],
-            inv_world.0[3],
-            inv_world.0[4],
-            inv_world.0[5],
-        );
-        let capture_xform = Mat2D::from_scale(sx, sy) * inv_mat;
-        cap_renderer.transform(RenderMat2D(*capture_xform.values()));
-        Some((host, canvas, cap_renderer, capture_xform, sx, sy))
+        Self::begin_offscreen_capture_with_canvas(host, canvas, w, h, world, target_w, target_h)
     }
 
     #[inline(never)]
@@ -5738,6 +6135,7 @@ impl DrawOrder {
         clip_stack: &mut Vec<ActiveClip>,
         stats: &mut DrawStats,
         interleaved: bool,
+        mut direct_backdrop: Option<&mut DirectOreBackdropState>,
     ) {
         match op {
             DrawOp::PushShaderEffect { node, shader_id } => {
@@ -5775,6 +6173,7 @@ impl DrawOrder {
                         allow_interleaved_ore,
                     );
                     let mut capture_target = None;
+                    let mut fallback_unshaded = false;
                     let next_backdrop_depth =
                         top_cap.map_or(0, |c| c.backdrop_depth.saturating_add(1));
                     // In interleaved single-op mode without an ORE device, bypass offscreen
@@ -5788,9 +6187,11 @@ impl DrawOrder {
                         let min_y = b_min_y - pad;
                         let max_x = b_max_x + pad;
                         let max_y = b_max_y + pad;
-                        let w = (max_x - min_x).max(0.0);
-                        let h = (max_y - min_y).max(0.0);
-                        let world = transforms.world(node) * Mat2D::from_translate(min_x, min_y);
+                        let mut w = (max_x - min_x).max(0.0);
+                        let mut h = (max_y - min_y).max(0.0);
+                        #[allow(clippy::arithmetic_side_effects)]
+                        let mut world =
+                            transforms.world(node) * Mat2D::from_translate(min_x, min_y);
                         if allow_capture
                             && w > 0.0
                             && h > 0.0
@@ -5814,9 +6215,73 @@ impl DrawOrder {
                                 let total_bytes = shaders
                                     .effect_total_target_bytes(shader_id, w, h, target_w, target_h);
                                 if total_bytes <= crate::shader::MAX_SHADER_AGGREGATE_TARGET_BYTES {
-                                    capture_target = self.begin_offscreen_capture(
-                                        host, w, h, world, target_w, target_h,
-                                    );
+                                    let reserved = if effect_stack.is_empty() {
+                                        direct_backdrop.as_deref_mut().and_then(|db| {
+                                            db.take_reserved_capture(
+                                                DirectOreProducerKey::ShaderEffect {
+                                                    node,
+                                                    shader_id,
+                                                },
+                                                target_w,
+                                                target_h,
+                                            )
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    capture_target = if let Some(canvas) = reserved {
+                                        if let Some(opened) =
+                                            Self::begin_offscreen_capture_with_canvas(
+                                                host.clone(),
+                                                canvas.clone(),
+                                                w,
+                                                h,
+                                                world,
+                                                target_w,
+                                                target_h,
+                                            )
+                                        {
+                                            Some(opened)
+                                        } else {
+                                            // `begin_canvas_content` rejected the local-sized
+                                            // capture; release it and fall back to a root-sized
+                                            // unshaded capture so direct backdrop elements still
+                                            // blur the visible unshaded subtree (matching SceneTex).
+                                            self.target_pool.release_unused(&canvas);
+                                            let vw = transforms
+                                                .width
+                                                .get(NodeIdx::ROOT.as_usize())
+                                                .copied()
+                                                .unwrap_or(0.0);
+                                            let vh = transforms
+                                                .height
+                                                .get(NodeIdx::ROOT.as_usize())
+                                                .copied()
+                                                .unwrap_or(0.0);
+                                            if vw > 0.0
+                                                && vh > 0.0
+                                                && let Some(fb) = self
+                                                    .begin_clamped_offscreen_capture(
+                                                        host,
+                                                        vw,
+                                                        vh,
+                                                        Mat2D::default(),
+                                                    )
+                                            {
+                                                w = vw;
+                                                h = vh;
+                                                world = Mat2D::default();
+                                                fallback_unshaded = true;
+                                                Some(fb)
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                    } else {
+                                        self.begin_offscreen_capture(
+                                            host, w, h, world, target_w, target_h,
+                                        )
+                                    };
                                 }
                             }
                         }
@@ -5830,13 +6295,18 @@ impl DrawOrder {
                         capture_target,
                         w,
                         h,
-                        Some((dpi, dpi)),
+                        (!fallback_unshaded).then_some((dpi, dpi)),
                         clip_stack.len(),
                         next_backdrop_depth,
                         world,
                         composite_opacity,
                         world_opacity,
                     );
+                    if fallback_unshaded
+                        && let Some(pushed) = effect_stack.last_mut()
+                    {
+                        pushed.fallback_unshaded = true;
+                    }
                 }
                 return;
             }
@@ -5853,25 +6323,56 @@ impl DrawOrder {
                         return;
                     };
                     shaders.flush_ore_before_draw = effect_stack.iter().any(|c| c.canvas.is_some());
+                    let at_root_effect_depth = effect_stack.is_empty();
                     let renderer = active_renderer(effect_stack, root_renderer);
-                    let drew = shaders.draw_shader(
-                        shader_id,
-                        capture.width,
-                        capture.height,
-                        capture.world,
-                        capture.opacity,
-                        Some(canvas),
-                        media,
-                        videos,
-                        renderer,
-                        factory,
-                    );
-                    if drew {
+                    if !capture.fallback_unshaded
+                        && let Some(output) = shaders.draw_shader_returning_output(
+                            shader_id,
+                            capture.width,
+                            capture.height,
+                            capture.world,
+                            capture.opacity,
+                            Some(canvas),
+                            media,
+                            videos,
+                            renderer,
+                            factory,
+                        )
+                    {
+                        if at_root_effect_depth
+                            && let Some(db) = direct_backdrop.as_deref_mut()
+                        {
+                            db.record_producer(
+                                DirectOreProducerKey::ShaderEffect { node, shader_id },
+                                output,
+                                false,
+                            );
+                        }
                         stats.shader_effects_applied =
                             stats.shader_effects_applied.saturating_add(1);
                     } else {
                         // Graceful failure isolation: draw the captured subtree unshaded so UI stays visible.
                         composite_captured_canvas(&capture, canvas, renderer, factory);
+                        if at_root_effect_depth
+                            && let Some(db) = direct_backdrop.as_deref_mut()
+                        {
+                            let (cw, ch) = {
+                                let c = canvas.borrow();
+                                (c.width(), c.height())
+                            };
+                            let (active_width, active_height) = capture
+                                .bucket_clip_px
+                                .map_or((cw, ch), |(aw, ah)| (aw.min(cw), ah.min(ch)));
+                            db.record_producer(
+                                DirectOreProducerKey::ShaderEffect { node, shader_id },
+                                crate::shader::RenderedOreCanvas {
+                                    canvas: canvas.clone(),
+                                    active_width,
+                                    active_height,
+                                },
+                                capture.fallback_unshaded,
+                            );
+                        }
                     }
                 }
                 return;
@@ -6349,6 +6850,7 @@ impl DrawOrder {
                         clip_stack,
                         stats,
                         interleaved,
+                        None,
                     );
                 }
                 self.draw_ctx(
@@ -6372,6 +6874,7 @@ impl DrawOrder {
                     effect_stack,
                     clip_stack,
                     stats,
+                    direct_backdrop,
                 );
                 if let Some(owner) = nested_backdrop_root {
                     self.execute_op(
@@ -6396,6 +6899,7 @@ impl DrawOrder {
                         clip_stack,
                         stats,
                         interleaved,
+                        None,
                     );
                 }
                 return;
@@ -6499,25 +7003,103 @@ impl DrawOrder {
         let mut pending_backdrop: Option<(CoalescedBackdrop, Option<DeferredCanvasHostHandle>)> =
             None;
         let mut has_active_box_backdrop = false;
-        if let DrawOp::BoxPaint { node, box_id } = op {
-            if node_is_drawable(tree, node)
-                && effective_box_draw_opacity(
-                    tree,
-                    transforms,
-                    layout,
-                    flights,
-                    node,
-                    box_id,
-                    capture_opacity_divisor,
-                    active_isolation_owner,
-                ) > 0.0
-                && let Some(bf_id) = filters.active_backdrop_filter_for(
-                    node,
-                    tree,
-                    flights.render_override(node).and_then(|o| o.backdrop_blur),
-                )
-            {
-                has_active_box_backdrop = true;
+        if let DrawOp::BoxPaint { node, box_id } = op
+            && node_is_drawable(tree, node)
+            && effective_box_draw_opacity(
+                tree,
+                transforms,
+                layout,
+                flights,
+                node,
+                box_id,
+                capture_opacity_divisor,
+                active_isolation_owner,
+            ) > 0.0
+            && let Some(bf_id) = filters.active_backdrop_filter_for(
+                node,
+                tree,
+                flights.render_override(node).and_then(|o| o.backdrop_blur),
+            )
+        {
+            has_active_box_backdrop = true;
+            if let Some(db) = direct_backdrop.as_deref() {
+                if let Some(job) = db.jobs.get(&node)
+                    && let Some(producer) = db.producers.get(job.producer_idx)
+                    && let Some(rendered) = producer.rendered.as_ref()
+                {
+                    let (cap_w, cap_h) = {
+                        let c = rendered.canvas.borrow();
+                        (c.width(), c.height())
+                    };
+                    let act_w = rendered.active_width.min(cap_w);
+                    let act_h = rendered.active_height.min(cap_h);
+                    let (ox, oy) = if producer.use_scene_px_origin {
+                        (job.scene_px_rect[0], job.scene_px_rect[1])
+                    } else {
+                        job.ore_px_origin
+                    };
+                    if cap_w > 0
+                        && cap_h > 0
+                        && job.out_w <= act_w
+                        && job.out_h <= act_h
+                        && ox >= -1e-3
+                        && oy >= -1e-3
+                        && ox + job.out_w as f32 <= act_w as f32 + 1e-3
+                        && oy + job.out_h as f32 <= act_h as f32 + 1e-3
+                    {
+                        let clamped_ox = ox.clamp(0.0, act_w.saturating_sub(job.out_w) as f32);
+                        let clamped_oy = oy.clamp(0.0, act_h.saturating_sub(job.out_h) as f32);
+                        let roi_uv = [
+                            clamped_ox / cap_w as f32,
+                            clamped_oy / cap_h as f32,
+                            job.out_w as f32 / cap_w as f32,
+                            job.out_h as f32 / cap_h as f32,
+                        ];
+                        let flight_bb =
+                            flights.render_override(node).and_then(|o| o.backdrop_blur);
+                        let host_opt = factory.canvas_content_host();
+                        let in_capture = top_active_capture(effect_stack).is_some();
+                        let ore_begin = if in_capture {
+                            host_opt.as_ref().and_then(|h| {
+                                let hb = h.borrow();
+                                hb.supports_interleaved_ore()
+                                    .then(|| hb.begin_independent_ore())
+                                    .flatten()
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(blur_out) = filters.execute_backdrop_filter(
+                            bf_id,
+                            &rendered.canvas,
+                            job.out_w,
+                            job.out_h,
+                            roi_uv,
+                            db.scene_scale,
+                            db.min_decimation_k,
+                            flight_bb,
+                            factory,
+                        ) {
+                            if in_capture
+                                && let Some(host) = host_opt.as_ref()
+                                && host.borrow().supports_interleaved_ore()
+                            {
+                                host.borrow_mut()
+                                    .hoist_independent_ore(&blur_out.canvas, ore_begin);
+                            }
+                            pending_backdrop = Some((
+                                CoalescedBackdrop {
+                                    canvas: blur_out.canvas,
+                                    active_dims: (blur_out.active_width, blur_out.active_height),
+                                    capture_px_rect: job.scene_px_rect,
+                                    source_capture_xform: db.scene_xform,
+                                },
+                                host_opt,
+                            ));
+                        }
+                    }
+                }
+            } else {
                 let has_pre = top_active_capture(effect_stack)
                     .is_some_and(|c| c.coalesced_backdrops.contains_key(&node));
                 if !has_pre {
@@ -6541,6 +7123,7 @@ impl DrawOrder {
                 }
             }
         }
+        let at_root_effect_depth = effect_stack.is_empty();
         let in_offscreen_capture = effect_stack.iter().any(|c| c.canvas.is_some());
         shaders.flush_ore_before_draw = in_offscreen_capture;
         models.flush_ore_before_draw = in_offscreen_capture;
@@ -7457,7 +8040,7 @@ impl DrawOrder {
                 } else {
                     None
                 };
-                if shaders.draw_shader_with_viewport_bounds(
+                if let Some(output) = shaders.draw_shader_with_viewport_bounds_returning_output(
                     shader_id,
                     w,
                     h,
@@ -7469,6 +8052,15 @@ impl DrawOrder {
                     renderer,
                     factory,
                 ) {
+                    if at_root_effect_depth
+                        && let Some(db) = direct_backdrop.as_deref_mut()
+                    {
+                        db.record_producer(
+                            DirectOreProducerKey::Shader { node, shader_id },
+                            output,
+                            false,
+                        );
+                    }
                     stats.shaders_drawn = stats.shaders_drawn.saturating_add(1);
                 }
             }
@@ -7488,7 +8080,18 @@ impl DrawOrder {
                 }
                 let (w, h) = shader_node_dimensions(tree, layout, transforms, node);
                 let world = transforms.world(node);
-                if models.draw_model(model_id, w, h, world, opacity, renderer, factory) {
+                if let Some(output) = models.draw_model_returning_output(
+                    model_id, w, h, world, opacity, renderer, factory,
+                ) {
+                    if at_root_effect_depth
+                        && let Some(db) = direct_backdrop.as_deref_mut()
+                    {
+                        db.record_producer(
+                            DirectOreProducerKey::Model3d { node, model_id },
+                            output,
+                            false,
+                        );
+                    }
                     stats.models_drawn = stats.models_drawn.saturating_add(1);
                 }
             }
@@ -7503,9 +8106,23 @@ impl DrawOrder {
                 let (w, h) =
                     crate::scene3d::resolve_scene3d_dimensions(tree, layout, transforms, node);
                 let world = transforms.world(node);
-                if scene3d.draw_scene3d(
+                let key = DirectOreProducerKey::Scene3d { node, scene3d_id };
+                if at_root_effect_depth
+                    && let Some(db) = direct_backdrop.as_deref()
+                    && let Some(pre) = db.pre_rendered_producer(key)
+                {
+                    crate::scene3d::Scene3dTable::composite_scene3d_canvas(
+                        pre, world, w, h, opacity, renderer,
+                    );
+                    stats.scene3d_drawn = stats.scene3d_drawn.saturating_add(1);
+                } else if let Some(output) = scene3d.draw_scene3d_returning_output(
                     scene3d_id, world, w, h, opacity, models, shaders, videos, renderer, factory,
                 ) {
+                    if at_root_effect_depth
+                        && let Some(db) = direct_backdrop
+                    {
+                        db.record_producer(key, output, false);
+                    }
                     stats.scene3d_drawn = stats.scene3d_drawn.saturating_add(1);
                 }
             }
@@ -8730,9 +9347,7 @@ fn box_local_paint_bounds_with_shadows(
                 PaintKind::Fill { .. } => 0.0,
             };
             let (blur, ox, oy) = match paint.feather {
-                Some(f) if f.enabled && !f.inner => {
-                    (f.strength.max(0.0) * 3.0, f.offset_x, f.offset_y)
-                }
+                Some(f) if f.enabled => (f.strength.max(0.0) * 3.0, f.offset_x, f.offset_y),
                 _ if spread > 0.0 || stroke_outset > 0.0 => (0.0, 0.0, 0.0),
                 _ => continue,
             };
@@ -8833,32 +9448,43 @@ fn compute_subtree_local_painted_bounds(
             return true;
         }
         let kind = tree.kind(node);
-        if matches!(kind, NodeKind::ScriptedDrawable | NodeKind::ScriptedLayout)
-            && tree.node_is_css_visible(node)
+        if matches!(
+            kind,
+            NodeKind::ScriptedDrawable | NodeKind::ScriptedLayout | NodeKind::TextInput
+        ) && tree.node_is_css_visible(node)
             && (clip_x.is_none() || clip_y.is_none())
         {
-            // Unclipped scripted drawables can paint outside their owner box.
+            // Unclipped scripted drawables and unwrapped TextInput lines can paint outside their owner box.
             return false;
         }
+        let mut text_glyph_bounds: Option<(f32, f32, f32, f32)> = None;
         if kind == NodeKind::Text
             && tree.node_is_css_visible(node)
             && (clip_x.is_none() || clip_y.is_none())
-            && let Some(t) = texts.text(TextId(tree.payload(node)))
-            && (!t.modifier_groups.is_empty()
-                || t.styles.iter().any(|&sid| {
-                    texts.style(sid).is_some_and(|st| {
-                        st.paints.iter().any(|&pid| {
-                            shapes.paint(pid).is_some_and(|p| {
-                                p.visible
-                                    && (matches!(p.kind, PaintKind::Stroke { .. })
-                                        || p.feather.is_some_and(|f| f.enabled))
+        {
+            let tid = TextId(tree.payload(node));
+            if let Some(t) = texts.text(tid)
+                && (!t.modifier_groups.is_empty()
+                    || t.styles.iter().any(|&sid| {
+                        texts.style(sid).is_some_and(|st| {
+                            st.paints.iter().any(|&pid| {
+                                shapes.paint(pid).is_some_and(|p| {
+                                    p.visible
+                                        && (matches!(p.kind, PaintKind::Stroke { .. })
+                                            || p.feather.is_some_and(|f| f.enabled))
+                                })
                             })
                         })
-                    })
-                }))
-        {
-            // Unclipped text with modifiers, strokes, or feathers can paint past its layout rect.
-            return false;
+                    }))
+            {
+                // Unclipped text with modifiers, strokes, or feathers can paint past its layout rect.
+                return false;
+            }
+            let Some(gb) = text_local_glyph_bounds(texts, tid) else {
+                // Dirty or non-finite glyph paths cannot be bounded conservatively.
+                return false;
+            };
+            text_glyph_bounds = gb;
         }
         if kind == NodeKind::Shape && tree.node_is_css_visible(node) {
             let sp_id = shaders.owner_paint_awake(node, tree);
@@ -9081,9 +9707,24 @@ fn compute_subtree_local_painted_bounds(
         } else {
             bounds
         };
-        if cw > 0.0 && ch > 0.0 && tree.node_is_css_visible(node) {
-            let (lx0, ly0, lx1, ly1) =
-                box_local_paint_bounds_with_shadows(tree, layout, shapes, node, cw, ch);
+        if tree.node_is_css_visible(node) && ((cw > 0.0 && ch > 0.0) || text_glyph_bounds.is_some())
+        {
+            let (mut lx0, mut ly0, mut lx1, mut ly1) = if cw > 0.0 && ch > 0.0 {
+                box_local_paint_bounds_with_shadows(tree, layout, shapes, node, cw, ch)
+            } else {
+                (
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                )
+            };
+            if let Some((gx0, gy0, gx1, gy1)) = text_glyph_bounds {
+                lx0 = lx0.min(gx0);
+                ly0 = ly0.min(gy0);
+                lx1 = lx1.max(gx1);
+                ly1 = ly1.max(gy1);
+            }
             let mut nmin_x = f32::INFINITY;
             let mut nmin_y = f32::INFINITY;
             let mut nmax_x = f32::NEG_INFINITY;
@@ -9600,7 +10241,7 @@ fn shape_local_paint_bounds(
             PaintKind::Fill { .. } => None,
         };
         let (fx, fy, feather_strength) = match p.feather {
-            Some(f) if f.enabled && !f.inner => (f.offset_x, f.offset_y, f.strength.max(0.0)),
+            Some(f) if f.enabled => (f.offset_x, f.offset_y, f.strength.max(0.0)),
             _ => (0.0, 0.0, 0.0),
         };
         let outset = nux_render_api::paint_outset::paint_bounds_outset(
@@ -9613,6 +10254,44 @@ fn shape_local_paint_bounds(
         max_y = max_y.max(b.max_y + fy + outset);
     }
     Some((min_x, min_y, max_x, max_y))
+}
+
+/// Actual local-space glyph outline AABB across all built `render_styles` of
+/// `text_id`. Returns `None` when glyph paths are still dirty or non-finite so
+/// callers fall back conservatively, `Some(None)` when the text has zero glyphs,
+/// and `Some(Some((min_x, min_y, max_x, max_y)))` otherwise.
+fn text_local_glyph_bounds(
+    texts: &TextTable,
+    text_id: TextId,
+) -> Option<Option<(f32, f32, f32, f32)>> {
+    let t = texts.text(text_id)?;
+    if t.is_paths_dirty() {
+        return None;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut found_any = false;
+    for rs in &t.render_styles {
+        if !rs.has_glyphs || rs.raw.empty() {
+            continue;
+        }
+        let b = rs.raw.bounds();
+        if !b.min_x.is_finite()
+            || !b.min_y.is_finite()
+            || !b.max_x.is_finite()
+            || !b.max_y.is_finite()
+        {
+            return None;
+        }
+        min_x = min_x.min(b.min_x);
+        min_y = min_y.min(b.min_y);
+        max_x = max_x.max(b.max_x);
+        max_y = max_y.max(b.max_y);
+        found_any = true;
+    }
+    Some(found_any.then_some((min_x, min_y, max_x, max_y)))
 }
 
 /// Clamps `local_bounds` in `owner`'s local space to the visible root viewport
@@ -10219,6 +10898,154 @@ fn compute_shader_visible_local_bounds(
     let cx1 = max_x.clamp(0.0, w);
     let cy1 = max_y.clamp(0.0, h);
     Some((cx0, cy0, cx1, cy1))
+}
+
+/// Returns `true` if `PushClipBox` for `(node, box_id)` is guaranteed to cover
+/// the entire world-space rectangle `rect` (`[rx0, ry0, rx1, ry1]`) on every
+/// clipped axis, with no rounded inner corner quadrant intersecting `rect` and
+/// accounting for sub-pixel antialiasing headroom on fractional clip edges.
+#[allow(clippy::too_many_arguments)]
+fn clip_box_covers_world_rect(
+    transforms: &TransformTable,
+    layout: &LayoutTable,
+    node: NodeIdx,
+    box_id: BoxId,
+    rect: [f32; 4],
+    scene_sx: f32,
+    scene_sy: f32,
+) -> bool {
+    let world = transforms.world(node);
+    let m = world.values();
+    if m[1].abs() > 1e-5 || m[2].abs() > 1e-5 {
+        return false;
+    }
+    let clip_axes = layout.box_overflow_axes(box_id);
+    let axes = if clip_axes.0 || clip_axes.1 {
+        clip_axes
+    } else {
+        (true, true)
+    };
+    let border = layout.solved_border(box_id);
+    let radii = layout.box_radii(box_id);
+    let (clip_box, inner) = if layout.clips_to_content_box(box_id) {
+        let pad = layout.solved_padding(box_id);
+        let inset = [
+            border[0] + pad[0],
+            border[1] + pad[1],
+            border[2] + pad[2],
+            border[3] + pad[3],
+        ];
+        (layout.box_content_box(box_id), inner_radii(radii, inset))
+    } else {
+        (layout.box_padding_box(box_id), inner_radii(radii, border))
+    };
+    let px_pad_x = 1.0 / scene_sx.max(1e-3);
+    let px_pad_y = 1.0 / scene_sy.max(1e-3);
+    let mut cx0 = f32::NEG_INFINITY;
+    let mut cx1 = f32::INFINITY;
+    let mut cy0 = f32::NEG_INFINITY;
+    let mut cy1 = f32::INFINITY;
+    if axes.0 {
+        if clip_box.max_x <= clip_box.min_x {
+            return false;
+        }
+        let x0 = m[0] * clip_box.min_x + m[4];
+        let x1 = m[0] * clip_box.max_x + m[4];
+        if !x0.is_finite() || !x1.is_finite() {
+            return false;
+        }
+        cx0 = x0.min(x1);
+        cx1 = x0.max(x1);
+        let lo_margin = if (cx0 * scene_sx - (cx0 * scene_sx).round()).abs() <= 1e-3 {
+            0.0
+        } else {
+            px_pad_x
+        };
+        let hi_margin = if (cx1 * scene_sx - (cx1 * scene_sx).round()).abs() <= 1e-3 {
+            0.0
+        } else {
+            px_pad_x
+        };
+        if cx0 + lo_margin > rect[0] || cx1 - hi_margin < rect[2] {
+            return false;
+        }
+    }
+    if axes.1 {
+        if clip_box.max_y <= clip_box.min_y {
+            return false;
+        }
+        let y0 = m[3] * clip_box.min_y + m[5];
+        let y1 = m[3] * clip_box.max_y + m[5];
+        if !y0.is_finite() || !y1.is_finite() {
+            return false;
+        }
+        cy0 = y0.min(y1);
+        cy1 = y0.max(y1);
+        let lo_margin = if (cy0 * scene_sy - (cy0 * scene_sy).round()).abs() <= 1e-3 {
+            0.0
+        } else {
+            px_pad_y
+        };
+        let hi_margin = if (cy1 * scene_sy - (cy1 * scene_sy).round()).abs() <= 1e-3 {
+            0.0
+        } else {
+            px_pad_y
+        };
+        if cy0 + lo_margin > rect[1] || cy1 - hi_margin < rect[3] {
+            return false;
+        }
+    }
+    if axes.0 && axes.1 && !inner.iter().all(|r| r.x <= 0.0 || r.y <= 0.0) {
+        if m[0] < 0.0 || m[3] < 0.0 {
+            return false;
+        }
+        let sx = m[0];
+        let sy = m[3];
+        let corner_boxes = [
+            (
+                inner[0],
+                [
+                    cx0,
+                    cy0,
+                    cx0 + inner[0].x * sx + px_pad_x,
+                    cy0 + inner[0].y * sy + px_pad_y,
+                ],
+            ),
+            (
+                inner[1],
+                [
+                    cx1 - inner[1].x * sx - px_pad_x,
+                    cy0,
+                    cx1,
+                    cy0 + inner[1].y * sy + px_pad_y,
+                ],
+            ),
+            (
+                inner[2],
+                [
+                    cx1 - inner[2].x * sx - px_pad_x,
+                    cy1 - inner[2].y * sy - px_pad_y,
+                    cx1,
+                    cy1,
+                ],
+            ),
+            (
+                inner[3],
+                [
+                    cx0,
+                    cy1 - inner[3].y * sy - px_pad_y,
+                    cx0 + inner[3].x * sx + px_pad_x,
+                    cy1,
+                ],
+            ),
+        ];
+        for (r, cbox) in corner_boxes {
+            if r.x > 0.0 && r.y > 0.0 && rects_overlap(cbox, rect) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Returns `true` if `PushClipBox` for `(node, box_id)` is guaranteed to cover
@@ -10892,11 +11719,1417 @@ fn compute_backdrop_capture_roi(
     Some(([px0, py0, px1, py1], roi_uv, out_w, out_h))
 }
 
+/// Returns `true` when `DrawOp::BoxPaint { node, box_id }` is guaranteed to
+/// emit zero pixels and zero `backdrop-filter:` composites (mirroring the
+/// early-out conditions of `DrawOp::BoxPaint`).
+#[allow(clippy::too_many_arguments)]
+fn box_is_non_painting(
+    tree: &TreeTable,
+    transforms: &TransformTable,
+    layout: &LayoutTable,
+    shapes: &ShapeTable,
+    shaders: &ShaderTable,
+    filters: &FilterTable,
+    input: &InputTable,
+    flights: &FlightTable,
+    node: NodeIdx,
+    box_id: BoxId,
+    capture_opacity_divisor: f32,
+    active_isolation_owner: Option<NodeIdx>,
+) -> bool {
+    if !node_is_drawable(tree, node) {
+        return true;
+    }
+    if effective_box_draw_opacity(
+        tree,
+        transforms,
+        layout,
+        flights,
+        node,
+        box_id,
+        capture_opacity_divisor,
+        active_isolation_owner,
+    ) <= 0.0
+    {
+        return true;
+    }
+    let flight_bb = flights.render_override(node).and_then(|o| o.backdrop_blur);
+    if filters
+        .active_backdrop_filter_for(node, tree, flight_bb)
+        .is_some()
+    {
+        return false;
+    }
+    if shaders.owner_paint_awake(node, tree).is_some() {
+        return false;
+    }
+    let press_amount = layout.press_amount(box_id);
+    if press_amount > 0.0 && layout.press_bg_color(box_id).is_some() {
+        return false;
+    }
+    if layout.is_hovered(box_id) && layout.hover_bg_color(box_id).is_some() {
+        return false;
+    }
+    if input.focused_node().is_some_and(|focused| {
+        focused == node || (tree.is_idx_alive(focused) && tree.parent(focused) == node)
+    }) && layout.focus_ring_color(box_id).is_some()
+    {
+        return false;
+    }
+    !layout
+        .box_paints(box_id)
+        .iter()
+        .any(|&pid| shapes.paint(pid).is_some_and(|p| p.visible))
+}
+
+#[inline]
+fn world_aabb_of_local(world: Mat2D, local: (f32, f32, f32, f32), pad: f32) -> Option<[f32; 4]> {
+    let (lx0, ly0, lx1, ly1) = local;
+    if !lx0.is_finite()
+        || !ly0.is_finite()
+        || !lx1.is_finite()
+        || !ly1.is_finite()
+        || lx1 < lx0
+        || ly1 < ly0
+    {
+        return None;
+    }
+    let m = world.values();
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (lx, ly) in [(lx0, ly0), (lx1, ly0), (lx0, ly1), (lx1, ly1)] {
+        let px = m[0] * lx + m[2] * ly + m[4];
+        let py = m[1] * lx + m[3] * ly + m[5];
+        if !px.is_finite() || !py.is_finite() {
+            return None;
+        }
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+    if min_x <= max_x && min_y <= max_y {
+        Some([min_x - pad, min_y - pad, max_x + pad, max_y + pad])
+    } else {
+        None
+    }
+}
+
+/// Conservative world-space AABB of a single `BoxPaint`'s own painted surface
+/// (border-box, visible shadows, focus ring, and active `LiveFlight` shadow).
+fn box_own_world_aabb(
+    tree: &TreeTable,
+    transforms: &TransformTable,
+    layout: &LayoutTable,
+    shapes: &ShapeTable,
+    flights: &FlightTable,
+    node: NodeIdx,
+    box_id: BoxId,
+) -> Option<[f32; 4]> {
+    let rect = layout.solved_rect(box_id);
+    let (mut min_x, mut min_y, mut max_x, mut max_y) =
+        box_local_paint_bounds_with_shadows(tree, layout, shapes, node, rect.width, rect.height);
+    if let Some(fs) = flights.render_override(node).and_then(|o| o.shadow) {
+        let max_spread = layout
+            .box_paints(box_id)
+            .iter()
+            .filter_map(|&pid| shapes.paint(pid))
+            .filter(|p| p.visible)
+            .map(|p| p.shadow_spread.max(0.0))
+            .fold(0.0f32, f32::max);
+        let expand = max_spread + fs.blur.max(0.0) * 3.0;
+        min_x = min_x.min(fs.offset_x - expand);
+        min_y = min_y.min(fs.offset_y - expand);
+        max_x = max_x.max(rect.width.max(0.0) + fs.offset_x + expand);
+        max_y = max_y.max(rect.height.max(0.0) + fs.offset_y + expand);
+    }
+    let world = box_effective_world(transforms, layout, node, box_id);
+    world_aabb_of_local(world, (min_x, min_y, max_x, max_y), 1.0)
+}
+
+/// Checks whether a producer's world transform, logical dimensions, and active
+/// pixel dimensions match the root `SceneTex` coordinate grid (`1:1` texel
+/// density, strictly axis-aligned with positive scale, integer-aligned viewport
+/// pixel origin). Returns `Some((world_rect, ox_px, oy_px))` when eligible.
+#[allow(clippy::too_many_arguments)]
+fn check_direct_ore_producer_transform(
+    world: Mat2D,
+    w: f32,
+    h: f32,
+    act_w: u32,
+    act_h: u32,
+    scene_sx: f32,
+    scene_sy: f32,
+) -> Option<([f32; 4], f32, f32)> {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 || act_w == 0 || act_h == 0 {
+        return None;
+    }
+    let m = world.values();
+    if !m.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    // Reject any rotation, skew, or negative flip so separable H/V blur axes
+    // and texel orientation match `SceneTex` identically.
+    if m[1].abs() > 1e-5 || m[2].abs() > 1e-5 || m[0] <= 1e-5 || m[3] <= 1e-5 {
+        return None;
+    }
+    let prod_world_w = w * m[0];
+    let prod_world_h = h * m[3];
+    if !prod_world_w.is_finite()
+        || !prod_world_h.is_finite()
+        || prod_world_w <= 0.0
+        || prod_world_h <= 0.0
+    {
+        return None;
+    }
+    let expected_scene_w = prod_world_w * scene_sx;
+    let expected_scene_h = prod_world_h * scene_sy;
+    if !expected_scene_w.is_finite()
+        || !expected_scene_h.is_finite()
+        || (act_w as f32 - expected_scene_w).abs() > 1e-2
+        || (act_h as f32 - expected_scene_h).abs() > 1e-2
+    {
+        return None;
+    }
+    let raw_ox = m[4] * scene_sx;
+    let raw_oy = m[5] * scene_sy;
+    let ox = raw_ox.round();
+    let oy = raw_oy.round();
+    if (raw_ox - ox).abs() > 1e-2 || (raw_oy - oy).abs() > 1e-2 {
+        return None;
+    }
+    Some(([m[4], m[5], m[4] + prod_world_w, m[5] + prod_world_h], ox, oy))
+}
+
+struct DirectOreCandidate {
+    key: DirectOreProducerKey,
+    world_rect: [f32; 4],
+    origin_px: (f32, f32),
+    expected_active: (u32, u32),
+    capture_target_px: Option<(u32, u32)>,
+    scene3d_dims: Option<(Scene3dId, f32, f32)>,
+    needs_opaque_precheck: bool,
+    provably_opaque: bool,
+    clips_at_draw: Vec<ActiveClip>,
+    painted_idx_before: usize,
+    painted_idx_after: usize,
+}
+
+struct DirectOreBackdropPlanner<'a> {
+    ctxs: &'a [StackingCtx],
+    tree: &'a TreeTable,
+    transforms: &'a TransformTable,
+    layout: &'a LayoutTable,
+    shapes: &'a ShapeTable,
+    texts: &'a TextTable,
+    media: &'a MediaTable,
+    videos: &'a VideoTable,
+    shaders: &'a ShaderTable,
+    filters: &'a FilterTable,
+    models: &'a Model3dTable,
+    scene3d: &'a Scene3dTable,
+    input: &'a InputTable,
+    flights: &'a FlightTable,
+    dpi: f32,
+    max_dim: u32,
+    scene_w: u32,
+    scene_h: u32,
+    scene_sx: f32,
+    scene_sy: f32,
+    scene_xform: Mat2D,
+    scene_scale: f32,
+    min_decimation_k: u32,
+    active_clips: Vec<ActiveClip>,
+    painted_draws: Vec<Option<[f32; 4]>>,
+    candidates: Vec<DirectOreCandidate>,
+    jobs: Vec<(NodeIdx, DirectOreBackdropJob)>,
+    seen_shaders: Vec<ShaderId>,
+    seen_scene3ds: Vec<Scene3dId>,
+    seen_models: Vec<Model3dId>,
+    isolation_stack: Vec<NodeIdx>,
+}
+
+impl DirectOreBackdropPlanner<'_> {
+    fn register_shader_seen(&mut self, id: ShaderId) -> bool {
+        if self.seen_shaders.contains(&id) {
+            return false;
+        }
+        self.seen_shaders.push(id);
+        true
+    }
+
+    fn register_scene3d_seen(&mut self, id: Scene3dId) -> bool {
+        if self.seen_scene3ds.contains(&id) {
+            return false;
+        }
+        self.seen_scene3ds.push(id);
+        true
+    }
+
+    fn register_model_seen(&mut self, id: Model3dId) -> bool {
+        if self.seen_models.contains(&id) {
+            return false;
+        }
+        self.seen_models.push(id);
+        true
+    }
+
+    /// Returns `true` if `ops` (recursing into any `ChildCtx`) contain any
+    /// `LiftedFlight` or active visible `backdrop-filter` box (or exceed recursion depth).
+    fn ops_have_disqualifying_nested_op(&self, ops: &[DrawOp], depth: u8) -> bool {
+        if depth >= 32 {
+            return true;
+        }
+        for &op in ops {
+            match op {
+                DrawOp::LiftedFlight(_)
+                | DrawOp::PushBackdropRoot { .. }
+                | DrawOp::PopBackdropRoot { .. } => return true,
+                DrawOp::BoxPaint { node, box_id } => {
+                    if node_is_drawable(self.tree, node)
+                        && effective_box_draw_opacity(
+                            self.tree,
+                            self.transforms,
+                            self.layout,
+                            self.flights,
+                            node,
+                            box_id,
+                            1.0,
+                            None,
+                        ) > 0.0
+                        && self
+                            .filters
+                            .active_backdrop_filter_for(
+                                node,
+                                self.tree,
+                                self.flights
+                                    .render_override(node)
+                                    .and_then(|o| o.backdrop_blur),
+                            )
+                            .is_some()
+                    {
+                        return true;
+                    }
+                }
+                DrawOp::ChildCtx(cid) => {
+                    let Some(child_ctx) = self.ctxs.get(cid.as_usize()).filter(|c| c.alive) else {
+                        continue;
+                    };
+                    if self.ops_have_disqualifying_nested_op(
+                        &child_ctx.items,
+                        depth.saturating_add(1),
+                    ) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn shape_world_aabb(&self, node: NodeIdx, shape_id: ShapeId) -> Option<[f32; 4]> {
+        let mut bounds = shape_local_paint_bounds(self.shapes, shape_id)?;
+        if let Some(sp_id) = self.shaders.owner_paint_awake(node, self.tree)
+            && let Some((stroke_pid, thickness)) =
+                shape_shader_paint_stroke_ribbon(self.shapes, self.shaders, shape_id, sp_id)
+            && thickness.is_finite()
+            && thickness > 0.0
+            && let Some(shape) = self.shapes.shape(shape_id)
+        {
+            let (cap, join) = stroke_pid
+                .and_then(|pid| self.shapes.paint(pid))
+                .map_or(
+                    (
+                        nux_render_api::StrokeCap::Butt,
+                        nux_render_api::StrokeJoin::Miter,
+                    ),
+                    |p| match p.kind {
+                        PaintKind::Stroke { cap, join, .. } => (cap, join),
+                        PaintKind::Fill { .. } => (
+                            nux_render_api::StrokeCap::Butt,
+                            nux_render_api::StrokeJoin::Miter,
+                        ),
+                    },
+                );
+            let stroke_params = nux_render_api::StrokeParams {
+                thickness,
+                join,
+                cap,
+                position: nux_render_api::StrokePosition::Center,
+            };
+            let outset = nux_render_api::paint_outset::paint_bounds_outset(
+                Some(&stroke_params),
+                0.0,
+            );
+            let sb = shape.bounds;
+            bounds.0 = bounds.0.min(sb.min_x - outset);
+            bounds.1 = bounds.1.min(sb.min_y - outset);
+            bounds.2 = bounds.2.max(sb.max_x + outset);
+            bounds.3 = bounds.3.max(sb.max_y + outset);
+        }
+        world_aabb_of_local(self.transforms.world(node), bounds, 1.0)
+    }
+
+    /// Returns `true` if `ops` (recursing into any `ChildCtx`) contain any
+    /// drawable op that uses a non-`SrcOver` blend mode or `DrawOp::Scripted`
+    /// (which may issue arbitrary blend modes against the active target).
+    fn ops_have_non_src_over_or_scripted(&self, ops: &[DrawOp], depth: u8) -> bool {
+        if depth >= 32 {
+            return true;
+        }
+        for &op in ops {
+            match op {
+                DrawOp::BoxPaint { node, box_id } => {
+                    if node_is_drawable(self.tree, node)
+                        && effective_box_draw_opacity(
+                            self.tree,
+                            self.transforms,
+                            self.layout,
+                            self.flights,
+                            node,
+                            box_id,
+                            1.0,
+                            None,
+                        ) > 0.0
+                        && self.box_has_non_src_over(box_id)
+                    {
+                        return true;
+                    }
+                }
+                DrawOp::Shape { node, shape_id } => {
+                    if node_is_drawable(self.tree, node)
+                        && self.transforms.render_opacity(node)
+                            * self.layout.effective_hover_opacity(self.tree, node)
+                            > 0.0
+                        && self.shape_has_non_src_over(shape_id)
+                    {
+                        return true;
+                    }
+                }
+                DrawOp::Text { node, text_id } => {
+                    if node_is_drawable(self.tree, node)
+                        && self.transforms.render_opacity(node)
+                            * self.layout.effective_hover_opacity(self.tree, node)
+                            > 0.0
+                        && self.text_has_non_src_over(node, text_id)
+                    {
+                        return true;
+                    }
+                }
+                DrawOp::TextInput { node, .. } => {
+                    if node_is_drawable(self.tree, node)
+                        && self.transforms.render_opacity(node)
+                            * self.layout.effective_hover_opacity(self.tree, node)
+                            > 0.0
+                        && self.text_input_has_non_src_over(node)
+                    {
+                        return true;
+                    }
+                }
+                DrawOp::Image { node, image_id } => {
+                    if node_is_drawable(self.tree, node)
+                        && self.transforms.render_opacity(node)
+                            * self.layout.effective_hover_opacity(self.tree, node)
+                            > 0.0
+                        && self
+                            .media
+                            .image(image_id)
+                            .is_some_and(|e| e.blend_mode != BlendMode::SrcOver)
+                    {
+                        return true;
+                    }
+                }
+                DrawOp::Video { node, video_id } => {
+                    if node_is_drawable(self.tree, node)
+                        && self.transforms.render_opacity(node)
+                            * self.layout.effective_hover_opacity(self.tree, node)
+                            > 0.0
+                        && self
+                            .videos
+                            .video(video_id)
+                            .is_some_and(|e| e.blend_mode != BlendMode::SrcOver)
+                    {
+                        return true;
+                    }
+                }
+                DrawOp::Scripted { node, .. } => {
+                    if node_is_drawable(self.tree, node)
+                        && self.transforms.render_opacity(node)
+                            * self.layout.effective_hover_opacity(self.tree, node)
+                            > 0.0
+                    {
+                        return true;
+                    }
+                }
+                DrawOp::ChildCtx(cid) => {
+                    let Some(child_ctx) = self.ctxs.get(cid.as_usize()).filter(|c| c.alive) else {
+                        continue;
+                    };
+                    if self.ops_have_non_src_over_or_scripted(
+                        &child_ctx.items,
+                        depth.saturating_add(1),
+                    ) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn box_has_non_src_over(&self, box_id: BoxId) -> bool {
+        self.layout.box_paints(box_id).iter().any(|&pid| {
+            self.shapes
+                .paint(pid)
+                .is_some_and(|p| p.visible && p.blend_mode != BlendMode::SrcOver)
+        })
+    }
+
+    fn shape_has_non_src_over(&self, shape_id: ShapeId) -> bool {
+        self.shapes.shape(shape_id).is_some_and(|s| {
+            s.paints.iter().any(|&pid| {
+                self.shapes
+                    .paint(pid)
+                    .is_some_and(|p| p.visible && p.blend_mode != BlendMode::SrcOver)
+            })
+        })
+    }
+
+    fn text_has_non_src_over(&self, node: NodeIdx, text_id: TextId) -> bool {
+        let Some(t) = self.texts.text(text_id) else {
+            return false;
+        };
+        let has_shader_paint = self.shaders.owner_paint_awake(node, self.tree).is_some();
+        let hover_text_color = self.layout.effective_hover_text_color(self.tree, node);
+        if hover_text_color.is_some() && !has_shader_paint {
+            return false;
+        }
+        t.styles.iter().any(|&sid| {
+            self.texts.style(sid).is_some_and(|st| {
+                st.paints.iter().any(|&pid| {
+                    self.shapes
+                        .paint(pid)
+                        .is_some_and(|p| p.visible && p.blend_mode != BlendMode::SrcOver)
+                })
+            })
+        })
+    }
+
+    fn text_input_has_non_src_over(&self, node: NodeIdx) -> bool {
+        self.tree.children(node).any(|c| {
+            matches!(
+                self.tree.kind(c),
+                NodeKind::TextInputText
+                    | NodeKind::TextInputSelection
+                    | NodeKind::TextInputCursor
+            ) && self.tree.children(c).any(|p| {
+                self.tree.kind(p) == NodeKind::Paint
+                    && self
+                        .shapes
+                        .paint(PaintId(self.tree.payload(p)))
+                        .is_some_and(|paint| {
+                            paint.visible && paint.blend_mode != BlendMode::SrcOver
+                        })
+            })
+        })
+    }
+
+    fn text_world_aabb(
+        &self,
+        node: NodeIdx,
+        text_id: TextId,
+        has_shader_paint: bool,
+        has_hover_color: bool,
+    ) -> Option<[f32; 4]> {
+        let t = self.texts.text(text_id)?;
+        if t.is_paths_dirty() {
+            return None;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut found_any = false;
+        for rs in &t.render_styles {
+            if !rs.has_glyphs || rs.raw.empty() {
+                continue;
+            }
+            let b = rs.raw.bounds();
+            if !b.min_x.is_finite()
+                || !b.min_y.is_finite()
+                || !b.max_x.is_finite()
+                || !b.max_y.is_finite()
+            {
+                return None;
+            }
+            if has_shader_paint || has_hover_color {
+                min_x = min_x.min(b.min_x);
+                min_y = min_y.min(b.min_y);
+                max_x = max_x.max(b.max_x);
+                max_y = max_y.max(b.max_y);
+                found_any = true;
+            }
+            if let Some(st) = self.texts.style(rs.style_id) {
+                for &pid in &st.paints {
+                    let Some(p) = self.shapes.paint(pid) else {
+                        continue;
+                    };
+                    if !p.visible {
+                        continue;
+                    }
+                    let stroke_params = match p.kind {
+                        PaintKind::Stroke {
+                            thickness,
+                            cap,
+                            join,
+                            ..
+                        } => Some(nux_render_api::StrokeParams {
+                            thickness: thickness.max(0.0),
+                            join,
+                            cap,
+                            position: nux_render_api::StrokePosition::Center,
+                        }),
+                        PaintKind::Fill { .. } => None,
+                    };
+                    let feather_strength = match p.feather {
+                        Some(f) if f.enabled => f.strength.max(0.0),
+                        _ => 0.0,
+                    };
+                    let outset = nux_render_api::paint_outset::paint_bounds_outset(
+                        stroke_params.as_ref(),
+                        feather_strength,
+                    );
+                    // `draw_style_paints` renders text at the unshifted `world`
+                    // transform (ignoring feather offset), so keep unshifted glyph bounds.
+                    min_x = min_x.min(b.min_x - outset);
+                    min_y = min_y.min(b.min_y - outset);
+                    max_x = max_x.max(b.max_x + outset);
+                    max_y = max_y.max(b.max_y + outset);
+                    found_any = true;
+                }
+            }
+        }
+        if !found_any {
+            return None;
+        }
+        world_aabb_of_local(
+            self.transforms.world(node),
+            (min_x, min_y, max_x, max_y),
+            1.0,
+        )
+    }
+
+    fn resolve_backdrop_box(
+        &mut self,
+        node: NodeIdx,
+        box_id: BoxId,
+        bf_id: FilterId,
+    ) -> bool {
+        // Strict ancestor offscreen capture establishes its own Backdrop Root,
+        // so fall back to standard capture semantics. Only root-depth boxes (or
+        // a box wrapped solely in its own `PushIsolation(node)`) sample root.
+        if self.isolation_stack.len() > 1
+            || (self.isolation_stack.len() == 1
+                && self.isolation_stack.first().copied() != Some(node))
+        {
+            return false;
+        }
+        if self.jobs.iter().any(|(n, _)| *n == node) {
+            return false;
+        }
+        let Some(entry) = self.filters.entry(bf_id) else {
+            return true;
+        };
+        let flight_bb = self
+            .flights
+            .render_override(node)
+            .and_then(|o| o.backdrop_blur);
+        let blur_pt = crate::filter::clamp_blur_pt(flight_bb.unwrap_or(entry.backdrop_blur));
+        let Some((s_px_rect, _, out_w, out_h)) = compute_backdrop_capture_roi(
+            self.transforms,
+            self.layout,
+            node,
+            box_id,
+            blur_pt,
+            self.min_decimation_k,
+            self.scene_xform,
+            self.scene_w,
+            self.scene_h,
+            self.scene_w,
+            self.scene_h,
+            self.scene_scale,
+        ) else {
+            // Completely offscreen backdrop box performs no blur pass.
+            return true;
+        };
+        let roi_world = [
+            s_px_rect[0] / self.scene_sx,
+            s_px_rect[1] / self.scene_sy,
+            s_px_rect[2] / self.scene_sx,
+            s_px_rect[3] / self.scene_sy,
+        ];
+
+        // Scan preceding retained ORE candidates from newest to oldest.
+        let mut matched: Option<(usize, f32, f32, bool)> = None;
+        for (cand_idx, cand) in self.candidates.iter().enumerate().rev() {
+            // 1. Producer must completely cover the expanded blur ROI in both
+            //    world coordinates and ORE active texel coordinates.
+            if cand.world_rect[0] > roi_world[0] + 1e-4
+                || cand.world_rect[1] > roi_world[1] + 1e-4
+                || cand.world_rect[2] < roi_world[2] - 1e-4
+                || cand.world_rect[3] < roi_world[3] - 1e-4
+            {
+                continue;
+            }
+            let o_px0 = s_px_rect[0] - cand.origin_px.0;
+            let o_py0 = s_px_rect[1] - cand.origin_px.1;
+            let o_px1 = s_px_rect[2] - cand.origin_px.0;
+            let o_py1 = s_px_rect[3] - cand.origin_px.1;
+            if o_px0 < -1e-3
+                || o_py0 < -1e-3
+                || o_px1 > cand.expected_active.0 as f32 + 1e-3
+                || o_py1 > cand.expected_active.1 as f32 + 1e-3
+                || out_w > cand.expected_active.0
+                || out_h > cand.expected_active.1
+            {
+                continue;
+            }
+            // 2. Every clip active when the producer rendered must cover `roi_world`
+            //    with zero shape clips and zero rounded corners cutting into `roi_world`.
+            let clips_ok = cand.clips_at_draw.iter().all(|clip| match *clip {
+                ActiveClip::Box {
+                    node: cn,
+                    box_id: cb,
+                } => clip_box_covers_world_rect(
+                    self.transforms,
+                    self.layout,
+                    cn,
+                    cb,
+                    roi_world,
+                    self.scene_sx,
+                    self.scene_sy,
+                ),
+                ActiveClip::Shape { .. } => false,
+            });
+            if !clips_ok {
+                continue;
+            }
+            // 3. Zero painted draws AFTER the producer may overlap `roi_world`.
+            let after_clear = self
+                .painted_draws
+                .get(cand.painted_idx_after..)
+                .is_some_and(|spans| {
+                    spans
+                        .iter()
+                        .all(|span| span.is_some_and(|r| !rects_overlap(r, roi_world)))
+                });
+            if !after_clear {
+                continue;
+            }
+            // 4. Unless the producer is provably opaque (e.g. `<scene3d>` with opaque
+            //    background and built-in PBR only), zero painted draws BEFORE the
+            //    producer may overlap `roi_world` (so transparent ORE pixels cannot
+            //    reveal painted background beneath the ORE texture). When an opaque
+            //    `Scene3d` relies on occluding earlier overlapping paint, mark it for
+            //    guaranteed pre-render validation before eliding `SceneTex`.
+            let before_clear = self
+                .painted_draws
+                .get(..cand.painted_idx_before)
+                .is_some_and(|spans| {
+                    spans
+                        .iter()
+                        .all(|span| span.is_some_and(|r| !rects_overlap(r, roi_world)))
+                });
+            if !before_clear && !cand.provably_opaque {
+                continue;
+            }
+            matched = Some((
+                cand_idx,
+                o_px0.max(0.0),
+                o_py0.max(0.0),
+                !before_clear && cand.provably_opaque,
+            ));
+            break;
+        }
+        let Some((cand_idx, ore_ox, ore_oy, needs_precheck)) = matched else {
+            return false;
+        };
+        if needs_precheck && let Some(cand_mut) = self.candidates.get_mut(cand_idx) {
+            cand_mut.needs_opaque_precheck = true;
+        }
+        self.jobs.push((
+            node,
+            DirectOreBackdropJob {
+                producer_idx: cand_idx,
+                scene_px_rect: s_px_rect,
+                ore_px_origin: (ore_ox, ore_oy),
+                out_w,
+                out_h,
+            },
+        ));
+        true
+    }
+
+    fn walk_ctx(&mut self, ctx_id: StackingCtxId, depth: u8) -> bool {
+        if depth >= 32 {
+            return false;
+        }
+        let Some(ctx) = self.ctxs.get(ctx_id.as_usize()).filter(|c| c.alive) else {
+            return true;
+        };
+        let items = &ctx.items;
+        let mut i = 0usize;
+        while let Some(&op) = items.get(i) {
+            match op {
+                DrawOp::LiftedFlight(_)
+                | DrawOp::PushBackdropRoot { .. }
+                | DrawOp::PopBackdropRoot { .. } => return false,
+                DrawOp::PushClipBox { node, box_id } => {
+                    self.active_clips.push(ActiveClip::Box { node, box_id });
+                }
+                DrawOp::PushShapeClip {
+                    source_node,
+                    source_shape_id,
+                } => {
+                    self.active_clips.push(ActiveClip::Shape {
+                        source_node,
+                        source_shape_id,
+                    });
+                }
+                DrawOp::PopClip => {
+                    self.active_clips.pop();
+                }
+                DrawOp::PushShaderEffect { node, shader_id } => {
+                    if !node_is_drawable(self.tree, node) || !self.shaders.is_effect_active(shader_id)
+                    {
+                        i = i.saturating_add(1);
+                        continue;
+                    }
+                    let next_i = i.saturating_add(1);
+                    let Some(pop_rel) = items.get(next_i..).and_then(|tail| {
+                        tail.iter()
+                            .position(|&p| p == DrawOp::PopShaderEffect { node, shader_id })
+                    }) else {
+                        return false;
+                    };
+                    let pop_idx = next_i.saturating_add(pop_rel);
+                    let Some(inner_ops) = items.get(next_i..pop_idx) else {
+                        return false;
+                    };
+                    if self.ops_have_disqualifying_nested_op(inner_ops, depth.saturating_add(1)) {
+                        return false;
+                    }
+                    if !self.register_shader_seen(shader_id) {
+                        return false;
+                    }
+                    let pad = self.shaders.effect_sample_offset(shader_id);
+                    let res_scale = self.shaders.effect_resolution_scale(shader_id);
+                    let (base_w, base_h) =
+                        shader_node_dimensions(self.tree, self.layout, self.transforms, node);
+                    let owner_clip_axes = box_clip_axes(self.tree, self.layout, node);
+                    let Some((b_min_x, b_min_y, b_max_x, b_max_y)) =
+                        compute_subtree_local_painted_bounds(
+                            self.tree,
+                            self.layout,
+                            self.transforms,
+                            self.shapes,
+                            self.texts,
+                            self.media,
+                            self.videos,
+                            self.shaders,
+                            self.filters,
+                            node,
+                            base_w,
+                            base_h,
+                            owner_clip_axes,
+                            true,
+                        )
+                    else {
+                        return false;
+                    };
+                    let min_x = b_min_x - pad;
+                    let min_y = b_min_y - pad;
+                    let max_x = b_max_x + pad;
+                    let max_y = b_max_y + pad;
+                    let w = (max_x - min_x).max(0.0);
+                    let h = (max_y - min_y).max(0.0);
+                    #[allow(clippy::arithmetic_side_effects)]
+                    let world = self.transforms.world(node) * Mat2D::from_translate(min_x, min_y);
+                    let snap_ceil_px = |v: f32| -> f32 {
+                        if v <= 1.0 { v.ceil() } else { (v - 1e-3).ceil() }
+                    };
+                    let req_w = snap_ceil_px(w * self.dpi * res_scale);
+                    let req_h = snap_ceil_px(h * self.dpi * res_scale);
+                    if w <= 0.0
+                        || h <= 0.0
+                        || req_w > self.max_dim as f32
+                        || req_h > self.max_dim as f32
+                    {
+                        return false;
+                    }
+                    let target_w = req_w.max(1.0) as u32;
+                    let target_h = req_h.max(1.0) as u32;
+                    let total_bytes = self
+                        .shaders
+                        .effect_total_target_bytes(shader_id, w, h, target_w, target_h);
+                    if total_bytes > crate::shader::MAX_SHADER_AGGREGATE_TARGET_BYTES {
+                        return false;
+                    }
+                    let painted_idx_before = self.painted_draws.len();
+                    let world_opacity = self.transforms.render_opacity(node);
+                    if world_opacity > 0.0 {
+                        self.painted_draws
+                            .push(world_aabb_of_local(world, (0.0, 0.0, w, h), 1.0));
+                    }
+                    let painted_idx_after = self.painted_draws.len();
+                    if self.isolation_stack.is_empty()
+                        && world_opacity >= 1.0 - (0.5 / 255.0)
+                        && let Some((act_w, act_h)) = self
+                            .shaders
+                            .predict_direct_backdrop_pixel_size(
+                                shader_id,
+                                w,
+                                h,
+                                Some((target_w, target_h)),
+                            )
+                        && target_w == act_w
+                        && target_h == act_h
+                        && let Some((world_rect, ox, oy)) = check_direct_ore_producer_transform(
+                            world,
+                            w,
+                            h,
+                            act_w,
+                            act_h,
+                            self.scene_sx,
+                            self.scene_sy,
+                        )
+                    {
+                        self.candidates.push(DirectOreCandidate {
+                            key: DirectOreProducerKey::ShaderEffect { node, shader_id },
+                            world_rect,
+                            origin_px: (ox, oy),
+                            expected_active: (act_w, act_h),
+                            capture_target_px: Some((target_w, target_h)),
+                            scene3d_dims: None,
+                            needs_opaque_precheck: false,
+                            provably_opaque: false,
+                            clips_at_draw: self.active_clips.clone(),
+                            painted_idx_before,
+                            painted_idx_after,
+                        });
+                    }
+                    i = pop_idx.saturating_add(1);
+                    continue;
+                }
+                DrawOp::PopShaderEffect { .. } => {
+                    // Only reached when matching `PushShaderEffect` was inactive/non-drawable.
+                }
+                DrawOp::PushFilter { node, filter_id } => {
+                    let flags = self.tree.flags(node);
+                    if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED)
+                    {
+                        i = i.saturating_add(1);
+                        continue;
+                    }
+                    let next_i = i.saturating_add(1);
+                    let Some(pop_rel) = items.get(next_i..).and_then(|tail| {
+                        tail.iter()
+                            .position(|&p| p == DrawOp::PopFilter { node, filter_id })
+                    }) else {
+                        return false;
+                    };
+                    let pop_idx = next_i.saturating_add(pop_rel);
+                    let Some(inner_ops) = items.get(next_i..pop_idx) else {
+                        return false;
+                    };
+                    if self.ops_have_disqualifying_nested_op(inner_ops, depth.saturating_add(1))
+                        || self.ops_have_non_src_over_or_scripted(
+                            inner_ops,
+                            depth.saturating_add(1),
+                        )
+                    {
+                        return false;
+                    }
+                    let (base_w, base_h) =
+                        shader_node_dimensions(self.tree, self.layout, self.transforms, node);
+                    let owner_clip_axes = box_clip_axes(self.tree, self.layout, node);
+                    let flight_blur = self
+                        .flights
+                        .render_override(node)
+                        .and_then(|o| o.filter_blur);
+                    let (pad_l, pad_t, pad_r, pad_b) = self
+                        .filters
+                        .entry(filter_id)
+                        .map_or((0.0, 0.0, 0.0, 0.0), |e| {
+                            e.element_halo_outset_pt(flight_blur)
+                        });
+                    let aabb = compute_subtree_local_painted_bounds(
+                        self.tree,
+                        self.layout,
+                        self.transforms,
+                        self.shapes,
+                        self.texts,
+                        self.media,
+                        self.videos,
+                        self.shaders,
+                        self.filters,
+                        node,
+                        base_w,
+                        base_h,
+                        owner_clip_axes,
+                        true,
+                    )
+                    .and_then(|(x0, y0, x1, y1)| {
+                        world_aabb_of_local(
+                            self.transforms.world(node),
+                            (x0 - pad_l, y0 - pad_t, x1 + pad_r, y1 + pad_b),
+                            1.0,
+                        )
+                    });
+                    self.painted_draws.push(aabb);
+                    i = pop_idx.saturating_add(1);
+                    continue;
+                }
+                DrawOp::PopFilter { .. } => {}
+                DrawOp::PushIsolation { node } => {
+                    let flags = self.tree.flags(node);
+                    if !flags.intersects(NodeFlags::ASLEEP)
+                        && !flags.intersects(NodeFlags::COLLAPSED)
+                    {
+                        self.isolation_stack.push(node);
+                    }
+                }
+                DrawOp::PopIsolation { node } => {
+                    let flags = self.tree.flags(node);
+                    if !flags.intersects(NodeFlags::ASLEEP)
+                        && !flags.intersects(NodeFlags::COLLAPSED)
+                        && self.isolation_stack.pop() != Some(node)
+                    {
+                        return false;
+                    }
+                }
+                DrawOp::BoxPaint { node, box_id } => {
+                    if !node_is_drawable(self.tree, node) {
+                        i = i.saturating_add(1);
+                        continue;
+                    }
+                    let op_opacity = effective_box_draw_opacity(
+                        self.tree,
+                        self.transforms,
+                        self.layout,
+                        self.flights,
+                        node,
+                        box_id,
+                        1.0,
+                        None,
+                    );
+                    if op_opacity <= 0.0 {
+                        i = i.saturating_add(1);
+                        continue;
+                    }
+                    if self.box_has_non_src_over(box_id) {
+                        return false;
+                    }
+                    let flight_bb = self
+                        .flights
+                        .render_override(node)
+                        .and_then(|o| o.backdrop_blur);
+                    if let Some(bf_id) =
+                        self.filters
+                            .active_backdrop_filter_for(node, self.tree, flight_bb)
+                    {
+                        if !self.resolve_backdrop_box(node, box_id, bf_id) {
+                            return false;
+                        }
+                        self.painted_draws.push(box_own_world_aabb(
+                            self.tree,
+                            self.transforms,
+                            self.layout,
+                            self.shapes,
+                            self.flights,
+                            node,
+                            box_id,
+                        ));
+                    } else if !box_is_non_painting(
+                        self.tree,
+                        self.transforms,
+                        self.layout,
+                        self.shapes,
+                        self.shaders,
+                        self.filters,
+                        self.input,
+                        self.flights,
+                        node,
+                        box_id,
+                        1.0,
+                        None,
+                    ) {
+                        self.painted_draws.push(box_own_world_aabb(
+                            self.tree,
+                            self.transforms,
+                            self.layout,
+                            self.shapes,
+                            self.flights,
+                            node,
+                            box_id,
+                        ));
+                    }
+                }
+                DrawOp::Shape { node, shape_id } => {
+                    if node_is_drawable(self.tree, node)
+                        && self.transforms.render_opacity(node)
+                            * self.layout.effective_hover_opacity(self.tree, node)
+                            > 0.0
+                    {
+                        if self.shape_has_non_src_over(shape_id) {
+                            return false;
+                        }
+                        let has_paint = self.shapes.shape(shape_id).is_some_and(|s| {
+                            s.paints
+                                .iter()
+                                .any(|&pid| self.shapes.paint(pid).is_some_and(|p| p.visible))
+                        }) || self.shaders.owner_paint_awake(node, self.tree).is_some();
+                        if has_paint {
+                            self.painted_draws
+                                .push(self.shape_world_aabb(node, shape_id));
+                        }
+                    }
+                }
+                DrawOp::Text { node, text_id } => {
+                    if node_is_drawable(self.tree, node)
+                        && self.transforms.render_opacity(node)
+                            * self.layout.effective_hover_opacity(self.tree, node)
+                            > 0.0
+                    {
+                        if self.text_has_non_src_over(node, text_id) {
+                            return false;
+                        }
+                        let Some(t) = self.texts.text(text_id) else {
+                            i = i.saturating_add(1);
+                            continue;
+                        };
+                        let has_shader_paint =
+                            self.shaders.owner_paint_awake(node, self.tree).is_some();
+                        let has_hover_color = self
+                            .layout
+                            .effective_hover_text_color(self.tree, node)
+                            .is_some();
+                        if t.is_paths_dirty() {
+                            self.painted_draws.push(None);
+                        } else {
+                            let has_visible_glyphs = t.render_styles.iter().any(|rs| {
+                                rs.has_glyphs
+                                    && !rs.raw.empty()
+                                    && (has_hover_color
+                                        || self.texts.style(rs.style_id).is_some_and(|st| {
+                                            st.paints.iter().any(|&pid| {
+                                                self.shapes.paint(pid).is_some_and(|p| p.visible)
+                                            })
+                                        }))
+                            });
+                            if has_shader_paint || has_visible_glyphs {
+                                self.painted_draws.push(self.text_world_aabb(
+                                    node,
+                                    text_id,
+                                    has_shader_paint,
+                                    has_hover_color,
+                                ));
+                            }
+                        }
+                    }
+                }
+                DrawOp::TextInput { node, .. } => {
+                    if node_is_drawable(self.tree, node)
+                        && self.transforms.render_opacity(node)
+                            * self.layout.effective_hover_opacity(self.tree, node)
+                            > 0.0
+                    {
+                        if self.text_input_has_non_src_over(node) {
+                            return false;
+                        }
+                        self.painted_draws.push(None);
+                    }
+                }
+                DrawOp::Scripted { node, .. } => {
+                    if node_is_drawable(self.tree, node)
+                        && self.transforms.render_opacity(node)
+                            * self.layout.effective_hover_opacity(self.tree, node)
+                            > 0.0
+                    {
+                        return false;
+                    }
+                }
+                DrawOp::Image { node, image_id } => {
+                    if node_is_drawable(self.tree, node)
+                        && self.transforms.render_opacity(node)
+                            * self.layout.effective_hover_opacity(self.tree, node)
+                            > 0.0
+                    {
+                        if self
+                            .media
+                            .image(image_id)
+                            .is_some_and(|e| e.blend_mode != BlendMode::SrcOver)
+                        {
+                            return false;
+                        }
+                        if let Some((img, xform)) =
+                            self.media.draw_transform(image_id, self.transforms.world(node))
+                        {
+                            self.painted_draws.push(world_aabb_of_local(
+                                xform,
+                                (0.0, 0.0, img.width() as f32, img.height() as f32),
+                                1.0,
+                            ));
+                        }
+                    }
+                }
+                DrawOp::Video { node, video_id } => {
+                    if node_is_drawable(self.tree, node)
+                        && self.transforms.render_opacity(node)
+                            * self.layout.effective_hover_opacity(self.tree, node)
+                            > 0.0
+                    {
+                        if self
+                            .videos
+                            .video(video_id)
+                            .is_some_and(|e| e.blend_mode != BlendMode::SrcOver)
+                        {
+                            return false;
+                        }
+                        if let Some((img, xform)) = self
+                            .videos
+                            .draw_transform(video_id, self.transforms.world(node))
+                        {
+                            self.painted_draws.push(world_aabb_of_local(
+                                xform,
+                                (0.0, 0.0, img.width() as f32, img.height() as f32),
+                                1.0,
+                            ));
+                        }
+                    }
+                }
+                DrawOp::Shader { node, shader_id } => {
+                    if node_is_drawable(self.tree, node) {
+                        let opacity = self.transforms.render_opacity(node)
+                            * self.layout.effective_hover_opacity(self.tree, node);
+                        if opacity > 0.0 {
+                            if !self.register_shader_seen(shader_id) {
+                                return false;
+                            }
+                            let (w, h) = shader_node_dimensions(
+                                self.tree,
+                                self.layout,
+                                self.transforms,
+                                node,
+                            );
+                            let world = self.transforms.world(node);
+                            let painted_idx_before = self.painted_draws.len();
+                            self.painted_draws
+                                .push(world_aabb_of_local(world, (0.0, 0.0, w, h), 1.0));
+                            let painted_idx_after = self.painted_draws.len();
+                            if self.isolation_stack.is_empty()
+                                && opacity >= 1.0 - (0.5 / 255.0)
+                                && let Some((act_w, act_h)) = self
+                                    .shaders
+                                    .predict_direct_backdrop_pixel_size(shader_id, w, h, None)
+                                && let Some((world_rect, ox, oy)) =
+                                    check_direct_ore_producer_transform(
+                                        world,
+                                        w,
+                                        h,
+                                        act_w,
+                                        act_h,
+                                        self.scene_sx,
+                                        self.scene_sy,
+                                    )
+                            {
+                                self.candidates.push(DirectOreCandidate {
+                                    key: DirectOreProducerKey::Shader { node, shader_id },
+                                    world_rect,
+                                    origin_px: (ox, oy),
+                                    expected_active: (act_w, act_h),
+                                    capture_target_px: None,
+                                    scene3d_dims: None,
+                                    needs_opaque_precheck: false,
+                                    provably_opaque: false,
+                                    clips_at_draw: self.active_clips.clone(),
+                                    painted_idx_before,
+                                    painted_idx_after,
+                                });
+                            }
+                        }
+                    }
+                }
+                DrawOp::Scene3d { node, scene3d_id } => {
+                    if node_is_drawable(self.tree, node) {
+                        let opacity = self.transforms.render_opacity(node)
+                            * self.layout.effective_hover_opacity(self.tree, node);
+                        if opacity > 0.0 {
+                            if !self.register_scene3d_seen(scene3d_id) {
+                                return false;
+                            }
+                            let (w, h) = crate::scene3d::resolve_scene3d_dimensions(
+                                self.tree,
+                                self.layout,
+                                self.transforms,
+                                node,
+                            );
+                            let world = self.transforms.world(node);
+                            let painted_idx_before = self.painted_draws.len();
+                            self.painted_draws
+                                .push(world_aabb_of_local(world, (0.0, 0.0, w, h), 1.0));
+                            let painted_idx_after = self.painted_draws.len();
+                            if self.isolation_stack.is_empty()
+                                && opacity >= 1.0 - (0.5 / 255.0)
+                                && let Some((act_w, act_h, provably_opaque)) =
+                                    self.scene3d.predict_direct_backdrop_info(scene3d_id, w, h)
+                                && let Some((world_rect, ox, oy)) =
+                                    check_direct_ore_producer_transform(
+                                        world,
+                                        w,
+                                        h,
+                                        act_w,
+                                        act_h,
+                                        self.scene_sx,
+                                        self.scene_sy,
+                                    )
+                            {
+                                self.candidates.push(DirectOreCandidate {
+                                    key: DirectOreProducerKey::Scene3d { node, scene3d_id },
+                                    world_rect,
+                                    origin_px: (ox, oy),
+                                    expected_active: (act_w, act_h),
+                                    capture_target_px: None,
+                                    scene3d_dims: Some((scene3d_id, w, h)),
+                                    needs_opaque_precheck: false,
+                                    provably_opaque,
+                                    clips_at_draw: self.active_clips.clone(),
+                                    painted_idx_before,
+                                    painted_idx_after,
+                                });
+                            }
+                        }
+                    }
+                }
+                DrawOp::Model3d { node, model_id } => {
+                    if node_is_drawable(self.tree, node) {
+                        let opacity = self.transforms.render_opacity(node)
+                            * self.layout.effective_hover_opacity(self.tree, node);
+                        if opacity > 0.0 {
+                            if !self.register_model_seen(model_id) {
+                                return false;
+                            }
+                            let (w, h) = shader_node_dimensions(
+                                self.tree,
+                                self.layout,
+                                self.transforms,
+                                node,
+                            );
+                            let world = self.transforms.world(node);
+                            let painted_idx_before = self.painted_draws.len();
+                            self.painted_draws
+                                .push(world_aabb_of_local(world, (0.0, 0.0, w, h), 1.0));
+                            let painted_idx_after = self.painted_draws.len();
+                            if self.isolation_stack.is_empty()
+                                && opacity >= 1.0 - (0.5 / 255.0)
+                                && let Some((act_w, act_h)) =
+                                    self.models.predict_direct_backdrop_pixel_size(model_id, w, h)
+                                && let Some((world_rect, ox, oy)) =
+                                    check_direct_ore_producer_transform(
+                                        world,
+                                        w,
+                                        h,
+                                        act_w,
+                                        act_h,
+                                        self.scene_sx,
+                                        self.scene_sy,
+                                    )
+                            {
+                                self.candidates.push(DirectOreCandidate {
+                                    key: DirectOreProducerKey::Model3d { node, model_id },
+                                    world_rect,
+                                    origin_px: (ox, oy),
+                                    expected_active: (act_w, act_h),
+                                    capture_target_px: None,
+                                    scene3d_dims: None,
+                                    needs_opaque_precheck: false,
+                                    provably_opaque: false,
+                                    clips_at_draw: self.active_clips.clone(),
+                                    painted_idx_before,
+                                    painted_idx_after,
+                                });
+                            }
+                        }
+                    }
+                }
+                DrawOp::ChildCtx(child_ctx) => {
+                    let child_owner = self
+                        .ctxs
+                        .get(child_ctx.as_usize())
+                        .filter(|c| c.alive)
+                        .map(|c| c.owner);
+                    if let Some(owner) = child_owner {
+                        let nested_backdrop_root = owner != NodeIdx::ROOT
+                            && collect_direct_shader_effects(self.tree, self.shaders, owner)
+                                .is_empty()
+                            && self
+                                .filters
+                                .active_element_filter_for(
+                                    owner,
+                                    self.tree,
+                                    self.flights
+                                        .render_override(owner)
+                                        .and_then(|o| o.filter_blur),
+                                )
+                                .is_none()
+                            && !node_has_opacity_isolation(
+                                self.tree,
+                                self.layout,
+                                self.transforms,
+                                owner,
+                            )
+                            && self
+                                .filters
+                                .active_backdrop_filter_for(
+                                    owner,
+                                    self.tree,
+                                    self.flights
+                                        .render_override(owner)
+                                        .and_then(|o| o.backdrop_blur),
+                                )
+                                .is_some()
+                            && self.filters.subtree_has_active_backdrop_filter(
+                                owner,
+                                self.tree,
+                                self.flights,
+                            );
+                        if nested_backdrop_root {
+                            return false;
+                        }
+                    }
+                    if !self.walk_ctx(child_ctx, depth.saturating_add(1)) {
+                        return false;
+                    }
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        true
+    }
+}
+
 /// Collects a batch of consecutive non-overlapping sibling `backdrop-filter`
 /// contexts starting at `first_cid` so they share one mid-canvas Backdrop Root
-/// split (`UNIV-5890`). Uses the exact snapped capture ROI (including Android
-/// Vulkan `min_decimation_k`) to reject offscreen owners early and prevent
-/// halo/grid-snapping overlap misses.
+/// split (`UNIV-5890`). Skips pure non-painting layout containers (empty
+/// `box`/`row`/`stack` wrappers with no background, border, shadow, clip,
+/// filter, shader-effect, isolation, or painted children) so glass buttons
+/// wrapped in separate layout containers coalesce into one split. Uses the
+/// exact snapped capture ROI (including Android Vulkan `min_decimation_k`) to
+/// reject offscreen owners early and prevent halo/grid-snapping overlap misses.
 #[allow(clippy::too_many_arguments)]
 fn collect_coalesced_backdrop_batch(
     ctxs: &[StackingCtx],
@@ -10911,6 +13144,7 @@ fn collect_coalesced_backdrop_batch(
     videos: &VideoTable,
     shaders: &ShaderTable,
     filters: &FilterTable,
+    input: &InputTable,
     flights: &FlightTable,
     factory: &dyn Factory,
     effect_stack: &[ActiveOffscreenCapture],
@@ -10919,22 +13153,9 @@ fn collect_coalesced_backdrop_batch(
     if filters.reduce_transparency() || stats.backdrop_splits >= MAX_BACKDROP_SPLITS_PER_FRAME {
         return None;
     }
-    let owner = ctxs
-        .get(first_cid.as_usize())
-        .filter(|c| c.alive)
-        .map(|c| c.owner)?;
-    let (first_box, first_fid) =
-        coalesceable_backdrop_owner(tree, layout, transforms, shaders, filters, flights, owner)?;
-    if effective_backdrop_depth(effect_stack, owner) >= MAX_BACKDROP_NESTING_DEPTH {
-        return None;
-    }
-    let top = effect_stack.iter().rev().find(|c| c.canvas.is_some())?;
-    if top.coalesced_backdrops.contains_key(&owner) {
-        return None;
-    }
-    let root_idx = find_backdrop_root_index(effect_stack, owner)?;
-    let root = &effect_stack[root_idx];
-    let root_canvas = root.canvas.as_ref()?;
+    let top_idx = effect_stack.iter().rposition(|c| c.canvas.is_some())?;
+    let top = effect_stack.get(top_idx)?;
+    let root_canvas = top.canvas.as_ref()?;
     let (cap_w, cap_h) = {
         let c = root_canvas.borrow();
         (c.width(), c.height())
@@ -10942,10 +13163,10 @@ fn collect_coalesced_backdrop_batch(
     if cap_w == 0 || cap_h == 0 {
         return None;
     }
-    let (act_w, act_h) = root
+    let (act_w, act_h) = top
         .bucket_clip_px
         .map_or((cap_w, cap_h), |(aw, ah)| (aw.min(cap_w), ah.min(cap_h)));
-    let scale = (root.capture_scale_x + root.capture_scale_y) * 0.5;
+    let scale = (top.capture_scale_x + top.capture_scale_y) * 0.5;
     let min_decimation_k = if factory.gpu_canvas_shader_profile()
         == nux_render_api::GpuCanvasShaderProfile::TrustedVulkanSpirV
     {
@@ -10953,84 +13174,89 @@ fn collect_coalesced_backdrop_batch(
     } else {
         0
     };
-    let first_blur_pt = filters.entry(first_fid).map_or(0.0, |e| {
-        let fb = flights.render_override(owner).and_then(|o| o.backdrop_blur);
-        crate::filter::clamp_blur_pt(fb.unwrap_or(e.backdrop_blur))
-    });
-    // Reject offscreen first owners immediately so they never scan or re-batch siblings.
-    compute_backdrop_capture_roi(
-        transforms,
-        layout,
-        owner,
-        first_box,
-        first_blur_pt,
-        min_decimation_k,
-        root.capture_xform,
-        act_w,
-        act_h,
-        cap_w,
-        cap_h,
-        scale,
-    )?;
+    let capture_opacity_divisor = top.world_opacity;
+    let active_isolation_owner = match top.kind {
+        CaptureKind::Isolation(n) | CaptureKind::Filter { node: n, .. } => Some(n),
+        CaptureKind::BackdropRoot { .. } | CaptureKind::ShaderEffect { .. } => None,
+    };
 
-    let mut batch = vec![(owner, first_box, first_fid)];
-    if let Some(first_painted_rect) = backdrop_painted_capture_rect(
-        tree,
-        layout,
-        transforms,
-        shapes,
-        texts,
-        media,
-        videos,
-        shaders,
-        filters,
-        owner,
-        first_box,
-        root.capture_xform,
-    ) {
-        let mut prior_rects = vec![first_painted_rect];
-        for &next_op in remaining_ops {
-            let DrawOp::ChildCtx(next_cid) = next_op else {
-                break;
-            };
-            let Some(next_owner) = ctxs
-                .get(next_cid.as_usize())
-                .filter(|c| c.alive)
-                .map(|c| c.owner)
-            else {
-                break;
-            };
-            if top.coalesced_backdrops.contains_key(&next_owner) {
-                break;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BatchScan {
+        Continue,
+        Stop,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_ctx(
+        ctxs: &[StackingCtx],
+        cid: StackingCtxId,
+        depth: u8,
+        tree: &TreeTable,
+        transforms: &TransformTable,
+        layout: &LayoutTable,
+        shapes: &ShapeTable,
+        texts: &TextTable,
+        media: &MediaTable,
+        videos: &VideoTable,
+        shaders: &ShaderTable,
+        filters: &FilterTable,
+        input: &InputTable,
+        flights: &FlightTable,
+        effect_stack: &[ActiveOffscreenCapture],
+        top_idx: usize,
+        top: &ActiveOffscreenCapture,
+        act_w: u32,
+        act_h: u32,
+        cap_w: u32,
+        cap_h: u32,
+        scale: f32,
+        min_decimation_k: u32,
+        capture_opacity_divisor: f32,
+        active_isolation_owner: Option<NodeIdx>,
+        batch: &mut Vec<(NodeIdx, BoxId, FilterId)>,
+        prior_rects: &mut Vec<[f32; 4]>,
+    ) -> BatchScan {
+        if depth >= 8 {
+            return BatchScan::Stop;
+        }
+        let Some(ctx) = ctxs.get(cid.as_usize()).filter(|c| c.alive) else {
+            return BatchScan::Stop;
+        };
+        let owner = ctx.owner;
+        if let Some((box_id, fid)) =
+            coalesceable_backdrop_owner(tree, layout, transforms, shaders, filters, flights, owner)
+        {
+            if top.coalesced_backdrops.contains_key(&owner)
+                || find_backdrop_root_index(effect_stack, owner) != Some(top_idx)
+                || effective_backdrop_depth(effect_stack, owner) >= MAX_BACKDROP_NESTING_DEPTH
+            {
+                return BatchScan::Stop;
             }
-            let Some((next_box, next_fid)) = coalesceable_backdrop_owner(
-                tree, layout, transforms, shaders, filters, flights, next_owner,
-            ) else {
-                break;
-            };
-            let next_blur_pt = filters.entry(next_fid).map_or(0.0, |e| {
-                let fb = flights
-                    .render_override(next_owner)
-                    .and_then(|o| o.backdrop_blur);
+            let blur_pt = filters.entry(fid).map_or(0.0, |e| {
+                let fb = flights.render_override(owner).and_then(|o| o.backdrop_blur);
                 crate::filter::clamp_blur_pt(fb.unwrap_or(e.backdrop_blur))
             });
-            let Some((snapped_roi, _, _, _)) = compute_backdrop_capture_roi(
+            let roi_opt = compute_backdrop_capture_roi(
                 transforms,
                 layout,
-                next_owner,
-                next_box,
-                next_blur_pt,
+                owner,
+                box_id,
+                blur_pt,
                 min_decimation_k,
-                root.capture_xform,
+                top.capture_xform,
                 act_w,
                 act_h,
                 cap_w,
                 cap_h,
                 scale,
-            ) else {
-                // Skip offscreen sibling without breaking or burning batch work,
-                // unless its painted subtree could still overlap a later sibling.
-                let Some(next_painted) = backdrop_painted_capture_rect(
+            );
+            let Some((snapped_roi, _, _, _)) = roi_opt else {
+                // Reject offscreen first owners immediately so they never scan or re-batch siblings;
+                // skip offscreen subsequent siblings unless their painted subtree cannot be bounded.
+                if batch.is_empty() {
+                    return BatchScan::Stop;
+                }
+                let Some(painted) = backdrop_painted_capture_rect(
                     tree,
                     layout,
                     transforms,
@@ -11040,19 +13266,20 @@ fn collect_coalesced_backdrop_batch(
                     videos,
                     shaders,
                     filters,
-                    next_owner,
-                    next_box,
-                    root.capture_xform,
+                    flights,
+                    owner,
+                    box_id,
+                    top.capture_xform,
                 ) else {
-                    break;
+                    return BatchScan::Stop;
                 };
-                prior_rects.push(next_painted);
-                continue;
+                prior_rects.push(painted);
+                return BatchScan::Continue;
             };
             if prior_rects.iter().any(|r| rects_overlap(*r, snapped_roi)) {
-                break;
+                return BatchScan::Stop;
             }
-            let Some(next_painted) = backdrop_painted_capture_rect(
+            let Some(painted) = backdrop_painted_capture_rect(
                 tree,
                 layout,
                 transforms,
@@ -11062,23 +13289,206 @@ fn collect_coalesced_backdrop_batch(
                 videos,
                 shaders,
                 filters,
-                next_owner,
-                next_box,
-                root.capture_xform,
+                flights,
+                owner,
+                box_id,
+                top.capture_xform,
             ) else {
-                break;
+                // Preserve existing behavior: if the very first owner's subtree bounds cannot
+                // be established, still run it solo without scanning further siblings.
+                if batch.is_empty() {
+                    batch.push((owner, box_id, fid));
+                }
+                return BatchScan::Stop;
             };
-            prior_rects.push(next_painted);
-            batch.push((next_owner, next_box, next_fid));
+            prior_rects.push(painted);
+            batch.push((owner, box_id, fid));
+            return BatchScan::Continue;
+        }
+
+        // Otherwise, only traverse through a pure non-painting layout container
+        // (no background/border/shadow/hover/press/focus/shader-paint, no clip,
+        // no filter/backdrop-filter/shader-effect/isolation, no lifted flight).
+        if owner == NodeIdx::ROOT
+            || tree.kind(owner) != NodeKind::Box
+            || tree
+                .flags(owner)
+                .intersects(NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0))
+            || !collect_direct_shader_effects(tree, shaders, owner).is_empty()
+            || filters
+                .active_element_filter_for(
+                    owner,
+                    tree,
+                    flights.render_override(owner).and_then(|o| o.filter_blur),
+                )
+                .is_some()
+            || filters
+                .active_backdrop_filter_for(
+                    owner,
+                    tree,
+                    flights.render_override(owner).and_then(|o| o.backdrop_blur),
+                )
+                .is_some()
+            || node_has_opacity_isolation(tree, layout, transforms, owner)
+        {
+            return BatchScan::Stop;
+        }
+
+        for &inner_op in &ctx.items {
+            match inner_op {
+                DrawOp::BoxPaint { node, box_id }
+                    if box_is_non_painting(
+                        tree,
+                        transforms,
+                        layout,
+                        shapes,
+                        shaders,
+                        filters,
+                        input,
+                        flights,
+                        node,
+                        box_id,
+                        capture_opacity_divisor,
+                        active_isolation_owner,
+                    ) => {}
+                DrawOp::ChildCtx(child_cid) => {
+                    if scan_ctx(
+                        ctxs,
+                        child_cid,
+                        depth.saturating_add(1),
+                        tree,
+                        transforms,
+                        layout,
+                        shapes,
+                        texts,
+                        media,
+                        videos,
+                        shaders,
+                        filters,
+                        input,
+                        flights,
+                        effect_stack,
+                        top_idx,
+                        top,
+                        act_w,
+                        act_h,
+                        cap_w,
+                        cap_h,
+                        scale,
+                        min_decimation_k,
+                        capture_opacity_divisor,
+                        active_isolation_owner,
+                        batch,
+                        prior_rects,
+                    ) == BatchScan::Stop
+                    {
+                        return BatchScan::Stop;
+                    }
+                }
+                _ => return BatchScan::Stop,
+            }
+        }
+        BatchScan::Continue
+    }
+
+    let mut batch = Vec::new();
+    let mut prior_rects = Vec::new();
+    let first_status = scan_ctx(
+        ctxs,
+        first_cid,
+        0,
+        tree,
+        transforms,
+        layout,
+        shapes,
+        texts,
+        media,
+        videos,
+        shaders,
+        filters,
+        input,
+        flights,
+        effect_stack,
+        top_idx,
+        top,
+        act_w,
+        act_h,
+        cap_w,
+        cap_h,
+        scale,
+        min_decimation_k,
+        capture_opacity_divisor,
+        active_isolation_owner,
+        &mut batch,
+        &mut prior_rects,
+    );
+    if batch.is_empty() {
+        return None;
+    }
+    if first_status == BatchScan::Continue {
+        for &next_op in remaining_ops {
+            match next_op {
+                DrawOp::BoxPaint { node, box_id }
+                    if box_is_non_painting(
+                        tree,
+                        transforms,
+                        layout,
+                        shapes,
+                        shaders,
+                        filters,
+                        input,
+                        flights,
+                        node,
+                        box_id,
+                        capture_opacity_divisor,
+                        active_isolation_owner,
+                    ) => {}
+                DrawOp::ChildCtx(next_cid) => {
+                    if scan_ctx(
+                        ctxs,
+                        next_cid,
+                        0,
+                        tree,
+                        transforms,
+                        layout,
+                        shapes,
+                        texts,
+                        media,
+                        videos,
+                        shaders,
+                        filters,
+                        input,
+                        flights,
+                        effect_stack,
+                        top_idx,
+                        top,
+                        act_w,
+                        act_h,
+                        cap_w,
+                        cap_h,
+                        scale,
+                        min_decimation_k,
+                        capture_opacity_divisor,
+                        active_isolation_owner,
+                        &mut batch,
+                        &mut prior_rects,
+                    ) == BatchScan::Stop
+                    {
+                        break;
+                    }
+                }
+                _ => break,
+            }
         }
     }
     Some(batch)
 }
 
-/// Maps an owner box's full local painted bounds (including box shadows and
-/// unclipped descendants) into capture device pixels `[x0, y0, x1, y1]`.
-/// Returns `None` when conservative painted bounds cannot be established so
-/// sibling coalescing stops conservatively.
+/// Maps an owner box's full local painted bounds (including box shadows, active
+/// flight shadows, press-scale transform on the owner box itself, and unclipped
+/// descendants in unscaled world space) into capture device pixels
+/// `[x0, y0, x1, y1]`. Returns `None` when conservative painted bounds cannot
+/// be established so sibling coalescing stops conservatively.
 #[allow(clippy::too_many_arguments)]
 fn backdrop_painted_capture_rect(
     tree: &TreeTable,
@@ -11090,6 +13500,7 @@ fn backdrop_painted_capture_rect(
     videos: &VideoTable,
     shaders: &ShaderTable,
     filters: &FilterTable,
+    flights: &FlightTable,
     node: NodeIdx,
     box_id: BoxId,
     capture_xform: Mat2D,
@@ -11099,7 +13510,7 @@ fn backdrop_painted_capture_rect(
         return None;
     }
     let owner_clip_axes = box_clip_axes(tree, layout, node);
-    let (lx0, ly0, lx1, ly1) = compute_subtree_local_painted_bounds(
+    let subtree_local = compute_subtree_local_painted_bounds(
         tree,
         layout,
         transforms,
@@ -11115,22 +13526,47 @@ fn backdrop_painted_capture_rect(
         owner_clip_axes,
         true,
     )?;
-    let xform = capture_xform * box_effective_world(transforms, layout, node, box_id);
-    let m = xform.values();
+    let (mut own_min_x, mut own_min_y, mut own_max_x, mut own_max_y) =
+        box_local_paint_bounds_with_shadows(tree, layout, shapes, node, rect.width, rect.height);
+    if let Some(fs) = flights.render_override(node).and_then(|o| o.shadow) {
+        let max_spread = layout
+            .box_paints(box_id)
+            .iter()
+            .filter_map(|&pid| shapes.paint(pid))
+            .filter(|p| p.visible)
+            .map(|p| p.shadow_spread.max(0.0))
+            .fold(0.0f32, f32::max);
+        let expand = max_spread + fs.blur.max(0.0) * 3.0;
+        own_min_x = own_min_x.min(fs.offset_x - expand);
+        own_min_y = own_min_y.min(fs.offset_y - expand);
+        own_max_x = own_max_x.max(rect.width.max(0.0) + fs.offset_x + expand);
+        own_max_y = own_max_y.max(rect.height.max(0.0) + fs.offset_y + expand);
+    }
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
     let mut max_y = f32::NEG_INFINITY;
-    for (lx, ly) in [(lx0, ly0), (lx1, ly0), (lx0, ly1), (lx1, ly1)] {
-        let px = m[0] * lx + m[2] * ly + m[4];
-        let py = m[1] * lx + m[3] * ly + m[5];
-        if px.is_finite() && py.is_finite() {
-            min_x = min_x.min(px);
-            min_y = min_y.min(py);
-            max_x = max_x.max(px);
-            max_y = max_y.max(py);
+    let mut include_transformed = |xform: Mat2D, (lx0, ly0, lx1, ly1): (f32, f32, f32, f32)| {
+        let m = xform.values();
+        for (lx, ly) in [(lx0, ly0), (lx1, ly0), (lx0, ly1), (lx1, ly1)] {
+            let px = m[0] * lx + m[2] * ly + m[4];
+            let py = m[1] * lx + m[3] * ly + m[5];
+            if px.is_finite() && py.is_finite() {
+                min_x = min_x.min(px);
+                min_y = min_y.min(py);
+                max_x = max_x.max(px);
+                max_y = max_y.max(py);
+            }
         }
-    }
+    };
+    // Descendants render with unscaled `transforms.world(node)`, while the owner
+    // `BoxPaint` itself renders with `box_effective_world` (including `press_scale`).
+    #[allow(clippy::arithmetic_side_effects)]
+    let subtree_xform = capture_xform * transforms.world(node);
+    #[allow(clippy::arithmetic_side_effects)]
+    let owner_xform = capture_xform * box_effective_world(transforms, layout, node, box_id);
+    include_transformed(subtree_xform, subtree_local);
+    include_transformed(owner_xform, (own_min_x, own_min_y, own_max_x, own_max_y));
     if min_x < max_x && min_y < max_y {
         Some([min_x, min_y, max_x, max_y])
     } else {
@@ -12152,5 +14588,405 @@ mod perf_opt_tests {
                 && rot_bounds.3 >= expected_max_y - 1e-3,
             "rotated 45-deg ShaderEffect padding must expand by ~14.14pt per axis: got {rot_bounds:?}, expected <= ({expected_min_x}, {expected_min_y}) .. >= ({expected_max_x}, {expected_max_y})"
         );
+    }
+
+    #[test]
+    fn check_direct_ore_producer_transform_enforces_axis_aligned_1x_density_and_integer_origin() {
+        // 1. Exact 1x fullscreen @3x (440x956 pt -> 1320x2868 px): accepted.
+        let ok = check_direct_ore_producer_transform(
+            Mat2D::default(),
+            440.0,
+            956.0,
+            1320,
+            2868,
+            3.0,
+            3.0,
+        );
+        assert_eq!(ok, Some(([0.0, 0.0, 440.0, 956.0], 0.0, 0.0)));
+
+        // 2. Padded ShaderEffect with integer negative origin (-8, -8) @3x -> (-24, -24) px: accepted.
+        let padded = check_direct_ore_producer_transform(
+            Mat2D::from_translate(-8.0, -8.0),
+            456.0,
+            972.0,
+            1368,
+            2916,
+            3.0,
+            3.0,
+        );
+        assert_eq!(padded, Some(([-8.0, -8.0, 448.0, 964.0], -24.0, -24.0)));
+
+        // 3. Rotated transform: MUST reject.
+        let (s, c) = 0.2f32.sin_cos();
+        assert!(
+            check_direct_ore_producer_transform(
+                Mat2D::new(c, s, -s, c, 0.0, 0.0),
+                440.0,
+                956.0,
+                1320,
+                2868,
+                3.0,
+                3.0,
+            )
+            .is_none()
+        );
+
+        // 4. Negative scale (flipped): MUST reject.
+        assert!(
+            check_direct_ore_producer_transform(
+                Mat2D::new(-1.0, 0.0, 0.0, 1.0, 440.0, 0.0),
+                440.0,
+                956.0,
+                1320,
+                2868,
+                3.0,
+                3.0,
+            )
+            .is_none()
+        );
+
+        // 5. Lower resolution_scale (0.5x = 660x1434 vs 3.0 scene scale): MUST reject.
+        assert!(
+            check_direct_ore_producer_transform(
+                Mat2D::default(),
+                440.0,
+                956.0,
+                660,
+                1434,
+                3.0,
+                3.0,
+            )
+            .is_none()
+        );
+
+        // 6. Fractional pixel origin (10.33pt @1x): MUST reject.
+        assert!(
+            check_direct_ore_producer_transform(
+                Mat2D::from_translate(10.33, 0.0),
+                400.0,
+                400.0,
+                400,
+                400,
+                1.0,
+                1.0,
+            )
+            .is_none()
+        );
+
+        // 7. Subtle scale drift (1.00095 on 256px -> 0.243px extent mismatch): MUST reject.
+        assert!(
+            check_direct_ore_producer_transform(
+                Mat2D::from_scale(1.00095, 1.0),
+                256.0,
+                192.0,
+                256,
+                192,
+                1.0,
+                1.0,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn backdrop_painted_capture_rect_preserves_unscaled_descendant_bounds_under_press_scale() {
+        use nux_kernels::css_layout::{CssRole, keys};
+
+        let mut tree = TreeTable::new(1);
+        let mut transforms = TransformTable::new();
+        let mut layout = LayoutTable::new();
+        let shapes = ShapeTable::new();
+        let mut texts = TextTable::new();
+        let mut media = MediaTable::new();
+        let mut videos = VideoTable::new();
+        let mut scripts = ScriptTable::new();
+        let shaders = ShaderTable::new();
+        let filters = FilterTable::new();
+        let mut input = InputTable::new();
+        let semantics = crate::semantics::SemanticsTable::new();
+        let mut scrolls = crate::scroll::ScrollTable::new();
+        let mut draw_order = DrawOrder::new();
+        let flights = FlightTable::new();
+
+        if let Some(w) = transforms.width.get_mut(NodeIdx::ROOT.as_usize()) {
+            *w = 300.0;
+        }
+        if let Some(h) = transforms.height.get_mut(NodeIdx::ROOT.as_usize()) {
+            *h = 200.0;
+        }
+        let root_box = layout.alloc_box(NodeIdx::ROOT, CssRole::Box);
+        tree.set_payload(NodeIdx::ROOT, root_box.0);
+        layout.set_css_property(root_box, keys::DISPLAY, BorrowedValue::Unsigned(1));
+        layout.set_css_property(root_box, keys::WIDTH_KIND, BorrowedValue::Unsigned(1));
+        layout.set_css_property(
+            root_box,
+            keys::WIDTH_KIND.saturating_add(1),
+            BorrowedValue::Number(300.0),
+        );
+        layout.set_css_property(root_box, keys::HEIGHT_KIND, BorrowedValue::Unsigned(1));
+        layout.set_css_property(
+            root_box,
+            keys::HEIGHT_KIND.saturating_add(1),
+            BorrowedValue::Number(200.0),
+        );
+
+        // Owner glass button: 40x40 at (20, 20) with press_scale = 0.5 (pressed!).
+        let owner = tree
+            .create_node(
+                NodeIdx::ROOT,
+                None,
+                NodeKind::Box,
+                409,
+                1,
+                StackingCtxId::ROOT,
+            )
+            .idx;
+        let owner_box = layout.alloc_box(owner, CssRole::Box);
+        tree.set_payload(owner, owner_box.0);
+        transforms.ensure_and_reset_slot(owner);
+        layout.set_css_property(owner_box, keys::DISPLAY, BorrowedValue::Unsigned(1));
+        layout.set_css_property(owner_box, keys::POSITION, BorrowedValue::Unsigned(2));
+        layout.set_css_property(
+            owner_box,
+            keys::INSET_TOP_KIND.saturating_add(9),
+            BorrowedValue::Unsigned(1),
+        );
+        layout.set_css_property(
+            owner_box,
+            keys::INSET_TOP_KIND.saturating_add(10),
+            BorrowedValue::Number(20.0),
+        );
+        layout.set_css_property(owner_box, keys::INSET_TOP_KIND, BorrowedValue::Unsigned(1));
+        layout.set_css_property(
+            owner_box,
+            keys::INSET_TOP_KIND.saturating_add(1),
+            BorrowedValue::Number(20.0),
+        );
+        layout.set_css_property(owner_box, keys::WIDTH_KIND, BorrowedValue::Unsigned(1));
+        layout.set_css_property(
+            owner_box,
+            keys::WIDTH_KIND.saturating_add(1),
+            BorrowedValue::Number(40.0),
+        );
+        layout.set_css_property(owner_box, keys::HEIGHT_KIND, BorrowedValue::Unsigned(1));
+        layout.set_css_property(
+            owner_box,
+            keys::HEIGHT_KIND.saturating_add(1),
+            BorrowedValue::Number(40.0),
+        );
+        layout.set_css_property(owner_box, keys::PRESSABLE, BorrowedValue::Unsigned(1));
+        layout.set_css_property(owner_box, keys::PRESS_SCALE, BorrowedValue::Number(0.5));
+        tree.set_flag(owner, NodeFlags::PRESSABLE, true);
+
+        // Unclipped overflowing child extending right to x = 80 in world space (local x = 30..60).
+        let child = tree
+            .create_node(owner, None, NodeKind::Box, 409, 2, StackingCtxId::ROOT)
+            .idx;
+        let child_box = layout.alloc_box(child, CssRole::Box);
+        tree.set_payload(child, child_box.0);
+        transforms.ensure_and_reset_slot(child);
+        layout.set_css_property(child_box, keys::DISPLAY, BorrowedValue::Unsigned(1));
+        layout.set_css_property(child_box, keys::POSITION, BorrowedValue::Unsigned(2));
+        layout.set_css_property(
+            child_box,
+            keys::INSET_TOP_KIND.saturating_add(9),
+            BorrowedValue::Unsigned(1),
+        );
+        layout.set_css_property(
+            child_box,
+            keys::INSET_TOP_KIND.saturating_add(10),
+            BorrowedValue::Number(30.0),
+        );
+        layout.set_css_property(child_box, keys::INSET_TOP_KIND, BorrowedValue::Unsigned(1));
+        layout.set_css_property(
+            child_box,
+            keys::INSET_TOP_KIND.saturating_add(1),
+            BorrowedValue::Number(0.0),
+        );
+        layout.set_css_property(child_box, keys::WIDTH_KIND, BorrowedValue::Unsigned(1));
+        layout.set_css_property(
+            child_box,
+            keys::WIDTH_KIND.saturating_add(1),
+            BorrowedValue::Number(30.0),
+        );
+        layout.set_css_property(child_box, keys::HEIGHT_KIND, BorrowedValue::Unsigned(1));
+        layout.set_css_property(
+            child_box,
+            keys::HEIGHT_KIND.saturating_add(1),
+            BorrowedValue::Number(40.0),
+        );
+        layout.mark_children_dirty(BoxId::ROOT);
+        layout.mark_children_dirty(owner_box);
+        let _ = layout.solve(
+            &mut tree,
+            &mut transforms,
+            &mut texts,
+            &mut media,
+            &mut videos,
+            &mut scripts,
+            &input,
+        );
+        if let Some(m) = transforms.world.get_mut(owner.as_usize()) {
+            *m = Mat2D::from_translate(20.0, 20.0);
+        }
+        if let Some(m) = transforms.world.get_mut(child.as_usize()) {
+            *m = Mat2D::from_translate(50.0, 20.0);
+        }
+        draw_order.mark_dirty(StackingCtxId::ROOT);
+        let _ = draw_order.rebuild_dirty(&tree, &transforms, &layout, &flights, &shaders, &filters);
+        // Drive owner's press state to pressed (`press_amount > 0`).
+        let outcome = input.pointer_down(
+            &tree,
+            &transforms,
+            &layout,
+            &texts,
+            &semantics,
+            &mut scrolls,
+            &draw_order,
+            &shaders,
+            40.0,
+            40.0,
+        );
+        assert_eq!(outcome.pressed_node, Some(owner));
+        let _ = layout.advance_press_looks(1.0, &tree, &input, &semantics);
+        assert!(
+            layout.press_amount(owner_box) > 0.99,
+            "owner press animation should reach full pressed scale"
+        );
+
+        let rect = backdrop_painted_capture_rect(
+            &tree,
+            &layout,
+            &transforms,
+            &shapes,
+            &texts,
+            &media,
+            &videos,
+            &shaders,
+            &filters,
+            &flights,
+            owner,
+            owner_box,
+            Mat2D::default(),
+        )
+        .expect("pressed button painted capture rect");
+        // Owner's press_scale = 0.5 shrinks the owner's own box to [30..50],
+        // while the child still renders in unscaled world space at [50..80]!
+        assert!(
+            rect[2] >= 79.9,
+            "pressed button capture rect must keep unscaled descendant right edge >= 80: got {rect:?}"
+        );
+    }
+
+    #[test]
+    fn clip_box_covers_world_rect_rejects_rounded_corner_and_partial_clips() {
+        use nux_kernels::css_layout::{CssRole, keys};
+
+        let mut tree = TreeTable::new(1);
+        let mut transforms = TransformTable::new();
+        let mut layout = LayoutTable::new();
+        let mut texts = TextTable::new();
+        let mut media = MediaTable::new();
+        let mut videos = VideoTable::new();
+        let mut scripts = ScriptTable::new();
+        let input = InputTable::new();
+
+        let clip_node = tree
+            .create_node(
+                NodeIdx::ROOT,
+                None,
+                NodeKind::Box,
+                409,
+                1,
+                StackingCtxId::ROOT,
+            )
+            .idx;
+        let clip_box = layout.alloc_box(clip_node, CssRole::Box);
+        tree.set_payload(clip_node, clip_box.0);
+        layout.mark_children_dirty(BoxId::ROOT);
+        transforms.ensure_and_reset_slot(clip_node);
+        if let Some(w) = transforms.width.get_mut(NodeIdx::ROOT.as_usize()) {
+            *w = 400.0;
+        }
+        if let Some(h) = transforms.height.get_mut(NodeIdx::ROOT.as_usize()) {
+            *h = 400.0;
+        }
+        layout.set_css_property(clip_box, keys::WIDTH_KIND, BorrowedValue::Unsigned(1));
+        layout.set_css_property(
+            clip_box,
+            keys::WIDTH_KIND.saturating_add(1),
+            BorrowedValue::Number(400.0),
+        );
+        layout.set_css_property(clip_box, keys::HEIGHT_KIND, BorrowedValue::Unsigned(1));
+        layout.set_css_property(
+            clip_box,
+            keys::HEIGHT_KIND.saturating_add(1),
+            BorrowedValue::Number(400.0),
+        );
+        layout.set_css_property(clip_box, keys::OVERFLOW_X, BorrowedValue::Unsigned(2));
+        layout.set_css_property(clip_box, keys::OVERFLOW_Y, BorrowedValue::Unsigned(2));
+        // Add a 24pt corner radius on top-left (10% of 400 = 40pt).
+        layout.set_css_property(
+            clip_box,
+            keys::RADIUS_TOP_LEFT_PERCENT,
+            BorrowedValue::Number(10.0),
+        );
+        let _ = layout.solve(
+            &mut tree,
+            &mut transforms,
+            &mut texts,
+            &mut media,
+            &mut videos,
+            &mut scripts,
+            &input,
+        );
+        if let Some(m) = transforms.world.get_mut(clip_node.as_usize()) {
+            *m = Mat2D::default();
+        }
+
+        // ROI intersecting top-left rounded corner [0..40, 0..40]: MUST reject.
+        assert!(!clip_box_covers_world_rect(
+            &transforms,
+            &layout,
+            clip_node,
+            clip_box,
+            [10.0, 10.0, 60.0, 60.0],
+            3.0,
+            3.0,
+        ));
+        // ROI strictly inside center [100..200, 100..200] away from all corners: allowed.
+        assert!(clip_box_covers_world_rect(
+            &transforms,
+            &layout,
+            clip_node,
+            clip_box,
+            [100.0, 100.0, 200.0, 200.0],
+            3.0,
+            3.0,
+        ));
+        // ROI extending outside clip right edge (x1 = 405 > 400): MUST reject.
+        assert!(!clip_box_covers_world_rect(
+            &transforms,
+            &layout,
+            clip_node,
+            clip_box,
+            [350.0, 100.0, 405.0, 200.0],
+            3.0,
+            3.0,
+        ));
+        // Rotated clip box: MUST reject.
+        let (s, c) = 0.1f32.sin_cos();
+        if let Some(m) = transforms.world.get_mut(clip_node.as_usize()) {
+            *m = Mat2D::new(c, s, -s, c, 0.0, 0.0);
+        }
+        assert!(!clip_box_covers_world_rect(
+            &transforms,
+            &layout,
+            clip_node,
+            clip_box,
+            [100.0, 100.0, 200.0, 200.0],
+            3.0,
+            3.0,
+        ));
     }
 }
