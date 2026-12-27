@@ -1791,10 +1791,20 @@ pub(crate) fn ensure_sized_ore_buffer_with_max_capacity(
 ) -> Result<(), String> {
     let byte_len = data.len() as u32;
     if slot.as_ref().is_none_or(|(_, cap)| *cap < byte_len) {
+        // Allocate exact size on first creation so steady-size dynamic streams
+        // (e.g. skinned mesh vertex buffers) hit Metal's zero-copy full-buffer
+        // overwrite fast path (`writeOffset == 0 && writeSize == buffer.size()`).
+        // Once a slot actually grows, round capacity up to power-of-2 / 256 KiB
+        // buckets so growing/fluctuating streams amortize to O(log N) allocations.
+        let is_growth = slot.is_some();
         if drop_first {
             *slot = None;
         }
-        let cap = bucketed_buffer_capacity(byte_len, max_capacity);
+        let cap = if is_growth {
+            bucketed_buffer_capacity(byte_len, max_capacity)
+        } else {
+            byte_len
+        };
         let buf = make_ore_buffer_with_capacity(ctx, usage, cap, data, false, label, err_ctx)?;
         *slot = Some((buf, cap));
     } else if let Some((buf, _)) = slot {
