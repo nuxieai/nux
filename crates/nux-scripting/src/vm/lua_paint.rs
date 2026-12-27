@@ -94,14 +94,16 @@ impl PaintCacheKey {
 
 pub(super) struct SharedRenderPaint {
     pub(super) paint: RefCell<Box<dyn RenderPaintTrait>>,
-    /// Most recent `render_frame_id` in which this backend paint was created,
-    /// updated, or passed to `renderer:drawPath`. Recycling in place is only
-    /// permitted when `Rc::strong_count == 1` and `last_used_frame_id != current_frame`.
-    last_used_frame_id: Cell<u64>,
+    /// Most recent confirmed `render_frame_id` in which this backend paint was
+    /// created, updated, or passed to `renderer:drawPath` (`None` if used while
+    /// the submission frame ID was uncertain). Recycling in place is only
+    /// permitted when `Rc::strong_count == 1` and both `last_used_frame_id` and
+    /// `current_frame` are confirmed distinct `Some(prev) != Some(curr)`.
+    last_used_frame_id: Cell<Option<u64>>,
 }
 
 impl SharedRenderPaint {
-    fn new(paint: Box<dyn RenderPaintTrait>, frame_id: u64) -> Self {
+    fn new(paint: Box<dyn RenderPaintTrait>, frame_id: Option<u64>) -> Self {
         Self {
             paint: RefCell::new(paint),
             last_used_frame_id: Cell::new(frame_id),
@@ -109,13 +111,16 @@ impl SharedRenderPaint {
     }
 
     #[inline]
-    pub(super) fn mark_used(&self, frame_id: u64) {
+    pub(super) fn mark_used(&self, frame_id: Option<u64>) {
         self.last_used_frame_id.set(frame_id);
     }
 
     #[inline]
-    fn last_used_frame_id(&self) -> u64 {
-        self.last_used_frame_id.get()
+    fn can_recycle_in_frame(&self, current_frame: Option<u64>) -> bool {
+        matches!(
+            (self.last_used_frame_id.get(), current_frame),
+            (Some(prev), Some(curr)) if prev != curr
+        )
     }
 }
 
@@ -251,7 +256,7 @@ impl PaintCache {
         &mut self,
         factory_epoch: u64,
         key: PaintCacheKey,
-        current_frame: u64,
+        current_frame: Option<u64>,
     ) -> (PaintCacheLookup, Vec<Rc<SharedRenderPaint>>) {
         let stale = self.drain_for_factory(factory_epoch);
         if let Some(&idx) = self.index.get(&key) {
@@ -272,7 +277,7 @@ impl PaintCache {
                 let (old_key, paint) = self.free_pool.swap_remove(i);
                 return (PaintCacheLookup::Recycled(old_key, paint), stale);
             }
-            if Rc::strong_count(paint) != 1 || paint.last_used_frame_id() == current_frame {
+            if Rc::strong_count(paint) != 1 || !paint.can_recycle_in_frame(current_frame) {
                 continue;
             }
             if same_non_color_free.is_none() && old_key.same_non_color(&key) {
@@ -299,7 +304,7 @@ impl PaintCache {
                 let (prev, recyclable, same_non_color) = match self.slots.get(usize::from(cur)) {
                     Some(Some(slot)) => {
                         let recyclable = Rc::strong_count(&slot.paint) == 1
-                            && slot.paint.last_used_frame_id() != current_frame;
+                            && slot.paint.can_recycle_in_frame(current_frame);
                         (slot.prev, recyclable, slot.key.same_non_color(&key))
                     }
                     _ => break,
@@ -1057,7 +1062,7 @@ fn parse_paint_field_update(
 }
 
 impl ScriptedPaint {
-    fn from_render_paint(render_paint: Box<dyn RenderPaintTrait>, frame_id: u64) -> Self {
+    fn from_render_paint(render_paint: Box<dyn RenderPaintTrait>, frame_id: Option<u64>) -> Self {
         Self {
             context: RendererBindings::default(),
             render_paint: Rc::new(SharedRenderPaint::new(render_paint, frame_id)),
@@ -1103,7 +1108,7 @@ impl ScriptedPaint {
 
     #[cfg(test)]
     fn new(factory: &mut dyn RenderFactory) -> Self {
-        Self::from_render_paint(factory.make_render_paint(), 0)
+        Self::from_render_paint(factory.make_render_paint(), None)
     }
 
     fn with_context(mut self, context: RendererBindings) -> Self {
@@ -1114,7 +1119,7 @@ impl ScriptedPaint {
     fn from_render_paint_and_snapshot(
         mut render_paint: Box<dyn RenderPaintTrait>,
         snapshot: PaintSnapshot,
-        frame_id: u64,
+        frame_id: Option<u64>,
     ) -> Self {
         render_paint.style(snapshot.style);
         render_paint.color(snapshot.color);
@@ -1152,7 +1157,7 @@ impl ScriptedPaint {
     #[cfg(test)]
     fn copy_from(factory: &mut dyn RenderFactory, source: &Self) -> Self {
         let snapshot = PaintSnapshot::from_paint(source);
-        Self::from_render_paint_and_snapshot(factory.make_render_paint(), snapshot, 0)
+        Self::from_render_paint_and_snapshot(factory.make_render_paint(), snapshot, None)
     }
 
     #[inline(never)]
@@ -1287,10 +1292,12 @@ fn push_scripted_paint(
 
 fn paint_new(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let bindings = crate::luau::facade_app_data::<RendererBindings>(ctx).unwrap_or_default();
-    let frame_id = bindings.render_frame_id();
-    let render_paint = crate::luau::with_lent_vm_result(ctx, || {
+    let (frame_id, render_paint) = crate::luau::with_lent_vm_result(ctx, || {
         bindings
-            .with_factory_borrowed(|factory| Ok(factory.make_render_paint()))
+            .with_factory_borrowed(|factory| {
+                let frame_id = bindings.resolve_render_frame_id(factory);
+                Ok((frame_id, factory.make_render_paint()))
+            })
             .map_err(|e| HostError::raw(e.to_string()))
     })?;
     let paint = ScriptedPaint::from_render_paint(render_paint, frame_id).with_context(bindings);
@@ -1337,11 +1344,11 @@ fn paint_with(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     };
     let parsed = parse_paint_definition_vm(ctx, &definition)?;
     let bindings = crate::luau::facade_app_data::<RendererBindings>(ctx).unwrap_or_default();
-    let frame_id = bindings.render_frame_id();
     let factory_epoch = bindings.factory_epoch();
     let key = parsed.cache_key();
 
     if parsed.is_cacheable() && factory_epoch != 0 {
+        let frame_id = crate::luau::with_lent_vm_result(ctx, || Ok(bindings.render_frame_id()))?;
         let (lookup, stale) = bindings
             .paint_cache()
             .try_borrow_mut()
@@ -1397,9 +1404,12 @@ fn paint_with(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
                 return Ok(1);
             }
             PaintCacheLookup::Miss => {
-                let mut render_paint = crate::luau::with_lent_vm_result(ctx, || {
+                let (frame_id, mut render_paint) = crate::luau::with_lent_vm_result(ctx, || {
                     bindings
-                        .with_factory_borrowed(|factory| Ok(factory.make_render_paint()))
+                        .with_factory_borrowed(|factory| {
+                            let frame_id = bindings.resolve_render_frame_id(factory);
+                            Ok((frame_id, factory.make_render_paint()))
+                        })
                         .map_err(|e| HostError::raw(e.to_string()))
                 })?;
                 let render_paint = crate::luau::with_lent_vm_result(ctx, move || {
@@ -1432,9 +1442,12 @@ fn paint_with(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
 
     // Uncached path: paints carrying a gradient, non-identity gradientTransform,
     // or constructed before a persistent factory is installed.
-    let render_paint = match crate::luau::with_lent_vm_result(ctx, || {
+    let (frame_id, render_paint) = match crate::luau::with_lent_vm_result(ctx, || {
         bindings
-            .with_factory_borrowed(|factory| Ok(factory.make_render_paint()))
+            .with_factory_borrowed(|factory| {
+                let frame_id = bindings.resolve_render_frame_id(factory);
+                Ok((frame_id, factory.make_render_paint()))
+            })
             .map_err(|e| HostError::raw(e.to_string()))
     }) {
         Ok(paint) => paint,
@@ -1512,11 +1525,13 @@ fn paint_copy(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
             .map_err(|_| HostError::new("Paint is in use"))?;
         PaintSnapshot::from_paint(&this)
     };
-    let frame_id = snapshot.context.render_frame_id();
-    let render_paint = crate::luau::with_lent_vm_result(ctx, || {
+    let (frame_id, render_paint) = crate::luau::with_lent_vm_result(ctx, || {
         snapshot
             .context
-            .with_factory_borrowed(|factory| Ok(factory.make_render_paint()))
+            .with_factory_borrowed(|factory| {
+                let frame_id = snapshot.context.resolve_render_frame_id(factory);
+                Ok((frame_id, factory.make_render_paint()))
+            })
             .map_err(|e| HostError::raw(e.to_string()))
     })?;
     let mut copy = crate::luau::with_lent_vm_result(ctx, || {
@@ -1616,7 +1631,6 @@ fn detach_shared_paint_and_apply(
         }
         ParsedPaintField::Gradient(g) => snapshot.gradient = g.clone(),
     }
-    let frame_id = snapshot.context.render_frame_id();
     let target_key = PaintCacheKey::from_fields(
         snapshot.style,
         snapshot.color,
@@ -1626,10 +1640,13 @@ fn detach_shared_paint_and_apply(
         snapshot.feather,
         snapshot.blend_mode,
     );
-    let fresh = match crate::luau::with_lent_vm_result(ctx, || {
+    let (frame_id, fresh) = match crate::luau::with_lent_vm_result(ctx, || {
         snapshot
             .context
-            .with_factory_borrowed(|factory| Ok(factory.make_render_paint()))
+            .with_factory_borrowed(|factory| {
+                let frame_id = snapshot.context.resolve_render_frame_id(factory);
+                Ok((frame_id, factory.make_render_paint()))
+            })
             .map_err(|e| HostError::raw(e.to_string()))
     }) {
         Ok(paint) => paint,

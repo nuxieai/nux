@@ -2481,8 +2481,9 @@ impl ScriptVm {
         self.renderer_bindings.advance_render_frame()
     }
 
-    /// Current render-frame counter observed by `Path` rebuilds and `Paint` reuse.
-    pub fn render_frame_id(&self) -> u64 {
+    /// Current render-frame counter observed by `Path` rebuilds and `Paint` reuse
+    /// (`None` when the installed factory's submission frame ID is unavailable).
+    pub fn render_frame_id(&self) -> Option<u64> {
         self.renderer_bindings.render_frame_id()
     }
 

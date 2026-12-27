@@ -849,11 +849,23 @@ fn install_render_factory_is_borrow_safe_and_unavailable_frame_id_does_not_rewin
                 return {
                     draw = function(self, renderer)
                         step += 1
-                        p:reset()
-                        p:moveTo(Vector(step, 0))
-                        p:lineTo(Vector(step + 10, 0))
-                        p:close()
-                        renderer:drawPath(p, paint)
+                        if step == 1 then
+                            p:reset()
+                            p:moveTo(Vector(1, 0))
+                            p:lineTo(Vector(11, 0))
+                            p:close()
+                            renderer:drawPath(p, paint)
+                        elseif step == 2 then
+                            -- Clean draw while frame ID is unavailable (e.g. advanced from 5 -> 6 while borrowed)
+                            renderer:drawPath(p, paint)
+                        else
+                            -- Dirty reset + draw: must NOT rewind when recovering from uncertain clean draw
+                            p:reset()
+                            p:moveTo(Vector(step, 0))
+                            p:lineTo(Vector(step + 10, 0))
+                            p:close()
+                            renderer:drawPath(p, paint)
+                        end
                     end,
                 }
             end
@@ -873,23 +885,158 @@ fn install_render_factory_is_borrow_safe_and_unavailable_frame_id_does_not_rewin
     assert_eq!(empty_paths.get(), 1);
     assert_eq!(rewinds.get(), 0);
 
-    // Draw 2 while factory frame ID is temporarily unavailable (`None`):
-    // MUST stay conservatively on frame 5 (allocate fresh path, zero rewinds)
-    // instead of switching clocks to manual counter 0 and rewinding!
+    // Draw 2 (clean draw!) while factory frame ID is temporarily unavailable (`None`):
+    // e.g. submission actually advanced 5 -> 6 while the frame ID was unavailable.
+    // Records uncertain (`None`) on the path instead of stale frame 5!
     frame_id.set(None);
+    instance
+        .call_draw(&mut factory, &mut renderer, &mut host)
+        .unwrap();
+    assert_eq!(empty_paths.get(), 1);
+    assert_eq!(rewinds.get(), 0);
+
+    // Draw 3 after frame ID recovers at frame 6:
+    // Because Draw 2 drew the clean path during an uncertain observation (`None`),
+    // resetting in frame 6 MUST allocate a fresh path instead of rewinding the
+    // path drawn in Draw 2!
+    frame_id.set(Some(6));
     instance
         .call_draw(&mut factory, &mut renderer, &mut host)
         .unwrap();
     assert_eq!(empty_paths.get(), 2);
     assert_eq!(rewinds.get(), 0);
 
-    // Draw 3 after submission advances to frame 6: safely rewinds!
-    frame_id.set(Some(6));
+    // Draw 4 once submission cleanly advances 6 -> 7: confirmed cross-frame rewind!
+    frame_id.set(Some(7));
     instance
         .call_draw(&mut factory, &mut renderer, &mut host)
         .unwrap();
     assert_eq!(empty_paths.get(), 2);
     assert_eq!(rewinds.get(), 1);
+}
+
+#[test]
+fn deferred_session_borrowed_factory_keeps_paint_constructors_inside_script_error_boundary() {
+    use nux_renderer::deferred::cmd::deferred_session::{DeferredSession, ReplayCaps};
+
+    let session = DeferredSession::with_caps(ReplayCaps::default());
+    let mut factory = PersistentFactory::new(session.clone());
+    let vm = ScriptVm::new();
+    vm.install_render_factory(&mut factory).unwrap();
+    vm.install_rive_globals().unwrap();
+    vm.eval::<()>("existing = Paint.with({ color = 0xff112233 })")
+        .unwrap();
+
+    // Mutably borrow DeferredSession's internal factory RefCell so
+    // `DeferredSession::render_frame_id()` and `make_render_paint()` see a
+    // borrow conflict — `pcall` must catch cleanly and never corrupt Lua results.
+    {
+        let _held = session.factory.borrow_mut();
+        let (ok_new, ty_new, ok_with_hit, ok_with_miss, ok_copy): (
+            bool,
+            String,
+            bool,
+            bool,
+            bool,
+        ) = vm
+            .eval(
+                r#"
+                local ok1, r1 = pcall(Paint.new)
+                local ok2 = pcall(Paint.with, { color = 0xff112233 })
+                local ok3 = pcall(Paint.with, { color = 0xff445566 })
+                local ok4 = pcall(function() return existing:copy() end)
+                return ok1, type(r1), ok2, ok3, ok4
+                "#,
+            )
+            .unwrap();
+        assert!(!ok_new, "Paint.new must fail cleanly under factory RefCell borrow");
+        assert_eq!(ty_new, "string");
+        assert!(ok_with_hit, "cached Paint.with hit stays safe when frame ID is uncertain");
+        assert!(!ok_with_miss, "uncached Paint.with miss must fail cleanly under factory borrow");
+        assert!(!ok_copy, "paint:copy must fail cleanly under factory borrow");
+    }
+
+    // VM remains healthy after borrow clears.
+    let color: u32 = vm
+        .eval("local p = Paint.with({ color = 0xff778899 }); return p.color")
+        .unwrap();
+    assert_eq!(color, 0xff77_8899);
+}
+
+#[test]
+fn failed_factory_switch_rebuild_preserves_path_geometry_on_retry() {
+    use nux_scripting::ScriptingVm as _;
+
+    let mut factory_a = PersistentFactory::new(RecordingFactory::new());
+    let mut factory_b = PersistentFactory::new(RecordingFactory::new());
+    let vm = ScriptVm::new();
+    vm.install_render_factory(&mut factory_a).unwrap();
+    vm.install_rive_globals().unwrap();
+
+    let chunk = vm
+        .load(
+            "failed-factory-switch-retry",
+            r#"
+            local p = Path.new()
+            p:moveTo(Vector(0, 0))
+            p:lineTo(Vector(10, 0))
+            p:lineTo(Vector(10, 10))
+            p:close()
+            last_clip_ok = nil
+            return function(_)
+                return {
+                    draw = function(self, renderer)
+                        last_clip_ok = pcall(function()
+                            renderer:clipPath(p)
+                        end)
+                    end,
+                }
+            end
+            "#,
+        )
+        .unwrap();
+    let generator: nux_scripting::luau::Function = chunk.call(()).unwrap();
+    let table: nux_scripting::luau::Table = generator.call(nux_scripting::luau::Value::Nil).unwrap();
+    let mut instance = vm.script_instance_from_table(table);
+    let mut host = NoopScriptHost;
+
+    // Draw 1 on Factory A: builds clean path with triangle geometry.
+    let mut renderer_a = factory_a.borrow().make_renderer();
+    instance
+        .call_draw(&mut factory_a, &mut renderer_a, &mut host)
+        .unwrap();
+    assert!(vm.eval::<bool>("return last_clip_ok").unwrap());
+
+    // Switch to Factory B, then simulate a temporary borrow conflict on Factory B
+    // so `make_empty_render_path()` unwinds during the clean path's factory-switch rebuild.
+    vm.route_to_import_factory(&mut factory_b);
+    let mut renderer_b = factory_b.borrow().make_renderer();
+    {
+        let _held = factory_b.borrow_mut();
+        let mut factory_b_clone = factory_b.clone();
+        instance
+            .call_draw(&mut factory_b_clone, &mut renderer_b, &mut host)
+            .unwrap();
+        assert!(
+            !vm.eval::<bool>("return last_clip_ok").unwrap(),
+            "expected borrow conflict error during factory switch"
+        );
+    }
+
+    // Retry on Factory B after borrow clears: MUST restore full triangle geometry + clockwise fill rule!
+    instance
+        .call_draw(&mut factory_b, &mut renderer_b, &mut host)
+        .unwrap();
+    assert!(vm.eval::<bool>("return last_clip_ok").unwrap());
+    let b_stream = factory_b.borrow().stream();
+    assert!(
+        b_stream.contains("points=[(0,0),(10,0),(10,10)]"),
+        "retry after failed factory-switch rebuild lost path geometry:\n{b_stream}"
+    );
+    assert!(
+        b_stream.contains(&format!("fillRule={}", nux_render_api::FillRule::Clockwise as u32)),
+        "retry after failed factory-switch rebuild lost clockwise fill rule:\n{b_stream}"
+    );
 }
 mod support;
 use support::ScriptVmSourceTestExt as _;

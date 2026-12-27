@@ -143,7 +143,7 @@ pub(super) struct ScriptedPath {
     dirty: bool,
     non_finite_cache: Cell<NonFinitePointCache>,
     render_path: Option<Box<dyn RenderPath>>,
-    render_frame_id: u64,
+    render_frame_id: Option<u64>,
     factory_epoch: u64,
     charge: HostMemoryCharge,
 }
@@ -155,7 +155,7 @@ impl ScriptedPath {
             dirty: true,
             non_finite_cache: Cell::new(NonFinitePointCache::AllFinite),
             render_path: None,
-            render_frame_id: 0,
+            render_frame_id: None,
             factory_epoch: 0,
             charge: HostMemoryCharge::default(),
         }
@@ -169,7 +169,7 @@ impl ScriptedPath {
             dirty: true,
             non_finite_cache: Cell::new(NonFinitePointCache::Unknown),
             render_path: None,
-            render_frame_id: 0,
+            render_frame_id: None,
             factory_epoch: 0,
             charge: HostMemoryCharge::default(),
         }
@@ -277,47 +277,53 @@ impl ScriptedPath {
     pub(super) fn render_path(
         &mut self,
         factory: &mut dyn RenderFactory,
-        render_frame_id: u64,
+        render_frame_id: Option<u64>,
         factory_epoch: u64,
     ) -> &dyn RenderPath {
         let factory_changed = self.render_path.is_some()
             && (factory_epoch == 0 || self.factory_epoch != factory_epoch);
-        if self.dirty || factory_changed {
-            self.dirty = false;
+        if self.dirty || factory_changed || self.render_path.is_none() {
+            // Keep `self.dirty = true` until the replacement backend path is
+            // fully built so an unwind inside `factory.make_empty_render_path()`
+            // cannot strand the path clean with `render_path == None`.
+            self.dirty = true;
             // Pinned lua_path.cpp replaces a path rebuilt in the same frame:
             // the renderer may retain the first backend path until submission.
-            // Switching factories also invalidates any backend path allocated
-            // in a prior factory domain.
-            let same_frame_rebuild =
-                self.render_path.is_some() && self.render_frame_id == render_frame_id;
+            // Switching factories or observing an uncertain frame ID (`None`)
+            // also forces a fresh allocation so in-flight paths are never rewound.
+            let can_reuse = !factory_changed
+                && matches!(
+                    (self.render_frame_id, render_frame_id),
+                    (Some(prev), Some(curr)) if prev != curr
+                );
+            let mut path = if can_reuse
+                && let Some(mut path) = self.render_path.take()
+            {
+                path.rewind();
+                path
+            } else {
+                let mut path = factory.make_empty_render_path();
+                path.fill_rule(FillRule::Clockwise);
+                path
+            };
+            path.add_untrusted_raw_path(&to_render_raw_path(&self.raw_path));
+            self.render_path = Some(path);
             self.render_frame_id = render_frame_id;
             self.factory_epoch = factory_epoch;
-            let path = match self.render_path.take() {
-                Some(mut path) if !same_frame_rebuild && !factory_changed => {
-                    path.rewind();
-                    path
-                }
-                _ => {
-                    let mut path = factory.make_empty_render_path();
-                    path.fill_rule(FillRule::Clockwise);
-                    path
-                }
-            };
-            self.render_path
-                .insert(path)
-                .add_untrusted_raw_path(&to_render_raw_path(&self.raw_path));
+            self.dirty = false;
         } else {
             // Record the latest frame that drew/clipped this cached backend
-            // path so a mutation later in the *same* frame allocates a fresh
-            // RenderPath instead of rewinding an in-flight draw.
+            // path (including `None` when uncertain) so a mutation later in
+            // the same frame — or after uncertain availability recovers —
+            // allocates a fresh RenderPath instead of rewinding an in-flight draw.
             self.render_frame_id = render_frame_id;
         }
         match &mut self.render_path {
             Some(path) => &**path,
-            // First use while clean: a path is dirty from construction, so
-            // this is reached only if a host cleared `dirty` itself.
+            // Unreachable because the rebuild branch above handles `render_path.is_none()`.
             render_path => {
                 self.factory_epoch = factory_epoch;
+                self.render_frame_id = render_frame_id;
                 &**render_path.insert(factory.make_empty_render_path())
             }
         }
