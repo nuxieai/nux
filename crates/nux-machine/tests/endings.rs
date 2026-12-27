@@ -747,6 +747,7 @@ fn a_forwarded_start_is_open_owes_its_do_and_is_counted() {
                 args: vec![],
                 from: Moment(40),
             }),
+            tasks: vec![],
         }
     );
     assert!(record.presented().is_empty() && record.sends().is_empty());

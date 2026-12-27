@@ -80,6 +80,8 @@ pub(super) fn write_task(w: &mut W, row: &TaskRow) -> Result<(), BytesError> {
         phone,
         starts,
         waits,
+        within,
+        else_,
     } = row;
     write_id(w, *name);
     write_code(w, *when);
@@ -110,6 +112,12 @@ pub(super) fn write_task(w: &mut W, row: &TaskRow) -> Result<(), BytesError> {
     if let Some(waits) = w.mark(*waits) {
         write_code(w, waits);
     }
+    if let Some(within) = w.mark(*within) {
+        w.i64(within);
+    }
+    if let Some(else_) = w.mark(*else_) {
+        write_id(w, else_);
+    }
     Ok(())
 }
 
@@ -128,6 +136,8 @@ pub(super) fn read_task(r: &mut R<'_>) -> ReadResult<TaskRow> {
     let phone = r.flag()?;
     let starts = r.optional(read_id)?;
     let waits = r.optional(read_code)?;
+    let within = r.optional(R::i64)?;
+    let else_ = r.optional(read_id)?;
     Ok(TaskRow {
         name,
         when,
@@ -137,5 +147,7 @@ pub(super) fn read_task(r: &mut R<'_>) -> ReadResult<TaskRow> {
         phone,
         starts,
         waits,
+        within,
+        else_,
     })
 }

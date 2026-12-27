@@ -504,7 +504,7 @@ impl<'p> Emit<'p> {
             }
             Read::Here => {
                 self.known_here(cx)?;
-                code.i(Instr::Here);
+                code.i(Instr::AppOpen);
             }
             // The answer inside its `some`, `none` before any
             // ([`Emit::answer_held`]): a mutation holds a shape, so this is
@@ -1017,7 +1017,7 @@ impl<'p> Emit<'p> {
             Ty::Boolean => {
                 let fact = match &of.kind {
                     ExprKind::Read(read) => match read {
-                        Read::Here => FactRef::Here,
+                        Read::Here => FactRef::AppOpen,
                         Read::Resource(resource) => match self.host(&Asked::Resource(resource.0), &Ty::Boolean)? {
                             Host::Fact(fact) => FactRef::Host(fact),
                             Host::Resource(_) => return Err(self.fault("`since` of a resource the client sets")),

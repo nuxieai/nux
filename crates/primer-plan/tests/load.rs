@@ -788,7 +788,7 @@ fn a_waiting_condition_loads_as_a_when_would() {
             e.derive(inside);
         }),
         with_waits(|e, _, _, _, _, _| {
-            e.since_fact(FactRef::Here).unwrap().duration(300_000).less();
+            e.since_fact(FactRef::AppOpen).unwrap().duration(300_000).less();
         }),
         with_waits(|e, _, _, seen, _, _| {
             e.resource(seen).unwrap().since().duration(7_200_000).less();
@@ -3827,5 +3827,81 @@ mod rules {
             e.text("ok");
         });
         expect(&malformed(b_bind.finish()), Table::Bindings, 0, "value", Some(1), Problem::RequestNotAllowed);
+    }
+
+    #[test]
+    fn task_within_and_else_validation_rules() {
+        use super::{Presentation, TaskSchedule};
+        // Valid timed task with within + else loads and dumps within= / else=.
+        let mut b = Builder::new("app", "task_within_ok", 1);
+        let comp = b.component("Offer");
+        let offer = b.route("offer", comp, Presentation::Push);
+        let show = b.action("show_offer", &[], &[], |e| {
+            e.go(offer, false);
+        });
+        let fallback = b.action("give_up", &[], &[], |e| {
+            e.exit();
+        });
+        let task = b.task("evening_offer", |e| { e.boolean(true); }, TaskSchedule::After(1_000), show);
+        b.task_within(task, 5_000).task_else(task, fallback);
+        let plan = Plan::load(b.finish(), &Provides::nothing()).expect("valid task within/else loads");
+        let dump = plan.tables().dump();
+        assert!(dump.contains("within=5000"), "{dump}");
+        assert!(dump.contains("else=a1"), "{dump}");
+
+        // within <= 0 refused with OutOfRange.
+        let mut b_zero = Builder::new("app", "task_within_zero", 1);
+        let c = b_zero.component("Offer");
+        let r = b_zero.route("offer", c, Presentation::Push);
+        let show = b_zero.action("show", &[], &[], |e| { e.go(r, false); });
+        let t = b_zero.task("t", |e| { e.boolean(true); }, TaskSchedule::After(1_000), show);
+        b_zero.task_within(t, 0);
+        expect(&malformed(b_zero.finish()), Table::Tasks, 0, "within", None, Problem::OutOfRange);
+
+        // within on Schedule::Change refused with WrongKind.
+        let mut b_chg = Builder::new("app", "task_within_chg", 1);
+        let c = b_chg.component("Offer");
+        let r = b_chg.route("offer", c, Presentation::Push);
+        let show = b_chg.action("show", &[], &[], |e| { e.go(r, false); });
+        let t = b_chg.task("t", |e| { e.boolean(true); }, TaskSchedule::Change, show);
+        b_chg.task_within(t, 1_000);
+        expect(&malformed(b_chg.finish()), Table::Tasks, 0, "within", None, Problem::WrongKind);
+
+        // within on a phone-only task refused with WrongKind.
+        let mut b_phone = Builder::new("app", "task_within_phone", 1);
+        let c = b_phone.component("Offer");
+        let r = b_phone.route("offer", c, Presentation::Push);
+        let show = b_phone.action("show", &[], &[], |e| { e.go(r, false); });
+        let t = b_phone.task("t", |e| { e.boolean(true); }, TaskSchedule::After(1_000), show);
+        b_phone.task_phone(t).task_within(t, 1_000);
+        expect(&malformed(b_phone.finish()), Table::Tasks, 0, "within", None, Problem::WrongKind);
+
+        // within on an action that does not need a client refused with WrongKind.
+        let mut b_srv = Builder::new("app", "task_within_srv", 1);
+        let noop = b_srv.action("noop", &[], &[], |_| {});
+        let t = b_srv.task("t", |e| { e.boolean(true); }, TaskSchedule::After(1_000), noop);
+        b_srv.task_within(t, 1_000);
+        expect(&malformed(b_srv.finish()), Table::Tasks, 0, "within", None, Problem::WrongKind);
+
+        // else without within refused with NoDeadline.
+        let mut b_no_within = Builder::new("app", "task_else_no_within", 1);
+        let c = b_no_within.component("Offer");
+        let r = b_no_within.route("offer", c, Presentation::Push);
+        let show = b_no_within.action("show", &[], &[], |e| { e.go(r, false); });
+        let fallback = b_no_within.action("fallback", &[], &[], |_| {});
+        let t = b_no_within.task("t", |e| { e.boolean(true); }, TaskSchedule::After(1_000), show);
+        b_no_within.task_else(t, fallback);
+        expect(&malformed(b_no_within.finish()), Table::Tasks, 0, "else", None, Problem::NoDeadline);
+
+        // else taking parameters refused with WrongCount.
+        let mut b_params = Builder::new("app", "task_else_params", 1);
+        let num = b_params.number();
+        let c = b_params.component("Offer");
+        let r = b_params.route("offer", c, Presentation::Push);
+        let show = b_params.action("show", &[], &[], |e| { e.go(r, false); });
+        let bad_else = b_params.action("bad_else", &[("x", num)], &[], |_| {});
+        let t = b_params.task("t", |e| { e.boolean(true); }, TaskSchedule::After(1_000), show);
+        b_params.task_within(t, 1_000).task_else(t, bad_else);
+        expect(&malformed(b_params.finish()), Table::Tasks, 0, "else", None, Problem::WrongCount);
     }
 }

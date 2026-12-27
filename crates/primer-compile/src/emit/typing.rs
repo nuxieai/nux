@@ -203,7 +203,7 @@ pub(super) fn apply(program: &Checked, instr: &Instr, hint: Option<&Ty>, stack: 
         | Instr::ReadPending(_)
         | Instr::ReadFailed(_)
         | Instr::ReadCurrent(_)
-        | Instr::Here => Some(Ty::Boolean),
+        | Instr::AppOpen => Some(Ty::Boolean),
         Instr::Text(_) => Some(Ty::Text),
         // What the environment is: whether the scheme is dark and whether
         // the host places the platform's controls, booleans; any other of

@@ -779,6 +779,8 @@ impl Builder {
             phone: false,
             starts: None,
             waits: None,
+            within: None,
+            else_: None,
         });
         TaskId(number_of(self.t.tasks.len().saturating_sub(1)))
     }
@@ -823,6 +825,24 @@ impl Builder {
         });
         if let Some(row) = self.t.tasks.get_mut(task.index()) {
             row.waits = Some(code);
+        }
+        self
+    }
+
+    /// The owed delivery window (`within <dur>`) for a timed task whose action
+    /// needs a client.
+    pub fn task_within(&mut self, task: TaskId, ms: i64) -> &mut Builder {
+        if let Some(row) = self.t.tasks.get_mut(task.index()) {
+            row.within = Some(ms);
+        }
+        self
+    }
+
+    /// The fallback action (`else <action>`) run when a timed task's `within`
+    /// deadline expires while away.
+    pub fn task_else(&mut self, task: TaskId, action: ActionId) -> &mut Builder {
+        if let Some(row) = self.t.tasks.get_mut(task.index()) {
+            row.else_ = Some(action);
         }
         self
     }
@@ -3107,8 +3127,12 @@ impl Emitter<'_> {
         self.raw(Instr::Now)
     }
 
+    pub fn app_open(&mut self) -> &mut Self {
+        self.raw(Instr::AppOpen)
+    }
+
     pub fn here_fact(&mut self) -> &mut Self {
-        self.raw(Instr::Here)
+        self.app_open()
     }
 
     pub fn clear_fact(&mut self) -> &mut Self {

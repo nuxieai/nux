@@ -326,7 +326,7 @@ pub(crate) type Writer = primer_plan::bytes::Writer<WireError>;
 
 /// The format version every encoded thing carries in its header. It moves
 /// whenever the bytes of any kind change.
-pub const WIRE_VERSION: u16 = 6;
+pub const WIRE_VERSION: u16 = 7;
 
 /// The first four bytes of everything encoded.
 pub const MAGIC: [u8; 4] = *b"PRMW";

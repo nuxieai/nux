@@ -143,13 +143,15 @@ pub struct Cause {
     pub index: u32,
 }
 
-/// What a record owes a client (section 4, run or owe): the entry's `do`,
-/// owed only by the `start`, so there is at most one. The action it runs
-/// and its `else` are the ones the entry's row names (`rows`), so they are
-/// not kept twice. What else holds of it, `owed_holds` checks.
+/// What a record owes a client (section 4, run or owe): the entry's `do`
+/// (at most one, owed by `start`) and any timed tasks with `within` that came
+/// due while away (at most one per task). The action each runs and its `else`
+/// are read from the plan's entry/task rows (`rows`), so they are not kept
+/// twice. What else holds of them, `owed_holds` checks.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Owed {
     pub entry: Option<OwedEntry>,
+    pub tasks: Vec<OwedTask>,
 }
 
 /// The entry's `do`, owed since the `start`: its arguments and the moment
@@ -157,6 +159,15 @@ pub struct Owed {
 #[derive(Clone, Debug, PartialEq)]
 pub struct OwedEntry {
     pub args: Vec<Value>,
+    pub from: Moment,
+}
+
+/// A timed task's action, owed since `from` (when the task came due while
+/// away), whose deadline is counted from `from + task.within`
+/// (`owed_task_deadline`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwedTask {
+    pub task: TaskId,
     pub from: Moment,
 }
 
@@ -176,25 +187,37 @@ pub(crate) fn owed_deadline(t: &Tables, entry: Option<EntryId>, from: Moment, op
     span.map(|ms| from.after(ms))
 }
 
-/// Where in what is owed: the entry's `do`, its one item.
+/// The deadline of a timed task's action owed since `from`: `from + task.within`.
+/// `None` when the task has no `within`, is missing from the plan, or while a
+/// Client Experience is open (`open`).
+pub(crate) fn owed_task_deadline(t: &Tables, task: TaskId, from: Moment, open: bool) -> Option<Moment> {
+    if open {
+        return None;
+    }
+    let span = t.tasks.get(task.index())?.within;
+    span.map(|ms| from.after(ms))
+}
+
+/// Where in what is owed: the entry's `do`, or one owed task by its `TaskId`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OwedAt {
     Entry,
+    Task(TaskId),
 }
 
 impl Owed {
     pub fn is_empty(&self) -> bool {
-        self.entry.is_none()
+        self.entry.is_none() && self.tasks.is_empty()
     }
 
-    /// How many items: one, or none.
+    /// How many owed items are held (entry + tasks).
     pub fn len(&self) -> usize {
-        usize::from(self.entry.is_some())
+        usize::from(self.entry.is_some()).saturating_add(self.tasks.len())
     }
 
-    /// Every item's deadline, in step 9's order (`owed_deadline`); `None`
-    /// for one a record that loads does not have, and for every item while
-    /// the record is `open`.
+    /// Every item's deadline, in step 9's order (`owed_deadline` /
+    /// `owed_task_deadline`); `None` for one a record that loads does not have,
+    /// and for every item while the record is `open`.
     pub fn deadlines<'a>(
         &'a self,
         t: &'a Tables,
@@ -204,16 +227,34 @@ impl Owed {
         self.items().map(move |at| self.deadline(t, entry, at, open))
     }
 
-    /// Every item, in step 9's order.
+    /// Every item, in step 9's order: the entry's `do` first, then owed tasks.
     pub(crate) fn items(&self) -> impl Iterator<Item = OwedAt> + '_ {
-        self.entry.iter().map(|_| OwedAt::Entry)
+        self.entry
+            .iter()
+            .map(|_| OwedAt::Entry)
+            .chain(self.tasks.iter().map(|item| OwedAt::Task(item.task)))
     }
 
-    /// The deadline of the item at `at` (`owed_deadline`), none while the
-    /// record is `open`.
+    /// Looks up the owed task item for `task`, if present.
+    pub(crate) fn task(&self, task: TaskId) -> Option<&OwedTask> {
+        self.tasks.iter().find(|item| item.task == task)
+    }
+
+    /// Inserts or updates the owed task for `item.task`, maintaining at most
+    /// one entry per `TaskId`.
+    pub(crate) fn upsert_task(&mut self, item: OwedTask) {
+        if let Some(existing) = self.tasks.iter_mut().find(|held| held.task == item.task) {
+            *existing = item;
+        } else {
+            self.tasks.push(item);
+        }
+    }
+
+    /// The deadline of the item at `at`, none while the record is `open`.
     pub(crate) fn deadline(&self, t: &Tables, entry: Option<EntryId>, at: OwedAt, open: bool) -> Option<Moment> {
         match at {
             OwedAt::Entry => owed_deadline(t, entry, self.entry.as_ref()?.from, open),
+            OwedAt::Task(task) => owed_task_deadline(t, task, self.task(task)?.from, open),
         }
     }
 
@@ -221,11 +262,13 @@ impl Owed {
     pub(crate) fn remove(&mut self, at: OwedAt) {
         match at {
             OwedAt::Entry => self.entry = None,
+            OwedAt::Task(task) => self.tasks.retain(|item| item.task != task),
         }
     }
 
     pub(crate) fn clear(&mut self) {
         self.entry = None;
+        self.tasks.clear();
     }
 }
 
@@ -239,6 +282,19 @@ impl OwedEntry {
     /// record is open.
     pub fn deadline(&self, t: &Tables, entry: Option<EntryId>) -> Option<Moment> {
         owed_deadline(t, entry, self.from, false)
+    }
+}
+
+impl OwedTask {
+    /// The task's action and its `else`, from the plan's task row.
+    pub fn rows(&self, t: &Tables) -> Option<(ActionId, Option<ActionId>)> {
+        t.tasks.get(self.task.index()).map(|row| (row.action, row.else_))
+    }
+
+    /// Its deadline as counted (`owed_task_deadline`), whether or not the
+    /// record is open.
+    pub fn deadline(&self, t: &Tables) -> Option<Moment> {
+        owed_task_deadline(t, self.task, self.from, false)
     }
 }
 
@@ -1689,6 +1745,28 @@ fn owed_holds(t: &Tables, saved: &Saved, budget: &mut Budget) -> bool {
             return false;
         }
     }
+    if owed.tasks.len() > t.tasks.len() {
+        return false;
+    }
+    let mut seen_tasks = vec![false; t.tasks.len()];
+    for item in &owed.tasks {
+        if !budget.take_steps(1) {
+            return false;
+        }
+        let Some(row) = t.tasks.get(item.task.index()) else {
+            return false;
+        };
+        let Some(seen) = seen_tasks.get_mut(item.task.index()) else {
+            return false;
+        };
+        if *seen {
+            return false;
+        }
+        *seen = true;
+        if row.within.is_none() || !later(item.deadline(t)) || item.from > now || !needs_client(row.action) {
+            return false;
+        }
+    }
     true
 }
 
@@ -1965,9 +2043,9 @@ pub(crate) fn schedule(
     let own = tasks::Own { entry: Some(entry) };
     let anywhere = |action: ActionId| !t.actions.get(action.index()).is_some_and(primer_plan::ActionRow::needs_client);
     let (tasks_quiet, task_horizon) =
-        match tasks::pass(t, &reads, env.now, &tasks_fired, &anywhere, tasks::Phone::Either, own, &[], &mut tasks_after, budget)? {
+        match tasks::pass(t, &reads, env.now, &tasks_fired, &anywhere, true, tasks::Phone::Either, own, &[], &mut tasks_after, budget)? {
             tasks::Pass::Quiet { again, horizon } => (again.is_empty() && tasks_after == tasks, horizon),
-            tasks::Pass::Fires(..) => (false, None),
+            tasks::Pass::Fires(..) | tasks::Pass::Owe(..) => (false, None),
         };
     let later = |m: Option<Moment>| m.filter(|m| *m > env.now);
     let mut wake = earliest(later(state.horizon), later(exit_horizon));

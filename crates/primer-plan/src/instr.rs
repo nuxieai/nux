@@ -216,8 +216,8 @@ pub enum Instr {
     // What is known, and time. None may be read by a starting value.
     /// Push the event's `now`: a moment that grows with time.
     Now,
-    /// Push the core fact `here`.
-    Here,
+    /// Push the core fact `app.open`.
+    AppOpen,
     /// Push the core fact `clear`.
     Clear,
     /// Push a resource's value as an optional: what it holds when ready,
@@ -497,7 +497,7 @@ impl Instr {
             | Instr::Prop(_)
             | Instr::Local(_)
             | Instr::Now
-            | Instr::Here
+            | Instr::AppOpen
             | Instr::Clear
             | Instr::Resource(_)
             | Instr::ResourceState { .. }
@@ -571,7 +571,7 @@ impl Instr {
         matches!(
             self,
             Instr::Now
-                | Instr::Here
+                | Instr::AppOpen
                 | Instr::Clear
                 | Instr::Resource(_)
                 | Instr::ResourceState { .. }

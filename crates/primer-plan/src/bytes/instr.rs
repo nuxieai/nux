@@ -82,7 +82,7 @@ mod tag {
     pub(super) const CALL_PROP: u8 = 65;
     pub(super) const FIRE: u8 = 66;
     pub(super) const NOW: u8 = 67;
-    pub(super) const HERE: u8 = 68;
+    pub(super) const APP_OPEN: u8 = 68;
     pub(super) const CLEAR: u8 = 69;
     pub(super) const RESOURCE: u8 = 70;
     pub(super) const RESOURCE_STATE: u8 = 71;
@@ -325,7 +325,7 @@ pub(super) fn write_instr(w: &mut W, instr: &Instr) {
             w.flag(has_intensity);
         }
         Instr::Now => w.u8(tag::NOW),
-        Instr::Here => w.u8(tag::HERE),
+        Instr::AppOpen => w.u8(tag::APP_OPEN),
         Instr::Clear => w.u8(tag::CLEAR),
         Instr::Resource(resource) => {
             w.u8(tag::RESOURCE);
@@ -453,7 +453,7 @@ pub(super) fn read_instr(r: &mut R<'_>) -> ReadResult<Instr> {
             has_intensity: r.flag()?,
         },
         tag::NOW => Instr::Now,
-        tag::HERE => Instr::Here,
+        tag::APP_OPEN => Instr::AppOpen,
         tag::CLEAR => Instr::Clear,
         tag::RESOURCE => Instr::Resource(read_id(r)?),
         tag::RESOURCE_STATE => {
@@ -610,7 +610,7 @@ fn style_number(style: TextStyle) -> u8 {
 fn write_fact_ref(w: &mut W, fact: FactRef) {
     // A new case? Give it a number in codes.rs, write it here and read it below, then see README.md in this folder.
     match fact {
-        FactRef::Here => w.u8(codes::fact_ref::HERE),
+        FactRef::AppOpen => w.u8(codes::fact_ref::APP_OPEN),
         FactRef::Clear => w.u8(codes::fact_ref::CLEAR),
         FactRef::Host(fact) => {
             w.u8(codes::fact_ref::HOST);
@@ -625,7 +625,7 @@ fn write_fact_ref(w: &mut W, fact: FactRef) {
 
 fn read_fact_ref(r: &mut R<'_>) -> ReadResult<FactRef> {
     Ok(match r.u8()? {
-        codes::fact_ref::HERE => FactRef::Here,
+        codes::fact_ref::APP_OPEN => FactRef::AppOpen,
         codes::fact_ref::CLEAR => FactRef::Clear,
         codes::fact_ref::HOST => FactRef::Host(read_id(r)?),
         codes::fact_ref::DERIVE => FactRef::Derive(read_id(r)?),

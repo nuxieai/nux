@@ -80,6 +80,26 @@ pub(crate) fn check_known_rows(t: &Tables, meter: &mut Meter) -> LoadResult<()> 
         if t.params(task.action).is_none_or(|params| !params.is_empty()) {
             return meter.fail(Table::Tasks, row, "action", Problem::WrongCount);
         }
+        if let Some(ms) = task.within {
+            if ms <= 0 {
+                return meter.fail(Table::Tasks, row, "within", Problem::OutOfRange);
+            }
+            if matches!(task.schedule, Schedule::Change)
+                || task.phone
+                || !t.actions.get(task.action.index()).is_some_and(crate::ActionRow::needs_client)
+            {
+                return meter.fail(Table::Tasks, row, "within", Problem::WrongKind);
+            }
+        }
+        if let Some(else_) = task.else_ {
+            if task.within.is_none() {
+                return meter.fail(Table::Tasks, row, "else", Problem::NoDeadline);
+            }
+            meter.need(else_.index() < t.actions.len(), Table::Tasks, row, "else")?;
+            if t.params(else_).is_none_or(|params| !params.is_empty()) {
+                return meter.fail(Table::Tasks, row, "else", Problem::WrongCount);
+            }
+        }
     }
     Ok(())
 }

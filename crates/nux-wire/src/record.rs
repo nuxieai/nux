@@ -7,7 +7,7 @@
 //! moves).
 
 use nux_machine::{
-    Ending, Failure, HeldExposure, Instance, MutationRecord, Out, Owed, OwedEntry, Presented, ReadRecord, RecordId, Saved,
+    Ending, Failure, HeldExposure, Instance, MutationRecord, Out, Owed, OwedEntry, OwedTask, Presented, ReadRecord, RecordId, Saved,
     TaskRecord, TaskState, WebRollbackSlot, WebSurfaceWait,
 };
 use primer_plan::bytes::value::{self, MOST_ITEMS};
@@ -15,7 +15,7 @@ use primer_plan::limits::{
     MAX_EVENT_SIZE, MAX_MUTATIONS, MAX_OUT, MAX_PLAN_SIZE, MAX_PRESENTED, MAX_READS, MAX_ROUTE_PARAMS, MAX_SENDS,
     MAX_SENDS_SIZE, MAX_STATE_SIZE, MAX_TASKS, MAX_VALUE_SIZE,
 };
-use primer_plan::{EntryId, ExternId, PlanName, ReadId, RouteId, SlotId, StackRouteId};
+use primer_plan::{EntryId, ExternId, PlanName, ReadId, RouteId, SlotId, StackRouteId, TaskId};
 
 use crate::codes::{self, ending, task_state};
 use crate::known;
@@ -35,6 +35,7 @@ pub(crate) const WAITING_BYTES: usize = 4 + 4;
 pub(crate) const READ_BYTES: usize = 7;
 pub(crate) const STAMP_BYTES: usize = 1;
 pub(crate) const TASK_BYTES: usize = 3;
+pub(crate) const OWED_TASK_BYTES: usize = 4 + 8;
 pub(crate) const WEB_PARAM_BYTES: usize = 8;
 pub(crate) const WEB_ROLLBACK_BYTES: usize = 4 + 1 + 1;
 
@@ -93,12 +94,18 @@ pub(crate) fn write_saved(w: &mut Writer, saved: &Saved) -> Result<(), WireError
         Ok(())
     })?;
     w.list("tasks", tasks, MAX_TASKS, write_task)?;
-    let Owed { entry: owed_entry } = owed;
+    let Owed { entry: owed_entry, tasks: owed_tasks } = owed;
     if let Some(owed_entry) = w.mark(owed_entry.as_ref()) {
         let OwedEntry { args, from } = owed_entry;
         value::write_list(w, "owed arguments", args, MAX_EVENT_SIZE)?;
         write_moment(w, *from);
     }
+    w.list("owed tasks", owed_tasks, MAX_TASKS, |w, item| {
+        let OwedTask { task, from } = item;
+        w.u32(task.0);
+        write_moment(w, *from);
+        Ok(())
+    })?;
     w.flag(*open);
     w.flag(*given);
     w.flag(*unsaid);
@@ -136,6 +143,11 @@ pub(crate) fn read_saved(r: &mut Reader<'_>) -> Result<Saved, WireError> {
         let from = read_moment(r)?;
         Ok(OwedEntry { args, from })
     })?;
+    let owed_tasks = r.list("owed tasks", MAX_TASKS, OWED_TASK_BYTES, |r| {
+        let task = TaskId(r.u32()?);
+        let from = read_moment(r)?;
+        Ok(OwedTask { task, from })
+    })?;
     let open = r.flag()?;
     let given = r.flag()?;
     let unsaid = r.flag()?;
@@ -159,7 +171,10 @@ pub(crate) fn read_saved(r: &mut Reader<'_>) -> Result<Saved, WireError> {
         known,
         stamps,
         tasks,
-        owed: Owed { entry: owed_entry },
+        owed: Owed {
+            entry: owed_entry,
+            tasks: owed_tasks,
+        },
         open,
         given,
         unsaid,

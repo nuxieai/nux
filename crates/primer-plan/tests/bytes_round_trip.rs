@@ -115,13 +115,13 @@ fn every_instruction() -> Vec<Instr> {
         Instr::Haptic { has_intensity: false },
         Instr::Haptic { has_intensity: true },
         Instr::Now,
-        Instr::Here,
+        Instr::AppOpen,
         Instr::Clear,
         Instr::Resource(ResourceId(45)),
         Instr::ResourceState { resource: ResourceId(46), ty: TypeId(47) },
         Instr::Fact(FactId(48)),
         Instr::Since,
-        Instr::SinceFact(FactRef::Here),
+        Instr::SinceFact(FactRef::AppOpen),
         Instr::SinceFact(FactRef::Clear),
         Instr::SinceFact(FactRef::Host(FactId(49))),
         Instr::SinceFact(FactRef::Derive(DeriveId(50))),
@@ -607,6 +607,8 @@ fn every_case() -> Tables {
             phone: n == 3,
             starts: [None, Some(EntryId(4)), Some(EntryId(5)), None][n],
             waits: (n == 2).then(|| code(3, 1, 0)),
+            within: (n == 0).then_some(60_000),
+            else_: (n == 0).then_some(ActionId(0)),
         })
         .collect();
     t.hearings = vec![

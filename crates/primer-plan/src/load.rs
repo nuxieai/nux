@@ -210,7 +210,7 @@ pub enum Read {
     /// A read's answer, whether an ask of it is out, its failure, or
     /// whether it is current.
     Asked(ReadId),
-    Here,
+    AppOpen,
     Clear,
     Resource(ResourceId),
     Fact(FactId),
@@ -3512,10 +3512,10 @@ impl BodyChecker<'_> {
                 s.stores.push((slot, pc));
                 Ok(())
             }
-            Instr::Now | Instr::Here | Instr::Clear | Instr::Since => {
+            Instr::Now | Instr::AppOpen | Instr::Clear | Instr::Since => {
                 s.first_known_read.get_or_insert(pc);
                 let read = match instr {
-                    Instr::Here => Read::Here,
+                    Instr::AppOpen => Read::AppOpen,
                     Instr::Clear => Read::Clear,
                     _ => Read::Now,
                 };
@@ -3558,7 +3558,7 @@ impl BodyChecker<'_> {
             }
             Instr::SinceFact(of) => {
                 match of {
-                    FactRef::Here => s.reads.push((Read::Here, pc)),
+                    FactRef::AppOpen => s.reads.push((Read::AppOpen, pc)),
                     FactRef::Clear => s.reads.push((Read::Clear, pc)),
                     FactRef::Host(fact) => match t.facts.get(fact.index()) {
                         None => return fail(Problem::OutOfRange),
