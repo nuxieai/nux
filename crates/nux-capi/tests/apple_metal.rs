@@ -2747,9 +2747,32 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
                 .create(12, FILL, Some(WireObjectRef::Id(10)), None)
                 .create(13, SOLID_COLOR, Some(WireObjectRef::Id(12)), None)
                 .set_color(WireObjectRef::Id(13), SOLID_COLOR_VALUE, color)
-                .create(14, TYPE_SHADER_EFFECT, Some(WireObjectRef::Id(10)), None)
+                // Add a crisp 1px-wide vertical red child to verify exact 1:1
+                // capture pixel density is preserved (zero bilinear resampling
+                // distortion on thin lines/text when `state.front` reuses capacity).
+                .create(
+                    15,
+                    LAYOUT_COMPONENT,
+                    Some(WireObjectRef::Loaded(0)),
+                    Some(WireObjectRef::Id(10)),
+                )
+                .create(16, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(15)), None)
+                .set_unsigned(WireObjectRef::Id(16), DISPLAY, 1)
+                .set_unsigned(WireObjectRef::Id(16), POSITION, 2)
+                .set_unsigned(WireObjectRef::Id(16), INSET_LEFT_KIND, 1)
+                .set_number(WireObjectRef::Id(16), INSET_LEFT_KIND + 1, 27.0)
+                .set_unsigned(WireObjectRef::Id(16), INSET_TOP_KIND, 1)
+                .set_number(WireObjectRef::Id(16), INSET_TOP_KIND + 1, 27.0)
+                .set_unsigned(WireObjectRef::Id(16), WIDTH_KIND, 1)
+                .set_number(WireObjectRef::Id(16), WIDTH_KIND + 1, 1.0)
+                .set_unsigned(WireObjectRef::Id(16), HEIGHT_KIND, 1)
+                .set_number(WireObjectRef::Id(16), HEIGHT_KIND + 1, 40.0)
+                .create(17, FILL, Some(WireObjectRef::Id(15)), None)
+                .create(18, SOLID_COLOR, Some(WireObjectRef::Id(17)), None)
+                .set_color(WireObjectRef::Id(18), SOLID_COLOR_VALUE, 0xFFFF_0000)
+                .create(19, TYPE_SHADER_EFFECT, Some(WireObjectRef::Id(10)), None)
                 .set_asset(
-                    WireObjectRef::Id(14),
+                    WireObjectRef::Id(19),
                     PROP_SHADER_EFFECT_ASSET_ID,
                     "shaders/invert.wgsl",
                 );

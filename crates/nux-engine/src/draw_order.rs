@@ -5592,6 +5592,27 @@ impl DrawOrder {
         h: f32,
         world: Mat2D,
     ) -> Option<(OffscreenCaptureTarget, Option<(u32, u32)>)> {
+        self.begin_bucketed_isolation_capture_with_cap(
+            host,
+            factory,
+            w,
+            h,
+            world,
+            crate::target_pool::MAX_POOL_TARGET_BYTES,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn begin_bucketed_isolation_capture_with_cap(
+        &mut self,
+        host: DeferredCanvasHostHandle,
+        factory: &mut dyn Factory,
+        w: f32,
+        h: f32,
+        world: Mat2D,
+        max_bucket_bytes: u64,
+    ) -> Option<(OffscreenCaptureTarget, Option<(u32, u32)>)> {
         let max_dim = host.borrow().max_canvas_dim().max(1);
         let dpi = self.pixel_ratio.max(1.0);
         let mut req_w = (w * dpi).ceil();
@@ -5607,11 +5628,12 @@ impl DrawOrder {
         let sx = exact_w as f32 / w;
         let sy = exact_h as f32 / h;
 
-        let (canvas, target_w, target_h) = self.target_pool.acquire_for_isolation(
+        let (canvas, target_w, target_h) = self.target_pool.acquire_for_isolation_with_cap(
             &mut *host.borrow_mut(),
             exact_w,
             exact_h,
             max_dim,
+            max_bucket_bytes,
         )?;
         let mut cap_renderer = host
             .borrow_mut()
@@ -5644,56 +5666,6 @@ impl DrawOrder {
             (host, canvas, cap_renderer, capture_xform, sx, sy),
             bucket_clip_px,
         ))
-    }
-
-    /// Acquires a pooled offscreen canvas for `PushShaderEffect` captures via
-    /// [`OffscreenTargetPool::acquire_for_shader_effect`].
-    ///
-    /// User-authored `shader-effect` shaders sample `nux_layer` across full
-    /// normalized `[0..1, 0..1]` UV coordinates, so the capture transform scales
-    /// the subtree edge-to-edge across the entire `(actual_w, actual_h)` backing
-    /// canvas (capped at `<= min(128px, 1.5x)` slack so bilinear sampling stays
-    /// cleanly below the `2x` Nyquist limit with zero border bleed or UV shift).
-    #[allow(clippy::too_many_arguments)]
-    #[inline(never)]
-    fn begin_bucketed_shader_effect_capture(
-        &mut self,
-        host: DeferredCanvasHostHandle,
-        w: f32,
-        h: f32,
-        world: Mat2D,
-        target_w: u32,
-        target_h: u32,
-        max_dim: u32,
-        max_capture_bytes: u64,
-    ) -> Option<OffscreenCaptureTarget> {
-        let (canvas, actual_w, actual_h) = self.target_pool.acquire_for_shader_effect(
-            &mut *host.borrow_mut(),
-            target_w,
-            target_h,
-            max_dim,
-            max_capture_bytes,
-        )?;
-        let mut cap_renderer = host
-            .borrow_mut()
-            .begin_canvas_content(canvas.clone(), 0x0000_0000)?;
-        let sx = actual_w as f32 / w;
-        let sy = actual_h as f32 / h;
-        let inv_world = RenderMat2D(*world.values())
-            .invert()
-            .unwrap_or(RenderMat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
-        let inv_mat = Mat2D::new(
-            inv_world.0[0],
-            inv_world.0[1],
-            inv_world.0[2],
-            inv_world.0[3],
-            inv_world.0[4],
-            inv_world.0[5],
-        );
-        #[allow(clippy::arithmetic_side_effects)]
-        let capture_xform = Mat2D::from_scale(sx, sy) * inv_mat;
-        cap_renderer.transform(RenderMat2D(*capture_xform.values()));
-        Some((host, canvas, cap_renderer, capture_xform, sx, sy))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5825,8 +5797,15 @@ impl DrawOrder {
                             && let Some(host) = host_opt
                         {
                             let max_dim = host.borrow().max_canvas_dim().max(1);
-                            let req_w = (w * dpi * res_scale).ceil();
-                            let req_h = (h * dpi * res_scale).ceil();
+                            // Snap sub-1e-3px `inv_owner * world` float round-trip noise before
+                            // ceiling so rotating/scaling ancestors do not jitter exact-size
+                            // `nux_layer` captures by +1px, while preserving exact 1:1 pixel
+                            // density (authored shaders sample `nux_layer` across full [0..1]).
+                            let snap_ceil_px = |v: f32| -> f32 {
+                                if v <= 1.0 { v.ceil() } else { (v - 1e-3).ceil() }
+                            };
+                            let req_w = snap_ceil_px(w * dpi * res_scale);
+                            let req_h = snap_ceil_px(h * dpi * res_scale);
                             // Only capture when the target fits within both max_dim and the
                             // unified 64 MiB capture + per-pass shader target budget.
                             if req_w <= max_dim as f32 && req_h <= max_dim as f32 {
@@ -5835,19 +5814,8 @@ impl DrawOrder {
                                 let total_bytes = shaders
                                     .effect_total_target_bytes(shader_id, w, h, target_w, target_h);
                                 if total_bytes <= crate::shader::MAX_SHADER_AGGREGATE_TARGET_BYTES {
-                                    let pass_bytes = shaders
-                                        .effect_total_target_bytes(shader_id, w, h, 0, 0);
-                                    let max_capture_bytes = crate::shader::MAX_SHADER_AGGREGATE_TARGET_BYTES
-                                        .saturating_sub(pass_bytes);
-                                    capture_target = self.begin_bucketed_shader_effect_capture(
-                                        host,
-                                        w,
-                                        h,
-                                        world,
-                                        target_w,
-                                        target_h,
-                                        max_dim,
-                                        max_capture_bytes,
+                                    capture_target = self.begin_offscreen_capture(
+                                        host, w, h, world, target_w, target_h,
                                     );
                                 }
                             }
@@ -6102,13 +6070,44 @@ impl DrawOrder {
                         w = (max_x - min_x).max(0.0);
                         h = (max_y - min_y).max(0.0);
                         world = transforms.world(node) * Mat2D::from_translate(min_x, min_y);
-                        if w > 0.0
-                            && h > 0.0
-                            && let Some((cap, clip_px)) =
-                                self.begin_bucketed_isolation_capture(host, factory, w, h, world)
-                        {
-                            capture_target = Some(cap);
-                            bucket_clip_px = clip_px;
+                        if w > 0.0 && h > 0.0 {
+                            let max_dim = host.borrow().max_canvas_dim().max(1);
+                            let mut est_w = (w * dpi).ceil();
+                            let mut est_h = (h * dpi).ceil();
+                            let longest = est_w.max(est_h);
+                            if longest > max_dim as f32 {
+                                let fit = max_dim as f32 / longest;
+                                est_w = (est_w * fit).floor();
+                                est_h = (est_h * fit).floor();
+                            }
+                            let exact_w = est_w.max(1.0).min(max_dim as f32) as u32;
+                            let exact_h = est_h.max(1.0).min(max_dim as f32) as u32;
+                            let sx = exact_w as f32 / w;
+                            let sy = exact_h as f32 / h;
+                            let filter_retained = filters.estimate_element_retained_bytes(
+                                filter_id,
+                                exact_w,
+                                exact_h,
+                                sx,
+                                sy,
+                                flight_blur,
+                            );
+                            let max_bucket_bytes =
+                                nux_render_api::MAX_SHADER_AGGREGATE_TARGET_BYTES
+                                    .saturating_sub(filter_retained);
+                            if let Some((cap, clip_px)) = self
+                                .begin_bucketed_isolation_capture_with_cap(
+                                    host,
+                                    factory,
+                                    w,
+                                    h,
+                                    world,
+                                    max_bucket_bytes,
+                                )
+                            {
+                                capture_target = Some(cap);
+                                bucket_clip_px = clip_px;
+                            }
                         }
                     }
                 }

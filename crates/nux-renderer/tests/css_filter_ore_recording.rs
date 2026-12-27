@@ -2966,4 +2966,96 @@ fn bucketed_filter_runner_eliminates_per_frame_texture_thrash_and_reclaims_unuse
         bd_ore_tex_allocs <= 10,
         "expected <= 10 ORE mip-pyramid allocations (5 initial + 5 bucketed growth), got {bd_ore_tex_allocs}"
     );
+
+    // 3. Aggregate 64 MiB budget must hold against ACTUAL backing allocations
+    //    (source backing + output backing): growing a color-matrix-only filter
+    //    from 2000x2000 to 2800x2800 (exact pair = 62.72 MB <= 64 MiB, whereas
+    //    bucketed 3520x3520 output would reach 80.92 MB) must fall back to exact.
+    let mut budget_state = FilterSurfaceState::default();
+    let src_2000 = host
+        .borrow_mut()
+        .make_content_canvas(2000, 2000)
+        .expect("2000x2000 source");
+    let src_2800 = host
+        .borrow_mut()
+        .make_content_canvas(2800, 2800)
+        .expect("2800x2800 source");
+    let _ = cache
+        .execute_element_filter(&mut factory, &mut budget_state, &src_2000, None, &cm_only)
+        .expect("2000x2000 cm-only")
+        .expect("2000x2000 output");
+    let _ = cache
+        .execute_element_filter(&mut factory, &mut budget_state, &src_2800, None, &cm_only)
+        .expect("2800x2800 cm-only")
+        .expect("2800x2800 output");
+    let src_2800_bytes = 2800u64 * 2800 * 4;
+    assert_eq!(
+        budget_state.output_backing_dimensions(),
+        Some((2800, 2800)),
+        "output must fall back to exact 2800x2800 instead of exceeding 64 MiB with bucketed headroom"
+    );
+    assert!(
+        src_2800_bytes + budget_state.retained_bytes()
+            <= nux_render_api::MAX_SHADER_AGGREGATE_TARGET_BYTES,
+        "source + retained filter bytes ({}) exceeded 64 MiB cap",
+        src_2800_bytes + budget_state.retained_bytes()
+    );
+
+    // 4. Combined blurred drop-shadow (2px, k=0) + element blur (16px, k=3)
+    //    sharing `ping_a` must update shrink history once per frame from the max
+    //    working dimensions so resizing 1600x1600 -> 100x100 reclaims oversized
+    //    `ping_a` and `output` after settling instead of pinning 10+ MB forever.
+    let mut combined_state = FilterSurfaceState::default();
+    let combined_spec = CssFilterSpec {
+        blur_px: 16.0,
+        color_matrix: ColorMatrix5x4::IDENTITY,
+        drop_shadow: Some(DropShadowSpec {
+            offset_x_px: 4.0,
+            offset_y_px: 4.0,
+            blur_px: 2.0,
+            color: 0xFF00_0000,
+        }),
+        min_decimation_k: 0,
+    };
+    let src_1600 = host
+        .borrow_mut()
+        .make_content_canvas(1600, 1600)
+        .expect("1600x1600 source");
+    let src_100 = host
+        .borrow_mut()
+        .make_content_canvas(100, 100)
+        .expect("100x100 source");
+    let _ = cache
+        .execute_element_filter(
+            &mut factory,
+            &mut combined_state,
+            &src_1600,
+            None,
+            &combined_spec,
+        )
+        .expect("1600x1600 combined")
+        .expect("1600x1600 output");
+    for _ in 0..8 {
+        let _ = cache
+            .execute_element_filter(
+                &mut factory,
+                &mut combined_state,
+                &src_100,
+                None,
+                &combined_spec,
+            )
+            .expect("100x100 combined")
+            .expect("100x100 output");
+        let _ = count_ore_ops(&mut factory.session);
+    }
+    assert_eq!(
+        combined_state.output_backing_dimensions(),
+        Some((100, 100)),
+        "combined filter output must shrink from 1600x1600 to 100x100 after settling"
+    );
+    assert!(
+        combined_state.retained_bytes() < 256 * 1024,
+        "combined filter shared ping_a/scratch must shrink after settling, still retaining {} bytes",
+        combined_state.retained_bytes()
+    );
 }

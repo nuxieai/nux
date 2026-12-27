@@ -834,6 +834,12 @@ impl ShaderHookGpuCache {
         let allow_depth =
             params.depth && !matches!(effective_geometry, ShaderHookDrawGeometry::Paint { .. });
 
+        let layer_capture_bytes = params.layer_canvas.map_or(0u64, |c| {
+            let b = c.borrow();
+            u64::from(b.width())
+                .saturating_mul(u64::from(b.height()))
+                .saturating_mul(4)
+        });
         let estimated_bytes = estimate_multipass_target_bytes(
             params.width,
             params.height,
@@ -841,10 +847,11 @@ impl ShaderHookGpuCache {
             params.has_feedback,
             allow_depth,
         )?;
-        if estimated_bytes > MAX_SHADER_AGGREGATE_TARGET_BYTES {
+        let total_estimated_bytes = estimated_bytes.saturating_add(layer_capture_bytes);
+        if total_estimated_bytes > MAX_SHADER_AGGREGATE_TARGET_BYTES {
             state.release_targets();
             return Err(format!(
-                "shader target allocation ({estimated_bytes} bytes) exceeds per-instance budget of {MAX_SHADER_AGGREGATE_TARGET_BYTES} bytes"
+                "shader target allocation ({total_estimated_bytes} bytes) exceeds per-instance budget of {MAX_SHADER_AGGREGATE_TARGET_BYTES} bytes"
             ));
         }
 
@@ -1037,13 +1044,16 @@ impl ShaderHookGpuCache {
             && !uses_final_feedback
             && params.interface.passes.is_empty()
             && !final_depth;
-        let front_reallocated = ensure_retained_target_with_capacity(
+        let remaining_front_budget =
+            MAX_SHADER_AGGREGATE_TARGET_BYTES.saturating_sub(layer_capture_bytes);
+        let front_reallocated = ensure_retained_target_with_policy_and_budget(
             factory,
             &ore,
             &mut state.front,
             final_w,
             final_h,
-            reuse_front_capacity,
+            reuse_front_capacity.then_some(CapacityReusePolicy::SHADER_HOOK),
+            remaining_front_budget,
         )?;
         if uses_final_feedback {
             let prev_reallocated =
@@ -1999,13 +2009,16 @@ pub(crate) fn plan_bucketed_target(
                 new_shrink_streak: 0,
             };
         }
+        let backing_bytes = u64::from(bw)
+            .saturating_mul(u64::from(bh))
+            .saturating_mul(4);
         if let Some(p) = active_policy
             && bw >= req_w
             && bh >= req_h
+            && backing_bytes <= max_bytes
         {
             if aw == req_w && ah == req_h {
                 let next_streak = streak.saturating_add(1);
-                let backing_bytes = u64::from(bw).saturating_mul(u64::from(bh)).saturating_mul(4);
                 let req_bytes = u64::from(req_w)
                     .saturating_mul(u64::from(req_h))
                     .saturating_mul(4);
@@ -2096,46 +2109,36 @@ pub(crate) fn ensure_retained_target(
     width: u32,
     height: u32,
 ) -> Result<bool, String> {
-    ensure_retained_target_with_policy(factory, ore, slot, width, height, None)
-}
-
-/// Ensures `slot` holds a render canvas target covering `(width, height)` using
-/// `CapacityReusePolicy::SHADER_HOOK` when `allow_capacity_reuse` is `true`.
-fn ensure_retained_target_with_capacity(
-    factory: &mut dyn Factory,
-    ore: &OreContextHandle,
-    slot: &mut Option<RetainedTarget>,
-    width: u32,
-    height: u32,
-    allow_capacity_reuse: bool,
-) -> Result<bool, String> {
-    ensure_retained_target_with_policy(
+    ensure_retained_target_with_policy_and_budget(
         factory,
         ore,
         slot,
         width,
         height,
-        allow_capacity_reuse.then_some(CapacityReusePolicy::SHADER_HOOK),
+        None,
+        MAX_SHADER_AGGREGATE_TARGET_BYTES,
     )
 }
 
 /// Ensures `slot` holds a render canvas target covering `(width, height)` under
-/// an optional [`CapacityReusePolicy`].
+/// an optional [`CapacityReusePolicy`] and explicit `max_bytes` backing cap.
 ///
 /// When `policy` is `Some` and `(width, height) >= (policy.min_dim, policy.min_dim)`:
 /// - Initial allocation uses exact `(width, height)` so static targets pay zero padding.
-/// - Subsequent frames reuse the existing backing canvas whenever `backing >= requested`,
-///   avoiding per-frame GPU texture destruction/reallocation during shrinking or oscillating
-///   size animations, and shrink settled oversized backings back to exact `(width, height)`.
+/// - Subsequent frames reuse the existing backing canvas whenever `backing >= requested`
+///   and `backing_bytes <= max_bytes`, avoiding per-frame GPU texture reallocation during
+///   shrinking or oscillating size animations, and shrink settled oversized backings back
+///   to exact `(width, height)`.
 /// - When an axis actively grows beyond the current backing capacity, allocates bucketed
-///   headroom bounded by host `max_canvas_dim()` and `MAX_SHADER_AGGREGATE_TARGET_BYTES`.
-pub(crate) fn ensure_retained_target_with_policy(
+///   headroom bounded by host `max_canvas_dim()` and `max_bytes`.
+pub(crate) fn ensure_retained_target_with_policy_and_budget(
     factory: &mut dyn Factory,
     ore: &OreContextHandle,
     slot: &mut Option<RetainedTarget>,
     width: u32,
     height: u32,
     policy: Option<CapacityReusePolicy>,
+    max_bytes: u64,
 ) -> Result<bool, String> {
     let max_dim = factory
         .canvas_content_host()
@@ -2144,14 +2147,20 @@ pub(crate) fn ensure_retained_target_with_policy(
     let prev = slot
         .as_ref()
         .map(|t| (t.width, t.height, t.active_width, t.active_height, t.shrink_streak));
-    match plan_bucketed_target(
-        prev,
-        width,
-        height,
-        max_dim,
-        MAX_SHADER_AGGREGATE_TARGET_BYTES,
-        policy,
-    ) {
+    let decision = plan_bucketed_target(prev, width, height, max_dim, max_bytes, policy);
+    apply_retained_target_decision(factory, ore, slot, width, height, decision)
+}
+
+/// Applies a previously planned [`BucketedTargetDecision`] to `slot`.
+pub(crate) fn apply_retained_target_decision(
+    factory: &mut dyn Factory,
+    ore: &OreContextHandle,
+    slot: &mut Option<RetainedTarget>,
+    width: u32,
+    height: u32,
+    decision: BucketedTargetDecision,
+) -> Result<bool, String> {
+    match decision {
         BucketedTargetDecision::Reuse { new_shrink_streak } => {
             if let Some(t) = slot.as_mut() {
                 t.active_width = width;
@@ -3580,8 +3589,15 @@ mod tests {
         let mut slot: Option<RetainedTarget> = None;
 
         // Frame 1: exact initial allocation (128x128).
-        let alloc1 =
-            ensure_retained_target_with_capacity(&mut factory, &ore, &mut slot, 128, 128, true);
+        let alloc1 = ensure_retained_target_with_policy_and_budget(
+            &mut factory,
+            &ore,
+            &mut slot,
+            128,
+            128,
+            Some(CapacityReusePolicy::SHADER_HOOK),
+            MAX_SHADER_AGGREGATE_TARGET_BYTES,
+        );
         assert_eq!(alloc1, Ok(true));
         if let Some(t) = slot.as_ref() {
             assert_eq!(
@@ -3591,8 +3607,15 @@ mod tests {
         }
 
         // Frame 2: shrink to 100x100 (< 2x area ratio!) reuses existing 128x128 backing.
-        let alloc2 =
-            ensure_retained_target_with_capacity(&mut factory, &ore, &mut slot, 100, 100, true);
+        let alloc2 = ensure_retained_target_with_policy_and_budget(
+            &mut factory,
+            &ore,
+            &mut slot,
+            100,
+            100,
+            Some(CapacityReusePolicy::SHADER_HOOK),
+            MAX_SHADER_AGGREGATE_TARGET_BYTES,
+        );
         assert_eq!(alloc2, Ok(false));
         if let Some(t) = slot.as_ref() {
             assert_eq!(
@@ -3603,8 +3626,15 @@ mod tests {
 
         // Frames 3..5 (3 steady frames): still reusing 128x128.
         for _ in 0..3 {
-            let r =
-                ensure_retained_target_with_capacity(&mut factory, &ore, &mut slot, 100, 100, true);
+            let r = ensure_retained_target_with_policy_and_budget(
+                &mut factory,
+                &ore,
+                &mut slot,
+                100,
+                100,
+                Some(CapacityReusePolicy::SHADER_HOOK),
+                MAX_SHADER_AGGREGATE_TARGET_BYTES,
+            );
             assert_eq!(r, Ok(false));
         }
         if let Some(t) = slot.as_ref() {
@@ -3612,8 +3642,15 @@ mod tests {
         }
 
         // Frame 6 (4th steady frame): shrinks back to exact 100x100 even though 128*128 <= 2 * 100*100!
-        let shrunk =
-            ensure_retained_target_with_capacity(&mut factory, &ore, &mut slot, 100, 100, true);
+        let shrunk = ensure_retained_target_with_policy_and_budget(
+            &mut factory,
+            &ore,
+            &mut slot,
+            100,
+            100,
+            Some(CapacityReusePolicy::SHADER_HOOK),
+            MAX_SHADER_AGGREGATE_TARGET_BYTES,
+        );
         assert_eq!(shrunk, Ok(true));
         if let Some(t) = slot.as_ref() {
             assert_eq!(
@@ -3621,6 +3658,82 @@ mod tests {
                 (100, 100, 100, 100)
             );
         }
+
+        // Unified capture + output budget enforcement (Codex P2 regression):
+        // Growing 2000x2000 -> 2800x2800 while a 2800x2800 layer capture occupies
+        // 31,360,000 bytes leaves 35,748,864 bytes; bucketed 3520x3520 (49,561,600)
+        // must fall back to exact 2800x2800, AND a pre-existing 3520x3520 backing
+        // must NOT be reused when `remaining_budget` shrinks below its backing size.
+        let mut eff_slot: Option<RetainedTarget> = None;
+        let capture_2000 = 2000u64 * 2000 * 4;
+        let capture_2800 = 2800u64 * 2800 * 4;
+        assert_eq!(
+            ensure_retained_target_with_policy_and_budget(
+                &mut factory,
+                &ore,
+                &mut eff_slot,
+                2000,
+                2000,
+                Some(CapacityReusePolicy::SHADER_HOOK),
+                MAX_SHADER_AGGREGATE_TARGET_BYTES - capture_2000,
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            ensure_retained_target_with_policy_and_budget(
+                &mut factory,
+                &ore,
+                &mut eff_slot,
+                2800,
+                2800,
+                Some(CapacityReusePolicy::SHADER_HOOK),
+                MAX_SHADER_AGGREGATE_TARGET_BYTES - capture_2800,
+            ),
+            Ok(true)
+        );
+        let t_grow = eff_slot.as_ref().expect("grown slot");
+        assert_eq!(
+            (t_grow.width, t_grow.height),
+            (2800, 2800),
+            "effect output growth must respect remaining capture-subtracted budget"
+        );
+        assert!(
+            capture_2800 + u64::from(t_grow.width) * u64::from(t_grow.height) * 4
+                <= MAX_SHADER_AGGREGATE_TARGET_BYTES
+        );
+        // Now allocate an oversized 3520x3520 backing without capture pressure, then
+        // enforce the tight remaining budget on a 2800x2800 reuse request: reuse must
+        // be rejected so total bytes stay <= 64 MiB.
+        assert_eq!(
+            ensure_retained_target_with_policy_and_budget(
+                &mut factory,
+                &ore,
+                &mut eff_slot,
+                3520,
+                3520,
+                Some(CapacityReusePolicy::SHADER_HOOK),
+                MAX_SHADER_AGGREGATE_TARGET_BYTES,
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            ensure_retained_target_with_policy_and_budget(
+                &mut factory,
+                &ore,
+                &mut eff_slot,
+                2800,
+                2800,
+                Some(CapacityReusePolicy::SHADER_HOOK),
+                MAX_SHADER_AGGREGATE_TARGET_BYTES - capture_2800,
+            ),
+            Ok(true)
+        );
+        let t_reuse = eff_slot.as_ref().expect("reused-shrunk slot");
+        assert_eq!(
+            (t_reuse.width, t_reuse.height),
+            (2800, 2800),
+            "oversized backing exceeding remaining budget must shrink instead of being reused"
+        );
     }
 
     #[test]
