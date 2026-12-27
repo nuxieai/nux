@@ -29,7 +29,6 @@ struct BindingsFastState {
     next_open_canvas_frame_token: Cell<u64>,
     render_frame_id: Cell<u64>,
     has_factory_frame_id: Cell<bool>,
-    last_factory_frame_id: Cell<u64>,
     factory_epoch: Cell<u64>,
     next_factory_epoch: Cell<u64>,
 }
@@ -43,7 +42,6 @@ impl Default for BindingsFastState {
             next_open_canvas_frame_token: Cell::new(1),
             render_frame_id: Cell::new(0),
             has_factory_frame_id: Cell::new(false),
-            last_factory_frame_id: Cell::new(0),
             factory_epoch: Cell::new(0),
             next_factory_epoch: Cell::new(1),
         }
@@ -95,7 +93,6 @@ impl RendererBindings {
             // Defer probing `factory.render_frame_id()` until a draw or Paint.with
             // runs so installation stays borrow-safe when another clone holds a borrow.
             self.fast.has_factory_frame_id.set(false);
-            self.fast.last_factory_frame_id.set(0);
             if let Ok(mut cache) = self.paint_cache.try_borrow_mut() {
                 cache.clear();
             }
@@ -103,42 +100,40 @@ impl RendererBindings {
         Ok(())
     }
 
+    /// Resolve the active submission frame ID from an already-borrowed factory.
+    ///
+    /// Returns `None` when a factory that tracks submission boundaries cannot
+    /// currently report its frame ID (uncertain observation): callers must
+    /// treat `None` as non-reusable so recovery to a newer frame ID can never
+    /// rewind or recycle a resource drawn during the uncertain observation.
     #[inline]
-    pub(crate) fn resolve_render_frame_id(&self, factory: &dyn RenderFactory) -> u64 {
+    pub(crate) fn resolve_render_frame_id(&self, factory: &dyn RenderFactory) -> Option<u64> {
         if let Some(frame_id) = factory.render_frame_id() {
             self.fast.has_factory_frame_id.set(true);
-            self.fast.last_factory_frame_id.set(frame_id);
-            frame_id
+            Some(frame_id)
         } else if self.fast.has_factory_frame_id.get() {
-            // Stay conservatively on the last observed submission ID if the
-            // factory's frame ID is temporarily unavailable (e.g. borrow conflict).
-            self.fast.last_factory_frame_id.get()
+            None
         } else {
-            self.fast.render_frame_id.get()
+            Some(self.fast.render_frame_id.get())
         }
     }
 
     #[inline]
-    pub(crate) fn render_frame_id(&self) -> u64 {
+    pub(crate) fn render_frame_id(&self) -> Option<u64> {
         if let Some(factory_frame_id) = self
             .render_context
             .try_with_factory(|factory| factory.render_frame_id())
         {
             if let Some(frame_id) = factory_frame_id {
                 self.fast.has_factory_frame_id.set(true);
-                self.fast.last_factory_frame_id.set(frame_id);
-                return frame_id;
+                return Some(frame_id);
             }
             if self.fast.has_factory_frame_id.get() {
-                return self.fast.last_factory_frame_id.get();
+                return None;
             }
-            return self.fast.render_frame_id.get();
+            return Some(self.fast.render_frame_id.get());
         }
-        if self.fast.has_factory_frame_id.get() {
-            self.fast.last_factory_frame_id.get()
-        } else {
-            self.fast.render_frame_id.get()
-        }
+        None
     }
 
     #[inline]
@@ -329,7 +324,6 @@ impl RendererBindings {
                 self.fast.factory_epoch.set(0);
             }
             self.fast.has_factory_frame_id.set(false);
-            self.fast.last_factory_frame_id.set(0);
             if let Ok(mut cache) = self.paint_cache.try_borrow_mut() {
                 cache.clear();
             }
