@@ -4242,7 +4242,7 @@ impl Scene3dTable {
                 && !e.init_failed
                 && e.vm_state
                     .as_ref()
-                    .is_some_and(luau_bindings::Scene3dVmState::has_resize)
+                    .is_some_and(|vm| vm.has_resize() || vm.has_advance())
             {
                 e.pixel_ratio_dirty = true;
             }
@@ -7683,7 +7683,9 @@ impl Scene3dTable {
                     let e = &mut self.entries[i];
                     e.pixel_ratio_dirty = false;
                     if let Some(vm) = e.vm_state.as_mut() {
-                        updated_this_tick = true;
+                        if vm.has_resize() {
+                            updated_this_tick = true;
+                        }
                         match vm.call_resize(w_cur, h_cur, &e.world) {
                             Ok(()) => {
                                 if vm.has_advance() {

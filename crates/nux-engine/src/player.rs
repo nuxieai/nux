@@ -5695,4 +5695,233 @@ mod tests {
             );
         }
     }
+
+    #[cfg(feature = "scripting-luau")]
+    #[test]
+    fn scene3d_same_batch_mount_and_height_animation_runs_single_settle_advance_at_final_layout() {
+        use crate::id::Scene3dId;
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_KEYED_OBJECT_ID, PROP_KEYED_PROPERTY_KEY,
+            PROP_KEYFRAME_DOUBLE_VALUE, PROP_KEYFRAME_FRAME, TYPE_KEYED_OBJECT,
+            TYPE_KEYED_PROPERTY, TYPE_KEYFRAME_DOUBLE, TYPE_LINEAR_ANIMATION,
+        };
+        use crate::scene3d::{PROP_SCENE3D_SCRIPT_ASSET_ID, ScriptEventPayload, TYPE_SCENE3D};
+        use nux_kernels::css_layout::keys as css_keys;
+
+        let luau = r#"
+            return function(scene)
+                local e = scene:spawn(Mesh3D.box(1, 1, 1))
+                return {
+                    advance = function(self, dt)
+                        e:setPosition(scene.height, dt, 0)
+                        scene:emit("settled_h", scene.height)
+                        return false
+                    end,
+                }
+            end
+        "#;
+
+        struct MountAndAnimateDriver {
+            mounted: bool,
+        }
+        impl EngineDriver for MountAndAnimateDriver {
+            fn drive(
+                &mut self,
+                round: EngineDriverRound<'_>,
+                writer: &mut EngineWriter<'_>,
+            ) -> Result<(), String> {
+                if round.index > 0 || self.mounted {
+                    return Ok(());
+                }
+                self.mounted = true;
+                // Mount a 320px-high <scene3d> AND start a height animation whose first
+                // keyframe is 160px in the exact same driver batch.
+                let mut b = NxcbBuilder::new();
+                b.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                    .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+                    .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+                    .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 320.0)
+                    .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+                    .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 320.0)
+                    .create(12, TYPE_SCENE3D, Some(ObjectRef::Id(10)), None)
+                    .set_unsigned(ObjectRef::Id(12), PROP_SCENE3D_SCRIPT_ASSET_ID, 1)
+                    // LinearAnimation(20): frame 0 -> 160.0, frame 60 -> 160.0 on target 0 (CssStyle 11)
+                    .create(20, TYPE_LINEAR_ANIMATION, None, None)
+                    .set_unsigned(ObjectRef::Id(20), PROP_ANIM_FPS, 60)
+                    .set_unsigned(ObjectRef::Id(20), PROP_ANIM_DURATION, 60)
+                    .create(21, TYPE_KEYED_OBJECT, Some(ObjectRef::Id(20)), None)
+                    .set_unsigned(ObjectRef::Id(21), PROP_KEYED_OBJECT_ID, 0)
+                    .create(22, TYPE_KEYED_PROPERTY, Some(ObjectRef::Id(21)), None)
+                    .set_unsigned(
+                        ObjectRef::Id(22),
+                        PROP_KEYED_PROPERTY_KEY,
+                        u32::from(css_keys::HEIGHT_KIND + 1),
+                    )
+                    .create(23, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(22)), None)
+                    .set_unsigned(ObjectRef::Id(23), PROP_KEYFRAME_FRAME, 0)
+                    .set_number(ObjectRef::Id(23), PROP_KEYFRAME_DOUBLE_VALUE, 160.0)
+                    .create(24, TYPE_KEYFRAME_DOUBLE, Some(ObjectRef::Id(22)), None)
+                    .set_unsigned(ObjectRef::Id(24), PROP_KEYFRAME_FRAME, 60)
+                    .set_number(ObjectRef::Id(24), PROP_KEYFRAME_DOUBLE_VALUE, 160.0)
+                    .play(30, ObjectRef::Id(20), &[Some(ObjectRef::Id(11))]);
+                writer
+                    .apply_command_buffer(&b.finish())
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok(())
+            }
+        }
+
+        let mut file = EngineFile::new_empty(320.0, 400.0).expect("file");
+        file.register_script_with_id(1, "anim_mount.luau", compile_scene3d_test_luau(luau));
+        let mut player = file.instantiate(0).expect("player");
+        player.set_driver(Some(Box::new(MountAndAnimateDriver { mounted: false })));
+
+        let out = player.step(&EngineStepInput::default()).expect("frame 0");
+        assert!(out.driver_wrote);
+        let settled_heights: Vec<_> = out
+            .script_events
+            .iter()
+            .filter(|e| e.name == "settled_h")
+            .map(|e| e.payload.clone())
+            .collect();
+        assert_eq!(
+            settled_heights,
+            vec![ScriptEventPayload::Number(160.0)],
+            "settle advance(0.0) must run ONCE at final 160px layout (never 320 then 160)"
+        );
+        assert_eq!(
+            out.advance.scene3d.scenes_advanced, 1,
+            "single settlement must advance the controller exactly once"
+        );
+        let s3_id = Scene3dId(
+            player
+                .scene
+                .tree
+                .payload(player.scene.resolve_ref(ObjectRef::Id(12)).unwrap()),
+        );
+        let w = player.scene.scene3d.entry(s3_id).unwrap().world.borrow();
+        assert!((w.height - 160.0).abs() < 1e-3);
+        assert!((w.local_pos[0][0] - 160.0).abs() < 1e-3);
+    }
+
+    #[cfg(feature = "scripting-luau")]
+    #[test]
+    fn scene3d_advance_only_controller_reconciles_pixel_ratio_change_after_frame_0_settle() {
+        use crate::id::Scene3dId;
+        use crate::scene3d::{PROP_SCENE3D_SCRIPT_ASSET_ID, ScriptEventPayload, TYPE_SCENE3D};
+        use nux_kernels::css_layout::keys as css_keys;
+
+        // Advance-only controller (NO `resize` handler) returning false that reads `scene.pixelRatio`.
+        let luau = r#"
+            return function(scene)
+                local e = scene:spawn(Mesh3D.box(1, 1, 1))
+                return {
+                    advance = function(self, dt)
+                        e:setPosition(scene.pixelRatio, dt, 0)
+                        scene:emit("dpr", scene.pixelRatio)
+                        return false
+                    end,
+                }
+            end
+        "#;
+
+        struct MountDriver {
+            mounted: bool,
+        }
+        impl EngineDriver for MountDriver {
+            fn drive(
+                &mut self,
+                round: EngineDriverRound<'_>,
+                writer: &mut EngineWriter<'_>,
+            ) -> Result<(), String> {
+                if round.index > 0 || self.mounted {
+                    return Ok(());
+                }
+                self.mounted = true;
+                let mut b = NxcbBuilder::new();
+                b.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                    .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+                    .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+                    .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+                    .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+                    .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 200.0)
+                    .create(12, TYPE_SCENE3D, Some(ObjectRef::Id(10)), None)
+                    .set_unsigned(ObjectRef::Id(12), PROP_SCENE3D_SCRIPT_ASSET_ID, 1);
+                writer
+                    .apply_command_buffer(&b.finish())
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok(())
+            }
+        }
+
+        let mut file = EngineFile::new_empty(200.0, 200.0).expect("file");
+        file.register_script_with_id(1, "dpr_adv.luau", compile_scene3d_test_luau(luau));
+        let mut player = file.instantiate(0).expect("player");
+        player.set_driver(Some(Box::new(MountDriver { mounted: false })));
+
+        // Frame 0 mounts at default pixelRatio = 1.0 and settles idle.
+        let s0 = player.step(&EngineStepInput::default()).expect("frame 0");
+        assert!(!s0.owes_time);
+        assert_eq!(s0.advance.scene3d.scenes_advanced, 1);
+        assert!(
+            s0.script_events
+                .iter()
+                .any(|e| e.name == "dpr" && e.payload == ScriptEventPayload::Number(1.0))
+        );
+
+        // Renderer supplies actual DPR = 2.0 during Frame 0 presentation.
+        assert!(player.set_pixel_ratio(2.0));
+        assert!(
+            player.has_pending_pixel_ratio_resize(),
+            "advance-only controller must queue pixel-ratio reconciliation"
+        );
+
+        // Next settle step reconciles at dt=0.0 with scene.pixelRatio == 2.0 and returns to idle.
+        let s1 = player.step_settle().expect("dpr settle");
+        assert!(!s1.owes_time);
+        assert!(!player.has_pending_pixel_ratio_resize());
+        assert_eq!(s1.advance.scene3d.scenes_advanced, 1);
+        assert!(
+            s1.script_events
+                .iter()
+                .any(|e| e.name == "dpr" && e.payload == ScriptEventPayload::Number(2.0)),
+            "expected dpr=2.0 event on settle: {:?}",
+            s1.script_events
+        );
+        let s3_id = Scene3dId(
+            player
+                .scene
+                .tree
+                .payload(player.scene.resolve_ref(ObjectRef::Id(12)).unwrap()),
+        );
+        {
+            let w = player.scene.scene3d.entry(s3_id).unwrap().world.borrow();
+            assert!((w.local_pos[0][0] - 2.0).abs() < 1e-4);
+            assert_eq!(w.local_pos[0][1], 0.0);
+        }
+
+        // Subsequent clean step_settle must not replay advance.
+        let s_clean = player.step_settle().expect("clean settle");
+        assert!(!s_clean.owes_time);
+        assert_eq!(s_clean.advance.scene3d.scenes_advanced, 0);
+        assert!(s_clean.script_events.is_empty());
+
+        // Subsequent DPR change (2.0 -> 3.0) followed by a normal frame reconciles once at dt.
+        assert!(player.set_pixel_ratio(3.0));
+        assert!(player.has_pending_pixel_ratio_resize());
+        let s2 = player
+            .step(&EngineStepInput {
+                dt: 1.0 / 60.0,
+                ..EngineStepInput::default()
+            })
+            .expect("normal step after dpr 3.0");
+        assert!(!s2.owes_time);
+        assert!(!player.has_pending_pixel_ratio_resize());
+        assert_eq!(s2.advance.scene3d.scenes_advanced, 1);
+        assert!(
+            s2.script_events
+                .iter()
+                .any(|e| e.name == "dpr" && e.payload == ScriptEventPayload::Number(3.0))
+        );
+    }
 }

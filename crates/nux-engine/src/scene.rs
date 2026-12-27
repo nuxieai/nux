@@ -7231,17 +7231,24 @@ impl Scene {
         // Advance Scene3D controllers AFTER motion property writes and completed
         // exits so animated ScriptInput* values reach `update(self)` and
         // `advance(self, dt)` on the exact same frame without double-stepping.
-        let scene3d_mode = if run_scene3d_advance {
-            Scene3dAdvanceMode::Frame
+        // During settle rounds (`!run_scene3d_advance`), defer the single
+        // `SettleDirty` pass until after the final post-motion/flight layout
+        // solve and `notify_resize` so controllers never run `advance(0.0)`
+        // twice or observe an intermediate layout size within one settlement.
+        let mut scene3d = if run_scene3d_advance {
+            let s3d = self
+                .scene3d
+                .advance_inner(dt, &self.tree, Scene3dAdvanceMode::Frame);
+            self.drain_scene3d_events_ordered();
+            if s3d.scenes_advanced > 0 || (dt > 0.0 && s3d.owes_time) {
+                self.revision = self.revision.saturating_add(1);
+            }
+            s3d
         } else {
-            Scene3dAdvanceMode::SettleDirty
+            Scene3dAdvanceStats::default()
         };
-        let mut scene3d = self.scene3d.advance_inner(dt, &self.tree, scene3d_mode);
-        self.drain_scene3d_events_ordered();
-        if scene3d.scenes_advanced > 0 || (dt > 0.0 && scene3d.owes_time) {
-            self.revision = self.revision.saturating_add(1);
-        }
-        if motion_mutated_gpu_node && self.scene3d.any_owes_time(&self.tree) {
+        if run_scene3d_advance && motion_mutated_gpu_node && self.scene3d.any_owes_time(&self.tree)
+        {
             scene3d.owes_time = true;
         }
 
@@ -7607,14 +7614,25 @@ impl Scene {
             if any_resized {
                 self.drain_scene3d_events_ordered();
                 self.revision = self.revision.saturating_add(1);
-                if !self.scene3d.has_dirty_settle_advance(&self.tree)
+                if run_scene3d_advance
+                    && !self.scene3d.has_dirty_settle_advance(&self.tree)
                     && self.scene3d.any_owes_time(&self.tree)
                 {
                     scene3d.owes_time = true;
                 }
             }
         }
-        if !self.scene3d.is_empty() && self.scene3d.has_dirty_settle_advance(&self.tree) {
+        if !run_scene3d_advance {
+            if !self.scene3d.is_empty() {
+                scene3d = self
+                    .scene3d
+                    .advance_inner(0.0, &self.tree, Scene3dAdvanceMode::SettleDirty);
+                if scene3d.scenes_advanced > 0 {
+                    self.revision = self.revision.saturating_add(1);
+                }
+                self.drain_scene3d_events_ordered();
+            }
+        } else if !self.scene3d.is_empty() && self.scene3d.has_dirty_settle_advance(&self.tree) {
             let post_scene3d = self.scene3d.settle_dirty_post_layout(&self.tree);
             if post_scene3d.scenes_advanced > 0 {
                 self.revision = self.revision.saturating_add(1);
