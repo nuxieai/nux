@@ -2712,7 +2712,9 @@ impl ContextMetal {
             _ => true,
         };
         if changed {
-            if !matches!(&*self.m_external_state, ExternalCommandBufferState::None) {
+            if matches!(&*self.m_external_state, ExternalCommandBufferState::Recording)
+                || self.m_pipelining.has_suspended_external()
+            {
                 let _ = self.finish_frame_internal(false);
             } else {
                 self.m_pipelining.clear_active_recording_cb();
@@ -2726,7 +2728,9 @@ impl ContextMetal {
     // void ContextMetal::beginFrame(const FrameDescriptor&)
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     pub fn beginFrame(&mut self, _descriptor: &FrameDescriptor) {
-        if !matches!(&*self.m_external_state, ExternalCommandBufferState::None) {
+        if matches!(&*self.m_external_state, ExternalCommandBufferState::Recording)
+            || self.m_pipelining.has_suspended_external()
+        {
             let _ = self.finish_frame_internal(false);
         }
         // Gate CPU recording only when the in-flight frame ring is full so
@@ -2801,25 +2805,12 @@ impl ContextMetal {
             );
             return false;
         }
-        let resume_same_cb = match &*self.m_external_state {
-            ExternalCommandBufferState::Suspended(existing) => {
+        if matches!(&*self.m_external_state, ExternalCommandBufferState::Recording)
+            && self.m_mtlCommandBuffer.as_ref().is_some_and(|existing| {
                 Retained::as_ptr(existing) == Retained::as_ptr(&command_buffer)
-            }
-            ExternalCommandBufferState::Recording => self
-                .m_mtlCommandBuffer
-                .as_ref()
-                .is_some_and(|existing| {
-                    Retained::as_ptr(existing) == Retained::as_ptr(&command_buffer)
-                }),
-            ExternalCommandBufferState::None => false,
-        };
-        if resume_same_cb {
-            if let ExternalCommandBufferState::Suspended(existing) = core::mem::replace(
-                &mut *self.m_external_state,
-                ExternalCommandBufferState::Recording,
-            ) {
-                *self.m_mtlCommandBuffer = Some(existing);
-            } else if self.m_mtlCommandBuffer.is_some() {
+            })
+        {
+            if self.m_mtlCommandBuffer.is_some() {
                 let pending = self.base.pendingFrame();
                 if !pending.borrow().empty() {
                     crate::ore_cmd::ore_replay::replayCommandBuffer(self, &pending.borrow(), None);
@@ -2829,7 +2820,21 @@ impl ContextMetal {
             self.base.pendingFrame().borrow_mut().reset();
             return true;
         }
-        if !matches!(&*self.m_external_state, ExternalCommandBufferState::None) {
+        if let Some((serial, existing_cb, deferred_bind_groups)) = self
+            .m_pipelining
+            .take_suspended_external_matching(&command_buffer)
+        {
+            *self.m_external_state = ExternalCommandBufferState::Recording;
+            *self.m_deferredBindGroups = deferred_bind_groups;
+            self.m_pipelining
+                .set_active_recording_cb(Some((serial, existing_cb.clone())));
+            *self.m_mtlCommandBuffer = Some(existing_cb);
+            self.base.pendingFrame().borrow_mut().reset();
+            return true;
+        }
+        if matches!(&*self.m_external_state, ExternalCommandBufferState::Recording)
+            || self.m_pipelining.has_suspended_external()
+        {
             let _ = self.finish_frame_internal(false);
         }
         self.prune_retired_commands();
@@ -2850,7 +2855,8 @@ impl ContextMetal {
     /// committing the command buffer. A subsequent
     /// `begin_frame_with_external_command_buffer` with the same
     /// `MTLCommandBuffer` resumes on the same serial and pipelining slot;
-    /// `end_frame_external()` finalizes the command buffer once before commit.
+    /// `end_frame_external()` (or `ExternalBatchFinalizer`) finalizes the
+    /// command buffer once before commit.
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     pub fn suspend_external_command_buffer(&mut self) -> bool {
         if !matches!(&*self.m_external_state, ExternalCommandBufferState::Recording) {
@@ -2868,7 +2874,11 @@ impl ContextMetal {
             self.m_pipelining.clear_active_recording_cb();
             return false;
         };
-        *self.m_external_state = ExternalCommandBufferState::Suspended(command_buffer);
+        let serial = self.currentSerial();
+        let deferred = core::mem::take(&mut *self.m_deferredBindGroups);
+        *self.m_external_state = ExternalCommandBufferState::None;
+        self.m_pipelining
+            .store_suspended_external(serial, command_buffer, deferred);
         true
     }
 
@@ -2879,12 +2889,13 @@ impl ContextMetal {
         // Drain every committed in-flight frame first (previously `waitForGPU`
         // only checked `m_mtlCommandBuffer`, which is `None` after `endFrame`).
         self.drain_committed_in_flight();
-        let active_cb = self.m_mtlCommandBuffer.as_ref().or_else(|| match &*self.m_external_state {
-            ExternalCommandBufferState::Suspended(cb) => Some(cb),
-            ExternalCommandBufferState::None | ExternalCommandBufferState::Recording => None,
-        });
+        let active_cb = self
+            .m_mtlCommandBuffer
+            .as_ref()
+            .cloned()
+            .or_else(|| self.m_pipelining.suspended_external_cb_clone());
         if let Some(command_buffer) = active_cb
-            && command_buffer.status() != MTLCommandBufferStatus::NotEnqueued
+            && is_command_buffer_committed(command_buffer.status())
         {
             command_buffer.waitUntilCompleted();
         }
@@ -2894,7 +2905,8 @@ impl ContextMetal {
     // void ContextMetal::endFrame()
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     pub fn endFrame(&mut self) {
-        let should_commit = matches!(&*self.m_external_state, ExternalCommandBufferState::None);
+        let should_commit = matches!(&*self.m_external_state, ExternalCommandBufferState::None)
+            && !self.m_pipelining.has_suspended_external();
         let _ = self.finish_frame_internal(should_commit);
     }
 
@@ -2913,18 +2925,17 @@ impl ContextMetal {
     /// buffers can never leak uncommitted.
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     pub fn end_frame_external(&mut self) -> Option<MetalSubmissionCompletion> {
-        let should_commit = matches!(&*self.m_external_state, ExternalCommandBufferState::None);
+        let should_commit = matches!(&*self.m_external_state, ExternalCommandBufferState::None)
+            && !self.m_pipelining.has_suspended_external();
         self.finish_frame_internal(should_commit)
     }
 
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     fn finish_frame_internal(&mut self, commit: bool) -> Option<MetalSubmissionCompletion> {
-        if let ExternalCommandBufferState::Suspended(command_buffer) = core::mem::replace(
+        let _ = core::mem::replace(
             &mut *self.m_external_state,
             ExternalCommandBufferState::None,
-        ) {
-            *self.m_mtlCommandBuffer = Some(command_buffer);
-        }
+        );
         // if (m_mtlCommandBuffer) {
         //     if (!m_pendingFrame.empty()) {
         //         cmd::replayCommandBuffer(*this, m_pendingFrame);
@@ -2939,99 +2950,28 @@ impl ContextMetal {
                 pending.borrow_mut().reset();
             }
         }
+        let target = if let Some(command_buffer) = self.m_mtlCommandBuffer.take() {
+            Some((
+                self.currentSerial(),
+                command_buffer,
+                core::mem::take(&mut *self.m_deferredBindGroups),
+            ))
+        } else {
+            self.m_pipelining.take_any_suspended_external()
+        };
         self.m_pipelining.clear_active_recording_cb();
         self.prune_retired_commands();
-        if let Some(command_buffer) = self.m_mtlCommandBuffer.take() {
-            // Capture the exact authored deferred owner vector and clear it
-            // before publishing the completed serial, as in the pinned block.
-            let finishedSerial = self.currentSerial();
-            let deferredBindGroups =
-                Arc::new(Mutex::new(core::mem::take(&mut *self.m_deferredBindGroups)));
-            if command_buffer.status() != MTLCommandBufferStatus::NotEnqueued {
-                // Guard Metal's contract: `addCompletedHandler:` cannot be
-                // installed after commit. Drain synchronously before dropping
-                // deferred bind groups and advance serial retirement cleanly.
-                command_buffer.waitUntilCompleted();
-                deferredBindGroups
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear();
-                let mut guard =
-                    self.m_pipelining
-                        .record_submitted_with_state(finishedSerial, true, None);
-                guard.mark_serial_completed();
-                let message = "Metal external command buffer was already committed before ORE finalization"
-                    .to_owned();
-                self.m_pipelining.record_error(message.clone());
-                let submission = MetalSubmissionCompletion::new();
-                submission.complete(Err(message));
-                guard.retire();
-                *self.m_lastSubmission = Some(submission.clone());
-                return Some(submission);
-            }
-            let submission = MetalSubmissionCompletion::new();
-            let submission_for_handler = submission.clone();
-            let submission_for_drop = submission.clone();
-            let pipelining_for_handler = Arc::clone(&*self.m_pipelining);
-            let pipelining_for_drop = Arc::clone(&*self.m_pipelining);
-            let in_flight_guard =
-                Mutex::new(Some(self.m_pipelining.record_submitted_with_state(
-                    finishedSerial,
+        if let Some((finished_serial, command_buffer, deferred_bind_groups)) = target {
+            let (submission, committed_in_flight) = self
+                .m_pipelining
+                .finalize_metal_command_buffer(
+                    finished_serial,
+                    command_buffer,
+                    deferred_bind_groups,
                     commit,
-                    Some(Box::new(move || {
-                        let message =
-                            "Metal command buffer completion handler dropped without invocation"
-                                .to_owned();
-                        pipelining_for_drop.record_error(message.clone());
-                        submission_for_drop.complete(Err(message));
-                    })),
-                )));
-
-            let completion = block2::RcBlock::new(
-                move |command_buffer: std::ptr::NonNull<
-                    ProtocolObject<dyn objc2_metal::MTLCommandBuffer>,
-                >| {
-                    // SAFETY: Metal supplies the live command buffer for the
-                    // duration of its copied completion block.
-                    let command_buffer = unsafe { command_buffer.as_ref() };
-                    let result = command_buffer_completion_result(
-                        command_buffer.status(),
-                        command_buffer
-                            .error()
-                            .map(|error| format!("Metal command buffer failed: {error:?}")),
-                    );
-                    if let Err(ref error) = result {
-                        pipelining_for_handler.record_error(error.clone());
-                    }
-                    let taken_guard = in_flight_guard
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take();
-                    if let Some(mut guard) = taken_guard {
-                        complete_in_flight_submission(&deferredBindGroups, &mut guard, || {
-                            submission_for_handler.complete(result);
-                        });
-                    } else {
-                        let mut deferred = deferredBindGroups
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        deferred.clear();
-                        submission_for_handler.complete(result);
-                    }
-                },
-            );
-            // Metal copies the completion block and invokes it on an internal
-            // thread. Every captured owner is retained until that callback runs.
-            unsafe {
-                command_buffer.addCompletedHandler(std::ptr::from_ref(&*completion).cast_mut());
-            }
-            if commit {
-                command_buffer.commit();
-                self.m_inFlightCommands
-                    .push_back((finishedSerial, command_buffer));
-            } else {
-                self.m_pendingExternalCommands
-                    .push_back((finishedSerial, command_buffer));
+                );
+            if let Some(in_flight) = committed_in_flight {
+                self.m_inFlightCommands.push_back(in_flight);
             }
             *self.m_lastSubmission = Some(submission.clone());
             Some(submission)
@@ -6178,12 +6118,34 @@ fragment float4 fs_main(texture2d<float> tex [[texture(0)]], sampler samp [[samp
             );
         }
 
-        // 2. If a caller commits a suspended external CB directly behind ORE's
+        // 2. Calling `enqueue()` (without `commit()`) before `end_frame_external()`
+        //    must NOT deadlock waiting for completion; it installs the completion
+        //    handler cleanly and completes once the caller commits.
+        let enqueued_cb = queue.commandBuffer().expect("enqueued external CB");
+        assert!(context.begin_frame_with_external_command_buffer(
+            &FrameDescriptor::new(0, 1),
+            enqueued_cb.clone(),
+        ));
+        enqueued_cb.enqueue();
+        assert_eq!(enqueued_cb.status(), MTLCommandBufferStatus::Enqueued);
+        let enqueued_sub = context
+            .end_frame_external()
+            .expect("enqueued external submission");
+        assert_eq!(
+            enqueued_cb.status(),
+            MTLCommandBufferStatus::Enqueued,
+            "end_frame_external must not commit or deadlock on Enqueued CB"
+        );
+        enqueued_cb.commit();
+        context.notify_external_command_buffers_committed();
+        assert_eq!(enqueued_sub.wait(), Ok(()));
+
+        // 3. If a caller commits a suspended external CB directly behind ORE's
         //    back, `end_frame_external()` must NOT call `addCompletedHandler:`
         //    post-commit; it drains and retires cleanly under MTL_DEBUG_LAYER=1.
         let cb = queue.commandBuffer().expect("external CB");
         assert!(context.begin_frame_with_external_command_buffer(
-            &FrameDescriptor::new(0, 1),
+            &FrameDescriptor::new(0, 2),
             cb.clone(),
         ));
         assert!(context.suspend_external_command_buffer());

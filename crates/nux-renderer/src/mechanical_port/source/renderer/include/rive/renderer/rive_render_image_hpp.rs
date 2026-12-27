@@ -259,6 +259,9 @@ struct AttachedImageExecutionDomain {
     resource_domain: RenderResourceDomain,
     // Retains the actual backend execution owner until after source teardown.
     _domain_guard: Rc<dyn Any>,
+    // Optional RAII lease (e.g., adopted Metal texture hazard registration)
+    // dropped when the last `RiveRenderImageHandle` clone releases.
+    _extra_owner: Option<Rc<dyn Any>>,
 }
 
 pub struct RiveRenderImageHandle {
@@ -296,7 +299,19 @@ impl RiveRenderImageHandle {
         resource_domain: RenderResourceDomain,
         domain_guard: Rc<dyn Any>,
     ) -> Self {
-        self.attach_execution_domain(resource_domain, domain_guard);
+        self.attach_execution_domain_with_owner(resource_domain, domain_guard, None);
+        self
+    }
+
+    /// Attach the opaque execution domain alongside an optional RAII lease
+    /// dropped once the final image handle clone releases.
+    pub(crate) fn with_execution_domain_and_owner(
+        self,
+        resource_domain: RenderResourceDomain,
+        domain_guard: Rc<dyn Any>,
+        extra_owner: Option<Rc<dyn Any>>,
+    ) -> Self {
+        self.attach_execution_domain_with_owner(resource_domain, domain_guard, extra_owner);
         self
     }
 
@@ -308,11 +323,21 @@ impl RiveRenderImageHandle {
         resource_domain: RenderResourceDomain,
         domain_guard: Rc<dyn Any>,
     ) {
+        self.attach_execution_domain_with_owner(resource_domain, domain_guard, None);
+    }
+
+    fn attach_execution_domain_with_owner(
+        &self,
+        resource_domain: RenderResourceDomain,
+        domain_guard: Rc<dyn Any>,
+        extra_owner: Option<Rc<dyn Any>>,
+    ) {
         assert!(
             self.execution_domain
                 .set(AttachedImageExecutionDomain {
                     resource_domain,
                     _domain_guard: domain_guard,
+                    _extra_owner: extra_owner,
                 })
                 .is_ok(),
             "image execution domain already attached"

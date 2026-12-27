@@ -186,6 +186,28 @@ unsafe impl Send for SendSyncMetalCommandBuffer {}
 unsafe impl Sync for SendSyncMetalCommandBuffer {}
 
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+#[inline]
+pub(crate) fn is_command_buffer_committed(status: MTLCommandBufferStatus) -> bool {
+    !matches!(
+        status,
+        MTLCommandBufferStatus::NotEnqueued | MTLCommandBufferStatus::Enqueued
+    )
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub(crate) fn command_buffer_completion_result_from_status(
+    status: MTLCommandBufferStatus,
+    error: Option<String>,
+) -> Result<(), String> {
+    if status == MTLCommandBufferStatus::Completed {
+        Ok(())
+    } else {
+        Err(error
+            .unwrap_or_else(|| format!("Metal command buffer completed with status {status:?}")))
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 pub(crate) enum UncommittedTextureHazard {
     None,
     ActiveCommandBuffer {
@@ -195,17 +217,61 @@ pub(crate) enum UncommittedTextureHazard {
     ActiveRenderPass,
 }
 
-/// Lock-free-to-acquire handle bridging shared Rive `MTLCommandBuffer` and
-/// adopted-texture lifecycle events into ORE's `FramePipeliningState` without
-/// borrowing `RefCell<ContextMetal>`.
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-#[derive(Clone)]
-pub struct ExternalRiveHazardBridge {
-    pipelining: Arc<FramePipeliningState>,
+#[derive(Default)]
+struct ExternalRiveHazardInner {
+    /// Live adopted `RiveRenderImage` refcounts keyed by root `MTLTexture` pointer.
+    live_adopted_refcounts: HashMap<usize, usize>,
+    /// Adopted or blitted texture identities dropped/uploaded during the current
+    /// uncommitted Rive `SharedFrameCommandBuffer`. Promoted into
+    /// `retiring_until_cb` when that CB commits, or cleared if discarded empty.
+    pending_uncommitted_textures: HashSet<usize>,
+    /// Retired adopted or blitted texture identities fenced until a specific
+    /// committed Rive CB completes (pruned as soon as that CB finishes).
+    retiring_until_cb: Vec<(usize, SendSyncMetalCommandBuffer)>,
+    uncommitted_rive_cb: Option<SendSyncMetalCommandBuffer>,
+    committed_rive_cbs: VecDeque<SendSyncMetalCommandBuffer>,
+}
+
+/// Shared hazard tracker between `MechanicalRenderContext` (Rive) and
+/// `ORE::ContextMetal` created eagerly before ORE exists so early
+/// `adopt_metal_image_texture` registrations are never missed, unrelated ORE
+/// textures never suffer false Rive hazards, and adopted texture identities
+/// retire cleanly as soon as their owners and in-flight GPU CBs release.
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+#[derive(Clone, Default)]
+pub struct ExternalRiveHazardTracker {
+    inner: Arc<Mutex<ExternalRiveHazardInner>>,
+}
+
+/// RAII lease attached to an adopted `RiveRenderImageHandle` that retires its
+/// root `MTLTexture` identity once the last image owner drops and any active or
+/// in-flight Rive command buffers referencing it complete.
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+pub struct AdoptedTextureLease {
+    tracker: ExternalRiveHazardTracker,
+    texture_id: usize,
 }
 
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-impl ExternalRiveHazardBridge {
+impl Drop for AdoptedTextureLease {
+    fn drop(&mut self) {
+        self.tracker.release_adopted_texture(self.texture_id);
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+impl ExternalRiveHazardTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock_inner(&self) -> MutexGuard<'_, ExternalRiveHazardInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn root_texture_identity(texture: &ProtocolObject<dyn MTLTexture>) -> usize {
         if let Some(mut parent) = texture.parentTexture() {
             while let Some(next) = parent.parentTexture() {
@@ -217,15 +283,71 @@ impl ExternalRiveHazardBridge {
         }
     }
 
-    /// Marks `texture`'s underlying root `MTLTexture` as exposed to Rive
-    /// (`adopt_metal_image_texture`) so subsequent CPU `replaceRegion` uploads
-    /// fence against committed Rive command buffers even when ORE never bound
-    /// the texture itself.
-    pub fn mark_rive_adopted_texture(&self, texture: &ProtocolObject<dyn MTLTexture>) {
-        let id = Self::root_texture_identity(texture);
-        if id != 0 {
-            self.pipelining.record_rive_adopted_texture(id);
+    fn prune_completed(inner: &mut ExternalRiveHazardInner) {
+        inner.committed_rive_cbs.retain(|entry| {
+            !matches!(
+                entry.0.status(),
+                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+            )
+        });
+        inner.retiring_until_cb.retain(|(_, cb)| {
+            !matches!(
+                cb.0.status(),
+                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+            )
+        });
+    }
+
+    /// Acquires a live adoption lease for `texture`'s root `MTLTexture`
+    /// identity. While this lease is alive (or while its retiring CB is still
+    /// executing on the GPU), ORE `TextureMetal::uploadImpl` fences against
+    /// uncommitted and committed Rive command buffers.
+    pub fn acquire_adopted_texture(
+        &self,
+        texture: &ProtocolObject<dyn MTLTexture>,
+    ) -> AdoptedTextureLease {
+        let texture_id = Self::root_texture_identity(texture);
+        if texture_id != 0 {
+            let mut inner = self.lock_inner();
+            Self::prune_completed(&mut inner);
+            let count = inner.live_adopted_refcounts.entry(texture_id).or_insert(0);
+            *count = count.saturating_add(1);
         }
+        AdoptedTextureLease {
+            tracker: self.clone(),
+            texture_id,
+        }
+    }
+
+    fn release_adopted_texture(&self, texture_id: usize) {
+        if texture_id == 0 {
+            return;
+        }
+        let mut inner = self.lock_inner();
+        Self::prune_completed(&mut inner);
+        if let Some(count) = inner.live_adopted_refcounts.get_mut(&texture_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                inner.live_adopted_refcounts.remove(&texture_id);
+                if inner.uncommitted_rive_cb.is_some() {
+                    inner.pending_uncommitted_textures.insert(texture_id);
+                } else if let Some(latest_cb) =
+                    inner.committed_rive_cbs.back().map(|cb| cb.0.clone())
+                {
+                    inner
+                        .retiring_until_cb
+                        .push((texture_id, SendSyncMetalCommandBuffer(latest_cb)));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn record_blitted_texture(&self, texture_id: usize) {
+        if texture_id == 0 {
+            return;
+        }
+        let mut inner = self.lock_inner();
+        inner.pending_uncommitted_textures.insert(texture_id);
     }
 
     /// Records or clears the currently open uncommitted `SharedFrameCommandBuffer`
@@ -234,16 +356,9 @@ impl ExternalRiveHazardBridge {
         &self,
         command_buffer: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     ) {
-        self.pipelining.set_uncommitted_rive_cb(command_buffer);
-    }
-
-    /// Promotes a committed Rive command buffer into the in-flight Rive CB set
-    /// and clears it as the uncommitted Rive CB if matching.
-    pub fn record_committed_rive_cb(
-        &self,
-        command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-    ) {
-        self.pipelining.record_committed_rive_cb(command_buffer);
+        let mut inner = self.lock_inner();
+        inner.uncommitted_rive_cb = command_buffer.map(SendSyncMetalCommandBuffer);
+        Self::prune_completed(&mut inner);
     }
 
     /// Clears the uncommitted Rive CB if it matches `command_buffer` (used when
@@ -252,9 +367,201 @@ impl ExternalRiveHazardBridge {
         &self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     ) {
-        self.pipelining
-            .clear_uncommitted_rive_cb_if_matching(command_buffer);
+        let mut inner = self.lock_inner();
+        if inner.uncommitted_rive_cb.as_ref().is_some_and(|existing| {
+            Retained::as_ptr(&existing.0) == std::ptr::from_ref(command_buffer)
+        }) {
+            inner.uncommitted_rive_cb = None;
+            inner.pending_uncommitted_textures.clear();
+        }
+        Self::prune_completed(&mut inner);
     }
+
+    /// Promotes a committed Rive command buffer into the in-flight Rive CB set,
+    /// preserving any uncommitted blitted/retiring texture fences on that exact
+    /// command buffer BEFORE pruning already-completed older CBs.
+    pub fn record_committed_rive_cb(
+        &self,
+        command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    ) {
+        let mut inner = self.lock_inner();
+        let was_uncommitted = inner.uncommitted_rive_cb.as_ref().is_some_and(|existing| {
+            Retained::as_ptr(&existing.0) == Retained::as_ptr(&command_buffer)
+        });
+        if was_uncommitted {
+            inner.uncommitted_rive_cb = None;
+        }
+        let pending_textures = if was_uncommitted {
+            core::mem::take(&mut inner.pending_uncommitted_textures)
+        } else {
+            HashSet::new()
+        };
+        let status = command_buffer.status();
+        let in_flight = is_command_buffer_committed(status)
+            && !matches!(
+                status,
+                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+            );
+        if in_flight {
+            for tex_id in pending_textures {
+                inner.retiring_until_cb.push((
+                    tex_id,
+                    SendSyncMetalCommandBuffer(command_buffer.clone()),
+                ));
+            }
+            inner
+                .committed_rive_cbs
+                .push_back(SendSyncMetalCommandBuffer(command_buffer));
+        }
+        Self::prune_completed(&mut inner);
+    }
+
+    pub(crate) fn uncommitted_cb_for_exposed_texture(
+        &self,
+        texture_id: usize,
+    ) -> Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        if texture_id == 0 {
+            return None;
+        }
+        let mut inner = self.lock_inner();
+        Self::prune_completed(&mut inner);
+        let exposed = inner.live_adopted_refcounts.contains_key(&texture_id)
+            || inner.pending_uncommitted_textures.contains(&texture_id)
+            || inner
+                .retiring_until_cb
+                .iter()
+                .any(|(id, _)| *id == texture_id);
+        if !exposed {
+            return None;
+        }
+        inner
+            .uncommitted_rive_cb
+            .as_ref()
+            .filter(|cb| !is_command_buffer_committed(cb.0.status()))
+            .map(|cb| cb.0.clone())
+    }
+
+    pub(crate) fn wait_for_committed_reads(&self, texture_id: usize) {
+        if texture_id == 0 {
+            return;
+        }
+        let pending: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>> = {
+            let mut inner = self.lock_inner();
+            Self::prune_completed(&mut inner);
+            let live_or_pending = inner.live_adopted_refcounts.contains_key(&texture_id)
+                || inner.pending_uncommitted_textures.contains(&texture_id);
+            if live_or_pending {
+                inner
+                    .committed_rive_cbs
+                    .iter()
+                    .filter(|entry| is_command_buffer_committed(entry.0.status()))
+                    .map(|entry| entry.0.clone())
+                    .collect()
+            } else {
+                inner
+                    .retiring_until_cb
+                    .iter()
+                    .filter(|(id, cb)| *id == texture_id && is_command_buffer_committed(cb.0.status()))
+                    .map(|(_, cb)| cb.0.clone())
+                    .collect()
+            }
+        };
+        if pending.is_empty() {
+            return;
+        }
+        for cb in pending {
+            if is_command_buffer_committed(cb.status()) {
+                cb.waitUntilCompleted();
+            }
+        }
+        let mut inner = self.lock_inner();
+        Self::prune_completed(&mut inner);
+    }
+
+    pub(crate) fn drain_committed(&self) {
+        let pending: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>> = {
+            let mut inner = self.lock_inner();
+            inner.uncommitted_rive_cb = None;
+            inner.pending_uncommitted_textures.clear();
+            Self::prune_completed(&mut inner);
+            let mut cbs: Vec<_> = inner
+                .committed_rive_cbs
+                .drain(..)
+                .map(|entry| entry.0)
+                .collect();
+            for (_, cb) in inner.retiring_until_cb.drain(..) {
+                cbs.push(cb.0);
+            }
+            cbs
+        };
+        for cb in pending {
+            if is_command_buffer_committed(cb.status()) {
+                cb.waitUntilCompleted();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn tracked_adopted_count_for_test(&self) -> usize {
+        let mut inner = self.lock_inner();
+        Self::prune_completed(&mut inner);
+        inner
+            .live_adopted_refcounts
+            .len()
+            .saturating_add(inner.pending_uncommitted_textures.len())
+            .saturating_add(inner.retiring_until_cb.len())
+    }
+}
+
+/// Lock-free-to-acquire handle allowing `MechanicalRenderContext` to finalize
+/// a **suspended** ORE external command buffer and promote committed external
+/// command buffers even while a caller holds a `Factory::ore()` `RefCell` borrow.
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+#[derive(Clone)]
+pub struct ExternalBatchFinalizer {
+    pipelining: Arc<FramePipeliningState>,
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+impl ExternalBatchFinalizer {
+    /// Finalizes the suspended external ORE frame on `command_buffer` (installing
+    /// ORE's single completion handler without committing) if ORE is currently
+    /// suspended on that exact command buffer. Returns `None` if ORE is not
+    /// suspended on `command_buffer`.
+    pub fn finalize_suspended_external_cb(
+        &self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Option<MetalSubmissionCompletion> {
+        let (serial, cb, deferred) = self
+            .pipelining
+            .take_suspended_external_matching(command_buffer)?;
+        let (submission, _) = self.pipelining.finalize_metal_command_buffer(
+            serial,
+            cb,
+            deferred,
+            false,
+        );
+        Some(submission)
+    }
+
+    /// Promotes any finalized external command buffers that have now been
+    /// committed by the caller into ORE's committed in-flight set.
+    pub fn notify_external_command_buffers_committed(&self) {
+        self.pipelining.promote_committed_external_commands();
+    }
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+type SuspendedExternalPayload = (u64, RetainedMetalCommandBuffer, Vec<AnyResourceHandle>);
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+type SubmittedMetalCommand = (u64, RetainedMetalCommandBuffer);
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+struct SuspendedExternalState {
+    serial: u64,
+    command_buffer: SendSyncMetalCommandBuffer,
+    deferred_bind_groups: Vec<AnyResourceHandle>,
 }
 
 pub(crate) struct ActiveRenderPassGuard {
@@ -270,8 +577,6 @@ impl Drop for ActiveRenderPassGuard {
 pub(crate) enum ExternalCommandBufferState {
     None,
     Recording,
-    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-    Suspended(RetainedMetalCommandBuffer),
 }
 
 struct InFlightEntry {
@@ -294,13 +599,13 @@ struct FramePipeliningInner {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     active_recording_cb: Option<(u64, SendSyncMetalCommandBuffer)>,
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-    uncommitted_rive_cb: Option<SendSyncMetalCommandBuffer>,
+    suspended_external: Option<SuspendedExternalState>,
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-    committed_rive_cbs: VecDeque<SendSyncMetalCommandBuffer>,
+    pending_external_commands: VecDeque<(u64, SendSyncMetalCommandBuffer)>,
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-    rive_adopted_textures: HashSet<usize>,
+    promoted_external_commands: VecDeque<(u64, SendSyncMetalCommandBuffer)>,
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-    blitted_rive_textures: HashSet<usize>,
+    rive_hazard_tracker: Option<ExternalRiveHazardTracker>,
     active_render_passes: usize,
     pending_error: Option<String>,
     had_error: bool,
@@ -341,13 +646,13 @@ impl FramePipeliningState {
                 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
                 active_recording_cb: None,
                 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-                uncommitted_rive_cb: None,
+                suspended_external: None,
                 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-                committed_rive_cbs: VecDeque::new(),
+                pending_external_commands: VecDeque::new(),
                 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-                rive_adopted_textures: HashSet::new(),
+                promoted_external_commands: VecDeque::new(),
                 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-                blitted_rive_textures: HashSet::new(),
+                rive_hazard_tracker: None,
                 active_render_passes: 0,
                 pending_error: None,
                 had_error: false,
@@ -444,109 +749,281 @@ impl FramePipeliningState {
     }
 
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-    pub(crate) fn record_rive_adopted_texture(&self, texture_id: usize) {
-        if texture_id != 0 {
-            self.lock_inner().rive_adopted_textures.insert(texture_id);
-        }
+    pub(crate) fn attach_rive_hazard_tracker(&self, tracker: Option<ExternalRiveHazardTracker>) {
+        self.lock_inner().rive_hazard_tracker = tracker;
     }
 
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     pub(crate) fn record_blitted_rive_texture(&self, texture_id: usize) {
-        if texture_id != 0 {
-            self.lock_inner().blitted_rive_textures.insert(texture_id);
+        let tracker = self.lock_inner().rive_hazard_tracker.clone();
+        if let Some(tracker) = tracker {
+            tracker.record_blitted_texture(texture_id);
         }
     }
 
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-    fn prune_completed_rive_cbs(inner: &mut FramePipeliningInner) {
-        inner.committed_rive_cbs.retain(|entry| {
-            !matches!(
-                entry.0.status(),
-                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
-            )
-        });
-        if inner.committed_rive_cbs.is_empty() && inner.uncommitted_rive_cb.is_none() {
-            inner.blitted_rive_textures.clear();
-        }
-    }
-
-    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-    pub(crate) fn set_uncommitted_rive_cb(
+    pub(crate) fn store_suspended_external(
         &self,
-        command_buffer: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+        serial: u64,
+        command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        deferred_bind_groups: Vec<AnyResourceHandle>,
     ) {
-        let mut inner = self.lock_inner();
-        inner.uncommitted_rive_cb = command_buffer.map(SendSyncMetalCommandBuffer);
-        Self::prune_completed_rive_cbs(&mut inner);
+        self.lock_inner().suspended_external = Some(SuspendedExternalState {
+            serial,
+            command_buffer: SendSyncMetalCommandBuffer(command_buffer),
+            deferred_bind_groups,
+        });
     }
 
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-    pub(crate) fn clear_uncommitted_rive_cb_if_matching(
+    pub(crate) fn has_suspended_external(&self) -> bool {
+        self.lock_inner().suspended_external.is_some()
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    pub(crate) fn suspended_external_matches(
         &self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
-    ) {
-        let mut inner = self.lock_inner();
-        if inner
-            .uncommitted_rive_cb
+    ) -> bool {
+        self.lock_inner()
+            .suspended_external
             .as_ref()
-            .is_some_and(|existing| Retained::as_ptr(&existing.0) == std::ptr::from_ref(command_buffer))
-        {
-            inner.uncommitted_rive_cb = None;
-        }
-        Self::prune_completed_rive_cbs(&mut inner);
+            .is_some_and(|state| {
+                Retained::as_ptr(&state.command_buffer.0) == std::ptr::from_ref(command_buffer)
+            })
     }
 
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-    pub(crate) fn record_committed_rive_cb(
+    pub(crate) fn suspended_external_cb_clone(
         &self,
-        command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-    ) {
-        let mut inner = self.lock_inner();
-        if inner
-            .uncommitted_rive_cb
+    ) -> Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        self.lock_inner()
+            .suspended_external
             .as_ref()
-            .is_some_and(|existing| Retained::as_ptr(&existing.0) == Retained::as_ptr(&command_buffer))
-        {
-            inner.uncommitted_rive_cb = None;
+            .map(|state| state.command_buffer.0.clone())
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    pub(crate) fn take_suspended_external_matching(
+        &self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Option<SuspendedExternalPayload> {
+        let mut inner = self.lock_inner();
+        let matches = inner
+            .suspended_external
+            .as_ref()
+            .is_some_and(|state| {
+                Retained::as_ptr(&state.command_buffer.0) == std::ptr::from_ref(command_buffer)
+            });
+        if !matches {
+            return None;
         }
-        Self::prune_completed_rive_cbs(&mut inner);
-        if !matches!(
-            command_buffer.status(),
-            MTLCommandBufferStatus::Completed
-                | MTLCommandBufferStatus::Error
-                | MTLCommandBufferStatus::NotEnqueued
-        ) {
+        let state = inner.suspended_external.take()?;
+        if inner.active_recording_cb.as_ref().is_some_and(|(_, cb)| {
+            Retained::as_ptr(&cb.0) == Retained::as_ptr(&state.command_buffer.0)
+        }) {
+            inner.active_recording_cb = None;
+        }
+        Some((
+            state.serial,
+            state.command_buffer.0,
+            state.deferred_bind_groups,
+        ))
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    pub(crate) fn take_any_suspended_external(&self) -> Option<SuspendedExternalPayload> {
+        let mut inner = self.lock_inner();
+        let state = inner.suspended_external.take()?;
+        if inner.active_recording_cb.as_ref().is_some_and(|(_, cb)| {
+            Retained::as_ptr(&cb.0) == Retained::as_ptr(&state.command_buffer.0)
+        }) {
+            inner.active_recording_cb = None;
+        }
+        Some((
+            state.serial,
+            state.command_buffer.0,
+            state.deferred_bind_groups,
+        ))
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    pub(crate) fn clear_suspended_external_on_drop(&self) {
+        let mut inner = self.lock_inner();
+        inner.active_recording_cb = None;
+        inner.suspended_external = None;
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    pub(crate) fn finalize_metal_command_buffer(
+        self: &Arc<Self>,
+        finished_serial: u64,
+        command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        deferred_bind_groups: Vec<AnyResourceHandle>,
+        commit: bool,
+    ) -> (MetalSubmissionCompletion, Option<SubmittedMetalCommand>) {
+        let deferred_bind_groups = Arc::new(Mutex::new(deferred_bind_groups));
+        if is_command_buffer_committed(command_buffer.status()) {
+            // Metal forbids `addCompletedHandler:` once committed (`>= Committed`).
+            // Wait synchronously so deferred bind groups never drop ahead of GPU
+            // completion, advance serial retirement, and report an error.
+            command_buffer.waitUntilCompleted();
+            deferred_bind_groups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            let mut guard = self.record_submitted_with_state(finished_serial, true, None);
+            guard.mark_serial_completed();
+            let message =
+                "Metal external command buffer was already committed before ORE finalization"
+                    .to_owned();
+            self.record_error(message.clone());
+            let submission = MetalSubmissionCompletion::new();
+            submission.complete(Err(message));
+            guard.retire();
+            return (submission, None);
+        }
+        let submission = MetalSubmissionCompletion::new();
+        let submission_for_handler = submission.clone();
+        let submission_for_drop = submission.clone();
+        let pipelining_for_handler = Arc::clone(self);
+        let pipelining_for_drop = Arc::clone(self);
+        let in_flight_guard = Mutex::new(Some(self.record_submitted_with_state(
+            finished_serial,
+            commit,
+            Some(Box::new(move || {
+                let message =
+                    "Metal command buffer completion handler dropped without invocation".to_owned();
+                pipelining_for_drop.record_error(message.clone());
+                submission_for_drop.complete(Err(message));
+            })),
+        )));
+
+        let completion = block2::RcBlock::new(
+            move |command_buffer: std::ptr::NonNull<
+                ProtocolObject<dyn objc2_metal::MTLCommandBuffer>,
+            >| {
+                // SAFETY: Metal supplies the live command buffer for the
+                // duration of its copied completion block.
+                let command_buffer = unsafe { command_buffer.as_ref() };
+                let result = command_buffer_completion_result_from_status(
+                    command_buffer.status(),
+                    command_buffer
+                        .error()
+                        .map(|error| format!("Metal command buffer failed: {error:?}")),
+                );
+                if let Err(ref error) = result {
+                    pipelining_for_handler.record_error(error.clone());
+                }
+                let taken_guard = in_flight_guard
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                {
+                    let mut deferred = deferred_bind_groups
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    deferred.clear();
+                }
+                if let Some(mut guard) = taken_guard {
+                    guard.mark_serial_completed();
+                    submission_for_handler.complete(result);
+                    guard.retire();
+                } else {
+                    submission_for_handler.complete(result);
+                }
+            },
+        );
+        // Metal allows `addCompletedHandler:` on both `NotEnqueued` and
+        // `Enqueued` command buffers; every captured owner is retained until
+        // Metal invokes the block.
+        unsafe {
+            command_buffer.addCompletedHandler(std::ptr::from_ref(&*completion).cast_mut());
+        }
+        if commit {
+            command_buffer.commit();
+            (submission, Some((finished_serial, command_buffer)))
+        } else {
+            self.lock_inner()
+                .pending_external_commands
+                .push_back((finished_serial, SendSyncMetalCommandBuffer(command_buffer)));
+            (submission, None)
+        }
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    pub(crate) fn promote_committed_external_commands(&self) {
+        let mut inner = self.lock_inner();
+        let mut still_pending = VecDeque::new();
+        let mut newly_committed_serials = Vec::new();
+        while let Some((serial, cb)) = inner.pending_external_commands.pop_front() {
+            if is_command_buffer_committed(cb.0.status()) {
+                newly_committed_serials.push(serial);
+                inner.promoted_external_commands.push_back((serial, cb));
+            } else {
+                still_pending.push_back((serial, cb));
+            }
+        }
+        inner.pending_external_commands = still_pending;
+        for serial in newly_committed_serials {
+            if let Some(entry) = inner.in_flight.iter_mut().find(|e| e.serial == serial) {
+                entry.committed = true;
+            }
+            let occupancy = Self::committed_fifo_occupancy(&inner);
+            inner.peak_in_flight = inner.peak_in_flight.max(occupancy);
+        }
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    pub(crate) fn take_promoted_external_commands(
+        &self,
+    ) -> Vec<(u64, Retained<ProtocolObject<dyn MTLCommandBuffer>>)> {
+        self.promote_committed_external_commands();
+        let mut inner = self.lock_inner();
+        let retired = inner.retired_serial;
+        inner
+            .pending_external_commands
+            .retain(|(serial, _)| *serial > retired);
+        inner
+            .promoted_external_commands
+            .drain(..)
+            .filter(|(serial, _)| *serial > retired)
+            .map(|(serial, cb)| (serial, cb.0))
+            .collect()
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    pub(crate) fn take_pending_external_commands_for_drop(
+        &self,
+    ) -> Vec<(u64, Retained<ProtocolObject<dyn MTLCommandBuffer>>)> {
+        let mut inner = self.lock_inner();
+        let mut all: Vec<_> = inner
+            .promoted_external_commands
+            .drain(..)
+            .map(|(serial, cb)| (serial, cb.0))
+            .collect();
+        all.extend(
             inner
-                .committed_rive_cbs
-                .push_back(SendSyncMetalCommandBuffer(command_buffer));
-        }
+                .pending_external_commands
+                .drain(..)
+                .map(|(serial, cb)| (serial, cb.0)),
+        );
+        all
     }
 
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     pub(crate) fn drain_committed_rive_cbs(&self) {
-        let pending: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>> = {
-            let mut inner = self.lock_inner();
-            inner.uncommitted_rive_cb = None;
-            Self::prune_completed_rive_cbs(&mut inner);
-            inner
-                .committed_rive_cbs
-                .drain(..)
-                .map(|entry| entry.0)
-                .collect()
-        };
-        for cb in pending {
-            if cb.status() != MTLCommandBufferStatus::NotEnqueued {
-                cb.waitUntilCompleted();
-            }
+        let tracker = self.lock_inner().rive_hazard_tracker.clone();
+        if let Some(tracker) = tracker {
+            tracker.drain_committed();
         }
-        self.lock_inner().blitted_rive_textures.clear();
     }
 
     /// Checks whether `texture_id` has an uncommitted intra-CB ordering hazard
-    /// on either ORE's active/suspended command buffer OR an uncommitted shared
-    /// Rive command buffer, so `TextureMetal::uploadImpl` can serialize CPU
-    /// pixel uploads via a GPU blit encoder on that command buffer rather than
-    /// racing earlier ORE or Rive passes with CPU-immediate `replaceRegion`.
+    /// on either ORE's active/suspended command buffer OR (strictly for
+    /// textures exposed to Rive) an uncommitted shared Rive command buffer, so
+    /// `TextureMetal::uploadImpl` can serialize CPU pixel uploads via a GPU
+    /// blit encoder rather than racing earlier passes with CPU `replaceRegion`.
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     pub(crate) fn check_uncommitted_texture_hazard(
         &self,
@@ -555,32 +1032,35 @@ impl FramePipeliningState {
         if texture_id == 0 {
             return UncommittedTextureHazard::None;
         }
-        let inner = self.lock_inner();
-        if let Some((active_serial, ref active_cb)) = inner.active_recording_cb
-            && inner
-                .texture_use_serials
-                .get(&texture_id)
-                .copied()
-                .is_some_and(|use_serial| use_serial == active_serial)
-            && active_cb.0.status() == MTLCommandBufferStatus::NotEnqueued
+        let (active_render_passes, tracker) = {
+            let inner = self.lock_inner();
+            if let Some((active_serial, ref active_cb)) = inner.active_recording_cb
+                && inner
+                    .texture_use_serials
+                    .get(&texture_id)
+                    .copied()
+                    .is_some_and(|use_serial| use_serial == active_serial)
+                && !is_command_buffer_committed(active_cb.0.status())
+            {
+                return if inner.active_render_passes > 0 {
+                    UncommittedTextureHazard::ActiveRenderPass
+                } else {
+                    UncommittedTextureHazard::ActiveCommandBuffer {
+                        command_buffer: active_cb.0.clone(),
+                        external_rive_cb: false,
+                    }
+                };
+            }
+            (inner.active_render_passes, inner.rive_hazard_tracker.clone())
+        };
+        if let Some(tracker) = tracker
+            && let Some(rive_cb) = tracker.uncommitted_cb_for_exposed_texture(texture_id)
         {
-            return if inner.active_render_passes > 0 {
+            return if active_render_passes > 0 {
                 UncommittedTextureHazard::ActiveRenderPass
             } else {
                 UncommittedTextureHazard::ActiveCommandBuffer {
-                    command_buffer: active_cb.0.clone(),
-                    external_rive_cb: false,
-                }
-            };
-        }
-        if let Some(ref rive_cb) = inner.uncommitted_rive_cb
-            && rive_cb.0.status() == MTLCommandBufferStatus::NotEnqueued
-        {
-            return if inner.active_render_passes > 0 {
-                UncommittedTextureHazard::ActiveRenderPass
-            } else {
-                UncommittedTextureHazard::ActiveCommandBuffer {
-                    command_buffer: rive_cb.0.clone(),
+                    command_buffer: rive_cb,
                     external_rive_cb: true,
                 }
             };
@@ -636,23 +1116,10 @@ impl FramePipeliningState {
         }
         #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
         {
-            let needs_rive_fence = inner.rive_adopted_textures.contains(&texture_id)
-                || inner.blitted_rive_textures.contains(&texture_id);
-            if needs_rive_fence && !inner.committed_rive_cbs.is_empty() {
-                Self::prune_completed_rive_cbs(&mut inner);
-                let pending: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>> = inner
-                    .committed_rive_cbs
-                    .iter()
-                    .map(|entry| entry.0.clone())
-                    .collect();
-                drop(inner);
-                for cb in pending {
-                    if cb.status() != MTLCommandBufferStatus::NotEnqueued {
-                        cb.waitUntilCompleted();
-                    }
-                }
-                let mut inner = self.lock_inner();
-                Self::prune_completed_rive_cbs(&mut inner);
+            let tracker = inner.rive_hazard_tracker.clone();
+            drop(inner);
+            if let Some(tracker) = tracker {
+                tracker.wait_for_committed_reads(texture_id);
             }
         }
     }
@@ -1306,10 +1773,7 @@ impl ContextMetal {
     pub fn is_suspended_external_command_buffer(&self) -> bool {
         #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
         {
-            matches!(
-                &*self.m_external_state,
-                ExternalCommandBufferState::Suspended(_)
-            )
+            self.m_pipelining.has_suspended_external()
         }
         #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
         {
@@ -1324,16 +1788,15 @@ impl ContextMetal {
         &self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     ) -> bool {
-        match &*self.m_external_state {
-            ExternalCommandBufferState::Recording => self
+        if matches!(&*self.m_external_state, ExternalCommandBufferState::Recording)
+            && self
                 .m_mtlCommandBuffer
                 .as_ref()
-                .is_some_and(|cb| Retained::as_ptr(cb) == std::ptr::from_ref(command_buffer)),
-            ExternalCommandBufferState::Suspended(cb) => {
-                Retained::as_ptr(cb) == std::ptr::from_ref(command_buffer)
-            }
-            ExternalCommandBufferState::None => false,
+                .is_some_and(|cb| Retained::as_ptr(cb) == std::ptr::from_ref(command_buffer))
+        {
+            return true;
         }
+        self.m_pipelining.suspended_external_matches(command_buffer)
     }
 
     /// Total number of times frame admission blocked in `wait_for_slot()`
@@ -1342,12 +1805,20 @@ impl ContextMetal {
         self.m_pipelining.slot_wait_count()
     }
 
-    /// Returns a lightweight cloneable bridge allowing `MechanicalRenderContext`
-    /// to report shared Rive command-buffer and adopted-texture hazard state
-    /// into ORE's pipelining coordinator without borrowing `RefCell<ContextMetal>`.
+    /// Attaches the shared Rive hazard tracker owned by `MechanicalRenderContext`
+    /// so `TextureMetal::uploadImpl` fences Rive-adopted textures accurately even
+    /// when adopted before ORE was lazily initialized.
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-    pub fn external_rive_hazard_bridge(&self) -> ExternalRiveHazardBridge {
-        ExternalRiveHazardBridge {
+    pub fn attach_external_rive_hazard_tracker(&self, tracker: Option<ExternalRiveHazardTracker>) {
+        self.m_pipelining.attach_rive_hazard_tracker(tracker);
+    }
+
+    /// Returns a lock-free-to-acquire finalizer allowing `MechanicalRenderContext`
+    /// to finalize suspended external ORE command buffers without borrowing
+    /// `RefCell<ContextMetal>`.
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    pub fn external_batch_finalizer(&self) -> ExternalBatchFinalizer {
+        ExternalBatchFinalizer {
             pipelining: Arc::clone(&*self.m_pipelining),
         }
     }
@@ -1364,7 +1835,7 @@ impl ContextMetal {
         {
             let mut still_pending = VecDeque::new();
             while let Some((serial, cb)) = self.m_pendingExternalCommands.pop_front() {
-                if cb.status() != MTLCommandBufferStatus::NotEnqueued {
+                if is_command_buffer_committed(cb.status()) {
                     self.m_pipelining.mark_serial_committed(serial);
                     self.m_inFlightCommands.push_back((serial, cb));
                 } else {
@@ -1372,6 +1843,9 @@ impl ContextMetal {
                 }
             }
             *self.m_pendingExternalCommands = still_pending;
+            for (serial, cb) in self.m_pipelining.take_promoted_external_commands() {
+                self.m_inFlightCommands.push_back((serial, cb));
+            }
         }
     }
 
@@ -1434,7 +1908,7 @@ impl ContextMetal {
         #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
         {
             while let Some((_serial, command_buffer)) = self.m_inFlightCommands.pop_front() {
-                if command_buffer.status() != MTLCommandBufferStatus::NotEnqueued {
+                if is_command_buffer_committed(command_buffer.status()) {
                     command_buffer.waitUntilCompleted();
                 }
             }
@@ -1447,22 +1921,26 @@ impl ContextMetal {
     }
 
     /// Teardown-only drain used by `Drop`: drains committed frames and
-    /// force-commits any orphaned `NotEnqueued` external command buffers so
+    /// force-commits any orphaned uncommitted external command buffers so
     /// completion handlers retire cleanly without deadlocking.
     pub(crate) fn drain_all_on_drop(&mut self) {
         self.m_pipelining.clear_active_recording_cb();
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+        self.m_pipelining.clear_suspended_external_on_drop();
         *self.m_external_state = ExternalCommandBufferState::None;
         #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
         self.m_pipelining.drain_committed_rive_cbs();
         self.drain_committed_in_flight();
         #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
         {
-            while let Some((serial, command_buffer)) = self.m_pendingExternalCommands.pop_front() {
-                if command_buffer.status() == MTLCommandBufferStatus::NotEnqueued {
+            let mut orphaned: Vec<_> = self.m_pendingExternalCommands.drain(..).collect();
+            orphaned.extend(self.m_pipelining.take_pending_external_commands_for_drop());
+            for (serial, command_buffer) in orphaned {
+                if !is_command_buffer_committed(command_buffer.status()) {
                     command_buffer.commit();
                 }
                 self.m_pipelining.mark_serial_committed(serial);
-                if command_buffer.status() != MTLCommandBufferStatus::NotEnqueued {
+                if is_command_buffer_committed(command_buffer.status()) {
                     command_buffer.waitUntilCompleted();
                 }
             }
