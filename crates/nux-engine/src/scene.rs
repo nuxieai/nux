@@ -38,7 +38,9 @@ use crate::motion::{
 };
 use crate::nxcb::{BorrowedValue, CommandRecord, CommandStream, DecodeError};
 use crate::rig::{ConstraintKind, RigSolveStats, RigTable, TYPE_IK_CONSTRAINT, TYPE_ROOT_BONE};
-use crate::scene3d::{Scene3dAdvanceStats, Scene3dAudioCommand, Scene3dTable, ScriptEventReport};
+use crate::scene3d::{
+    Scene3dAdvanceMode, Scene3dAdvanceStats, Scene3dAudioCommand, Scene3dTable, ScriptEventReport,
+};
 use crate::script::{
     ScriptAdvanceStats, ScriptArtboardTemplate, ScriptError, ScriptInputValue, ScriptPointerPhase,
     ScriptProtocol, ScriptTable, TYPE_SCRIPT_INPUT_ARTBOARD, TYPE_SCRIPT_INPUT_BOOLEAN,
@@ -5091,7 +5093,8 @@ impl Scene {
     }
 
     /// Settle driver-emitted writes within the same frame: settles dirty `<canvas>`
-    /// scripts (`needs_advance == true`) at `dt = 0.0` and reactive `<scene3d>`
+    /// scripts (`needs_advance == true`) and dirty `<scene3d>` controllers
+    /// (`needs_settle_advance == true`) at `dt = 0.0` alongside reactive `<scene3d>`
     /// `update(self)` without replaying per-frame simulation on untouched scripts,
     /// while deferring audio publication until the full step succeeds.
     pub(crate) fn step_settle_deferred_audio(&mut self) -> StepReport {
@@ -6837,8 +6840,10 @@ impl Scene {
                 self.revision = self.revision.saturating_add(1);
             }
             // Settle reactive Scene3D `update(self)` / pixel-ratio resize work without
-            // replaying per-frame `advance(self, dt)` or advancing clip clocks.
-            let settled = self.scene3d.advance_inner(0.0, &self.tree, false);
+            // replaying per-frame `advance(self, dt)` or advancing clip clocks during timeline seek.
+            let settled =
+                self.scene3d
+                    .advance_inner(0.0, &self.tree, Scene3dAdvanceMode::ReactiveOnly);
             self.drain_scene3d_events_ordered();
             if settled.scenes_advanced > 0 {
                 self.revision = self.revision.saturating_add(1);
@@ -7095,7 +7100,9 @@ impl Scene {
                     continue;
                 }
                 let (w, h) = self.scene3d_node_size(snode);
-                self.scene3d.notify_resize(sid, w, h);
+                if self.scene3d.notify_resize(sid, w, h) {
+                    self.revision = self.revision.saturating_add(1);
+                }
             }
         }
         let mut scroll =
@@ -7224,9 +7231,12 @@ impl Scene {
         // Advance Scene3D controllers AFTER motion property writes and completed
         // exits so animated ScriptInput* values reach `update(self)` and
         // `advance(self, dt)` on the exact same frame without double-stepping.
-        let mut scene3d = self
-            .scene3d
-            .advance_inner(dt, &self.tree, run_scene3d_advance);
+        let scene3d_mode = if run_scene3d_advance {
+            Scene3dAdvanceMode::Frame
+        } else {
+            Scene3dAdvanceMode::SettleDirty
+        };
+        let mut scene3d = self.scene3d.advance_inner(dt, &self.tree, scene3d_mode);
         self.drain_scene3d_events_ordered();
         if scene3d.scenes_advanced > 0 || (dt > 0.0 && scene3d.owes_time) {
             self.revision = self.revision.saturating_add(1);
@@ -7359,6 +7369,16 @@ impl Scene {
                         &self.input,
                     );
                     if layout_kb.taffy_ran {
+                        layout.styles_synced = layout
+                            .styles_synced
+                            .saturating_add(layout_kb.styles_synced);
+                        layout.children_synced = layout
+                            .children_synced
+                            .saturating_add(layout_kb.children_synced);
+                        layout.rects_changed = layout
+                            .rects_changed
+                            .saturating_add(layout_kb.rects_changed);
+                        layout.taffy_ran = true;
                         let scroll_kb2 = self.scrolls.sync_and_advance(
                             0.0,
                             &mut self.tree,
@@ -7587,10 +7607,23 @@ impl Scene {
             if any_resized {
                 self.drain_scene3d_events_ordered();
                 self.revision = self.revision.saturating_add(1);
-                if self.scene3d.any_owes_time(&self.tree) {
+                if !self.scene3d.has_dirty_settle_advance(&self.tree)
+                    && self.scene3d.any_owes_time(&self.tree)
+                {
                     scene3d.owes_time = true;
                 }
             }
+        }
+        if !self.scene3d.is_empty() && self.scene3d.has_dirty_settle_advance(&self.tree) {
+            let post_scene3d = self.scene3d.settle_dirty_post_layout(&self.tree);
+            if post_scene3d.scenes_advanced > 0 {
+                self.revision = self.revision.saturating_add(1);
+            }
+            self.drain_scene3d_events_ordered();
+            scene3d.scenes_advanced = scene3d
+                .scenes_advanced
+                .saturating_add(post_scene3d.scenes_advanced);
+            scene3d.owes_time = post_scene3d.owes_time;
         }
         self.sync_script_drawable_sizes();
         if !run_scene3d_advance {
