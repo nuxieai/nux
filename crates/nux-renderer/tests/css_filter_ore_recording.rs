@@ -1901,3 +1901,376 @@ fn hoist_rejects_unrelated_unflushed_mid_canvas_ore_and_retained_bind_group_cros
         );
     }
 }
+
+#[test]
+fn hoist_and_defer_handle_nested_ore_passes_pending_prefix_retained_paints_and_real_handles() {
+    use nux_ore_metal::types::{
+        BufferDesc, BufferUsage, RenderPassDesc,
+    };
+    use nux_render_api::{
+        BlendMode, ImageSampler, Mat2D, PersistentFactory, PersistentFactoryContext,
+        RecordingFactory,
+    };
+    use nux_renderer::deferred::cmd::deferred_replayer::{
+        DeferredFrameSink, DeferredReplayer, take_frame,
+    };
+    use nux_renderer::deferred::cmd::deferred_session::SegmentTarget;
+    use nux_renderer::deferred::cmd::render_replay::RendererOwner;
+
+    let make_canvas = |w: u32, h: u32| -> RenderCanvasHandle {
+        let img: Rc<dyn RenderImage> =
+            Rc::from(NullFactory::new().decode_image(&[]).expect("null img"));
+        Rc::new(RefCell::new(Box::new(DummyCanvas(w, h, img))))
+    };
+
+    // 1. Round 2 Finding 1 regression: Enclosing ORE pass + nested pass (`hoistNestedRenderPass`)
+    //    must NEVER panic or split an unfinished pass when `begin_independent_ore` /
+    //    `hoist_independent_ore` are invoked while `hasOpenRenderPasses()` is true!
+    {
+        let mut session = DeferredSession::with_caps(ReplayCaps::default());
+        let outer = make_canvas(128, 128);
+        let nested_out = make_canvas(64, 64);
+        let later_out = make_canvas(64, 64);
+
+        let outer_view = {
+            let info = nux_render_api::canvas_texture_info(&outer);
+            unsafe { session.ore_context.borrow_mut().wrapCanvasTextureInfo(info) }
+                .expect("outer_view")
+        };
+        let nested_view = {
+            let info = nux_render_api::canvas_texture_info(&nested_out);
+            unsafe { session.ore_context.borrow_mut().wrapCanvasTextureInfo(info) }
+                .expect("nested_view")
+        };
+
+        // Open an enclosing ORE render pass FIRST.
+        let mut enclosing_pass = {
+            let mut desc = RenderPassDesc::default();
+            desc.colorCount = 1;
+            desc.colorAttachments[0].view = Some(&outer_view);
+            session
+                .ore_context
+                .borrow_mut()
+                .beginRenderPass(&desc, None)
+                .expect("enclosing pass")
+        };
+
+        // Open an offscreen canvas while the enclosing pass is open (`active_ore_start == None`).
+        let mut outer_r = session.begin_canvas_content(outer.clone(), 0).unwrap();
+        let nested_begin = session.begin_independent_ore();
+        assert_eq!(
+            nested_begin, None,
+            "begin_independent_ore must return None while an enclosing ORE pass is open"
+        );
+        // Open and finish a nested pass -> triggers `hoistNestedRenderPass`!
+        {
+            let mut desc = RenderPassDesc::default();
+            desc.colorCount = 1;
+            desc.colorAttachments[0].view = Some(&nested_view);
+            let mut inner = session
+                .ore_context
+                .borrow_mut()
+                .beginRenderPass(&desc, None)
+                .expect("nested pass");
+            inner.finish();
+        }
+        // Calling hoist while enclosing pass is still open MUST NOT split or panic!
+        session.hoist_independent_ore(&nested_out, nested_begin);
+        assert!(
+            session
+                .recorded_segments()
+                .iter()
+                .all(|s| s.target != SegmentTarget::Ore),
+            "hoist_independent_ore must not split an unfinished enclosing ORE pass"
+        );
+        enclosing_pass.finish();
+
+        // Now that the enclosing pass is closed, a subsequent producer in the same canvas
+        // (whose `active_ore_start` was `None`) safely falls back to `flush_interleaved_ore`
+        // without slicing at any shifted offset!
+        let later_begin = session.begin_independent_ore();
+        assert!(later_begin.is_some());
+        {
+            let _ = session.ore_context.borrow_mut().makeBuffer(&BufferDesc {
+                size: 16,
+                usage: BufferUsage::uniform,
+                immutable: false,
+                data: None,
+                label: None,
+            });
+        }
+        session.hoist_independent_ore(&later_out, later_begin);
+        outer_r.draw_image(
+            Some(later_out.borrow().render_image().as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            BlendMode::SrcOver,
+            1.0,
+        );
+        drop(outer_r);
+        session.end_canvas_content(&outer);
+        drop((outer_view, nested_view));
+        let frame = take_frame(&mut session);
+        assert!(
+            frame
+                .segments
+                .iter()
+                .any(|s| s.target == SegmentTarget::Ore),
+            "post-enclosing pass flush should emit a valid ORE segment without panicking"
+        );
+    }
+
+    // 2. Round 2 Finding 2 regression: Unflushed pending ORE pass recorded BEFORE canvas A opens
+    //    that samples canvas A must NOT be hoisted ahead of canvas A when an independent producer B
+    //    runs inside A!
+    {
+        let mut session = DeferredSession::with_caps(ReplayCaps::default());
+        let canvas_a = make_canvas(128, 128);
+        let canvas_b = make_canvas(64, 64);
+
+        // Unflushed ORE pass sampling `canvas_a` recorded BEFORE `canvas_a` opens.
+        {
+            let info = nux_render_api::canvas_texture_info(&canvas_a);
+            let _ = session.ore_context.borrow_mut().recordWrapCanvasImage(info);
+        }
+
+        let mut a_r = session.begin_canvas_content(canvas_a.clone(), 0).unwrap();
+        let mut raw = nux_render_api::RawPath::default();
+        raw.move_to(0.0, 0.0);
+        raw.line_to(16.0, 0.0);
+        raw.line_to(16.0, 16.0);
+        raw.close();
+        let path = session.make_render_path(raw, nux_render_api::FillRule::NonZero);
+        let paint = session.make_render_paint();
+        a_r.draw_path(path.as_ref(), paint.as_ref());
+
+        // Independent producer B inside A:
+        let ore_begin = session.begin_independent_ore();
+        {
+            let _ = session.ore_context.borrow_mut().makeBuffer(&BufferDesc {
+                size: 16,
+                usage: BufferUsage::uniform,
+                immutable: false,
+                data: None,
+                label: None,
+            });
+        }
+        session.hoist_independent_ore(&canvas_b, ore_begin);
+        a_r.draw_image(
+            Some(canvas_b.borrow().render_image().as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            BlendMode::SrcOver,
+            1.0,
+        );
+        drop(a_r);
+        session.end_canvas_content(&canvas_a);
+
+        let frame = take_frame(&mut session);
+        let first_a = frame
+            .segments
+            .iter()
+            .position(|s| s.target == SegmentTarget::Canvas && s.starts_frame)
+            .expect("canvas A clear segment");
+        let ore_pos = frame
+            .segments
+            .iter()
+            .position(|s| s.target == SegmentTarget::Ore)
+            .expect("ore segment");
+        assert!(
+            first_a < ore_pos,
+            "pending pre-canvas ORE prefix sampling canvas A must NOT be hoisted ahead of A; segments={:?}",
+            frame.segments
+        );
+    }
+
+    // 3. Round 2 Finding 3 regression: Retained `DeferredRenderPaint` whose `modulated_image`
+    //    bound `canvas_a` in Frame 0 is drawn into `canvas_b` in Frame 1 (where `canvas_b` takes
+    //    per-frame ID 0 and `canvas_a` gets a different ID!) WITHOUT calling `modulated_image`
+    //    again. A subsequent ORE write to `canvas_a` MUST detect the WAR hazard!
+    {
+        let mut session = DeferredSession::with_caps(ReplayCaps::default());
+        let canvas_a = make_canvas(64, 64);
+        let canvas_b = make_canvas(64, 64);
+        let mut raw = nux_render_api::RawPath::default();
+        raw.move_to(0.0, 0.0);
+        raw.line_to(16.0, 0.0);
+        raw.line_to(16.0, 16.0);
+        raw.close();
+        let path = session.make_render_path(raw, nux_render_api::FillRule::NonZero);
+        let mut paint = session.make_render_paint();
+
+        // Frame 0: bind `canvas_a` onto `paint` (gets per-frame foreign ID 0).
+        paint.modulated_image(
+            Some(canvas_a.borrow().render_image().as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            Mat2D::IDENTITY,
+        );
+        let _frame0 = take_frame(&mut session);
+
+        // Frame 1: `canvas_b` registers FIRST (takes per-frame ID 0!), then draws `path` with
+        // retained `paint` (sampling `canvas_a`!). Then ORE writes a new version of `canvas_a`.
+        let mut b_r = session.begin_canvas_content(canvas_b.clone(), 0).unwrap();
+        b_r.draw_path(path.as_ref(), paint.as_ref());
+        let ore_begin = session.begin_independent_ore();
+        {
+            let _ = session.ore_context.borrow_mut().makeBuffer(&BufferDesc {
+                size: 16,
+                usage: BufferUsage::uniform,
+                immutable: false,
+                data: None,
+                label: None,
+            });
+        }
+        session.hoist_independent_ore(&canvas_a, ore_begin);
+        b_r.draw_image(
+            Some(canvas_a.borrow().render_image().as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            BlendMode::SrcOver,
+            1.0,
+        );
+        drop(b_r);
+        session.end_canvas_content(&canvas_b);
+
+        let frame1 = take_frame(&mut session);
+        let first_b = frame1
+            .segments
+            .iter()
+            .position(|s| s.target == SegmentTarget::Canvas && s.starts_frame)
+            .expect("canvas B initial segment");
+        let ore_pos = frame1
+            .segments
+            .iter()
+            .position(|s| s.target == SegmentTarget::Ore)
+            .expect("ore segment");
+        assert!(
+            first_b < ore_pos,
+            "retained cross-frame paint sampling canvas A must trigger WAR flush instead of hoisting A ahead of B; segments={:?}",
+            frame1.segments
+        );
+    }
+
+    // 4. Round 2 Finding 5 regression: Hundreds of non-resuming drawless canvases with a trailing
+    //    ORE marker replay cleanly without deferring any clear (O(N) fast path).
+    {
+        struct CountingSink {
+            factory: PersistentFactory<RecordingFactory>,
+            clears: usize,
+            preserves: usize,
+        }
+        impl DeferredFrameSink for CountingSink {
+            fn factory(&mut self) -> PersistentFactoryContext {
+                self.factory.persistent_context().expect("ctx")
+            }
+            fn render_context(&mut self) -> Option<PersistentFactoryContext> {
+                self.factory.persistent_context()
+            }
+            fn begin_screen_frame(&mut self, _: u64) -> Option<RendererOwner> {
+                Some(Rc::new(RefCell::new(
+                    Box::new(self.factory.borrow().make_renderer()) as Box<dyn Renderer>,
+                )))
+            }
+            fn begin_canvas_content(&mut self, _: RenderCanvasHandle, _: u32) -> Option<RendererOwner> {
+                self.clears += 1;
+                Some(Rc::new(RefCell::new(
+                    Box::new(self.factory.borrow().make_renderer()) as Box<dyn Renderer>,
+                )))
+            }
+            fn begin_canvas_content_preserving(&mut self, _: RenderCanvasHandle) -> Option<RendererOwner> {
+                self.preserves += 1;
+                Some(Rc::new(RefCell::new(
+                    Box::new(self.factory.borrow().make_renderer()) as Box<dyn Renderer>,
+                )))
+            }
+        }
+        let mut session = DeferredSession::with_caps(ReplayCaps::default());
+        let mut canvases = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let c = make_canvas(16, 16);
+            {
+                let _r = session.begin_canvas_content(c.clone(), 0xFF00_0000).unwrap();
+            }
+            session.end_canvas_content(&c);
+            canvases.push(c);
+        }
+        {
+            let _ = session.ore_context.borrow_mut().makeBuffer(&BufferDesc {
+                size: 16,
+                usage: BufferUsage::uniform,
+                immutable: false,
+                data: None,
+                label: None,
+            });
+        }
+        session.flush_interleaved_ore();
+        let frame = take_frame(&mut session);
+        let mut sink = CountingSink {
+            factory: PersistentFactory::new(RecordingFactory::new()),
+            clears: 0,
+            preserves: 0,
+        };
+        DeferredReplayer::default().replay_frame(&frame, &mut sink);
+        assert_eq!(sink.clears, 200);
+        assert_eq!(sink.preserves, 0);
+    }
+
+    // 5. Round 2 Finding 4 regression: An ORE slice referencing an imported `REAL_RESOURCE_FLAG`
+    //    bind group handle must be treated as an unknown dependency, blocking hoisting ahead of
+    //    an open offscreen canvas.
+    {
+        use nux_ore_metal::ore_cmd::{
+            ore_commands::{CommandType, SetBindGroupCmd},
+            ore_handle::REAL_RESOURCE_FLAG,
+        };
+        let mut session = DeferredSession::with_caps(ReplayCaps::default());
+        let outer = make_canvas(128, 128);
+        let sh_out = make_canvas(64, 64);
+
+        let mut outer_r = session.begin_canvas_content(outer.clone(), 0).unwrap();
+        let mut raw = nux_render_api::RawPath::default();
+        raw.move_to(0.0, 0.0);
+        raw.line_to(16.0, 0.0);
+        raw.line_to(16.0, 16.0);
+        raw.close();
+        let path = session.make_render_path(raw, nux_render_api::FillRule::NonZero);
+        let paint = session.make_render_paint();
+        outer_r.draw_path(path.as_ref(), paint.as_ref());
+
+        let ore_begin = session.begin_independent_ore();
+        {
+            let stream = session.ore_context.borrow().stream();
+            stream.borrow_mut().append(
+                CommandType::setBindGroup,
+                &SetBindGroupCmd {
+                    groupIndex: 0,
+                    bindGroup: REAL_RESOURCE_FLAG | 1,
+                    ..Default::default()
+                },
+            );
+        }
+        session.hoist_independent_ore(&sh_out, ore_begin);
+        outer_r.draw_image(
+            Some(sh_out.borrow().render_image().as_ref()),
+            ImageSampler::LINEAR_CLAMP,
+            BlendMode::SrcOver,
+            1.0,
+        );
+        drop(outer_r);
+        session.end_canvas_content(&outer);
+
+        let frame = take_frame(&mut session);
+        let first_outer = frame
+            .segments
+            .iter()
+            .position(|s| s.target == SegmentTarget::Canvas && s.starts_frame)
+            .expect("outer clear segment");
+        let ore_pos = frame
+            .segments
+            .iter()
+            .position(|s| s.target == SegmentTarget::Ore)
+            .expect("ore segment");
+        assert!(
+            first_outer < ore_pos,
+            "imported REAL_RESOURCE_FLAG handle must conservatively block hoisting ahead of open canvas; segments={:?}",
+            frame.segments
+        );
+    }
+}
