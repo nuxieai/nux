@@ -219,8 +219,17 @@ pub fn move_record_unsettled(old_plan: &Plan, new_plan: &Plan, record: &Record, 
     // 6. Tasks (matched by name)
     let new_tasks = adapt_tasks(old_t, new_plan, record, &mut set_aside);
 
-    // 7. Owed entry (matched by entry identity + adapted arguments)
-    let new_owed = adapt_owed(old_t, new_t, record, matched_entry, new_limits.max_value_size, &mut set_aside);
+    // 7. Owed entry and owed tasks (matched by entry/task identity + adapted arguments)
+    let new_owed = adapt_owed(
+        old_t,
+        new_t,
+        record,
+        matched_entry,
+        Some(new_entry),
+        Some(&new_tasks),
+        new_limits.max_value_size,
+        &mut set_aside,
+    );
 
     // 8. Sends & held exposures (matched by extern/task/read name)
     let (new_sends, sends_size) = adapt_sends(old_t, new_plan, record);
@@ -274,13 +283,20 @@ pub fn move_record_unsettled(old_plan: &Plan, new_plan: &Plan, record: &Record, 
     }
     wake = earliest(wake, tasks::wake_of(move_now, None, &new_t.tasks, &new_tasks));
 
-    // Preserve `unsaid` only when `new_entry` is `On::Rest(_)` and no task has fired.
+    // Preserve `unsaid` only when `new_entry` is `On::Rest(_)`, no route was
+    // shown and no sends exist, and no non-`within` task has fired.
     let unsaid = record.is_unsaid()
         && new_t
             .entries
             .get(new_entry.index())
             .is_some_and(|row| matches!(row.on, On::Rest(_)))
-        && new_tasks.iter().all(|task| task.fired.is_none());
+        && record.first_shown().is_none()
+        && new_sends.is_empty()
+        && new_held_exposures.is_empty()
+        && new_tasks
+            .iter()
+            .zip(&new_t.tasks)
+            .all(|(task, row)| task.fired.is_none() || row.within.is_some());
 
     let moved = Record {
         version: new_t.header.version,
@@ -1113,11 +1129,14 @@ fn collect_task_set_asides(old_t: &Tables, new_t: &Tables, record: &Record, set_
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn adapt_owed(
     old_t: &Tables,
     new_t: &Tables,
     record: &Record,
     matched_entry: Option<EntryId>,
+    new_entry: Option<EntryId>,
+    new_tasks: Option<&[TaskRecord]>,
     max_value_size: u32,
     set_aside: &mut Vec<SetAsideEntry>,
 ) -> Owed {
@@ -1132,6 +1151,7 @@ fn adapt_owed(
             if new_t.string(new_row.name) != Some(task_name) {
                 return None;
             }
+            let new_task_id = u32::try_from(idx).ok().map(TaskId)?;
             let new_needs_client = new_t
                 .actions
                 .get(new_row.action.index())
@@ -1139,7 +1159,20 @@ fn adapt_owed(
             if !new_needs_client || new_row.within.is_none() || new_row.phone {
                 return None;
             }
-            u32::try_from(idx).ok().map(TaskId)
+            if let Some(own_entry) = crate::tasks::own_row(new_t, new_task_id, new_row)
+                && new_entry != Some(own_entry)
+            {
+                return None;
+            }
+            if let Some(adapted_tasks) = new_tasks
+                && !adapted_tasks
+                    .get(new_task_id.index())
+                    .and_then(|rec| rec.fired)
+                    .is_some_and(|fired| fired >= item.from)
+            {
+                return None;
+            }
+            Some(new_task_id)
         });
         if let Some(new_task) = matched
             && !tasks.iter().any(|existing| existing.task == new_task)
@@ -1147,6 +1180,8 @@ fn adapt_owed(
             tasks.push(OwedTask {
                 task: new_task,
                 from: item.from,
+                armed: item.armed,
+                due: item.due,
             });
         } else {
             set_aside.push(SetAsideEntry {
@@ -1224,7 +1259,8 @@ fn adapt_owed_entry(
 
 fn collect_owed_set_asides(old_t: &Tables, new_t: &Tables, record: &Record, max_value_size: u32, set_aside: &mut Vec<SetAsideEntry>) {
     let matched_entry = record.entry().and_then(|entry| remap_entry(old_t, new_t, entry));
-    let _ = adapt_owed(old_t, new_t, record, matched_entry, max_value_size, set_aside);
+    let new_entry = matched_entry.or_else(|| (!new_t.entries.is_empty()).then_some(EntryId(0)));
+    let _ = adapt_owed(old_t, new_t, record, matched_entry, new_entry, None, max_value_size, set_aside);
 }
 
 fn adapt_mutations(old_plan: &Plan, new_plan: &Plan, record: &Record) -> Vec<MutationRecord> {

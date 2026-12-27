@@ -361,9 +361,10 @@ enum Look {
     /// its told sends (`record::Cause`).
     Fires { armed: Moment, due: Moment },
     /// A timed task with `within` came due while its client action cannot run
-    /// now: its firing is handed to run-or-owe with `from` as the moment its
-    /// deadline counts from.
-    Owe { from: Moment },
+    /// now (or past its `within` deadline): its firing is handed to run-or-owe
+    /// with `from` as the deadline origin and `(armed, due)` as the firing
+    /// identity for told sends (`record::Cause`).
+    Owe { from: Moment, armed: Moment, due: Moment },
 }
 
 /// Step 7 for one task, given the tasks fired earlier in this step,
@@ -379,6 +380,7 @@ fn look(
     fired: &[bool],
     runs: &dyn Fn(ActionId) -> bool,
     allow_owe: bool,
+    owed_ready: &dyn Fn(TaskId) -> bool,
     phone: Phone,
     own: Own,
     from: Option<Moment>,
@@ -473,28 +475,28 @@ fn look(
     let horizon = earliest(horizon, moment_horizon);
     let may = held.fired != Some(now) && !fired_here;
     let come = waiting || next_due(row, at, due, held.fired).is_some_and(|due| due <= now);
-    if may && come && allow_owe {
+    if may && come && allow_owe && !owed_ready(task) {
         let due_at = next_due(row, at, due, held.fired).unwrap_or(now).min(now);
         let expired = row.within.is_some_and(|span| due_at.after(span) <= now);
+        // Working choice 22 lives here: what names this firing in its
+        // sends' causes, the first moment it may happen. A cause reads only
+        // what every copy still holds in every state the firing passes
+        // through, and a task due and waiting for a client keeps only its
+        // arming and its last firing. For `every`, the beat: `next_due`
+        // before the firing changes `fired`, which reads only those two,
+        // armed or due alike. For any other schedule one arming fires once:
+        // its arming moment, unless the task already fired at or after it
+        // (armed again at the moment of a firing), and then the moment just
+        // after that firing, since a task never fires twice at one moment.
+        // Either way it is at or after the arming.
+        let came = match row.schedule {
+            Schedule::Every(_) => next_due(row, at, None, held.fired).unwrap_or(at),
+            Schedule::After(_) | Schedule::AfterMoment(_) | Schedule::Change => match held.fired {
+                Some(fired) if fired >= at => fired.after(1),
+                _ => at,
+            },
+        };
         if runs(row.action) && !expired {
-            // Working choice 22 lives here: what names this firing in its
-            // sends' causes, the first moment it may happen. A cause reads only
-            // what every copy still holds in every state the firing passes
-            // through, and a task due and waiting for a client keeps only its
-            // arming and its last firing. For `every`, the beat: `next_due`
-            // before the firing changes `fired`, which reads only those two,
-            // armed or due alike. For any other schedule one arming fires once:
-            // its arming moment, unless the task already fired at or after it
-            // (armed again at the moment of a firing), and then the moment just
-            // after that firing, since a task never fires twice at one moment.
-            // Either way it is at or after the arming.
-            let came = match row.schedule {
-                Schedule::Every(_) => next_due(row, at, None, held.fired).unwrap_or(at),
-                Schedule::After(_) | Schedule::AfterMoment(_) | Schedule::Change => match held.fired {
-                    Some(fired) if fired >= at => fired.after(1),
-                    _ => at,
-                },
-            };
             held.state = match row.schedule {
                 Schedule::Every(_) => TaskState::Armed { at, due: None },
                 _ => TaskState::Spent,
@@ -508,7 +510,11 @@ fn look(
                 _ => TaskState::Spent,
             };
             held.fired = Some(now);
-            return Ok(Look::Owe { from: due_at });
+            return Ok(Look::Owe {
+                from: due_at,
+                armed: at,
+                due: came,
+            });
         }
     }
     held.state = if waiting || (may && come && row.within.is_none()) {
@@ -526,8 +532,14 @@ pub(crate) enum Pass {
     /// looked at.
     Fires(TaskId, Moment, Moment),
     /// Timed task `task` with `within` came due while its action cannot run
-    /// now: hand off to run-or-owe starting at `from`.
-    Owe(TaskId, Moment),
+    /// now (or past its deadline): hand off to run-or-owe starting at `from`,
+    /// preserving `(armed, due)` as its firing identity for told sends.
+    Owe {
+        task: TaskId,
+        from: Moment,
+        armed: Moment,
+        due: Moment,
+    },
     /// Nothing fired: the tasks to arm again, in row order, and the horizon
     /// of the bodies looked at.
     Quiet { again: Vec<TaskId>, horizon: Option<Moment> },
@@ -548,6 +560,7 @@ pub(crate) fn pass(
     fired: &[bool],
     runs: &dyn Fn(ActionId) -> bool,
     allow_owe: bool,
+    owed_ready: &dyn Fn(TaskId) -> bool,
     phone: Phone,
     own: Own,
     from: &[Option<Moment>],
@@ -559,9 +572,9 @@ pub(crate) fn pass(
     for (index, (row, held)) in t.tasks.iter().zip(tasks.iter_mut()).enumerate() {
         let task = TaskId(u32::try_from(index).unwrap_or(u32::MAX));
         let given = from.get(index).copied().flatten();
-        match look(t, reads, now, fired, runs, allow_owe, phone, own, given, task, row, held, budget)? {
+        match look(t, reads, now, fired, runs, allow_owe, owed_ready, phone, own, given, task, row, held, budget)? {
             Look::Fires { armed, due } => return Ok(Pass::Fires(task, armed, due)),
-            Look::Owe { from } => return Ok(Pass::Owe(task, from)),
+            Look::Owe { from, armed, due } => return Ok(Pass::Owe { task, from, armed, due }),
             Look::Keep { again: arm, horizon: h } => {
                 if arm {
                     again.push(task);

@@ -35,7 +35,7 @@ pub(crate) const WAITING_BYTES: usize = 4 + 4;
 pub(crate) const READ_BYTES: usize = 7;
 pub(crate) const STAMP_BYTES: usize = 1;
 pub(crate) const TASK_BYTES: usize = 3;
-pub(crate) const OWED_TASK_BYTES: usize = 4 + 8;
+pub(crate) const OWED_TASK_BYTES: usize = 4 + 8 + 8 + 8;
 pub(crate) const WEB_PARAM_BYTES: usize = 8;
 pub(crate) const WEB_ROLLBACK_BYTES: usize = 4 + 1 + 1;
 
@@ -101,9 +101,11 @@ pub(crate) fn write_saved(w: &mut Writer, saved: &Saved) -> Result<(), WireError
         write_moment(w, *from);
     }
     w.list("owed tasks", owed_tasks, MAX_TASKS, |w, item| {
-        let OwedTask { task, from } = item;
+        let OwedTask { task, from, armed, due } = item;
         w.u32(task.0);
         write_moment(w, *from);
+        write_moment(w, *armed);
+        write_moment(w, *due);
         Ok(())
     })?;
     w.flag(*open);
@@ -146,7 +148,9 @@ pub(crate) fn read_saved(r: &mut Reader<'_>) -> Result<Saved, WireError> {
     let owed_tasks = r.list("owed tasks", MAX_TASKS, OWED_TASK_BYTES, |r| {
         let task = TaskId(r.u32()?);
         let from = read_moment(r)?;
-        Ok(OwedTask { task, from })
+        let armed = read_moment(r)?;
+        let due = read_moment(r)?;
+        Ok(OwedTask { task, from, armed, due })
     })?;
     let open = r.flag()?;
     let given = r.flag()?;

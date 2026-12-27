@@ -215,6 +215,8 @@ fn shown_and_sending() -> Saved {
             tasks: vec![OwedTask {
                 task: TaskId(0),
                 from: at(1),
+                armed: at(1),
+                due: at(1),
             }],
         },
         open: true,
