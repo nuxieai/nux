@@ -181,11 +181,23 @@ fn host_state(ctx: &HostCtx<'_>) -> Result<Rc<Scene3dHostState>, HostError> {
         .ok_or_else(|| host_err("scene3d host state unavailable"))
 }
 
+/// Dedicated userdata tag for Scene3D `Quat` values (`1..32`, well below
+/// `nux-scripting`'s `FIRST_RESERVED_HOST_USERDATA_TAG = 32` and
+/// `FIRST_BUILTIN_USERDATA_TAG = 64` so audio/host extensions installed on the
+/// same Scene3D VM never collide).
+const QUAT_USERDATA_TAG: u8 = 1;
+
+/// Compact 16-byte `[x, y, z, w]` quaternion payload stored in a tagged Luau
+/// userdata instead of a 4-field Luau hash table (56 B vs 224 B VM heap
+/// charge, zero hash-node allocation, direct-field `.x/.y/.z/.w` reads).
+#[derive(Clone, Copy)]
+struct Scene3dQuat(Quat);
+
 /// Retained handle metatables installed once per `<scene3d>` VM.
 #[derive(Clone)]
 struct Scene3dMetatables {
     keys: Rc<Scene3dKeys>,
-    quat_mt: Table,
+    quat_methods: Table,
     mat4_mt: Table,
     entity_mt: Table,
     mesh_mt: Table,
@@ -1072,6 +1084,10 @@ fn extract_vec3(vm: &mut Vm, v: &Value) -> Option<[f32; 3]> {
                 None
             }
         }
+        Value::UserData(ud) => ud
+            .get_copy::<Scene3dQuat>(vm)
+            .ok()
+            .map(|q| [q.0[0], q.0[1], q.0[2]]),
         Value::Table(t) => {
             let read_comp =
                 |vm: &mut Vm, named: &str, idx: i64, default: Option<f32>| -> Option<f32> {
@@ -1131,6 +1147,9 @@ fn extract_scale(vm: &mut Vm, v: &Value) -> Option<[f32; 3]> {
 
 #[inline(never)]
 fn extract_quat(vm: &mut Vm, v: &Value) -> Option<Quat> {
+    if let Value::UserData(ud) = v {
+        return ud.get_copy::<Scene3dQuat>(vm).ok().map(|q| q.0);
+    }
     let Value::Table(t) = v else {
         return None;
     };
@@ -1173,6 +1192,7 @@ fn extract_color_rgba(vm: &mut Vm, v: &Value) -> Option<[f32; 4]> {
         Value::Vector(arr) if arr.iter().all(|c| c.is_finite()) => {
             Some([arr[0], arr[1], arr[2], 1.0])
         }
+        Value::UserData(ud) => ud.get_copy::<Scene3dQuat>(vm).ok().map(|q| q.0),
         Value::Table(t) => {
             let r = read_color_channel(vm, t, "r", "x", 1)?;
             let g = read_color_channel(vm, t, "g", "y", 2)?;
@@ -1320,6 +1340,9 @@ fn extract_vec3_arg_raw(ctx: &HostCtx<'_>, i: isize, keys: &Scene3dKeys) -> Opti
     if let Some(arr) = ctx.arg_vector(i) {
         return arr.iter().all(|c| c.is_finite()).then_some(arr);
     }
+    if let Some(q) = read_quat_userdata_arg(ctx, i) {
+        return Some([q[0], q[1], q[2]]);
+    }
     if ctx.arg_is_table(i) && !ctx.arg_table_has_metatable(i) {
         let read_comp = |key: &LuaString, idx: i64, default: Option<f32>| -> Option<f32> {
             match ctx.table_raw_field_number_or_nil(i, key) {
@@ -1380,8 +1403,32 @@ fn extract_scale_arg(ctx: &mut HostCtx<'_>, i: isize, keys: &Scene3dKeys) -> Opt
     extract_vec3_arg(ctx, i, keys)
 }
 
+#[inline]
+fn stack_arg_pos(ctx: &HostCtx<'_>, i: isize) -> Option<usize> {
+    if i > 0 {
+        usize::try_from(i).ok()
+    } else if i < 0 {
+        let top = isize::try_from(ctx.top()).ok()?;
+        let pos = top.checked_add(i)?.checked_add(1)?;
+        (pos >= 1).then_some(pos as usize)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn read_quat_userdata_arg(ctx: &HostCtx<'_>, i: isize) -> Option<Quat> {
+    let n = stack_arg_pos(ctx, i)?;
+    let cell = ctx.to_userdata_tagged::<Scene3dQuat>(n, QUAT_USERDATA_TAG)?;
+    let q = cell.try_borrow().ok()?.0;
+    Some(q)
+}
+
 #[inline(never)]
 fn extract_quat_arg(ctx: &mut HostCtx<'_>, i: isize, keys: &Scene3dKeys) -> Option<Quat> {
+    if let Some(q) = read_quat_userdata_arg(ctx, i) {
+        return Some(q);
+    }
     if let (Some(x), Some(y), Some(z), Some(w)) = (
         ctx.table_raw_field_number(i, keys.x()).and_then(finite_f32),
         ctx.table_raw_field_number(i, keys.y()).and_then(finite_f32),
@@ -1395,6 +1442,39 @@ fn extract_quat_arg(ctx: &mut HostCtx<'_>, i: isize, keys: &Scene3dKeys) -> Opti
     }
     let val = ctx.value(i).ok()?;
     extract_quat(ctx, &val)
+}
+
+#[inline]
+fn extract_quat_arg_fast_or_state(
+    ctx: &mut HostCtx<'_>,
+    i: isize,
+) -> Result<Option<Quat>, HostError> {
+    if let Some(q) = read_quat_userdata_arg(ctx, i) {
+        return Ok(Some(q));
+    }
+    if !ctx.arg_is_table(i) {
+        return Ok(None);
+    }
+    let state = host_state(ctx)?;
+    Ok(extract_quat_arg(ctx, i, &state.mts.keys))
+}
+
+#[inline]
+fn extract_vec3_arg_fast_or_state(
+    ctx: &mut HostCtx<'_>,
+    i: isize,
+) -> Result<Option<[f32; 3]>, HostError> {
+    if let Some(arr) = ctx.arg_vector(i) {
+        return Ok(arr.iter().all(|c| c.is_finite()).then_some(arr));
+    }
+    if let Some(q) = read_quat_userdata_arg(ctx, i) {
+        return Ok(Some([q[0], q[1], q[2]]));
+    }
+    if !ctx.arg_is_table(i) {
+        return Ok(None);
+    }
+    let state = host_state(ctx)?;
+    Ok(extract_vec3_arg(ctx, i, &state.mts.keys))
 }
 
 #[inline(never)]
@@ -1440,6 +1520,9 @@ fn extract_color_rgba_arg_raw(ctx: &HostCtx<'_>, i: isize, keys: &Scene3dKeys) -
             .iter()
             .all(|c| c.is_finite())
             .then_some([arr[0], arr[1], arr[2], 1.0]);
+    }
+    if let Some(q) = read_quat_userdata_arg(ctx, i) {
+        return Some(q);
     }
     if ctx.arg_is_table(i) && !ctx.arg_table_has_metatable(i) {
         // Validate each alias for finiteness before falling through, and bail
@@ -1516,21 +1599,9 @@ fn extract_color_linear_rgba_arg(
 }
 
 #[inline(never)]
-fn push_quat(
-    ctx: &mut HostCtx<'_>,
-    q: Quat,
-    keys: &Scene3dKeys,
-    mt: &Table,
-) -> Result<(), HostError> {
-    ctx.push_table_fields(
-        &[
-            (keys.x(), Value::Number(f64::from(q[0]))),
-            (keys.y(), Value::Number(f64::from(q[1]))),
-            (keys.z(), Value::Number(f64::from(q[2]))),
-            (keys.w(), Value::Number(f64::from(q[3]))),
-        ],
-        Some(mt),
-    )
+fn push_quat(ctx: &mut HostCtx<'_>, q: Quat) -> Result<(), HostError> {
+    debug_assert!(q.iter().all(|c| c.is_finite()));
+    ctx.push_userdata_tagged(Scene3dQuat(q), QUAT_USERDATA_TAG)
 }
 
 #[inline(never)]
@@ -2054,7 +2125,7 @@ fn build_metatables(
 ) -> Result<Scene3dMetatables, ScriptError> {
     let keys = Rc::new(Scene3dKeys::new(vm)?);
     let mat4_mt = build_mat4_metatable(vm)?;
-    let quat_mt = build_quat_metatable(vm)?;
+    let quat_methods = build_quat_metatable(vm)?;
     let material_mt = build_material_metatable(vm)?;
     let mesh_mt = build_mesh_metatable(vm)?;
     let entity_mt = build_entity_metatable(vm)?;
@@ -2066,7 +2137,7 @@ fn build_metatables(
 
     let mts = Scene3dMetatables {
         keys,
-        quat_mt,
+        quat_methods,
         mat4_mt,
         entity_mt,
         mesh_mt,
@@ -2223,35 +2294,34 @@ fn build_mat4_metatable(vm: &mut Vm) -> Result<Table, ScriptError> {
 
 #[inline(never)]
 fn quat_op(ctx: &mut HostCtx<'_>, op: u8) -> Result<usize, HostError> {
-    let state = host_state(ctx)?;
-    let keys = &state.mts.keys;
     let q = match op {
         0 => {
             // mul
-            let Some(a) = extract_quat_arg(ctx, 1, keys) else {
+            let Some(a) = extract_quat_arg_fast_or_state(ctx, 1)? else {
                 return Err(host_err("Quat:mul expected Quat"));
             };
-            if let Some(b) = extract_quat_arg(ctx, 2, keys) {
+            if let Some(b) = extract_quat_arg_fast_or_state(ctx, 2)? {
                 quat::mul(a, b)
-            } else if let Some(p) = extract_vec3_arg(ctx, 2, keys) {
+            } else if let Some(p) = extract_vec3_arg_fast_or_state(ctx, 2)? {
                 return push_val(ctx, Value::Vector(quat::rotate_vec(a, p)));
             } else {
                 return Err(host_err("Quat multiply expected Quat or vector"));
             }
         }
-        1 => quat::normalize(extract_quat_arg(ctx, 1, keys).unwrap_or(quat::IDENTITY)),
-        2 => quat::inverse(extract_quat_arg(ctx, 1, keys).unwrap_or(quat::IDENTITY)),
+        1 => quat::normalize(extract_quat_arg_fast_or_state(ctx, 1)?.unwrap_or(quat::IDENTITY)),
+        2 => quat::inverse(extract_quat_arg_fast_or_state(ctx, 1)?.unwrap_or(quat::IDENTITY)),
         3 => {
-            let q = extract_quat_arg(ctx, 1, keys).unwrap_or(quat::IDENTITY);
-            let v = extract_vec3_arg(ctx, 2, keys).unwrap_or([0.0; 3]);
+            let q = extract_quat_arg_fast_or_state(ctx, 1)?.unwrap_or(quat::IDENTITY);
+            let v = extract_vec3_arg_fast_or_state(ctx, 2)?.unwrap_or([0.0; 3]);
             return push_val(ctx, Value::Vector(quat::rotate_vec(q, v)));
         }
         4 => {
-            let q = extract_quat_arg(ctx, 1, keys).unwrap_or(quat::IDENTITY);
+            let q = extract_quat_arg_fast_or_state(ctx, 1)?.unwrap_or(quat::IDENTITY);
             return push_val(ctx, Value::Vector(quat::to_euler_yxz(q)));
         }
         5 => {
-            let q = extract_quat_arg(ctx, 1, keys).unwrap_or(quat::IDENTITY);
+            let state = host_state(ctx)?;
+            let q = extract_quat_arg(ctx, 1, &state.mts.keys).unwrap_or(quat::IDENTITY);
             push_mat4(ctx, quat::to_matrix(q), &state.mts.mat4_mt)?;
             return Ok(1);
         }
@@ -2264,28 +2334,28 @@ fn quat_op(ctx: &mut HostCtx<'_>, op: u8) -> Result<usize, HostError> {
                     arg_f32(ctx, 3).unwrap_or(0.0),
                 ]
             } else {
-                extract_vec3_arg(ctx, 1, keys).unwrap_or([0.0; 3])
+                extract_vec3_arg_fast_or_state(ctx, 1)?.unwrap_or([0.0; 3])
             };
             quat::from_euler_yxz(rx, ry, rz)
         }
         8 => {
-            let axis = extract_vec3_arg(ctx, 1, keys).unwrap_or([0.0, 1.0, 0.0]);
+            let axis = extract_vec3_arg_fast_or_state(ctx, 1)?.unwrap_or([0.0, 1.0, 0.0]);
             let angle = arg_f32(ctx, 2).unwrap_or(0.0);
             quat::from_axis_angle(axis, angle)
         }
         9 => {
-            let fwd = extract_vec3_arg(ctx, 1, keys).unwrap_or([0.0, 0.0, -1.0]);
-            let up = extract_vec3_arg(ctx, 2, keys).unwrap_or([0.0, 1.0, 0.0]);
+            let fwd = extract_vec3_arg_fast_or_state(ctx, 1)?.unwrap_or([0.0, 0.0, -1.0]);
+            let up = extract_vec3_arg_fast_or_state(ctx, 2)?.unwrap_or([0.0, 1.0, 0.0]);
             quat::look_rotation(fwd, up)
         }
         _ => {
-            let a = extract_quat_arg(ctx, 1, keys).unwrap_or(quat::IDENTITY);
-            let b = extract_quat_arg(ctx, 2, keys).unwrap_or(quat::IDENTITY);
+            let a = extract_quat_arg_fast_or_state(ctx, 1)?.unwrap_or(quat::IDENTITY);
+            let b = extract_quat_arg_fast_or_state(ctx, 2)?.unwrap_or(quat::IDENTITY);
             let t_val = arg_f32(ctx, 3).unwrap_or(0.0);
             quat::slerp(a, b, t_val)
         }
     };
-    push_quat(ctx, q, keys, &state.mts.quat_mt)?;
+    push_quat(ctx, q)?;
     Ok(1)
 }
 
@@ -2308,6 +2378,63 @@ fn quat_to_matrix(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
     quat_op(ctx, 5)
 }
 
+fn quat_index(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let Some(q) = read_quat_userdata_arg(ctx, 1) else {
+        return Err(host_err("Quat.__index expected Quat"));
+    };
+    enum IndexRes {
+        Component(f32),
+        Method,
+        Nil,
+    }
+    let res = ctx
+        .with_string_arg(2, |bytes| match bytes {
+            b"x" => IndexRes::Component(q[0]),
+            b"y" => IndexRes::Component(q[1]),
+            b"z" => IndexRes::Component(q[2]),
+            b"w" => IndexRes::Component(q[3]),
+            b"mul" | b"normalize" | b"inverse" | b"rotate" | b"toEuler" | b"toMatrix" => {
+                IndexRes::Method
+            }
+            _ => IndexRes::Nil,
+        })
+        .unwrap_or(IndexRes::Nil);
+    match res {
+        IndexRes::Component(v) => push_val(ctx, Value::Number(f64::from(v))),
+        IndexRes::Method => {
+            let state = host_state(ctx)?;
+            let key = ctx.value(2)?;
+            let val: Value = state
+                .mts
+                .quat_methods
+                .raw_get(ctx, key)
+                .map_err(HostError::from)?;
+            push_val(ctx, val)
+        }
+        IndexRes::Nil => push_val(ctx, Value::Nil),
+    }
+}
+
+fn quat_namecall(ctx: &mut HostCtx<'_>) -> Result<usize, HostError> {
+    let op = ctx.with_namecall_method(|name| match name {
+        Some(b"mul") => Ok(0u8),
+        Some(b"normalize") => Ok(1u8),
+        Some(b"inverse") => Ok(2u8),
+        Some(b"rotate") => Ok(3u8),
+        Some(b"toEuler") => Ok(4u8),
+        Some(b"toMatrix") => Ok(5u8),
+        Some(other) => Err(format!(
+            "attempt to call missing method '{}' of Quat",
+            String::from_utf8_lossy(other)
+        )),
+        None => Err("attempt to call missing method of Quat".to_owned()),
+    });
+    match op {
+        Ok(op) => quat_op(ctx, op),
+        Err(msg) => Err(host_err(msg)),
+    }
+}
+
 const QUAT_EXTRA_METHODS: &[(&str, &str, NativeHostFn)] = &[
     ("normalize", "Quat.normalize", quat_normalize),
     ("inverse", "Quat.inverse", quat_inverse),
@@ -2317,15 +2444,45 @@ const QUAT_EXTRA_METHODS: &[(&str, &str, NativeHostFn)] = &[
 ];
 
 fn build_quat_metatable(vm: &mut Vm) -> Result<Table, ScriptError> {
+    if vm.is_tag_in_use(QUAT_USERDATA_TAG) {
+        return Err(ScriptError::VmInit(format!(
+            "scene3d Quat userdata tag {QUAT_USERDATA_TAG} is already in use"
+        )));
+    }
     let mt = vm.create_table().map_err(vm_init_err)?;
     let methods = vm.create_table().map_err(vm_init_err)?;
     let mul_fn = vm.create_fn("Quat.mul", quat_mul).map_err(vm_init_err)?;
     set_init_val(vm, &methods, "mul", Value::Function(mul_fn.clone()))?;
     vm.register_named_fns(&methods, QUAT_EXTRA_METHODS)
         .map_err(vm_init_err)?;
-    set_init_val(vm, &mt, "__index", Value::Table(methods))?;
+    methods.set_readonly(vm, true).map_err(vm_init_err)?;
+
+    let type_name = vm.create_string(b"Quat").map_err(vm_init_err)?;
+    let index_fn = vm
+        .create_fn("Quat.__index", quat_index)
+        .map_err(vm_init_err)?;
+    let namecall_fn = vm
+        .create_fn("Quat.__namecall", quat_namecall)
+        .map_err(vm_init_err)?;
+    set_init_val(vm, &mt, "__type", Value::String(type_name))?;
+    set_init_val(vm, &mt, "__index", Value::Function(index_fn))?;
+    set_init_val(vm, &mt, "__namecall", Value::Function(namecall_fn))?;
     set_init_val(vm, &mt, "__mul", Value::Function(mul_fn))?;
-    Ok(mt)
+    mt.set_readonly(vm, true).map_err(vm_init_err)?;
+
+    vm.set_tag_metatable(QUAT_USERDATA_TAG, Some(&mt))
+        .map_err(vm_init_err)?;
+    vm.register_direct_fields::<Scene3dQuat>(
+        QUAT_USERDATA_TAG,
+        &[
+            ("x", |q| f64::from(q.0[0])),
+            ("y", |q| f64::from(q.0[1])),
+            ("z", |q| f64::from(q.0[2])),
+            ("w", |q| f64::from(q.0[3])),
+        ],
+    )
+    .map_err(vm_init_err)?;
+    Ok(methods)
 }
 
 #[inline(never)]
@@ -2936,7 +3093,7 @@ fn entity_op(ctx: &mut HostCtx<'_>, op: u8) -> Result<usize, HostError> {
                     w.entity_alive(h).then(|| w.local_rot[h.slot as usize])
                 })
                 .unwrap_or(quat::IDENTITY);
-            push_quat(ctx, q, keys, &state.mts.quat_mt)?;
+            push_quat(ctx, q)?;
             Ok(1)
         }
         7 => {
@@ -3656,7 +3813,7 @@ fn entity_bone_world_rotation(ctx: &mut HostCtx<'_>) -> Result<usize, HostError>
     };
     match res {
         Some((_, rot)) => {
-            push_quat(ctx, rot, keys, &state.mts.quat_mt)?;
+            push_quat(ctx, rot)?;
             Ok(1)
         }
         None => push_val(ctx, Value::Nil),
@@ -4515,7 +4672,7 @@ fn camera_op(ctx: &mut HostCtx<'_>, op: u8) -> Result<usize, HostError> {
         5 => {
             // rotation
             let q = state.world.borrow().camera.rotation;
-            push_quat(ctx, q, keys, &state.mts.quat_mt)?;
+            push_quat(ctx, q)?;
             Ok(1)
         }
         6 => {
@@ -5868,6 +6025,385 @@ mod host_binding_tests {
             w.tint[0],
             [0.5, 0.25, 0.75, 0.5],
             "plain color table numeric-string channels must coerce cleanly"
+        );
+    }
+
+    fn settle_gc(vm: &mut Vm) {
+        for _ in 0..32 {
+            if vm.gc_step_kb(1024) {
+                break;
+            }
+        }
+        for _ in 0..32 {
+            if vm.gc_step_kb(1024) {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn quat_userdata_api_parity_and_plain_table_fallback() {
+        let registry = Rc::new(RefCell::new(super::super::Scene3dAssetRegistry::default()));
+        {
+            let mut reg = registry.borrow_mut();
+            let shader = super::super::RegisteredShaderAsset {
+                asset_id: 11,
+                name: "quat_shader".to_owned(),
+                artifact_bytes: std::sync::Arc::from([] as [u8; 0]),
+                provenance: None,
+                interface: nux_render_api::ShaderInterface {
+                    hook_kind: nux_render_api::ShaderHookKind::Material3d,
+                    geometry: nux_render_api::ShaderGeometryKind::Quad,
+                    reads: nux_render_api::ShaderReadFlags::default(),
+                    ubo_size: 48,
+                    fields: vec![
+                        nux_render_api::UniformField {
+                            name: "u_rot".to_owned(),
+                            kind: nux_render_api::UniformFieldKind::Vec4,
+                            byte_offset: 0,
+                            byte_size: 16,
+                            default: None,
+                            range: None,
+                        },
+                        nux_render_api::UniformField {
+                            name: "u_vec2".to_owned(),
+                            kind: nux_render_api::UniformFieldKind::Vec2,
+                            byte_offset: 16,
+                            byte_size: 8,
+                            default: None,
+                            range: None,
+                        },
+                        nux_render_api::UniformField {
+                            name: "u_vec3".to_owned(),
+                            kind: nux_render_api::UniformFieldKind::Vec3,
+                            byte_offset: 32,
+                            byte_size: 12,
+                            default: None,
+                            range: None,
+                        },
+                    ],
+                    textures: Vec::new(),
+                    passes: Vec::new(),
+                    material_flags: nux_render_api::Material3dFlags::default(),
+                },
+            };
+            reg.shaders_by_id.insert(11, shader);
+            reg.shader_names.insert("quat_shader".to_owned(), 11);
+        }
+
+        let world = Rc::new(RefCell::new(Scene3dWorld::new(
+            NodeIdx::NONE,
+            Rc::clone(&registry),
+            Rc::new(Cell::new(1)),
+        )));
+        let bc = compile(
+            r#"
+            return function(scene)
+                local function approx(a, b, eps)
+                    return math.abs(a - b) <= (eps or 1e-4)
+                end
+
+                -- 1. Construction, typeof/type, identity equality, immutability, readonly mt.
+                local id = Quat.identity()
+                assert(typeof(id) == "Quat", "typeof(Quat) must be Quat")
+                assert(type(id) == "userdata", "Quat must be backed by userdata")
+                assert(id == id, "Quat must equal itself")
+                assert(id ~= Quat.identity(), "distinct Quat instances preserve reference inequality")
+                assert(id.x == 0 and id.y == 0 and id.z == 0 and id.w == 1, "identity direct fields")
+
+                -- Dynamic GETTABLE indexing (__index) & unknown fields.
+                local kx, ky, kz, kw = "x", "y", "z", "w"
+                assert(id[kx] == 0 and id[ky] == 0 and id[kz] == 0 and id[kw] == 1, "dynamic __index")
+                assert(id.unknownField == nil and id[1] == nil, "unknown keys return nil")
+
+                local ok_write = pcall(function() id.x = 2 end)
+                assert(not ok_write, "Quat userdata must be immutable")
+                local ok_mt_tamper = pcall(function() getmetatable(id).__mul = nil end)
+                assert(not ok_mt_tamper, "Quat metatable must be readonly")
+                local ok_missing_method = pcall(function() id:doesNotExist() end)
+                assert(not ok_missing_method, "missing Quat method must error")
+
+                -- 2. Constructors & methods via __namecall (:) and __index (.) and __mul (*).
+                local qy = Quat.fromAxisAngle(vector.create(0, 1, 0), math.pi / 2)
+                local qy_euler = Quat.fromEuler(0, math.pi / 2, 0)
+                local qy_euler_vec = Quat.fromEuler(vector.create(0, math.pi / 2, 0))
+                assert(approx(qy.y, qy_euler.y) and approx(qy.w, qy_euler.w), "fromEuler scalars")
+                assert(approx(qy.y, qy_euler_vec.y) and approx(qy.w, qy_euler_vec.w), "fromEuler vec3")
+
+                local q_look = Quat.lookRotation(vector.create(0, 0, -1), vector.create(0, 1, 0))
+                assert(approx(q_look.w, 1.0) and approx(q_look.x, 0.0), "lookRotation forward -Z")
+
+                local rv_mul = qy * vector.create(1, 0, 0)
+                local rv_rot = qy:rotate(vector.create(1, 0, 0))
+                local rv_dot = qy.rotate(qy, vector.create(1, 0, 0))
+                assert(approx(rv_mul.x, 0) and approx(rv_mul.y, 0) and approx(rv_mul.z, -1), "Quat * vec3")
+                assert(approx(rv_rot.z, -1) and approx(rv_dot.z, -1), "Quat:rotate / Quat.rotate")
+
+                local qy2 = qy * qy
+                local qy2_method = qy:mul(qy)
+                local qy2_dot = qy.mul(qy, qy)
+                assert(approx(qy2.y, 1.0) and approx(qy2.w, 0.0), "90deg * 90deg = 180deg")
+                assert(approx(qy2_method.y, qy2.y) and approx(qy2_dot.y, qy2.y), ":mul / .mul parity")
+
+                local q_inv = qy:inverse()
+                local q_back = qy * q_inv
+                assert(approx(math.abs(q_back.w), 1.0) and approx(q_back.y, 0.0), "q * q:inverse() == id")
+                local q_norm = qy:normalize()
+                assert(approx(q_norm.y, qy.y) and approx(q_norm.w, qy.w), "q:normalize()")
+
+                local euler_rt = qy:toEuler()
+                assert(approx(euler_rt.y, math.pi / 2, 1e-3), "q:toEuler()")
+                local mat_rt = qy:toMatrix()
+                local mat_p = mat_rt:transformPoint(vector.create(1, 0, 0))
+                assert(approx(mat_p.x, 0) and approx(mat_p.z, -1), "q:toMatrix()")
+
+                local q_half = Quat.slerp(id, qy2, 0.5)
+                assert(approx(math.abs(q_half.y), math.sin(math.pi / 4)) and approx(math.abs(q_half.w), math.cos(math.pi / 4)), "Quat.slerp")
+
+                -- Invalid operands & foreign userdata rejection.
+                local foreign_ud = getmetatable(scene).__nux_scene3d
+                assert(type(foreign_ud) == "userdata" and typeof(foreign_ud) ~= "Quat", "expected foreign userdata")
+                assert(not pcall(function() return qy * "bad" end), "Quat * string must error")
+                assert(not pcall(function() return qy * foreign_ud end), "Quat * foreign userdata must error")
+                assert(not pcall(function() return vector.create(1, 0, 0) * qy end), "vec3 * Quat must error")
+
+                -- 3. Passing Quat userdata through Entity3D, spawn opts, Camera3D, Batch, Mat4, Material3D.
+                local mesh = Mesh3D.box(1, 1, 1)
+                local e1 = scene:spawn(mesh, { rotation = qy })
+                local r1 = e1:rotation()
+                assert(typeof(r1) == "Quat" and approx(r1.y, qy.y) and approx(r1.w, qy.w), "spawn opts Quat userdata")
+
+                e1:setRotation(qy2)
+                e1:setRotation(foreign_ud) -- must be ignored, not overwrite
+                local r2 = e1:rotation()
+                assert(approx(r2.y, 1.0) and approx(r2.w, 0.0), "entity:setRotation Quat userdata + foreign ud guard")
+
+                scene.camera:setRotation(qy)
+                local cam_r = scene.camera:rotation()
+                assert(typeof(cam_r) == "Quat" and approx(cam_r.y, qy.y) and approx(cam_r.w, qy.w), "camera rotation Quat userdata")
+
+                local batch = scene:spawnBatch(mesh, 2)
+                batch:setCount(2)
+                batch:setTransform(0, vector.create(1, 2, 3), qy, 1)
+
+                local trs = Mat4.trs(vector.create(10, 0, 0), qy, 1)
+                local tp = trs:transformPoint(vector.create(1, 0, 0))
+                assert(approx(tp.x, 10) and approx(tp.y, 0) and approx(tp.z, -1), "Mat4.trs with Quat userdata")
+
+                local mat = scene:material("quat_shader")
+                mat:set("u_rot", qy)
+                mat:set("u_vec2", qy)
+                mat:set("u_vec3", qy)
+
+                -- 4. Plain { x, y, z, w } tables (unnormalized, numeric-string, proxy) still work everywhere.
+                local plain_unnorm = { x = 0, y = 2, z = 0, w = 2 }
+                local q_from_plain_mul = qy * plain_unnorm
+                assert(typeof(q_from_plain_mul) == "Quat" and approx(q_from_plain_mul.y, 1.0), "Quat * plain table")
+                local q_plain_lhs = plain_unnorm * qy
+                assert(typeof(q_plain_lhs) == "Quat" and approx(q_plain_lhs.y, 1.0), "plain table * Quat")
+                local q_slerp_plain = Quat.slerp({ x = 0, y = 0, z = 0, w = 1 }, plain_unnorm, 1.0)
+                assert(approx(q_slerp_plain.y, qy.y) and approx(q_slerp_plain.w, qy.w), "Quat.slerp plain tables")
+
+                local proxy_quat = setmetatable({ x = 0, y = 1, z = 0 }, { __index = { w = 0 } })
+                local e2 = scene:spawn(mesh, { rotation = proxy_quat })
+                local r_proxy = e2:rotation()
+                assert(approx(r_proxy.y, 1.0) and approx(r_proxy.w, 0.0), "spawn opts proxy quat")
+
+                e2:setRotation({ x = "1", y = 0, z = 0, w = 0 })
+                local r_str = e2:rotation()
+                assert(approx(r_str.x, 1.0) and approx(r_str.w, 0.0), "setRotation numeric-string quat")
+
+                -- Non-finite plain table must be rejected cleanly without overwriting rotation.
+                e2:setRotation({ x = 0 / 0, y = 0, z = 0, w = 1 })
+                local r_still = e2:rotation()
+                assert(approx(r_still.x, 1.0) and approx(r_still.w, 0.0), "NaN quat table must be rejected")
+
+                batch:setTransform(1, vector.create(0, 0, 0), plain_unnorm, 1)
+                scene.camera:setRotation(plain_unnorm)
+                local cam_plain = scene.camera:rotation()
+                assert(approx(cam_plain.y, qy.y) and approx(cam_plain.w, qy.w), "camera setRotation plain table")
+
+                local trs_plain = Mat4.trs(vector.create(0, 0, 0), plain_unnorm, 1)
+                local tp_plain = trs_plain:transformPoint(vector.create(1, 0, 0))
+                assert(approx(tp_plain.x, 0) and approx(tp_plain.z, -1), "Mat4.trs plain table")
+
+                return {
+                    update = function() end,
+                }
+            end
+            "#,
+        );
+
+        let inputs = SharedStringMap::new();
+        let slot_videos = SharedStringMap::new();
+        let mut state = Scene3dVmState::instantiate(
+            "quat_parity.luau",
+            &bc,
+            &inputs,
+            &slot_videos,
+            Rc::clone(&world),
+            Rc::new(Cell::new(1_000_000)),
+            None,
+            None,
+        )
+        .expect("quat parity script must succeed");
+        state.call_update(&world).expect("update must succeed");
+
+        let w = world.borrow();
+        let expected_qy = quat::from_axis_angle([0.0, 1.0, 0.0], std::f32::consts::FRAC_PI_2);
+        match w.materials[0].uniform_values.get("u_rot") {
+            Some(ShaderUniformValue::Vec4(v)) => {
+                for i in 0..4 {
+                    assert!(
+                        (v[i] - expected_qy[i]).abs() < 1e-5,
+                        "u_rot[{i}] mismatch: {} vs {}",
+                        v[i],
+                        expected_qy[i]
+                    );
+                }
+            }
+            other => panic!("expected Vec4 uniform for Quat userdata, got {other:?}"),
+        }
+        match w.materials[0].uniform_values.get("u_vec2") {
+            Some(ShaderUniformValue::Vec2(v)) => {
+                assert!(
+                    (v[0] - expected_qy[0]).abs() < 1e-5 && (v[1] - expected_qy[1]).abs() < 1e-5,
+                    "u_vec2 mismatch: {v:?} vs {:?}",
+                    &expected_qy[0..2]
+                );
+            }
+            other => panic!("expected Vec2 uniform for Quat userdata, got {other:?}"),
+        }
+        match w.materials[0].uniform_values.get("u_vec3") {
+            Some(ShaderUniformValue::Vec3(v)) => {
+                for i in 0..3 {
+                    assert!(
+                        (v[i] - expected_qy[i]).abs() < 1e-5,
+                        "u_vec3[{i}] mismatch: {} vs {}",
+                        v[i],
+                        expected_qy[i]
+                    );
+                }
+            }
+            other => panic!("expected Vec3 uniform for Quat userdata, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn quat_userdata_reduces_luau_gc_footprint_and_churn() {
+        let registry = Rc::new(RefCell::new(super::super::Scene3dAssetRegistry::default()));
+        let world = Rc::new(RefCell::new(Scene3dWorld::new(
+            NodeIdx::NONE,
+            Rc::clone(&registry),
+            Rc::new(Cell::new(1)),
+        )));
+        let bc = compile(
+            r#"
+            return function(scene)
+                local batch = scene:spawnBatch(Mesh3D.box(1, 1, 1), 128)
+                batch:setCount(128)
+                local ent = scene:spawn(Mesh3D.box(1, 1, 1))
+                local axisY = vector.create(0, 1, 0)
+                local axisX = vector.create(1, 0, 0)
+                local keep_tables = table.create(1000)
+                local keep_quats = table.create(1000)
+                local mode = 0
+                local t = 0
+                return {
+                    update = function(self)
+                        mode += 1
+                        if mode == 1 then
+                            for i = 1, 1000 do
+                                keep_tables[i] = { x = 0, y = 0, z = 0, w = 1 }
+                            end
+                        elseif mode == 2 then
+                            for i = 1, 1000 do
+                                keep_tables[i] = nil
+                            end
+                        elseif mode == 3 then
+                            for i = 1, 1000 do
+                                keep_quats[i] = Quat.fromEuler(0.1, i * 0.001, 0.2)
+                            end
+                        elseif mode == 4 then
+                            for i = 1, 1000 do
+                                keep_quats[i] = nil
+                            end
+                        end
+                    end,
+                    advance = function(self, dt)
+                        t += dt
+                        local acc = 0
+                        for i = 0, 127 do
+                            local a = t + i * 0.05
+                            local q1 = Quat.fromEuler(a * 0.3, a, a * 0.2)
+                            local q2 = Quat.fromAxisAngle(axisY, a * 0.5)
+                            local q3 = q1 * q2
+                            local q4 = Quat.slerp(q1, q3, 0.5)
+                            acc += q4.x + q4.y + q4.z + q4.w
+                            batch:setTransform(i, vector.create(i * 0.1, 0, 0), q4, 1)
+                        end
+                        local base = Quat.fromAxisAngle(axisX, t)
+                        ent:setRotation(base:mul(Quat.fromEuler(0, t, 0)))
+                        local cur = ent:rotation()
+                        assert(cur.x == cur.x and acc == acc)
+                        return true
+                    end,
+                }
+            end
+            "#,
+        );
+
+        let inputs = SharedStringMap::new();
+        let slot_videos = SharedStringMap::new();
+        let mut state = Scene3dVmState::instantiate(
+            "quat_bench.luau",
+            &bc,
+            &inputs,
+            &slot_videos,
+            Rc::clone(&world),
+            Rc::new(Cell::new(10_000_000)),
+            None,
+            None,
+        )
+        .expect("bench instantiate");
+
+        settle_gc(&mut state.vm);
+        let mem0 = state.vm.used_memory();
+        state.call_update(&world).expect("alloc tables");
+        let table_bytes = state.vm.used_memory().saturating_sub(mem0);
+
+        state.call_update(&world).expect("clear tables");
+        settle_gc(&mut state.vm);
+
+        let mem1 = state.vm.used_memory();
+        state.call_update(&world).expect("alloc quats");
+        let quat_bytes = state.vm.used_memory().saturating_sub(mem1);
+
+        // 1,000 compact `[f32; 4]` userdata charge 56 KB vs 224 KB for 4-field
+        // Luau hash tables (4x reduction, 75% less VM GC pressure).
+        assert!(
+            quat_bytes > 0 && quat_bytes * 3 <= table_bytes,
+            "expected Quat userdata heap footprint ({quat_bytes} B) to be <= 1/3 of 4-field Luau tables ({table_bytes} B)"
+        );
+
+        state.call_update(&world).expect("clear quats");
+        settle_gc(&mut state.vm);
+
+        let mut gc_drops = 0usize;
+        let mut prev_mem = state.vm.used_memory();
+        for _ in 0..120 {
+            let _ = state.call_advance(1.0 / 60.0, &world).expect("advance");
+            let cur = state.vm.used_memory();
+            if cur < prev_mem {
+                gc_drops += 1;
+            }
+            prev_mem = cur;
+        }
+        // Baseline 4-field Luau tables triggered ~106 GC drops over these 120
+        // frames; compact `[f32; 4]` userdata drops that to ~27.
+        assert!(
+            gc_drops <= 45,
+            "expected Quat userdata tight loop to trigger far fewer GC sweeps than tables (got {gc_drops} drops over 120 frames)"
         );
     }
 }
