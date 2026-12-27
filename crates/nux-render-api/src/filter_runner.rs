@@ -37,7 +37,7 @@ use nux_ore_metal::types::{
 use crate::authored_ore_shader::{ExactGpuCanvasShaderOccurrence, profile_for_target};
 use crate::model3d_runner::decode_builtin_verified_artifact;
 use crate::shader_hook_runner::{
-    BucketedTargetDecision, CapacityReusePolicy, RetainedTarget, ensure_retained_target_with_policy,
+    BucketedTargetDecision, CapacityReusePolicy, RetainedTarget, apply_retained_target_decision,
     ensure_ubo_pool, make_ore_bind_group, make_render_target_texture_and_view, plan_bucketed_target,
     wrap_canvas_for_sampling,
 };
@@ -790,13 +790,54 @@ impl FilterGpuCache {
         let Some(ore) = factory.ore() else {
             return Ok(None);
         };
-        // Preflight aggregate GPU target bytes (output + blur chain + optional shadow
-        // intermediate) against the unified 64 MiB shader-target cap so extreme 4K
-        // captures degrade gracefully instead of over-allocating VRAM.
-        let est_bytes = estimate_element_filter_bytes(src_w, src_h, spec);
-        if est_bytes > crate::shader_hook_runner::MAX_SHADER_AGGREGATE_TARGET_BYTES {
+        let has_blur = spec.blur_px.is_finite() && spec.blur_px > 0.01;
+        let has_cm = !spec.color_matrix.is_identity();
+        let shadow = spec.drop_shadow.filter(|s| s.is_active());
+        let shadow_sched = shadow
+            .filter(|s| s.blur_px.is_finite() && s.blur_px > 0.01)
+            .map(|s| plan_gaussian_schedule(s.blur_px, spec.min_decimation_k));
+        let elem_sched = has_blur.then(|| plan_gaussian_schedule(spec.blur_px, spec.min_decimation_k));
+
+        let max_downsample_k = shadow_sched
+            .map_or(0, |s| s.decimation_k as usize)
+            .max(elem_sched.map_or(0, |s| s.decimation_k as usize));
+        let downsample_reqs = build_downsample_dims(src_w, src_h, max_downsample_k);
+        let work_dims_for = |sched: GaussianTapSchedule| -> (u32, u32) {
+            if sched.decimation_k == 0 {
+                (src_w, src_h)
+            } else {
+                downsample_reqs
+                    .get((sched.decimation_k as usize).saturating_sub(1))
+                    .copied()
+                    .unwrap_or((1, 1))
+            }
+        };
+        let shadow_work_dims = shadow_sched.map(work_dims_for);
+        let elem_work_dims = elem_sched.map(work_dims_for);
+        let ping_a_req = match (shadow_work_dims, elem_work_dims) {
+            (Some((sw, sh)), Some((ew, eh))) => Some((sw.max(ew), sh.max(eh))),
+            (Some(d), None) | (None, Some(d)) => Some(d),
+            (None, None) => None,
+        };
+        let ping_b_req = shadow_work_dims;
+        let shadow_tmp_req = (shadow.is_some() && has_blur).then_some((src_w, src_h));
+
+        // Preflight aggregate GPU target bytes (actual source backing + output +
+        // blur chain + optional shadow intermediate) against the unified 64 MiB
+        // shader-target cap so extreme 4K captures degrade gracefully instead of
+        // over-allocating VRAM.
+        let source_backing_bytes = rgba_bytes(src_backing_w, src_backing_h);
+        let exact_retained_bytes = exact_filter_retained_bytes(
+            (src_w, src_h),
+            shadow_tmp_req,
+            &downsample_reqs,
+            ping_a_req,
+            ping_b_req,
+        );
+        let exact_total_bytes = source_backing_bytes.saturating_add(exact_retained_bytes);
+        if exact_total_bytes > crate::shader_hook_runner::MAX_SHADER_AGGREGATE_TARGET_BYTES {
             return Err(format!(
-                "css_filter target allocation ({est_bytes} bytes) exceeds {} byte budget",
+                "css_filter target allocation ({exact_total_bytes} bytes) exceeds {} byte budget",
                 crate::shader_hook_runner::MAX_SHADER_AGGREGATE_TARGET_BYTES
             ));
         }
@@ -806,13 +847,21 @@ impl FilterGpuCache {
             .canvas_content_host()
             .map_or(4096, |h| h.borrow().max_canvas_dim())
             .max(1);
-        ensure_retained_target_with_policy(
+        let target_format = ore.borrow().canvasTargetFormat();
+        let retained_budget = crate::shader_hook_runner::MAX_SHADER_AGGREGATE_TARGET_BYTES
+            .saturating_sub(source_backing_bytes);
+        prepare_filter_targets(
             factory,
             &ore,
-            &mut state.output,
-            src_w,
-            src_h,
-            Some(CapacityReusePolicy::FILTER_TARGET),
+            state,
+            (src_w, src_h),
+            shadow_tmp_req,
+            &downsample_reqs,
+            ping_a_req,
+            ping_b_req,
+            target_format,
+            max_dim,
+            retained_budget,
         )?;
 
         let Some(pipelines) = self.pipelines.as_ref() else {
@@ -825,7 +874,6 @@ impl FilterGpuCache {
         let out_canvas = out_target.canvas.clone();
         let (out_bw, out_bh) = (out_target.width, out_target.height);
 
-        let target_format = ore.borrow().canvasTargetFormat();
         let src_view = {
             let mut ctx = ore.borrow_mut();
             wrap_canvas_for_sampling(&mut *ctx, source_canvas)
@@ -835,29 +883,12 @@ impl FilterGpuCache {
             subrect_uv_and_bounds(src_w, src_h, src_backing_w, src_backing_h);
 
         let mut ubo_cursor = 0usize;
-        let has_blur = spec.blur_px.is_finite() && spec.blur_px > 0.01;
-        let has_cm = !spec.color_matrix.is_identity();
-        let shadow = spec.drop_shadow.filter(|s| s.is_active());
-        let mut max_downsample_k = 0usize;
-        let mut used_ping_a = false;
-        let mut used_ping_b = false;
-        let mut used_shadow_tmp = false;
 
         // Step 1: If drop-shadow is active, blur source alpha (or use sharp source if shadow.blur == 0)
         // and composite tinted shadow under sharp source.
         // If blur or color-matrix also follows (or stands alone), chain cleanly into `out_view`.
         if let Some(ds) = shadow {
             let (ds_target_view, ds_target_bw, ds_target_bh) = if has_blur {
-                used_shadow_tmp = true;
-                let mut ctx = ore.borrow_mut();
-                ensure_scratch_tex(
-                    &mut *ctx,
-                    &mut state.shadow_tmp,
-                    src_w,
-                    src_h,
-                    target_format,
-                    max_dim,
-                )?;
                 state
                     .shadow_tmp
                     .as_ref()
@@ -869,32 +900,25 @@ impl FilterGpuCache {
                 (out_view.clone(), out_bw, out_bh)
             };
 
-            let (shadow_src_view, sh_uv_rect, sh_uv_bounds) =
-                if ds.blur_px.is_finite() && ds.blur_px > 0.01 {
-                    let (view, sh_aw, sh_ah, sh_bw, sh_bh) = run_blur_chain(
-                        &ore,
-                        pipelines,
-                        state,
-                        &mut ubo_cursor,
-                        &src_view,
-                        src_w,
-                        src_h,
-                        src_uv_rect,
-                        ds.blur_px,
-                        spec.min_decimation_k,
-                        None,
-                        target_format,
-                        max_dim,
-                        None,
-                        &mut max_downsample_k,
-                        &mut used_ping_a,
-                        &mut used_ping_b,
-                    )?;
-                    let (r, b) = subrect_uv_and_bounds(sh_aw, sh_ah, sh_bw, sh_bh);
-                    (view, r, b)
-                } else {
-                    (src_view.clone(), src_uv_rect, src_uv_bounds)
-                };
+            let (shadow_src_view, sh_uv_rect, sh_uv_bounds) = if let Some(s_sched) = shadow_sched {
+                let (view, sh_aw, sh_ah, sh_bw, sh_bh) = run_blur_chain(
+                    &ore,
+                    pipelines,
+                    state,
+                    &mut ubo_cursor,
+                    &src_view,
+                    src_w,
+                    src_h,
+                    src_uv_rect,
+                    s_sched,
+                    None,
+                    None,
+                )?;
+                let (r, b) = subrect_uv_and_bounds(sh_aw, sh_ah, sh_bw, sh_bh);
+                (view, r, b)
+            } else {
+                (src_view.clone(), src_uv_rect, src_uv_bounds)
+            };
 
             let (sa, sr, sg, sb) = unpack_argb_straight(ds.color);
             let dx_uv = ds.offset_x_px / src_w.max(1) as f32;
@@ -932,7 +956,7 @@ impl FilterGpuCache {
                 &ubo_data,
             )?;
 
-            if has_blur {
+            if let Some(e_sched) = elem_sched {
                 let cm_opt = has_cm.then_some(spec.color_matrix);
                 let (st_uv_rect, _) =
                     subrect_uv_and_bounds(src_w, src_h, ds_target_bw, ds_target_bh);
@@ -945,18 +969,12 @@ impl FilterGpuCache {
                     src_w,
                     src_h,
                     st_uv_rect,
-                    spec.blur_px,
-                    spec.min_decimation_k,
+                    e_sched,
                     cm_opt,
-                    target_format,
-                    max_dim,
                     Some((&out_view, src_w, src_h, out_bw, out_bh)),
-                    &mut max_downsample_k,
-                    &mut used_ping_a,
-                    &mut used_ping_b,
                 )?;
             }
-        } else if has_blur {
+        } else if let Some(e_sched) = elem_sched {
             let cm_opt = has_cm.then_some(spec.color_matrix);
             let _ = run_blur_chain(
                 &ore,
@@ -967,15 +985,9 @@ impl FilterGpuCache {
                 src_w,
                 src_h,
                 src_uv_rect,
-                spec.blur_px,
-                spec.min_decimation_k,
+                e_sched,
                 cm_opt,
-                target_format,
-                max_dim,
                 Some((&out_view, src_w, src_h, out_bw, out_bh)),
-                &mut max_downsample_k,
-                &mut used_ping_a,
-                &mut used_ping_b,
             )?;
         } else if has_cm {
             let ubo_data = FilterUniformData {
@@ -1004,19 +1016,6 @@ impl FilterGpuCache {
                 out_bh,
                 &ubo_data,
             )?;
-        }
-
-        // Release any intermediate scratch targets unused on this frame so
-        // disabling blur/drop-shadow or lowering decimation depth reclaims VRAM.
-        state.downsample_chain.truncate(max_downsample_k);
-        if !used_ping_a {
-            state.ping_a = None;
-        }
-        if !used_ping_b {
-            state.ping_b = None;
-        }
-        if !used_shadow_tmp {
-            state.shadow_tmp = None;
         }
 
         factory.scrub_state_after_ore();
@@ -1053,12 +1052,6 @@ impl FilterGpuCache {
         let Some(ore) = factory.ore() else {
             return Ok(None);
         };
-        let ore_key = self.ensure_pipelines(&ore)?;
-        state.ensure_ore_key(ore_key);
-        let max_dim = factory
-            .canvas_content_host()
-            .map_or(4096, |h| h.borrow().max_canvas_dim())
-            .max(1);
 
         let has_blur = spec.blur_px.is_finite() && spec.blur_px > 0.01;
         let has_cm = !spec.color_matrix.is_identity();
@@ -1067,22 +1060,52 @@ impl FilterGpuCache {
         } else {
             None
         };
+        let downsample_k = schedule.map_or(0, |s| s.decimation_k as usize);
+        let downsample_reqs = build_downsample_dims(out_w, out_h, downsample_k);
         // Output canvas stays at the working decimated resolution so Rive's
         // hardware bilinear sampler upsamples it cleanly during vector-clipped composite!
-        let (final_w, final_h) = match schedule {
-            Some(s) if s.decimation_k > 0 => (
-                (out_w >> s.decimation_k).max(1),
-                (out_h >> s.decimation_k).max(1),
-            ),
-            _ => (out_w, out_h),
+        let (final_w, final_h) = if downsample_k > 0 {
+            downsample_reqs
+                .get(downsample_k.saturating_sub(1))
+                .copied()
+                .unwrap_or((1, 1))
+        } else {
+            (out_w, out_h)
         };
-        ensure_retained_target_with_policy(
+        let ping_a_req = has_blur.then_some((final_w, final_h));
+        let exact_retained_bytes = exact_filter_retained_bytes(
+            (final_w, final_h),
+            None,
+            &downsample_reqs,
+            ping_a_req,
+            None,
+        );
+        if exact_retained_bytes > crate::shader_hook_runner::MAX_SHADER_AGGREGATE_TARGET_BYTES {
+            return Err(format!(
+                "backdrop_filter target allocation ({exact_retained_bytes} bytes) exceeds {} byte budget",
+                crate::shader_hook_runner::MAX_SHADER_AGGREGATE_TARGET_BYTES
+            ));
+        }
+
+        let ore_key = self.ensure_pipelines(&ore)?;
+        state.ensure_ore_key(ore_key);
+        let max_dim = factory
+            .canvas_content_host()
+            .map_or(4096, |h| h.borrow().max_canvas_dim())
+            .max(1);
+        let target_format = ore.borrow().canvasTargetFormat();
+        prepare_filter_targets(
             factory,
             &ore,
-            &mut state.output,
-            final_w,
-            final_h,
-            Some(CapacityReusePolicy::FILTER_TARGET),
+            state,
+            (final_w, final_h),
+            None,
+            &downsample_reqs,
+            ping_a_req,
+            None,
+            target_format,
+            max_dim,
+            crate::shader_hook_runner::MAX_SHADER_AGGREGATE_TARGET_BYTES,
         )?;
 
         let Some(pipelines) = self.pipelines.as_ref() else {
@@ -1094,7 +1117,6 @@ impl FilterGpuCache {
         let out_view = out_target.view.clone();
         let out_canvas = out_target.canvas.clone();
         let (out_bw, out_bh) = (out_target.width, out_target.height);
-        let target_format = ore.borrow().canvasTargetFormat();
         let src_view = {
             let mut ctx = ore.borrow_mut();
             wrap_canvas_for_sampling(&mut *ctx, scene_canvas)
@@ -1102,10 +1124,7 @@ impl FilterGpuCache {
         };
 
         let mut ubo_cursor = 0usize;
-        let mut max_downsample_k = 0usize;
-        let mut used_ping_a = false;
-        let mut used_ping_b = false;
-        if has_blur {
+        if let Some(sched) = schedule {
             let cm_opt = has_cm.then_some(spec.color_matrix);
             let _ = run_blur_chain(
                 &ore,
@@ -1116,15 +1135,9 @@ impl FilterGpuCache {
                 out_w,
                 out_h,
                 spec.roi_uv,
-                spec.blur_px,
-                spec.min_decimation_k,
+                sched,
                 cm_opt,
-                target_format,
-                max_dim,
                 Some((&out_view, final_w, final_h, out_bw, out_bh)),
-                &mut max_downsample_k,
-                &mut used_ping_a,
-                &mut used_ping_b,
             )?;
         } else if has_cm {
             let half_u = 0.5 / src_w.max(1) as f32;
@@ -1160,15 +1173,6 @@ impl FilterGpuCache {
                 &ubo_data,
             )?;
         }
-
-        state.downsample_chain.truncate(max_downsample_k);
-        if !used_ping_a {
-            state.ping_a = None;
-        }
-        if !used_ping_b {
-            state.ping_b = None;
-        }
-        state.shadow_tmp = None;
 
         factory.scrub_state_after_ore();
         Ok(Some(FilterPassOutput {
@@ -1206,7 +1210,8 @@ fn subrect_uv_and_bounds(
 }
 
 /// Executes the iOS-style decimation pyramid + horizontal & vertical separable
-/// Gaussian blur (with optional fused 5x4 color matrix on the vertical pass).
+/// Gaussian blur (with optional fused 5x4 color matrix on the vertical pass)
+/// using targets pre-planned for the frame by [`prepare_filter_targets`].
 /// Writes into `dest` (`(view, active_w, active_h, backing_w, backing_h)`) if
 /// provided, or into `state.ping_b`, returning `(view, active_w, active_h, backing_w, backing_h)`.
 #[allow(clippy::too_many_arguments)]
@@ -1219,19 +1224,11 @@ fn run_blur_chain(
     roi_w: u32,
     roi_h: u32,
     roi_uv: [f32; 4],
-    blur_px: f32,
-    min_decimation_k: u32,
+    schedule: GaussianTapSchedule,
     fused_cm: Option<ColorMatrix5x4>,
-    format: TextureFormat,
-    max_dim: u32,
     dest: Option<(&AnyResourceHandle, u32, u32, u32, u32)>,
-    max_downsample_k: &mut usize,
-    used_ping_a: &mut bool,
-    used_ping_b: &mut bool,
 ) -> Result<(AnyResourceHandle, u32, u32, u32, u32), String> {
-    let schedule = plan_gaussian_schedule(blur_px, min_decimation_k);
     let k = schedule.decimation_k as usize;
-    *max_downsample_k = (*max_downsample_k).max(k);
 
     // 1. Power-of-2 tent/box decimation pyramid (crops ROI directly on pass 0).
     let mut cur_view = src_view.clone();
@@ -1240,24 +1237,7 @@ fn run_blur_chain(
     let mut cur_uv_rect = roi_uv;
 
     if k > 0 {
-        let mut target_dims = Vec::with_capacity(k);
-        let mut w = cur_w;
-        let mut h = cur_h;
-        for _ in 0..k {
-            w = (w / 2).max(1);
-            h = (h / 2).max(1);
-            target_dims.push((w, h));
-        }
-        {
-            let mut ctx = ore.borrow_mut();
-            ensure_downsample_chain(
-                &mut *ctx,
-                &mut state.downsample_chain,
-                &target_dims,
-                format,
-                max_dim,
-            )?;
-        }
+        let target_dims = build_downsample_dims(cur_w, cur_h, k);
         for (level, &(dw, dh)) in target_dims.iter().enumerate() {
             let (dst_view, dst_bw, dst_bh) = state
                 .downsample_chain
@@ -1305,11 +1285,6 @@ fn run_blur_chain(
     }
 
     // 2. Horizontal separable Gaussian pass -> `state.ping_a` at active `(cur_w, cur_h)`.
-    *used_ping_a = true;
-    {
-        let mut ctx = ore.borrow_mut();
-        ensure_scratch_tex(&mut *ctx, &mut state.ping_a, cur_w, cur_h, format, max_dim)?;
-    }
     let (ping_a_view, ping_a_bw, ping_a_bh) = state
         .ping_a
         .as_ref()
@@ -1369,9 +1344,6 @@ fn run_blur_chain(
         if let Some((dst, aw, ah, bw, bh)) = dest {
             (dst.clone(), aw, ah, bw, bh)
         } else {
-            *used_ping_b = true;
-            let mut ctx = ore.borrow_mut();
-            ensure_scratch_tex(&mut *ctx, &mut state.ping_b, cur_w, cur_h, format, max_dim)?;
             state
                 .ping_b
                 .as_ref()
@@ -1653,27 +1625,291 @@ fn next_ubo(
     Ok(buf)
 }
 
-fn ensure_scratch_tex(
+#[inline]
+fn rgba_bytes(width: u32, height: u32) -> u64 {
+    u64::from(width.max(1))
+        .saturating_mul(u64::from(height.max(1)))
+        .saturating_mul(4)
+}
+
+fn build_downsample_dims(src_w: u32, src_h: u32, levels: usize) -> Vec<(u32, u32)> {
+    let mut dims = Vec::with_capacity(levels);
+    let mut w = src_w.max(1);
+    let mut h = src_h.max(1);
+    for _ in 0..levels {
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+        dims.push((w, h));
+    }
+    dims
+}
+
+fn exact_filter_retained_bytes(
+    output_req: (u32, u32),
+    shadow_tmp_req: Option<(u32, u32)>,
+    downsample_reqs: &[(u32, u32)],
+    ping_a_req: Option<(u32, u32)>,
+    ping_b_req: Option<(u32, u32)>,
+) -> u64 {
+    let mut total = rgba_bytes(output_req.0, output_req.1);
+    if let Some((w, h)) = shadow_tmp_req {
+        total = total.saturating_add(rgba_bytes(w, h));
+    }
+    for &(w, h) in downsample_reqs {
+        total = total.saturating_add(rgba_bytes(w, h));
+    }
+    if let Some((w, h)) = ping_a_req {
+        total = total.saturating_add(rgba_bytes(w, h));
+    }
+    if let Some((w, h)) = ping_b_req {
+        total = total.saturating_add(rgba_bytes(w, h));
+    }
+    total
+}
+
+/// Estimates exact unpadded RGBA8 GPU target bytes retained by [`FilterGpuCache`]
+/// for an element `filter:` at active dimensions `(src_w, src_h)` (excluding the
+/// caller's source capture canvas).
+pub fn estimate_element_filter_retained_bytes(
+    src_w: u32,
+    src_h: u32,
+    spec: &CssFilterSpec,
+) -> u64 {
+    if !spec.is_active() || src_w == 0 || src_h == 0 {
+        return 0;
+    }
+    let has_blur = spec.blur_px.is_finite() && spec.blur_px > 0.01;
+    let shadow = spec.drop_shadow.filter(|s| s.is_active());
+    let shadow_sched = shadow
+        .filter(|s| s.blur_px.is_finite() && s.blur_px > 0.01)
+        .map(|s| plan_gaussian_schedule(s.blur_px, spec.min_decimation_k));
+    let elem_sched = has_blur.then(|| plan_gaussian_schedule(spec.blur_px, spec.min_decimation_k));
+    let max_downsample_k = shadow_sched
+        .map_or(0, |s| s.decimation_k as usize)
+        .max(elem_sched.map_or(0, |s| s.decimation_k as usize));
+    let downsample_reqs = build_downsample_dims(src_w, src_h, max_downsample_k);
+    let work_dims_for = |sched: GaussianTapSchedule| -> (u32, u32) {
+        if sched.decimation_k == 0 {
+            (src_w, src_h)
+        } else {
+            downsample_reqs
+                .get((sched.decimation_k as usize).saturating_sub(1))
+                .copied()
+                .unwrap_or((1, 1))
+        }
+    };
+    let shadow_work = shadow_sched.map(work_dims_for);
+    let elem_work = elem_sched.map(work_dims_for);
+    let ping_a_req = match (shadow_work, elem_work) {
+        (Some((sw, sh)), Some((ew, eh))) => Some((sw.max(ew), sh.max(eh))),
+        (Some(d), None) | (None, Some(d)) => Some(d),
+        (None, None) => None,
+    };
+    let shadow_tmp_req = (shadow.is_some() && has_blur).then_some((src_w, src_h));
+    exact_filter_retained_bytes(
+        (src_w, src_h),
+        shadow_tmp_req,
+        &downsample_reqs,
+        ping_a_req,
+        shadow_work,
+    )
+}
+
+#[inline]
+fn planned_backing_bytes(
+    prev: Option<(u32, u32, u32, u32, u16)>,
+    decision: BucketedTargetDecision,
+) -> u64 {
+    match decision {
+        BucketedTargetDecision::Reuse { .. } => {
+            prev.map_or(0, |(bw, bh, _, _, _)| rgba_bytes(bw, bh))
+        }
+        BucketedTargetDecision::Allocate {
+            backing_w,
+            backing_h,
+        } => rgba_bytes(backing_w, backing_h),
+    }
+}
+
+/// Plans and ensures all retained GPU targets for one filter invocation once per
+/// frame while strictly enforcing `retained_budget` across actual backing sizes
+/// (both growth and reuse), falling back to exact active dimensions whenever
+/// bucketed headroom would exceed `retained_budget`.
+#[allow(clippy::too_many_arguments)]
+fn prepare_filter_targets(
+    factory: &mut dyn Factory,
+    ore: &OreContextHandle,
+    state: &mut FilterSurfaceState,
+    output_req: (u32, u32),
+    shadow_tmp_req: Option<(u32, u32)>,
+    downsample_reqs: &[(u32, u32)],
+    ping_a_req: Option<(u32, u32)>,
+    ping_b_req: Option<(u32, u32)>,
+    format: TextureFormat,
+    max_dim: u32,
+    retained_budget: u64,
+) -> Result<(), String> {
+    // Release unused scratch targets first so disabling blur/drop-shadow or
+    // lowering decimation depth reclaims VRAM before allocating replacements.
+    state.downsample_chain.truncate(downsample_reqs.len());
+    if shadow_tmp_req.is_none() {
+        state.shadow_tmp = None;
+    }
+    if ping_a_req.is_none() {
+        state.ping_a = None;
+    }
+    if ping_b_req.is_none() {
+        state.ping_b = None;
+    }
+
+    let output_prev = state.output.as_ref().map(|t| {
+        (
+            t.width,
+            t.height,
+            t.active_width,
+            t.active_height,
+            t.shrink_streak,
+        )
+    });
+    let scratch_prev = |slot: Option<&ScratchTex>| {
+        slot.map(|s| {
+            (
+                s.width,
+                s.height,
+                s.active_width,
+                s.active_height,
+                s.shrink_streak,
+            )
+        })
+    };
+    let shadow_prev = scratch_prev(state.shadow_tmp.as_ref());
+    let ping_a_prev = scratch_prev(state.ping_a.as_ref());
+    let ping_b_prev = scratch_prev(state.ping_b.as_ref());
+
+    let plan_set = |policy: Option<CapacityReusePolicy>| {
+        let out_dec = plan_bucketed_target(
+            output_prev,
+            output_req.0,
+            output_req.1,
+            max_dim,
+            retained_budget,
+            policy,
+        );
+        let mut total_bytes = planned_backing_bytes(output_prev, out_dec);
+
+        let shadow_dec = shadow_tmp_req.map(|(w, h)| {
+            let d = plan_bucketed_target(shadow_prev, w, h, max_dim, retained_budget, policy);
+            total_bytes = total_bytes.saturating_add(planned_backing_bytes(shadow_prev, d));
+            d
+        });
+
+        let mut ds_decs = Vec::with_capacity(downsample_reqs.len());
+        for (level, &(w, h)) in downsample_reqs.iter().enumerate() {
+            let prev = scratch_prev(state.downsample_chain.get(level));
+            let d = plan_bucketed_target(prev, w, h, max_dim, retained_budget, policy);
+            total_bytes = total_bytes.saturating_add(planned_backing_bytes(prev, d));
+            ds_decs.push(d);
+        }
+
+        let ping_a_dec = ping_a_req.map(|(w, h)| {
+            let d = plan_bucketed_target(ping_a_prev, w, h, max_dim, retained_budget, policy);
+            total_bytes = total_bytes.saturating_add(planned_backing_bytes(ping_a_prev, d));
+            d
+        });
+
+        let ping_b_dec = ping_b_req.map(|(w, h)| {
+            let d = plan_bucketed_target(ping_b_prev, w, h, max_dim, retained_budget, policy);
+            total_bytes = total_bytes.saturating_add(planned_backing_bytes(ping_b_prev, d));
+            d
+        });
+
+        (out_dec, shadow_dec, ds_decs, ping_a_dec, ping_b_dec, total_bytes)
+    };
+
+    let mut plan = plan_set(Some(CapacityReusePolicy::FILTER_TARGET));
+    if plan.5 > retained_budget {
+        // Bucketed headroom or oversized reused backings would push live GPU
+        // memory over the unified 64 MiB budget; fall back cleanly to exact sizes.
+        plan = plan_set(None);
+    }
+    let (out_dec, shadow_dec, ds_decs, ping_a_dec, ping_b_dec, _) = plan;
+
+    apply_retained_target_decision(
+        factory,
+        ore,
+        &mut state.output,
+        output_req.0,
+        output_req.1,
+        out_dec,
+    )?;
+
+    let mut ctx = ore.borrow_mut();
+    if let (Some((w, h)), Some(dec)) = (shadow_tmp_req, shadow_dec) {
+        apply_scratch_decision(&mut *ctx, &mut state.shadow_tmp, w, h, dec, format)?;
+    }
+    for (level, (&(w, h), &dec)) in downsample_reqs.iter().zip(ds_decs.iter()).enumerate() {
+        let req_w = w.max(1);
+        let req_h = h.max(1);
+        if let Some(existing) = state.downsample_chain.get_mut(level) {
+            match dec {
+                BucketedTargetDecision::Reuse { new_shrink_streak } => {
+                    existing.active_width = req_w;
+                    existing.active_height = req_h;
+                    existing.shrink_streak = new_shrink_streak;
+                }
+                BucketedTargetDecision::Allocate {
+                    backing_w,
+                    backing_h,
+                } => {
+                    *existing = match make_scratch_tex(
+                        &mut *ctx, backing_w, backing_h, req_w, req_h, format,
+                    ) {
+                        Ok(t) => t,
+                        Err(_) if backing_w != req_w || backing_h != req_h => {
+                            make_scratch_tex(&mut *ctx, req_w, req_h, req_w, req_h, format)?
+                        }
+                        Err(e) => return Err(e),
+                    };
+                }
+            }
+        } else {
+            let (bw, bh) = match dec {
+                BucketedTargetDecision::Allocate {
+                    backing_w,
+                    backing_h,
+                } => (backing_w, backing_h),
+                BucketedTargetDecision::Reuse { .. } => (req_w, req_h),
+            };
+            let tex = match make_scratch_tex(&mut *ctx, bw, bh, req_w, req_h, format) {
+                Ok(t) => t,
+                Err(_) if bw != req_w || bh != req_h => {
+                    make_scratch_tex(&mut *ctx, req_w, req_h, req_w, req_h, format)?
+                }
+                Err(e) => return Err(e),
+            };
+            state.downsample_chain.push(tex);
+        }
+    }
+    if let (Some((w, h)), Some(dec)) = (ping_a_req, ping_a_dec) {
+        apply_scratch_decision(&mut *ctx, &mut state.ping_a, w, h, dec, format)?;
+    }
+    if let (Some((w, h)), Some(dec)) = (ping_b_req, ping_b_dec) {
+        apply_scratch_decision(&mut *ctx, &mut state.ping_b, w, h, dec, format)?;
+    }
+    Ok(())
+}
+
+fn apply_scratch_decision(
     ctx: &mut dyn ContextApi,
     slot: &mut Option<ScratchTex>,
     width: u32,
     height: u32,
+    decision: BucketedTargetDecision,
     format: TextureFormat,
-    max_dim: u32,
 ) -> Result<(), String> {
     let req_w = width.max(1);
     let req_h = height.max(1);
-    let prev = slot
-        .as_ref()
-        .map(|s| (s.width, s.height, s.active_width, s.active_height, s.shrink_streak));
-    match plan_bucketed_target(
-        prev,
-        req_w,
-        req_h,
-        max_dim,
-        crate::shader_hook_runner::MAX_SHADER_AGGREGATE_TARGET_BYTES / 4,
-        Some(CapacityReusePolicy::FILTER_TARGET),
-    ) {
+    match decision {
         BucketedTargetDecision::Reuse { new_shrink_streak } => {
             if let Some(s) = slot.as_mut() {
                 s.active_width = req_w;
@@ -1698,59 +1934,6 @@ fn ensure_scratch_tex(
         }
     }
     Err("css_filter scratch reuse missed existing slot".to_owned())
-}
-
-fn ensure_downsample_chain(
-    ctx: &mut dyn ContextApi,
-    chain: &mut Vec<ScratchTex>,
-    dims: &[(u32, u32)],
-    format: TextureFormat,
-    max_dim: u32,
-) -> Result<(), String> {
-    for (level, &(dw, dh)) in dims.iter().enumerate() {
-        let req_w = dw.max(1);
-        let req_h = dh.max(1);
-        if let Some(existing) = chain.get_mut(level) {
-            let prev = Some((
-                existing.width,
-                existing.height,
-                existing.active_width,
-                existing.active_height,
-                existing.shrink_streak,
-            ));
-            match plan_bucketed_target(
-                prev,
-                req_w,
-                req_h,
-                max_dim,
-                crate::shader_hook_runner::MAX_SHADER_AGGREGATE_TARGET_BYTES / 4,
-                Some(CapacityReusePolicy::FILTER_TARGET),
-            ) {
-                BucketedTargetDecision::Reuse { new_shrink_streak } => {
-                    existing.active_width = req_w;
-                    existing.active_height = req_h;
-                    existing.shrink_streak = new_shrink_streak;
-                }
-                BucketedTargetDecision::Allocate {
-                    backing_w,
-                    backing_h,
-                } => {
-                    *existing = match make_scratch_tex(
-                        ctx, backing_w, backing_h, req_w, req_h, format,
-                    ) {
-                        Ok(t) => t,
-                        Err(_) if backing_w != req_w || backing_h != req_h => {
-                            make_scratch_tex(ctx, req_w, req_h, req_w, req_h, format)?
-                        }
-                        Err(e) => return Err(e),
-                    };
-                }
-            }
-        } else {
-            chain.push(make_scratch_tex(ctx, req_w, req_h, req_w, req_h, format)?);
-        }
-    }
-    Ok(())
 }
 
 fn make_scratch_tex(
@@ -1786,42 +1969,6 @@ fn make_scratch_tex(
         active_height: ah,
         shrink_streak: 0,
     })
-}
-
-fn estimate_element_filter_bytes(src_w: u32, src_h: u32, spec: &CssFilterSpec) -> u64 {
-    let base = u64::from(src_w) * u64::from(src_h) * 4;
-    // Output target + source capture already held by the caller.
-    let mut total = base.saturating_mul(2);
-    let has_blur = spec.blur_px.is_finite() && spec.blur_px > 0.01;
-    let shadow = spec.drop_shadow.filter(|s| s.is_active());
-    if shadow.is_some() && has_blur {
-        // Dedicated `shadow_tmp` intermediate.
-        total = total.saturating_add(base);
-    }
-    let mut blur_peak = 0u64;
-    for r in [
-        has_blur.then_some(spec.blur_px),
-        shadow
-            .filter(|s| s.blur_px.is_finite() && s.blur_px > 0.01)
-            .map(|s| s.blur_px),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let sched = plan_gaussian_schedule(r, spec.min_decimation_k);
-        let mut chain_bytes = 0u64;
-        let (mut mw, mut mh) = (src_w, src_h);
-        for _ in 0..sched.decimation_k {
-            mw = mw.div_ceil(2).max(1);
-            mh = mh.div_ceil(2).max(1);
-            chain_bytes = chain_bytes.saturating_add(u64::from(mw) * u64::from(mh) * 4);
-        }
-        // `ping_a` + optional `ping_b` at working resolution.
-        let work = u64::from(mw) * u64::from(mh) * 4;
-        chain_bytes = chain_bytes.saturating_add(work.saturating_mul(2));
-        blur_peak = blur_peak.max(chain_bytes);
-    }
-    total.saturating_add(blur_peak)
 }
 
 fn compile_filter_pipelines(

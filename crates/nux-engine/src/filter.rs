@@ -635,6 +635,37 @@ impl FilterTable {
         }
     }
 
+    /// Estimates exact unpadded RGBA8 GPU target bytes retained by `FilterRunner`
+    /// for element filter `id` at capture dimensions `(src_w, src_h)` (excluding
+    /// the caller's source capture canvas).
+    pub fn estimate_element_retained_bytes(
+        &self,
+        id: FilterId,
+        src_w: u32,
+        src_h: u32,
+        capture_scale_x: f32,
+        capture_scale_y: f32,
+        flight_blur_override: Option<f32>,
+    ) -> u64 {
+        let sx = if capture_scale_x.is_finite() && capture_scale_x > 0.0 {
+            capture_scale_x
+        } else {
+            self.pixel_ratio
+        };
+        let sy = if capture_scale_y.is_finite() && capture_scale_y > 0.0 {
+            capture_scale_y
+        } else {
+            sx
+        };
+        let Some(entry) = self.entry(id) else {
+            return 0;
+        };
+        let Some(spec) = entry.build_element_spec(sx, sy, flight_blur_override) else {
+            return 0;
+        };
+        nux_render_api::estimate_element_filter_retained_bytes(src_w, src_h, &spec)
+    }
+
     /// Executes the ORE element `filter:` pass for `id` reading from `source_canvas`
     /// (restricted to `source_active_size` when `source_canvas` is backed by a larger
     /// pooled capacity canvas). Returns `Some(FilterPassOutput)` when ORE executed

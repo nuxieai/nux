@@ -177,9 +177,24 @@ impl OffscreenTargetPool {
         height: u32,
         max_dim: u32,
     ) -> Option<(RenderCanvasHandle, u32, u32)> {
+        self.acquire_for_isolation_with_cap(host, width, height, max_dim, self.max_bytes)
+    }
+
+    /// Like [`Self::acquire_for_isolation`], additionally bounding reused or
+    /// bucketed canvas slack to at most `max_bucket_bytes` (falling back to exact
+    /// `(width, height)` when headroom would exceed `max_bucket_bytes`).
+    pub fn acquire_for_isolation_with_cap(
+        &mut self,
+        host: &mut dyn DeferredCanvasHost,
+        width: u32,
+        height: u32,
+        max_dim: u32,
+        max_bucket_bytes: u64,
+    ) -> Option<(RenderCanvasHandle, u32, u32)> {
         if width == 0 || height == 0 {
             return None;
         }
+        let bucket_cap = max_bucket_bytes.min(self.max_bytes);
         // 1. Exact dimension hit.
         if let Some(pos) = self.available.iter().position(|e| {
             e.width == width && e.height == height && Rc::strong_count(&e.canvas) == 1
@@ -192,7 +207,8 @@ impl OffscreenTargetPool {
             return Some((handle, ew, eh));
         }
 
-        // 2. Reuse smallest available canvas that covers `(width, height)` within 128px slack.
+        // 2. Reuse smallest available canvas that covers `(width, height)` within 128px slack
+        //    and within `bucket_cap`.
         const MAX_SLACK: u32 = 128;
         let max_w = width.saturating_add(MAX_SLACK);
         let max_h = height.saturating_add(MAX_SLACK);
@@ -206,6 +222,7 @@ impl OffscreenTargetPool {
                     && e.height >= height
                     && e.width <= max_w
                     && e.height <= max_h
+                    && e.bytes <= bucket_cap
             })
             .min_by_key(|(_, e)| e.bytes)
             .map(|(i, _)| i)
@@ -245,128 +262,8 @@ impl OffscreenTargetPool {
             let bucket_bytes = u64::from(bw)
                 .checked_mul(u64::from(bh))
                 .and_then(|px| px.checked_mul(4));
-            if bucket_bytes.is_some_and(|b| in_use_bytes.saturating_add(b) <= self.max_bytes) {
-                (bw, bh)
-            } else {
-                (width, height)
-            }
-        } else {
-            (width, height)
-        };
-
-        if let Some(handle) = self.acquire(host, alloc_w, alloc_h) {
-            return Some((handle, alloc_w, alloc_h));
-        }
-        if alloc_w != width || alloc_h != height {
-            let handle = self.acquire(host, width, height)?;
-            return Some((handle, width, height));
-        }
-        None
-    }
-
-    /// Leases an offscreen capture canvas covering at least `(width, height)` for
-    /// `PushShaderEffect` captures (`nux_layer`), bounding slack to at most
-    /// `min(128px, 1.5x)` per axis and `max_capture_bytes` so:
-    /// - Static effects allocate exact `(width, height)` with zero overhead.
-    /// - Resizing/jittering effects reuse pooled targets without exceeding the
-    ///   `2.0x` bilinear Nyquist limit when filling `nux_layer` edge-to-edge.
-    /// - The resulting capture size never overflows the caller's remaining
-    ///   aggregate shader target byte budget (`max_capture_bytes`).
-    ///
-    /// Returns `(canvas, actual_width, actual_height)`.
-    pub fn acquire_for_shader_effect(
-        &mut self,
-        host: &mut dyn DeferredCanvasHost,
-        width: u32,
-        height: u32,
-        max_dim: u32,
-        max_capture_bytes: u64,
-    ) -> Option<(RenderCanvasHandle, u32, u32)> {
-        if width == 0 || height == 0 {
-            return None;
-        }
-        let exact_bytes = u64::from(width)
-            .checked_mul(u64::from(height))
-            .and_then(|px| px.checked_mul(4))?;
-        let byte_cap = max_capture_bytes.min(self.max_bytes);
-        if exact_bytes > byte_cap {
-            return None;
-        }
-
-        // 1. Exact dimension hit.
-        if let Some(pos) = self.available.iter().position(|e| {
-            e.width == width && e.height == height && Rc::strong_count(&e.canvas) == 1
-        }) {
-            let mut entry = self.available.swap_remove(pos);
-            entry.last_used_frame = self.frame_counter;
-            let handle = Rc::clone(&entry.canvas);
-            let (ew, eh) = (entry.width, entry.height);
-            self.in_use.push(entry);
-            return Some((handle, ew, eh));
-        }
-
-        // 2. Reuse smallest available canvas covering `(width, height)` within
-        //    `min(128px, 1.5x)` per axis and within `byte_cap`.
-        const MAX_SLACK: u32 = 128;
-        let max_slack_w = (width / 2).min(MAX_SLACK);
-        let max_slack_h = (height / 2).min(MAX_SLACK);
-        let max_w = width.saturating_add(max_slack_w).min(max_dim.max(width));
-        let max_h = height.saturating_add(max_slack_h).min(max_dim.max(height));
-        if let Some(pos) = self
-            .available
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| {
-                Rc::strong_count(&e.canvas) == 1
-                    && e.width >= width
-                    && e.height >= height
-                    && e.width <= max_w
-                    && e.height <= max_h
-                    && e.bytes <= byte_cap
-            })
-            .min_by_key(|(_, e)| e.bytes)
-            .map(|(i, _)| i)
-        {
-            let mut entry = self.available.swap_remove(pos);
-            entry.last_used_frame = self.frame_counter;
-            let handle = Rc::clone(&entry.canvas);
-            let (ew, eh) = (entry.width, entry.height);
-            self.in_use.push(entry);
-            return Some((handle, ew, eh));
-        }
-
-        // 3. Detect active upward resize from a recently-used slightly smaller canvas
-        //    and allocate bounded 32px-bucketed headroom (`<= min(128px, 1.5x)`),
-        //    keeping edge-to-edge `nux_layer` resampling stretch minimal while still
-        //    absorbing multi-frame growth/jitter in a single allocation.
-        let is_growing = self.available.iter().any(|e| {
-            Rc::strong_count(&e.canvas) == 1
-                && e.width <= width
-                && e.height <= height
-                && (e.width < width || e.height < height)
-                && width.saturating_sub(e.width) <= MAX_SLACK
-                && height.saturating_sub(e.height) <= MAX_SLACK
-        });
-        let (alloc_w, alloc_h) = if is_growing && (max_slack_w > 0 || max_slack_h > 0) {
-            let align32 = |v: u32| -> u32 {
-                let rem = v % 32;
-                if rem == 0 {
-                    v
-                } else {
-                    v.saturating_add(32u32.saturating_sub(rem))
-                }
-            };
-            let bw = align32(width.saturating_add(32)).min(max_w);
-            let bh = align32(height.saturating_add(32)).min(max_h);
-            let in_use_bytes = self
-                .in_use
-                .iter()
-                .fold(0u64, |acc, e| acc.saturating_add(e.bytes));
-            let bucket_bytes = u64::from(bw)
-                .checked_mul(u64::from(bh))
-                .and_then(|px| px.checked_mul(4));
             if bucket_bytes.is_some_and(|b| {
-                b <= byte_cap && in_use_bytes.saturating_add(b) <= self.max_bytes
+                b <= bucket_cap && in_use_bytes.saturating_add(b) <= self.max_bytes
             }) {
                 (bw, bh)
             } else {
@@ -703,77 +600,34 @@ mod tests {
     }
 
     #[test]
-    fn acquire_for_shader_effect_bounds_slack_nyquist_and_byte_budget() {
+    fn acquire_for_isolation_with_cap_bounds_slack_and_reuse_to_byte_budget() {
         let mut pool = OffscreenTargetPool::new();
         let mut host = CountingHost { allocations: 0 };
-        let cap_bytes = MAX_POOL_TARGET_BYTES;
 
-        // 1. Initial static capture allocates exact dimensions (zero overhead).
+        // Exact 200x200 = 160,000 bytes; 204x200 = 163,200 bytes fits in 200,000,
+        // while 64px-bucketed 320x320 = 409,600 bytes exceeds 200,000 -> falls back to exact.
         pool.begin_frame();
-        let (c0, w0, h0) = pool
-            .acquire_for_shader_effect(&mut host, 1320, 1782, 4096, cap_bytes)
-            .expect("initial shader-effect capture");
-        assert_eq!((w0, h0), (1320, 1782));
-        assert_eq!(host.allocations, 1);
-        drop(c0);
-
-        // 2. +1px jitter triggers 32px-bucketed headroom (<= +128px and <= 1.5x).
-        pool.begin_frame();
-        let (c1, w1, h1) = pool
-            .acquire_for_shader_effect(&mut host, 1321, 1783, 4096, cap_bytes)
-            .expect("bucketed shader-effect capture");
-        assert_eq!((w1, h1), (1376, 1824));
-        assert_eq!(host.allocations, 2);
-        drop(c1);
-
-        // 3. 30 subsequent frames jittering/growing 1320..1350 x 1782..1810 incur 0 allocs.
-        for i in 0..30u32 {
-            pool.begin_frame();
-            let req_w = 1320 + (i % 30);
-            let req_h = 1782 + (i % 28);
-            let (c, bw, bh) = pool
-                .acquire_for_shader_effect(&mut host, req_w, req_h, 4096, cap_bytes)
-                .expect("reused shader-effect capture");
-            assert!(bw >= req_w && bh >= req_h);
-            assert!(bw <= req_w + 128 && bh <= req_h + 128);
-            assert_eq!(host.allocations, 2);
-            drop(c);
-        }
-
-        // 4. Small target (100x100 -> 101x100) clamps slack strictly <= 1.5x (Nyquist safe).
-        let mut small_pool = OffscreenTargetPool::new();
-        let mut small_host = CountingHost { allocations: 0 };
-        small_pool.begin_frame();
-        let s0 = small_pool
-            .acquire_for_shader_effect(&mut small_host, 100, 100, 4096, cap_bytes)
-            .unwrap();
-        assert_eq!((s0.1, s0.2), (100, 100));
-        drop(s0);
-        small_pool.begin_frame();
-        let s1 = small_pool
-            .acquire_for_shader_effect(&mut small_host, 101, 100, 4096, cap_bytes)
-            .unwrap();
-        assert!(
-            s1.1 <= 151 && s1.2 <= 150,
-            "small shader-effect capture must stay <= 1.5x per axis, got {:?}",
-            (s1.1, s1.2)
-        );
-        drop(s1);
-
-        // 5. Tight caller `max_capture_bytes` falls back cleanly to exact dimensions.
-        let mut tight_pool = OffscreenTargetPool::new();
-        let mut tight_host = CountingHost { allocations: 0 };
-        tight_pool.begin_frame();
-        let t0 = tight_pool
-            .acquire_for_shader_effect(&mut tight_host, 200, 200, 4096, 200_000)
+        let t0 = pool
+            .acquire_for_isolation_with_cap(&mut host, 200, 200, 4096, 200_000)
             .unwrap();
         assert_eq!((t0.1, t0.2), (200, 200));
         drop(t0);
-        tight_pool.begin_frame();
-        // Exact 204x200 = 163,200 bytes fits in 200,000, while bucketed 300x300 = 360,000 does not.
-        let t1 = tight_pool
-            .acquire_for_shader_effect(&mut tight_host, 204, 200, 4096, 200_000)
+        pool.begin_frame();
+        let t1 = pool
+            .acquire_for_isolation_with_cap(&mut host, 204, 200, 4096, 200_000)
             .unwrap();
         assert_eq!((t1.1, t1.2), (204, 200));
+        drop(t1);
+
+        // When a larger canvas (320x320 = 409,600 bytes) sits in `available`,
+        // a tight `max_bucket_bytes` (200,000) must NOT reuse it for a 204x200 request.
+        pool.begin_frame();
+        let big = pool.acquire(&mut host, 320, 320).unwrap();
+        drop(big);
+        pool.begin_frame();
+        let tight = pool
+            .acquire_for_isolation_with_cap(&mut host, 204, 200, 4096, 200_000)
+            .unwrap();
+        assert_eq!((tight.1, tight.2), (204, 200));
     }
 }
