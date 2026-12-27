@@ -1419,3 +1419,123 @@ test "provide gates functions.support.send_message until explicitly granted"
     let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
     assert!(passed(&tested), "function-targets failures:\n{}", failures.join("\n\n"));
 }
+
+#[test]
+fn nuxie_realtime_runs_deterministically_with_provide_given_answers_fails_and_refetch() {
+    let main = r#"use watchTopic from "nuxie/realtime"
+
+shape ChatMessage
+  id: string
+  body: string
+
+shape ThreadMessages
+  messages: ChatMessage[]
+
+source listMessages(thread_id: string, tick: number): ThreadMessages  needs cloud, functions.support.list_messages
+
+routes nav
+  chat "/"
+
+event client started()
+
+component App
+  state thread_id = "t1"
+  resource live_tick = watchTopic("support", "inbox")
+  resource thread = listMessages(thread_id=thread_id, tick=live_tick)
+  state seen_tick: number = 0
+
+  on started
+    open
+
+  action open
+    nav = push(nav, path("chat"))
+
+  action capture_tick
+    seen_tick = live_tick
+
+  view
+    for e in stack(nav) key=e.id
+      Chat(
+        tick=live_tick,
+        tick_failed=failed(live_tick),
+        count=length(thread.messages),
+        capture=capture_tick
+      )
+
+component Chat
+  props
+    tick: number
+    tick_failed: boolean
+    count: number
+    capture: action
+
+  derive tick_label = tick_failed ? "Realtime offline" : `rev ${tick}`
+
+  view
+    column
+      text tick_label id="tick"
+      text `${count} messages` id="count"
+      button id="capture" press=capture
+        text "Capture"
+"#;
+    let test_file = r#"test "given hydrates live_tick and passes revision into dependent resource"
+  provide ui, cloud, realtime.support.inbox, functions.support.list_messages
+  given live_tick = 1
+  given thread = ThreadMessages(messages=[ChatMessage(id="m1", body="Hello")])
+  event started
+  expect route chat
+  expect text "tick" == "rev 1"
+  expect text "count" == "1 messages"
+  tap "capture"
+  expect state seen_tick == 1
+
+test "watchTopic answers bumps revision and triggers dependent resource refetch"
+  provide ui, cloud, realtime.support.inbox, functions.support.list_messages
+  event started
+  expect route chat
+  expect called watchTopic tool="support" topic="inbox"
+  expect called listMessages thread_id="t1" tick=0
+  listMessages answers messages=[ChatMessage(id="m1", body="Initial")]
+  expect text "count" == "1 messages"
+  watchTopic answers 2
+  expect text "tick" == "rev 2"
+  expect called listMessages thread_id="t1" tick=2
+  listMessages answers messages=[ChatMessage(id="m1", body="Hi"), ChatMessage(id="m2", body="Update")]
+  expect text "count" == "2 messages"
+  tap "capture"
+  expect state seen_tick == 2
+
+test "watchTopic failure surfaces through failed(live_tick)"
+  provide ui, cloud, realtime.support.inbox, functions.support.list_messages
+  event started
+  watchTopic fails "offline"
+  expect state failed(live_tick)
+  expect text "tick" == "Realtime offline"
+
+test "missing realtime capability blocks action reading live_tick until provided"
+  provide ui, cloud, functions.support.list_messages
+  given live_tick = 5
+  given thread = ThreadMessages(messages=[])
+  event started
+  expect route chat
+  tap "capture"
+  expect state seen_tick == 0
+  provide ui, cloud, realtime.support.inbox, functions.support.list_messages
+  tap "capture"
+  expect state seen_tick == 5
+"#;
+    let files = [("main.pr", main), ("main.test.pr", test_file)];
+    let built = match compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(built) => built,
+        Compiled::Refused(refused) => panic!("nuxie/realtime test refused:\n{}", refused.text(&files)),
+    };
+    let tested = test_folder(&built, &files, "nuxie-realtime");
+    let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&tested), "nuxie-realtime failures:\n{}", failures.join("\n\n"));
+}

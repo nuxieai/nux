@@ -3067,3 +3067,201 @@ component App
         );
     }
 }
+
+#[test]
+fn nuxie_realtime_stdlib_enforces_static_args_capabilities_and_catalog_isolation() {
+    use primer_compile::ShippedAdmission;
+
+    assert_eq!(primer_compile::library::REALTIME, "nuxie/realtime");
+    assert_eq!(primer_compile::library::WATCH_TOPIC, ("nuxie/realtime", "watchTopic"));
+
+    let valid_main = r#"use watchTopic from "nuxie/realtime"
+
+shape ChatMessage
+  id: string
+  body: string
+
+shape ThreadMessages
+  messages: ChatMessage[]
+
+source listMessages(thread_id: string, tick: number): ThreadMessages  needs cloud, functions.support.list_messages
+
+routes nav
+  chat "/"
+
+event client started()
+
+component App
+  state thread_id = "t1"
+  resource live_tick = watchTopic("support", "inbox")
+  resource messages = listMessages(thread_id=thread_id, tick=live_tick)
+
+  on started
+    open
+
+  action open
+    nav = push(nav, path("chat"))
+
+  view
+    for e in stack(nav) key=e.id
+      Chat(tick=live_tick, count=length(messages.messages))
+
+component Chat
+  props
+    tick: number
+    count: number
+
+  view
+    column
+      text `${tick}` id="tick"
+      text `${count}` id="count"
+"#;
+
+    // 1. Valid hosted Customer Experience compiles cleanly, derives `realtime.support.inbox`
+    //    alongside `functions.support.list_messages`, and emits `Place::Server` + `source = true`
+    //    + `AnsweredBy::Library("nuxie/realtime")`.
+    let checked = check_with_options(
+        &[("main.pr", valid_main)],
+        CheckOptions {
+            catalog: CatalogSpec::HOSTED,
+            declared_capabilities: Some(&[
+                "functions.support.list_messages",
+                "realtime.support.inbox",
+            ]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("valid nuxie/realtime program should check clean: {r:#?}"));
+    assert_eq!(
+        checked.required_capabilities,
+        vec![
+            "functions.support.list_messages".to_owned(),
+            "realtime.support.inbox".to_owned(),
+        ]
+    );
+
+    let plan = emit(&checked, &HEADER).unwrap_or_else(|r| panic!("nuxie/realtime emit failed: {r:#?}"));
+    let t = plan.tables();
+    let row = t
+        .externs
+        .iter()
+        .find(|row| t.string(row.name) == Some("watchTopic"))
+        .expect("missing nuxie/realtime watchTopic extern");
+    assert_eq!(row.place, Place::Server, "watchTopic must run on server");
+    assert!(row.source, "watchTopic must be a source");
+    match row.by {
+        AnsweredBy::Library(lib) => assert_eq!(t.string(lib), Some("nuxie/realtime")),
+        other => panic!("expected AnsweredBy::Library(\"nuxie/realtime\") for watchTopic, got {other:?}"),
+    }
+
+    // 2. Omitting `realtime.support.inbox` from `[capabilities].required` refuses with
+    //    `capability.undeclared`.
+    let undeclared = check_with_options(
+        &[("main.pr", valid_main)],
+        CheckOptions {
+            catalog: CatalogSpec::HOSTED,
+            declared_capabilities: Some(&["functions.support.list_messages"]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("omitting realtime.support.inbox must refuse");
+    assert!(
+        undeclared
+            .refusals
+            .iter()
+            .any(|r| r.id == "capability.undeclared" && r.message.contains("realtime.support.inbox")),
+        "{undeclared:#?}"
+    );
+
+    // 3. Dynamic `tool` or dynamic `topic` refuses with `capability.dynamic_argument`.
+    let dynamic_tool = r#"use watchTopic from "nuxie/realtime"
+
+component App
+  state tool_handle = "support"
+  resource live_tick = watchTopic(tool_handle, "inbox")
+"#;
+    let dyn_tool_err = check_with_options(&[("main.pr", dynamic_tool)], CheckOptions::default(), "main")
+        .expect_err("dynamic tool must refuse");
+    assert!(
+        dyn_tool_err.refusals.iter().any(|r| r.id == "capability.dynamic_argument"),
+        "{dyn_tool_err:#?}"
+    );
+
+    let dynamic_topic = r#"use watchTopic from "nuxie/realtime"
+
+component App
+  state topic_name = "inbox"
+  resource live_tick = watchTopic("support", topic_name)
+"#;
+    let dyn_topic_err = check_with_options(&[("main.pr", dynamic_topic)], CheckOptions::default(), "main")
+        .expect_err("dynamic topic must refuse");
+    assert!(
+        dyn_topic_err.refusals.iter().any(|r| r.id == "capability.dynamic_argument"),
+        "{dyn_topic_err:#?}"
+    );
+
+    // 4. Invalid static string literals for `tool` or `topic` refuse with `capability.dynamic_argument`.
+    for (tool, topic) in [
+        ("Support", "inbox"),
+        ("support", "Inbox"),
+        ("bad.tool", "inbox"),
+        ("support", "bad.topic"),
+        ("bad/tool", "inbox"),
+        ("support", "bad/topic"),
+        ("", "inbox"),
+        ("support", ""),
+        ("support", "inbox-"),
+    ] {
+        let bad_src = format!(
+            "use watchTopic from \"nuxie/realtime\"\n\ncomponent App\n  resource live_tick = watchTopic(\"{tool}\", \"{topic}\")\n"
+        );
+        let bad_err = check_with_options(&[("main.pr", &bad_src)], CheckOptions::default(), "main")
+            .expect_err(&format!("invalid watchTopic(\"{tool}\", \"{topic}\") must refuse"));
+        assert!(
+            bad_err.refusals.iter().any(|r| r.id == "capability.dynamic_argument"),
+            "expected capability.dynamic_argument for watchTopic(\"{tool}\", \"{topic}\"): {bad_err:#?}"
+        );
+    }
+
+    // 5. Strict catalog isolation: `"nuxie/realtime"` is ONLY admitted in `customer-cloud`
+    //    (`CatalogSpec::HOSTED`) and rejected in standalone, sandboxed, closed, workspace-tool,
+    //    and editor-panel catalogs.
+    const WORKSPACE_TOOL_CATALOG: CatalogSpec<'static> = CatalogSpec {
+        name: "nuxie/workspace@1",
+        standalone: true,
+        allow_host_features: false,
+        allow_library_widgets: true,
+        require_declared_capabilities: true,
+        shipped: ShippedAdmission::Allowlist {
+            libraries: &["nux/text", "nux/graphics"],
+            items: &[("nux/app", primer_compile::PORTABLE_NUX_APP_ITEMS)],
+        },
+        allowed_external_prefixes: Some(&["workspace"]),
+    };
+    let import_only = "use watchTopic from \"nuxie/realtime\"\ncomponent App\n";
+    for (catalog, budget, expected_id) in [
+        (CatalogSpec::STANDALONE, AdmissionBudget::Mobile, "standalone.platform_library"),
+        (CatalogSpec::STANDALONE, AdmissionBudget::Desktop, "standalone.platform_library"),
+        (CatalogSpec::SANDBOXED, AdmissionBudget::Mobile, "catalog.library_disallowed"),
+        (CatalogSpec::CLOSED, AdmissionBudget::Mobile, "catalog.library_disallowed"),
+        (WORKSPACE_TOOL_CATALOG, AdmissionBudget::Desktop, "catalog.library_disallowed"),
+    ] {
+        let err = check_with_options(
+            &[("main.pr", import_only)],
+            CheckOptions {
+                catalog,
+                budget,
+                ..CheckOptions::default()
+            },
+            "main",
+        )
+        .expect_err("nuxie/realtime must be refused outside hosted catalog");
+        assert!(
+            err.refusals.iter().any(|r| r.id == expected_id),
+            "expected {expected_id} for catalog {} ({budget:?}): {err:#?}",
+            catalog.name
+        );
+    }
+}

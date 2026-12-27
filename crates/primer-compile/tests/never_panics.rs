@@ -21,6 +21,7 @@ const FIXTURES: &[&str] = &[
     include_str!("../src/library/nux/app.pr"),
     include_str!("../src/library/nuxie/responses.pr"),
     include_str!("../src/library/nuxie/records.pr"),
+    include_str!("../src/library/nuxie/realtime.pr"),
     include_str!("../src/library/nuxie/segments.pr"),
 ];
 

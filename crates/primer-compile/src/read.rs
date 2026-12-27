@@ -4315,7 +4315,7 @@ fn parse_raw_needs_items(raw: &str, origin: Pos) -> Read<Vec<Need>> {
     let mut chunk_start_col = origin.column;
     let mut col = origin.column;
 
-    let finish_chunk = |chunk: &str, start_col: u32| -> Read<Need> {
+    let finish_chunk = |chunk: &str, start_col: u32, empty_span: Span| -> Read<Need> {
         let lead_trimmed = chunk.trim_start_matches([' ', '\t']);
         let lead_ws = chunk.chars().count().saturating_sub(lead_trimmed.chars().count()) as u32;
         let trimmed = lead_trimmed.trim_end_matches([' ', '\t']);
@@ -4323,7 +4323,7 @@ fn parse_raw_needs_items(raw: &str, origin: Pos) -> Read<Vec<Need>> {
         if trimmed.is_empty() {
             return Err(Refused::new(
                 SYNTAX_EXPECTED,
-                Span::new(item_start, item_start),
+                empty_span,
                 "expected a capability name (for example `drafts.read` or `draft`)",
             ));
         }
@@ -4352,14 +4352,29 @@ fn parse_raw_needs_items(raw: &str, origin: Pos) -> Read<Vec<Need>> {
     for (byte_idx, ch) in raw.char_indices() {
         if ch == ',' {
             let chunk = raw.get(chunk_start_byte..byte_idx).unwrap_or("");
-            items.push(finish_chunk(chunk, chunk_start_col)?);
+            let comma_span = Span::new(
+                Pos { line: origin.line, column: col },
+                Pos { line: origin.line, column: col.saturating_add(1) },
+            );
+            items.push(finish_chunk(chunk, chunk_start_col, comma_span)?);
             chunk_start_byte = byte_idx.saturating_add(1);
             chunk_start_col = col.saturating_add(1);
         }
         col = col.saturating_add(1);
     }
     let last_chunk = raw.get(chunk_start_byte..).unwrap_or("");
-    items.push(finish_chunk(last_chunk, chunk_start_col)?);
+    let last_empty_span = if chunk_start_byte > 0 {
+        Span::new(
+            Pos { line: origin.line, column: chunk_start_col.saturating_sub(1) },
+            Pos { line: origin.line, column: chunk_start_col },
+        )
+    } else {
+        Span::new(
+            Pos { line: origin.line, column: origin.column.saturating_sub(1).max(1) },
+            Pos { line: origin.line, column: origin.column.max(2) },
+        )
+    };
+    items.push(finish_chunk(last_chunk, chunk_start_col, last_empty_span)?);
     Ok(items)
 }
 
