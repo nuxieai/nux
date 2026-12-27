@@ -300,7 +300,7 @@ Primer splits its built-in libraries cleanly between engine primitives (`nux/*`)
 
 | Library | What it gives you |
 | :--- | :--- |
-| `nux/app` | `device` (`onLine`, `prefersReducedMotion`, `platform`, `supportsHaptics`), app lifecycle events, `navigate`, `open_link`, and native OS permissions (notifications, tracking, camera, mic, photos, location, contacts) |
+| `nux/app` | `app` (`app.open` presence fact), `device` (`onLine`, `prefersReducedMotion`, `platform`, `supportsHaptics`), app lifecycle events, `navigate`, `open_link`, and native OS permissions (notifications, tracking, camera, mic, photos, location, contacts) |
 | `nux/store` | `product`, `purchase`, `restore`, `requestReview`, `manageSubscriptions`, `redeemOfferCode` (backed by StoreKit 2 on iOS, Play Billing on Android, or your own custom delegate) |
 | `nux/graphics` | `shader` (WGSL), `shader-effect`, `shader-paint`, `canvas` (Luau), `model3d`, and `scene3d` |
 | `nux/text` | `text-motion` and `text-range` for per-word / per-letter kinetic typography |
@@ -324,9 +324,17 @@ When building Experiences for [Nuxie](https://nuxie.ai), `nuxie/*` libraries con
 
 Running `nux check --standalone` (or setting `platform = "standalone"` in `nux.toml`) enforces a strict compile-time gate ensuring **zero `nuxie/*` dependencies** and **zero server bytecode**.
 
-### Your own libraries (`nux.toml`)
+### Your own libraries (`nux.toml`) & capabilities (`needs` / `provide`)
 
-You can declare custom host hooks (`resource client`, `source client`, `send client`, `event client`) directly in `.pr` files or share reusable Primer packages via `nux.toml`:
+You can declare custom host hooks directly in `.pr` files using `needs` to specify their required capabilities (`needs device`, `needs ui`, `needs cloud`, or domain capabilities like `needs drafts.read`), or share reusable Primer packages via `nux.toml`:
+
+```primer
+resource member_name: string  needs device
+source check_handle(handle: string): Availability  needs device
+send record_upgrade(tier: string)  needs ui, device
+```
+
+In `.test.pr` files, `provide ui, device` (or `provide none`) configures which capabilities are available during a test. Share reusable packages via `nux.toml`:
 
 ```toml
 [app]
@@ -348,7 +356,7 @@ key_id = "acme-prod-2026"
 
 - **Custom WGSL shaders & 3D:** Drop a `.wgsl` shader or `.glb` model into your folder and bind its uniforms directly to Primer state (`shader "shaders/aurora.wgsl" speed=speed`). `nux build` compiles WGSL at build time for Metal, Vulkan, WebGPU, and WebGL2 so mobile apps never ship a shader compiler.
 - **Animations & Magic Move:** Define `keyframes` and `animator` state machines, or use `presentation="custom"` with `shared-element=` to morph elements, text, images, and live 3D scenes seamlessly between screens.
-- **Server Experiences (with [Nuxie](https://nuxie.ai)):** Mark state with `persist` and add `task` blocks — like waiting until tomorrow at 6 PM (`after(next 18:00, offer_ready)`) or reacting when a user is away for 3 days (`when away >= 3d`) to send a push or show an offer when they return. The compiler determines automatically what runs on device and what runs on the server.
+- **Server Experiences (with [Nuxie](https://nuxie.ai)):** Mark state with `persist` and add `task` blocks — like waiting until tomorrow at 6 PM (`after(next 18:00, show_offer)  within 6h  else give_up`), gating foreground tasks with `needs ui`, or reacting when a user is away (`when not app.open` / `when away >= 3d`) to send a push or show an offer when they return. The compiler checks capability requirements (`needs`) and determines automatically what runs on device and what runs on the server.
 - **Web ↔ App screens (with [Nuxie](https://nuxie.ai)):** Tag a route with `surface="web"` or start from a hosted URL with `event web landed(...)` to build web-to-app flows and Stripe checkouts that hand state directly into your native app.
 
 ---
@@ -369,7 +377,7 @@ A quick cheat sheet if you're coming from Swift, Kotlin, or TypeScript:
 
 ## Working with Primer
 
-- **In your terminal or coding agent:** Install `nux`, scaffold with `nux init`, and iterate with `nux check --json`, `nux test`, and `nux explain` in Claude Code, Codex, Cursor, or any editor.
+- **In your terminal or coding agent:** Install `nux`, scaffold with `nux init`, and iterate with `nux check --json`, `nux test`, `nux explain`, `nux fix`, and `nux migrate` in Claude Code, Codex, Cursor, or any editor.
 - **In [Nuxie](https://nuxie.ai):** Open the exact same `.pr` files on the visual Canvas — layouts, timelines, themes, and code stay in sync on one source of truth.
 
 Questions or something cool you built with Nux? Come say hi in the **[Nuxie Discord](https://discord.gg/gjKzuEmdnJ)**.

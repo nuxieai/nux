@@ -4,7 +4,7 @@ use super::super::{Example, File, Kind, Mark, Stage, Unit};
 use super::super::helpers::*;
 
 /// PROPOSED (UNIV-8102): a prop value in a `preview` that is not written
-/// out (for example a resource, `here`, `since`, a `derive` that reads
+/// out (for example a resource, `app.open`, `since`, a `derive` that reads
 /// from the host, or a worked-out expression).
 pub const PREVIEW_VALUE: Kind = Kind {
     id: "preview.value",

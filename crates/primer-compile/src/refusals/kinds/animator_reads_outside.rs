@@ -16,7 +16,7 @@ routes nav
   home \"/\"
 
 event client started()
-resource server vip: boolean
+resource vip: boolean  needs cloud
 
 keyframes idle_kf
   \"card\"
@@ -59,7 +59,7 @@ routes nav
   home \"/\"
 
 event client started()
-resource server vip: boolean
+resource vip: boolean  needs cloud
 
 keyframes idle_kf
   \"card\"

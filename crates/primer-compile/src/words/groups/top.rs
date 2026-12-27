@@ -37,11 +37,12 @@ pub(crate) const SHAPE: &str = "shape";
 
 pub(crate) const RESOURCE: &str = "resource";
 
-/// `send server notify(text: string)` at the top of a file, and the line
-/// `send booking = book(slot=slot)` that sends into a mutation.
+/// `send notify(text: string)  needs cloud` (or `send server` with a step body)
+/// at the top of a file, and the line `send booking = book(slot=slot)` that
+/// sends into a mutation.
 pub(crate) const SEND: &str = "send";
 
-/// `source server check(name: string): Answer`: what a host answers
+/// `source check(name: string): Answer  needs cloud`: what a host answers
 /// without changing anything, which a `resource` of the root asks.
 pub(crate) const SOURCE: &str = "source";
 
@@ -128,9 +129,9 @@ pub(crate) const WORDS: &[Word] = &[
         NAVIGATED,
     ),
     word(SHAPE, Place::Top, "Declares a shape: a record whose fields are the `name: type` lines beneath it.", STREAK),
-    word(RESOURCE, Place::Top, "Declares a value a host hands in about the person: the side whose host hands it in, its name and its type, `resource server year: Year`.", HOST),
-    word(SEND, Place::Top, "Declares a call a host performs: `send server log(name: string, props?)`; a call hands `props` a shape. A `: Type` after it is its answer.", HOST),
-    word(SOURCE, Place::Top, "Declares what a host answers: `source server check(code): Answer`; a read hands `code` a shape. Leave `: Answer` out and each read writes it.", HOST),
+    word(RESOURCE, Place::Top, "Declares a value a host hands in about the person with its required capabilities: `resource year: Year  needs cloud` or `resource device: Device  needs device`.", HOST),
+    word(SEND, Place::Top, "Declares a call a host performs: `send log(name: string, props?)  needs cloud`; a call hands `props` a shape. A `: Type` after it is its answer, and an indented body under `send server` runs server steps.", HOST),
+    word(SOURCE, Place::Top, "Declares what a host answers: `source check(code): Answer  needs cloud`; a read hands `code` a shape. Leave `: Answer` out and each read writes it.", HOST),
     word(FN, Place::Top, "Declares a function: its parameters and type, then `=` and the value it works out.", STREAK),
     word(
         OPERATION,

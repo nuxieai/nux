@@ -15,15 +15,15 @@ pub const SINCE_COMBINED: Kind = Kind {
     rule: "A length of time from `since` grows as time passes. It is compared with a fixed length of time, or has a fixed one added to it or taken from it; two of them are never added, taken one from the other or compared, and one is never scaled, negated or taken from a fixed length.",
     fix: "Compare each `since` with a fixed length of time on its own, as in `away >= 3d`, and join the answers with `and` or `or`.",
     wrong: wrong(main!("\
-resource client opened: moment
-resource client paid: moment
+resource opened: moment  needs device
+resource paid: moment  needs device
 
 component App
   derive slow = since(opened) > since(paid)
 "), "since(opened) > since(paid)", 0, Stage::Writing),
     right: main!("\
-resource client opened: moment
-resource client paid: moment
+resource opened: moment  needs device
+resource paid: moment  needs device
 
 component App
   derive slow = since(opened) > 3d and since(paid) < 1d

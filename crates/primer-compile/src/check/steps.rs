@@ -118,7 +118,7 @@ impl<'a> Checker<'a> {
             }
         }
         for (file, of, syntax, lines, place, source) in self.meter.each(found) {
-            if syntax.place.is_none() {
+            if syntax.place.is_none() && (syntax.needs.is_empty() || crate::capabilities::clause_has_cloud(&syntax.needs)) {
                 continue;
             }
             let name = syntax.name.text.as_str();

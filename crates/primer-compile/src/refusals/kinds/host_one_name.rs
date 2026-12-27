@@ -28,10 +28,10 @@ component App
   action leave
     exit
 " }, File { path: "a.pr", text: "\
-resource client value: number
+resource value: number  needs device
 derive first = value
 " }, File { path: "b.pr", text: "\
-resource server value: number
+resource value: number  needs cloud
 derive second = value
 " }], "b", "value", 1, Stage::Writing),
     right: &[File { path: "main.pr", text: "\
@@ -48,10 +48,10 @@ component App
   action leave
     exit
 " }, File { path: "a.pr", text: "\
-resource client value: number
+resource value: number  needs device
 derive first = value
 " }, File { path: "b.pr", text: "\
-resource server total: number
+resource total: number  needs cloud
 derive second = total
 " }],
 };

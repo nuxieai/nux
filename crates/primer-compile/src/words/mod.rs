@@ -9,7 +9,7 @@
 //! input's attribute, `change=rename`. The reader matches a keyword only where
 //! its form expects one. Only the words in [`NOT_VALUES`] can never be a value,
 //! and only the words the checker gives a meaning (the types, the requests,
-//! `here`, `pending`, `replace` and the values written out) can name
+//! `app.open`, `pending`, `replace` and the values written out) can name
 //! nothing in the namespace they mean themselves in (`check::names`);
 //! `failed` and `failure` mean themselves only where they are called. The
 //! words a step of a test begins with ([`STEP_WORDS`]) name no send, since
