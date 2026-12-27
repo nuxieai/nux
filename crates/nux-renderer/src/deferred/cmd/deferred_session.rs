@@ -8,16 +8,22 @@ use super::{
 };
 use crate::authored_ore_shader::{ExactGpuCanvasShaderOccurrence, profile_for_target};
 use crate::deferred::ore::ore_deferred_context::DeferredOreContext;
+use nux_ore_metal::cmd::command_stream::WirePod;
 use nux_ore_metal::context::ContextApi;
 pub use nux_ore_metal::context::ReplayCaps;
 use nux_ore_metal::ore_cmd::{
-    ore_command_buffer::OreCommandReader,
-    ore_commands::{CommandType, WrapCanvasViewMode, WrapCanvasViewPOD, ore_payload_size_of},
+    ore_command_buffer::{OreCommandReader, SharedOreCommandBuffer},
+    ore_commands::{
+        BeginRenderPassCmd, CommandType, DestroyResourcePOD, MakeResourcePOD, SetBindGroupCmd,
+        WrapCanvasViewMode, WrapCanvasViewPOD, ore_payload_size_of,
+    },
+    ore_resource_commands::{BindGroupDescPOD, TexEntryPOD},
 };
+use nux_ore_metal::types::LoadOp;
 use nux_render_api::*;
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     rc::{Rc, Weak},
 };
 
@@ -153,12 +159,19 @@ struct SessionAttachments {
 pub struct SessionRouting {
     pub buffer: SharedRenderCommandBuffer,
     pub canvases: Rc<RefCell<ForeignImageRegistry>>,
+    ore_stream: SharedOreCommandBuffer,
     pub content_canvases: HashMap<u32, RenderCanvasHandle>,
     canvas_clear: HashMap<u64, u32>,
     pub segments: Vec<DeferredSegment>,
+    /// Parallel to `segments`: set of canvas IDs sampled by each closed
+    /// `SegmentTarget::Canvas` segment (empty zero-alloc sets for Ore/Screen).
+    segment_sampled_canvases: Vec<HashSet<u64>>,
     active_target: u64,
     active_routed: bool,
     active_begin: u32,
+    active_ore_start: u32,
+    active_sampled_canvases: HashSet<u64>,
+    active_scanned_offset: u32,
     active_starts_frame: bool,
     active_preserve_contents: bool,
     active_restore_state: bool,
@@ -166,6 +179,12 @@ pub struct SessionRouting {
     has_open_screen: bool,
     canvas_stack: Vec<u64>,
     ore_stream_offset: u32,
+    /// Persistent across frames (cleared only when ORE resources are destroyed):
+    /// tracks live wrapped canvas views and bind groups retaining canvas views.
+    ore_tracker: OreCanvasTracker,
+    /// Byte offset in the current frame's `ore_stream` already folded into
+    /// `ore_tracker` (reset to 0 at each frame boundary after tail sync).
+    ore_tracked_offset: usize,
     pub has_ore_marker: bool,
     pub has_interleaved_ore: bool,
 }
@@ -173,16 +192,22 @@ impl SessionRouting {
     pub fn new(
         buffer: SharedRenderCommandBuffer,
         canvases: Rc<RefCell<ForeignImageRegistry>>,
+        ore_stream: SharedOreCommandBuffer,
     ) -> Self {
         Self {
             buffer,
             canvases,
+            ore_stream,
             content_canvases: HashMap::new(),
             canvas_clear: HashMap::new(),
             segments: Vec::new(),
+            segment_sampled_canvases: Vec::new(),
             active_target: SCREEN_TARGET,
             active_routed: false,
             active_begin: 0,
+            active_ore_start: 0,
+            active_sampled_canvases: HashSet::new(),
+            active_scanned_offset: 0,
             active_starts_frame: false,
             active_preserve_contents: false,
             active_restore_state: false,
@@ -190,6 +215,8 @@ impl SessionRouting {
             has_open_screen: false,
             canvas_stack: Vec::new(),
             ore_stream_offset: 0,
+            ore_tracker: OreCanvasTracker::default(),
+            ore_tracked_offset: 0,
             has_ore_marker: false,
             has_interleaved_ore: false,
         }
@@ -197,10 +224,31 @@ impl SessionRouting {
     fn stream_size(&self) -> u32 {
         self.buffer.lock().unwrap().command_bytes().len() as u32
     }
+    fn current_ore_stream_len(&self) -> u32 {
+        self.ore_stream.borrow().command_bytes().len() as u32
+    }
+    fn push_segment(&mut self, segment: DeferredSegment, sampled: HashSet<u64>) {
+        self.segments.push(segment);
+        self.segment_sampled_canvases.push(sampled);
+    }
+    fn scan_active_sampled_canvases(&mut self) -> bool {
+        let Ok(buf) = self.buffer.lock() else {
+            return false;
+        };
+        let cmds = buf.command_bytes();
+        let start = (self.active_scanned_offset as usize).min(cmds.len());
+        let tail = cmds.get(start..).unwrap_or(&[]);
+        collect_sampled_canvases(tail, &mut self.active_sampled_canvases);
+        self.active_scanned_offset = cmds.len() as u32;
+        true
+    }
     fn reopen_unrouted_range(&mut self) {
         self.active_target = screen_target(self.open_screen);
         self.active_routed = self.has_open_screen;
         self.active_begin = self.stream_size();
+        self.active_ore_start = self.current_ore_stream_len();
+        self.active_sampled_canvases.clear();
+        self.active_scanned_offset = self.active_begin;
     }
     // Only unroute this screen's draws. Resource creates and destroys retain
     // their bytes and replay from the whole stream.
@@ -211,9 +259,21 @@ impl SessionRouting {
         if self.has_open_screen && self.open_screen == target {
             self.has_open_screen = false;
         }
-        self.segments.retain(|segment| {
-            segment.target != SegmentTarget::Screen || segment.target_id != target
-        });
+        let mut idx = 0usize;
+        while idx < self.segments.len() {
+            let remove = self
+                .segments
+                .get(idx)
+                .is_some_and(|s| s.target == SegmentTarget::Screen && s.target_id == target);
+            if remove {
+                self.segments.remove(idx);
+                if idx < self.segment_sampled_canvases.len() {
+                    self.segment_sampled_canvases.remove(idx);
+                }
+            } else {
+                idx = idx.saturating_add(1);
+            }
+        }
     }
     fn close_active_range(&mut self) {
         if !self.active_routed {
@@ -221,18 +281,23 @@ impl SessionRouting {
         }
         if is_screen_target(self.active_target) {
             if self.stream_size() > self.active_begin {
-                self.segments.push(DeferredSegment {
-                    target: SegmentTarget::Screen,
-                    target_id: screen_target_id(self.active_target),
-                    begin: self.active_begin,
-                    end: self.stream_size(),
-                    starts_frame: false,
-                    preserve_contents: false,
-                    restore_state: false,
-                });
+                self.push_segment(
+                    DeferredSegment {
+                        target: SegmentTarget::Screen,
+                        target_id: screen_target_id(self.active_target),
+                        begin: self.active_begin,
+                        end: self.stream_size(),
+                        starts_frame: false,
+                        preserve_contents: false,
+                        restore_state: false,
+                    },
+                    HashSet::new(),
+                );
             }
             return;
         }
+        let _ = self.scan_active_sampled_canvases();
+        let sampled = std::mem::take(&mut self.active_sampled_canvases);
         let id = self.active_target as u32;
         self.buffer.lock().unwrap().append(
             RenderCmd::CanvasContentEnd,
@@ -240,15 +305,18 @@ impl SessionRouting {
                 id: id | CANVAS_HANDLE_FLAG,
             },
         );
-        self.segments.push(DeferredSegment {
-            target: SegmentTarget::Canvas,
-            target_id: self.active_target,
-            begin: self.active_begin,
-            end: self.stream_size(),
-            starts_frame: self.active_starts_frame,
-            preserve_contents: self.active_preserve_contents,
-            restore_state: self.active_restore_state,
-        });
+        self.push_segment(
+            DeferredSegment {
+                target: SegmentTarget::Canvas,
+                target_id: self.active_target,
+                begin: self.active_begin,
+                end: self.stream_size(),
+                starts_frame: self.active_starts_frame,
+                preserve_contents: self.active_preserve_contents,
+                restore_state: self.active_restore_state,
+            },
+            sampled,
+        );
     }
     pub fn close_open_range(&mut self) {
         self.close_active_range();
@@ -336,7 +404,22 @@ impl SessionRouting {
             if last.target == SegmentTarget::Ore && last.end == self.ore_stream_offset {
                 last.end = ore_stream_len;
             } else {
-                self.segments.push(DeferredSegment {
+                self.push_segment(
+                    DeferredSegment {
+                        target: SegmentTarget::Ore,
+                        target_id: 0,
+                        begin: self.ore_stream_offset,
+                        end: ore_stream_len,
+                        starts_frame: false,
+                        preserve_contents: false,
+                        restore_state: false,
+                    },
+                    HashSet::new(),
+                );
+            }
+        } else {
+            self.push_segment(
+                DeferredSegment {
                     target: SegmentTarget::Ore,
                     target_id: 0,
                     begin: self.ore_stream_offset,
@@ -344,18 +427,9 @@ impl SessionRouting {
                     starts_frame: false,
                     preserve_contents: false,
                     restore_state: false,
-                });
-            }
-        } else {
-            self.segments.push(DeferredSegment {
-                target: SegmentTarget::Ore,
-                target_id: 0,
-                begin: self.ore_stream_offset,
-                end: ore_stream_len,
-                starts_frame: false,
-                preserve_contents: false,
-                restore_state: false,
-            });
+                },
+                HashSet::new(),
+            );
         }
         self.ore_stream_offset = ore_stream_len;
         self.has_ore_marker = true;
@@ -369,20 +443,40 @@ impl SessionRouting {
             self.reopen_unrouted_range();
         }
     }
+    /// Advances the persistent cross-frame ORE dependency tracker through any
+    /// remaining commands of the current frame BEFORE `ForeignImageRegistry` and
+    /// `ore_stream` are cleared at the frame boundary.
+    pub fn sync_ore_tracker_before_reset(&mut self, ore_bytes: &[u8], ore_blobs: &[u8]) {
+        let start = self.ore_tracked_offset.min(ore_bytes.len());
+        if start < ore_bytes.len() {
+            let tail = ore_bytes.get(start..).unwrap_or(&[]);
+            let canvases = self.canvases.borrow();
+            let _ = self.ore_tracker.scan_slice(tail, ore_blobs, &mut |id| {
+                canvases.image_at(id).map(|img| img.image_identity())
+            });
+            self.ore_tracked_offset = ore_bytes.len();
+        }
+    }
     /// Schedules an independent ORE producer slice `[self.ore_stream_offset .. ore_stream_len]`
     /// BEFORE the currently open offscreen canvas segment (merging adjacent
     /// independent slices into one pre-canvas ORE batch) so the open canvas is
     /// not split with a `preserve_contents` TBDR round-trip.
     ///
-    /// Falls back to [`Self::flush_interleaved_ore`] if the currently open canvas
-    /// already sampled or matches `output_canvas_id` (WAR/WAW) or if the ORE slice
-    /// references the currently open canvas or `targetView` (RAW).
+    /// Falls back to [`Self::flush_interleaved_ore`] if:
+    /// - unrelated mid-canvas ORE commands sit between the active canvas's start
+    ///   and `ore_begin`,
+    /// - the producer reads or writes the currently open canvas (RAW/WAW,
+    ///   including via retained views or retained bind groups),
+    /// - the currently open canvas already sampled any canvas written by the
+    ///   producer (WAR), or
+    /// - the producer references `targetView` or an unresolved canvas handle.
     pub fn hoist_independent_ore(
         &mut self,
         output_canvas_id: u32,
         ore_begin: Option<u32>,
         ore_stream_len: u32,
         ore_bytes: &[u8],
+        ore_blobs: &[u8],
     ) {
         if ore_stream_len <= self.ore_stream_offset {
             return;
@@ -392,26 +486,94 @@ impl SessionRouting {
             return;
         }
 
-        let slice_start = (self.ore_stream_offset as usize).min(ore_bytes.len());
-        let slice_end = (ore_stream_len as usize).min(ore_bytes.len());
-        let ore_slice = ore_bytes.get(slice_start..slice_end).unwrap_or(&[]);
-        if ore_slice_references_canvas(ore_slice, self.active_target)
-            || ore_slice_references_target_view(ore_slice)
-        {
+        let Some(producer_begin) = ore_begin else {
+            self.flush_interleaved_ore(ore_stream_len);
+            return;
+        };
+        if producer_begin < self.ore_stream_offset || producer_begin > ore_stream_len {
             self.flush_interleaved_ore(ore_stream_len);
             return;
         }
 
-        let target_id = u64::from(output_canvas_id);
-        let active_conflict = {
-            let Ok(buf) = self.buffer.lock() else {
+        // Any ORE bytes recorded AFTER the active canvas segment opened and
+        // BEFORE `producer_begin` belong to an unrelated unflushed pass inside
+        // this open canvas. Only pure `destroyResource` commands in that gap
+        // are safe to carry ahead of the open canvas.
+        let mid_canvas_start = self.active_ore_start.max(self.ore_stream_offset);
+        if producer_begin > mid_canvas_start {
+            let gap_start = (mid_canvas_start as usize).min(ore_bytes.len());
+            let gap_end = (producer_begin as usize).min(ore_bytes.len());
+            let gap = ore_bytes.get(gap_start..gap_end).unwrap_or(&[]);
+            if !ore_slice_is_only_destroys(gap) {
                 self.flush_interleaved_ore(ore_stream_len);
                 return;
-            };
-            let cmds = buf.command_bytes();
-            let begin = (self.active_begin as usize).min(cmds.len());
-            let active_cmds = cmds.get(begin..).unwrap_or(&[]);
-            ore_slice_color_targets_conflict(ore_slice, target_id, self.active_target, active_cmds)
+            }
+        }
+
+        let prod_start = (producer_begin as usize).min(ore_bytes.len());
+        let prod_end = (ore_stream_len as usize).min(ore_bytes.len());
+
+        // Fold any untracked ORE commands strictly prior to `prod_start` so
+        // `ore_tracker` reflects every live view and bind group before this producer.
+        if self.ore_tracked_offset < prod_start {
+            let prefix = ore_bytes
+                .get(self.ore_tracked_offset..prod_start)
+                .unwrap_or(&[]);
+            let canvases = self.canvases.borrow();
+            let _ = self.ore_tracker.scan_slice(prefix, ore_blobs, &mut |id| {
+                canvases.image_at(id).map(|img| img.image_identity())
+            });
+            self.ore_tracked_offset = prod_start;
+        }
+
+        // Scan `[prod_start .. prod_end]` once to collect all direct and retained
+        // view/bind-group canvas dependencies while advancing `ore_tracker`.
+        let mut deps = {
+            let slice = ore_bytes.get(prod_start..prod_end).unwrap_or(&[]);
+            let canvases = self.canvases.borrow();
+            self.ore_tracker.scan_slice(slice, ore_blobs, &mut |id| {
+                canvases.image_at(id).map(|img| img.image_identity())
+            })
+        };
+        self.ore_tracked_offset = prod_end;
+
+        let primary_img_id = self
+            .canvases
+            .borrow()
+            .image_at(output_canvas_id)
+            .map(|img| img.image_identity());
+        let active_img_id = self
+            .canvases
+            .borrow()
+            .image_at(self.active_target as u32)
+            .map(|img| img.image_identity());
+        let (Some(primary_img_id), Some(active_img_id)) = (primary_img_id, active_img_id) else {
+            self.flush_interleaved_ore(ore_stream_len);
+            return;
+        };
+        if !deps.written_canvases.contains(&primary_img_id) {
+            deps.written_canvases.push(primary_img_id);
+        }
+
+        if deps.has_unknown_dep || deps.touches_target_view {
+            self.flush_interleaved_ore(ore_stream_len);
+            return;
+        }
+
+        if !self.scan_active_sampled_canvases() {
+            self.flush_interleaved_ore(ore_stream_len);
+            return;
+        }
+
+        let active_conflict = {
+            let canvases = self.canvases.borrow();
+            deps.read_canvases.contains(&active_img_id)
+                || deps.written_canvases.contains(&active_img_id)
+                || deps.written_canvases.iter().any(|&w_img| {
+                    canvases
+                        .id_for_identity(w_img)
+                        .is_some_and(|cid| self.active_sampled_canvases.contains(&u64::from(cid)))
+                })
         };
         if active_conflict {
             self.flush_interleaved_ore(ore_stream_len);
@@ -430,11 +592,17 @@ impl SessionRouting {
             }
         }
 
-        // Case 2: If the entire pending ORE range came purely from this independent
-        // producer (`ore_begin == Some(self.ore_stream_offset)`), commute backward
-        // past intervening non-conflicting `Canvas`/`Screen` segments to merge into
-        // the most recent `SegmentTarget::Ore` (keeping ORE byte order monotonic).
-        if ore_begin == Some(self.ore_stream_offset) {
+        // Case 2: If `[ore_stream_offset .. producer_begin]` contains no non-destroy
+        // commands (so the entire pending ORE range is purely this producer plus
+        // optional destroys), commute backward past intervening non-conflicting
+        // `Canvas`/`Screen` segments to merge into the most recent `SegmentTarget::Ore`
+        // (keeping ORE byte order strictly monotonic).
+        let can_cross_prior_canvases = producer_begin == self.ore_stream_offset || {
+            let p0 = (self.ore_stream_offset as usize).min(ore_bytes.len());
+            let p1 = (producer_begin as usize).min(ore_bytes.len());
+            ore_slice_is_only_destroys(ore_bytes.get(p0..p1).unwrap_or(&[]))
+        };
+        if can_cross_prior_canvases {
             if let Some(prev_ore_idx) = self
                 .segments
                 .iter()
@@ -445,31 +613,37 @@ impl SessionRouting {
                     .get(prev_ore_idx)
                     .is_some_and(|seg| seg.end == self.ore_stream_offset);
                 if prev_matches {
-                    let can_commute = if let Ok(buf) = self.buffer.lock() {
-                        let cmds = buf.command_bytes();
-                        let tail = self
-                            .segments
-                            .get(prev_ore_idx.saturating_add(1)..)
-                            .unwrap_or(&[]);
-                        tail.iter().all(|seg| {
+                    let can_commute = {
+                        let canvases = self.canvases.borrow();
+                        let tail_start = prev_ore_idx.saturating_add(1);
+                        let tail = self.segments.get(tail_start..).unwrap_or(&[]);
+                        tail.iter().enumerate().all(|(offset, seg)| {
                             if seg.target != SegmentTarget::Canvas {
                                 return true;
                             }
-                            if ore_slice_references_canvas(ore_slice, seg.target_id) {
+                            let Some(seg_img_id) = canvases
+                                .image_at(seg.target_id as u32)
+                                .map(|img| img.image_identity())
+                            else {
+                                return false;
+                            };
+                            if deps.read_canvases.contains(&seg_img_id)
+                                || deps.written_canvases.contains(&seg_img_id)
+                            {
                                 return false;
                             }
-                            let begin = (seg.begin as usize).min(cmds.len());
-                            let end = (seg.end as usize).min(cmds.len());
-                            let seg_cmds = cmds.get(begin..end).unwrap_or(&[]);
-                            !ore_slice_color_targets_conflict(
-                                ore_slice,
-                                target_id,
-                                seg.target_id,
-                                seg_cmds,
-                            )
+                            let Some(seg_sampled) = self
+                                .segment_sampled_canvases
+                                .get(tail_start.saturating_add(offset))
+                            else {
+                                return false;
+                            };
+                            !deps.written_canvases.iter().any(|&w_img| {
+                                canvases
+                                    .id_for_identity(w_img)
+                                    .is_some_and(|cid| seg_sampled.contains(&u64::from(cid)))
+                            })
                         })
-                    } else {
-                        false
                     };
                     if can_commute {
                         if let Some(prev_ore) = self.segments.get_mut(prev_ore_idx) {
@@ -486,15 +660,18 @@ impl SessionRouting {
 
         // Case 3: Insert a new `SegmentTarget::Ore` immediately before the still-open
         // canvas segment; subsequent independent producers in this segment hit Case 1.
-        self.segments.push(DeferredSegment {
-            target: SegmentTarget::Ore,
-            target_id: 0,
-            begin: self.ore_stream_offset,
-            end: ore_stream_len,
-            starts_frame: false,
-            preserve_contents: false,
-            restore_state: false,
-        });
+        self.push_segment(
+            DeferredSegment {
+                target: SegmentTarget::Ore,
+                target_id: 0,
+                begin: self.ore_stream_offset,
+                end: ore_stream_len,
+                starts_frame: false,
+                preserve_contents: false,
+                restore_state: false,
+            },
+            HashSet::new(),
+        );
         self.ore_stream_offset = ore_stream_len;
         self.has_ore_marker = true;
         self.has_interleaved_ore = true;
@@ -524,6 +701,9 @@ impl SessionRouting {
         self.active_target = SCREEN_TARGET;
         self.active_routed = false;
         self.active_begin = 0;
+        self.active_ore_start = 0;
+        self.active_sampled_canvases.clear();
+        self.active_scanned_offset = 0;
         self.active_starts_frame = false;
         self.active_preserve_contents = false;
         self.active_restore_state = false;
@@ -531,9 +711,11 @@ impl SessionRouting {
         self.has_open_screen = false;
         self.canvas_stack.clear();
         self.ore_stream_offset = 0;
+        self.ore_tracked_offset = 0;
         self.has_ore_marker = false;
         self.has_interleaved_ore = false;
         self.segments.clear();
+        self.segment_sampled_canvases.clear();
     }
 }
 impl DeferredRouteHost for SessionRouting {
@@ -545,6 +727,9 @@ impl DeferredRouteHost for SessionRouting {
         self.active_target = target;
         self.active_routed = true;
         self.active_begin = self.stream_size();
+        self.active_ore_start = self.current_ore_stream_len();
+        self.active_sampled_canvases.clear();
+        self.active_scanned_offset = self.active_begin;
         if is_screen_target(target) {
             self.open_screen = screen_target_id(target);
             self.has_open_screen = true;
@@ -614,11 +799,12 @@ impl DeferredSession {
         let factory = Rc::new(RefCell::new(DeferredFactory::new()));
         let canvases = Rc::new(RefCell::new(ForeignImageRegistry::default()));
         factory.borrow_mut().canvas_registry = Some(canvases.clone());
+        let ore = DeferredOreContext::new(caps);
         let routing = Rc::new(RefCell::new(SessionRouting::new(
             factory.borrow().buffer.clone(),
             canvases.clone(),
+            ore.stream(),
         )));
-        let ore = DeferredOreContext::new(caps);
         let mut out = Self {
             canvas_retirer: std::sync::Arc::new(super::deferred_canvas::CanvasRetirer::default()),
             attachments: Rc::new(SessionAttachments::default()),
@@ -754,6 +940,14 @@ impl DeferredSession {
         self.routing.borrow_mut().close_open_range();
     }
     pub fn reset_frame(&mut self) {
+        {
+            let ore_stream = self.ore_context.borrow().stream();
+            let ore_stream = ore_stream.borrow();
+            self.routing.borrow_mut().sync_ore_tracker_before_reset(
+                ore_stream.command_bytes(),
+                ore_stream.blob_bytes(),
+            );
+        }
         self.factory.borrow_mut().reset_frame();
         self.ore_context.borrow_mut().resetFrame();
         // Snapshot replay already took these; inline replay drops them here.
@@ -1124,13 +1318,47 @@ impl DeferredCanvasHost for DeferredSession {
         let ore_stream = self.ore_context.borrow().stream();
         let ore_stream = ore_stream.borrow();
         let ore_bytes = ore_stream.command_bytes();
+        let ore_blobs = ore_stream.blob_bytes();
         let ore_len = ore_bytes.len() as u32;
         self.routing.borrow_mut().hoist_independent_ore(
             output_canvas_id,
             ore_begin,
             ore_len,
             ore_bytes,
+            ore_blobs,
         );
+    }
+}
+
+fn collect_sampled_canvases(bytes: &[u8], out: &mut HashSet<u64>) {
+    let mut pos = 0usize;
+    while let Some(&opcode) = bytes.get(pos) {
+        let Some(cmd) = RenderCmd::from_byte(opcode) else {
+            break;
+        };
+        let Some(payload_start) = pos.checked_add(1) else {
+            break;
+        };
+        let Some(end) = payload_start.checked_add(payload_size_of(cmd)) else {
+            break;
+        };
+        let Some(payload) = bytes.get(payload_start..end) else {
+            break;
+        };
+        if matches!(
+            cmd,
+            RenderCmd::DrawImage
+                | RenderCmd::DrawImageMesh
+                | RenderCmd::DrawImageMeshInstanced
+                | RenderCmd::ApplyLayerMask
+                | RenderCmd::CanvasSample
+        ) {
+            let handle = super::canvas_schedule::drawn_image_handle(payload);
+            if handle != INVALID_RENDER_HANDLE && (handle & CANVAS_HANDLE_FLAG) != 0 {
+                out.insert(u64::from(handle & CANVAS_HANDLE_MASK));
+            }
+        }
+        pos = end;
     }
 }
 
@@ -1170,74 +1398,237 @@ pub(super) fn segment_samples_canvas(bytes: &[u8], canvas_id: u64) -> bool {
     false
 }
 
-fn ore_slice_color_targets_conflict(
-    ore_slice: &[u8],
-    primary_target_id: u64,
-    seg_target_id: u64,
-    seg_cmds: &[u8],
-) -> bool {
-    if seg_target_id == primary_target_id || segment_samples_canvas(seg_cmds, primary_target_id) {
-        return true;
-    }
+fn ore_slice_is_only_destroys(ore_slice: &[u8]) -> bool {
     let mut reader = OreCommandReader::new(ore_slice, &[]);
     while let Some(kind) = reader.next::<CommandType>() {
-        if kind == CommandType::wrapCanvasView {
-            let pod: WrapCanvasViewPOD = reader.read();
-            if pod.mode == WrapCanvasViewMode::colorView as u32 {
-                let id = u64::from(pod.canvasId);
-                if id != primary_target_id
-                    && (seg_target_id == id || segment_samples_canvas(seg_cmds, id))
-                {
-                    return true;
+        if kind != CommandType::destroyResource {
+            return false;
+        }
+        let _: DestroyResourcePOD = reader.read();
+    }
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OreCanvasRef {
+    Canvas { img_identity: usize, is_color: bool },
+    TargetView,
+    UnknownCanvas,
+}
+
+#[derive(Default)]
+pub(super) struct OreSliceDeps {
+    pub read_canvases: Vec<usize>,
+    pub written_canvases: Vec<usize>,
+    pub touches_target_view: bool,
+    pub has_unknown_dep: bool,
+}
+
+impl OreSliceDeps {
+    fn record_read(&mut self, r: OreCanvasRef) {
+        match r {
+            OreCanvasRef::Canvas { img_identity, .. } => {
+                if !self.read_canvases.contains(&img_identity) {
+                    self.read_canvases.push(img_identity);
                 }
             }
-        } else {
-            reader.skip(ore_payload_size_of(kind));
+            OreCanvasRef::TargetView => self.touches_target_view = true,
+            OreCanvasRef::UnknownCanvas => self.has_unknown_dep = true,
         }
     }
-    false
-}
 
-pub(super) fn wrap_pod_matches_canvas(pod: &WrapCanvasViewPOD, canvas_id: u64) -> bool {
-    if pod.mode == WrapCanvasViewMode::targetView as u32 {
-        return false;
-    }
-    if pod.mode == WrapCanvasViewMode::imageView as u32 {
-        (pod.canvasId & CANVAS_HANDLE_FLAG) != 0
-            && u64::from(pod.canvasId & CANVAS_HANDLE_MASK) == canvas_id
-    } else {
-        u64::from(pod.canvasId) == canvas_id
-    }
-}
-
-pub(super) fn ore_slice_references_canvas(ore_slice: &[u8], canvas_id: u64) -> bool {
-    let mut reader = OreCommandReader::new(ore_slice, &[]);
-    while let Some(kind) = reader.next::<CommandType>() {
-        if kind == CommandType::wrapCanvasView {
-            let pod: WrapCanvasViewPOD = reader.read();
-            if wrap_pod_matches_canvas(&pod, canvas_id) {
-                return true;
+    fn record_write(&mut self, r: OreCanvasRef, also_reads: bool) {
+        match r {
+            OreCanvasRef::Canvas { img_identity, .. } => {
+                if !self.written_canvases.contains(&img_identity) {
+                    self.written_canvases.push(img_identity);
+                }
+                if also_reads && !self.read_canvases.contains(&img_identity) {
+                    self.read_canvases.push(img_identity);
+                }
             }
-        } else {
-            reader.skip(ore_payload_size_of(kind));
+            OreCanvasRef::TargetView => self.touches_target_view = true,
+            OreCanvasRef::UnknownCanvas => self.has_unknown_dep = true,
         }
     }
-    false
 }
 
-fn ore_slice_references_target_view(ore_slice: &[u8]) -> bool {
-    let mut reader = OreCommandReader::new(ore_slice, &[]);
-    while let Some(kind) = reader.next::<CommandType>() {
-        if kind == CommandType::wrapCanvasView {
-            let pod: WrapCanvasViewPOD = reader.read();
-            if pod.mode == WrapCanvasViewMode::targetView as u32 {
-                return true;
-            }
-        } else {
-            reader.skip(ore_payload_size_of(kind));
+/// Cross-frame tracker of live ORE `wrapCanvasView` handles and `makeBindGroup`
+/// handles that captured canvas views (including after the original wrapped
+/// view handle is destroyed, because GPU bind groups retain the underlying view).
+#[derive(Clone, Default)]
+pub(super) struct OreCanvasTracker {
+    views: HashMap<u32, (u32, OreCanvasRef)>,
+    bind_groups: HashMap<u32, (u32, Vec<OreCanvasRef>)>,
+}
+
+impl OreCanvasTracker {
+    pub(super) fn clear(&mut self) {
+        self.views.clear();
+        self.bind_groups.clear();
+    }
+
+    pub(super) fn record_destroy(&mut self, handle: u32, generation: u32) {
+        if self
+            .views
+            .get(&handle)
+            .is_some_and(|&(g, _)| g == generation)
+        {
+            self.views.remove(&handle);
+        }
+        if self
+            .bind_groups
+            .get(&handle)
+            .is_some_and(|&(g, _)| g == generation)
+        {
+            self.bind_groups.remove(&handle);
         }
     }
-    false
+
+    pub(super) fn scan_slice(
+        &mut self,
+        commands: &[u8],
+        blobs: &[u8],
+        resolve_img_identity: &mut dyn FnMut(u32) -> Option<usize>,
+    ) -> OreSliceDeps {
+        let mut deps = OreSliceDeps::default();
+        let mut reader = OreCommandReader::new(commands, blobs);
+        while let Some(kind) = reader.next::<CommandType>() {
+            match kind {
+                CommandType::wrapCanvasView => {
+                    let pod: WrapCanvasViewPOD = reader.read();
+                    self.views.remove(&pod.id);
+                    self.bind_groups.remove(&pod.id);
+                    let wrapped_ref = if pod.mode == WrapCanvasViewMode::targetView as u32 {
+                        Some(OreCanvasRef::TargetView)
+                    } else if pod.mode == WrapCanvasViewMode::imageView as u32 {
+                        if (pod.canvasId & CANVAS_HANDLE_FLAG) == 0 {
+                            None
+                        } else {
+                            let lookup = pod.canvasId & CANVAS_HANDLE_MASK;
+                            Some(match resolve_img_identity(lookup) {
+                                Some(img_identity) => OreCanvasRef::Canvas {
+                                    img_identity,
+                                    is_color: false,
+                                },
+                                None => OreCanvasRef::UnknownCanvas,
+                            })
+                        }
+                    } else if pod.mode == WrapCanvasViewMode::colorView as u32 {
+                        Some(match resolve_img_identity(pod.canvasId) {
+                            Some(img_identity) => OreCanvasRef::Canvas {
+                                img_identity,
+                                is_color: true,
+                            },
+                            None => OreCanvasRef::UnknownCanvas,
+                        })
+                    } else if pod.mode == WrapCanvasViewMode::sampleView as u32 {
+                        Some(match resolve_img_identity(pod.canvasId) {
+                            Some(img_identity) => OreCanvasRef::Canvas {
+                                img_identity,
+                                is_color: false,
+                            },
+                            None => OreCanvasRef::UnknownCanvas,
+                        })
+                    } else {
+                        Some(OreCanvasRef::UnknownCanvas)
+                    };
+                    if let Some(r) = wrapped_ref {
+                        self.views.insert(pod.id, (pod.generation, r));
+                        match r {
+                            OreCanvasRef::Canvas { is_color: true, .. } => {
+                                deps.record_write(r, false);
+                            }
+                            _ => deps.record_read(r),
+                        }
+                    }
+                }
+                CommandType::makeBindGroup => {
+                    let m: MakeResourcePOD = reader.read();
+                    let p: BindGroupDescPOD = reader.read();
+                    self.views.remove(&m.id);
+                    self.bind_groups.remove(&m.id);
+                    let mut refs: Vec<OreCanvasRef> = Vec::new();
+                    if p.textureCount > 0 {
+                        let byte_len = (p.textureCount as usize).checked_mul(TexEntryPOD::SIZE);
+                        let blob_slice = if p.textures.absent() {
+                            None
+                        } else {
+                            usize::try_from(p.textures.offset)
+                                .ok()
+                                .and_then(|start| {
+                                    byte_len.and_then(|len| {
+                                        start
+                                            .checked_add(len)
+                                            .and_then(|end| blobs.get(start..end))
+                                    })
+                                })
+                        };
+                        if let Some(raw) = blob_slice {
+                            for chunk in raw.as_chunks::<{ TexEntryPOD::SIZE }>().0 {
+                                let entry = TexEntryPOD::decode(chunk);
+                                if let Some(&(_, r)) = self.views.get(&entry.view) {
+                                    if !refs.contains(&r) {
+                                        refs.push(r);
+                                    }
+                                    deps.record_read(r);
+                                }
+                            }
+                        } else {
+                            refs.push(OreCanvasRef::UnknownCanvas);
+                            deps.has_unknown_dep = true;
+                        }
+                    }
+                    if !refs.is_empty() {
+                        self.bind_groups.insert(m.id, (m.generation, refs));
+                    }
+                }
+                CommandType::setBindGroup => {
+                    let cmd: SetBindGroupCmd = reader.read();
+                    if let Some((_, refs)) = self.bind_groups.get(&cmd.bindGroup) {
+                        for &r in refs {
+                            deps.record_read(r);
+                        }
+                    }
+                }
+                CommandType::beginRenderPass => {
+                    let cmd: BeginRenderPassCmd = reader.read();
+                    let color_count = (cmd.colorCount as usize).min(cmd.colors.len());
+                    for color in cmd.colors.iter().take(color_count) {
+                        if let Some(&(_, r)) = self.views.get(&color.view) {
+                            deps.record_write(r, color.loadOp == LoadOp::load);
+                        }
+                        if let Some(&(_, r)) = self.views.get(&color.resolveTarget) {
+                            deps.record_write(r, false);
+                        }
+                    }
+                    if let Some(&(_, r)) = self.views.get(&cmd.depthStencil.view) {
+                        deps.record_write(r, true);
+                    }
+                }
+                CommandType::destroyResource => {
+                    let pod: DestroyResourcePOD = reader.read();
+                    self.record_destroy(pod.handle, pod.generation);
+                }
+                CommandType::makeBuffer
+                | CommandType::makeTexture
+                | CommandType::makeSampler
+                | CommandType::makeShaderModule
+                | CommandType::makeBindGroupLayout
+                | CommandType::makeTextureView
+                | CommandType::makePipeline => {
+                    let m: MakeResourcePOD = reader.read();
+                    self.views.remove(&m.id);
+                    self.bind_groups.remove(&m.id);
+                    reader.skip(ore_payload_size_of(kind).saturating_sub(MakeResourcePOD::SIZE));
+                }
+                _ => {
+                    reader.skip(ore_payload_size_of(kind));
+                }
+            }
+        }
+        deps
+    }
 }
 impl Factory for DeferredSession {
     fn supports_layer_mask(&self) -> bool {
