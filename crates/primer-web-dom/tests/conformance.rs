@@ -4432,3 +4432,206 @@ component Home
         "expected data-pr-src/tag/component on library widget root attrs:\n{widget_slice}"
     );
 }
+
+#[test]
+fn emits_live_push_route_for_router_navigate_legacy_and_single_view_plans() {
+    // 1. Flat router-based Primer Tool without `on navigate` and without any `open(...)` call in Primer source:
+    //    must still import `routerOpen` + `routerPath` and emit live `pushRoute`.
+    let flat_tool_pr = r#"
+routes nav
+  home "/"
+  detail "/experiments/:id"
+  notfound "/404"
+
+component App
+  task boot  when depth(nav) == 0
+    change(open_home)
+
+  action open_home
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Page(label="home")
+      if e.name == "detail"
+        Page(label=`${e.params.id}:${query(e, "tab")}`)
+      if e.name == "notfound"
+        Page(label="404")
+
+component Page
+  props
+    label: string
+  view
+    text label
+"#;
+    let flat_plan = compile_source(&[("main.pr", flat_tool_pr)], "main");
+    let flat_bundle = compile_plan(&flat_plan).expect("compile flat router tool");
+    assert!(
+        flat_bundle.module_js.contains("function resolveRoutePush(route, params, query) {"),
+        "router bundle must emit resolveRoutePush helper:\n{}",
+        flat_bundle.module_js
+    );
+    assert!(
+        flat_bundle.module_js.contains("routerOpen") && flat_bundle.module_js.contains("routerPath"),
+        "flat router bundle without open() call must still import routerOpen and routerPath:\n{}",
+        flat_bundle.module_js
+    );
+    assert!(
+        flat_bundle.module_js.contains(
+            "pushRoute(route, params, query) { if (endedSig.peek()) return false; const _r = resolveRoutePush(route, params, query); if (!_r) return false; slots[0].set(routerOpen(slots[0].peek(), routerPath(_r[0], _r[1], _r[2]), STACK_ROUTES)); return true; },"
+        ),
+        "flat router bundle must emit live routerOpen pushRoute:\n{}",
+        flat_bundle.module_js
+    );
+
+    // 1b. Nested router-based Primer Tool (`home` -> `detail` -> `metrics`): preserves parent/fills in STACK_ROUTES.
+    let nested_tool_pr = r#"
+routes nav
+  home "/"
+    detail "/experiments/:id"
+      metrics "/experiments/:id/metrics"
+
+component App
+  task boot  when depth(nav) == 0
+    change(open_home)
+
+  action open_home
+    nav = push(nav, path("home"))
+
+  action open_metrics(id: string)
+    nav = open(nav, path("metrics", id))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Page(label="home", go_metrics=open_metrics)
+      if e.name == "detail"
+        Page(label=e.params.id, go_metrics=open_metrics)
+      if e.name == "metrics"
+        Page(label=`${e.params.id}:${query(e, "tab")}`, go_metrics=open_metrics)
+
+component Page
+  props
+    label: string
+    go_metrics: action(string)
+  view
+    column
+      text label
+      button press=go_metrics("exp_1")
+        text "Metrics"
+"#;
+    let nested_plan = compile_source(&[("main.pr", nested_tool_pr)], "main");
+    let nested_bundle = compile_plan(&nested_plan).expect("compile nested router tool");
+    assert!(
+        nested_bundle.module_js.contains("name: \"metrics\", path: \"/experiments/:id/metrics\"")
+            && nested_bundle.module_js.contains("parent: 1, fills: [0]"),
+        "nested router bundle must preserve parent/fills chain metadata:\n{}",
+        nested_bundle.module_js
+    );
+    assert!(
+        nested_bundle.module_js.contains(
+            "pushRoute(route, params, query) { if (endedSig.peek()) return false; const _r = resolveRoutePush(route, params, query); if (!_r) return false; slots[0].set(routerOpen(slots[0].peek(), routerPath(_r[0], _r[1], _r[2]), STACK_ROUTES)); return true; },"
+        ),
+        "nested router bundle must emit live routerOpen pushRoute:\n{}",
+        nested_bundle.module_js
+    );
+
+    // 2. Router-based Experience WITH `on navigate`: delegates Location to the navigate action.
+    let nav_pr = r#"
+use navigate from "nux/app"
+
+routes nav
+  home "/"
+  detail "/items/:id"
+
+event client opened()
+
+component App
+  on opened
+    start
+
+  on navigate
+    follow
+
+  action start
+    nav = push(nav, path("home"))
+
+  action follow(loc: Location)
+    nav = go(nav, loc)
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Page(label="home")
+      if e.name == "detail"
+        Page(label=e.params.id)
+
+component Page
+  props
+    label: string
+  view
+    text label
+"#;
+    let nav_plan = compile_source(&[("main.pr", nav_pr)], "main");
+    let nav_bundle = compile_plan(&nav_plan).expect("compile on-navigate plan");
+    assert!(
+        nav_bundle.module_js.contains("function resolveRoutePush(route, params, query) {"),
+        "on-navigate bundle must emit resolveRoutePush:\n{}",
+        nav_bundle.module_js
+    );
+    assert!(
+        nav_bundle.module_js.contains("actions[1](routerPath(_r[0], _r[1], _r[2])); return true;"),
+        "on-navigate bundle must dispatch Location to navigate action:\n{}",
+        nav_bundle.module_js
+    );
+    assert!(
+        !nav_bundle.module_js.contains("routerOpen("),
+        "on-navigate bundle should delegate to navigate action instead of bypassing it with routerOpen:\n{}",
+        nav_bundle.module_js
+    );
+
+    // 3. Legacy non-router route-stack plan (`tables.routes` non-empty, `tables.router` None).
+    let mut legacy_builder = primer_plan::Builder::new("nuxie.test", "legacy_routes", 1);
+    let home_comp = legacy_builder.component("Home");
+    let detail_comp = legacy_builder.component("Detail");
+    legacy_builder.route("home", home_comp, primer_plan::Presentation::Push);
+    legacy_builder.route("detail", detail_comp, primer_plan::Presentation::Push);
+    let legacy_plan = primer_plan::Plan::load(
+        legacy_builder.finish(),
+        &primer_plan::Provides::nothing(),
+    )
+    .expect("legacy plan loads");
+    let legacy_bundle = compile_plan(&legacy_plan).expect("compile legacy route stack");
+    assert!(
+        !legacy_bundle.module_js.contains("function resolveRoutePush("),
+        "legacy route bundle should not emit router resolveRoutePush:\n{}",
+        legacy_bundle.module_js
+    );
+    assert!(
+        legacy_bundle.module_js.contains("pushRoute(route, _params, _query) {")
+            && legacy_bundle.module_js.contains("presentRoute(_idx, false); return true;"),
+        "legacy route bundle must emit ROUTE_NAMES pushRoute:\n{}",
+        legacy_bundle.module_js
+    );
+
+    // 4. Single-view plan with no router and no legacy routes: returns false cleanly.
+    let mut single_builder = primer_plan::Builder::new("nuxie.test", "single_view", 1);
+    let _root_comp = single_builder.component("Root");
+    let single_plan = primer_plan::Plan::load(
+        single_builder.finish(),
+        &primer_plan::Provides::nothing(),
+    )
+    .expect("single-view plan loads");
+    let single_bundle = compile_plan(&single_plan).expect("compile single-view plan");
+    assert!(
+        !single_bundle.module_js.contains("function resolveRoutePush("),
+        "single-view bundle must not emit resolveRoutePush:\n{}",
+        single_bundle.module_js
+    );
+    assert!(
+        single_bundle.module_js.contains("pushRoute() { return false; },"),
+        "single-view bundle must emit no-op pushRoute returning false:\n{}",
+        single_bundle.module_js
+    );
+}
