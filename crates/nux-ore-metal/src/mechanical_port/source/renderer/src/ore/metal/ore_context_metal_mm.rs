@@ -2795,6 +2795,12 @@ impl ContextMetal {
             );
             return false;
         }
+        if !command_buffer.retainedReferences() {
+            self.base.setLastError(
+                "begin_frame_with_external_command_buffer: command buffer must retain references",
+            );
+            return false;
+        }
         let resume_same_cb = match &*self.m_external_state {
             ExternalCommandBufferState::Suspended(existing) => {
                 Retained::as_ptr(existing) == Retained::as_ptr(&command_buffer)
@@ -2941,6 +2947,28 @@ impl ContextMetal {
             let finishedSerial = self.currentSerial();
             let deferredBindGroups =
                 Arc::new(Mutex::new(core::mem::take(&mut *self.m_deferredBindGroups)));
+            if command_buffer.status() != MTLCommandBufferStatus::NotEnqueued {
+                // Guard Metal's contract: `addCompletedHandler:` cannot be
+                // installed after commit. Drain synchronously before dropping
+                // deferred bind groups and advance serial retirement cleanly.
+                command_buffer.waitUntilCompleted();
+                deferredBindGroups
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
+                let mut guard =
+                    self.m_pipelining
+                        .record_submitted_with_state(finishedSerial, true, None);
+                guard.mark_serial_completed();
+                let message = "Metal external command buffer was already committed before ORE finalization"
+                    .to_owned();
+                self.m_pipelining.record_error(message.clone());
+                let submission = MetalSubmissionCompletion::new();
+                submission.complete(Err(message));
+                guard.retire();
+                *self.m_lastSubmission = Some(submission.clone());
+                return Some(submission);
+            }
             let submission = MetalSubmissionCompletion::new();
             let submission_for_handler = submission.clone();
             let submission_for_drop = submission.clone();
@@ -6118,5 +6146,55 @@ fragment float4 fs_main(texture2d<float> tex [[texture(0)]], sampler samp [[samp
         );
         // Dropping the context while suspended must clear state without deadlocking.
         drop(context);
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    #[allow(clippy::expect_used)]
+    #[test]
+    fn external_cb_rejects_unretained_references_and_already_committed_finalize() {
+        let Some(mut context) = live_context() else {
+            return;
+        };
+        let queue = context
+            .m_mtlQueue
+            .as_ref()
+            .expect("live Metal queue")
+            .clone();
+
+        // 1. Unretained external command buffers must be rejected before encoding.
+        if let Some(unretained_cb) = queue.commandBufferWithUnretainedReferences() {
+            assert!(!unretained_cb.retainedReferences());
+            assert!(
+                !context.begin_frame_with_external_command_buffer(
+                    &FrameDescriptor::new(0, 1),
+                    unretained_cb,
+                ),
+                "external CB with retainedReferences == false must be rejected"
+            );
+            assert!(
+                context.lastError().contains("retain references"),
+                "expected clear error, got: {}",
+                context.lastError()
+            );
+        }
+
+        // 2. If a caller commits a suspended external CB directly behind ORE's
+        //    back, `end_frame_external()` must NOT call `addCompletedHandler:`
+        //    post-commit; it drains and retires cleanly under MTL_DEBUG_LAYER=1.
+        let cb = queue.commandBuffer().expect("external CB");
+        assert!(context.begin_frame_with_external_command_buffer(
+            &FrameDescriptor::new(0, 1),
+            cb.clone(),
+        ));
+        assert!(context.suspend_external_command_buffer());
+        cb.commit();
+        let submission = context
+            .end_frame_external()
+            .expect("fallback submission for already-committed CB");
+        assert!(
+            matches!(submission.result(), Some(Err(_))),
+            "already-committed external CB must report a diagnostic error instead of aborting"
+        );
+        assert_eq!(context.completedSerial(), context.currentSerial());
     }
 }

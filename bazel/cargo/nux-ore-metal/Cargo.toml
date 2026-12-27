@@ -28,4 +28,4 @@ path = "lib.rs"
 "block2" = { "version" = "0.6.2", "optional" = true }
 "objc2" = { "version" = "0.6.4", "optional" = true }
 "objc2-foundation" = { "version" = "0.3.2", "optional" = true, "default-features" = false, "features" = ["NSString"] }
-"objc2-metal" = { "version" = "0.3.2", "optional" = true, "default-features" = false, "features" = ["block2", "MTLAllocation", "MTLArgument", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLDepthStencil", "MTLDevice", "MTLLibrary", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLResource", "MTLSampler", "MTLTexture", "MTLTypes", "MTLVertexDescriptor"] }
+"objc2-metal" = { "version" = "0.3.2", "optional" = true, "default-features" = false, "features" = ["block2", "MTLAllocation", "MTLArgument", "MTLBlitCommandEncoder", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLDepthStencil", "MTLDevice", "MTLLibrary", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLResource", "MTLSampler", "MTLTexture", "MTLTypes", "MTLVertexDescriptor"] }

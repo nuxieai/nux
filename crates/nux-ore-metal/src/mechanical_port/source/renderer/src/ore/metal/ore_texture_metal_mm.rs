@@ -107,17 +107,19 @@ impl TextureMetal {
             });
         }
 
-        // Synchronize against committed in-flight frames that sampled this
-        // texture before performing a CPU-immediate `replaceRegion` write.
-        self.waitForInFlightReads();
-
-        // If this texture was already bound (sampled or rendered to) in the
-        // currently open or suspended uncommitted command buffer, a CPU
-        // `replaceRegion` would race earlier passes on that same command
-        // buffer. Serialize the upload in GPU order via a staging blit encoder
-        // on the active command buffer instead of splitting or stalling.
+        // Check for an uncommitted intra-CB ordering hazard FIRST. When an
+        // active or suspended ORE command buffer (or an uncommitted shared Rive
+        // command buffer) requires GPU-ordered serialization, encoding a
+        // staging blit onto that same queue-ordered command buffer guarantees
+        // ordering against both earlier passes on this CB AND all earlier
+        // committed CBs on the same MTLCommandQueue — without stalling the
+        // CPU in `waitForInFlightReads()` waiting for unrelated prior frames.
         match self.checkUncommittedRecordingHazard() {
             UncommittedTextureHazard::None => {
+                // Synchronize against committed in-flight frames (including
+                // committed shared Rive CBs for Rive-adopted textures) before
+                // performing a CPU-immediate `replaceRegion` write.
+                self.waitForInFlightReads();
                 let bytes = NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>())
                     .ok_or(TextureUploadError::NullData)?;
                 unsafe {
@@ -135,23 +137,25 @@ impl TextureMetal {
             UncommittedTextureHazard::ActiveRenderPass => Err(TextureUploadError::Validation(
                 "upload: cannot upload to an in-use texture while a Metal render pass is active on the same command buffer".into(),
             )),
-            UncommittedTextureHazard::ActiveCommandBuffer(command_buffer) => {
-                self.uploadViaBlitEncoder(
-                    &command_buffer,
-                    texture,
-                    bytes,
-                    required,
-                    region,
-                    data.mipLevel as usize,
-                    data.layer as usize,
-                    row_bytes,
-                    if self.base.r#type() == TextureType::texture3D {
-                        mtlBytesPerImage
-                    } else {
-                        0
-                    },
-                )
-            }
+            UncommittedTextureHazard::ActiveCommandBuffer {
+                command_buffer,
+                external_rive_cb,
+            } => self.uploadViaBlitEncoder(
+                &command_buffer,
+                texture,
+                bytes,
+                required,
+                region,
+                data.mipLevel as usize,
+                data.layer as usize,
+                row_bytes,
+                if self.base.r#type() == TextureType::texture3D {
+                    mtlBytesPerImage
+                } else {
+                    0
+                },
+                external_rive_cb,
+            ),
         }
     }
 
@@ -167,7 +171,13 @@ impl TextureMetal {
         destination_slice: usize,
         source_bytes_per_row: usize,
         source_bytes_per_image: usize,
+        external_rive_cb: bool,
     ) -> Result<(), TextureUploadError> {
+        if !command_buffer.retainedReferences() {
+            return Err(TextureUploadError::Validation(
+                "upload: cannot encode staging blit onto an unretained Metal command buffer".into(),
+            ));
+        }
         if required == 0
             || region.size.width == 0
             || region.size.height == 0
@@ -246,6 +256,9 @@ impl TextureMetal {
         }
         encoder.endEncoding();
         self.markBound();
+        if external_rive_cb {
+            self.markBlitUploadedOnExternalRiveCb();
+        }
         Ok(())
     }
 }
