@@ -12,8 +12,9 @@
 //! - Graceful fallback to built-in PBR on invalid custom material artifacts
 //! - Clean `Ok(None)` return on headless/recording factories (`factory.ore().is_none()`)
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use crate::compact_hash_map::{CompactU64HashMap, CompactU64HashSet, SliceSlotInterner};
 
@@ -33,9 +34,9 @@ use nux_ore_metal::types::{
 use crate::authored_ore_shader::{ExactGpuCanvasShaderOccurrence, profile_for_target};
 use crate::model3d_runner::{
     MAX_SHARED_MODEL3D_GPU_CACHE_BYTES, MODEL3D_MSAA_SAMPLES, Model3dAddressMode,
-    Model3dFilterMode, Model3dImageData, Model3dMeshPrimitiveData, Model3dSamplerSpec,
-    Model3dTextureData, RetainedDepthTarget, RetainedMsaaColorTarget, SharedModel3dAssetCache,
-    UploadedModelAsset, build_color_depth_pass_desc, decode_builtin_verified_artifact,
+    Model3dAssetEvictionObserver, Model3dFilterMode, Model3dImageData, Model3dMeshPrimitiveData,
+    Model3dSamplerSpec, Model3dTextureData, RetainedDepthTarget, RetainedMsaaColorTarget,
+    SharedModel3dAssetCache, UploadedModelAsset, build_color_depth_pass_desc, decode_builtin_verified_artifact,
     ensure_default_pbr_fallbacks, ensure_depth_target, ensure_depth_target_msaa,
     ensure_msaa_color_target, estimate_model_asset_gpu_bytes, make_model3d_sampler,
     ore_confirmed_max_samples, ore_supports_memoryless_render_targets, pbr_vertex_attributes,
@@ -623,6 +624,24 @@ fn insert_cached_bg<K>(
     entries.insert(0, (key, bg));
 }
 
+#[derive(Default)]
+struct SurfaceModelBindGroupCache {
+    cached_bg0: Vec<Vec<(CachedBg0Key, AnyResourceHandle)>>,
+    cached_shadow_bgs: Vec<Vec<(CachedShadowBgKey, AnyResourceHandle)>>,
+}
+
+#[derive(Default)]
+struct SurfaceModelBindGroupCacheCell(RefCell<SurfaceModelBindGroupCache>);
+
+impl Model3dAssetEvictionObserver for SurfaceModelBindGroupCacheCell {
+    fn on_shared_model_assets_evicted(&self) {
+        if let Ok(mut cache) = self.0.try_borrow_mut() {
+            cache.cached_bg0.clear();
+            cache.cached_shadow_bgs.clear();
+        }
+    }
+}
+
 /// Per-`<scene3d>` instance retained GPU targets and per-draw buffer pools.
 #[derive(Default)]
 pub struct Scene3dSurfaceState {
@@ -641,9 +660,9 @@ pub struct Scene3dSurfaceState {
     bg_cache_ore: Option<WeakOreContextHandle>,
     bg_cache_generation: u64,
     bg_cache_assets_generation: u64,
-    cached_bg0: Vec<Vec<(CachedBg0Key, AnyResourceHandle)>>,
+    bg_cache_assets_ptr: usize,
+    model_bg_cache: Rc<SurfaceModelBindGroupCacheCell>,
     cached_bg1: Vec<Vec<CachedBg1Entry>>,
-    cached_shadow_bgs: Vec<Vec<(CachedShadowBgKey, AnyResourceHandle)>>,
     last_sample_count: Option<u32>,
     last_confirmed_max_samples: Option<u32>,
     last_memoryless_targets: Option<bool>,
@@ -651,9 +670,11 @@ pub struct Scene3dSurfaceState {
 
 impl Scene3dSurfaceState {
     fn clear_bind_group_caches(&mut self) {
-        self.cached_bg0.clear();
+        let mut model_bgs = self.model_bg_cache.0.borrow_mut();
+        model_bgs.cached_bg0.clear();
+        model_bgs.cached_shadow_bgs.clear();
+        drop(model_bgs);
         self.cached_bg1.clear();
-        self.cached_shadow_bgs.clear();
     }
     pub fn current_canvas(&self) -> Option<&RenderCanvasHandle> {
         self.color.as_ref().map(|t| &t.canvas)
@@ -711,6 +732,7 @@ impl Scene3dSurfaceState {
         self.cached_instance_vbs.clear();
         self.clear_bind_group_caches();
         self.bg_cache_ore = None;
+        self.bg_cache_assets_ptr = 0;
         self.last_sample_count = None;
         self.last_confirmed_max_samples = None;
         self.last_memoryless_targets = None;
@@ -1249,8 +1271,9 @@ impl Scene3dGpuCache {
             state.shadow_color = None;
             state.shadow_depth = None;
             state.shadow_ubos.clear();
-            state.cached_shadow_bgs.clear();
-            state.cached_bg0.clear();
+            let mut model_bgs = state.model_bg_cache.0.borrow_mut();
+            model_bgs.cached_shadow_bgs.clear();
+            model_bgs.cached_bg0.clear();
         }
 
         let (confirmed_max_samples, memoryless_targets) = {
@@ -1491,7 +1514,12 @@ impl Scene3dGpuCache {
                     &mut excess,
                 );
                 if state.draw_ubos.len() < prev_draw_len {
-                    state.cached_bg0.truncate(state.draw_ubos.len());
+                    state
+                        .model_bg_cache
+                        .0
+                        .borrow_mut()
+                        .cached_bg0
+                        .truncate(state.draw_ubos.len());
                 }
                 let prev_shadow_len = state.shadow_ubos.len();
                 trim_ubo_pool_tail(
@@ -1501,7 +1529,12 @@ impl Scene3dGpuCache {
                     &mut excess,
                 );
                 if state.shadow_ubos.len() < prev_shadow_len {
-                    state.cached_shadow_bgs.truncate(state.shadow_ubos.len());
+                    state
+                        .model_bg_cache
+                        .0
+                        .borrow_mut()
+                        .cached_shadow_bgs
+                        .truncate(state.shadow_ubos.len());
                 }
                 // Next drop unreferenced retained procedural meshes.
                 let unreferenced_ids: Vec<u64> = state
@@ -1839,7 +1872,7 @@ impl Scene3dGpuCache {
                         &mut state.shadow_depth,
                     )?;
                     if !had_shadow_color && state.shadow_color.is_some() {
-                        state.cached_bg0.clear();
+                        state.model_bg_cache.0.borrow_mut().cached_bg0.clear();
                     }
                 }
                 Ok(())
@@ -2041,17 +2074,23 @@ impl Scene3dGpuCache {
         {
             let cache_gen = self.bind_group_cache_generation;
             let assets_gen = self.uploaded_assets.eviction_generation();
+            let assets_ptr = Rc::as_ptr(&self.uploaded_assets.0) as usize;
             if !state
                 .bg_cache_ore
                 .as_ref()
                 .is_some_and(|w| weak_ore_matches(w, &ore))
                 || state.bg_cache_generation != cache_gen
                 || state.bg_cache_assets_generation != assets_gen
+                || state.bg_cache_assets_ptr != assets_ptr
             {
                 state.clear_bind_group_caches();
                 state.bg_cache_ore = Some(Rc::downgrade(&ore));
                 state.bg_cache_generation = cache_gen;
                 state.bg_cache_assets_generation = assets_gen;
+                state.bg_cache_assets_ptr = assets_ptr;
+                let observer: Weak<dyn Model3dAssetEvictionObserver> =
+                    Rc::downgrade(&state.model_bg_cache) as Weak<dyn Model3dAssetEvictionObserver>;
+                self.uploaded_assets.register_eviction_observer(observer);
             }
         }
 
@@ -2082,8 +2121,9 @@ impl Scene3dGpuCache {
                     "nux.scene3d.shadow_ubo",
                     "scene3d shadow UBO",
                 )?;
-                if state.cached_shadow_bgs.len() < shadow_casters.len() {
-                    state
+                let mut model_bgs = state.model_bg_cache.0.borrow_mut();
+                if model_bgs.cached_shadow_bgs.len() < shadow_casters.len() {
+                    model_bgs
                         .cached_shadow_bgs
                         .resize_with(shadow_casters.len(), Vec::new);
                 }
@@ -2115,7 +2155,7 @@ impl Scene3dGpuCache {
                         base_sampler: ore_resource_key(base_samp),
                     };
                     let bg = if let Some(cached) =
-                        lookup_cached_bg(&mut state.cached_shadow_bgs[si], &shadow_bg_key)
+                        lookup_cached_bg(&mut model_bgs.cached_shadow_bgs[si], &shadow_bg_key)
                     {
                         cached
                     } else {
@@ -2143,7 +2183,7 @@ impl Scene3dGpuCache {
                             "scene3d shadow bind group",
                         )?;
                         insert_cached_bg(
-                            &mut state.cached_shadow_bgs[si],
+                            &mut model_bgs.cached_shadow_bgs[si],
                             shadow_bg_key,
                             bg.clone(),
                         );
@@ -2253,8 +2293,11 @@ impl Scene3dGpuCache {
                     .material_ubos
                     .resize_with(ordered_indices.len(), || None);
             }
-            if state.cached_bg0.len() < ordered_indices.len() {
-                state.cached_bg0.resize_with(ordered_indices.len(), Vec::new);
+            let mut model_bgs = state.model_bg_cache.0.borrow_mut();
+            if model_bgs.cached_bg0.len() < ordered_indices.len() {
+                model_bgs
+                    .cached_bg0
+                    .resize_with(ordered_indices.len(), Vec::new);
             }
             if state.cached_bg1.len() < ordered_indices.len() {
                 state.cached_bg1.resize_with(ordered_indices.len(), Vec::new);
@@ -2342,7 +2385,7 @@ impl Scene3dGpuCache {
                     ],
                 };
                 let bg0 = if let Some(cached) =
-                    lookup_cached_bg(&mut state.cached_bg0[slot_idx], &bg0_key)
+                    lookup_cached_bg(&mut model_bgs.cached_bg0[slot_idx], &bg0_key)
                 {
                     cached
                 } else {
@@ -2367,7 +2410,7 @@ impl Scene3dGpuCache {
                             shadow_nearest_sampler,
                         ],
                     )?;
-                    insert_cached_bg(&mut state.cached_bg0[slot_idx], bg0_key, bg0.clone());
+                    insert_cached_bg(&mut model_bgs.cached_bg0[slot_idx], bg0_key, bg0.clone());
                     bg0
                 };
 
@@ -2453,10 +2496,13 @@ impl Scene3dGpuCache {
                                 Vec::with_capacity(mat.user_textures.len());
                             let mut retained_images: Vec<Rc<dyn RenderImage>> =
                                 Vec::with_capacity(mat.user_textures.len());
+                            let mut all_wrapped = true;
                             for tex in mat.user_textures {
-                                retained_images.push(tex.image.retain_image());
                                 if let Some(view) = wrap_image_for_sampling(&mut *ctx, tex.image) {
+                                    retained_images.push(tex.image.retain_image());
                                     wrapped_views.push((tex.binding, view));
+                                } else {
+                                    all_wrapped = false;
                                 }
                             }
                             let bg = build_group1_bind_group(
@@ -2469,19 +2515,23 @@ impl Scene3dGpuCache {
                                 "nux.scene3d.bg1",
                                 "scene3d Group 1 bind group",
                             )?;
-                            let entries = &mut state.cached_bg1[slot_idx];
-                            if entries.len() >= MAX_CACHED_BG_PER_SLOT {
-                                entries.pop();
+                            // Only cache when every requested user texture wrapped cleanly so a
+                            // transient wrap failure or not-yet-backed image recovers on the next frame.
+                            if all_wrapped {
+                                let entries = &mut state.cached_bg1[slot_idx];
+                                if entries.len() >= MAX_CACHED_BG_PER_SLOT {
+                                    entries.pop();
+                                }
+                                entries.insert(
+                                    0,
+                                    CachedBg1Entry {
+                                        key: bg1_key,
+                                        _retained_images: retained_images,
+                                        _wrapped_views: wrapped_views,
+                                        bind_group: bg.clone(),
+                                    },
+                                );
                             }
-                            entries.insert(
-                                0,
-                                CachedBg1Entry {
-                                    key: bg1_key,
-                                    _retained_images: retained_images,
-                                    _wrapped_views: wrapped_views,
-                                    bind_group: bg.clone(),
-                                },
-                            );
                             bg
                         };
                         Some(bg1)
@@ -6720,6 +6770,526 @@ mod tests {
             state.instance_vbs.len() < 8 && retained_inst_bytes <= 14 * 1024 * 1024,
             "idle instance_vbs tail slots must be reclaimed under 64 MiB pressure (len={}, bytes={retained_inst_bytes})",
             state.instance_vbs.len()
+        );
+    }
+
+    #[test]
+    fn shared_asset_eviction_releases_idle_surface_bind_groups_and_transient_wrap_failure_recovers()
+    {
+        use crate::{
+            ColorInt, FillRule, ImageDecodeError, NullFactory, RawPath, RenderBuffer,
+            RenderBufferFlags, RenderBufferType, RenderCanvas, RenderCanvasError,
+            RenderCanvasFrame, RenderCanvasFrameMode, RenderImage, RenderImageSizeState,
+            RenderPaint, RenderPath, RenderShader,
+        };
+        use nux_ore_metal::context::{Context, ContextApi, FrameDescriptor, ShaderTarget};
+        use nux_ore_metal::gpu_resource::ResourceHandle;
+        use nux_ore_metal::ore_cmd::ore_deferred_resource::{
+            DeferredBindGroup, DeferredBindGroupLayout, DeferredBuffer, DeferredSampler,
+            DeferredTexture, DeferredTextureView,
+        };
+        use nux_ore_metal::render_pass::RenderPassApi;
+        use nux_ore_metal::types::{
+            BindGroupDesc, BindGroupLayoutDesc, BindGroupLayoutEntry, BufferDesc, Features,
+            PipelineDesc, RenderPassDesc, SamplerDesc, ShaderModuleDesc, StageVisibility,
+            TextureDesc, TextureViewDesc,
+        };
+        use std::any::Any;
+        use std::ffi::c_void;
+
+        #[derive(Clone)]
+        struct StubImg {
+            size_state: RenderImageSizeState,
+            identity: Rc<()>,
+            width: u32,
+            height: u32,
+            tex_ptr: usize,
+        }
+        impl StubImg {
+            fn new(tex_ptr: usize) -> Self {
+                Self {
+                    size_state: RenderImageSizeState::default(),
+                    identity: Rc::new(()),
+                    width: 16,
+                    height: 16,
+                    tex_ptr,
+                }
+            }
+        }
+        impl RenderImage for StubImg {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.size_state
+            }
+            fn image_identity(&self) -> usize {
+                Rc::as_ptr(&self.identity) as usize
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(self.clone())
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn width(&self) -> u32 {
+                self.size_state.visible_width(self.width)
+            }
+            fn height(&self) -> u32 {
+                self.size_state.visible_height(self.height)
+            }
+            fn ore_texture_info(&self) -> Option<nux_ore_metal::context::CanvasTextureInfo> {
+                Some(nux_ore_metal::context::CanvasTextureInfo {
+                    canvas: std::ptr::null_mut(),
+                    texture: self.tex_ptr as *mut c_void,
+                    width: self.width,
+                    height: self.height,
+                    owner: None,
+                })
+            }
+        }
+        struct StubCvs {
+            width: u32,
+            height: u32,
+            image: Rc<dyn RenderImage>,
+        }
+        impl RenderCanvas for StubCvs {
+            fn width(&self) -> u32 {
+                self.width
+            }
+            fn height(&self) -> u32 {
+                self.height
+            }
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn render_image(&self) -> Rc<dyn RenderImage> {
+                Rc::clone(&self.image)
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _: ColorInt,
+                _: RenderCanvasFrameMode,
+            ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                Err(RenderCanvasError::unsupported())
+            }
+        }
+        struct FlakyWrapOre {
+            base: Context,
+            next_id: u32,
+            fail_wrap_rive_texture: bool,
+            wrap_attempts: usize,
+            bg1_allocs: usize,
+        }
+        impl FlakyWrapOre {
+            fn alloc(&mut self) -> (u32, u32) {
+                let id = self.next_id;
+                self.next_id += 1;
+                (id, id)
+            }
+        }
+        impl ContextApi for FlakyWrapOre {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn featuresKnown(&self) -> bool {
+                true
+            }
+            fn features(&self) -> Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, m: &str) {
+                self.base.setLastError(m);
+            }
+            fn makeBuffer(&mut self, desc: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new_buffer(
+                        None,
+                        DeferredBuffer::new(h, g, None, None, desc.size, desc.usage),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeTexture(&mut self, desc: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new_texture(None, DeferredTexture::new(h, g, None, None, desc))
+                        .erase(),
+                )
+            }
+            fn makeTextureViewImpl(
+                &mut self,
+                desc: &TextureViewDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(h, g, None, None, desc.texture.cloned(), desc),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(ResourceHandle::new(None, DeferredSampler::new(h, g, None, None)).erase())
+            }
+            fn makeShaderModule(
+                &mut self,
+                desc: &ShaderModuleDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let mut m = nux_ore_metal::new_shader_module_backend_base();
+                m.applyBindingMapFromDesc(desc);
+                Some(ResourceHandle::new(None, m).erase())
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                desc: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new(None, DeferredBindGroupLayout::new(h, g, None, None, desc))
+                        .erase(),
+                )
+            }
+            fn makePipeline(
+                &mut self,
+                desc: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                let base = nux_ore_metal::new_pipeline_backend_base_without_manager(desc)?;
+                Some(ResourceHandle::new(None, base).erase())
+            }
+            fn makeBindGroup(&mut self, desc: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                if desc.label == Some("nux.scene3d.bg1") {
+                    self.bg1_allocs += 1;
+                }
+                Some(
+                    ResourceHandle::new(None, DeferredBindGroup::new(h, g, None, None, desc))
+                        .erase(),
+                )
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                None
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(
+                            h,
+                            g,
+                            None,
+                            None,
+                            None,
+                            &TextureViewDesc::default(),
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                self.wrap_attempts += 1;
+                if self.fail_wrap_rive_texture {
+                    return None;
+                }
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(
+                            h,
+                            g,
+                            None,
+                            None,
+                            None,
+                            &TextureViewDesc::default(),
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                ShaderTarget::wgsl
+            }
+        }
+        struct FlakyFactory {
+            inner: NullFactory,
+            ore: OreContextHandle,
+        }
+        impl Factory for FlakyFactory {
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                Some(Rc::clone(&self.ore))
+            }
+            fn make_render_canvas(
+                &mut self,
+                width: u32,
+                height: u32,
+            ) -> Result<Box<dyn RenderCanvas>, RenderCanvasError> {
+                Ok(Box::new(StubCvs {
+                    width,
+                    height,
+                    image: Rc::new(StubImg::new(1)),
+                }))
+            }
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[ColorInt],
+                s: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, c, s)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[ColorInt],
+                s: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, c, s)
+            }
+            fn make_render_path(&mut self, p: RawPath, f: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(p, f)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                bytes: &[u8],
+            ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(bytes)
+            }
+        }
+
+        let spy = Rc::new(RefCell::new(FlakyWrapOre {
+            base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+            next_id: 1,
+            fail_wrap_rive_texture: true,
+            wrap_attempts: 0,
+            bg1_allocs: 0,
+        }));
+        let ore: OreContextHandle = spy.clone();
+        let mut factory = FlakyFactory {
+            inner: NullFactory::new(),
+            ore: Rc::clone(&ore),
+        };
+        let shared = SharedModel3dAssetCache::new();
+        let mut cache = Scene3dGpuCache::new_with_shared_assets(shared.clone());
+        let mut model_cache = crate::Model3dGpuCache::new_with_shared_assets(shared);
+        let mut idle_surface = Scene3dSurfaceState::default();
+
+        // Install custom material 55 with Group 1 texture binding 1.
+        let mut compiled = compile_scene3d_pbr_pipelines(
+            &ore,
+            nux_model3d::RAW_SCENE3D_PBR_RSTB,
+            GpuCanvasShaderProfile::WebGpu,
+            TextureFormat::rgba8unorm,
+            1,
+        )
+        .expect("compile custom test material");
+        let entries = [
+            BindGroupLayoutEntry {
+                binding: 1,
+                kind: BindingKind::sampledTexture,
+                visibility: StageVisibility {
+                    mask: StageVisibility::kFragment,
+                },
+                ..BindGroupLayoutEntry::default()
+            },
+            BindGroupLayoutEntry {
+                binding: 9,
+                kind: BindingKind::sampler,
+                visibility: StageVisibility {
+                    mask: StageVisibility::kFragment,
+                },
+                ..BindGroupLayoutEntry::default()
+            },
+        ];
+        compiled.non_instanced.group1_layout = spy.borrow_mut().makeBindGroupLayout(
+            &BindGroupLayoutDesc {
+                groupIndex: 1,
+                entries: Some(&entries),
+                entryCount: entries.len() as u32,
+                label: Some("test.group1.tex"),
+            },
+        );
+        cache.custom_materials.insert((55, 1), compiled);
+
+        let verts = [0u8; 3 * SCENE3D_VERTEX_STRIDE as usize];
+        let indices = [0u8; 12];
+        let rgba = [255u8; 4];
+        let prims = [Model3dMeshPrimitiveData {
+            vertex_bytes: &verts,
+            index_bytes: &indices,
+            index_count: 3,
+        }];
+        let imgs = [Model3dImageData {
+            width: 1,
+            height: 1,
+            rgba_pixels: &rgba,
+        }];
+        let texs = [Model3dTextureData {
+            image_index: 0,
+            sampler: Model3dSamplerSpec::default(),
+        }];
+        let assets = [Scene3dAssetUpload {
+            asset_id: 700,
+            primitives: &prims,
+            images: &imgs,
+            textures: &texs,
+        }];
+        let ubo = [0u8; SCENE3D_UBO_BYTE_SIZE];
+        let shadow_ubo = [0u8; SCENE3D_SHADOW_UBO_BYTE_SIZE];
+        let iface = ShaderInterface {
+            hook_kind: crate::nxif::ShaderHookKind::Material3d,
+            geometry: crate::nxif::ShaderGeometryKind::Quad,
+            reads: crate::nxif::ShaderReadFlags::default(),
+            material_flags: crate::nxif::Material3dFlags::default(),
+            ubo_size: 0,
+            fields: Vec::new(),
+            textures: Vec::new(),
+            passes: Vec::new(),
+        };
+        let user_img = StubImg::new(0x5005);
+        let tex_bindings = [ShaderHookTextureBinding {
+            binding: 1,
+            image: &user_img,
+        }];
+        let draws = [Scene3dPassDraw {
+            geometry: Scene3dGeometryRef::ModelPrimitive {
+                asset_id: 700,
+                primitive_index: 0,
+                dynamic_vertex_bytes: None,
+            },
+            ubo_bytes: &ubo,
+            shadow_ubo_bytes: &shadow_ubo,
+            blend_mode: Scene3dBlendMode::Opaque,
+            double_sided: false,
+            mirrored: false,
+            cast_shadow: true,
+            sort_depth: 1.0,
+            instance_bytes: None,
+            instance_cache_key: None,
+            instance_count: 1,
+            custom_material: Some(Scene3dMaterialShader {
+                asset_id: 55,
+                artifact_bytes: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                provenance: None,
+                interface: &iface,
+                inputs_ubo: &[],
+                user_textures: &tex_bindings,
+                allow_user_texture_cache: true,
+            }),
+            texture_asset_id: Some(700),
+            base_color_texture: Some(0),
+            metallic_roughness_texture: None,
+            emissive_texture: None,
+            normal_texture: None,
+            occlusion_texture: None,
+            use_contact_shadow_texture: false,
+        }];
+        let params = Scene3dPassParams {
+            pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+            shadow_shader_rstb: nux_model3d::RAW_SCENE3D_SHADOW_RSTB,
+            assets: &assets,
+            draws: &draws,
+            width: 32,
+            height: 32,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            directional_shadow: true,
+            contact_shadow_image: None,
+            sample_count: 1,
+        };
+
+        // Frame 0: wrap_image_for_sampling fails transiently -> fallback bg1 is NOT cached!
+        cache
+            .execute_pass(&mut factory, &mut idle_surface, &params)
+            .expect("frame 0 with transient wrap failure");
+        assert_eq!(spy.borrow().wrap_attempts, 1);
+        assert_eq!(spy.borrow().bg1_allocs, 1);
+        assert!(
+            idle_surface.cached_bg1.iter().all(Vec::is_empty),
+            "fallback bind group after texture wrap failure must not be cached"
+        );
+        assert!(
+            !idle_surface.model_bg_cache.0.borrow().cached_bg0.is_empty()
+                && !idle_surface
+                    .model_bg_cache
+                    .0
+                    .borrow()
+                    .cached_shadow_bgs
+                    .is_empty(),
+            "Group 0 and shadow bind groups should be populated after frame 0"
+        );
+
+        // Frame 1: transient wrap failure clears -> retries wrapping and caches the valid bg1!
+        spy.borrow_mut().fail_wrap_rive_texture = false;
+        cache
+            .execute_pass(&mut factory, &mut idle_surface, &params)
+            .expect("frame 1 recovers wrapped user texture");
+        assert_eq!(spy.borrow().wrap_attempts, 2);
+        assert_eq!(spy.borrow().bg1_allocs, 2);
+        assert_eq!(idle_surface.cached_bg1[0].len(), 1);
+
+        // Frame 2: steady warm hit -> 0 wraps, 0 bg1 allocs!
+        cache
+            .execute_pass(&mut factory, &mut idle_surface, &params)
+            .expect("frame 2 hits cached bg1");
+        assert_eq!(spy.borrow().wrap_attempts, 2);
+        assert_eq!(spy.borrow().bg1_allocs, 2);
+
+        // Evicting shared model asset 700 (even via a sibling `Model3dGpuCache` while
+        // `idle_surface` NEVER executes another pass!) MUST synchronously clear
+        // `idle_surface`'s cached Group 0 and shadow bind groups so model textures are
+        // never pinned past eviction!
+        model_cache.invalidate_asset(700);
+        assert!(
+            idle_surface.model_bg_cache.0.borrow().cached_bg0.is_empty(),
+            "idle surface Group 0 bind groups must clear synchronously on shared model eviction"
+        );
+        assert!(
+            idle_surface
+                .model_bg_cache
+                .0
+                .borrow()
+                .cached_shadow_bgs
+                .is_empty(),
+            "idle surface shadow bind groups must clear synchronously on shared model eviction"
         );
     }
 }
