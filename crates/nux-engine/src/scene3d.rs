@@ -4002,6 +4002,7 @@ pub struct Scene3dEntry {
     vm_state: Option<luau_bindings::Scene3dVmState>,
     pub surface: Scene3dSurfaceState,
     cached_prewarm_masks: CachedPrewarmBindingMasks,
+    batch_polarity_cache: CompactU64HashMap<u64, CachedBatchPolarity>,
     pub draw_count: u64,
     pub last_error: Option<ScriptError>,
 }
@@ -4019,6 +4020,7 @@ impl Scene3dEntry {
 
     fn release_surface_targets(&mut self) {
         self.surface.release_targets();
+        self.batch_polarity_cache.clear();
         let mut w = self.world.borrow_mut();
         for m in &mut w.meshes {
             m.gpu_uploaded = false;
@@ -6042,6 +6044,7 @@ impl Scene3dTable {
             vm_state: None,
             surface: Scene3dSurfaceState::default(),
             cached_prewarm_masks: CachedPrewarmBindingMasks::default(),
+            batch_polarity_cache: CompactU64HashMap::new(),
             draw_count: 0,
             last_error: None,
         };
@@ -7175,6 +7178,7 @@ impl Scene3dTable {
                 for b in &w.batches {
                     if b.gpu_batch_id != 0 {
                         e.surface.invalidate_instance_batch(b.gpu_batch_id);
+                        e.batch_polarity_cache.remove(&b.gpu_batch_id);
                     }
                 }
             }
@@ -8375,6 +8379,7 @@ impl Scene3dTable {
             }
             for bid in evicted_batches {
                 e_mut.surface.invalidate_instance_batch(bid);
+                e_mut.batch_polarity_cache.remove(&bid);
             }
         }
         let e = self
@@ -9508,30 +9513,73 @@ impl Scene3dTable {
         }
 
         // 2. Instanced Batches (`InstanceBatch3D`)
-        // Build ONE bounded, sorted, deduplicated table of `(depth, source_id)` across all
-        // transparent entities, batches, and sibling model primitives (capped at 32,768 samples
-        // = 256 KiB max) so overlapping transparent draws — including sibling primitives within
-        // the same instanced glTF model — interleave in strict back-to-front order without
-        // unbounded allocation or per-batch cloning/re-sorting.
+        // Separate non-commutative `AlphaBlend` (`alpha_mode == 2`) from
+        // commutative `Additive` (`alpha_mode == 3`):
+        // - `AlphaBlend` batches sort back-to-front and split against ALL other
+        //   transparent draws (both `AlphaBlend` and `Additive`, via `all_alpha_depths`).
+        // - `Additive` batches are order-independent with respect to other `Additive`
+        //   draws (and their own instances), so they ONLY split across `AlphaBlend`
+        //   barriers (`alpha_blend_barriers`) and winding polarity — never shattering
+        //   commutative additive batches against each other!
+        // - Static opaque batches (and additive batches when no `AlphaBlend` draw
+        //   exists) reuse revision-cached polarity + average world center in O(1)
+        //   without rescanning `b.data` every frame.
         const MAX_ALPHA_SPLIT_DEPTHS: usize = 32_768;
+        struct BatchMeta {
+            lmin: [f32; 3],
+            lmax: [f32; 3],
+            batch_center: [f32; 3],
+            mat_slot: Option<usize>,
+            /// Base source ID assigned to this batch's first transparent draw.
+            alpha_source_base: u32,
+            /// Total transparent (`AlphaBlend` + `Additive`) draw sources owned by this batch.
+            alpha_draw_count: u32,
+            /// Non-commutative `AlphaBlend` (`alpha_mode == 2`) draw sources in this batch.
+            alpha_blend_draw_count: u32,
+            /// Commutative `Additive` (`alpha_mode == 3`) draw sources in this batch.
+            additive_draw_count: u32,
+        }
+        enum BatchCacheKind {
+            StaticSummary {
+                gpu_batch_id: u64,
+                active_count: usize,
+                all_pos: bool,
+                all_neg: bool,
+                all_depth: f32,
+                pos_depth: f32,
+                neg_depth: f32,
+                pos_unsorted: Option<Option<usize>>,
+                neg_unsorted: Option<Option<usize>>,
+            },
+            Full(BatchStreamCache),
+        }
         struct BatchPrep {
             lmin: [f32; 3],
             lmax: [f32; 3],
             mat_slot: Option<usize>,
-            cache: BatchStreamCache,
-            /// Base source ID assigned to this batch's first alpha-blended draw.
+            cache: BatchCacheKind,
             alpha_source_base: u32,
-            /// Number of alpha-blended draw sources owned by this batch.
             alpha_draw_count: u32,
+            alpha_blend_draw_count: u32,
         }
-        let mut batch_prep: Vec<Option<BatchPrep>> = Vec::with_capacity(w.batches.len());
-        let entity_alpha_count = owned_draws.iter().filter(|d| d.blend_mode.is_transparent()).count();
+
+        let mut batch_metas: Vec<Option<BatchMeta>> = Vec::with_capacity(w.batches.len());
+        let entity_alpha_count = owned_draws
+            .iter()
+            .filter(|d| d.blend_mode.is_transparent())
+            .count();
+        let entity_alpha_blend_count = owned_draws
+            .iter()
+            .filter(|d| d.blend_mode == Scene3dBlendMode::AlphaBlend)
+            .count();
         let mut next_alpha_source_id: u32 = 1;
         let mut total_alpha_sources = entity_alpha_count;
+        let mut any_alpha_blend_batch = false;
+        let mut any_additive_batch = false;
         let mut draw_budget_probe = MAX_SCENE3D_DRAWS_PER_FRAME.saturating_sub(owned_draws.len());
         for b in &w.batches {
             if !b.alive || !b.visible || b.active_count == 0 || draw_budget_probe == 0 {
-                batch_prep.push(None);
+                batch_metas.push(None);
                 continue;
             }
             // Resolve instanced material fallback ONCE so transparency prepass,
@@ -9547,52 +9595,248 @@ impl Scene3dTable {
                 (lmin[1] + lmax[1]) * 0.5,
                 (lmin[2] + lmax[2]) * 0.5,
             ];
-            let cache = BatchStreamCache::new(&b.data, b.active_count, batch_center, &view);
             let alpha_source_base = next_alpha_source_id;
             let mut alpha_draw_count: u32 = 0;
+            let mut alpha_blend_draw_count: u32 = 0;
+            let mut additive_draw_count: u32 = 0;
             match b.source {
                 EntityGeometrySource::Mesh(mh) if w.mesh_alive(mh) => {
                     draw_budget_probe = draw_budget_probe.saturating_sub(1);
-                    if resolve_material_flags(&w, mat_slot, 0, false, 0.5).0 >= 2 {
+                    let mode = resolve_material_flags(&w, mat_slot, 0, false, 0.5).0;
+                    if mode == Material3dFlags::ALPHA_BLEND {
                         alpha_draw_count = 1;
+                        alpha_blend_draw_count = 1;
+                    } else if mode == Material3dFlags::ALPHA_ADD {
+                        alpha_draw_count = 1;
+                        additive_draw_count = 1;
                     }
                 }
                 EntityGeometrySource::Model { asset_id, .. } => {
                     if let Some(asset) = reg.models_by_id.get(&asset_id) {
                         for draw in asset.baked.draws.iter().take(draw_budget_probe) {
                             draw_budget_probe = draw_budget_probe.saturating_sub(1);
-                            if resolve_material_flags(
+                            let mode = resolve_material_flags(
                                 &w,
                                 mat_slot,
                                 draw.alpha_mode,
                                 draw.double_sided,
                                 draw.alpha_cutoff,
                             )
-                            .0 >= 2
-                            {
+                            .0;
+                            if mode == Material3dFlags::ALPHA_BLEND {
                                 alpha_draw_count = alpha_draw_count.saturating_add(1);
+                                alpha_blend_draw_count = alpha_blend_draw_count.saturating_add(1);
+                            } else if mode == Material3dFlags::ALPHA_ADD {
+                                alpha_draw_count = alpha_draw_count.saturating_add(1);
+                                additive_draw_count = additive_draw_count.saturating_add(1);
                             }
                         }
                     }
                 }
                 _ => {}
             }
+            if alpha_blend_draw_count > 0 {
+                any_alpha_blend_batch = true;
+            }
+            if additive_draw_count > 0 {
+                any_additive_batch = true;
+            }
             next_alpha_source_id = next_alpha_source_id.saturating_add(alpha_draw_count);
             total_alpha_sources = total_alpha_sources.saturating_add(alpha_draw_count as usize);
-            batch_prep.push(Some(BatchPrep {
+            batch_metas.push(Some(BatchMeta {
                 lmin,
                 lmax,
+                batch_center,
                 mat_slot,
-                cache,
                 alpha_source_base,
                 alpha_draw_count,
+                alpha_blend_draw_count,
+                additive_draw_count,
             }));
         }
 
-        // Only allocate and populate `all_alpha_depths` when >= 2 transparent sources exist
-        // (an entity + a batch, >= 2 batches, or >= 2 transparent primitives in one model batch).
+        let any_alpha_blend_draw = entity_alpha_blend_count > 0 || any_alpha_blend_batch;
+        let mut batch_prep: Vec<Option<BatchPrep>> = Vec::with_capacity(w.batches.len());
+        let polarity_cache = &mut self.entries[id.as_usize()].batch_polarity_cache;
+        let stride_usize = SCENE3D_INSTANCE_STRIDE as usize;
+        for (bi, b) in w.batches.iter().enumerate() {
+            let Some(meta) = batch_metas[bi].take() else {
+                batch_prep.push(None);
+                continue;
+            };
+            let needs_full_depths = meta.alpha_blend_draw_count > 0
+                || (meta.additive_draw_count > 0 && any_alpha_blend_draw);
+            let cache = if needs_full_depths {
+                BatchCacheKind::Full(BatchStreamCache::new(
+                    &b.data,
+                    b.active_count,
+                    meta.batch_center,
+                    &view,
+                ))
+            } else {
+                let cap = b.active_count.min(b.data.len() / stride_usize);
+                let center_bits = [
+                    meta.batch_center[0].to_bits(),
+                    meta.batch_center[1].to_bits(),
+                    meta.batch_center[2].to_bits(),
+                ];
+                let cached_matches = polarity_cache.get(&b.gpu_batch_id).is_some_and(|c| {
+                    c.revision == b.revision
+                        && c.active_count == cap
+                        && c.local_center_bits == center_bits
+                });
+                if !cached_matches {
+                    let computed = CachedBatchPolarity::compute(
+                        &b.data,
+                        b.active_count,
+                        meta.batch_center,
+                        b.revision,
+                    );
+                    polarity_cache.insert(b.gpu_batch_id, computed);
+                }
+                match polarity_cache.get(&b.gpu_batch_id) {
+                    Some(pol) if !pol.has_non_finite => {
+                        let clean_depth = |c: [f32; 3]| {
+                            let d = view_depth(&view, c);
+                            if d.is_finite() { d } else { 0.0 }
+                        };
+                        BatchCacheKind::StaticSummary {
+                            gpu_batch_id: b.gpu_batch_id,
+                            active_count: pol.active_count,
+                            all_pos: pol.all_pos,
+                            all_neg: pol.all_neg,
+                            all_depth: clean_depth(pol.all_center),
+                            pos_depth: clean_depth(pol.pos_center),
+                            neg_depth: clean_depth(pol.neg_center),
+                            pos_unsorted: None,
+                            neg_unsorted: None,
+                        }
+                    }
+                    _ => BatchCacheKind::Full(BatchStreamCache::new(
+                        &b.data,
+                        b.active_count,
+                        meta.batch_center,
+                        &view,
+                    )),
+                }
+            };
+            batch_prep.push(Some(BatchPrep {
+                lmin: meta.lmin,
+                lmax: meta.lmax,
+                mat_slot: meta.mat_slot,
+                cache,
+                alpha_source_base: meta.alpha_source_base,
+                alpha_draw_count: meta.alpha_draw_count,
+                alpha_blend_draw_count: meta.alpha_blend_draw_count,
+            }));
+        }
+
+        // Build `alpha_blend_barriers` (ONLY `AlphaBlend` / `alpha_mode == 2` depths)
+        // when at least one `Additive` batch AND at least one `AlphaBlend` draw coexist.
+        // Additive batches split ONLY across these barriers — never against each other!
+        let mut alpha_blend_barriers: Vec<f32> = Vec::new();
+        if any_additive_batch && any_alpha_blend_draw {
+            alpha_blend_barriers.reserve(entity_alpha_blend_count.min(MAX_ALPHA_SPLIT_DEPTHS));
+            for d in &owned_draws {
+                if d.blend_mode == Scene3dBlendMode::AlphaBlend {
+                    if alpha_blend_barriers.len() >= MAX_ALPHA_SPLIT_DEPTHS {
+                        break;
+                    }
+                    alpha_blend_barriers.push(if d.sort_depth.is_finite() {
+                        d.sort_depth
+                    } else {
+                        0.0
+                    });
+                }
+            }
+            'collect_blend_barriers: for (bi, b) in w.batches.iter().enumerate() {
+                if alpha_blend_barriers.len() >= MAX_ALPHA_SPLIT_DEPTHS {
+                    break;
+                }
+                let Some(prep) = batch_prep[bi].as_ref() else {
+                    continue;
+                };
+                if prep.alpha_blend_draw_count == 0 {
+                    continue;
+                }
+                let mat_slot = prep.mat_slot;
+                match b.source {
+                    EntityGeometrySource::Mesh(mh) if w.mesh_alive(mh) => {
+                        if let BatchCacheKind::Full(ref full) = prep.cache {
+                            let take_n =
+                                MAX_ALPHA_SPLIT_DEPTHS.saturating_sub(alpha_blend_barriers.len());
+                            alpha_blend_barriers
+                                .extend(full.all_entries.iter().take(take_n).map(|&(_, d, _)| d));
+                        }
+                    }
+                    EntityGeometrySource::Model {
+                        asset_id,
+                        normalize,
+                    } => {
+                        if let Some(asset) = reg.models_by_id.get(&asset_id) {
+                            let norm_mat = if normalize {
+                                asset.baked.normalization_matrix()
+                            } else {
+                                model_math::IDENTITY
+                            };
+                            let cap = b.active_count.min(b.data.len() / stride_usize);
+                            let mut seen_blend = 0u32;
+                            for draw in &asset.baked.draws {
+                                if seen_blend >= prep.alpha_blend_draw_count {
+                                    break;
+                                }
+                                if resolve_material_flags(
+                                    &w,
+                                    mat_slot,
+                                    draw.alpha_mode,
+                                    draw.double_sided,
+                                    draw.alpha_cutoff,
+                                )
+                                .0 == Material3dFlags::ALPHA_BLEND
+                                {
+                                    let draw_model = model_math::multiply(&norm_mat, &draw.world);
+                                    let prim_local = asset
+                                        .baked
+                                        .meshes
+                                        .get(draw.mesh_index)
+                                        .map_or([0.0; 3], |m| m.local_center);
+                                    let prim_center =
+                                        model_math::transform_point(&draw_model, prim_local);
+                                    for idx in 0..cap {
+                                        if alpha_blend_barriers.len() >= MAX_ALPHA_SPLIT_DEPTHS {
+                                            break 'collect_blend_barriers;
+                                        }
+                                        let inst_m = extract_instance_matrix(&b.data, idx);
+                                        let wp = model_math::transform_point(&inst_m, prim_center);
+                                        let d = view_depth(&view, wp);
+                                        alpha_blend_barriers
+                                            .push(if d.is_finite() { d } else { 0.0 });
+                                    }
+                                    seen_blend = seen_blend.saturating_add(1);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            crate::compact_sort::sort_by(&mut alpha_blend_barriers, |a, b| a.total_cmp(b));
+            let mut write = 0usize;
+            for read in 0..alpha_blend_barriers.len() {
+                let d = alpha_blend_barriers[read];
+                if write == 0 || alpha_blend_barriers[write - 1].to_bits() != d.to_bits() {
+                    alpha_blend_barriers[write] = d;
+                    write += 1;
+                }
+            }
+            alpha_blend_barriers.truncate(write);
+        }
+
+        // Only allocate and populate `all_alpha_depths` when at least one non-commutative
+        // `AlphaBlend` batch exists AND >= 2 transparent sources exist (so `AlphaBlend`
+        // batches interleave accurately around both `AlphaBlend` and `Additive` draws).
         let mut all_alpha_depths: Vec<(f32, u32)> = Vec::new();
-        if total_alpha_sources > 1 {
+        if any_alpha_blend_batch && total_alpha_sources > 1 {
             all_alpha_depths.reserve(entity_alpha_count.min(MAX_ALPHA_SPLIT_DEPTHS));
             for d in &owned_draws {
                 if d.blend_mode.is_transparent() {
@@ -9623,14 +9867,16 @@ impl Scene3dTable {
                 let mut src_id = prep.alpha_source_base;
                 match b.source {
                     EntityGeometrySource::Mesh(mh) if w.mesh_alive(mh) => {
-                        let take_n = MAX_ALPHA_SPLIT_DEPTHS.saturating_sub(all_alpha_depths.len());
-                        all_alpha_depths.extend(
-                            prep.cache
-                                .all_entries
-                                .iter()
-                                .take(take_n)
-                                .map(|&(_, d, _)| (d, src_id)),
-                        );
+                        if let BatchCacheKind::Full(ref full) = prep.cache {
+                            let take_n =
+                                MAX_ALPHA_SPLIT_DEPTHS.saturating_sub(all_alpha_depths.len());
+                            all_alpha_depths.extend(
+                                full.all_entries
+                                    .iter()
+                                    .take(take_n)
+                                    .map(|&(_, d, _)| (d, src_id)),
+                            );
+                        }
                     }
                     EntityGeometrySource::Model {
                         asset_id,
@@ -9642,8 +9888,7 @@ impl Scene3dTable {
                             } else {
                                 model_math::IDENTITY
                             };
-                            let stride = SCENE3D_INSTANCE_STRIDE as usize;
-                            let cap = b.active_count.min(b.data.len() / stride);
+                            let cap = b.active_count.min(b.data.len() / stride_usize);
                             let mut seen_alpha = 0u32;
                             for draw in &asset.baked.draws {
                                 if seen_alpha >= prep.alpha_draw_count {
@@ -9705,6 +9950,7 @@ impl Scene3dTable {
             all_alpha_depths.truncate(write);
         }
 
+        let polarity_cache_ref = &self.entries[id.as_usize()].batch_polarity_cache;
         for (bi, b) in w.batches.iter().enumerate() {
             if owned_draws.len() >= MAX_SCENE3D_DRAWS_PER_FRAME {
                 break;
@@ -9729,16 +9975,65 @@ impl Scene3dTable {
                     );
                     let remaining_draws =
                         MAX_SCENE3D_DRAWS_PER_FRAME.saturating_sub(owned_draws.len());
-                    let subdraws = batch_cache.subdraws_tagged(
-                        &b.data,
-                        bi,
-                        alpha_mode >= 2,
-                        &all_alpha_depths,
-                        alpha_source_base,
-                        remaining_draws,
-                        &mut custom_instance_streams,
-                        &mut remaining_extra_bytes,
-                    );
+                    let subdraws = match batch_cache {
+                        BatchCacheKind::Full(full) => {
+                            if alpha_mode == Material3dFlags::ALPHA_BLEND {
+                                full.subdraws_tagged(
+                                    &b.data,
+                                    bi,
+                                    true,
+                                    &all_alpha_depths,
+                                    alpha_source_base,
+                                    remaining_draws,
+                                    &mut custom_instance_streams,
+                                    &mut remaining_extra_bytes,
+                                )
+                            } else if alpha_mode == Material3dFlags::ALPHA_ADD {
+                                full.subdraws_additive(
+                                    &b.data,
+                                    bi,
+                                    &alpha_blend_barriers,
+                                    remaining_draws,
+                                    &mut custom_instance_streams,
+                                    &mut remaining_extra_bytes,
+                                )
+                            } else {
+                                full.subdraws_unsorted_by_polarity(
+                                    &b.data,
+                                    bi,
+                                    remaining_draws,
+                                    &mut custom_instance_streams,
+                                    &mut remaining_extra_bytes,
+                                )
+                            }
+                        }
+                        BatchCacheKind::StaticSummary {
+                            gpu_batch_id,
+                            active_count,
+                            all_pos,
+                            all_neg,
+                            all_depth,
+                            pos_depth,
+                            neg_depth,
+                            pos_unsorted,
+                            neg_unsorted,
+                        } => subdraws_from_static_summary(
+                            &b.data,
+                            bi,
+                            *active_count,
+                            *all_pos,
+                            *all_neg,
+                            *all_depth,
+                            *pos_depth,
+                            *neg_depth,
+                            polarity_cache_ref.get(gpu_batch_id),
+                            pos_unsorted,
+                            neg_unsorted,
+                            remaining_draws,
+                            &mut custom_instance_streams,
+                            &mut remaining_extra_bytes,
+                        ),
+                    };
                     let batch_dir_cast_shadow =
                         b.cast_shadow && !material_has_vertex_hook(&w, mat_slot);
                     for sub in subdraws {
@@ -9807,7 +10102,7 @@ impl Scene3dTable {
                         );
                         let remaining_draws =
                             MAX_SCENE3D_DRAWS_PER_FRAME.saturating_sub(owned_draws.len());
-                        let subdraws = if alpha_mode >= 2 {
+                        let subdraws = if alpha_mode == Material3dFlags::ALPHA_BLEND {
                             let my_src_id = next_prim_src_id;
                             next_prim_src_id = next_prim_src_id.saturating_add(1);
                             // Compute primitive-specific transformed center so distinct
@@ -9831,16 +10126,104 @@ impl Scene3dTable {
                                 &mut custom_instance_streams,
                                 &mut remaining_extra_bytes,
                             )
+                        } else if alpha_mode == Material3dFlags::ALPHA_ADD {
+                            next_prim_src_id = next_prim_src_id.saturating_add(1);
+                            if !alpha_blend_barriers.is_empty() {
+                                let prim_local = asset
+                                    .baked
+                                    .meshes
+                                    .get(draw.mesh_index)
+                                    .map_or([0.0; 3], |m| m.local_center);
+                                let prim_center =
+                                    model_math::transform_point(&draw_model, prim_local);
+                                let mut prim_cache = BatchStreamCache::new(
+                                    &b.data,
+                                    b.active_count,
+                                    prim_center,
+                                    &view,
+                                );
+                                prim_cache.subdraws_additive(
+                                    &b.data,
+                                    bi,
+                                    &alpha_blend_barriers,
+                                    remaining_draws,
+                                    &mut custom_instance_streams,
+                                    &mut remaining_extra_bytes,
+                                )
+                            } else {
+                                match batch_cache {
+                                    BatchCacheKind::Full(full) => full
+                                        .subdraws_unsorted_by_polarity(
+                                            &b.data,
+                                            bi,
+                                            remaining_draws,
+                                            &mut custom_instance_streams,
+                                            &mut remaining_extra_bytes,
+                                        ),
+                                    BatchCacheKind::StaticSummary {
+                                        gpu_batch_id,
+                                        active_count,
+                                        all_pos,
+                                        all_neg,
+                                        all_depth,
+                                        pos_depth,
+                                        neg_depth,
+                                        pos_unsorted,
+                                        neg_unsorted,
+                                    } => subdraws_from_static_summary(
+                                        &b.data,
+                                        bi,
+                                        *active_count,
+                                        *all_pos,
+                                        *all_neg,
+                                        *all_depth,
+                                        *pos_depth,
+                                        *neg_depth,
+                                        polarity_cache_ref.get(gpu_batch_id),
+                                        pos_unsorted,
+                                        neg_unsorted,
+                                        remaining_draws,
+                                        &mut custom_instance_streams,
+                                        &mut remaining_extra_bytes,
+                                    ),
+                                }
+                            }
                         } else {
-                            batch_cache.subdraws(
-                                &b.data,
-                                bi,
-                                false,
-                                &[],
-                                remaining_draws,
-                                &mut custom_instance_streams,
-                                &mut remaining_extra_bytes,
-                            )
+                            match batch_cache {
+                                BatchCacheKind::Full(full) => full.subdraws_unsorted_by_polarity(
+                                    &b.data,
+                                    bi,
+                                    remaining_draws,
+                                    &mut custom_instance_streams,
+                                    &mut remaining_extra_bytes,
+                                ),
+                                BatchCacheKind::StaticSummary {
+                                    gpu_batch_id,
+                                    active_count,
+                                    all_pos,
+                                    all_neg,
+                                    all_depth,
+                                    pos_depth,
+                                    neg_depth,
+                                    pos_unsorted,
+                                    neg_unsorted,
+                                } => subdraws_from_static_summary(
+                                    &b.data,
+                                    bi,
+                                    *active_count,
+                                    *all_pos,
+                                    *all_neg,
+                                    *all_depth,
+                                    *pos_depth,
+                                    *neg_depth,
+                                    polarity_cache_ref.get(gpu_batch_id),
+                                    pos_unsorted,
+                                    neg_unsorted,
+                                    remaining_draws,
+                                    &mut custom_instance_streams,
+                                    &mut remaining_extra_bytes,
+                                ),
+                            }
                         };
                         let batch_dir_cast_shadow =
                             b.cast_shadow && !material_has_vertex_hook(&w, mat_slot);
@@ -10307,6 +10690,7 @@ impl Scene3dTable {
                         interface: &shader.interface,
                         inputs_ubo: &mat.ubo_bytes,
                         user_textures: &draw_tex_lists[di],
+                        allow_user_texture_cache: mat.video_bindings.is_empty(),
                     })
                 });
                 Scene3dPassDraw {
@@ -10467,6 +10851,18 @@ fn has_foreign_depth_between(tagged: &[(f32, u32)], my_src: u32, cur_d: f32, pre
     false
 }
 
+/// Returns `true` iff any sorted ascending barrier depth `s` lies in `(min_d, max_d]`.
+#[inline]
+fn has_barrier_between(barriers: &[f32], min_d: f32, max_d: f32) -> bool {
+    if barriers.is_empty()
+        || !matches!(max_d.partial_cmp(&min_d), Some(std::cmp::Ordering::Greater))
+    {
+        return false;
+    }
+    let pos = barriers.partition_point(|&s| s <= min_d);
+    barriers.get(pos).is_some_and(|&s| s <= max_d)
+}
+
 #[inline]
 fn material_has_vertex_hook(w: &Scene3dWorld, mat_slot: Option<usize>) -> bool {
     mat_slot.is_some_and(|mslot| {
@@ -10578,11 +10974,247 @@ struct BatchSubDraw {
     instance_count: u32,
 }
 
+/// Revision-cached polarity and average world-center summary for a batch whose
+/// per-instance view depths are not needed (opaque/masked batches, or additive
+/// batches when no `AlphaBlend` draw exists in the frame).
+struct CachedBatchPolarity {
+    revision: u64,
+    active_count: usize,
+    local_center_bits: [u32; 3],
+    has_non_finite: bool,
+    all_pos: bool,
+    all_neg: bool,
+    all_center: [f32; 3],
+    pos_center: [f32; 3],
+    neg_center: [f32; 3],
+    /// Populated ONLY when `!all_pos && !all_neg` (mixed positive & negative determinant).
+    pos_indices: Vec<usize>,
+    neg_indices: Vec<usize>,
+}
+
+impl CachedBatchPolarity {
+    fn compute(data: &[u8], active_count: usize, local_center: [f32; 3], revision: u64) -> Self {
+        let stride = SCENE3D_INSTANCE_STRIDE as usize;
+        let cap = active_count.min(data.len() / stride);
+        let mut has_non_finite = !local_center.iter().all(|v| v.is_finite());
+        let mut pos_count = 0usize;
+        let mut neg_count = 0usize;
+        let mut all_sum = [0.0f64; 3];
+        let mut pos_sum = [0.0f64; 3];
+        let mut neg_sum = [0.0f64; 3];
+        let mut pos_indices: Vec<usize> = Vec::new();
+        let mut neg_indices: Vec<usize> = Vec::new();
+        for idx in 0..cap {
+            let inst_m = extract_instance_matrix(data, idx);
+            let wp = model_math::transform_point(&inst_m, local_center);
+            if !wp.iter().all(|v| v.is_finite()) {
+                has_non_finite = true;
+            }
+            let is_neg = model_math::determinant3(&inst_m) < 0.0;
+            all_sum[0] += f64::from(wp[0]);
+            all_sum[1] += f64::from(wp[1]);
+            all_sum[2] += f64::from(wp[2]);
+            if is_neg {
+                if neg_count == 0 && pos_count > 0 {
+                    pos_indices.reserve(cap);
+                    pos_indices.extend(0..idx);
+                }
+                neg_count += 1;
+                neg_sum[0] += f64::from(wp[0]);
+                neg_sum[1] += f64::from(wp[1]);
+                neg_sum[2] += f64::from(wp[2]);
+                if pos_count > 0 {
+                    neg_indices.push(idx);
+                }
+            } else {
+                if pos_count == 0 && neg_count > 0 {
+                    neg_indices.reserve(cap);
+                    neg_indices.extend(0..idx);
+                }
+                pos_count += 1;
+                pos_sum[0] += f64::from(wp[0]);
+                pos_sum[1] += f64::from(wp[1]);
+                pos_sum[2] += f64::from(wp[2]);
+                if neg_count > 0 {
+                    pos_indices.push(idx);
+                }
+            }
+        }
+        let all_pos = neg_count == 0;
+        let all_neg = pos_count == 0;
+        let avg = |s: [f64; 3], n: usize| -> [f32; 3] {
+            if n == 0 {
+                [0.0; 3]
+            } else {
+                let inv = 1.0 / (n as f64);
+                [
+                    (s[0] * inv) as f32,
+                    (s[1] * inv) as f32,
+                    (s[2] * inv) as f32,
+                ]
+            }
+        };
+        Self {
+            revision,
+            active_count: cap,
+            local_center_bits: [
+                local_center[0].to_bits(),
+                local_center[1].to_bits(),
+                local_center[2].to_bits(),
+            ],
+            has_non_finite,
+            all_pos,
+            all_neg,
+            all_center: avg(all_sum, cap),
+            pos_center: avg(pos_sum, pos_count),
+            neg_center: avg(neg_sum, neg_count),
+            pos_indices,
+            neg_indices,
+        }
+    }
+}
+
+fn build_index_stream(
+    data: &[u8],
+    indices: &[usize],
+    out_streams: &mut Vec<Vec<u8>>,
+    remaining_bytes: &mut u64,
+) -> Option<usize> {
+    if indices.is_empty() {
+        return None;
+    }
+    let stride = SCENE3D_INSTANCE_STRIDE as usize;
+    let needed = (indices.len() as u64) * (stride as u64);
+    if needed > *remaining_bytes {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(indices.len() * stride);
+    for &idx in indices {
+        let start = idx * stride;
+        bytes.extend_from_slice(&data[start..start + stride]);
+    }
+    *remaining_bytes = remaining_bytes.saturating_sub(bytes.len() as u64);
+    let slot = out_streams.len();
+    out_streams.push(bytes);
+    Some(slot)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn subdraws_from_static_summary(
+    data: &[u8],
+    batch_slot: usize,
+    active_count: usize,
+    all_pos: bool,
+    all_neg: bool,
+    all_depth: f32,
+    pos_depth: f32,
+    neg_depth: f32,
+    polarity: Option<&CachedBatchPolarity>,
+    pos_unsorted: &mut Option<Option<usize>>,
+    neg_unsorted: &mut Option<Option<usize>>,
+    max_subdraws: usize,
+    out_streams: &mut Vec<Vec<u8>>,
+    remaining_bytes: &mut u64,
+) -> Vec<BatchSubDraw> {
+    if active_count == 0 || max_subdraws == 0 {
+        return Vec::new();
+    }
+    if all_pos || all_neg {
+        return vec![BatchSubDraw {
+            mirrored_flip: all_neg,
+            sort_depth: all_depth,
+            batch_slot: Some(batch_slot),
+            custom_instance_slot: None,
+            instance_count: active_count as u32,
+        }];
+    }
+    let Some(pol) = polarity else {
+        return vec![BatchSubDraw {
+            mirrored_flip: false,
+            sort_depth: all_depth,
+            batch_slot: Some(batch_slot),
+            custom_instance_slot: None,
+            instance_count: active_count as u32,
+        }];
+    };
+    if max_subdraws < 2 {
+        return vec![BatchSubDraw {
+            mirrored_flip: false,
+            sort_depth: all_depth,
+            batch_slot: Some(batch_slot),
+            custom_instance_slot: None,
+            instance_count: active_count as u32,
+        }];
+    }
+    let stride = u64::from(SCENE3D_INSTANCE_STRIDE);
+    let pair_needed = (if pos_unsorted.is_none() {
+        (pol.pos_indices.len() as u64) * stride
+    } else {
+        0
+    })
+    .saturating_add(if neg_unsorted.is_none() {
+        (pol.neg_indices.len() as u64) * stride
+    } else {
+        0
+    });
+    if pair_needed > *remaining_bytes {
+        return vec![BatchSubDraw {
+            mirrored_flip: false,
+            sort_depth: all_depth,
+            batch_slot: Some(batch_slot),
+            custom_instance_slot: None,
+            instance_count: active_count as u32,
+        }];
+    }
+    let ps = if let Some(cached) = *pos_unsorted {
+        cached
+    } else {
+        let s = build_index_stream(data, &pol.pos_indices, out_streams, remaining_bytes);
+        *pos_unsorted = Some(s);
+        s
+    };
+    let ns = if let Some(cached) = *neg_unsorted {
+        cached
+    } else {
+        let s = build_index_stream(data, &pol.neg_indices, out_streams, remaining_bytes);
+        *neg_unsorted = Some(s);
+        s
+    };
+    if let (Some(ps), Some(ns)) = (ps, ns) {
+        vec![
+            BatchSubDraw {
+                mirrored_flip: false,
+                sort_depth: pos_depth,
+                batch_slot: None,
+                custom_instance_slot: Some(ps),
+                instance_count: pol.pos_indices.len() as u32,
+            },
+            BatchSubDraw {
+                mirrored_flip: true,
+                sort_depth: neg_depth,
+                batch_slot: None,
+                custom_instance_slot: Some(ns),
+                instance_count: pol.neg_indices.len() as u32,
+            },
+        ]
+    } else {
+        vec![BatchSubDraw {
+            mirrored_flip: false,
+            sort_depth: all_depth,
+            batch_slot: Some(batch_slot),
+            custom_instance_slot: None,
+            instance_count: active_count as u32,
+        }]
+    }
+}
+
 /// Per-batch cached polarity classification and budgeted split/sorted instance
 /// streams, shared across all primitives of a batched GLB model so a multi-primitive
 /// transparent or reflected model allocates at most one stream per polarity/run.
 struct BatchStreamCache {
     active_count: usize,
+    min_depth: f32,
+    max_depth: f32,
     all_depth: f32,
     pos_depth: f32,
     neg_depth: f32,
@@ -10604,42 +11236,48 @@ impl BatchStreamCache {
         let mut all_entries = Vec::with_capacity(cap);
         let mut pos_depths = Vec::with_capacity(cap);
         let mut neg_depths = Vec::new();
-        let mut all_sum = 0.0f32;
-        let mut pos_sum = 0.0f32;
-        let mut neg_sum = 0.0f32;
+        let mut all_sum = 0.0f64;
+        let mut pos_sum = 0.0f64;
+        let mut neg_sum = 0.0f64;
+        let mut min_depth = f32::INFINITY;
+        let mut max_depth = f32::NEG_INFINITY;
         for idx in 0..cap {
             let inst_m = extract_instance_matrix(data, idx);
             let wp = model_math::transform_point(&inst_m, local_center);
             let d = view_depth(view, wp);
             let d_clean = if d.is_finite() { d } else { 0.0 };
             let is_neg = model_math::determinant3(&inst_m) < 0.0;
-            all_sum += d_clean;
+            min_depth = min_depth.min(d_clean);
+            max_depth = max_depth.max(d_clean);
+            all_sum += f64::from(d_clean);
             all_entries.push((idx, d_clean, is_neg));
             if is_neg {
-                neg_sum += d_clean;
+                neg_sum += f64::from(d_clean);
                 neg_depths.push((idx, d_clean));
             } else {
-                pos_sum += d_clean;
+                pos_sum += f64::from(d_clean);
                 pos_depths.push((idx, d_clean));
             }
         }
         let all_depth = if !all_entries.is_empty() {
-            all_sum / (all_entries.len() as f32)
+            ((all_sum / (all_entries.len() as f64)) as f32).clamp(min_depth, max_depth)
         } else {
             0.0
         };
         let pos_depth = if !pos_depths.is_empty() {
-            pos_sum / (pos_depths.len() as f32)
+            (pos_sum / (pos_depths.len() as f64)) as f32
         } else {
             0.0
         };
         let neg_depth = if !neg_depths.is_empty() {
-            neg_sum / (neg_depths.len() as f32)
+            (neg_sum / (neg_depths.len() as f64)) as f32
         } else {
             0.0
         };
         Self {
             active_count: cap,
+            min_depth,
+            max_depth,
             all_depth,
             pos_depth,
             neg_depth,
@@ -10685,6 +11323,7 @@ impl BatchStreamCache {
         Some(slot)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn subdraws(
         &mut self,
@@ -10707,6 +11346,150 @@ impl BatchStreamCache {
                 let pos = split_depths.partition_point(|&s| s <= cur_d);
                 split_depths.get(pos).is_some_and(|&s| s <= prev_d)
             },
+            max_subdraws,
+            out_streams,
+            remaining_bytes,
+        )
+    }
+
+    /// Emits sub-draws for a commutative `Additive` (`alpha_mode == 3`) batch.
+    ///
+    /// Additive blending (`srcAlpha * src + dst`, `dstAlpha` unchanged) is
+    /// order-independent with respect to other additive draws, so instances
+    /// never need back-to-front sorting or splitting against other additive
+    /// batches. They only split across non-commutative `AlphaBlend`
+    /// (`alpha_mode == 2`) depth barriers (`alpha_blend_barriers`, sorted
+    /// ascending) and across winding polarity (`det < 0` vs `det >= 0`).
+    #[allow(clippy::too_many_arguments)]
+    fn subdraws_additive(
+        &mut self,
+        data: &[u8],
+        batch_slot: usize,
+        alpha_blend_barriers: &[f32],
+        max_subdraws: usize,
+        out_streams: &mut Vec<Vec<u8>>,
+        remaining_bytes: &mut u64,
+    ) -> Vec<BatchSubDraw> {
+        if self.active_count == 0 || max_subdraws == 0 {
+            return Vec::new();
+        }
+        let all_pos = self.neg_depths.is_empty();
+        let all_neg = self.pos_depths.is_empty();
+
+        // Fast path: no AlphaBlend barrier lies between the nearest and
+        // farthest instance (`min_d < s <= max_d`). Every instance sits on the
+        // same side of every AlphaBlend draw, so emit 1 GPU-cached draw (or 2
+        // polarity-split draws for mixed winding) with zero sorting!
+        if !has_barrier_between(alpha_blend_barriers, self.min_depth, self.max_depth) {
+            return self.subdraws_unsorted_by_polarity(
+                data,
+                batch_slot,
+                max_subdraws,
+                out_streams,
+                remaining_bytes,
+            );
+        }
+
+        // At least one AlphaBlend barrier intersects `(min_depth, max_depth]`.
+        // Group instances by `(barrier_bucket, is_neg)` so all commutative
+        // additive instances within the same inter-barrier depth gap and
+        // winding polarity coalesce into ONE instanced draw.
+        let stride = u64::from(SCENE3D_INSTANCE_STRIDE);
+        let total_bytes = (self.all_entries.len() as u64).saturating_mul(stride);
+        if total_bytes <= *remaining_bytes {
+            let mut bucketed: Vec<(usize, bool, usize, f32)> = self
+                .all_entries
+                .iter()
+                .map(|&(idx, d, is_neg)| {
+                    let bucket = alpha_blend_barriers.partition_point(|&s| s <= d);
+                    (bucket, is_neg, idx, d)
+                })
+                .collect();
+            crate::compact_sort::sort_by(&mut bucketed, |a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            let mut run_ranges: Vec<(usize, usize, bool)> = Vec::new();
+            let mut run_start = 0usize;
+            while run_start < bucketed.len() {
+                let (bkt, pol, _, _) = bucketed[run_start];
+                let mut run_end = run_start + 1;
+                while run_end < bucketed.len()
+                    && bucketed[run_end].0 == bkt
+                    && bucketed[run_end].1 == pol
+                {
+                    run_end += 1;
+                }
+                run_ranges.push((run_start, run_end, pol));
+                run_start = run_end;
+            }
+            if run_ranges.len() <= max_subdraws {
+                let stride_usize = SCENE3D_INSTANCE_STRIDE as usize;
+                let mut subdraws = Vec::with_capacity(run_ranges.len());
+                for (start, end, is_neg) in run_ranges {
+                    let slice = &bucketed[start..end];
+                    let mut bytes = Vec::with_capacity(slice.len() * stride_usize);
+                    let mut depth_sum = 0.0f64;
+                    let mut run_min = f32::INFINITY;
+                    let mut run_max = f32::NEG_INFINITY;
+                    for &(_, _, idx, d) in slice {
+                        let off = idx * stride_usize;
+                        bytes.extend_from_slice(&data[off..off + stride_usize]);
+                        depth_sum += f64::from(d);
+                        run_min = run_min.min(d);
+                        run_max = run_max.max(d);
+                    }
+                    let avg_depth =
+                        ((depth_sum / (slice.len() as f64)) as f32).clamp(run_min, run_max);
+                    *remaining_bytes = remaining_bytes.saturating_sub(bytes.len() as u64);
+                    let slot = out_streams.len();
+                    out_streams.push(bytes);
+                    subdraws.push(BatchSubDraw {
+                        mirrored_flip: is_neg,
+                        sort_depth: avg_depth,
+                        batch_slot: None,
+                        custom_instance_slot: Some(slot),
+                        instance_count: slice.len() as u32,
+                    });
+                }
+                return subdraws;
+            }
+        }
+
+        // Fallback when barrier-split runs exceed draw or byte budget.
+        if all_pos || all_neg {
+            return vec![BatchSubDraw {
+                mirrored_flip: all_neg,
+                sort_depth: self.all_depth,
+                batch_slot: Some(batch_slot),
+                custom_instance_slot: None,
+                instance_count: self.active_count as u32,
+            }];
+        }
+        self.subdraws_unsorted_by_polarity(
+            data,
+            batch_slot,
+            max_subdraws,
+            out_streams,
+            remaining_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn subdraws_unsorted_by_polarity(
+        &mut self,
+        data: &[u8],
+        batch_slot: usize,
+        max_subdraws: usize,
+        out_streams: &mut Vec<Vec<u8>>,
+        remaining_bytes: &mut u64,
+    ) -> Vec<BatchSubDraw> {
+        self.subdraws_with_split(
+            data,
+            batch_slot,
+            false,
+            |_, _| false,
             max_subdraws,
             out_streams,
             remaining_bytes,
@@ -22229,5 +23012,729 @@ end
             compiles_after_prewarm,
             "mid-animation setAlphaMode(\"blend\") must hit warm Metal PSO cache with 0 sync compiles"
         );
+    }
+
+    #[test]
+    fn commutative_additive_batches_coalesce_and_still_split_across_alpha_blend_barriers() {
+        use nux_ore_metal::context::{Context, ContextApi, FrameDescriptor, ShaderTarget};
+        use nux_ore_metal::gpu_resource::{AnyResourceHandle, ResourceHandle};
+        use nux_ore_metal::ore_cmd::ore_deferred_resource::{
+            DeferredBindGroup, DeferredBindGroupLayout, DeferredBuffer, DeferredSampler,
+            DeferredTexture, DeferredTextureView,
+        };
+        use nux_ore_metal::render_pass::RenderPassApi;
+        use nux_ore_metal::types::{
+            BindGroupDesc, BindGroupLayoutDesc, BufferDesc, Features, IndexFormat, PipelineDesc,
+            RenderPassDesc, SamplerDesc, ShaderModuleDesc, TextureDesc, TextureViewDesc,
+        };
+        use nux_render_api::{
+            ColorInt, FillRule, ImageDecodeError, NullFactory, OreContextHandle, RawPath,
+            RenderBuffer, RenderBufferFlags, RenderBufferType, RenderCanvas, RenderCanvasError,
+            RenderCanvasFrame, RenderCanvasFrameMode, RenderImage, RenderImageSizeState,
+            RenderPaint, RenderPath, RenderShader, ShaderGeometryKind, ShaderInterface,
+            ShaderReadFlags,
+        };
+        use std::any::Any;
+        use std::ffi::c_void;
+
+        // ---- Part 1: Direct BatchStreamCache::subdraws_additive contract ----
+        let push_inst = |out: &mut Vec<u8>, z: f32, scale_x: f32| {
+            let rec: [f32; 20] = [
+                scale_x, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, z, 1.0, 1.0, 1.0, 1.0,
+                0.0, 0.0, 0.0, 0.0,
+            ];
+            for f in rec {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+        };
+        {
+            let mut haze_data = Vec::new();
+            for i in 0..60 {
+                // Depths span [2.0 .. 61.0]
+                push_inst(&mut haze_data, -(2.0 + i as f32), 1.0);
+            }
+            let view = model_math::IDENTITY;
+            let mut cache = BatchStreamCache::new(&haze_data, 60, [0.0; 3], &view);
+            let mut streams = Vec::new();
+            let mut rem = 1024 * 1024u64;
+
+            // No AlphaBlend barriers -> 1 single GPU-cached instanced draw, 0 custom streams!
+            let subs_no_barrier = cache.subdraws_additive(&haze_data, 0, &[], 64, &mut streams, &mut rem);
+            assert_eq!(subs_no_barrier.len(), 1);
+            assert_eq!(subs_no_barrier[0].batch_slot, Some(0));
+            assert_eq!(subs_no_barrier[0].custom_instance_slot, None);
+            assert_eq!(subs_no_barrier[0].instance_count, 60);
+            assert!(streams.is_empty());
+
+            // AlphaBlend barrier outside `(min_depth=2, max_depth=61]` (at 1.0 and 70.0) -> still 1 cached draw!
+            let subs_outside =
+                cache.subdraws_additive(&haze_data, 0, &[1.0, 70.0], 64, &mut streams, &mut rem);
+            assert_eq!(subs_outside.len(), 1);
+            assert_eq!(subs_outside[0].batch_slot, Some(0));
+            assert_eq!(subs_outside[0].instance_count, 60);
+            assert!(streams.is_empty());
+
+            // AlphaBlend barrier at depth 30.5 -> splits into EXACTLY 2 draws:
+            // 31 back instances (`d >= 31.0`) behind 30.5, 29 front instances (`d <= 30.0`) in front!
+            let subs_split =
+                cache.subdraws_additive(&haze_data, 0, &[30.5], 64, &mut streams, &mut rem);
+            assert_eq!(subs_split.len(), 2);
+            assert_eq!(subs_split[0].instance_count, 31);
+            assert_eq!(subs_split[1].instance_count, 29);
+            assert!(
+                subs_split[0].sort_depth > 30.5 && subs_split[1].sort_depth < 30.5,
+                "split additive runs must straddle AlphaBlend barrier 30.5 cleanly: back={}, front={}",
+                subs_split[0].sort_depth,
+                subs_split[1].sort_depth
+            );
+        }
+
+        // ---- Part 2: End-to-end Scene3dTable::draw_scene3d draw-call & allocation verification ----
+        #[derive(Clone)]
+        struct StubImg {
+            size_state: RenderImageSizeState,
+            identity: Rc<()>,
+            width: u32,
+            height: u32,
+        }
+        impl RenderImage for StubImg {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.size_state
+            }
+            fn image_identity(&self) -> usize {
+                Rc::as_ptr(&self.identity) as usize
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(self.clone())
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn width(&self) -> u32 {
+                self.size_state.visible_width(self.width)
+            }
+            fn height(&self) -> u32 {
+                self.size_state.visible_height(self.height)
+            }
+        }
+        struct StubCvs {
+            width: u32,
+            height: u32,
+            image: Rc<dyn RenderImage>,
+        }
+        impl RenderCanvas for StubCvs {
+            fn width(&self) -> u32 {
+                self.width
+            }
+            fn height(&self) -> u32 {
+                self.height
+            }
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn render_image(&self) -> Rc<dyn RenderImage> {
+                Rc::clone(&self.image)
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _: ColorInt,
+                _: RenderCanvasFrameMode,
+            ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                Err(RenderCanvasError::unsupported())
+            }
+        }
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct RecordedDraw {
+            blend_enabled: bool,
+            is_additive: bool,
+            mirrored: bool,
+            instance_count: u32,
+        }
+        struct SpyPass {
+            draws: Rc<RefCell<Vec<RecordedDraw>>>,
+            pipelines: Rc<RefCell<HashMap<usize, (bool, bool, bool)>>>,
+            cur_blend_enabled: bool,
+            cur_is_additive: bool,
+            cur_mirrored: bool,
+        }
+        impl RenderPassApi for SpyPass {
+            fn asAny(&self) -> &dyn Any {
+                self
+            }
+            fn asAnyMut(&mut self) -> &mut dyn Any {
+                self
+            }
+            fn intoAny(self: Box<Self>) -> Box<dyn Any> {
+                self
+            }
+            fn activeToken(&self) -> std::rc::Weak<dyn nux_ore_metal::context::ActiveRenderPass> {
+                struct DummyActive;
+                impl nux_ore_metal::context::ActiveRenderPass for DummyActive {
+                    fn isFinished(&self) -> bool {
+                        true
+                    }
+                    fn finish(&self) {}
+                }
+                let rc: Rc<dyn nux_ore_metal::context::ActiveRenderPass> = Rc::new(DummyActive);
+                Rc::downgrade(&rc)
+            }
+            fn setPipeline(&mut self, pipeline: Option<&AnyResourceHandle>) {
+                if let Some(p) = pipeline
+                    && let Some(&(blend, add, mir)) =
+                        self.pipelines.borrow().get(&p.allocation_identity())
+                {
+                    self.cur_blend_enabled = blend;
+                    self.cur_is_additive = add;
+                    self.cur_mirrored = mir;
+                }
+            }
+            fn setBindGroup(
+                &mut self,
+                _: u32,
+                _: Option<&AnyResourceHandle>,
+                _: Option<&[u32]>,
+                _: u32,
+            ) {
+            }
+            fn setVertexBuffer(&mut self, _: u32, _: Option<&AnyResourceHandle>, _: u32) {}
+            fn setIndexBuffer(&mut self, _: Option<&AnyResourceHandle>, _: IndexFormat, _: u32) {}
+            fn setViewport(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+            fn setScissorRect(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+            fn setStencilReference(&mut self, _: u32) {}
+            fn setBlendColor(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+            fn draw(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+            fn drawIndexed(&mut self, _: u32, instance_count: u32, _: u32, _: i32, _: u32) {
+                self.draws.borrow_mut().push(RecordedDraw {
+                    blend_enabled: self.cur_blend_enabled,
+                    is_additive: self.cur_is_additive,
+                    mirrored: self.cur_mirrored,
+                    instance_count,
+                });
+            }
+            fn finish(&mut self) {}
+            fn validate(&self) {}
+        }
+        struct SpyOre {
+            base: Context,
+            next_id: u32,
+            buffer_allocs: Vec<String>,
+            bind_group_allocs: Vec<String>,
+            pipelines: Rc<RefCell<HashMap<usize, (bool, bool, bool)>>>,
+            draws: Rc<RefCell<Vec<RecordedDraw>>>,
+        }
+        impl SpyOre {
+            fn new() -> Self {
+                Self {
+                    base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+                    next_id: 1,
+                    buffer_allocs: Vec::new(),
+                    bind_group_allocs: Vec::new(),
+                    pipelines: Rc::new(RefCell::new(HashMap::new())),
+                    draws: Rc::new(RefCell::new(Vec::new())),
+                }
+            }
+            fn alloc(&mut self) -> (u32, u32) {
+                // Keep deferred clientHandle == 0 so `InlineDeferredRenderPass`
+                // replays handles inline into `SpyOre::beginRenderPass`.
+                let _ = self.next_id;
+                (0, 0)
+            }
+            fn reset(&mut self) {
+                self.buffer_allocs.clear();
+                self.bind_group_allocs.clear();
+                self.draws.borrow_mut().clear();
+            }
+        }
+        impl ContextApi for SpyOre {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn featuresKnown(&self) -> bool {
+                true
+            }
+            fn features(&self) -> Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, m: &str) {
+                self.base.setLastError(m);
+            }
+            fn makeBuffer(&mut self, desc: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                self.buffer_allocs
+                    .push(desc.label.unwrap_or_default().to_owned());
+                Some(
+                    ResourceHandle::new_buffer(
+                        None,
+                        DeferredBuffer::new(h, g, None, None, desc.size, desc.usage),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeTexture(&mut self, desc: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new_texture(None, DeferredTexture::new(h, g, None, None, desc))
+                        .erase(),
+                )
+            }
+            fn makeTextureViewImpl(
+                &mut self,
+                desc: &TextureViewDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(h, g, None, None, desc.texture.cloned(), desc),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(ResourceHandle::new(None, DeferredSampler::new(h, g, None, None)).erase())
+            }
+            fn makeShaderModule(
+                &mut self,
+                desc: &ShaderModuleDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let mut m = nux_ore_metal::new_shader_module_backend_base();
+                m.applyBindingMapFromDesc(desc);
+                Some(ResourceHandle::new(None, m).erase())
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                desc: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new(None, DeferredBindGroupLayout::new(h, g, None, None, desc))
+                        .erase(),
+                )
+            }
+            fn makePipeline(
+                &mut self,
+                desc: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                let base = nux_ore_metal::new_pipeline_backend_base_without_manager(desc)?;
+                let handle = ResourceHandle::new(None, base).erase();
+                let blend = desc.colorTargets[0].blendEnabled;
+                let is_add = blend
+                    && desc.colorTargets[0].blend.dstColor
+                        == nux_ore_metal::types::BlendFactor::one;
+                let mir = desc.winding == nux_ore_metal::types::FaceWinding::clockwise;
+                self.pipelines
+                    .borrow_mut()
+                    .insert(handle.allocation_identity(), (blend, is_add, mir));
+                Some(handle)
+            }
+            fn makeBindGroup(&mut self, desc: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                self.bind_group_allocs
+                    .push(desc.label.unwrap_or_default().to_owned());
+                Some(
+                    ResourceHandle::new(None, DeferredBindGroup::new(h, g, None, None, desc))
+                        .erase(),
+                )
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                Some(Box::new(SpyPass {
+                    draws: Rc::clone(&self.draws),
+                    pipelines: Rc::clone(&self.pipelines),
+                    cur_blend_enabled: false,
+                    cur_is_additive: false,
+                    cur_mirrored: false,
+                }))
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            #[allow(unsafe_code)]
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(
+                            h,
+                            g,
+                            None,
+                            None,
+                            None,
+                            &TextureViewDesc::default(),
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                ShaderTarget::wgsl
+            }
+        }
+        struct SpyFactory {
+            inner: NullFactory,
+            ore: OreContextHandle,
+        }
+        impl Factory for SpyFactory {
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                Some(Rc::clone(&self.ore))
+            }
+            fn make_render_canvas(
+                &mut self,
+                width: u32,
+                height: u32,
+            ) -> Result<Box<dyn RenderCanvas>, RenderCanvasError> {
+                Ok(Box::new(StubCvs {
+                    width,
+                    height,
+                    image: Rc::new(StubImg {
+                        size_state: RenderImageSizeState::default(),
+                        identity: Rc::new(()),
+                        width,
+                        height,
+                    }),
+                }))
+            }
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[ColorInt],
+                s: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, c, s)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[ColorInt],
+                s: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, c, s)
+            }
+            fn make_render_path(&mut self, p: RawPath, f: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(p, f)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                bytes: &[u8],
+            ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(bytes)
+            }
+        }
+
+        let spy = Rc::new(RefCell::new(SpyOre::new()));
+        let mut factory = SpyFactory {
+            inner: NullFactory::new(),
+            ore: spy.clone(),
+        };
+        let mut tbl = Scene3dTable::new();
+        let make_mat_asset = |asset_id: u32, name: &str, alpha_mode: u8| {
+            crate::shader::RegisteredShaderAsset {
+                asset_id,
+                name: name.to_owned(),
+                artifact_bytes: std::sync::Arc::from(nux_model3d::RAW_SCENE3D_PBR_RSTB),
+                provenance: None,
+                interface: ShaderInterface {
+                    hook_kind: ShaderHookKind::Material3d,
+                    geometry: ShaderGeometryKind::Quad,
+                    reads: ShaderReadFlags::default(),
+                    ubo_size: 0,
+                    fields: Vec::new(),
+                    textures: Vec::new(),
+                    passes: Vec::new(),
+                    material_flags: Material3dFlags {
+                        alpha_mode,
+                        ..Material3dFlags::default()
+                    },
+                },
+            }
+        };
+        tbl.sync_shader_asset(make_mat_asset(10, "haze.wgsl", Material3dFlags::ALPHA_ADD));
+        tbl.sync_shader_asset(make_mat_asset(11, "mist.wgsl", Material3dFlags::ALPHA_ADD));
+        tbl.sync_shader_asset(make_mat_asset(12, "moon.wgsl", Material3dFlags::ALPHA_BLEND));
+
+        let sid = tbl.alloc_scene3d(NodeIdx(1), None);
+        tbl.entries[sid.as_usize()].initialized = true;
+        let models = Model3dTable::new();
+        let shaders = crate::shader::ShaderTable::new();
+        let videos = crate::video::VideoTable::new();
+
+        let (mesh_h, mat_haze, mat_mist, mat_blend) = {
+            let mut w = tbl.entry(sid).unwrap().world.borrow_mut();
+            w.camera.position = [0.0, 0.0, 0.0];
+            w.camera.rotation = quat::IDENTITY;
+            let (box_mesh, box_bounds) = nux_model3d::primitive::build_box(1.0, 1.0, 1.0);
+            let mesh_h = w
+                .alloc_procedural_mesh(box_mesh, box_bounds, false)
+                .expect("box mesh");
+            let mut add_mat = |shader_id: u32, alpha_mode: u8| {
+                let slot = w.materials.len() as u32;
+                w.materials.push(MaterialInstanceEntry {
+                    generation: 1,
+                    alive: true,
+                    shader_asset_id: shader_id,
+                    shader_ref: ScriptAssetRef::Id(shader_id),
+                    uniform_values: SharedStringMap::new(),
+                    ubo_bytes: Vec::new(),
+                    alpha_mode_override: None,
+                    double_sided_override: None,
+                    image_bindings: SharedU64Map::new(),
+                    video_bindings: SharedU64Map::new(),
+                    shader_flags: Material3dFlags {
+                        alpha_mode,
+                        ..Material3dFlags::default()
+                    },
+                    uses_time: false,
+                    supports_instancing: true,
+                });
+                Material3dHandle {
+                    slot,
+                    generation: 1,
+                }
+            };
+            let mh = add_mat(10, Material3dFlags::ALPHA_ADD);
+            let mm = add_mat(11, Material3dFlags::ALPHA_ADD);
+            let mb = add_mat(12, Material3dFlags::ALPHA_BLEND);
+
+            // Batch 0: static opaque ground/props (16 instances) -> tests revision cache too!
+            let opaque_b = w
+                .spawn_batch(EntityGeometrySource::Mesh(mesh_h), 16, None)
+                .expect("opaque batch");
+            for i in 0..16 {
+                let mut m = model_math::IDENTITY;
+                m[14] = -(5.0 + i as f32);
+                w.batches[opaque_b.slot as usize].write_matrix(i, &m).unwrap();
+            }
+            w.batches[opaque_b.slot as usize].active_count = 16;
+
+            // Batch 1: `hazeLights` — 60 Additive instances spanning z = -2..-61
+            let haze_b = w
+                .spawn_batch(EntityGeometrySource::Mesh(mesh_h), 60, Some(mh))
+                .expect("haze batch");
+            for i in 0..60 {
+                let mut m = model_math::IDENTITY;
+                m[14] = -(2.0 + i as f32);
+                w.batches[haze_b.slot as usize].write_matrix(i, &m).unwrap();
+            }
+            w.batches[haze_b.slot as usize].active_count = 60;
+
+            // Batch 2: `mist` — 32 Additive instances heavily interleaved with `hazeLights` (z = -2.5..-64.5)
+            let mist_b = w
+                .spawn_batch(EntityGeometrySource::Mesh(mesh_h), 32, Some(mm))
+                .expect("mist batch");
+            for i in 0..32 {
+                let mut m = model_math::IDENTITY;
+                m[14] = -(2.5 + (i as f32) * 2.0);
+                w.batches[mist_b.slot as usize].write_matrix(i, &m).unwrap();
+            }
+            w.batches[mist_b.slot as usize].active_count = 32;
+            w.dirty_render = true;
+            (mesh_h, mh, mm, mb)
+        };
+        let _ = (mat_haze, mat_mist);
+
+        // Case A: Heavily interleaved Additive batches with NO AlphaBlend draw coalesce into 1 draw each!
+        spy.borrow_mut().reset();
+        let canvas = tbl.render_scene3d_to_canvas(
+            sid,
+            64.0,
+            64.0,
+            &models,
+            &shaders,
+            &videos,
+            &mut factory,
+        );
+        assert!(canvas.is_some());
+        {
+            let draws = spy.borrow().draws.borrow().clone();
+            assert_eq!(
+                draws.len(),
+                3,
+                "1 opaque + 2 interleaved Additive batches must coalesce to 3 total draws (not shattered!): {draws:?}"
+            );
+            assert!(!draws[0].blend_enabled && draws[0].instance_count == 16);
+            let mut add_counts: Vec<u32> = draws[1..]
+                .iter()
+                .map(|d| {
+                    assert!(d.is_additive);
+                    d.instance_count
+                })
+                .collect();
+            add_counts.sort();
+            assert_eq!(add_counts, vec![32, 60]);
+            assert!(
+                !spy.borrow()
+                    .buffer_allocs
+                    .iter()
+                    .any(|l| l == "nux.scene3d.inst_vb"),
+                "coalesced Additive batches must render directly from cached_inst_vb with 0 dynamic inst_vb allocs: {:?}",
+                spy.borrow().buffer_allocs
+            );
+        }
+
+        // Warm re-render after camera move: static opaque polarity cache stays valid, 0 buffer/BG allocs!
+        {
+            let mut w = tbl.entry(sid).unwrap().world.borrow_mut();
+            w.camera.position = [0.5, 0.0, 0.0];
+            w.dirty_render = true;
+        }
+        assert!(
+            tbl.entries[sid.as_usize()]
+                .batch_polarity_cache
+                .contains_key(&tbl.entry(sid).unwrap().world.borrow().batches[0].gpu_batch_id),
+            "static opaque batch must populate batch_polarity_cache on frame 0"
+        );
+        spy.borrow_mut().reset();
+        tbl.render_scene3d_to_canvas(sid, 64.0, 64.0, &models, &shaders, &videos, &mut factory);
+        assert!(
+            spy.borrow().buffer_allocs.is_empty(),
+            "warm frame must perform 0 buffer allocs: {:?}",
+            spy.borrow().buffer_allocs
+        );
+        assert!(
+            spy.borrow().bind_group_allocs.is_empty(),
+            "warm frame must perform 0 bind group allocs: {:?}",
+            spy.borrow().bind_group_allocs
+        );
+
+        // Mutating opaque batch polarity flips mirrored winding cleanly (invalidating polarity cache).
+        {
+            let mut w = tbl.entry(sid).unwrap().world.borrow_mut();
+            for i in 0..16 {
+                let mut m = model_math::IDENTITY;
+                m[0] = -1.0; // negative determinant!
+                m[14] = -(5.0 + i as f32);
+                w.batches[0].write_matrix(i, &m).unwrap();
+            }
+            w.dirty_render = true;
+        }
+        spy.borrow_mut().reset();
+        tbl.render_scene3d_to_canvas(sid, 64.0, 64.0, &models, &shaders, &videos, &mut factory);
+        assert!(
+            spy.borrow().draws.borrow()[0].mirrored,
+            "mutated negative-determinant opaque batch must invalidate polarity cache and render mirrored"
+        );
+
+        // Case B: Inserting an AlphaBlend entity at z = -30.5 splits BOTH Additive batches cleanly
+        // into back (before AlphaBlend) + front (after AlphaBlend) while still coalescing within each side!
+        let blend_entity = {
+            let mut w = tbl.entry(sid).unwrap().world.borrow_mut();
+            w.camera.position = [0.0, 0.0, 0.0];
+            let eh = w
+                .spawn_entity(EntityGeometrySource::Mesh(mesh_h))
+                .expect("blend entity");
+            let ei = eh.slot as usize;
+            w.local_pos[ei] = [0.0, 0.0, -30.5];
+            w.default_material[ei] = Some(mat_blend);
+            w.dirty_world[ei] = true;
+            w.dirty_transforms = true;
+            w.dirty_render = true;
+            eh
+        };
+        spy.borrow_mut().reset();
+        tbl.render_scene3d_to_canvas(sid, 64.0, 64.0, &models, &shaders, &videos, &mut factory);
+        {
+            let draws = spy.borrow().draws.borrow().clone();
+            // 1 opaque + 2 back additive + 1 AlphaBlend entity + 2 front additive = 6 draws!
+            assert_eq!(
+                draws.len(),
+                6,
+                "AlphaBlend barrier must split 2 Additive batches into 2+2 around the AlphaBlend draw: {draws:?}"
+            );
+            assert!(!draws[0].blend_enabled);
+            let blend_pos = draws
+                .iter()
+                .position(|d| d.blend_enabled && !d.is_additive)
+                .expect("AlphaBlend draw must be present");
+            assert_eq!(
+                blend_pos, 3,
+                "2 back Additive draws must precede AlphaBlend entity, 2 front Additive draws must follow: {draws:?}"
+            );
+            assert_eq!(draws[blend_pos].instance_count, 1);
+            let back_add_total: u32 = draws[1..3].iter().map(|d| d.instance_count).sum();
+            let front_add_total: u32 = draws[4..6].iter().map(|d| d.instance_count).sum();
+            assert_eq!(back_add_total + front_add_total, 92);
+            // haze: 31 back (`31..=61`) + 29 front (`2..=30`); mist: 18 back (`30.5..=64.5`) + 14 front (`2.5..=28.5`)
+            assert_eq!(back_add_total, 31 + 18);
+            assert_eq!(front_add_total, 29 + 14);
+        }
+
+        // Case C: An AlphaBlend batch spanning z = -40 and z = -10 MUST still split around
+        // an intervening Additive draw at z = -25 (AlphaBlend vs Additive is non-commutative!).
+        {
+            let mut w = tbl.entry(sid).unwrap().world.borrow_mut();
+            w.visible[blend_entity.slot as usize] = false;
+            // Shrink haze to 1 Additive instance at z = -25, hide mist.
+            let mut m25 = model_math::IDENTITY;
+            m25[14] = -25.0;
+            w.batches[1].write_matrix(0, &m25).unwrap();
+            w.batches[1].active_count = 1;
+            w.batches[2].visible = false;
+            // Add an AlphaBlend batch with 2 instances at z = -40 and z = -10.
+            let blend_b = w
+                .spawn_batch(EntityGeometrySource::Mesh(mesh_h), 2, Some(mat_blend))
+                .expect("blend batch");
+            let mut m40 = model_math::IDENTITY;
+            m40[14] = -40.0;
+            let mut m10 = model_math::IDENTITY;
+            m10[14] = -10.0;
+            w.batches[blend_b.slot as usize].write_matrix(0, &m40).unwrap();
+            w.batches[blend_b.slot as usize].write_matrix(1, &m10).unwrap();
+            w.batches[blend_b.slot as usize].active_count = 2;
+            w.dirty_render = true;
+        }
+        spy.borrow_mut().reset();
+        tbl.render_scene3d_to_canvas(sid, 64.0, 64.0, &models, &shaders, &videos, &mut factory);
+        {
+            let draws = spy.borrow().draws.borrow().clone();
+            // 1 opaque + AlphaBlend(-40) + Additive(-25) + AlphaBlend(-10) = 4 draws!
+            assert_eq!(
+                draws.len(),
+                4,
+                "AlphaBlend batch must still split around intervening Additive draw: {draws:?}"
+            );
+            assert!(draws[1].blend_enabled && !draws[1].is_additive && draws[1].instance_count == 1);
+            assert!(draws[2].is_additive && draws[2].instance_count == 1);
+            assert!(draws[3].blend_enabled && !draws[3].is_additive && draws[3].instance_count == 1);
+        }
     }
 }
