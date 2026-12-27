@@ -2053,13 +2053,18 @@ impl Scene3dGpuCache {
                 if unchanged {
                     continue;
                 }
-                let needs_alloc = state
+                let existing_cap = state
                     .cached_instance_vbs
                     .get(&batch_id)
-                    .is_none_or(|(_, cap, _)| *cap < byte_len);
-                if needs_alloc {
+                    .map(|(_, cap, _)| *cap);
+                if existing_cap.is_none_or(|cap| cap < byte_len) {
+                    let is_growth = existing_cap.is_some();
                     state.cached_instance_vbs.remove(&batch_id);
-                    let cap = alloc_capacity_with_headroom(byte_len, &mut bucket_headroom);
+                    let cap = if is_growth {
+                        alloc_capacity_with_headroom(byte_len, &mut bucket_headroom)
+                    } else {
+                        byte_len
+                    };
                     let vb = make_ore_buffer_with_capacity(
                         &mut *ctx,
                         BufferUsage::vertex,
@@ -2444,14 +2449,18 @@ impl Scene3dGpuCache {
                             &padded
                         };
                         let src_len = src.len() as u32;
-                        let will_realloc = state.material_ubos[slot_idx]
-                            .as_ref()
-                            .is_none_or(|(_, cap)| *cap < src_len);
+                        let existing_cap =
+                            state.material_ubos[slot_idx].as_ref().map(|(_, cap)| *cap);
+                        let will_realloc = existing_cap.is_none_or(|cap| cap < src_len);
                         let max_cap = if will_realloc {
                             // Drop cached bg1 entries for this slot before replacing the
                             // UBO so old buffer handles are released immediately.
                             state.cached_bg1[slot_idx].clear();
-                            alloc_capacity_with_headroom(src_len, &mut bucket_headroom)
+                            if existing_cap.is_some() {
+                                alloc_capacity_with_headroom(src_len, &mut bucket_headroom)
+                            } else {
+                                src_len
+                            }
                         } else {
                             src_len
                         };
@@ -2472,7 +2481,14 @@ impl Scene3dGpuCache {
                     } else {
                         None
                     };
-                    if mat.allow_user_texture_cache {
+                    // On deferred recording contexts, `wrap_image_for_sampling` returns a
+                    // reserved handle before replay verifies whether the image is backed.
+                    // If an image is not yet backed at replay time, the bind group is skipped
+                    // as unresolved — so never cache deferred user-texture Group 1 bind
+                    // groups (UBO-only Material3D shaders remain cached on all contexts).
+                    let can_cache_bg1 = mat.allow_user_texture_cache
+                        && (mat.user_textures.is_empty() || !ctx.isRecording());
+                    if can_cache_bg1 {
                         let mut user_tex_keys: Vec<(u8, usize, u32, u32)> =
                             Vec::with_capacity(mat.user_textures.len());
                         for tex in mat.user_textures {
@@ -2546,8 +2562,8 @@ impl Scene3dGpuCache {
                         };
                         Some(bg1)
                     } else {
-                        // Live video material: never cache Group 1 bind groups or retain
-                        // stale image handles on this slot.
+                        // Live video material or deferred user-texture material: never cache
+                        // Group 1 bind groups or retain stale image handles on this slot.
                         state.cached_bg1[slot_idx].retain(|e| e._retained_images.is_empty());
                         let mut wrapped_views: Vec<(u8, AnyResourceHandle)> =
                             Vec::with_capacity(mat.user_textures.len());
@@ -2948,7 +2964,8 @@ fn ensure_dynamic_vertex_buffer_with_headroom(
     label: &str,
 ) -> Result<(), String> {
     let byte_len = bytes.len() as u32;
-    let max_cap = if slot.as_ref().is_none_or(|(_, cap)| *cap < byte_len) {
+    let is_growth = slot.as_ref().is_some_and(|(_, cap)| *cap < byte_len);
+    let max_cap = if is_growth {
         alloc_capacity_with_headroom(byte_len, headroom)
     } else {
         byte_len
@@ -6197,7 +6214,8 @@ mod tests {
         };
 
         let mat_ubo_32 = [7u8; 32];
-        // Frame 0 (cold): allocates power-of-2 bucketed buffers and initial bind groups.
+        // Frame 0 (cold): allocates exact initial capacities so steady-size dynamic
+        // streams hit Metal's zero-copy full-buffer overwrite fast path.
         spy.borrow_mut().reset_counters();
         run_frame(
             &mut cache, &mut factory, &mut state, 60, 60, 1, true, &mat_ubo_32, &img_a, true, true,
@@ -6206,20 +6224,20 @@ mod tests {
             let s = spy.borrow();
             assert!(
                 s.buffer_allocs
-                    .contains(&("nux.scene3d.inst_vb".to_owned(), 8192)),
-                "60-instance dynamic stream (4800 B) must bucket to 8192 B: {:?}",
+                    .contains(&("nux.scene3d.inst_vb".to_owned(), 4800)),
+                "60-instance dynamic stream initial alloc must be exact 4800 B: {:?}",
                 s.buffer_allocs
             );
             assert!(
                 s.buffer_allocs
-                    .contains(&("nux.scene3d.cached_inst_vb".to_owned(), 8192)),
-                "60-instance cached stream (4800 B) must bucket to 8192 B: {:?}",
+                    .contains(&("nux.scene3d.cached_inst_vb".to_owned(), 4800)),
+                "60-instance cached stream initial alloc must be exact 4800 B: {:?}",
                 s.buffer_allocs
             );
             assert!(
                 s.buffer_allocs
-                    .contains(&("nux.scene3d.material_ubo".to_owned(), 256)),
-                "32 B material UBO must bucket to 256 B: {:?}",
+                    .contains(&("nux.scene3d.material_ubo".to_owned(), 32)),
+                "32 B material UBO initial alloc must be exact 32 B: {:?}",
                 s.buffer_allocs
             );
             assert_eq!(s.wrap_image_calls, 1);
@@ -6243,7 +6261,7 @@ mod tests {
         );
         assert_eq!(spy.borrow().wrap_image_calls, 0);
 
-        // Frame 2 (shrink: 4 -> 2 draws, 60 -> 45 instances): NO truncation, 0 buffer allocs, 0 bg allocs!
+        // Frame 2 (shrink: 4 -> 2 draws, 60 -> 45 instances): NO truncation, 0 buffer allocs!
         spy.borrow_mut().reset_counters();
         run_frame(
             &mut cache, &mut factory, &mut state, 45, 45, 2, false, &mat_ubo_32, &img_a, true, true,
@@ -6274,14 +6292,35 @@ mod tests {
             spy.borrow().buffer_allocs
         );
 
-        // Frame 4 (grow within bucket: 60 -> 80 instances = 6400 B <= 8192 B): 0 buffer allocs, 0 bg allocs!
+        // Frame 4 (first growth past initial capacity: 60 -> 61 instances = 4880 B):
+        // buckets up to 8192 B with 0 bind group allocs!
         spy.borrow_mut().reset_counters();
         run_frame(
-            &mut cache, &mut factory, &mut state, 80, 80, 4, true, &mat_ubo_32, &img_a, true, true,
+            &mut cache, &mut factory, &mut state, 61, 61, 4, true, &mat_ubo_32, &img_a, true, true,
+        );
+        assert_eq!(
+            spy.borrow().buffer_allocs,
+            vec![
+                ("nux.scene3d.inst_vb".to_owned(), 8192),
+                ("nux.scene3d.cached_inst_vb".to_owned(), 8192),
+            ],
+            "growing past initial capacity (60 -> 61 instances) must bucket up to 8192 B"
+        );
+        assert!(
+            spy.borrow().bind_group_allocs.is_empty(),
+            "growing instance buffers must perform 0 bind group allocs: {:?}",
+            spy.borrow().bind_group_allocs
+        );
+
+        // Frame 5 (further growth within 8192 B bucket: 61 -> 80 instances = 6400 B <= 8192 B):
+        // 0 buffer allocs, 0 bg allocs!
+        spy.borrow_mut().reset_counters();
+        run_frame(
+            &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_32, &img_a, true, true,
         );
         assert!(
             spy.borrow().buffer_allocs.is_empty(),
-            "growth within 8192 B bucket (60 -> 80 instances) must perform 0 buffer allocs: {:?}",
+            "growth within 8192 B bucket (61 -> 80 instances) must perform 0 buffer allocs: {:?}",
             spy.borrow().buffer_allocs
         );
         assert!(
@@ -6293,7 +6332,7 @@ mod tests {
         // Invalidation 1: swapping bound static texture (img_a -> img_b) rebuilds ONLY bg1!
         spy.borrow_mut().reset_counters();
         run_frame(
-            &mut cache, &mut factory, &mut state, 80, 80, 4, true, &mat_ubo_32, &img_b, true, true,
+            &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_32, &img_b, true, true,
         );
         assert!(spy.borrow().buffer_allocs.is_empty());
         assert_eq!(
@@ -6306,7 +6345,7 @@ mod tests {
         // Swapping back (img_b -> img_a) hits the per-slot LRU cache with 0 allocs!
         spy.borrow_mut().reset_counters();
         run_frame(
-            &mut cache, &mut factory, &mut state, 80, 80, 4, true, &mat_ubo_32, &img_a, true, true,
+            &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_32, &img_a, true, true,
         );
         assert!(spy.borrow().bind_group_allocs.is_empty());
         assert_eq!(spy.borrow().wrap_image_calls, 0);
@@ -6314,7 +6353,7 @@ mod tests {
         // Invalidation 2: live video (`allow_user_texture_cache = false`) always rebuilds bg1.
         spy.borrow_mut().reset_counters();
         run_frame(
-            &mut cache, &mut factory, &mut state, 80, 80, 4, true, &mat_ubo_32, &img_a, false, true,
+            &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_32, &img_a, false, true,
         );
         assert_eq!(
             spy.borrow().bind_group_allocs,
@@ -6322,12 +6361,33 @@ mod tests {
         );
         assert_eq!(spy.borrow().wrap_image_calls, 1);
 
-        // Invalidation 3: growing material UBO past 256 B bucket (300 B -> 512 B) reallocates
-        // material_ubo and invalidates bg1 cleanly; the following warm frame allocates 0!
+        // Invalidation 3: growing material UBO past initial 32 B (32 -> 64 B) buckets to 256 B
+        // and invalidates bg1; subsequent growth within bucket (64 -> 200 B) allocates 0;
+        // growing past 256 B (200 -> 300 B) buckets to 512 B and the next warm frame allocates 0!
+        let mat_ubo_64 = [8u8; 64];
+        spy.borrow_mut().reset_counters();
+        run_frame(
+            &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_64, &img_a, true, true,
+        );
+        assert_eq!(
+            spy.borrow().buffer_allocs,
+            vec![("nux.scene3d.material_ubo".to_owned(), 256)]
+        );
+        assert_eq!(
+            spy.borrow().bind_group_allocs,
+            vec!["nux.scene3d.bg1".to_owned()]
+        );
+        let mat_ubo_200 = [8u8; 200];
+        spy.borrow_mut().reset_counters();
+        run_frame(
+            &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_200, &img_a, true, true,
+        );
+        assert!(spy.borrow().buffer_allocs.is_empty());
+        assert!(spy.borrow().bind_group_allocs.is_empty());
         let mat_ubo_300 = [9u8; 300];
         spy.borrow_mut().reset_counters();
         run_frame(
-            &mut cache, &mut factory, &mut state, 80, 80, 4, true, &mat_ubo_300, &img_a, true, true,
+            &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_300, &img_a, true, true,
         );
         assert_eq!(
             spy.borrow().buffer_allocs,
@@ -6339,7 +6399,7 @@ mod tests {
         );
         spy.borrow_mut().reset_counters();
         run_frame(
-            &mut cache, &mut factory, &mut state, 80, 80, 4, true, &mat_ubo_300, &img_a, true, true,
+            &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_300, &img_a, true, true,
         );
         assert!(spy.borrow().buffer_allocs.is_empty());
         assert!(spy.borrow().bind_group_allocs.is_empty());
@@ -6347,7 +6407,7 @@ mod tests {
         // Invalidation 4: disabling directional shadows clears shadow_color & invalidates bg0 cleanly.
         spy.borrow_mut().reset_counters();
         run_frame(
-            &mut cache, &mut factory, &mut state, 80, 80, 4, true, &mat_ubo_300, &img_a, true, false,
+            &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_300, &img_a, true, false,
         );
         assert_eq!(
             spy.borrow()
@@ -6360,7 +6420,7 @@ mod tests {
         );
         spy.borrow_mut().reset_counters();
         run_frame(
-            &mut cache, &mut factory, &mut state, 80, 80, 4, true, &mat_ubo_300, &img_a, true, false,
+            &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_300, &img_a, true, false,
         );
         assert!(spy.borrow().buffer_allocs.is_empty());
         assert!(spy.borrow().bind_group_allocs.is_empty());
@@ -6369,7 +6429,7 @@ mod tests {
         cache.invalidate_shader_asset(99);
         spy.borrow_mut().reset_counters();
         run_frame(
-            &mut cache, &mut factory, &mut state, 80, 80, 4, true, &mat_ubo_300, &img_a, true, false,
+            &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_300, &img_a, true, false,
         );
         assert!(
             !spy.borrow().bind_group_allocs.is_empty(),
@@ -6884,6 +6944,7 @@ mod tests {
         struct FlakyWrapOre {
             base: Context,
             next_id: u32,
+            is_recording: bool,
             fail_wrap_rive_texture: bool,
             wrap_attempts: usize,
             bg1_allocs: usize,
@@ -6898,6 +6959,9 @@ mod tests {
         impl ContextApi for FlakyWrapOre {
             fn contextBase(&self) -> &Context {
                 &self.base
+            }
+            fn isRecording(&self) -> bool {
+                self.is_recording
             }
             fn featuresKnown(&self) -> bool {
                 true
@@ -6989,7 +7053,59 @@ mod tests {
                 _: &RenderPassDesc<'_>,
                 _: Option<&mut String>,
             ) -> Option<Box<dyn RenderPassApi>> {
-                None
+                if !self.is_recording {
+                    return None;
+                }
+                struct NoopPass;
+                impl nux_ore_metal::context::ActiveRenderPass for NoopPass {
+                    fn isFinished(&self) -> bool {
+                        true
+                    }
+                    fn finish(&self) {}
+                }
+                impl RenderPassApi for NoopPass {
+                    fn asAny(&self) -> &dyn Any {
+                        self
+                    }
+                    fn asAnyMut(&mut self) -> &mut dyn Any {
+                        self
+                    }
+                    fn intoAny(self: Box<Self>) -> Box<dyn Any> {
+                        self
+                    }
+                    fn activeToken(
+                        &self,
+                    ) -> std::rc::Weak<dyn nux_ore_metal::context::ActiveRenderPass> {
+                        std::rc::Weak::<NoopPass>::new()
+                            as std::rc::Weak<dyn nux_ore_metal::context::ActiveRenderPass>
+                    }
+                    fn setPipeline(&mut self, _: Option<&AnyResourceHandle>) {}
+                    fn setVertexBuffer(&mut self, _: u32, _: Option<&AnyResourceHandle>, _: u32) {}
+                    fn setIndexBuffer(
+                        &mut self,
+                        _: Option<&AnyResourceHandle>,
+                        _: IndexFormat,
+                        _: u32,
+                    ) {
+                    }
+                    fn setBindGroup(
+                        &mut self,
+                        _: u32,
+                        _: Option<&AnyResourceHandle>,
+                        _: Option<&[u32]>,
+                        _: u32,
+                    ) {
+                    }
+                    fn setViewport(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+                    fn setScissorRect(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+                    fn setStencilReference(&mut self, _: u32) {}
+                    fn setBlendColor(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+                    fn draw(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+                    fn drawIndexed(&mut self, _: u32, _: u32, _: u32, _: i32, _: u32) {}
+                    fn finish(&mut self) {}
+                    fn validate(&self) {}
+                }
+                Some(Box::new(NoopPass))
             }
             fn beginFrame(&mut self, _: &FrameDescriptor) {}
             fn endFrame(&mut self) {}
@@ -7021,6 +7137,47 @@ mod tests {
                 if self.fail_wrap_rive_texture {
                     return None;
                 }
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(
+                            h,
+                            g,
+                            None,
+                            None,
+                            None,
+                            &TextureViewDesc::default(),
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            fn recordWrapCanvasImage(
+                &mut self,
+                _: nux_ore_metal::context::CanvasTextureInfo,
+            ) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(
+                            h,
+                            g,
+                            None,
+                            None,
+                            None,
+                            &TextureViewDesc::default(),
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            fn recordWrapForeignImageView(
+                &mut self,
+                _: nux_ore_metal::context::CanvasImageInfo,
+            ) -> Option<AnyResourceHandle> {
+                self.wrap_attempts += 1;
                 let (h, g) = self.alloc();
                 Some(
                     ResourceHandle::new(
@@ -7109,6 +7266,7 @@ mod tests {
         let spy = Rc::new(RefCell::new(FlakyWrapOre {
             base: nux_ore_metal::new_context_backend_base(Features::default(), None),
             next_id: 1,
+            is_recording: false,
             fail_wrap_rive_texture: true,
             wrap_attempts: 0,
             bg1_allocs: 0,
@@ -7309,6 +7467,93 @@ mod tests {
                 .cached_shadow_bgs
                 .is_empty(),
             "idle surface shadow bind groups must clear synchronously on shared model eviction"
+        );
+
+        // Deferred recording (`ctx.isRecording() == true`):
+        // 1. User-texture Group 1 bind groups MUST NOT be cached (so an image that was
+        //    unbacked on replay isn't pinned to a skipped DeferredBindGroup on future frames).
+        // 2. UBO-only / textureless Group 1 bind groups STILL cache cleanly (0 allocs on warm frames).
+        spy.borrow_mut().is_recording = true;
+        spy.borrow_mut().wrap_attempts = 0;
+        spy.borrow_mut().bg1_allocs = 0;
+        cache
+            .execute_pass(&mut factory, &mut idle_surface, &params)
+            .expect("deferred frame 0 with user texture");
+        cache
+            .execute_pass(&mut factory, &mut idle_surface, &params)
+            .expect("deferred frame 1 with user texture");
+        assert_eq!(
+            spy.borrow().wrap_attempts,
+            2,
+            "deferred recording must re-record user-texture wraps every frame"
+        );
+        assert_eq!(
+            spy.borrow().bg1_allocs,
+            2,
+            "deferred recording must not cache user-texture Group 1 bind groups"
+        );
+        assert!(
+            idle_surface.cached_bg1.iter().all(Vec::is_empty),
+            "deferred recording must leave cached_bg1 empty for user-texture materials"
+        );
+
+        let draws_no_user_tex = [Scene3dPassDraw {
+            geometry: Scene3dGeometryRef::ModelPrimitive {
+                asset_id: 700,
+                primitive_index: 0,
+                dynamic_vertex_bytes: None,
+            },
+            ubo_bytes: &ubo,
+            shadow_ubo_bytes: &shadow_ubo,
+            blend_mode: Scene3dBlendMode::Opaque,
+            double_sided: false,
+            mirrored: false,
+            cast_shadow: true,
+            sort_depth: 1.0,
+            instance_bytes: None,
+            instance_cache_key: None,
+            instance_count: 1,
+            custom_material: Some(Scene3dMaterialShader {
+                asset_id: 55,
+                artifact_bytes: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                provenance: None,
+                interface: &iface,
+                inputs_ubo: &[],
+                user_textures: &[],
+                allow_user_texture_cache: true,
+            }),
+            texture_asset_id: Some(700),
+            base_color_texture: Some(0),
+            metallic_roughness_texture: None,
+            emissive_texture: None,
+            normal_texture: None,
+            occlusion_texture: None,
+            use_contact_shadow_texture: false,
+        }];
+        let params_no_user_tex = Scene3dPassParams {
+            pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+            shadow_shader_rstb: nux_model3d::RAW_SCENE3D_SHADOW_RSTB,
+            assets: &assets,
+            draws: &draws_no_user_tex,
+            width: 32,
+            height: 32,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            directional_shadow: true,
+            contact_shadow_image: None,
+            sample_count: 1,
+        };
+        spy.borrow_mut().bg1_allocs = 0;
+        cache
+            .execute_pass(&mut factory, &mut idle_surface, &params_no_user_tex)
+            .expect("deferred frame 0 without user textures");
+        assert_eq!(spy.borrow().bg1_allocs, 1);
+        cache
+            .execute_pass(&mut factory, &mut idle_surface, &params_no_user_tex)
+            .expect("deferred frame 1 without user textures");
+        assert_eq!(
+            spy.borrow().bg1_allocs,
+            1,
+            "UBO-only / textureless Material3D Group 1 must still cache on deferred recording contexts"
         );
     }
 }
