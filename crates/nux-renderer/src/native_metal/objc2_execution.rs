@@ -258,6 +258,8 @@ pub(crate) struct Objc2MetalExecution {
     execution_inventory: ExecutionInventoryState,
     #[cfg(test)]
     adopted_background_libraries: Vec<(Handle, usize)>,
+    #[cfg(test)]
+    texture_allocations: usize,
     // Selector dispatch and canonical owner destruction are confined to one
     // recording thread. This makes a borrowed alias pointer impossible to race
     // with `OwnedMetalHandle::drop`; both types are explicitly !Send/!Sync.
@@ -306,6 +308,8 @@ impl Objc2MetalExecution {
             execution_inventory: ExecutionInventoryState::default(),
             #[cfg(test)]
             adopted_background_libraries: Vec::new(),
+            #[cfg(test)]
+            texture_allocations: 0,
             _recording_thread: core::marker::PhantomData,
         };
         this.device_handle = this.insert(device, MetalObjectKind::Device);
@@ -316,6 +320,20 @@ impl Objc2MetalExecution {
         // SAFETY: documented by `device`: either the pre-transfer registry
         // entry or the canonical m_gpu owner is live whenever selectors run.
         unsafe { self.device.as_ref() }
+    }
+
+    pub(crate) fn device_matches(&self, device: &ProtocolObject<dyn MTLDevice>) -> bool {
+        core::ptr::from_ref(self.device()) == core::ptr::from_ref(device)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn texture_allocation_count(&self) -> usize {
+        self.texture_allocations
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registry_slot_count(&self) -> usize {
+        self.objects.len()
     }
 
     fn device_for_handle(&self, handle: Handle) -> Option<&ProtocolObject<dyn MTLDevice>> {
@@ -1108,7 +1126,13 @@ impl Objc2MetalExecution {
             let descriptor = self.object(descriptor_handle, MetalObjectKind::TextureDescriptor)?;
             unsafe { msg_send![device, newTextureWithDescriptor: descriptor] }
         };
-        texture.map(|texture| self.insert(texture, MetalObjectKind::Texture))
+        texture.map(|texture| {
+            #[cfg(test)]
+            {
+                self.texture_allocations = self.texture_allocations.saturating_add(1);
+            }
+            self.insert(texture, MetalObjectKind::Texture)
+        })
     }
 }
 
@@ -2839,6 +2863,7 @@ mod ownership_transfer_tests {
             retirement_queue: Objc2MetalRetirementQueue::default(),
             execution_inventory: ExecutionInventoryState::default(),
             adopted_background_libraries: Vec::new(),
+            texture_allocations: 0,
             _recording_thread: core::marker::PhantomData,
         };
         execution.device_handle = execution.insert(device, MetalObjectKind::Device);

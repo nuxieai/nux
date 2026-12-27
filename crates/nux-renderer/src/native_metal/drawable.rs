@@ -54,14 +54,22 @@ impl NativeMetalDrawableFrame {
             let height = u32::try_from(texture.height())
                 .map_err(|_| RendererError::NativeMetal("drawable height exceeds UInt32".into()))?;
             mechanical_context.replace_target(texture, width, height)?;
-            mechanical_context.begin_frame_with_load_action(
+            if let Err(error) = mechanical_context.begin_frame_with_load_action(
                 clear_color,
                 if preserved {
                     super::LoadAction::preserveRenderTarget
                 } else {
                     super::LoadAction::clear
                 },
-            )?;
+            ) {
+                if mechanical_context
+                    .replace_target(restore_texture, restore_width, restore_height)
+                    .is_err()
+                {
+                    mechanical_context.clear_target_texture();
+                }
+                return Err(error);
+            }
             let context = unsafe {
                 std::pin::Pin::get_unchecked_mut(mechanical_context.render_context_mut())
             };
@@ -169,11 +177,17 @@ impl Drop for NativeMetalDrawableFrame {
             self.restore_width,
             self.restore_height,
         ) {
-            let _ = self.mechanical.borrow_mut().replace_target(
-                self.restore_texture.clone(),
-                self.restore_width,
-                self.restore_height,
-            );
+            let mut mechanical = self.mechanical.borrow_mut();
+            if mechanical
+                .replace_target(
+                    self.restore_texture.clone(),
+                    self.restore_width,
+                    self.restore_height,
+                )
+                .is_err()
+            {
+                mechanical.clear_target_texture();
+            }
         }
     }
 }
