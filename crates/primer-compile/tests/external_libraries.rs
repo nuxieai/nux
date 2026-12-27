@@ -2289,3 +2289,263 @@ component App
         "{bad_server_err:#?}"
     );
 }
+
+#[test]
+fn needs_codex_round1_regressions_cover_local_decls_grammar_mode_cloud_and_indented_externs() {
+    // 1. App-local `resource ... needs ...` enforces domain caps, `draft`, `host_ui`,
+    //    and `StageDraft` mode inside `export operation` and under sandboxed catalogs.
+    let local_res_missing = "\
+shape Out
+  ok: boolean
+
+resource flag: Out  needs flags.read, draft
+
+export operation read_flag(): Out
+  Out(ok=flag.ok)
+
+event client started()
+
+component App
+  on started
+    done
+  action done
+    exit
+";
+    let local_err = check_with_options(
+        &[("main.pr", local_res_missing)],
+        CheckOptions {
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("local resource needs must fail closed for both capability.undeclared and operation.needs");
+    assert!(
+        local_err.refusals.iter().any(|r| r.id == "capability.undeclared" && r.message.contains("flags.read")),
+        "expected capability.undeclared for local resource: {local_err:#?}"
+    );
+    assert!(
+        local_err.refusals.iter().any(|r| r.id == "operation.needs" && r.message.contains("flags.read") && r.message.contains("draft")),
+        "expected operation.needs for local resource: {local_err:#?}"
+    );
+
+    let local_res_ok = "\
+shape Out
+  ok: boolean
+
+resource flag: Out  needs flags.read, draft
+
+export operation read_flag(): Out  needs flags.read, draft
+  Out(ok=flag.ok)
+
+event client started()
+
+component App
+  on started
+    done
+  action done
+    exit
+";
+    let local_checked = check_with_options(
+        &[("main.pr", local_res_ok)],
+        CheckOptions {
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&["flags.read"]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("local resource with declared needs should pass: {r:#?}"));
+    assert_eq!(local_checked.required_capabilities, vec!["flags.read"]);
+    assert_eq!(
+        local_checked.compiled_operations.descriptors[0].mode,
+        primer_plan::OperationMode::StageDraft
+    );
+    assert_eq!(
+        local_checked.compiled_operations.descriptors[0].required_capabilities,
+        vec!["flags.read"]
+    );
+
+    let local_host_ui = "\
+shape Out
+  ok: boolean
+
+resource vp: Out  needs host_ui
+
+export operation peek(): Out
+  Out(ok=vp.ok)
+
+event client started()
+
+component App
+  on started
+    done
+  action done
+    exit
+";
+    let local_host_ui_err = check_with_options(
+        &[("main.pr", local_host_ui)],
+        CheckOptions {
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("local needs host_ui resource must be refused inside export operation");
+    assert!(
+        local_host_ui_err.refusals.iter().any(|r| r.id == "operation.host_ui"),
+        "{local_host_ui_err:#?}"
+    );
+
+    // 2. Full capability pattern grammar (`foo.12`, `foo.2fa`, `<alias>.read`) +
+    //    indented `needs` on `send`/`source`/`resource` + domain `.stage` NOT implying `draft`.
+    let grammar_lib = "\
+shape Out
+  ok: boolean
+
+resource info: Out
+  needs workflow.stage
+
+source fetch_by_id(id: string): Out
+  needs foo.<id>
+
+source fetch_alias(alias: string): Out  needs <alias>.read
+
+send call_2fa(): Out
+  needs sibling.2fa.run, draft
+";
+    let grammar_main = "\
+use Out, info, fetch_by_id, fetch_alias, call_2fa from \"acme/caps\"
+
+// Pure operation returning parameter named `needs` must NOT be parsed as a needs clause.
+export operation identity(needs: Out): Out
+  needs
+
+// Reading `.stage` domain cap without `needs draft` stays `Read` mode.
+export operation read_stage(): Out  needs workflow.stage, foo.12, alpha.read
+  let a = fetch_by_id(id=\"12\")
+  let b = fetch_alias(alias=\"alpha\")
+  Out(ok=info.ok and a.ok and b.ok)
+
+// Calling `needs sibling.2fa.run, draft` works with digit-leading segment `2fa`.
+export operation run_2fa(): Out  needs sibling.2fa.run, draft
+  let r = call_2fa()
+  r
+
+event client started()
+
+component App
+  on started
+    done
+  action done
+    exit
+";
+    let grammar_checked = check_with_options(
+        &[("main.pr", grammar_main)],
+        CheckOptions {
+            external: ExternalPackages {
+                prefixes: &["acme"],
+                modules: &[("acme/caps", grammar_lib)],
+                ..Default::default()
+            },
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[
+                "alpha.read",
+                "foo.12",
+                "sibling.2fa.run",
+                "workflow.stage",
+            ]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("full grammar + indented extern needs + `needs` param should pass: {r:#?}"));
+    let read_stage_desc = grammar_checked
+        .compiled_operations
+        .descriptors
+        .iter()
+        .find(|d| d.name == "read_stage")
+        .expect("read_stage descriptor");
+    assert_eq!(
+        read_stage_desc.mode,
+        primer_plan::OperationMode::Read,
+        "domain capability ending in .stage must not imply StageDraft"
+    );
+
+    // 3. Unused `draft` and `cloud` on pure operations warn with `operation.unused_need`
+    //    and keep `OperationMode::Read` (never inflating mode from unused `draft`).
+    let unused_core = "\
+shape Out
+  ok: boolean
+
+export operation inspect(): Out  needs cloud, draft
+  Out(ok=true)
+
+event client started()
+
+component App
+  on started
+    done
+  action done
+    exit
+";
+    let unused_core_checked = check_with_options(
+        &[("main.pr", unused_core)],
+        CheckOptions {
+            catalog: CatalogSpec::SANDBOXED,
+            declared_capabilities: Some(&[]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("unused cloud/draft should warn cleanly: {r:#?}"));
+    assert_eq!(
+        unused_core_checked.compiled_operations.descriptors[0].mode,
+        primer_plan::OperationMode::Read,
+        "unused declared draft must not publish operation as stage_draft"
+    );
+    let unused_caps: Vec<&str> = unused_core_checked
+        .operation_unused_needs
+        .iter()
+        .map(|u| u.capability.as_str())
+        .collect();
+    assert!(unused_caps.contains(&"cloud"), "{unused_caps:?}");
+    assert!(unused_caps.contains(&"draft"), "{unused_caps:?}");
+
+    // 4. Operation reading a `needs cloud` resource requires `needs cloud`, keeps `cloud`
+    //    out of `required_capabilities`, and preserves `cloud` in missing-need edits.
+    let cloud_op_missing = "\
+shape Out
+  ok: boolean
+
+resource srv: Out  needs srv.read, cloud
+
+export operation peek(): Out  needs cloud
+  Out(ok=srv.ok)
+
+event client started()
+
+component App
+  on started
+    done
+  action done
+    exit
+";
+    let cloud_op_err = check_with_options(
+        &[("main.pr", cloud_op_missing)],
+        CheckOptions::default(),
+        "main",
+    )
+    .expect_err("missing srv.read must refuse while preserving cloud in edit");
+    let op_needs = cloud_op_err
+        .refusals
+        .iter()
+        .find(|r| r.id == "operation.needs")
+        .expect("operation.needs");
+    assert_eq!(
+        op_needs.write.as_ref().expect("edit").text,
+        "needs srv.read, cloud"
+    );
+}

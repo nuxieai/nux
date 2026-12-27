@@ -580,6 +580,8 @@ impl<'a> Checker<'a> {
         let mut op_caps: Vec<BTreeSet<String>> = vec![BTreeSet::new(); op_count];
         self.meter.charge(op_count);
         let mut op_inferred_draft: Vec<bool> = vec![false; op_count];
+        self.meter.charge(op_count);
+        let mut op_inferred_cloud: Vec<bool> = vec![false; op_count];
         let mut op_host_ui_refusals: Vec<(usize, Span, String)> = Vec::new();
 
         // Map each reachable top-level `derive` (`fact`) back to the `export operation`s
@@ -638,23 +640,29 @@ impl<'a> Checker<'a> {
                 continue;
             }
             let Some(res) = self.resources.get(res_idx) else { continue };
-            let Some(lib_file) = self.files.get(res.file) else { continue };
-            if !lib_file.is_library() {
-                continue;
-            }
-            if let Some(needs) = &res.needs {
-                let mut affected_ops: Vec<usize> = Vec::new();
-                match owner {
-                    CapabilityOwner::Operation(op_idx) => affected_ops.push(op_idx),
-                    CapabilityOwner::Fact(fact_idx) => {
-                        if let Some(ops) = fact_to_ops.get(fact_idx) {
-                            for &op_idx in self.meter.each(ops) {
-                                affected_ops.push(op_idx);
-                            }
+            let Some(decl_file) = self.files.get(res.file) else { continue };
+            let mut affected_ops: Vec<usize> = Vec::new();
+            match owner {
+                CapabilityOwner::Operation(op_idx) => affected_ops.push(op_idx),
+                CapabilityOwner::Fact(fact_idx) => {
+                    if let Some(ops) = fact_to_ops.get(fact_idx) {
+                        for &op_idx in self.meter.each(ops) {
+                            affected_ops.push(op_idx);
                         }
                     }
-                    _ => {}
                 }
+                _ => {}
+            }
+            if !affected_ops.is_empty()
+                && (res.side == Side::Server || res.needs.as_ref().is_some_and(|n| n.is_cloud()))
+            {
+                for &op_idx in self.meter.each(&affected_ops) {
+                    if let Some(slot) = op_inferred_cloud.get_mut(op_idx) {
+                        *slot = true;
+                    }
+                }
+            }
+            if let Some(needs) = &res.needs {
                 if !affected_ops.is_empty() {
                     if let Some((_, cap)) = needs.forbidden_operation_core() {
                         let res_name = &res.syntax.name.text;
@@ -697,7 +705,7 @@ impl<'a> Checker<'a> {
                             capability_id: cap_id.to_owned(),
                             file: use_file,
                             span: use_span,
-                            lib_path: lib_file.path.to_owned(),
+                            lib_path: decl_file.path.to_owned(),
                             decl_name: res.syntax.name.text.clone(),
                         });
                     }
@@ -800,6 +808,13 @@ impl<'a> Checker<'a> {
             let op_file = op.file;
             let mut op_uses: Vec<CapabilityUse> = Vec::new();
             for (call_span, ext_idx, arguments) in self.meter.each(&op.extern_calls) {
+                if let Some(ext) = self.externs.get(*ext_idx)
+                    && (ext.place == Side::Server
+                        || ext.needs.as_ref().is_some_and(|n| n.is_cloud()))
+                    && let Some(slot) = op_inferred_cloud.get_mut(op_idx)
+                {
+                    *slot = true;
+                }
                 self.collect_extern_use(
                     op_file,
                     *call_span,
@@ -837,6 +852,7 @@ impl<'a> Checker<'a> {
                 .cloned()
                 .unwrap_or_default();
             let res_draft = op_inferred_draft.get(op_idx).copied().unwrap_or(false);
+            let inferred_cloud = op_inferred_cloud.get(op_idx).copied().unwrap_or(false);
             let Some((
                 op_file,
                 op_name,
@@ -861,8 +877,10 @@ impl<'a> Checker<'a> {
 
             let mut declared_domain: BTreeSet<String> = BTreeSet::new();
             let mut declared_draft = false;
+            let mut declared_cloud = false;
             if let Some(needs) = &declared_needs {
                 declared_draft = needs.requires_draft();
+                declared_cloud = needs.is_cloud();
                 for pat in self.meter.each(&needs.domain) {
                     if let Some(id) = pat.static_id() {
                         declared_domain.insert(id.to_owned());
@@ -874,6 +892,9 @@ impl<'a> Checker<'a> {
                 .difference(&declared_domain)
                 .cloned()
                 .collect();
+            if inferred_cloud && !declared_cloud {
+                missing.push(CoreCapability::Cloud.as_str().to_owned());
+            }
             if inferred_draft && !declared_draft {
                 missing.push(CoreCapability::Draft.as_str().to_owned());
             }
@@ -883,6 +904,9 @@ impl<'a> Checker<'a> {
                     .union(&inferred_domain)
                     .cloned()
                     .collect();
+                if inferred_cloud || declared_cloud {
+                    combined.push(CoreCapability::Cloud.as_str().to_owned());
+                }
                 if inferred_draft || declared_draft {
                     combined.push(CoreCapability::Draft.as_str().to_owned());
                 }
@@ -917,6 +941,9 @@ impl<'a> Checker<'a> {
                 let mut minimal: Vec<String> = Vec::new();
                 for cap in self.meter.each(&inferred_domain) {
                     minimal.push(cap.clone());
+                }
+                if inferred_cloud {
+                    minimal.push(CoreCapability::Cloud.as_str().to_owned());
                 }
                 if inferred_draft {
                     minimal.push(CoreCapability::Draft.as_str().to_owned());
@@ -957,6 +984,17 @@ impl<'a> Checker<'a> {
                             edit: prune_edit.clone(),
                         });
                     }
+                }
+                if let Some(cloud_span) = needs.core_span(CoreCapability::Cloud)
+                    && !inferred_cloud
+                {
+                    self.operation_unused_needs.push(UnusedOperationNeed {
+                        file: out::FileId(op_file),
+                        span: cloud_span,
+                        operation: op_name.clone(),
+                        capability: CoreCapability::Cloud.as_str().to_owned(),
+                        edit: prune_edit.clone(),
+                    });
                 }
                 if let Some(draft_span) = needs.core_span(CoreCapability::Draft)
                     && !inferred_draft
@@ -1206,19 +1244,17 @@ impl<'a> Checker<'a> {
         dynamic_refusals: &mut Vec<(usize, Span, String)>,
     ) {
         let Some(ext) = self.externs.get(ext_idx) else { return };
-        let Some(lib_file) = self.files.get(ext.file) else { return };
-        if !lib_file.is_library() {
-            return;
-        }
-        if ext.place == Side::Client
+        let Some(decl_file) = self.files.get(ext.file) else { return };
+        if decl_file.is_library()
+            && ext.place == Side::Client
             && let Some(builtin) =
-                primer_plan::RequiredCapability::from_extern(lib_file.path, &ext.syntax.name.text)
+                primer_plan::RequiredCapability::from_extern(decl_file.path, &ext.syntax.name.text)
         {
             uses.push(CapabilityUse {
                 capability_id: builtin.id().to_owned(),
                 file: use_file,
                 span: use_span,
-                lib_path: lib_file.path.to_owned(),
+                lib_path: decl_file.path.to_owned(),
                 decl_name: ext.syntax.name.text.clone(),
             });
         }
@@ -1227,7 +1263,7 @@ impl<'a> Checker<'a> {
                 self.resolve_pattern_at_call(
                     use_file,
                     use_span,
-                    lib_file.path,
+                    decl_file.path,
                     &ext.syntax.name.text,
                     pat,
                     &ext.signature.parameters,
@@ -1249,19 +1285,17 @@ impl<'a> Checker<'a> {
         dynamic_refusals: &mut Vec<(usize, Span, String)>,
     ) {
         let Some(send) = self.sends.get(send_idx) else { return };
-        let Some(lib_file) = self.files.get(send.file) else { return };
-        if !lib_file.is_library() {
-            return;
-        }
-        if send.place == Side::Client
+        let Some(decl_file) = self.files.get(send.file) else { return };
+        if decl_file.is_library()
+            && send.place == Side::Client
             && let Some(builtin) =
-                primer_plan::RequiredCapability::from_extern(lib_file.path, &send.syntax.name.text)
+                primer_plan::RequiredCapability::from_extern(decl_file.path, &send.syntax.name.text)
         {
             uses.push(CapabilityUse {
                 capability_id: builtin.id().to_owned(),
                 file: use_file,
                 span: use_span,
-                lib_path: lib_file.path.to_owned(),
+                lib_path: decl_file.path.to_owned(),
                 decl_name: send.syntax.name.text.clone(),
             });
         }
@@ -1270,7 +1304,7 @@ impl<'a> Checker<'a> {
                 self.resolve_pattern_at_call(
                     use_file,
                     use_span,
-                    lib_file.path,
+                    decl_file.path,
                     &send.syntax.name.text,
                     pat,
                     &send.signature.parameters,
