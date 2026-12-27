@@ -618,6 +618,7 @@ impl<'p> Emit<'p> {
             duration_ms: None,
             hearing_needs: Vec::new(),
             task_needs: Vec::new(),
+            action_needs: Vec::new(),
         })
     }
 }

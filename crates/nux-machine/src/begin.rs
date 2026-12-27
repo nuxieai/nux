@@ -547,6 +547,25 @@ pub fn begin_at_rest(
     id: RecordId,
     out: Option<&Offered>,
 ) -> Result<(Begun, Marks), Declined> {
+    begin_at_rest_with_gate(plan, counts, marks, known, held, side, now, id, out, None)
+}
+
+/// Like [`begin_at_rest`], filtering candidate tasks through an optional
+/// [`crate::CapabilityGate`] so unavailable tasks neither start nor advance
+/// their host marks while eligible sibling tasks still start cleanly.
+#[allow(clippy::too_many_arguments)]
+pub fn begin_at_rest_with_gate(
+    plan: &Plan,
+    counts: &Counts,
+    marks: &Marks,
+    known: &Known,
+    held: &Held,
+    side: Side,
+    now: Moment,
+    id: RecordId,
+    out: Option<&Offered>,
+    gate: Option<&crate::CapabilityGate>,
+) -> Result<(Begun, Marks), Declined> {
     let t = plan.tables();
     if !counts_hold(plan, counts) || !marks_hold(plan, marks) {
         return Err(Declined::Counts);
@@ -573,7 +592,7 @@ pub fn begin_at_rest(
     }
     let record = Record::make(plan, id, known, held, now).map_err(|_| Declined::Unmade)?;
     let judged = judged(plan, &record, side, now).ok_or(Declined::Unmade)?;
-    let (picked, after) = pick(t, counts, marks, &judged, now);
+    let (picked, after) = pick(t, counts, marks, &judged, now, gate);
     let entry = picked?;
     let (Some(_row), Some(kept)) = (t.entries.get(entry.index()), counts.entries.get(entry.index())) else {
         return Err(Declined::Counts);
@@ -623,12 +642,29 @@ fn judged(plan: &Plan, record: &Record, side: Side, now: Moment) -> Option<Vec<O
 /// Working choice (a) lives here, and only here: a `once` task and another
 /// task rising together give one record after the other, in task row
 /// order. Changing it changes this function, never the plan format.
-fn pick(t: &Tables, counts: &Counts, marks: &Marks, judged: &[Option<bool>], now: Moment) -> (Result<EntryId, Declined>, Marks) {
+fn pick(
+    t: &Tables,
+    counts: &Counts,
+    marks: &Marks,
+    judged: &[Option<bool>],
+    now: Moment,
+    gate: Option<&crate::CapabilityGate>,
+) -> (Result<EntryId, Declined>, Marks) {
     let allows = |entry: EntryId| match (t.entries.get(entry.index()), counts.entries.get(entry.index())) {
         (Some(row), Some(held)) => limit(row.frequency, held, now),
         _ => Err(Declined::Counts),
     };
-    let risen = |index: usize| judged.get(index).copied().flatten() == Some(true) && !marks.held.get(index).copied().unwrap_or(true);
+    let gate_allows = |index: usize| {
+        gate.is_none_or(|g| {
+            let task = TaskId(u32::try_from(index).unwrap_or(u32::MAX));
+            g.task_can_arm(task)
+        })
+    };
+    let risen = |index: usize| {
+        gate_allows(index)
+            && judged.get(index).copied().flatten() == Some(true)
+            && !marks.held.get(index).copied().unwrap_or(true)
+    };
     let mut picked: Result<EntryId, Declined> = Err(Declined::Rest);
     let mut why = None;
     for (index, row) in t.tasks.iter().enumerate() {
@@ -653,6 +689,9 @@ fn pick(t: &Tables, counts: &Counts, marks: &Marks, judged: &[Option<bool>], now
         let Some(holds) = *holds else {
             continue;
         };
+        if !gate_allows(index) {
+            continue;
+        }
         let task = TaskId(u32::try_from(index).unwrap_or(u32::MAX));
         let waits = risen(index)
             && t.tasks
@@ -674,6 +713,21 @@ fn pick(t: &Tables, counts: &Counts, marks: &Marks, judged: &[Option<bool>], now
 /// made, or a `when` trips. `held` is what the host handed the
 /// `begin_at_rest` that declined, so the marks are what that judging read.
 pub fn rested(plan: &Plan, counts: &Counts, marks: &Marks, known: &Known, held: &Held, side: Side, now: Moment) -> Option<Marks> {
+    rested_with_gate(plan, counts, marks, known, held, side, now, None)
+}
+
+/// Like [`rested`], preserving marks for tasks currently blocked by `gate`.
+#[allow(clippy::too_many_arguments)]
+pub fn rested_with_gate(
+    plan: &Plan,
+    counts: &Counts,
+    marks: &Marks,
+    known: &Known,
+    held: &Held,
+    side: Side,
+    now: Moment,
+    gate: Option<&crate::CapabilityGate>,
+) -> Option<Marks> {
     let t = plan.tables();
     if !counts_hold(plan, counts) || !marks_hold(plan, marks) || counts.any_open() {
         return None;
@@ -682,10 +736,15 @@ pub fn rested(plan: &Plan, counts: &Counts, marks: &Marks, known: &Known, held: 
     let record = Record::make(plan, RecordId(0), known, held, now).ok()?;
     let judged = judged(plan, &record, side, now)?;
     let mut after = marks.clone();
-    for (mark, holds) in after.held.iter_mut().zip(judged) {
-        if let Some(holds) = holds {
-            *mark = holds;
+    for (index, (mark, holds)) in after.held.iter_mut().zip(judged).enumerate() {
+        let Some(holds) = holds else {
+            continue;
+        };
+        let task = TaskId(u32::try_from(index).unwrap_or(u32::MAX));
+        if gate.is_some_and(|g| !g.task_can_arm(task)) {
+            continue;
         }
+        *mark = holds;
     }
     (after != *marks).then_some(after)
 }

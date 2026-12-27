@@ -56,7 +56,10 @@ mod transaction;
 mod view;
 
 pub use address::{matched, navigate, readable, takes};
-pub use begin::{Begun, Declined, Offered, Trigger, begin, begin_at_rest, begin_on_platform, entry_facts_change, is_native_platform, rested};
+pub use begin::{
+    Begun, Declined, Offered, Trigger, begin, begin_at_rest, begin_at_rest_with_gate,
+    begin_on_platform, entry_facts_change, is_native_platform, rested, rested_with_gate,
+};
 pub use counts::{Counts, EntryCounts, Marks, noted, unstarted};
 pub use effect::{
     CallId, CommandValue, DropExit, Effect, Ending, HapticPreset, Id, MAX_HAPTICS_PER_STEP, NoteId, NoteKind,
@@ -85,7 +88,11 @@ pub use record::{
 };
 pub use state::{Held, HeldAnswer, MutationRecord, Out, ReadRecord, ReadStatus, State, Waiting, constant_arguments, held_verdict, true_at_start, value_at_start};
 pub use swipe::{Gesture, SwipeDoes, swipe_would};
-pub use step::{DeadlineIs, Reach, Situation, Source, StepResult, Verdict, accepts, carried_taken, could_be_given, scene_reach, step, step_local_restore, step_observing_server_reads, verdict, view_trips};
+pub use step::{
+    DeadlineIs, Reach, Situation, Source, StepResult, Verdict, accepts, carried_taken,
+    could_be_given, scene_reach, step, step_local_restore, step_observing_server_reads,
+    step_with_gate, verdict, view_trips,
+};
 pub use made::{made_object_id, presentation_source_id};
 pub use view::{
     CarryCurveKey, CarryDefKey, CarryDefs, CarryEasing, CarryTrack, CarryTrackKey, CarryValue, ComponentView, Environment, InstanceView, Left, LiveMotion, Nested, Place,
@@ -94,6 +101,44 @@ pub use view::{
 pub use tally::{COUNT, Folded, FoldedAt, Item, PERSON, TRACK, Tally, Told, Track, count_of, plan_counts, raw_tracked_name, tracked_name};
 pub use transaction::{Outcome, run_action};
 pub use tasks::{TaskRecord, TaskState, next_due};
+
+/// Optional per-plan capability filter enforced uniformly across at-rest
+/// startup, in-experience task evaluation, owed delivery settlement, and
+/// scene/action dispatch (used by test harnesses for `.test.pr` `provide`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CapabilityGate {
+    /// Whether each task (by `TaskId` index) may arm/evaluate under the active
+    /// capability override. For `within` tasks missing only `ui`, `task_can_arm`
+    /// is `true` while `task_can_run` is `false` so wall-clock timers still arm
+    /// and owe delivery.
+    pub task_can_arm: Vec<bool>,
+    /// Whether each task (by `TaskId` index) has all capabilities satisfied to
+    /// execute its action immediately.
+    pub task_can_run: Vec<bool>,
+    /// Whether each root action (by `ActionId` index) has all capabilities
+    /// satisfied to execute.
+    pub action_allowed: Vec<bool>,
+}
+
+impl CapabilityGate {
+    #[inline]
+    pub fn task_can_arm(&self, task: primer_plan::TaskId) -> bool {
+        use primer_plan::RowId;
+        self.task_can_arm.get(task.index()).copied().unwrap_or(true)
+    }
+
+    #[inline]
+    pub fn task_can_run(&self, task: primer_plan::TaskId) -> bool {
+        use primer_plan::RowId;
+        self.task_can_run.get(task.index()).copied().unwrap_or(true)
+    }
+
+    #[inline]
+    pub fn action_allowed(&self, action: primer_plan::ActionId) -> bool {
+        use primer_plan::RowId;
+        self.action_allowed.get(action.index()).copied().unwrap_or(true)
+    }
+}
 
 #[cfg(test)]
 mod tests;
