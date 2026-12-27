@@ -1886,6 +1886,15 @@ fn same_answered_by(old_t: &Tables, old_by: primer_plan::AnsweredBy, new_t: &Tab
         (primer_plan::AnsweredBy::Library(a), primer_plan::AnsweredBy::Library(b)) => {
             old_t.string(a).is_some() && old_t.string(a) == new_t.string(b)
         }
+        (
+            primer_plan::AnsweredBy::Function { tool: a_tool, function: a_fn },
+            primer_plan::AnsweredBy::Function { tool: b_tool, function: b_fn },
+        ) => {
+            old_t.string(a_tool).is_some()
+                && old_t.string(a_tool) == new_t.string(b_tool)
+                && old_t.string(a_fn).is_some()
+                && old_t.string(a_fn) == new_t.string(b_fn)
+        }
         _ => false,
     }
 }

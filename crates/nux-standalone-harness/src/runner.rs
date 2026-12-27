@@ -94,7 +94,9 @@ fn extern_key(plan: &Plan, ext: ExternId) -> (Option<String>, Place, String) {
     };
     let library = match row.by {
         primer_plan::AnsweredBy::Library(path) => t.string(path).map(str::to_owned),
-        primer_plan::AnsweredBy::App | primer_plan::AnsweredBy::Steps => None,
+        primer_plan::AnsweredBy::App
+        | primer_plan::AnsweredBy::Steps
+        | primer_plan::AnsweredBy::Function { .. } => None,
     };
     (library, row.place, named(plan, row.name))
 }

@@ -1166,3 +1166,256 @@ test \"offline propagates to device-only task under provide device\"
     let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
     assert!(passed(&tested), "provide-offline-dev failures:\n{}", failures.join("\n\n"));
 }
+
+#[test]
+fn nuxie_records_runs_deterministically_with_provide_given_answers_and_fails() {
+    let main = r#"use customerRecord, publicRecords from "nuxie/records"
+
+shape CampaignCard
+  headline: string
+  creator_name: option<string>
+  offer_product_id: string
+
+shape Wrapped2026
+  total_workouts: number
+  archetype: string
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  resource wrapped: option<Wrapped2026> = customerRecord("wrapped_2026", "2026")
+  resource campaigns: CampaignCard[] = publicRecords("campaigns")
+  state seen_archetype: string = ""
+
+  on started
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action capture_wrapped
+    match wrapped
+      case some(w)
+        seen_archetype = w.archetype
+      case none
+        seen_archetype = "none"
+
+  view
+    for e in stack(nav) key=e.id
+      Home(
+        wrapped=wrapped,
+        campaigns=campaigns,
+        campaigns_failed=failed(campaigns),
+        capture=capture_wrapped
+      )
+
+component Home
+  props
+    wrapped: option<Wrapped2026>
+    campaigns: CampaignCard[]
+    campaigns_failed: boolean
+    capture: action
+
+  derive wrapped_label = match wrapped { case some(w) => `${w.archetype} (${w.total_workouts})`, case none => "No recap" }
+  derive campaign_label = campaigns_failed ? "Campaigns unavailable" : `${length(campaigns)} campaigns`
+
+  view
+    column
+      text wrapped_label id="wrapped"
+      text campaign_label id="campaign_status"
+      button id="capture" press=capture
+        text "Capture"
+"#;
+    let test_file = r#"test "given hydrates nuxie/records resources under provide"
+  provide ui, cloud, records.customer.wrapped_2026, records.public.campaigns
+  given wrapped = some(Wrapped2026(total_workouts=42, archetype="Trailblazer"))
+  given campaigns = [CampaignCard(headline="Winter Drop", creator_name=some("Maya"), offer_product_id="pro_yearly")]
+  event started
+  expect route home
+  expect text "wrapped" == "Trailblazer (42)"
+  expect text "campaign_status" == "1 campaigns"
+  tap "capture"
+  expect state seen_archetype == "Trailblazer"
+
+test "answers none and list values resolve dynamically"
+  provide ui, cloud, records.customer.wrapped_2026, records.public.campaigns
+  event started
+  expect route home
+  customerRecord answers none
+  publicRecords answers [CampaignCard(headline="Spring", creator_name=none, offer_product_id="pro")]
+  expect text "wrapped" == "No recap"
+  expect text "campaign_status" == "1 campaigns"
+  tap "capture"
+  expect state seen_archetype == "none"
+
+test "answers some and fails settle cleanly"
+  provide ui, cloud, records.customer.wrapped_2026, records.public.campaigns
+  event started
+  customerRecord answers some(Wrapped2026(total_workouts=10, archetype="Sprinter"))
+  publicRecords fails "offline"
+  expect state failed(campaigns)
+  expect text "wrapped" == "Sprinter (10)"
+  expect text "campaign_status" == "Campaigns unavailable"
+
+test "missing records capability blocks action reading customerRecord"
+  provide ui, cloud
+  given wrapped = some(Wrapped2026(total_workouts=7, archetype="Blocked"))
+  given campaigns = []
+  event started
+  expect route home
+  tap "capture"
+  expect state seen_archetype == ""
+  provide ui, cloud, records.customer.wrapped_2026
+  tap "capture"
+  expect state seen_archetype == "Blocked"
+"#;
+    let files = [("main.pr", main), ("main.test.pr", test_file)];
+    let built = match compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(built) => built,
+        Compiled::Refused(refused) => panic!("nuxie/records test refused:\n{}", refused.text(&files)),
+    };
+    let tested = test_folder(&built, &files, "nuxie-records");
+    let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&tested), "nuxie-records failures:\n{}", failures.join("\n\n"));
+}
+
+#[test]
+fn w54_function_target_externs_run_with_provide_answers_fails_and_expect_called() {
+    let main = r#"shape ChatMessage
+  id: string
+  body: string
+
+shape ThreadMessages
+  messages: ChatMessage[]
+
+shape SendAck
+  ok: boolean
+  message_id: option<string>
+
+source listMessages(thread_id: string): ThreadMessages  needs cloud, functions.support.list_messages
+send sendMessage(thread_id: string, body: string): SendAck  needs cloud, functions.support.send_message
+
+routes nav
+  chat "/"
+
+event client started()
+
+component App
+  resource thread = listMessages(thread_id="t1")
+  mutation sent: SendAck  then record_ack
+  state draft_body: string = ""
+  state last_id: string = ""
+
+  on started
+    open
+
+  action open
+    nav = push(nav, path("chat"))
+
+  action set_draft(value: string)
+    draft_body = value
+
+  action submit_message
+    send sent = sendMessage(thread_id="t1", body=draft_body)
+
+  action record_ack
+    match sent
+      case some(ack)
+        match ack.message_id
+          case some(id)
+            last_id = id
+          case none
+            last_id = "none"
+      case none
+        last_id = "empty"
+
+  view
+    for e in stack(nav) key=e.id
+      Chat(
+        count=length(thread.messages),
+        draft=draft_body,
+        send_failed=failed(sent),
+        on_draft=set_draft,
+        on_send=submit_message
+      )
+
+component Chat
+  props
+    count: number
+    draft: string
+    send_failed: boolean
+    on_draft: action(string)
+    on_send: action
+
+  derive status_label = send_failed ? "Send failed" : "Ready"
+
+  view
+    column
+      text `${count} messages` id="count"
+      input id="draft" label="Message" value=draft change=on_draft
+      text status_label id="status"
+      button id="send_btn" press=on_send
+        text "Send"
+"#;
+    let test_file = r#"test "function target source and send succeed with provide, answers, and expect called"
+  provide ui, cloud, functions.support.list_messages, functions.support.send_message
+  event started
+  expect route chat
+  expect called listMessages thread_id="t1"
+  listMessages answers messages=[ChatMessage(id="m1", body="Hi there")]
+  expect text "count" == "1 messages"
+  type "draft" "Need help"
+  tap "send_btn"
+  expect called sendMessage thread_id="t1" body="Need help"
+  sendMessage answers ok=true message_id="m2"
+  expect state last_id == "m2"
+  expect text "status" == "Ready"
+
+test "function target send failure surfaces through failed(sent)"
+  provide ui, cloud, functions.support.list_messages, functions.support.send_message
+  event started
+  listMessages answers messages=[]
+  type "draft" "Retry me"
+  tap "send_btn"
+  expect called sendMessage thread_id="t1" body="Retry me"
+  sendMessage fails "offline"
+  expect state failed(sent)
+  expect text "status" == "Send failed"
+
+test "provide gates functions.support.send_message until explicitly granted"
+  provide ui, cloud, functions.support.list_messages
+  event started
+  listMessages answers messages=[]
+  type "draft" "Blocked first"
+  tap "send_btn"
+  expect not called sendMessage
+  provide ui, cloud, functions.support.list_messages, functions.support.send_message
+  tap "send_btn"
+  expect called sendMessage thread_id="t1" body="Blocked first"
+  sendMessage answers ok=true message_id=none
+  expect state last_id == "none"
+"#;
+    let files = [("main.pr", main), ("main.test.pr", test_file)];
+    let built = match compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(built) => built,
+        Compiled::Refused(refused) => panic!("function target test refused:\n{}", refused.text(&files)),
+    };
+    let tested = test_folder(&built, &files, "function-targets");
+    let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&tested), "function-targets failures:\n{}", failures.join("\n\n"));
+}

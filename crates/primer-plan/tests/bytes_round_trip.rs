@@ -544,11 +544,16 @@ fn every_case() -> Tables {
     t.exits = vec![ExitRow { entry: EntryId(0), condition: code(4, 3, 2) }];
     t.entry_wait_reads = vec![primer_plan::EntryWaitReadRow { entry: EntryId(0), read: ReadId(0) }];
     t.goal = Some(PlanGoal { event: StrId(1), within_ms: 1_209_600_000 });
-    t.externs = [AnsweredBy::App, AnsweredBy::Steps, AnsweredBy::Library(StrId(2))]
+    t.externs = [
+        AnsweredBy::App,
+        AnsweredBy::Steps,
+        AnsweredBy::Library(StrId(2)),
+        AnsweredBy::Function { tool: StrId(0), function: StrId(1) },
+    ]
         .into_iter()
         .enumerate()
         .map(|(n, by)| ExternRow {
-            name: StrId(n as u32),
+            name: StrId((n % 3) as u32),
             params: TypeId(6),
             place: Place::ALL[n % 2],
             answer: (n > 0).then_some(TypeId(6)),

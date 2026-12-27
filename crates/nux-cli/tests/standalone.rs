@@ -2401,3 +2401,160 @@ component Home
     assert_eq!(resolved_unused.len(), 1, "resolved parity must still flag unused_dup: {strict_json}");
     assert_eq!(resolved_unused[0]["resource"], "unused_dup");
 }
+
+#[test]
+fn nux_check_enforces_nuxie_records_and_function_target_capabilities_and_standalone_refusal() {
+    let dir = TempDir::new("records-and-functions");
+    dir.write(
+        "main.pr",
+        r#"use customerRecord, publicRecords from "nuxie/records"
+
+shape Wrapped2026
+  total_workouts: number
+
+shape CampaignCard
+  headline: string
+
+shape SendAck
+  ok: boolean
+
+send sendMessage(thread_id: string, body: string): SendAck  needs cloud, functions.support.send_message
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  resource wrapped: option<Wrapped2026> = customerRecord("wrapped_2026", "2026")
+  resource campaigns: CampaignCard[] = publicRecords("campaigns")
+  mutation sent: SendAck
+
+  on started
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action submit
+    send sent = sendMessage(thread_id="t1", body="hello")
+
+  view
+    for e in stack(nav) key=e.id
+      Home(wrapped=wrapped, count=length(campaigns), submit=submit)
+
+component Home
+  props
+    wrapped: option<Wrapped2026>
+    count: number
+    submit: action
+
+  derive workouts_label = match wrapped { case some(w) => `${w.total_workouts}`, case none => "0" }
+
+  view
+    column
+      text workouts_label id="workouts"
+      text `${count}` id="count"
+      button id="send" press=submit
+        text "Send"
+"#,
+    );
+    dir.write(
+        "main.test.pr",
+        r#"test "records and function target run cleanly"
+  provide ui, cloud, records.customer.wrapped_2026, records.public.campaigns, functions.support.send_message
+  given wrapped = some(Wrapped2026(total_workouts=19))
+  given campaigns = [CampaignCard(headline="Winter")]
+  event started
+  expect text "workouts" == "19"
+  expect text "count" == "1"
+  tap "send"
+  expect called sendMessage thread_id="t1" body="hello"
+  sendMessage answers ok=true
+"#,
+    );
+    dir.write(
+        "nux.toml",
+        r#"[app]
+platform = "nuxie"
+
+[capabilities]
+required = [
+  "records.customer.wrapped_2026",
+  "records.public.campaigns",
+  "functions.support.send_message",
+]
+"#,
+    );
+    let dir_s = dir.path.to_str().unwrap();
+
+    // 1. Complete `[capabilities].required` passes `nux check` and `.test.pr`.
+    let (code, out) = call(&["check", dir_s]);
+    assert_eq!(code, CLEAN, "expected clean nux check:\n{out}");
+
+    // 2. Omitting `records.customer.wrapped_2026` refuses with `capability.undeclared`.
+    dir.write(
+        "nux.toml",
+        r#"[app]
+platform = "nuxie"
+
+[capabilities]
+required = [
+  "records.public.campaigns",
+  "functions.support.send_message",
+]
+"#,
+    );
+    let (code, out) = call(&["check", dir_s, "--json"]);
+    assert_eq!(code, REFUSED, "missing records capability must refuse:\n{out}");
+    assert!(
+        out.contains("capability.undeclared") && out.contains("records.customer.wrapped_2026"),
+        "{out}"
+    );
+
+    // 3. Omitting `functions.support.send_message` refuses with `capability.undeclared`.
+    dir.write(
+        "nux.toml",
+        r#"[app]
+platform = "nuxie"
+
+[capabilities]
+required = [
+  "records.customer.wrapped_2026",
+  "records.public.campaigns",
+]
+"#,
+    );
+    let (code, out) = call(&["check", dir_s, "--json"]);
+    assert_eq!(code, REFUSED, "missing function capability must refuse:\n{out}");
+    assert!(
+        out.contains("capability.undeclared") && out.contains("functions.support.send_message"),
+        "{out}"
+    );
+
+    // 4. `--standalone` refuses `"nuxie/records"` and cloud function externs.
+    dir.write(
+        "nux.toml",
+        r#"[app]
+platform = "nuxie"
+
+[capabilities]
+required = [
+  "records.customer.wrapped_2026",
+  "records.public.campaigns",
+  "functions.support.send_message",
+]
+"#,
+    );
+    let (code, out) = call(&["check", dir_s, "--standalone", "--json"]);
+    assert_eq!(code, REFUSED, "--standalone must refuse cloud records & functions:\n{out}");
+    assert!(out.contains("standalone.platform_library"), "{out}");
+
+    // 5. `nux explain` documents both `records.shape` and `nuxie/records`.
+    let (explain_shape_code, explain_shape_out) = call(&["explain", "records.shape"]);
+    assert_eq!(explain_shape_code, CLEAN, "{explain_shape_out}");
+    assert!(explain_shape_out.contains("records.shape"), "{explain_shape_out}");
+    let (explain_lib_code, explain_lib_out) = call(&["explain", "nuxie/records"]);
+    assert_eq!(explain_lib_code, CLEAN, "{explain_lib_out}");
+    assert!(explain_lib_out.contains("customerRecord"), "{explain_lib_out}");
+}

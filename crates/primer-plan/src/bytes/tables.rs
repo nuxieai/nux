@@ -532,6 +532,11 @@ fn write_extern(w: &mut W, row: &ExternRow) -> Result<(), BytesError> {
             w.u8(codes::answered_by::LIBRARY);
             write_id(w, *path);
         }
+        AnsweredBy::Function { tool, function } => {
+            w.u8(codes::answered_by::FUNCTION);
+            write_id(w, *tool);
+            write_id(w, *function);
+        }
     }
     Ok(())
 }
@@ -546,6 +551,10 @@ fn read_extern(r: &mut R<'_>) -> ReadResult<ExternRow> {
         codes::answered_by::APP => AnsweredBy::App,
         codes::answered_by::STEPS => AnsweredBy::Steps,
         codes::answered_by::LIBRARY => AnsweredBy::Library(read_id(r)?),
+        codes::answered_by::FUNCTION => AnsweredBy::Function {
+            tool: read_id(r)?,
+            function: read_id(r)?,
+        },
         found => return r.unknown(TagTable::AnsweredBy, found),
     };
     Ok(ExternRow {

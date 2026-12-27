@@ -2373,10 +2373,16 @@ impl<'p> Emit<'p> {
     fn answered_by(&mut self, id: ExternId, of: StepsOf) -> Gen {
         let program = self.program;
         let declared = match of {
-            StepsOf::Extern(ext) => program.externs.get(ext.0).map(|declared| (declared.file, declared.place)),
-            StepsOf::Send(send) => program.sends.get(send.0).map(|declared| (declared.file, declared.place)),
+            StepsOf::Extern(ext) => program
+                .externs
+                .get(ext.0)
+                .map(|declared| (declared.file, declared.place, declared.needs.as_ref())),
+            StepsOf::Send(send) => program
+                .sends
+                .get(send.0)
+                .map(|declared| (declared.file, declared.place, declared.needs.as_ref())),
         };
-        let Some((file, place)) = declared else {
+        let Some((file, place, needs)) = declared else {
             return Err(self.fault("a row for a declaration the program does not declare"));
         };
         if let Some(library) = program.files.get(file.0).filter(|file| file.is_library()) {
@@ -2385,6 +2391,14 @@ impl<'p> Emit<'p> {
             return Ok(());
         }
         let steps = self.m().each(&program.steps).any(|decl| decl.of == of);
+        if let Some(target) = needs.and_then(|n| n.function_target()) {
+            if steps || place != Side::Server {
+                return Err(self.fault("a function-targeted extern must run on the server without inline steps"));
+            }
+            self.names(&[target.tool_handle.as_str(), target.function_name.as_str()]);
+            self.b.answered_by_function(id, &target.tool_handle, &target.function_name);
+            return Ok(());
+        }
         let by = match (steps, place) {
             (false, _) => AnsweredBy::App,
             (true, Side::Server) => AnsweredBy::Steps,

@@ -311,6 +311,18 @@ impl Plan {
         self.tables.shared_elements_of(component)
     }
 
+    /// Structured [`crate::FunctionTarget`] for extern `ext`, when answered by
+    /// an App Tool backend function (`needs cloud, functions.<tool>.<fn>`).
+    pub fn function_target(&self, ext: ExternId) -> Option<crate::FunctionTarget> {
+        self.tables.function_target(ext)
+    }
+
+    /// All `(extern_name, FunctionTarget)` pairs declared in this plan, in
+    /// extern table order.
+    pub fn function_targets(&self) -> Vec<(&str, crate::FunctionTarget)> {
+        self.tables.function_targets()
+    }
+
     /// Whether an action presents: its body holds a `go`. An action that
     /// presents needs a client; one that needs a client may not present
     /// (it sends to a `client` declaration).
@@ -935,6 +947,12 @@ pub enum Problem {
     NotSteps,
     /// An `externs` row answered by a library whose path is empty.
     EmptyPath,
+    /// An `externs` row answered by a backend function whose place is not
+    /// `server`.
+    FunctionNotOnServer,
+    /// An `externs` row answered by a backend function whose tool handle or
+    /// function name is invalid.
+    InvalidFunctionTarget,
     /// A goal whose event name is empty.
     EmptyEvent,
     /// A goal whose event name is a reserved internal lifecycle event.
@@ -1067,6 +1085,8 @@ impl Problem {
             Problem::StepsUnanswered => "is answered by steps that no entry answers",
             Problem::NotSteps => "has a name an entry answers but is not answered by steps",
             Problem::EmptyPath => "names a library by an empty path",
+            Problem::FunctionNotOnServer => "is answered by a backend function but is not a server row",
+            Problem::InvalidFunctionTarget => "names an invalid backend function target",
             Problem::EmptyEvent => "names an empty event",
             Problem::ReservedEvent => "names a reserved lifecycle event",
             Problem::SavedOutsideRecord => "is saved as the person goes but is not part of the record",

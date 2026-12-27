@@ -17,7 +17,7 @@
 use crate::ids::{ReadId, RowId};
 use crate::limits::{MAX_MUTATIONS, PlanLimits};
 use crate::load::{LoadError, LoadResult, Meter, Needs, Problem, Provides, Table, malformed, sort_work};
-use crate::tables::{AnsweredBy, Mode, Place, PlanKind, Tables, TypeKind};
+use crate::tables::{AnsweredBy, FunctionTarget, Mode, Place, PlanKind, Tables, TypeKind};
 
 /// Every source, and every declaration with an answer type, that the plan
 /// names is one the host performs, where it runs. A told one is not looked up: it is written
@@ -161,6 +161,27 @@ pub(crate) fn check_extern_rows(t: &Tables, meter: &mut Meter, limits: PlanLimit
                 Some("") => return meter.fail(Table::Externs, row, "by", Problem::EmptyPath),
                 Some(_) => {}
             },
+            AnsweredBy::Function { .. } if ext.place != Place::Server => {
+                return meter.fail(Table::Externs, row, "by", Problem::FunctionNotOnServer);
+            }
+            AnsweredBy::Function { tool, function } => {
+                let Some(tool_str) = t.string(tool) else {
+                    return meter.fail(Table::Externs, row, "by", Problem::OutOfRange);
+                };
+                let Some(fn_str) = t.string(function) else {
+                    return meter.fail(Table::Externs, row, "by", Problem::OutOfRange);
+                };
+                meter.charge(
+                    tool_str.len().saturating_add(fn_str.len()).saturating_add(1),
+                    Table::Externs,
+                    row,
+                )?;
+                if !FunctionTarget::is_valid_tool_handle(tool_str)
+                    || !FunctionTarget::is_valid_function_name(fn_str)
+                {
+                    return meter.fail(Table::Externs, row, "by", Problem::InvalidFunctionTarget);
+                }
+            }
         }
     }
     check_steps_rows(t, meter)?;

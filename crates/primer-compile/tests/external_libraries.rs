@@ -2596,3 +2596,474 @@ component App
     .unwrap_or_else(|r| panic!("operator-prefixed domain and shape named `needs` must compile: {r:#?}"));
     assert_eq!(round2_checked.required_capabilities, vec!["in-app.read"]);
 }
+
+#[test]
+fn nuxie_records_stdlib_enforces_types_static_handles_capabilities_and_catalog_isolation() {
+    use primer_compile::ShippedAdmission;
+
+    let valid_main = r#"use publicRecord, publicRecords, customerRecord, customerRecords from "nuxie/records"
+
+shape CampaignCard
+  headline: string
+  creator_name: option<string>
+  offer_product_id: string
+
+shape Wrapped2026
+  total_workouts: number
+  archetype: string
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  state active_slug = "tiktok_winter"
+  resource wrapped: option<Wrapped2026> = customerRecord("wrapped_2026", "2026")
+  resource promo: option<CampaignCard> = publicRecord("campaigns", active_slug)
+  resource campaigns: CampaignCard[] = publicRecords("campaigns")
+  resource all_wrapped: Wrapped2026[] = customerRecords("wrapped_2026")
+
+  on started
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home(wrapped=wrapped, promo=promo, total=length(campaigns) + length(all_wrapped))
+
+component Home
+  props
+    wrapped: option<Wrapped2026>
+    promo: option<CampaignCard>
+    total: number
+
+  derive wrapped_label = match wrapped { case some(w) => `${w.archetype}: ${w.total_workouts}`, case none => "No recap yet" }
+  derive promo_label = match promo { case some(c) => c.headline, case none => "No promo" }
+
+  view
+    column
+      text wrapped_label id="wrapped"
+      text promo_label id="promo"
+      text `${total}` id="total"
+"#;
+
+    // 1. Valid Customer Experience compiles cleanly, derives exact domain capabilities,
+    //    and emits `Place::Server` + `AnsweredBy::Library("nuxie/records")` extern rows.
+    let checked = check_with_options(
+        &[("main.pr", valid_main)],
+        CheckOptions {
+            catalog: CatalogSpec::HOSTED,
+            declared_capabilities: Some(&[
+                "records.customer.wrapped_2026",
+                "records.public.campaigns",
+            ]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("valid nuxie/records program should check clean: {r:#?}"));
+    assert_eq!(
+        checked.required_capabilities,
+        vec![
+            "records.customer.wrapped_2026".to_owned(),
+            "records.public.campaigns".to_owned(),
+        ]
+    );
+
+    let plan = emit(&checked, &HEADER).unwrap_or_else(|r| panic!("nuxie/records emit failed: {r:#?}"));
+    let t = plan.tables();
+    for expected in ["customerRecord", "publicRecord", "publicRecords", "customerRecords"] {
+        let row = t
+            .externs
+            .iter()
+            .find(|row| t.string(row.name) == Some(expected))
+            .unwrap_or_else(|| panic!("missing nuxie/records extern {expected}"));
+        assert_eq!(row.place, Place::Server, "{expected} must run on server");
+        assert!(row.source, "{expected} must be a source");
+        match row.by {
+            AnsweredBy::Library(lib) => assert_eq!(t.string(lib), Some("nuxie/records")),
+            other => panic!("expected AnsweredBy::Library(\"nuxie/records\") for {expected}, got {other:?}"),
+        }
+    }
+
+    // 2. Missing `[capabilities].required` entry refuses with `capability.undeclared`.
+    let undeclared = check_with_options(
+        &[("main.pr", valid_main)],
+        CheckOptions {
+            catalog: CatalogSpec::HOSTED,
+            declared_capabilities: Some(&["records.public.campaigns"]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("omitting records.customer.wrapped_2026 must refuse");
+    assert!(
+        undeclared
+            .refusals
+            .iter()
+            .any(|r| r.id == "capability.undeclared" && r.message.contains("records.customer.wrapped_2026")),
+        "{undeclared:#?}"
+    );
+
+    // 3. Dynamic or malformed `type_handle` refuses with `capability.dynamic_argument`.
+    let dynamic_handle = r#"use customerRecord from "nuxie/records"
+
+shape Wrapped2026
+  total_workouts: number
+
+component App
+  state kind = "wrapped_2026"
+  resource wrapped: option<Wrapped2026> = customerRecord(kind, "2026")
+"#;
+    let dyn_err = check_with_options(&[("main.pr", dynamic_handle)], CheckOptions::default(), "main")
+        .expect_err("dynamic type_handle must refuse");
+    assert!(
+        dyn_err.refusals.iter().any(|r| r.id == "capability.dynamic_argument"),
+        "{dyn_err:#?}"
+    );
+
+    for bad_literal in ["Bad_Type", "bad.dotted", ""] {
+        let bad_src = format!(
+            "use publicRecords from \"nuxie/records\"\n\nshape Card\n  title: string\n\ncomponent App\n  resource cards: Card[] = publicRecords(\"{bad_literal}\")\n"
+        );
+        let bad_err = check_with_options(&[("main.pr", &bad_src)], CheckOptions::default(), "main")
+            .expect_err("invalid type_handle literal must refuse");
+        assert!(
+            bad_err.refusals.iter().any(|r| r.id == "capability.dynamic_argument"),
+            "expected capability.dynamic_argument for `{bad_literal}`: {bad_err:#?}"
+        );
+    }
+
+    // 4. Missing or mismatched target types refuse with `resource.shape_missing` / `records.shape`
+    //    and bare-shape quick-fix edits supply `option<Shape>` / `Shape[]`.
+    let missing_singular = r#"use customerRecord from "nuxie/records"
+
+shape Wrapped2026
+  total_workouts: number
+
+component App
+  resource wrapped = customerRecord("wrapped_2026", "2026")
+"#;
+    let missing_s_err = check_with_options(&[("main.pr", missing_singular)], CheckOptions::default(), "main")
+        .expect_err("missing singular record type must refuse");
+    assert!(
+        missing_s_err
+            .refusals
+            .iter()
+            .any(|r| r.id == "resource.shape_missing" && r.message.contains("option<")),
+        "{missing_s_err:#?}"
+    );
+
+    let missing_plural = r#"use publicRecords from "nuxie/records"
+
+shape CampaignCard
+  headline: string
+
+component App
+  resource campaigns = publicRecords("campaigns")
+"#;
+    let missing_p_err = check_with_options(&[("main.pr", missing_plural)], CheckOptions::default(), "main")
+        .expect_err("missing plural record type must refuse");
+    assert!(
+        missing_p_err
+            .refusals
+            .iter()
+            .any(|r| r.id == "resource.shape_missing" && r.message.contains("[]")),
+        "{missing_p_err:#?}"
+    );
+
+    let bare_singular = r#"use customerRecord from "nuxie/records"
+
+shape Wrapped2026
+  total_workouts: number
+
+component App
+  resource wrapped: Wrapped2026 = customerRecord("wrapped_2026", "2026")
+"#;
+    let bare_s_err = check_with_options(&[("main.pr", bare_singular)], CheckOptions::default(), "main")
+        .expect_err("bare shape on singular record lookup must refuse");
+    let bare_s_refusal = bare_s_err
+        .refusals
+        .iter()
+        .find(|r| r.id == "records.shape")
+        .expect("records.shape refusal");
+    assert_eq!(
+        bare_s_refusal.write.as_ref().map(|e| e.text.as_str()),
+        Some("option<Wrapped2026>")
+    );
+
+    let bare_plural = r#"use publicRecords from "nuxie/records"
+
+shape CampaignCard
+  headline: string
+
+component App
+  resource campaigns: CampaignCard = publicRecords("campaigns")
+"#;
+    let bare_p_err = check_with_options(&[("main.pr", bare_plural)], CheckOptions::default(), "main")
+        .expect_err("bare shape on plural record lookup must refuse");
+    let bare_p_refusal = bare_p_err
+        .refusals
+        .iter()
+        .find(|r| r.id == "records.shape")
+        .expect("records.shape refusal");
+    assert_eq!(
+        bare_p_refusal.write.as_ref().map(|e| e.text.as_str()),
+        Some("CampaignCard[]")
+    );
+
+    for (wrong_type, call) in [
+        ("Wrapped2026[]", "customerRecord(\"wrapped_2026\", \"2026\")"),
+        ("option<string>", "customerRecord(\"wrapped_2026\", \"2026\")"),
+        ("option<Wrapped2026>", "publicRecords(\"campaigns\")"),
+        ("string[]", "publicRecords(\"campaigns\")"),
+    ] {
+        let bad_ty_src = format!(
+            "use customerRecord, publicRecords from \"nuxie/records\"\n\nshape Wrapped2026\n  total_workouts: number\n\ncomponent App\n  resource item: {wrong_type} = {call}\n"
+        );
+        let bad_ty_err = check_with_options(&[("main.pr", &bad_ty_src)], CheckOptions::default(), "main")
+            .expect_err("incompatible record target type must refuse");
+        assert!(
+            bad_ty_err.refusals.iter().any(|r| r.id == "records.shape"),
+            "expected records.shape for `{wrong_type} = {call}`: {bad_ty_err:#?}"
+        );
+    }
+
+    // 5. Strict catalog isolation: `"nuxie/records"` is ONLY admitted in `customer-cloud`
+    //    (`CatalogSpec::HOSTED`) and rejected in standalone, sandboxed, closed, workspace-tool,
+    //    and editor-panel catalogs.
+    const WORKSPACE_TOOL_CATALOG: CatalogSpec<'static> = CatalogSpec {
+        name: "nuxie/workspace@1",
+        standalone: true,
+        allow_host_features: false,
+        allow_library_widgets: true,
+        require_declared_capabilities: true,
+        shipped: ShippedAdmission::Allowlist {
+            libraries: &["nux/text", "nux/graphics"],
+            items: &[("nux/app", primer_compile::PORTABLE_NUX_APP_ITEMS)],
+        },
+        allowed_external_prefixes: Some(&["workspace"]),
+    };
+    let import_only = "use publicRecord from \"nuxie/records\"\ncomponent App\n";
+    for (catalog, budget, expected_id) in [
+        (CatalogSpec::STANDALONE, AdmissionBudget::Mobile, "standalone.platform_library"),
+        (CatalogSpec::STANDALONE, AdmissionBudget::Desktop, "standalone.platform_library"),
+        (CatalogSpec::SANDBOXED, AdmissionBudget::Mobile, "catalog.library_disallowed"),
+        (CatalogSpec::CLOSED, AdmissionBudget::Mobile, "catalog.library_disallowed"),
+        (WORKSPACE_TOOL_CATALOG, AdmissionBudget::Desktop, "catalog.library_disallowed"),
+    ] {
+        let err = check_with_options(
+            &[("main.pr", import_only)],
+            CheckOptions {
+                catalog,
+                budget,
+                ..CheckOptions::default()
+            },
+            "main",
+        )
+        .expect_err("nuxie/records must be refused outside hosted catalog");
+        assert!(
+            err.refusals.iter().any(|r| r.id == expected_id),
+            "expected {expected_id} for catalog {} ({budget:?}): {err:#?}",
+            catalog.name
+        );
+    }
+}
+
+#[test]
+fn customer_w54_function_target_externs_validate_derive_capabilities_and_emit_plan_metadata() {
+    use primer_plan::FunctionTarget;
+
+    let valid_main = r#"shape ChatMessage
+  id: string
+  body: string
+
+shape ThreadMessages
+  messages: ChatMessage[]
+
+shape SendAck
+  ok: boolean
+  message_id: option<string>
+
+source listMessages(thread_id: string): ThreadMessages  needs cloud, functions.support.list_messages
+send sendMessage(thread_id: string, body: string): SendAck  needs cloud, functions.support.send_message
+send recordDecision(id: string)  needs cloud, functions.offer-review.submit_decision
+
+event client started()
+
+component App
+  resource thread = listMessages(thread_id="t1")
+  mutation sent: SendAck
+
+  on started
+    submit
+
+  action submit
+    send sent = sendMessage(thread_id="t1", body="hello")
+    recordDecision(id="offer_1")
+"#;
+
+    // 1. Valid pure W54 `needs cloud, functions.<tool>.<fn>` checks clean, derives exact
+    //    domain capabilities (excluding core `cloud`), and emits `AnsweredBy::Function`
+    //    surviving binary `encode_plan`/`decode_plan`/`Plan::load` round-trip.
+    let checked = check_with_options(
+        &[("main.pr", valid_main)],
+        CheckOptions {
+            catalog: CatalogSpec::HOSTED,
+            declared_capabilities: Some(&[
+                "functions.offer-review.submit_decision",
+                "functions.support.list_messages",
+                "functions.support.send_message",
+            ]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("valid W54 function externs should check clean: {r:#?}"));
+    assert_eq!(
+        checked.required_capabilities,
+        vec![
+            "functions.offer-review.submit_decision".to_owned(),
+            "functions.support.list_messages".to_owned(),
+            "functions.support.send_message".to_owned(),
+        ]
+    );
+
+    let plan = emit(&checked, &HEADER).unwrap_or_else(|r| panic!("function extern emit failed: {r:#?}"));
+    let expected_targets = vec![
+        (
+            "listMessages",
+            FunctionTarget {
+                tool_handle: "support".to_owned(),
+                function_name: "list_messages".to_owned(),
+            },
+        ),
+        (
+            "sendMessage",
+            FunctionTarget {
+                tool_handle: "support".to_owned(),
+                function_name: "send_message".to_owned(),
+            },
+        ),
+        (
+            "recordDecision",
+            FunctionTarget {
+                tool_handle: "offer-review".to_owned(),
+                function_name: "submit_decision".to_owned(),
+            },
+        ),
+    ];
+    assert_eq!(plan.function_targets(), expected_targets);
+    for (idx, row) in plan.tables().externs.iter().enumerate() {
+        assert_eq!(row.place, Place::Server);
+        assert_eq!(
+            plan.function_target(primer_plan::ExternId(u32::try_from(idx).unwrap())),
+            Some(expected_targets[idx].1.clone())
+        );
+    }
+
+    let bytes = primer_plan::encode_plan(plan.tables()).expect("encode function plan");
+    let decoded = primer_plan::decode_plan(&bytes).expect("decode function plan");
+    let provides = primer_plan::Provides::nothing().performing([
+        ("listMessages", Place::Server),
+        ("sendMessage", Place::Server),
+    ]);
+    let reloaded = primer_plan::Plan::load(decoded, &provides).expect("load decoded function plan");
+    assert_eq!(reloaded.function_targets(), expected_targets);
+
+    // 2. Omitting a required `functions.<tool>.<fn>` from `[capabilities].required` refuses.
+    let undeclared = check_with_options(
+        &[("main.pr", valid_main)],
+        CheckOptions {
+            catalog: CatalogSpec::HOSTED,
+            declared_capabilities: Some(&[
+                "functions.offer-review.submit_decision",
+                "functions.support.list_messages",
+            ]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .expect_err("omitting functions.support.send_message must refuse");
+    assert!(
+        undeclared
+            .refusals
+            .iter()
+            .any(|r| r.id == "capability.undeclared" && r.message.contains("functions.support.send_message")),
+        "{undeclared:#?}"
+    );
+
+    // 3. Refused in standalone / sandboxed / closed catalogs as a server declaration.
+    for catalog in [CatalogSpec::STANDALONE, CatalogSpec::SANDBOXED, CatalogSpec::CLOSED] {
+        let err = check_with_options(
+            &[("main.pr", valid_main)],
+            CheckOptions {
+                catalog,
+                declared_capabilities: Some(&[
+                    "functions.offer-review.submit_decision",
+                    "functions.support.list_messages",
+                    "functions.support.send_message",
+                ]),
+                ..CheckOptions::default()
+            },
+            "main",
+        )
+        .expect_err("cloud function externs must be refused in non-hosted catalogs");
+        assert!(
+            err.refusals.iter().any(|r| r.id == "standalone.server_declaration"),
+            "expected standalone.server_declaration for {}: {err:#?}",
+            catalog.name
+        );
+    }
+
+    // 4. Malformed function target annotations refuse cleanly with `capability.invalid_annotation`.
+    let invalid_cases = [
+        (
+            "missing cloud",
+            "shape Ack\n  ok: boolean\nsend go(): Ack  needs functions.support.go\ncomponent App\n",
+        ),
+        (
+            "reserved self tool handle",
+            "shape Ack\n  ok: boolean\nsend go(): Ack  needs cloud, functions.self.go\ncomponent App\n",
+        ),
+        (
+            "missing fn segment",
+            "shape Ack\n  ok: boolean\nsend go(): Ack  needs cloud, functions.support\ncomponent App\n",
+        ),
+        (
+            "too many segments",
+            "shape Ack\n  ok: boolean\nsend go(): Ack  needs cloud, functions.support.v1.go\ncomponent App\n",
+        ),
+        (
+            "hyphenated fn segment",
+            "shape Ack\n  ok: boolean\nsend go(): Ack  needs cloud, functions.support.send-msg\ncomponent App\n",
+        ),
+        (
+            "dynamic param placeholder",
+            "shape Ack\n  ok: boolean\nsend go(name: string): Ack  needs cloud, functions.support.<name>\ncomponent App\n",
+        ),
+        (
+            "multiple functions targets",
+            "shape Ack\n  ok: boolean\nsend go(): Ack  needs cloud, functions.support.a, functions.support.b\ncomponent App\n",
+        ),
+        (
+            "inline steps body",
+            "shape Ack\n  ok: boolean\nsend go(): Ack  needs cloud, functions.support.go\n  Ack(ok=true)\ncomponent App\n",
+        ),
+        (
+            "contradictory explicit client",
+            "shape Ack\n  ok: boolean\nsend client go(): Ack  needs cloud, functions.support.go\ncomponent App\n",
+        ),
+    ];
+    for (label, src) in invalid_cases {
+        let err = check_with_options(&[("main.pr", src)], CheckOptions::default(), "main")
+            .expect_err(&format!("invalid function target `{label}` must refuse"));
+        assert!(
+            err.refusals.iter().any(|r| r.id == "capability.invalid_annotation"),
+            "expected capability.invalid_annotation for `{label}`: {err:#?}"
+        );
+    }
+}

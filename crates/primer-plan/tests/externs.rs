@@ -227,6 +227,123 @@ fn a_library_is_named_by_a_path_in_range_and_not_empty() {
     assert!(Plan::load(answered_as([store, by_person, by_app]), &host()).is_ok());
 }
 
+/// A backend function target runs only on the server and carries a valid
+/// `(tool_handle, function_name)` pair; it round-trips through bytes and dump
+/// and exposes structured `FunctionTarget` metadata on `Tables` and `Plan`.
+#[test]
+fn function_targets_validate_dump_and_round_trip() {
+    use primer_plan::FunctionTarget;
+
+    assert_eq!(
+        FunctionTarget::parse_capability("functions.support.send_message"),
+        Some(FunctionTarget {
+            tool_handle: "support".to_owned(),
+            function_name: "send_message".to_owned(),
+        })
+    );
+    assert_eq!(
+        FunctionTarget::parse_capability("functions.ai-queue.retry_job"),
+        Some(FunctionTarget {
+            tool_handle: "ai-queue".to_owned(),
+            function_name: "retry_job".to_owned(),
+        })
+    );
+    for invalid in [
+        "functions.self.list_queue",
+        "functions.support",
+        "functions.support.send_message.extra",
+        "functions.Support.send_message",
+        "functions.support.send-message",
+        "functions.1tool.send_message",
+        "functions.tool-.send_message",
+        "records.public.campaigns",
+    ] {
+        assert_eq!(FunctionTarget::parse_capability(invalid), None, "{invalid}");
+    }
+
+    let valid_fn: fn(&mut Builder) -> AnsweredBy = |b| AnsweredBy::Function {
+        tool: b.string("support"),
+        function: b.string("send_message"),
+    };
+    let tables = answered_as([by_app, valid_fn, by_app]);
+    let bytes = primer_plan::encode_plan(&tables).unwrap();
+    let decoded = primer_plan::decode_plan(&bytes).unwrap();
+    assert_eq!(decoded, tables);
+
+    let plan = Plan::load(decoded, &host()).unwrap();
+    let expected = FunctionTarget {
+        tool_handle: "support".to_owned(),
+        function_name: "send_message".to_owned(),
+    };
+    assert_eq!(plan.function_target(ExternId(0)), None);
+    assert_eq!(plan.function_target(ExternId(1)), Some(expected.clone()));
+    assert_eq!(plan.function_targets(), vec![("seen", expected.clone())]);
+    assert_eq!(expected.capability_id(), "functions.support.send_message");
+
+    let dump = tables.dump();
+    assert!(dump.contains(" place=server by=function s"), "{dump}");
+
+    // Client row answered by Function is refused.
+    expect(
+        &malformed(answered_as([valid_fn, by_app, by_app])),
+        Table::Externs,
+        0,
+        "by",
+        None,
+        Problem::FunctionNotOnServer,
+    );
+    // Out-of-range StrId on tool or function is refused.
+    let bad_tool_id: fn(&mut Builder) -> AnsweredBy = |b| AnsweredBy::Function {
+        tool: StrId(9999),
+        function: b.string("send_message"),
+    };
+    expect(
+        &malformed(answered_as([by_app, bad_tool_id, by_app])),
+        Table::Externs,
+        1,
+        "by",
+        None,
+        Problem::OutOfRange,
+    );
+    let bad_fn_id: fn(&mut Builder) -> AnsweredBy = |b| AnsweredBy::Function {
+        tool: b.string("support"),
+        function: StrId(9999),
+    };
+    expect(
+        &malformed(answered_as([by_app, bad_fn_id, by_app])),
+        Table::Externs,
+        1,
+        "by",
+        None,
+        Problem::OutOfRange,
+    );
+    // Invalid tool handle ("self", uppercase) or invalid function name (hyphen) is refused.
+    let self_tool: fn(&mut Builder) -> AnsweredBy = |b| AnsweredBy::Function {
+        tool: b.string("self"),
+        function: b.string("send_message"),
+    };
+    expect(
+        &malformed(answered_as([by_app, self_tool, by_app])),
+        Table::Externs,
+        1,
+        "by",
+        None,
+        Problem::InvalidFunctionTarget,
+    );
+    let bad_fn_name: fn(&mut Builder) -> AnsweredBy = |b| AnsweredBy::Function {
+        tool: b.string("support"),
+        function: b.string("send-message"),
+    };
+    expect(
+        &malformed(answered_as([by_app, bad_fn_name, by_app])),
+        Table::Externs,
+        1,
+        "by",
+        None,
+        Problem::InvalidFunctionTarget,
+    );
+}
+
 #[test]
 fn a_routes_close_action_takes_nothing() {
     let route_with = |close: fn(&Base) -> ActionId| {

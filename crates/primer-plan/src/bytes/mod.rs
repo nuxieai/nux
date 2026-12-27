@@ -211,7 +211,8 @@
 //!
 //! ## Answered by
 //!
-//! 1 the app, 2 steps: nothing more. 3 a library: its path, a string.
+//! 1 the app, 2 steps: nothing more. 3 a library: its path, a string. 4 a
+//! backend function: its tool handle and function name, each a string.
 //!
 //! ## Mode
 //!
@@ -531,8 +532,10 @@ pub use write::Writer;
 /// version 36 adds `ComponentRow.system_bars` (`status_bar`, `home_bar`,
 /// `root_color_scheme`, `root_backdrop_light`, `root_backdrop_dark`);
 /// version 37 renames `Instr::Here`/`FactRef::Here` to `AppOpen` and adds
-/// `TaskRow.{within, else_}` for finite owed task delivery.
-pub const PLAN_FORMAT_VERSION: u16 = 37;
+/// `TaskRow.{within, else_}` for finite owed task delivery; version 38 adds
+/// `AnsweredBy::Function { tool, function }` (tag 4) for `W54`
+/// `needs cloud, functions.<tool>.<fn>` externs.
+pub const PLAN_FORMAT_VERSION: u16 = 38;
 
 /// The first four bytes of a plan.
 pub const PLAN_MAGIC: [u8; 4] = *b"PRMP";

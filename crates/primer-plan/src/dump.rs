@@ -1220,6 +1220,10 @@ fn write_dump(out: &mut dyn Write, t: &Tables) -> fmt::Result {
             AnsweredBy::App => {}
             AnsweredBy::Steps => w.s(" by=steps"),
             AnsweredBy::Library(path) => w.su(" by=library s", path.0),
+            AnsweredBy::Function { tool, function } => {
+                w.su(" by=function s", tool.0);
+                w.su(" s", function.0);
+            }
         }
         w.nl()?;
     }

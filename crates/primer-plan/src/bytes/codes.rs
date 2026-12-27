@@ -385,6 +385,7 @@ pub(super) mod answered_by {
     pub(in super::super) const APP: u8 = 1;
     pub(in super::super) const STEPS: u8 = 2;
     pub(in super::super) const LIBRARY: u8 = 3;
+    pub(in super::super) const FUNCTION: u8 = 4;
 }
 
 /// The numbers of a prop's type (`flow.rs`).

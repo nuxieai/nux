@@ -80,6 +80,28 @@ component App
 ",
         ),
         (
+            "nuxie/records",
+            "\
+use publicRecords, customerRecord from \"nuxie/records\"
+
+shape CampaignCard
+  headline: string
+
+shape Wrapped2026
+  total_workouts: number
+
+event client started()
+
+component App
+  resource campaigns: CampaignCard[] = publicRecords(\"campaigns\")
+  resource wrapped: option<Wrapped2026> = customerRecord(\"wrapped_2026\", \"2026\")
+  on started
+    go
+  action go
+    exit
+",
+        ),
+        (
             "nuxie/messages",
             "\
 use push from \"nuxie/messages\"

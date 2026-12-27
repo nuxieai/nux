@@ -99,10 +99,10 @@ impl<'a> Checker<'a> {
 
         let extern_count = self.externs.len();
         for idx in self.meter.each(0..extern_count) {
-            let Some((file, place, clause)) = self
+            let Some((file, place, has_body, clause)) = self
                 .externs
                 .get(idx)
-                .map(|info| (info.file, info.place, &info.syntax.needs))
+                .map(|info| (info.file, info.place, info.syntax.body.is_some(), &info.syntax.needs))
             else {
                 continue;
             };
@@ -120,6 +120,16 @@ impl<'a> Checker<'a> {
                             ids::CAPABILITY_INVALID_ANNOTATION.remedy(),
                         );
                     } else if let Some((span, message)) = needs.validate_side_consistency(place) {
+                        self.refuse(
+                            file,
+                            span,
+                            ids::CAPABILITY_INVALID_ANNOTATION,
+                            message,
+                            ids::CAPABILITY_INVALID_ANNOTATION.remedy(),
+                        );
+                    } else if let Some((span, message)) =
+                        self.validate_function_target_needs(file, place, has_body, &needs)
+                    {
                         self.refuse(
                             file,
                             span,
@@ -146,10 +156,10 @@ impl<'a> Checker<'a> {
 
         let send_count = self.sends.len();
         for idx in self.meter.each(0..send_count) {
-            let Some((file, place, clause)) = self
+            let Some((file, place, has_body, clause)) = self
                 .sends
                 .get(idx)
-                .map(|info| (info.file, info.place, &info.syntax.needs))
+                .map(|info| (info.file, info.place, info.syntax.body.is_some(), &info.syntax.needs))
             else {
                 continue;
             };
@@ -167,6 +177,16 @@ impl<'a> Checker<'a> {
                             ids::CAPABILITY_INVALID_ANNOTATION.remedy(),
                         );
                     } else if let Some((span, message)) = needs.validate_side_consistency(place) {
+                        self.refuse(
+                            file,
+                            span,
+                            ids::CAPABILITY_INVALID_ANNOTATION,
+                            message,
+                            ids::CAPABILITY_INVALID_ANNOTATION.remedy(),
+                        );
+                    } else if let Some((span, message)) =
+                        self.validate_function_target_needs(file, place, has_body, &needs)
+                    {
                         self.refuse(
                             file,
                             span,
@@ -1467,6 +1487,76 @@ impl<'a> Checker<'a> {
                 into.insert(resolved);
             }
         }
+    }
+
+    fn validate_function_target_needs(
+        &self,
+        file: usize,
+        place: Side,
+        has_body: bool,
+        needs: &DeclaredNeeds,
+    ) -> Option<(Span, String)> {
+        if self.files.get(file).is_some_and(|info| info.is_library()) {
+            return None;
+        }
+        let mut target_pat: Option<&CapabilityPattern> = None;
+        for pat in self.meter.each(&needs.domain) {
+            if !pat.pattern.starts_with("functions.") {
+                continue;
+            }
+            if target_pat.is_some() {
+                return Some((
+                    pat.span,
+                    "a declaration can target at most one `functions.<tool>.<fn>` backend function"
+                        .to_owned(),
+                ));
+            }
+            target_pat = Some(pat);
+        }
+        let pat = target_pat?;
+        if pat.has_params() {
+            return Some((
+                pat.span,
+                format!(
+                    "`needs {}` on a function extern must name a static `functions.<tool>.<fn>` target without `<param>` placeholders",
+                    pat.pattern
+                ),
+            ));
+        }
+        let Some(static_id) = pat.static_id() else {
+            return Some((
+                pat.span,
+                format!(
+                    "invalid function target capability `{}` (expected `functions.<tool>.<fn>`)",
+                    pat.pattern
+                ),
+            ));
+        };
+        if primer_plan::FunctionTarget::parse_capability(static_id).is_none() {
+            return Some((
+                pat.span,
+                format!(
+                    "invalid function target capability `{static_id}` (expected `functions.<tool>.<fn>` where `<tool>` is a lowercase tool handle other than `self` and `<fn>` matches `[a-z][a-z0-9_]{{0,63}}`)"
+                ),
+            ));
+        }
+        if !needs.is_cloud() || place != Side::Server {
+            return Some((
+                pat.span,
+                format!(
+                    "`needs {static_id}` invokes a cloud backend function and must also declare `cloud` (`needs cloud, {static_id}`)"
+                ),
+            ));
+        }
+        if has_body {
+            return Some((
+                pat.span,
+                format!(
+                    "`needs {static_id}` targets an App Tool backend function and cannot also define inline server steps"
+                ),
+            ));
+        }
+        None
     }
 
     fn validate_needs_params(
