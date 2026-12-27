@@ -4483,3 +4483,558 @@ end
         }
     });
 }
+
+#[cfg(feature = "apple-authored-msl")]
+#[test]
+fn static_leaf_filtered_image_cache_matches_cold_metal_pixels_across_transforms_and_invalidations() {
+    use runtime_test_support::nxcb_wire::{WireCommandBuffer, WireObjectRef};
+
+    const LAYOUT_COMPONENT: u16 = 409;
+    const LAYOUT_STYLE: u16 = 420;
+    const LAYOUT_PARTICIPANT: u16 = 1066;
+    const LAYOUT_CSS_STYLE: u16 = 61000;
+    const DISPLAY: u16 = 61000;
+    const POSITION: u16 = 61002;
+    const OVERFLOW_X: u16 = 61003;
+    const OVERFLOW_Y: u16 = 61004;
+    const WIDTH_KIND: u16 = 61021;
+    const HEIGHT_KIND: u16 = 61024;
+    const INSET_TOP_KIND: u16 = 61051;
+    const INSET_LEFT_KIND: u16 = 61060;
+    const VISIBILITY: u16 = 61109;
+    const PROP_CORNER_RADIUS_TL: u16 = 640;
+    const PROP_ROTATION: u16 = 15;
+    const PROP_OPACITY: u16 = 18;
+    const FILL: u16 = 20;
+    const SOLID_COLOR: u16 = 18;
+    const SOLID_COLOR_VALUE: u16 = 37;
+    const TYPE_IMAGE: u16 = 100;
+    const PROP_IMAGE_ASSET_ID: u16 = 206;
+    const PROP_IMAGE_FIT: u16 = 974;
+    const TYPE_BOX_FILTER: u16 = 61006;
+    const PROP_FILTER_SATURATE: u16 = 61123;
+    const PROP_FILTER_DROP_SHADOW_OFFSET_X: u16 = 61128;
+    const PROP_FILTER_DROP_SHADOW_OFFSET_Y: u16 = 61129;
+    const PROP_FILTER_DROP_SHADOW_BLUR: u16 = 61130;
+    const PROP_FILTER_DROP_SHADOW_COLOR: u16 = 61131;
+
+    // Minimal valid uncompressed RGBA8 PNG encoder (zero external crate deps).
+    let encode_rgba_png = |w: u32, h: u32, rgba: &[u8]| -> Vec<u8> {
+        let crc32 = |data: &[u8]| -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        };
+        let adler32 = |data: &[u8]| -> u32 {
+            let mut a = 1u32;
+            let mut b = 0u32;
+            for &byte in data {
+                a = (a + u32::from(byte)) % 65521;
+                b = (b + a) % 65521;
+            }
+            (b << 16) | a
+        };
+        let push_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]| {
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(tag);
+            out.extend_from_slice(payload);
+            let crc = crc32(&out[start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        };
+        let mut raw = Vec::with_capacity((w as usize * 4 + 1) * h as usize);
+        for y in 0..h as usize {
+            raw.push(0); // Filter type 0 (None)
+            let row = y * w as usize * 4;
+            raw.extend_from_slice(&rgba[row..row + w as usize * 4]);
+        }
+        let mut zlib = Vec::with_capacity(raw.len() + 64);
+        zlib.push(0x78);
+        zlib.push(0x01);
+        let mut offset = 0usize;
+        while offset < raw.len() {
+            let len = (raw.len() - offset).min(65535);
+            let is_last = u8::from(offset + len >= raw.len());
+            zlib.push(is_last);
+            zlib.extend_from_slice(&(len as u16).to_le_bytes());
+            zlib.extend_from_slice(&(!(len as u16)).to_le_bytes());
+            zlib.extend_from_slice(&raw[offset..offset + len]);
+            offset += len;
+        }
+        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        push_chunk(&mut png, b"IDAT", &zlib);
+        push_chunk(&mut png, b"IEND", &[]);
+        png
+    };
+
+    // Two visually rich, distinct 64x64 RGBA test photos (diagonal stripes + warm/cool palette).
+    let make_photo_png = |variant: u8| -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let diag = ((x + y) / 8) % 2 == 0;
+                if variant == 0 {
+                    let r = if diag { 235 } else { 40 + (x * 3) as u8 };
+                    let g = if diag { 70 + (y * 2) as u8 } else { 190 };
+                    let b = 60 + ((x + y) % 128) as u8;
+                    rgba.extend_from_slice(&[r, g, b, 255]);
+                } else {
+                    let r = 30 + (y * 2) as u8;
+                    let g = if diag { 220 } else { 60 };
+                    let b = if diag { 245 } else { 140 + (x) as u8 };
+                    rgba.extend_from_slice(&[r, g, b, 255]);
+                }
+            }
+        }
+        encode_rgba_png(64, 64, &rgba)
+    };
+    let photo_a_png = make_photo_png(0);
+    let photo_b_png = make_photo_png(1);
+
+    const PT_W: u32 = 160;
+    const PT_H: u32 = 160;
+
+    let make_player = |px_w: u32, px_h: u32| -> (
+        *mut NuxRenderer,
+        *mut NuxFile,
+        *mut NuxArtboardInstance,
+        *mut NuxPlayer,
+    ) {
+        let r = renderer(px_w, px_h);
+        let mut file = ptr::null_mut();
+        let mut result = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_file_new_empty_metal(
+                    r,
+                    PT_W as f32,
+                    PT_H as f32,
+                    &raw mut file,
+                    &raw mut result,
+                )
+            },
+            NuxStatus::Ok
+        );
+        unsafe { assert_result(result, NuxStatus::Ok) };
+        for (name, bytes) in [("photo_a.png", &photo_a_png), ("photo_b.png", &photo_b_png)] {
+            let view = NuxStringView {
+                data: name.as_ptr().cast(),
+                len: name.len(),
+            };
+            assert_eq!(
+                unsafe {
+                    nux_file_register_image(file, view, bytes.as_ptr(), bytes.len(), 0.0, 0.0)
+                },
+                NuxStatus::Ok
+            );
+        }
+        let mut artboard = ptr::null_mut();
+        let mut player = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_artboard_instance_new(file, 0, &raw mut artboard) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            unsafe { nux_player_new_static(artboard, &raw mut player) },
+            NuxStatus::Ok
+        );
+        (r, file, artboard, player)
+    };
+
+    let free_player =
+        |r: *mut NuxRenderer, file: *mut NuxFile, ab: *mut NuxArtboardInstance, p: *mut NuxPlayer| {
+            assert_eq!(unsafe { nux_player_free(p) }, NuxStatus::Ok);
+            assert_eq!(unsafe { nux_artboard_instance_free(ab) }, NuxStatus::Ok);
+            assert_eq!(unsafe { nux_file_free(file) }, NuxStatus::Ok);
+            assert_eq!(unsafe { nux_renderer_free(r) }, NuxStatus::Ok);
+        };
+
+    #[allow(clippy::too_many_arguments)]
+    let build_scene = |left: f32,
+                       top: f32,
+                       w: f32,
+                       h: f32,
+                       rot: f32,
+                       opacity: f32,
+                       saturate: f32,
+                       asset: &str,
+                       hidden: bool,
+                       with_badge: bool|
+     -> Vec<u8> {
+        let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+        b.create(1, LAYOUT_COMPONENT, Some(WireObjectRef::Loaded(0)), None)
+            .create(2, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(1)), None)
+            .set_unsigned(WireObjectRef::Id(2), DISPLAY, 1)
+            .set_unsigned(WireObjectRef::Id(2), WIDTH_KIND, 1)
+            .set_number(WireObjectRef::Id(2), WIDTH_KIND + 1, PT_W as f32)
+            .set_unsigned(WireObjectRef::Id(2), HEIGHT_KIND, 1)
+            .set_number(WireObjectRef::Id(2), HEIGHT_KIND + 1, PT_H as f32)
+            .create(3, FILL, Some(WireObjectRef::Id(1)), None)
+            .create(4, SOLID_COLOR, Some(WireObjectRef::Id(3)), None)
+            .set_color(WireObjectRef::Id(4), SOLID_COLOR_VALUE, 0xFF18_1C24)
+            .create(
+                10,
+                LAYOUT_COMPONENT,
+                Some(WireObjectRef::Loaded(0)),
+                Some(WireObjectRef::Id(1)),
+            )
+            .set_number(WireObjectRef::Id(10), PROP_ROTATION, rot)
+            .set_number(WireObjectRef::Id(10), PROP_OPACITY, opacity)
+            .create(11, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(10)), None)
+            .set_unsigned(WireObjectRef::Id(11), DISPLAY, 1)
+            .set_unsigned(WireObjectRef::Id(11), POSITION, 2)
+            .set_unsigned(WireObjectRef::Id(11), INSET_LEFT_KIND, 1)
+            .set_number(WireObjectRef::Id(11), INSET_LEFT_KIND + 1, left)
+            .set_unsigned(WireObjectRef::Id(11), INSET_TOP_KIND, 1)
+            .set_number(WireObjectRef::Id(11), INSET_TOP_KIND + 1, top)
+            .set_unsigned(WireObjectRef::Id(11), WIDTH_KIND, 1)
+            .set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, w)
+            .set_unsigned(WireObjectRef::Id(11), HEIGHT_KIND, 1)
+            .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, h)
+            .set_unsigned(WireObjectRef::Id(11), OVERFLOW_X, 2)
+            .set_unsigned(WireObjectRef::Id(11), OVERFLOW_Y, 2)
+            .create(12, LAYOUT_STYLE, Some(WireObjectRef::Id(10)), None)
+            .set_number(WireObjectRef::Id(12), PROP_CORNER_RADIUS_TL, 12.0)
+            .create(13, TYPE_BOX_FILTER, Some(WireObjectRef::Id(10)), None)
+            .set_number(WireObjectRef::Id(13), PROP_FILTER_SATURATE, saturate)
+            .set_number(WireObjectRef::Id(13), PROP_FILTER_DROP_SHADOW_OFFSET_X, 0.0)
+            .set_number(WireObjectRef::Id(13), PROP_FILTER_DROP_SHADOW_OFFSET_Y, 5.0)
+            .set_number(WireObjectRef::Id(13), PROP_FILTER_DROP_SHADOW_BLUR, 6.0)
+            .set_color(WireObjectRef::Id(13), PROP_FILTER_DROP_SHADOW_COLOR, 0x9000_0000)
+            .create(14, TYPE_IMAGE, Some(WireObjectRef::Id(10)), None)
+            .set_asset(WireObjectRef::Id(14), PROP_IMAGE_ASSET_ID, asset)
+            .set_unsigned(WireObjectRef::Id(14), PROP_IMAGE_FIT, 2)
+            .create(15, LAYOUT_PARTICIPANT, Some(WireObjectRef::Id(14)), None)
+            .create(16, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(14)), None)
+            .set_unsigned(WireObjectRef::Id(16), WIDTH_KIND, 2)
+            .set_number(WireObjectRef::Id(16), WIDTH_KIND + 1, 100.0)
+            .set_unsigned(WireObjectRef::Id(16), HEIGHT_KIND, 2)
+            .set_number(WireObjectRef::Id(16), HEIGHT_KIND + 1, 100.0)
+            .set_unsigned(WireObjectRef::Id(16), VISIBILITY, u32::from(hidden));
+        if with_badge {
+            b.create(20, LAYOUT_COMPONENT, Some(WireObjectRef::Id(10)), None)
+                .create(21, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(20)), None)
+                .set_unsigned(WireObjectRef::Id(21), DISPLAY, 1)
+                .set_unsigned(WireObjectRef::Id(21), POSITION, 2)
+                .set_unsigned(WireObjectRef::Id(21), INSET_LEFT_KIND, 1)
+                .set_number(WireObjectRef::Id(21), INSET_LEFT_KIND + 1, 10.0)
+                .set_unsigned(WireObjectRef::Id(21), INSET_TOP_KIND, 1)
+                .set_number(WireObjectRef::Id(21), INSET_TOP_KIND + 1, 10.0)
+                .set_unsigned(WireObjectRef::Id(21), WIDTH_KIND, 1)
+                .set_number(WireObjectRef::Id(21), WIDTH_KIND + 1, 24.0)
+                .set_unsigned(WireObjectRef::Id(21), HEIGHT_KIND, 1)
+                .set_number(WireObjectRef::Id(21), HEIGHT_KIND + 1, 24.0)
+                .create(22, FILL, Some(WireObjectRef::Id(20)), None)
+                .create(23, SOLID_COLOR, Some(WireObjectRef::Id(22)), None)
+                .set_color(WireObjectRef::Id(23), SOLID_COLOR_VALUE, 0xFF00_FF40);
+        }
+        b.finish()
+    };
+
+    let assert_parity = |label: &str,
+                         px_w: u32,
+                         px_h: u32,
+                         a: &[u8],
+                         a_stride: usize,
+                         b: &[u8],
+                         b_stride: usize| {
+        let mut max_d = 0u8;
+        let mut max_xy = (0usize, 0usize);
+        for y in 0..px_h as usize {
+            for x in 0..px_w as usize {
+                let ao = y * a_stride + x * 4;
+                let bo = y * b_stride + x * 4;
+                for c in 0..4 {
+                    let d = a[ao + c].abs_diff(b[bo + c]);
+                    if d > max_d {
+                        max_d = d;
+                        max_xy = (x, y);
+                    }
+                }
+            }
+        }
+        assert!(
+            max_d <= 1,
+            "{label}: cached filtered leaf image diverged from cold Metal render: max_diff={max_d} at {max_xy:?} (cached={:?}, ref={:?})",
+            &a[max_xy.1 * a_stride + max_xy.0 * 4..max_xy.1 * a_stride + max_xy.0 * 4 + 4],
+            &b[max_xy.1 * b_stride + max_xy.0 * 4..max_xy.1 * b_stride + max_xy.0 * 4 + 4],
+        );
+    };
+
+    autoreleasepool(|_| {
+        // @3x Retina (480x480 px) cached player mutated through every steady,
+        // translating, rotating, fading, and invalidation transition vs cold references!
+        const PX3_W: u32 = PT_W * 3;
+        const PX3_H: u32 = PT_H * 3;
+        let (r, f, ab, p) = make_player(PX3_W, PX3_H);
+        apply_nxcb_batch(
+            p,
+            build_scene(24.0, 24.0, 80.0, 80.0, 0.0, 1.0, 0.9, "photo_a.png", false, false),
+        );
+        // Frame 0 (cold) & Frame 1 (steady cache hit)
+        let (f0_px, f0_st) = render_rect_layout_scale_readback(r, p, PX3_W, PX3_H, 3.0);
+        let (f1_px, f1_st) = render_rect_layout_scale_readback(r, p, PX3_W, PX3_H, 3.0);
+        assert_parity("steady @3x cache hit", PX3_W, PX3_H, &f1_px, f1_st, &f0_px, f0_st);
+
+        // Frame 2a: pure fractional translation (cache hit!)
+        let mut b_trans = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+        b_trans
+            .set_number(WireObjectRef::Id(11), INSET_LEFT_KIND + 1, 46.3)
+            .set_number(WireObjectRef::Id(11), INSET_TOP_KIND + 1, 38.7);
+        apply_nxcb_batch(p, b_trans.finish());
+        let (trans_px, trans_st) = render_rect_layout_scale_readback(r, p, PX3_W, PX3_H, 3.0);
+        let (rc, fc, abc, pc) = make_player(PX3_W, PX3_H);
+        apply_nxcb_batch(
+            pc,
+            build_scene(46.3, 38.7, 80.0, 80.0, 0.0, 1.0, 0.9, "photo_a.png", false, false),
+        );
+        let (ref_px, ref_st) = render_rect_layout_scale_readback(rc, pc, PX3_W, PX3_H, 3.0);
+        assert_parity(
+            "fractional translate @3x cache hit",
+            PX3_W,
+            PX3_H,
+            &trans_px,
+            trans_st,
+            &ref_px,
+            ref_st,
+        );
+        free_player(rc, fc, abc, pc);
+
+        // Frame 2b: opacity fade on translated card (cache hit!)
+        let mut b_op = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+        b_op.set_number(WireObjectRef::Id(10), PROP_OPACITY, 0.65);
+        apply_nxcb_batch(p, b_op.finish());
+        let (op_px, op_st) = render_rect_layout_scale_readback(r, p, PX3_W, PX3_H, 3.0);
+        let (rc, fc, abc, pc) = make_player(PX3_W, PX3_H);
+        apply_nxcb_batch(
+            pc,
+            build_scene(46.3, 38.7, 80.0, 80.0, 0.0, 0.65, 0.9, "photo_a.png", false, false),
+        );
+        let (ref_px, ref_st) = render_rect_layout_scale_readback(rc, pc, PX3_W, PX3_H, 3.0);
+        assert_parity(
+            "fractional translate + opacity @3x cache hit",
+            PX3_W,
+            PX3_H,
+            &op_px,
+            op_st,
+            &ref_px,
+            ref_st,
+        );
+        free_player(rc, fc, abc, pc);
+
+        // Frame 2c: rotation on translated faded card (cache hit!)
+        let mut b_rot = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+        b_rot.set_number(WireObjectRef::Id(10), PROP_ROTATION, 0.18);
+        apply_nxcb_batch(p, b_rot.finish());
+        let (xform_px, xform_st) = render_rect_layout_scale_readback(r, p, PX3_W, PX3_H, 3.0);
+        let (rc, fc, abc, pc) = make_player(PX3_W, PX3_H);
+        apply_nxcb_batch(
+            pc,
+            build_scene(46.3, 38.7, 80.0, 80.0, 0.18, 0.65, 0.9, "photo_a.png", false, false),
+        );
+        let (ref_px, ref_st) = render_rect_layout_scale_readback(rc, pc, PX3_W, PX3_H, 3.0);
+        assert_parity(
+            "fractional translate + rotate + opacity @3x cache hit",
+            PX3_W,
+            PX3_H,
+            &xform_px,
+            xform_st,
+            &ref_px,
+            ref_st,
+        );
+        free_player(rc, fc, abc, pc);
+
+        // Frame 2d: negative-to-positive rotation sign flip (`-0.18 -> +0.18`)
+        // verifies owner-local capture eliminates Manhattan AA corner sign flicker.
+        let (rn, fn_, abn, pn) = make_player(PX3_W, PX3_H);
+        apply_nxcb_batch(
+            pn,
+            build_scene(24.0, 24.0, 80.0, 80.0, -0.18, 0.65, 0.9, "photo_a.png", false, false),
+        );
+        let _ = render_rect_layout_scale_readback(rn, pn, PX3_W, PX3_H, 3.0);
+        let mut bn = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+        bn.set_number(WireObjectRef::Id(11), INSET_LEFT_KIND + 1, 46.3)
+            .set_number(WireObjectRef::Id(11), INSET_TOP_KIND + 1, 38.7)
+            .set_number(WireObjectRef::Id(10), PROP_ROTATION, 0.18);
+        apply_nxcb_batch(pn, bn.finish());
+        let (neg_px, neg_st) = render_rect_layout_scale_readback(rn, pn, PX3_W, PX3_H, 3.0);
+        assert_parity(
+            "rotation sign-flip (-0.18 -> +0.18) @3x cache hit",
+            PX3_W,
+            PX3_H,
+            &neg_px,
+            neg_st,
+            &ref_px,
+            ref_st,
+        );
+        free_player(rn, fn_, abn, pn);
+
+        // Frame 3: filter param change (`saturate(0.9) -> saturate(0.2)`) invalidates cleanly!
+        let mut b_sat = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+        b_sat.set_number(WireObjectRef::Id(13), PROP_FILTER_SATURATE, 0.2);
+        apply_nxcb_batch(p, b_sat.finish());
+        let (sat_px, sat_st) = render_rect_layout_scale_readback(r, p, PX3_W, PX3_H, 3.0);
+        let (rc, fc, abc, pc) = make_player(PX3_W, PX3_H);
+        apply_nxcb_batch(
+            pc,
+            build_scene(46.3, 38.7, 80.0, 80.0, 0.18, 0.65, 0.2, "photo_a.png", false, false),
+        );
+        let (ref_px, ref_st) = render_rect_layout_scale_readback(rc, pc, PX3_W, PX3_H, 3.0);
+        assert_parity(
+            "filter param invalidation @3x",
+            PX3_W,
+            PX3_H,
+            &sat_px,
+            sat_st,
+            &ref_px,
+            ref_st,
+        );
+        free_player(rc, fc, abc, pc);
+
+        // Frame 4: image asset swap (`photo_a.png -> photo_b.png`) + resize invalidates cleanly!
+        let mut b_swap = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+        b_swap
+            .set_asset(WireObjectRef::Id(14), PROP_IMAGE_ASSET_ID, "photo_b.png")
+            .set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, 92.0)
+            .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, 88.0)
+            .set_number(WireObjectRef::Id(10), PROP_ROTATION, 0.0)
+            .set_number(WireObjectRef::Id(10), PROP_OPACITY, 1.0);
+        apply_nxcb_batch(p, b_swap.finish());
+        let (swap_px, swap_st) = render_rect_layout_scale_readback(r, p, PX3_W, PX3_H, 3.0);
+        let (rc, fc, abc, pc) = make_player(PX3_W, PX3_H);
+        apply_nxcb_batch(
+            pc,
+            build_scene(46.3, 38.7, 92.0, 88.0, 0.0, 1.0, 0.2, "photo_b.png", false, false),
+        );
+        let (ref_px, ref_st) = render_rect_layout_scale_readback(rc, pc, PX3_W, PX3_H, 3.0);
+        assert_parity(
+            "image swap + resize invalidation @3x",
+            PX3_W,
+            PX3_H,
+            &swap_px,
+            swap_st,
+            &ref_px,
+            ref_st,
+        );
+        free_player(rc, fc, abc, pc);
+
+        // Frame 5: DPR change (`@3x -> @2x`) invalidates cleanly!
+        const PX2_W: u32 = PT_W * 2;
+        const PX2_H: u32 = PT_H * 2;
+        let mut resize_outcome = NuxRendererOutcome::default();
+        let mut resize_result = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_renderer_resize(r, PX2_W, PX2_H, &raw mut resize_outcome, &raw mut resize_result)
+            },
+            NuxStatus::Ok
+        );
+        unsafe { assert_result(resize_result, NuxStatus::Ok) };
+        let (dpr_px, dpr_st) = render_rect_layout_scale_readback(r, p, PX2_W, PX2_H, 2.0);
+        let (rc, fc, abc, pc) = make_player(PX2_W, PX2_H);
+        apply_nxcb_batch(
+            pc,
+            build_scene(46.3, 38.7, 92.0, 88.0, 0.0, 1.0, 0.2, "photo_b.png", false, false),
+        );
+        let (ref_px, ref_st) = render_rect_layout_scale_readback(rc, pc, PX2_W, PX2_H, 2.0);
+        assert_parity(
+            "DPR change 3x->2x invalidation",
+            PX2_W,
+            PX2_H,
+            &dpr_px,
+            dpr_st,
+            &ref_px,
+            ref_st,
+        );
+        free_player(rc, fc, abc, pc);
+
+        // Frame 6: warm @3x cache, then toggle visibility hidden -> invalidates & clears image!
+        let mut resize_result = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_renderer_resize(r, PX3_W, PX3_H, &raw mut resize_outcome, &raw mut resize_result)
+            },
+            NuxStatus::Ok
+        );
+        unsafe { assert_result(resize_result, NuxStatus::Ok) };
+        let _ = render_rect_layout_scale_readback(r, p, PX3_W, PX3_H, 3.0);
+        let mut b_hide = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+        b_hide.set_unsigned(WireObjectRef::Id(16), VISIBILITY, 1);
+        apply_nxcb_batch(p, b_hide.finish());
+        let (hide_px, hide_st) = render_rect_layout_scale_readback(r, p, PX3_W, PX3_H, 3.0);
+        let (rc, fc, abc, pc) = make_player(PX3_W, PX3_H);
+        apply_nxcb_batch(
+            pc,
+            build_scene(46.3, 38.7, 92.0, 88.0, 0.0, 1.0, 0.2, "photo_b.png", true, false),
+        );
+        let (ref_px, ref_st) = render_rect_layout_scale_readback(rc, pc, PX3_W, PX3_H, 3.0);
+        assert_parity(
+            "visibility hidden invalidation @3x",
+            PX3_W,
+            PX3_H,
+            &hide_px,
+            hide_st,
+            &ref_px,
+            ref_st,
+        );
+        free_player(rc, fc, abc, pc);
+
+        // Frame 7: restore visible (re-cache) then mount painted child badge -> invalidates cache!
+        let mut b_show = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+        b_show.set_unsigned(WireObjectRef::Id(16), VISIBILITY, 0);
+        apply_nxcb_batch(p, b_show.finish());
+        let _ = render_rect_layout_scale_readback(r, p, PX3_W, PX3_H, 3.0);
+        let mut b_child = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+        b_child
+            .create(20, LAYOUT_COMPONENT, Some(WireObjectRef::Id(10)), None)
+            .create(21, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(20)), None)
+            .set_unsigned(WireObjectRef::Id(21), DISPLAY, 1)
+            .set_unsigned(WireObjectRef::Id(21), POSITION, 2)
+            .set_unsigned(WireObjectRef::Id(21), INSET_LEFT_KIND, 1)
+            .set_number(WireObjectRef::Id(21), INSET_LEFT_KIND + 1, 10.0)
+            .set_unsigned(WireObjectRef::Id(21), INSET_TOP_KIND, 1)
+            .set_number(WireObjectRef::Id(21), INSET_TOP_KIND + 1, 10.0)
+            .set_unsigned(WireObjectRef::Id(21), WIDTH_KIND, 1)
+            .set_number(WireObjectRef::Id(21), WIDTH_KIND + 1, 24.0)
+            .set_unsigned(WireObjectRef::Id(21), HEIGHT_KIND, 1)
+            .set_number(WireObjectRef::Id(21), HEIGHT_KIND + 1, 24.0)
+            .create(22, FILL, Some(WireObjectRef::Id(20)), None)
+            .create(23, SOLID_COLOR, Some(WireObjectRef::Id(22)), None)
+            .set_color(WireObjectRef::Id(23), SOLID_COLOR_VALUE, 0xFF00_FF40);
+        apply_nxcb_batch(p, b_child.finish());
+        let (child_px, child_st) = render_rect_layout_scale_readback(r, p, PX3_W, PX3_H, 3.0);
+        let (rc, fc, abc, pc) = make_player(PX3_W, PX3_H);
+        apply_nxcb_batch(
+            pc,
+            build_scene(46.3, 38.7, 92.0, 88.0, 0.0, 1.0, 0.2, "photo_b.png", false, true),
+        );
+        let (ref_px, ref_st) = render_rect_layout_scale_readback(rc, pc, PX3_W, PX3_H, 3.0);
+        assert_parity(
+            "child mount invalidation @3x",
+            PX3_W,
+            PX3_H,
+            &child_px,
+            child_st,
+            &ref_px,
+            ref_st,
+        );
+        free_player(rc, fc, abc, pc);
+        free_player(r, f, ab, p);
+    });
+}

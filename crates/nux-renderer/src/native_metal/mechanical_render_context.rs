@@ -3089,7 +3089,7 @@ impl MechanicalRenderContext {
         )?;
         let texture = unsafe { rcp::from_ptr(Box::into_raw(Box::new(native)).cast::<Texture>()) };
         let image = make_rcp(|| unsafe { RiveRenderImage::new(texture) });
-        RiveRenderImageHandle::from_exact(image)
+        RiveRenderImageHandle::from_exact(image).map(|h| h.with_immutable_content(true))
     }
 
     #[cfg(feature = "native-ore-metal-experimental")]

@@ -269,16 +269,30 @@ pub struct RiveRenderImageHandle {
     // Declared after source so image/texture release completes before the
     // backend owner drops. Identity and lifetime are one indivisible edge.
     execution_domain: Rc<std::cell::OnceCell<AttachedImageExecutionDomain>>,
+    /// Only decoded or immutable uploaded bitmap images set this to `true`;
+    /// canvas-backed and externally adopted writable textures keep it `false`.
+    immutable_content: bool,
 }
 
 impl RiveRenderImageHandle {
-    /// Adopts one exact intrusive RiveRenderImage retain. The image product
-    /// surface is immutable, so additional source rcp owners remain safe.
+    /// Adopts one exact intrusive RiveRenderImage retain. Defaults to
+    /// `immutable_content = false` so canvas-backed or externally adopted
+    /// textures are never mistaken for immutable static images; decoded and
+    /// immutable uploaded image constructors opt in via
+    /// [`Self::with_immutable_content`].
     pub fn from_exact(source: rcp<RiveRenderImage>) -> Option<Self> {
         (!source.get().is_null()).then_some(Self {
             source,
             execution_domain: Rc::new(std::cell::OnceCell::new()),
+            immutable_content: false,
         })
+    }
+
+    /// Marks whether the underlying texture pixels are immutable for the
+    /// lifetime of this image handle.
+    pub(crate) fn with_immutable_content(mut self, immutable: bool) -> Self {
+        self.immutable_content = immutable;
+        self
     }
 
     /// # Safety
@@ -289,7 +303,7 @@ impl RiveRenderImageHandle {
             return None;
         }
         let source = unsafe { static_rcp_cast(source) };
-        Self::from_exact(source)
+        Self::from_exact(source).map(|h| h.with_immutable_content(true))
     }
 
     /// Attach the opaque identity and owner of this image's execution domain
@@ -415,6 +429,7 @@ impl Clone for RiveRenderImageHandle {
         Self {
             source: self.source.clone(),
             execution_domain: self.execution_domain.clone(),
+            immutable_content: self.immutable_content,
         }
     }
 }
@@ -474,6 +489,9 @@ impl nux_render_api::RenderImage for RiveRenderImageHandle {
     }
     fn uv_transform(&self) -> Mat2D {
         *self.source().uvTransform()
+    }
+    fn has_immutable_content(&self) -> bool {
+        self.immutable_content
     }
 }
 

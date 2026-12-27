@@ -904,6 +904,10 @@ impl DeferredFrameSink for AppleMetalFrameSink<'_> {
         self.failure.is_none() && self.ore_frame_open
     }
 
+    fn replay_ok(&self) -> bool {
+        self.failure.is_none()
+    }
+
     fn end_ore_frame(&mut self) {
         if self.ore_frame_open {
             self.ore_frame_open = false;
@@ -1908,17 +1912,26 @@ pub unsafe extern "C" fn nux_renderer_render_player(
             // resetting the producer. The consumer's resident tables persist
             // across presentations in this exact renderer generation.
             let frame = take_frame(&mut session);
+            let frame_commit_token = Arc::clone(&frame.frame_commit_token);
             let mut sink =
                 AppleMetalFrameSink::new(native, drawable, operation.clear_color, readback)?;
             replayer.borrow_mut().replay_frame(&frame, &mut sink);
             let failed_revision_slot = Arc::clone(&player.artboard.failed_async_present_revision);
+            let async_commit_token = Arc::clone(&frame_commit_token);
             let on_async_failure: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                async_commit_token.store(false, Ordering::Release);
                 super::ArtboardOccurrence::record_async_present_failure(
                     &failed_revision_slot,
                     rendered_revision,
                 );
             });
-            let inventory = sink.finish(&mut completion, Some(on_async_failure))?;
+            let inventory = match sink.finish(&mut completion, Some(on_async_failure)) {
+                Ok(inventory) => inventory,
+                Err(error) => {
+                    frame_commit_token.store(false, Ordering::Release);
+                    return Err(error);
+                }
+            };
             player
                 .artboard
                 .acknowledge_presented(rendered_revision)

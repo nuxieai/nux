@@ -715,6 +715,7 @@ impl<B: ExactSourceBackend> ExactSourceFactoryCore<B> {
                 ));
             }
             RiveRenderImageHandle::from_exact(make_rcp(|| unsafe { RiveRenderImage::new(texture) }))
+                .map(|image| image.with_immutable_content(true))
                 .ok_or_else(|| {
                     RendererError::InvalidImageUpload(
                         "renderer did not publish the uploaded image".into(),

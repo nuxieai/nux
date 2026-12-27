@@ -3059,3 +3059,834 @@ fn bucketed_filter_runner_eliminates_per_frame_texture_thrash_and_reclaims_unuse
         combined_state.retained_bytes()
     );
 }
+
+#[test]
+fn filter_surface_state_static_cache_helpers_reclaim_scratch_and_detect_settled_oversized_backing() {
+    let caps = ReplayCaps {
+        features: Features::default(),
+        featuresKnown: false,
+        shaderTarget: ShaderTarget::msl,
+        canvasTargetFormat: TextureFormat::bgra8unorm,
+    };
+    let mut session = DeferredSession::with_caps(caps);
+    let ore = session.ore().expect("recording ore");
+    let host: DeferredCanvasHostHandle = Rc::new(RefCell::new(DummyHost));
+    let mut factory = FilterTestFactory {
+        session,
+        host: Rc::clone(&host),
+    };
+    let mut cache = FilterGpuCache::new();
+    let mut state = FilterSurfaceState::default();
+
+    // 1. Blurred + drop-shadowed static target allocates output + intermediate scratch.
+    let blur_shadow_spec = CssFilterSpec {
+        blur_px: 12.0,
+        color_matrix: ColorMatrix5x4::saturate(0.9),
+        drop_shadow: Some(DropShadowSpec {
+            offset_x_px: 0.0,
+            offset_y_px: 6.0,
+            blur_px: 12.0,
+            color: 0x8000_0000,
+        }),
+        min_decimation_k: 0,
+    };
+    let src_exact = host
+        .borrow_mut()
+        .make_content_canvas(320, 240)
+        .expect("source canvas");
+    let out = cache
+        .execute_element_filter(&mut factory, &mut state, &src_exact, None, &blur_shadow_spec)
+        .expect("blur+shadow pass")
+        .expect("blur+shadow output");
+    assert!(state.matches_ore_context(&ore));
+    assert!(state.output_canvas().is_some_and(|c| Rc::ptr_eq(c, &out.canvas)));
+    assert!(state.has_scratch(), "blur+shadow must allocate intermediate scratch");
+    assert!(
+        !state.should_shrink_settled_output(100),
+        "exact-sized backing must never request settle shrink"
+    );
+    let bytes_with_scratch = state.retained_bytes();
+    state.release_scratch();
+    assert!(!state.has_scratch(), "release_scratch must drop intermediate scratch");
+    assert!(
+        state.output_canvas().is_some_and(|c| Rc::ptr_eq(c, &out.canvas)),
+        "release_scratch must keep retained output canvas intact"
+    );
+    assert_eq!(
+        state.retained_bytes(),
+        320u64 * 240 * 4,
+        "output-only retained bytes must drop from {bytes_with_scratch} to exact output bytes"
+    );
+
+    // 2. Oversized post-resize backing (>2x bytes & >=256 KiB excess) reports
+    //    `should_shrink_settled_output` at `fast_shrink_frames` (4), while small
+    //    oversized backing waits until `settle_shrink_frames` (30).
+    let src_big = host
+        .borrow_mut()
+        .make_content_canvas(1024, 1024)
+        .expect("big source");
+    let src_small = host
+        .borrow_mut()
+        .make_content_canvas(128, 128)
+        .expect("small source");
+    let cm_only = CssFilterSpec {
+        blur_px: 0.0,
+        color_matrix: ColorMatrix5x4::saturate(0.9),
+        drop_shadow: None,
+        min_decimation_k: 0,
+    };
+    let mut big_state = FilterSurfaceState::default();
+    let _ = cache
+        .execute_element_filter(&mut factory, &mut big_state, &src_big, None, &cm_only)
+        .expect("big")
+        .expect("big out");
+    let _ = cache
+        .execute_element_filter(&mut factory, &mut big_state, &src_small, None, &cm_only)
+        .expect("small in big backing")
+        .expect("small out");
+    assert_eq!(big_state.output_backing_dimensions(), Some((1024, 1024)));
+    assert_eq!(big_state.output_active_dimensions(), Some((128, 128)));
+    assert!(!big_state.should_shrink_settled_output(3));
+    assert!(big_state.should_shrink_settled_output(4));
+
+    // Small excess (<256 KiB): 128x128 backing with 100x100 active -> settles at 30.
+    let src_100 = host
+        .borrow_mut()
+        .make_content_canvas(100, 100)
+        .expect("100 source");
+    let mut small_state = FilterSurfaceState::default();
+    let _ = cache
+        .execute_element_filter(&mut factory, &mut small_state, &src_small, None, &cm_only)
+        .expect("128")
+        .expect("128 out");
+    let _ = cache
+        .execute_element_filter(&mut factory, &mut small_state, &src_100, None, &cm_only)
+        .expect("100 in 128 backing")
+        .expect("100 out");
+    assert_eq!(small_state.output_backing_dimensions(), Some((128, 128)));
+    assert_eq!(small_state.output_active_dimensions(), Some((100, 100)));
+    assert!(!small_state.should_shrink_settled_output(29));
+    assert!(small_state.should_shrink_settled_output(30));
+
+    // Distinct ORE context never matches `matches_ore_context`.
+    let mut other_session = DeferredSession::with_caps(caps);
+    let other_ore = other_session.ore().expect("other ore");
+    assert!(!state.matches_ore_context(&other_ore));
+}
+
+#[test]
+fn deferred_frame_commit_token_tracks_ore_replay_success_and_failure() {
+    use nux_render_api::{NullRenderer, PersistentFactory, PersistentFactoryContext};
+    use nux_renderer::deferred::cmd::deferred_replayer::{
+        DeferredFrameSink, DeferredReplayer, take_frame,
+    };
+    use nux_renderer::deferred::cmd::render_replay::RendererOwner;
+    use std::sync::atomic::Ordering;
+
+    struct ToggleOreSink {
+        factory: PersistentFactory<NullFactory>,
+        ore: OreContextHandle,
+        ore_ready: bool,
+        replay_ok: bool,
+    }
+    impl DeferredFrameSink for ToggleOreSink {
+        fn factory(&mut self) -> PersistentFactoryContext {
+            self.factory
+                .persistent_context()
+                .expect("persistent context")
+        }
+        fn render_context(&mut self) -> Option<PersistentFactoryContext> {
+            self.factory.persistent_context()
+        }
+        fn ore_context(&mut self) -> Option<OreContextHandle> {
+            Some(Rc::clone(&self.ore))
+        }
+        fn begin_screen_frame(&mut self, _target: u64) -> Option<RendererOwner> {
+            Some(Rc::new(RefCell::new(Box::new(NullRenderer))))
+        }
+        fn ore_frame_ready(&self) -> bool {
+            self.ore_ready
+        }
+        fn replay_ok(&self) -> bool {
+            self.replay_ok
+        }
+    }
+
+    let caps = ReplayCaps {
+        features: Features::default(),
+        featuresKnown: false,
+        shaderTarget: ShaderTarget::msl,
+        canvasTargetFormat: TextureFormat::bgra8unorm,
+    };
+    let mut session = DeferredSession::with_caps(caps);
+    let record_pixel_filter = |session: &mut DeferredSession| {
+        let tok = session
+            .deferred_frame_commit_token()
+            .expect("DeferredSession must expose frame commit token");
+        assert!(
+            !tok.load(Ordering::Acquire),
+            "token must start uncommitted before replay"
+        );
+        // Record a minimal non-empty ORE pass and a screen segment.
+        let mut r = session.make_screen_renderer(0);
+        r.save();
+        r.restore();
+        drop(r);
+        let ore = session.ore().expect("recording ore");
+        let _ = ore.borrow_mut().makeSampler(&nux_ore_metal::types::SamplerDesc::default());
+        session.flush_interleaved_ore();
+        let frame = take_frame(session);
+        assert!(std::sync::Arc::ptr_eq(&tok, &frame.frame_commit_token));
+        frame
+    };
+
+    let mut replayer = DeferredReplayer::default();
+    let replay_ore = DeferredSession::with_caps(caps).ore().expect("replay ore");
+
+    // 1. Abandoned frame (never replayed) stays uncommitted (`false`).
+    let abandoned = record_pixel_filter(&mut session);
+    assert!(!abandoned.frame_commit_token.load(Ordering::Acquire));
+
+    // 2. Failed ORE frame acquisition (`ore_frame_ready() == false`) stays uncommitted (`false`).
+    let failed_ore = record_pixel_filter(&mut session);
+    let mut bad_ore_sink = ToggleOreSink {
+        factory: PersistentFactory::new(NullFactory::new()),
+        ore: Rc::clone(&replay_ore),
+        ore_ready: false,
+        replay_ok: true,
+    };
+    replayer.replay_frame(&failed_ore, &mut bad_ore_sink);
+    assert!(
+        !failed_ore.frame_commit_token.load(Ordering::Acquire),
+        "skipped ORE replay must leave frame_commit_token false"
+    );
+
+    // 3. Sink reporting replay error (`replay_ok() == false`) stays uncommitted (`false`).
+    let failed_sink = record_pixel_filter(&mut session);
+    let mut bad_sink = ToggleOreSink {
+        factory: PersistentFactory::new(NullFactory::new()),
+        ore: Rc::clone(&replay_ore),
+        ore_ready: true,
+        replay_ok: false,
+    };
+    replayer.replay_frame(&failed_sink, &mut bad_sink);
+    assert!(
+        !failed_sink.frame_commit_token.load(Ordering::Acquire),
+        "sink failure must leave frame_commit_token false"
+    );
+
+    // 4. Clean replay transitions `frame_commit_token` to `true`!
+    let good = record_pixel_filter(&mut session);
+    let mut ok_sink = ToggleOreSink {
+        factory: PersistentFactory::new(NullFactory::new()),
+        ore: Rc::clone(&replay_ore),
+        ore_ready: true,
+        replay_ok: true,
+    };
+    replayer.replay_frame(&good, &mut ok_sink);
+    assert!(
+        good.frame_commit_token.load(Ordering::Acquire),
+        "clean replay must commit frame_commit_token"
+    );
+
+    // 5. Inline `replay_session` also commits the session's current frame token!
+    let inline_tok = session
+        .deferred_frame_commit_token()
+        .expect("DeferredSession commit token");
+    {
+        let mut r = session.make_screen_renderer(0);
+        r.save();
+        r.restore();
+    }
+    let ore = session.ore().expect("recording ore");
+    let _ = ore
+        .borrow_mut()
+        .makeSampler(&nux_ore_metal::types::SamplerDesc::default());
+    session.flush_interleaved_ore();
+    replayer.replay_session(&mut session, &mut ok_sink);
+    assert!(
+        inline_tok.load(Ordering::Acquire),
+        "inline replay_session must commit session frame_commit_token"
+    );
+    session.reset_frame();
+
+    // 6. Real FilterGpuCache + DeferredSession + DeferredReplayer:
+    //    - Abandoning cold Frame 0 leaves `frame_commit_token == false`.
+    //    - Replaying Frame 1 WITHOUT clearing `FilterGpuCache` hits missing
+    //      pipeline/view handles inside `replayOreStream` -> `frame_commit_token == false`!
+    //    - Clearing `FilterGpuCache`, `FilterSurfaceState`, and interned ORE
+    //      bind group layouts (matching `FilterTable::reconcile_deferred_pipelines`)
+    //      makes Frame 2 self-contained so `DeferredReplayer` executes every pass
+    //      cleanly and commits `frame_commit_token == true`!
+    struct ReplayActivePass;
+    #[allow(non_snake_case)]
+    impl nux_ore_metal::context::ActiveRenderPass for ReplayActivePass {
+        fn isFinished(&self) -> bool {
+            false
+        }
+        fn finish(&self) {}
+    }
+    struct ReplayRenderPass {
+        draws: Rc<std::cell::Cell<usize>>,
+    }
+    #[allow(non_snake_case)]
+    impl nux_ore_metal::render_pass::RenderPassApi for ReplayRenderPass {
+        fn asAny(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn asAnyMut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn intoAny(self: Box<Self>) -> Box<dyn std::any::Any> {
+            self
+        }
+        fn activeToken(&self) -> std::rc::Weak<dyn nux_ore_metal::context::ActiveRenderPass> {
+            std::rc::Weak::<ReplayActivePass>::new()
+        }
+        fn setPipeline(&mut self, _: Option<&nux_ore_metal::gpu_resource::AnyResourceHandle>) {}
+        fn setBindGroup(
+            &mut self,
+            _: u32,
+            _: Option<&nux_ore_metal::gpu_resource::AnyResourceHandle>,
+            _: Option<&[u32]>,
+            _: u32,
+        ) {
+        }
+        fn setVertexBuffer(
+            &mut self,
+            _: u32,
+            _: Option<&nux_ore_metal::gpu_resource::AnyResourceHandle>,
+            _: u32,
+        ) {
+        }
+        fn setIndexBuffer(
+            &mut self,
+            _: Option<&nux_ore_metal::gpu_resource::AnyResourceHandle>,
+            _: nux_ore_metal::types::IndexFormat,
+            _: u32,
+        ) {
+        }
+        fn setViewport(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+        fn setScissorRect(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+        fn setStencilReference(&mut self, _: u32) {}
+        fn setBlendColor(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+        fn draw(&mut self, _: u32, _: u32, _: u32, _: u32) {
+            self.draws.set(self.draws.get() + 1);
+        }
+        fn drawIndexed(&mut self, _: u32, _: u32, _: u32, _: i32, _: u32) {
+            self.draws.set(self.draws.get() + 1);
+        }
+        fn finish(&mut self) {}
+        fn validate(&self) {}
+    }
+    struct StubReplayOreContext {
+        base: nux_ore_metal::context::Context,
+        next_handle: u32,
+        draws: Rc<std::cell::Cell<usize>>,
+    }
+    impl StubReplayOreContext {
+        fn new(draws: Rc<std::cell::Cell<usize>>) -> Self {
+            Self {
+                base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+                next_handle: 1,
+                draws,
+            }
+        }
+        fn alloc(&mut self) -> u32 {
+            let h = self.next_handle;
+            self.next_handle += 1;
+            h
+        }
+    }
+    #[allow(non_snake_case)]
+    impl nux_ore_metal::context::ContextApi for StubReplayOreContext {
+        fn contextBase(&self) -> &nux_ore_metal::context::Context {
+            &self.base
+        }
+        fn features(&self) -> Features {
+            self.base.features()
+        }
+        fn lastError(&self) -> String {
+            self.base.lastError()
+        }
+        fn clearLastError(&self) {
+            self.base.clearLastError();
+        }
+        fn setLastError(&self, message: &str) {
+            self.base.setLastError(message);
+        }
+        fn makeBuffer(
+            &mut self,
+            desc: &nux_ore_metal::types::BufferDesc<'_>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            let h = self.alloc();
+            Some(
+                nux_ore_metal::gpu_resource::ResourceHandle::new_buffer(
+                    None,
+                    nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredBuffer::new(
+                        h, 1, None, None, desc.size, desc.usage,
+                    ),
+                )
+                .erase(),
+            )
+        }
+        fn makeTexture(
+            &mut self,
+            desc: &nux_ore_metal::types::TextureDesc<'_>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            let h = self.alloc();
+            Some(
+                nux_ore_metal::gpu_resource::ResourceHandle::new_texture(
+                    None,
+                    nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredTexture::new(
+                        h, 1, None, None, desc,
+                    ),
+                )
+                .erase(),
+            )
+        }
+        fn makeTextureViewImpl(
+            &mut self,
+            desc: &nux_ore_metal::types::TextureViewDesc<'_>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            let h = self.alloc();
+            Some(
+                nux_ore_metal::gpu_resource::ResourceHandle::new(
+                    None,
+                    nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredTextureView::new(
+                        h,
+                        1,
+                        None,
+                        None,
+                        desc.texture.cloned(),
+                        desc,
+                    ),
+                )
+                .erase(),
+            )
+        }
+        fn makeSampler(
+            &mut self,
+            _: &nux_ore_metal::types::SamplerDesc,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            let h = self.alloc();
+            Some(
+                nux_ore_metal::gpu_resource::ResourceHandle::new(
+                    None,
+                    nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredSampler::new(
+                        h, 1, None, None,
+                    ),
+                )
+                .erase(),
+            )
+        }
+        fn makeShaderModule(
+            &mut self,
+            desc: &nux_ore_metal::types::ShaderModuleDesc<'_>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            let h = self.alloc();
+            let mut m =
+                nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredShaderModule::new(
+                    h, 1, None, None,
+                );
+            m.base.applyBindingMapFromDesc(desc);
+            Some(nux_ore_metal::gpu_resource::ResourceHandle::new(None, m).erase())
+        }
+        fn makeBindGroupLayout(
+            &mut self,
+            desc: &nux_ore_metal::types::BindGroupLayoutDesc<'_>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            let h = self.alloc();
+            Some(
+                nux_ore_metal::gpu_resource::ResourceHandle::new(
+                    None,
+                    nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredBindGroupLayout::new(
+                        h, 1, None, None, desc,
+                    ),
+                )
+                .erase(),
+            )
+        }
+        fn makePipeline(
+            &mut self,
+            desc: &nux_ore_metal::types::PipelineDesc<'_>,
+            _: Option<&mut String>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            let h = self.alloc();
+            let p = nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredPipeline::new(
+                h, 1, None, None, desc,
+            )?;
+            Some(nux_ore_metal::gpu_resource::ResourceHandle::new(None, p).erase())
+        }
+        fn makeBindGroup(
+            &mut self,
+            desc: &nux_ore_metal::types::BindGroupDesc<'_>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            let h = self.alloc();
+            Some(
+                nux_ore_metal::gpu_resource::ResourceHandle::new(
+                    None,
+                    nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredBindGroup::new(
+                        h, 1, None, None, desc,
+                    ),
+                )
+                .erase(),
+            )
+        }
+        fn isRecording(&self) -> bool {
+            false
+        }
+        fn beginRenderPass(
+            &mut self,
+            _: &nux_ore_metal::types::RenderPassDesc<'_>,
+            _: Option<&mut String>,
+        ) -> Option<Box<dyn nux_ore_metal::render_pass::RenderPassApi>> {
+            Some(Box::new(ReplayRenderPass {
+                draws: Rc::clone(&self.draws),
+            }))
+        }
+        fn beginFrame(&mut self, _: &nux_ore_metal::context::FrameDescriptor) {}
+        fn endFrame(&mut self) {}
+        fn waitForGPU(&mut self) {}
+        unsafe fn wrapCanvasTexture(
+            &mut self,
+            _: *mut std::ffi::c_void,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            let tex = self.makeTexture(&nux_ore_metal::types::TextureDesc {
+                width: 64,
+                height: 64,
+                depthOrArrayLayers: 1,
+                format: TextureFormat::rgba8unorm,
+                renderTarget: true,
+                numMipmaps: 1,
+                sampleCount: 1,
+                ..nux_ore_metal::types::TextureDesc::default()
+            })?;
+            self.makeTextureViewImpl(&nux_ore_metal::types::TextureViewDesc {
+                texture: Some(&tex),
+                dimension: nux_ore_metal::types::TextureViewDimension::texture2D,
+                aspect: nux_ore_metal::types::TextureAspect::all,
+                baseMipLevel: 0,
+                mipCount: 1,
+                baseLayer: 0,
+                layerCount: 1,
+            })
+        }
+        unsafe fn wrapRiveTexture(
+            &mut self,
+            _: *mut std::ffi::c_void,
+            w: u32,
+            h: u32,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            let tex = self.makeTexture(&nux_ore_metal::types::TextureDesc {
+                width: w.max(1),
+                height: h.max(1),
+                depthOrArrayLayers: 1,
+                format: TextureFormat::rgba8unorm,
+                renderTarget: true,
+                numMipmaps: 1,
+                sampleCount: 1,
+                ..nux_ore_metal::types::TextureDesc::default()
+            })?;
+            self.makeTextureViewImpl(&nux_ore_metal::types::TextureViewDesc {
+                texture: Some(&tex),
+                dimension: nux_ore_metal::types::TextureViewDimension::texture2D,
+                aspect: nux_ore_metal::types::TextureAspect::all,
+                baseMipLevel: 0,
+                mipCount: 1,
+                baseLayer: 0,
+                layerCount: 1,
+            })
+        }
+        fn shaderTarget(&self) -> ShaderTarget {
+            ShaderTarget::msl
+        }
+    }
+
+    struct OreBackedCanvas(u32, u32, Rc<dyn RenderImage>);
+    impl RenderCanvas for OreBackedCanvas {
+        fn width(&self) -> u32 {
+            self.0
+        }
+        fn height(&self) -> u32 {
+            self.1
+        }
+        fn is_backed(&self) -> bool {
+            true
+        }
+        fn render_image(&self) -> Rc<dyn RenderImage> {
+            Rc::clone(&self.2)
+        }
+        fn ore_texture_info(&self) -> Option<nux_ore_metal::context::CanvasTextureInfo> {
+            Some(nux_ore_metal::context::CanvasTextureInfo {
+                canvas: 1usize as *mut std::ffi::c_void,
+                texture: 2usize as *mut std::ffi::c_void,
+                width: self.0,
+                height: self.1,
+                owner: None,
+            })
+        }
+        fn begin_frame_with_mode(
+            &mut self,
+            _: ColorInt,
+            _: RenderCanvasFrameMode,
+        ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+            Err(RenderCanvasError::unsupported())
+        }
+    }
+    struct OreBackedHost;
+    impl DeferredCanvasHost for OreBackedHost {
+        fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
+            let img: Rc<dyn RenderImage> =
+                Rc::from(NullFactory::new().decode_image(&[]).expect("null image"));
+            Some(Rc::new(RefCell::new(Box::new(OreBackedCanvas(w, h, img)))))
+        }
+        fn content_canvas_image(
+            &mut self,
+            canvas: &RenderCanvasHandle,
+        ) -> Option<Rc<dyn RenderImage>> {
+            Some(canvas.borrow().render_image())
+        }
+        fn begin_canvas_content(
+            &mut self,
+            _: RenderCanvasHandle,
+            _: ColorInt,
+        ) -> Option<Box<dyn Renderer>> {
+            Some(Box::new(NullRenderer))
+        }
+        fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {}
+    }
+    struct OreBackedFactory {
+        session: DeferredSession,
+        host: DeferredCanvasHostHandle,
+    }
+    impl Factory for OreBackedFactory {
+        fn ore(&mut self) -> Option<OreContextHandle> {
+            self.session.ore()
+        }
+        fn make_render_canvas(
+            &mut self,
+            width: u32,
+            height: u32,
+        ) -> Result<Box<dyn RenderCanvas>, RenderCanvasError> {
+            let img: Rc<dyn RenderImage> =
+                Rc::from(NullFactory::new().decode_image(&[]).expect("null image"));
+            Ok(Box::new(OreBackedCanvas(width, height, img)))
+        }
+        fn canvas_content_host(&mut self) -> Option<DeferredCanvasHostHandle> {
+            Some(Rc::clone(&self.host))
+        }
+        fn make_render_buffer(
+            &mut self,
+            ty: nux_render_api::RenderBufferType,
+            flags: nux_render_api::RenderBufferFlags,
+            size: usize,
+        ) -> Box<dyn nux_render_api::RenderBuffer> {
+            self.session.make_render_buffer(ty, flags, size)
+        }
+        fn make_linear_gradient(
+            &mut self,
+            sx: f32,
+            sy: f32,
+            ex: f32,
+            ey: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn nux_render_api::RenderShader> {
+            self.session
+                .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+        }
+        fn make_radial_gradient(
+            &mut self,
+            cx: f32,
+            cy: f32,
+            r: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn nux_render_api::RenderShader> {
+            self.session.make_radial_gradient(cx, cy, r, colors, stops)
+        }
+        fn make_render_path(
+            &mut self,
+            raw: nux_render_api::RawPath,
+            rule: nux_render_api::FillRule,
+        ) -> Box<dyn nux_render_api::RenderPath> {
+            self.session.make_render_path(raw, rule)
+        }
+        fn make_empty_render_path(&mut self) -> Box<dyn nux_render_api::RenderPath> {
+            self.session.make_empty_render_path()
+        }
+        fn make_render_paint(&mut self) -> Box<dyn nux_render_api::RenderPaint> {
+            self.session.make_render_paint()
+        }
+        fn decode_image(
+            &mut self,
+            data: &[u8],
+        ) -> Result<Box<dyn RenderImage>, nux_render_api::ImageDecodeError> {
+            self.session.decode_image(data)
+        }
+    }
+
+    let host: DeferredCanvasHostHandle = Rc::new(RefCell::new(OreBackedHost));
+    let mut filter_factory = OreBackedFactory {
+        session: DeferredSession::with_caps(caps),
+        host: Rc::clone(&host),
+    };
+    let mut cache = FilterGpuCache::new();
+    let mut state = FilterSurfaceState::default();
+    let src_canvas = host
+        .borrow_mut()
+        .make_content_canvas(64, 64)
+        .expect("source canvas");
+    let cm_spec = CssFilterSpec {
+        blur_px: 0.0,
+        color_matrix: ColorMatrix5x4::saturate(0.8),
+        drop_shadow: None,
+        min_decimation_k: 0,
+    };
+
+    // Cold Frame 0 recorded and ABANDONED (never replayed!).
+    let _ = cache
+        .execute_element_filter(&mut filter_factory, &mut state, &src_canvas, None, &cm_spec)
+        .expect("cold f0")
+        .expect("cold f0 out");
+    filter_factory.session.flush_interleaved_ore();
+    let abandoned_cold = take_frame(&mut filter_factory.session);
+    assert!(!abandoned_cold.frame_commit_token.load(Ordering::Acquire));
+
+    // Without clearing `cache` + interned layouts, Frame 1 references pipelines/layouts
+    // from the abandoned cold frame -> `replayOreStream` drops pass draws and leaves
+    // `frame_commit_token == false`!
+    let broken_draws = Rc::new(std::cell::Cell::new(0usize));
+    let mut broken_replayer = DeferredReplayer::default();
+    let broken_ore: OreContextHandle = Rc::new(RefCell::new(StubReplayOreContext::new(Rc::clone(
+        &broken_draws,
+    ))));
+    let mut broken_sink = ToggleOreSink {
+        factory: PersistentFactory::new(NullFactory::new()),
+        ore: Rc::clone(&broken_ore),
+        ore_ready: true,
+        replay_ok: true,
+    };
+    let _ = cache
+        .execute_element_filter(&mut filter_factory, &mut state, &src_canvas, None, &cm_spec)
+        .expect("broken f1")
+        .expect("broken f1 out");
+    filter_factory.session.flush_interleaved_ore();
+    let broken_f1 = take_frame(&mut filter_factory.session);
+    broken_replayer.replay_frame(&broken_f1, &mut broken_sink);
+    assert_eq!(broken_draws.get(), 0, "missing pipeline must drop ORE draw");
+    assert!(
+        !broken_f1.frame_commit_token.load(Ordering::Acquire),
+        "dropped ORE pass draw from missing pipeline must NOT commit frame_commit_token"
+    );
+
+    // Clearing `cache`, `state`, and interned ORE bind group layouts (as
+    // `FilterTable::reconcile_deferred_pipelines` does) makes Frame 2 completely
+    // self-contained so replay executes the draw cleanly and commits `true`!
+    cache.clear();
+    state.clear();
+    filter_factory
+        .session
+        .ore()
+        .expect("recording ore")
+        .borrow()
+        .clearInternedBindGroupLayouts();
+    let ok_draws = Rc::new(std::cell::Cell::new(0usize));
+    let mut ok_replayer = DeferredReplayer::default();
+    let ok_ore: OreContextHandle = Rc::new(RefCell::new(StubReplayOreContext::new(Rc::clone(
+        &ok_draws,
+    ))));
+    let mut recovered_sink = ToggleOreSink {
+        factory: PersistentFactory::new(NullFactory::new()),
+        ore: Rc::clone(&ok_ore),
+        ore_ready: true,
+        replay_ok: true,
+    };
+    let _ = cache
+        .execute_element_filter(&mut filter_factory, &mut state, &src_canvas, None, &cm_spec)
+        .expect("recovered f2")
+        .expect("recovered f2 out");
+    filter_factory.session.flush_interleaved_ore();
+    let recovered_f2 = take_frame(&mut filter_factory.session);
+    ok_replayer.replay_frame(&recovered_f2, &mut recovered_sink);
+    assert!(ok_draws.get() > 0, "recovered frame must execute ORE draw");
+    assert!(
+        recovered_f2.frame_commit_token.load(Ordering::Acquire),
+        "recovered self-contained frame must commit frame_commit_token"
+    );
+
+    // 7. Render-resource sparse recovery + unresolved ClipPath rejection:
+    //    - Abandoning a frame that allocated multiple temporary clip paths
+    //      recycles their IDs in LIFO order on retry; sparse `Resident::set`
+    //      lets the retry frame commit cleanly without panicking or dropping clips.
+    //    - Replaying a frame whose `ClipPath` references a path from an abandoned
+    //      frame increments `dropped_draws` and leaves `frame_commit_token == false`.
+    let mut clip_session = DeferredSession::with_caps(caps);
+    let mut clip_replayer = DeferredReplayer::default();
+    let clip_ore: OreContextHandle = Rc::new(RefCell::new(StubReplayOreContext::new(Rc::new(
+        std::cell::Cell::new(0),
+    ))));
+    let mut clip_sink = ToggleOreSink {
+        factory: PersistentFactory::new(NullFactory::new()),
+        ore: Rc::clone(&clip_ore),
+        ore_ready: true,
+        replay_ok: true,
+    };
+    let make_rect_path = |s: &mut DeferredSession| {
+        let mut raw = nux_render_api::RawPath::default();
+        raw.add_rect(nux_render_api::Aabb::new(0.0, 0.0, 32.0, 32.0));
+        s.make_render_path(raw, nux_render_api::FillRule::NonZero)
+    };
+    // Frame A (abandoned): allocates 2 temporary paths (ids 0, 1) and 1 persistent path (id 2).
+    let persistent_abandoned_path = {
+        let _tmp0 = make_rect_path(&mut clip_session);
+        let _tmp1 = make_rect_path(&mut clip_session);
+        let kept = make_rect_path(&mut clip_session);
+        let mut r = clip_session.make_screen_renderer(0);
+        r.clip_path(_tmp0.as_ref());
+        r.clip_path(_tmp1.as_ref());
+        r.clip_path(kept.as_ref());
+        drop(r);
+        let abandoned_clips = take_frame(&mut clip_session);
+        assert!(!abandoned_clips.frame_commit_token.load(Ordering::Acquire));
+        kept
+    };
+    // Frame B: references `persistent_abandoned_path` (whose MakePath was in abandoned Frame A)
+    // -> `ClipPath` cannot resolve it, increments `dropped_draws`, and refuses commit!
+    {
+        let mut r = clip_session.make_screen_renderer(0);
+        r.clip_path(persistent_abandoned_path.as_ref());
+        drop(r);
+        let unresolved_clip = take_frame(&mut clip_session);
+        clip_replayer.replay_frame(&unresolved_clip, &mut clip_sink);
+        assert!(
+            clip_replayer.dropped_draws() > 0,
+            "unresolved ClipPath must increment dropped_draws"
+        );
+        assert!(
+            !unresolved_clip.frame_commit_token.load(Ordering::Acquire),
+            "frame with unresolved ClipPath must NOT commit frame_commit_token"
+        );
+    }
+    drop(persistent_abandoned_path);
+    // Frame C: allocates a fresh clip path using a LIFO-recycled non-zero ID (`id > 0`) on
+    // a sparse `Resident` table -> succeeds cleanly with 0 dropped draws and commits `true`!
+    {
+        let fresh_path = make_rect_path(&mut clip_session);
+        let mut r = clip_session.make_screen_renderer(0);
+        r.clip_path(fresh_path.as_ref());
+        drop(r);
+        let sparse_clip_ok = take_frame(&mut clip_session);
+        clip_replayer.replay_frame(&sparse_clip_ok, &mut clip_sink);
+        assert_eq!(
+            clip_replayer.dropped_draws(),
+            0,
+            "sparse LIFO-recycled clip path must resolve cleanly"
+        );
+        assert!(
+            sparse_clip_ok.frame_commit_token.load(Ordering::Acquire),
+            "retry with sparse recycled clip path must commit frame_commit_token"
+        );
+    }
+}

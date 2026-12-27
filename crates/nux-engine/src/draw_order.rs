@@ -6,18 +6,22 @@
 //! ordering, `ClippingShape`, `BoxShadow` spread, `Feather` offsets, and
 //! `TrimPath`/`DashPath` per-paint effect paths.
 
+use std::rc::Rc;
+
 use nux_kernels::css_layout::paint::{
-    BorderStyle, add_overflow_clip, border_marks, box_border, inner_radii,
+    BorderStyle, Radii, add_overflow_clip, border_marks, box_border, inner_radii,
 };
 use nux_kernels::math::{aabb::Aabb, mat2d::Mat2D, raw_path::RawPath};
 use nux_render_api::{
-    BlendMode, DeferredCanvasHostHandle, Factory, FillRule, ImageSampler, Mat2D as RenderMat2D,
-    NullRenderer, RenderBufferFlags, RenderBufferType, RenderCanvasHandle, RenderImage,
-    RenderPaint, RenderPaintStyle, RenderPath, Renderer,
+    BlendMode, DeferredCanvasHostHandle, Factory, FillRule, FilterPassOutput, ImageSampler,
+    Mat2D as RenderMat2D, NullRenderer, OreContextHandle, RenderBufferFlags, RenderBufferType,
+    RenderCanvasHandle, RenderImage, RenderPaint, RenderPaintStyle, RenderPath, Renderer,
 };
 
 use crate::compact_map::{CompactFastU64HashMap, CompactFastU64HashSet};
-use crate::filter::FilterTable;
+use crate::filter::{
+    CachedClipBoxKey, CachedCssFilterSpecKey, FilterTable, StaticLeafImageFilterKey, norm_f32_bits,
+};
 use crate::flight::{DepartedRowSnapshot, FlightTable, PaintLayerKey, SnapIsolation};
 use crate::id::{
     BoxId, FilterId, ImageId, Model3dId, NodeId, NodeIdx, PaintId, Scene3dId, ScriptId,
@@ -164,6 +168,7 @@ pub struct DrawStats {
     pub shader_effects_applied: usize,
     pub isolations_applied: usize,
     pub filters_applied: usize,
+    pub static_filter_cache_hits: usize,
     pub backdrop_filters_applied: usize,
     pub backdrop_splits: usize,
     pub models_drawn: usize,
@@ -4853,6 +4858,7 @@ impl DrawOrder {
         factory: &mut dyn Factory,
     ) -> DrawStats {
         self.target_pool.begin_frame();
+        filters.begin_frame();
         shaders.prewarm_registered_assets(factory);
         scene3d.prewarm_registered_materials(factory);
         let ctxs_rebuilt = self.rebuild_dirty(tree, transforms, layout, flights, shaders, filters);
@@ -5043,6 +5049,7 @@ impl DrawOrder {
         resumed.transform(RenderMat2D(*backdrop.capture_xform.values()));
 
         self.target_pool.begin_frame();
+        filters.begin_frame();
         shaders.prewarm_registered_assets(factory);
         scene3d.prewarm_registered_materials(factory);
         let ctxs_rebuilt = self.rebuild_dirty(tree, transforms, layout, flights, shaders, filters);
@@ -5145,9 +5152,66 @@ impl DrawOrder {
         clip_stack: &mut Vec<ActiveClip>,
         stats: &mut DrawStats,
     ) {
-        for (op_idx, &op) in ops.iter().enumerate() {
+        let mut op_idx = 0usize;
+        while op_idx < ops.len() {
             if effect_stack.first().is_some_and(|c| c.borrowed && c.resume_failed) {
                 break;
+            }
+            let Some(&op) = ops.get(op_idx) else {
+                break;
+            };
+            if let DrawOp::PushFilter { node, filter_id } = op
+                && let Some(pop_idx) = find_matching_pop_filter(ops, op_idx, node, filter_id)
+                && let Some(inner_ops) = ops.get(op_idx.saturating_add(1)..pop_idx)
+            {
+                match try_resolve_static_leaf_image_filter(
+                    self.pixel_ratio,
+                    node,
+                    filter_id,
+                    inner_ops,
+                    tree,
+                    transforms,
+                    layout,
+                    shapes,
+                    media,
+                    shaders,
+                    filters,
+                    input,
+                    flights,
+                    effect_stack,
+                    factory,
+                ) {
+                    StaticLeafImageCacheOutcome::Hit(hit) => {
+                        composite_cached_static_image_filter(
+                            &hit,
+                            effect_stack,
+                            renderer,
+                            factory,
+                            stats,
+                        );
+                        op_idx = pop_idx.saturating_add(1);
+                        continue;
+                    }
+                    StaticLeafImageCacheOutcome::MissEligible(plan) => {
+                        if self.capture_and_cache_static_leaf_image_filter(
+                            filter_id,
+                            &plan,
+                            filters,
+                            effect_stack,
+                            renderer,
+                            factory,
+                            stats,
+                        ) {
+                            op_idx = pop_idx.saturating_add(1);
+                            continue;
+                        }
+                    }
+                    StaticLeafImageCacheOutcome::Ineligible { invalidate } => {
+                        if invalidate {
+                            filters.invalidate_static_image_cache(filter_id);
+                        }
+                    }
+                }
             }
             // Coalesce consecutive non-overlapping sibling `backdrop-filter` contexts
             // into one mid-canvas Backdrop Root split (`UNIV-5890`).
@@ -5209,6 +5273,7 @@ impl DrawOrder {
                 false,
                 None,
             );
+            op_idx = op_idx.saturating_add(1);
         }
     }
 
@@ -5694,6 +5759,63 @@ impl DrawOrder {
             else {
                 break;
             };
+            if let DrawOp::PushFilter { node, filter_id } = op
+                && let Some((pop_idx, outcome)) = self.ctxs.get(ctx_id.as_usize()).and_then(|c| {
+                    let pop_idx = find_matching_pop_filter(&c.items, i, node, filter_id)?;
+                    let inner_ops = c.items.get(i.saturating_add(1)..pop_idx)?;
+                    let outcome = try_resolve_static_leaf_image_filter(
+                        self.pixel_ratio,
+                        node,
+                        filter_id,
+                        inner_ops,
+                        tree,
+                        transforms,
+                        layout,
+                        shapes,
+                        media,
+                        shaders,
+                        filters,
+                        input,
+                        flights,
+                        effect_stack,
+                        factory,
+                    );
+                    Some((pop_idx, outcome))
+                })
+            {
+                match outcome {
+                    StaticLeafImageCacheOutcome::Hit(hit) => {
+                        composite_cached_static_image_filter(
+                            &hit,
+                            effect_stack,
+                            renderer,
+                            factory,
+                            stats,
+                        );
+                        i = pop_idx.saturating_add(1);
+                        continue;
+                    }
+                    StaticLeafImageCacheOutcome::MissEligible(plan) => {
+                        if self.capture_and_cache_static_leaf_image_filter(
+                            filter_id,
+                            &plan,
+                            filters,
+                            effect_stack,
+                            renderer,
+                            factory,
+                            stats,
+                        ) {
+                            i = pop_idx.saturating_add(1);
+                            continue;
+                        }
+                    }
+                    StaticLeafImageCacheOutcome::Ineligible { invalidate } => {
+                        if invalidate {
+                            filters.invalidate_static_image_cache(filter_id);
+                        }
+                    }
+                }
+            }
             if i < occluded_before {
                 match op {
                     DrawOp::PushClipBox { .. } | DrawOp::PushShapeClip { .. }
@@ -5812,6 +5934,174 @@ impl DrawOrder {
         }
     }
 
+    /// Captures a pure static leaf `<image filter="...">` directly in exact
+    /// owner-local coordinates (`S(sx, sy) * T(-min_x, -min_y)`) without
+    /// round-tripping through `inv(owner_world) * owner_world`, runs its ORE
+    /// filter pass, stores the result in [`FilterTable`], and composites onto
+    /// the active target.
+    ///
+    /// Rendering directly in owner-local coordinates eliminates `f32` matrix
+    /// inversion cancellation residuals (`~1e-7` off-diagonals on rotated
+    /// boxes) that otherwise flip Rive's Manhattan AA corner outset sign
+    /// (`sign(MUL(outset * norm, inverse(M)))`) on rounded clip corners.
+    /// Returns `false` if an offscreen canvas could not be acquired, letting
+    /// the caller fall back to the standard `PushFilter` -> `PopFilter` path.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn capture_and_cache_static_leaf_image_filter(
+        &mut self,
+        filter_id: FilterId,
+        plan: &StaticLeafImageMissPlan,
+        filters: &mut FilterTable,
+        effect_stack: &mut [ActiveOffscreenCapture],
+        root_renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+        stats: &mut DrawStats,
+    ) -> bool {
+        let max_dim = plan.host.borrow().max_canvas_dim().max(1);
+        let filter_retained = filters.estimate_element_retained_bytes(
+            filter_id,
+            plan.geom.exact_w,
+            plan.geom.exact_h,
+            plan.geom.sx,
+            plan.geom.sy,
+            plan.flight_blur,
+        );
+        let max_bucket_bytes =
+            nux_render_api::MAX_SHADER_AGGREGATE_TARGET_BYTES.saturating_sub(filter_retained);
+        let Some((canvas, target_w, target_h)) = self.target_pool.acquire_for_isolation_with_cap(
+            &mut *plan.host.borrow_mut(),
+            plan.geom.exact_w,
+            plan.geom.exact_h,
+            max_dim,
+            max_bucket_bytes,
+        ) else {
+            return false;
+        };
+        let Some(mut cap_renderer) = plan
+            .host
+            .borrow_mut()
+            .begin_canvas_content(canvas.clone(), 0x0000_0000)
+        else {
+            return false;
+        };
+        let bucket_clip_px = (target_w > plan.geom.exact_w || target_h > plan.geom.exact_h)
+            .then_some((plan.geom.exact_w, plan.geom.exact_h));
+        if let Some((clip_w, clip_h)) = bucket_clip_px {
+            let mut raw = RawPath::default();
+            raw.add_rect(
+                Aabb::new(0.0, 0.0, clip_w as f32, clip_h as f32),
+                nux_kernels::math::path_types::PathDirection::Clockwise,
+            );
+            let clip_rp = make_nonzero_render_path(factory, &raw);
+            cap_renderer.clip_path(clip_rp.as_ref());
+        }
+        #[allow(clippy::arithmetic_side_effects)]
+        let base_local_xform = Mat2D::from_scale(plan.geom.sx, plan.geom.sy)
+            * Mat2D::from_translate(-plan.geom.min_x, -plan.geom.min_y);
+        cap_renderer.transform(RenderMat2D(*base_local_xform.values()));
+
+        let mut clip_depth = 0usize;
+        for clip in plan.clips.iter().flatten() {
+            cap_renderer.save();
+            clip_depth = clip_depth.saturating_add(1);
+            let mut raw = RawPath::default();
+            if add_overflow_clip(&mut raw, clip.clip_box, clip.inner, clip.axes) {
+                let clip_rp = make_nonzero_render_path(factory, &raw);
+                let is_identity = clip.rel_xform.values() == &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                if !is_identity {
+                    cap_renderer.transform(RenderMat2D(*clip.rel_xform.values()));
+                }
+                cap_renderer.clip_path(clip_rp.as_ref());
+                if !is_identity {
+                    cap_renderer.transform(RenderMat2D(*clip.inv_rel_xform.values()));
+                }
+            }
+        }
+        draw_image_at(
+            cap_renderer.as_mut(),
+            plan.img_local_xform,
+            plan.asset.as_ref(),
+            plan.sampler,
+            plan.blend_mode,
+            plan.img_capture_opacity,
+        );
+        for _ in 0..clip_depth {
+            cap_renderer.restore();
+        }
+        // Drop the scoped content renderer BEFORE ending the content bracket.
+        drop(cap_renderer);
+        plan.host.borrow_mut().end_canvas_content(&canvas);
+
+        let outer_capture_host = top_active_capture(effect_stack).and_then(|c| c.host.clone());
+        let commit_token = plan.host.borrow().deferred_frame_commit_token();
+        let renderer = active_renderer(effect_stack, root_renderer);
+        if let Some(filtered) = filters.execute_element_filter_for_static_cache(
+            filter_id,
+            &canvas,
+            bucket_clip_px,
+            plan.geom.sx,
+            plan.geom.sy,
+            plan.flight_blur,
+            factory,
+        ) {
+            filters.store_static_image_filter(
+                filter_id,
+                plan.key.clone(),
+                filtered.active_width,
+                filtered.active_height,
+                commit_token,
+            );
+            if let Some(outer_host) = outer_capture_host {
+                // Flush the ORE filter segment before compositing into the
+                // enclosing offscreen canvas so deferred replay executes the
+                // filter pass before the outer canvas samples its output.
+                outer_host.borrow_mut().flush_interleaved_ore();
+            }
+            let img = plan
+                .host
+                .borrow_mut()
+                .content_canvas_image(&filtered.canvas)
+                .unwrap_or_else(|| filtered.canvas.borrow().render_image());
+            draw_subrect_image(
+                factory,
+                renderer,
+                img.as_ref(),
+                filtered.active_width,
+                filtered.active_height,
+                plan.geom.w,
+                plan.geom.h,
+                plan.geom.world,
+                plan.composite_opacity,
+            );
+            stats.images_drawn = stats.images_drawn.saturating_add(1);
+            stats.filters_applied = stats.filters_applied.saturating_add(1);
+        } else {
+            // Graceful degradation when ORE execution fails: composite the
+            // captured source unfiltered so UI stays visible.
+            let img = plan
+                .host
+                .borrow_mut()
+                .content_canvas_image(&canvas)
+                .unwrap_or_else(|| canvas.borrow().render_image());
+            let (aw, ah) =
+                bucket_clip_px.unwrap_or_else(|| (img.width().max(1), img.height().max(1)));
+            draw_subrect_image(
+                factory,
+                renderer,
+                img.as_ref(),
+                aw,
+                ah,
+                plan.geom.w,
+                plan.geom.h,
+                plan.geom.world,
+                plan.composite_opacity,
+            );
+            stats.images_drawn = stats.images_drawn.saturating_add(1);
+        }
+        true
+    }
+
     fn apply_clip_box(
         &self,
         node: NodeIdx,
@@ -5823,26 +6113,7 @@ impl DrawOrder {
     ) {
         renderer.save();
         let world = transforms.world(node);
-        let clip_axes = layout.box_overflow_axes(box_id);
-        let axes = if clip_axes.0 || clip_axes.1 {
-            clip_axes
-        } else {
-            (true, true)
-        };
-        let border = layout.solved_border(box_id);
-        let radii = layout.box_radii(box_id);
-        let (clip_box, inner) = if layout.clips_to_content_box(box_id) {
-            let pad = layout.solved_padding(box_id);
-            let inset = [
-                border[0] + pad[0],
-                border[1] + pad[1],
-                border[2] + pad[2],
-                border[3] + pad[3],
-            ];
-            (layout.box_content_box(box_id), inner_radii(radii, inset))
-        } else {
-            (layout.box_padding_box(box_id), inner_radii(radii, border))
-        };
+        let (clip_box, inner, axes) = compute_clip_box_geometry(layout, box_id);
         let mut raw = RawPath::default();
         if add_overflow_clip(&mut raw, clip_box, inner, axes) {
             let clip_rp = make_nonzero_render_path(factory, &raw);
@@ -6541,10 +6812,8 @@ impl DrawOrder {
                     && let Some(entry) = filters.entry(filter_id)
                     && let Some(host) = host_opt
                 {
-                    let (pad_l, pad_t, pad_r, pad_b) = entry.element_halo_outset_pt(flight_blur);
-                    let max_pad = pad_l.max(pad_t).max(pad_r).max(pad_b);
-                    let owner_clip_axes = box_clip_axes(tree, layout, node);
-                    let raw_bounds = compute_subtree_local_painted_bounds(
+                    let max_dim = host.borrow().max_canvas_dim().max(1);
+                    if let Some(geom) = compute_element_filter_capture_geometry(
                         tree,
                         layout,
                         transforms,
@@ -6555,60 +6824,40 @@ impl DrawOrder {
                         shaders,
                         filters,
                         node,
+                        entry,
                         base_w,
                         base_h,
-                        owner_clip_axes,
+                        dpi,
+                        max_dim,
+                        flight_blur,
+                        inside_active_capture,
                         supports_interleaved,
-                    )
-                    .map(|(x0, y0, x1, y1)| (x0 - pad_l, y0 - pad_t, x1 + pad_r, y1 + pad_b));
-                    let final_bounds = if inside_active_capture {
-                        raw_bounds
-                    } else {
-                        raw_bounds
-                            .and_then(|b| clamp_bounds_to_viewport(transforms, node, b, max_pad))
-                    };
-                    if let Some((min_x, min_y, max_x, max_y)) = final_bounds {
-                        w = (max_x - min_x).max(0.0);
-                        h = (max_y - min_y).max(0.0);
-                        world = transforms.world(node) * Mat2D::from_translate(min_x, min_y);
-                        if w > 0.0 && h > 0.0 {
-                            let max_dim = host.borrow().max_canvas_dim().max(1);
-                            let mut est_w = (w * dpi).ceil();
-                            let mut est_h = (h * dpi).ceil();
-                            let longest = est_w.max(est_h);
-                            if longest > max_dim as f32 {
-                                let fit = max_dim as f32 / longest;
-                                est_w = (est_w * fit).floor();
-                                est_h = (est_h * fit).floor();
-                            }
-                            let exact_w = est_w.max(1.0).min(max_dim as f32) as u32;
-                            let exact_h = est_h.max(1.0).min(max_dim as f32) as u32;
-                            let sx = exact_w as f32 / w;
-                            let sy = exact_h as f32 / h;
-                            let filter_retained = filters.estimate_element_retained_bytes(
-                                filter_id,
-                                exact_w,
-                                exact_h,
-                                sx,
-                                sy,
-                                flight_blur,
-                            );
-                            let max_bucket_bytes =
-                                nux_render_api::MAX_SHADER_AGGREGATE_TARGET_BYTES
-                                    .saturating_sub(filter_retained);
-                            if let Some((cap, clip_px)) = self
-                                .begin_bucketed_isolation_capture_with_cap(
-                                    host,
-                                    factory,
-                                    w,
-                                    h,
-                                    world,
-                                    max_bucket_bytes,
-                                )
-                            {
-                                capture_target = Some(cap);
-                                bucket_clip_px = clip_px;
-                            }
+                    ) {
+                        w = geom.w;
+                        h = geom.h;
+                        world = geom.world;
+                        let filter_retained = filters.estimate_element_retained_bytes(
+                            filter_id,
+                            geom.exact_w,
+                            geom.exact_h,
+                            geom.sx,
+                            geom.sy,
+                            flight_blur,
+                        );
+                        let max_bucket_bytes = nux_render_api::MAX_SHADER_AGGREGATE_TARGET_BYTES
+                            .saturating_sub(filter_retained);
+                        if let Some((cap, clip_px)) = self
+                            .begin_bucketed_isolation_capture_with_cap(
+                                host,
+                                factory,
+                                w,
+                                h,
+                                world,
+                                max_bucket_bytes,
+                            )
+                        {
+                            capture_target = Some(cap);
+                            bucket_clip_px = clip_px;
                         }
                     }
                 }
@@ -10355,6 +10604,960 @@ fn clamp_bounds_to_viewport(
     } else {
         None
     }
+}
+
+fn compute_clip_box_geometry(
+    layout: &LayoutTable,
+    box_id: BoxId,
+) -> (Aabb, Radii, (bool, bool)) {
+    let clip_axes = layout.box_overflow_axes(box_id);
+    let axes = if clip_axes.0 || clip_axes.1 {
+        clip_axes
+    } else {
+        (true, true)
+    };
+    let border = layout.solved_border(box_id);
+    let radii = layout.box_radii(box_id);
+    let (clip_box, inner) = if layout.clips_to_content_box(box_id) {
+        let pad = layout.solved_padding(box_id);
+        let inset = [
+            border[0] + pad[0],
+            border[1] + pad[1],
+            border[2] + pad[2],
+            border[3] + pad[3],
+        ];
+        (layout.box_content_box(box_id), inner_radii(radii, inset))
+    } else {
+        (layout.box_padding_box(box_id), inner_radii(radii, border))
+    };
+    (clip_box, inner, axes)
+}
+
+struct ElementFilterCaptureGeometry {
+    min_x: f32,
+    min_y: f32,
+    w: f32,
+    h: f32,
+    world: Mat2D,
+    exact_w: u32,
+    exact_h: u32,
+    sx: f32,
+    sy: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_element_filter_capture_geometry(
+    transforms: &TransformTable,
+    node: NodeIdx,
+    entry: &crate::filter::BoxFilterEntry,
+    raw_local_bounds: Option<(f32, f32, f32, f32)>,
+    dpi: f32,
+    max_dim: u32,
+    flight_blur: Option<f32>,
+    inside_active_capture: bool,
+) -> Option<ElementFilterCaptureGeometry> {
+    let (pad_l, pad_t, pad_r, pad_b) = entry.element_halo_outset_pt(flight_blur);
+    let max_pad = pad_l.max(pad_t).max(pad_r).max(pad_b);
+    let padded_bounds =
+        raw_local_bounds.map(|(x0, y0, x1, y1)| (x0 - pad_l, y0 - pad_t, x1 + pad_r, y1 + pad_b));
+    let final_bounds = if inside_active_capture {
+        padded_bounds
+    } else {
+        padded_bounds.and_then(|b| clamp_bounds_to_viewport(transforms, node, b, max_pad))
+    };
+    let (min_x, min_y, max_x, max_y) = final_bounds?;
+    let w = (max_x - min_x).max(0.0);
+    let h = (max_y - min_y).max(0.0);
+    if !min_x.is_finite()
+        || !min_y.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || w <= 0.0
+        || h <= 0.0
+    {
+        return None;
+    }
+    #[allow(clippy::arithmetic_side_effects)]
+    let world = transforms.world(node) * Mat2D::from_translate(min_x, min_y);
+    let mut est_w = (w * dpi).ceil();
+    let mut est_h = (h * dpi).ceil();
+    let longest = est_w.max(est_h);
+    if longest > max_dim as f32 {
+        let fit = max_dim as f32 / longest;
+        est_w = (est_w * fit).floor();
+        est_h = (est_h * fit).floor();
+    }
+    let exact_w = est_w.max(1.0).min(max_dim as f32) as u32;
+    let exact_h = est_h.max(1.0).min(max_dim as f32) as u32;
+    let sx = exact_w as f32 / w;
+    let sy = exact_h as f32 / h;
+    Some(ElementFilterCaptureGeometry {
+        min_x,
+        min_y,
+        w,
+        h,
+        world,
+        exact_w,
+        exact_h,
+        sx,
+        sy,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_element_filter_capture_geometry(
+    tree: &TreeTable,
+    layout: &LayoutTable,
+    transforms: &TransformTable,
+    shapes: &ShapeTable,
+    texts: &TextTable,
+    media: &MediaTable,
+    videos: &VideoTable,
+    shaders: &ShaderTable,
+    filters: &FilterTable,
+    node: NodeIdx,
+    entry: &crate::filter::BoxFilterEntry,
+    base_w: f32,
+    base_h: f32,
+    dpi: f32,
+    max_dim: u32,
+    flight_blur: Option<f32>,
+    inside_active_capture: bool,
+    supports_interleaved: bool,
+) -> Option<ElementFilterCaptureGeometry> {
+    let owner_clip_axes = box_clip_axes(tree, layout, node);
+    let raw_bounds = compute_subtree_local_painted_bounds(
+        tree,
+        layout,
+        transforms,
+        shapes,
+        texts,
+        media,
+        videos,
+        shaders,
+        filters,
+        node,
+        base_w,
+        base_h,
+        owner_clip_axes,
+        supports_interleaved,
+    );
+    finalize_element_filter_capture_geometry(
+        transforms,
+        node,
+        entry,
+        raw_bounds,
+        dpi,
+        max_dim,
+        flight_blur,
+        inside_active_capture,
+    )
+}
+
+/// Computes owner-local painted bounds for an eligible pure static leaf `<image>`
+/// using only pure local transforms (`owner_to_img`, `combined_img_local`, and
+/// optional 1-level wrapper `rel_wrapper`) — never `inv(owner_world) * draw_world` —
+/// so unclipped filtered images produce bit-identical capture bounds and reuse
+/// their cached filtered textures across arbitrary rotations.
+#[allow(clippy::too_many_arguments)]
+fn compute_static_leaf_image_local_bounds(
+    tree: &TreeTable,
+    layout: &LayoutTable,
+    transforms: &TransformTable,
+    shapes: &ShapeTable,
+    owner: NodeIdx,
+    image_node: NodeIdx,
+    image_dims: (u32, u32),
+    owner_to_img: Mat2D,
+    combined_img_local: Mat2D,
+    base_w: f32,
+    base_h: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    #[inline]
+    fn intersect_interval(a: Option<(f32, f32)>, b: (f32, f32)) -> Option<(f32, f32)> {
+        let (b0, b1) = if b.0 <= b.1 { b } else { (b.1, b.0) };
+        match a {
+            Some((a0, a1)) => Some((a0.max(b0), a1.min(b1))),
+            None => Some((b0, b1)),
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn union_transformed_rect(
+        mat: Mat2D,
+        lx0: f32,
+        ly0: f32,
+        lx1: f32,
+        ly1: f32,
+        clip_x: Option<(f32, f32)>,
+        clip_y: Option<(f32, f32)>,
+        bounds: &mut (f32, f32, f32, f32),
+    ) {
+        let m = mat.values();
+        let mut nmin_x = f32::INFINITY;
+        let mut nmin_y = f32::INFINITY;
+        let mut nmax_x = f32::NEG_INFINITY;
+        let mut nmax_y = f32::NEG_INFINITY;
+        for (lx, ly) in [(lx0, ly0), (lx1, ly0), (lx0, ly1), (lx1, ly1)] {
+            let px = m[0] * lx + m[2] * ly + m[4];
+            let py = m[1] * lx + m[3] * ly + m[5];
+            if px.is_finite() && py.is_finite() {
+                nmin_x = nmin_x.min(px);
+                nmin_y = nmin_y.min(py);
+                nmax_x = nmax_x.max(px);
+                nmax_y = nmax_y.max(py);
+            }
+        }
+        if nmin_x <= nmax_x && nmin_y <= nmax_y {
+            let (cx0, cx1) = match clip_x {
+                Some((lo, hi)) => (nmin_x.max(lo), nmax_x.min(hi)),
+                None => (nmin_x, nmax_x),
+            };
+            let (cy0, cy1) = match clip_y {
+                Some((lo, hi)) => (nmin_y.max(lo), nmax_y.min(hi)),
+                None => (nmin_y, nmax_y),
+            };
+            if cx0 < cx1 && cy0 < cy1 {
+                bounds.0 = bounds.0.min(cx0);
+                bounds.1 = bounds.1.min(cy0);
+                bounds.2 = bounds.2.max(cx1);
+                bounds.3 = bounds.3.max(cy1);
+            }
+        }
+    }
+
+    let mut bounds =
+        box_local_paint_bounds_with_shadows(tree, layout, shapes, owner, base_w, base_h);
+    let (owner_cx, owner_cy) = box_clip_axes(tree, layout, owner);
+    if owner_cx && owner_cy {
+        return Some(bounds);
+    }
+    let mut clip_x = owner_cx.then_some((0.0, base_w.max(0.0)));
+    let mut clip_y = owner_cy.then_some((0.0, base_h.max(0.0)));
+
+    let image_parent = tree.parent(image_node);
+    if image_parent != owner {
+        let rel_wrapper = compute_local_relative_transform(tree, transforms, owner, image_parent)?;
+        let wr = layout.solved_rect(BoxId(tree.payload(image_parent)));
+        if tree.node_is_css_visible(image_parent) && wr.width > 0.0 && wr.height > 0.0 {
+            let (lx0, ly0, lx1, ly1) = box_local_paint_bounds_with_shadows(
+                tree,
+                layout,
+                shapes,
+                image_parent,
+                wr.width,
+                wr.height,
+            );
+            union_transformed_rect(rel_wrapper, lx0, ly0, lx1, ly1, clip_x, clip_y, &mut bounds);
+        }
+        let (wcx, wcy) = box_clip_axes(tree, layout, image_parent);
+        if wcx && wcy {
+            return Some(bounds);
+        }
+        if wcx || wcy {
+            let m = rel_wrapper.values();
+            if m[1].abs() <= 1e-5 && m[2].abs() <= 1e-5 {
+                let bx0 = m[4];
+                let bx1 = m[0] * wr.width.max(0.0) + m[4];
+                let by0 = m[5];
+                let by1 = m[3] * wr.height.max(0.0) + m[5];
+                if wcx && bx0.is_finite() && bx1.is_finite() {
+                    clip_x = intersect_interval(clip_x, (bx0, bx1));
+                }
+                if wcy && by0.is_finite() && by1.is_finite() {
+                    clip_y = intersect_interval(clip_y, (by0, by1));
+                }
+            }
+            if clip_x.is_some_and(|(lo, hi)| lo >= hi) || clip_y.is_some_and(|(lo, hi)| lo >= hi) {
+                return Some(bounds);
+            }
+        }
+    }
+
+    let iw = image_dims.0 as f32;
+    let ih = image_dims.1 as f32;
+    if iw > 0.0 && ih > 0.0 {
+        union_transformed_rect(
+            combined_img_local,
+            0.0,
+            0.0,
+            iw,
+            ih,
+            clip_x,
+            clip_y,
+            &mut bounds,
+        );
+    }
+    let lr = layout.leaf_solved_rect(image_node);
+    let (cw, ch) = if lr.width > 0.0 || lr.height > 0.0 {
+        (lr.width, lr.height)
+    } else {
+        let ni = image_node.as_usize();
+        (
+            transforms.width.get(ni).copied().unwrap_or(0.0),
+            transforms.height.get(ni).copied().unwrap_or(0.0),
+        )
+    };
+    if cw > 0.0 && ch > 0.0 {
+        union_transformed_rect(owner_to_img, 0.0, 0.0, cw, ch, clip_x, clip_y, &mut bounds);
+    }
+    Some(bounds)
+}
+
+fn find_matching_pop_filter(
+    ops: &[DrawOp],
+    push_idx: usize,
+    node: NodeIdx,
+    filter_id: FilterId,
+) -> Option<usize> {
+    let start = push_idx.saturating_add(1);
+    let mut depth = 0usize;
+    for (rel, &op) in ops.get(start..)?.iter().enumerate() {
+        match op {
+            DrawOp::PushFilter { .. } => depth = depth.saturating_add(1),
+            DrawOp::PopFilter {
+                node: pn,
+                filter_id: pfid,
+            } => {
+                if depth == 0 {
+                    return (pn == node && pfid == filter_id).then_some(start.saturating_add(rel));
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn box_paint_is_guaranteed_noop(
+    node: NodeIdx,
+    box_id: BoxId,
+    tree: &TreeTable,
+    layout: &LayoutTable,
+    shaders: &ShaderTable,
+    filters: &FilterTable,
+    input: &InputTable,
+    flights: &FlightTable,
+) -> bool {
+    if !node_is_drawable(tree, node) {
+        return true;
+    }
+    if !layout.box_paints(box_id).is_empty() {
+        return false;
+    }
+    if layout.press_amount(box_id) > 0.0 && layout.press_bg_color(box_id).is_some() {
+        return false;
+    }
+    if layout.is_hovered(box_id) && layout.hover_bg_color(box_id).is_some() {
+        return false;
+    }
+    let focused = input.focused_node().is_some_and(|focused| {
+        focused == node || (tree.is_idx_alive(focused) && tree.parent(focused) == node)
+    });
+    if focused && layout.focus_ring_color(box_id).is_some() {
+        return false;
+    }
+    if shaders.owner_paint_awake(node, tree).is_some() {
+        return false;
+    }
+    if filters
+        .active_backdrop_filter_for(
+            node,
+            tree,
+            flights.render_override(node).and_then(|o| o.backdrop_blur),
+        )
+        .is_some()
+    {
+        return false;
+    }
+    true
+}
+
+struct MatchedLeafImageOps {
+    clips: [Option<(NodeIdx, BoxId)>; 2],
+    image_node: NodeIdx,
+    image_id: ImageId,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_pure_leaf_image_filter_ops(
+    inner_ops: &[DrawOp],
+    owner: NodeIdx,
+    tree: &TreeTable,
+    layout: &LayoutTable,
+    shaders: &ShaderTable,
+    filters: &FilterTable,
+    input: &InputTable,
+    flights: &FlightTable,
+) -> Option<MatchedLeafImageOps> {
+    let mut clips: [Option<(NodeIdx, BoxId)>; 2] = [None, None];
+    let mut clip_count = 0usize;
+    let mut open_clips = 0usize;
+    let mut image: Option<(NodeIdx, ImageId)> = None;
+
+    for &op in inner_ops {
+        match op {
+            DrawOp::BoxPaint { node, box_id } => {
+                if image.is_some() {
+                    return None;
+                }
+                let is_owner_or_direct_child =
+                    node == owner || (tree.is_idx_alive(node) && tree.parent(node) == owner);
+                if !is_owner_or_direct_child {
+                    return None;
+                }
+                if node != owner
+                    && (filters
+                        .active_element_filter_for(
+                            node,
+                            tree,
+                            flights.render_override(node).and_then(|o| o.filter_blur),
+                        )
+                        .is_some()
+                        || !collect_direct_shader_effects(tree, shaders, node).is_empty())
+                {
+                    return None;
+                }
+                if !box_paint_is_guaranteed_noop(
+                    node, box_id, tree, layout, shaders, filters, input, flights,
+                ) {
+                    return None;
+                }
+            }
+            DrawOp::PushClipBox { node, box_id } => {
+                if image.is_some() || clip_count >= 2 {
+                    return None;
+                }
+                if clip_count == 0 {
+                    if node != owner && !(tree.is_idx_alive(node) && tree.parent(node) == owner) {
+                        return None;
+                    }
+                } else {
+                    let prev_clip_node = clips[0]?.0;
+                    if !tree.is_idx_alive(node) || tree.parent(node) != prev_clip_node {
+                        return None;
+                    }
+                }
+                if node != owner
+                    && (tree.kind(node) != NodeKind::Box
+                        || filters
+                            .active_element_filter_for(
+                                node,
+                                tree,
+                                flights.render_override(node).and_then(|o| o.filter_blur),
+                            )
+                            .is_some()
+                        || filters
+                            .active_backdrop_filter_for(
+                                node,
+                                tree,
+                                flights.render_override(node).and_then(|o| o.backdrop_blur),
+                            )
+                            .is_some()
+                        || !collect_direct_shader_effects(tree, shaders, node).is_empty())
+                {
+                    return None;
+                }
+                let slot = clips.get_mut(clip_count)?;
+                *slot = Some((node, box_id));
+                clip_count = clip_count.saturating_add(1);
+                open_clips = open_clips.saturating_add(1);
+            }
+            DrawOp::Image { node, image_id } => {
+                if image.is_some() {
+                    return None;
+                }
+                if !tree.is_idx_alive(node) || tree.kind(node) != NodeKind::Image {
+                    return None;
+                }
+                let parent = tree.parent(node);
+                let valid_parent = if parent == owner {
+                    true
+                } else if parent.is_some()
+                    && tree.is_idx_alive(parent)
+                    && tree.kind(parent) == NodeKind::Box
+                    && tree.parent(parent) == owner
+                {
+                    filters
+                        .active_element_filter_for(
+                            parent,
+                            tree,
+                            flights.render_override(parent).and_then(|o| o.filter_blur),
+                        )
+                        .is_none()
+                        && filters
+                            .active_backdrop_filter_for(
+                                parent,
+                                tree,
+                                flights
+                                    .render_override(parent)
+                                    .and_then(|o| o.backdrop_blur),
+                            )
+                            .is_none()
+                        && collect_direct_shader_effects(tree, shaders, parent).is_empty()
+                } else {
+                    false
+                };
+                if !valid_parent {
+                    return None;
+                }
+                image = Some((node, image_id));
+            }
+            DrawOp::PopClip => {
+                if image.is_none() || open_clips == 0 {
+                    return None;
+                }
+                open_clips = open_clips.saturating_sub(1);
+            }
+            _ => return None,
+        }
+    }
+    if open_clips != 0 {
+        return None;
+    }
+    let (image_node, image_id) = image?;
+    let image_parent = tree.parent(image_node);
+    for (cn, _) in clips.into_iter().flatten() {
+        if cn != owner && cn != image_parent {
+            return None;
+        }
+    }
+    Some(MatchedLeafImageOps {
+        clips,
+        image_node,
+        image_id,
+    })
+}
+
+/// Computes `Mat2D` mapping `descendant`'s local space into `ancestor`'s local
+/// space (`ancestor == parent(descendant)` or `ancestor == parent(parent(descendant))`).
+///
+/// Prefers the exact `TransformTable::update_dirty` recurrence when it agrees
+/// bit-for-bit with `transforms.world(descendant)` so translating or rotating
+/// ancestors introduce zero `f32` inverse-matrix roundoff jitter, falling back
+/// to `inv(world(ancestor)) * world(descendant)` if a rig, flight, or test
+/// overwrote `transforms.world` directly.
+fn compute_local_relative_transform(
+    tree: &TreeTable,
+    transforms: &TransformTable,
+    ancestor: NodeIdx,
+    descendant: NodeIdx,
+) -> Option<Mat2D> {
+    if ancestor == descendant {
+        return Some(Mat2D::default());
+    }
+    let world_anc = transforms.world(ancestor);
+    let world_desc = transforms.world(descendant);
+    if !world_anc.values().iter().all(|v| v.is_finite())
+        || !world_desc.values().iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let step_mat = |parent: NodeIdx, child: NodeIdx| -> Mat2D {
+        let ci = child.as_usize();
+        let mut placed = transforms.local(child);
+        placed[4] += transforms.layout_x.get(ci).copied().unwrap_or(0.0);
+        placed[5] += transforms.layout_y.get(ci).copied().unwrap_or(0.0);
+        if let Some(ct) = transforms.child_transform(parent) {
+            #[allow(clippy::arithmetic_side_effects)]
+            {
+                ct * placed
+            }
+        } else {
+            placed
+        }
+    };
+    let apply_step = |pw: Mat2D, parent: NodeIdx, child: NodeIdx| -> Mat2D {
+        let ci = child.as_usize();
+        let mut placed = transforms.local(child);
+        placed[4] += transforms.layout_x.get(ci).copied().unwrap_or(0.0);
+        placed[5] += transforms.layout_y.get(ci).copied().unwrap_or(0.0);
+        #[allow(clippy::arithmetic_side_effects)]
+        let pw_eff = match transforms.child_transform(parent) {
+            Some(ct) => pw * ct,
+            None => pw,
+        };
+        if pw_eff[0] == 1.0 && pw_eff[1] == 0.0 && pw_eff[2] == 0.0 && pw_eff[3] == 1.0 {
+            placed[4] += pw_eff[4];
+            placed[5] += pw_eff[5];
+            placed
+        } else {
+            #[allow(clippy::arithmetic_side_effects)]
+            {
+                pw_eff * placed
+            }
+        }
+    };
+    let p1 = tree.parent(descendant);
+    let exact_rel = if p1 == ancestor {
+        let expected = apply_step(world_anc, ancestor, descendant);
+        if expected
+            .values()
+            .iter()
+            .zip(world_desc.values().iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+        {
+            Some(step_mat(ancestor, descendant))
+        } else {
+            None
+        }
+    } else if p1.is_some() && tree.parent(p1) == ancestor {
+        let expected_p1 = apply_step(world_anc, ancestor, p1);
+        let expected_desc = apply_step(expected_p1, p1, descendant);
+        if expected_desc
+            .values()
+            .iter()
+            .zip(world_desc.values().iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+        {
+            #[allow(clippy::arithmetic_side_effects)]
+            let combined = step_mat(ancestor, p1) * step_mat(p1, descendant);
+            Some(combined)
+        } else {
+            None
+        }
+    } else {
+        return None;
+    };
+    if let Some(rel) = exact_rel {
+        return rel.values().iter().all(|v| v.is_finite()).then_some(rel);
+    }
+    let mut inv_anc = Mat2D::default();
+    if !world_anc.invert(&mut inv_anc) {
+        return None;
+    }
+    #[allow(clippy::arithmetic_side_effects)]
+    let rel = inv_anc * world_desc;
+    rel.values().iter().all(|v| v.is_finite()).then_some(rel)
+}
+
+#[inline]
+fn mat2d_bits(mat: Mat2D) -> [u32; 6] {
+    let v = mat.values();
+    [
+        norm_f32_bits(v[0]),
+        norm_f32_bits(v[1]),
+        norm_f32_bits(v[2]),
+        norm_f32_bits(v[3]),
+        norm_f32_bits(v[4]),
+        norm_f32_bits(v[5]),
+    ]
+}
+
+struct CachedStaticImageHit {
+    output: FilterPassOutput,
+    host: DeferredCanvasHostHandle,
+    w: f32,
+    h: f32,
+    world: Mat2D,
+    composite_opacity: f32,
+}
+
+struct StaticLeafImageClipPlan {
+    clip_box: Aabb,
+    inner: Radii,
+    axes: (bool, bool),
+    rel_xform: Mat2D,
+    inv_rel_xform: Mat2D,
+}
+
+struct StaticLeafImageMissPlan {
+    key: StaticLeafImageFilterKey,
+    host: DeferredCanvasHostHandle,
+    asset: Rc<dyn RenderImage>,
+    img_local_xform: Mat2D,
+    sampler: ImageSampler,
+    blend_mode: BlendMode,
+    img_capture_opacity: f32,
+    clips: [Option<StaticLeafImageClipPlan>; 2],
+    geom: ElementFilterCaptureGeometry,
+    flight_blur: Option<f32>,
+    composite_opacity: f32,
+}
+
+enum StaticLeafImageCacheOutcome {
+    Hit(CachedStaticImageHit),
+    MissEligible(Box<StaticLeafImageMissPlan>),
+    Ineligible { invalidate: bool },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_resolve_static_leaf_image_filter(
+    pixel_ratio: f32,
+    node: NodeIdx,
+    filter_id: FilterId,
+    inner_ops: &[DrawOp],
+    tree: &TreeTable,
+    transforms: &TransformTable,
+    layout: &LayoutTable,
+    shapes: &ShapeTable,
+    media: &MediaTable,
+    shaders: &ShaderTable,
+    filters: &mut FilterTable,
+    input: &InputTable,
+    flights: &FlightTable,
+    effect_stack: &[ActiveOffscreenCapture],
+    factory: &mut dyn Factory,
+) -> StaticLeafImageCacheOutcome {
+    let flags = tree.flags(node);
+    if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
+        return StaticLeafImageCacheOutcome::Ineligible { invalidate: false };
+    }
+    if tree.kind(node) != NodeKind::Box {
+        return StaticLeafImageCacheOutcome::Ineligible { invalidate: true };
+    }
+    let Some(ore): Option<OreContextHandle> = factory.ore() else {
+        return StaticLeafImageCacheOutcome::Ineligible { invalidate: true };
+    };
+    let Some(host) = factory.canvas_content_host() else {
+        return StaticLeafImageCacheOutcome::Ineligible { invalidate: true };
+    };
+    let top_cap = top_active_capture(effect_stack);
+    let inside_active_capture = top_cap.is_some();
+    let supports_interleaved = host.borrow().supports_interleaved_ore();
+    if (inside_active_capture && !supports_interleaved)
+        || !collect_direct_shader_effects(tree, shaders, node).is_empty()
+        || filters
+            .active_backdrop_filter_for(
+                node,
+                tree,
+                flights.render_override(node).and_then(|o| o.backdrop_blur),
+            )
+            .is_some()
+        || subtree_has_active_ore_dependency(tree, shaders, filters, node, supports_interleaved)
+    {
+        return StaticLeafImageCacheOutcome::Ineligible { invalidate: true };
+    }
+
+    let (world_opacity, composite_opacity, _) =
+        compute_group_opacity(tree, transforms, layout, flights, effect_stack, node);
+    if composite_opacity <= 0.0 {
+        // Temporarily transparent — keep any valid cached texture until idle TTL.
+        return StaticLeafImageCacheOutcome::Ineligible { invalidate: false };
+    }
+
+    // Require a finite, well-conditioned owner world matrix so local capture
+    // inversion and compositing agree identically across transforms.
+    let owner_world = transforms.world(node);
+    let ow = owner_world.values();
+    let det = ow[0] * ow[3] - ow[1] * ow[2];
+    let mut inv_owner = Mat2D::default();
+    if !ow.iter().all(|v| v.is_finite())
+        || !det.is_finite()
+        || det.abs() <= 1e-9
+        || !owner_world.invert(&mut inv_owner)
+        || !inv_owner.values().iter().all(|v| v.is_finite())
+    {
+        return StaticLeafImageCacheOutcome::Ineligible { invalidate: true };
+    }
+
+    let Some(matched) = match_pure_leaf_image_filter_ops(
+        inner_ops, node, tree, layout, shaders, filters, input, flights,
+    ) else {
+        return StaticLeafImageCacheOutcome::Ineligible { invalidate: true };
+    };
+
+    if !node_is_drawable(tree, matched.image_node) {
+        return StaticLeafImageCacheOutcome::Ineligible { invalidate: true };
+    }
+    let Some(img_entry) = media.image(matched.image_id) else {
+        return StaticLeafImageCacheOutcome::Ineligible { invalidate: true };
+    };
+    let Some((asset_rc, local_img_mat)) = media.local_draw_transform(matched.image_id) else {
+        return StaticLeafImageCacheOutcome::Ineligible { invalidate: true };
+    };
+    if !asset_rc.has_immutable_content() {
+        // Never cache mutable / canvas-backed / externally adopted images whose
+        // underlying texture pixels can change without changing handle identity.
+        return StaticLeafImageCacheOutcome::Ineligible { invalidate: true };
+    }
+    let asset_rc = Rc::clone(asset_rc);
+    let img_raw_opacity = transforms.render_opacity(matched.image_node)
+        * layout.effective_hover_opacity(tree, matched.image_node);
+    let img_capture_opacity = scale_capture_opacity(img_raw_opacity, world_opacity);
+    if !img_capture_opacity.is_finite() || img_capture_opacity <= 0.0 {
+        return StaticLeafImageCacheOutcome::Ineligible { invalidate: true };
+    }
+
+    let Some(owner_to_img) =
+        compute_local_relative_transform(tree, transforms, node, matched.image_node)
+    else {
+        return StaticLeafImageCacheOutcome::Ineligible { invalidate: true };
+    };
+    #[allow(clippy::arithmetic_side_effects)]
+    let combined_img_local = owner_to_img * local_img_mat;
+    if !combined_img_local.values().iter().all(|v| v.is_finite()) {
+        return StaticLeafImageCacheOutcome::Ineligible { invalidate: true };
+    }
+
+    let mut clip_keys: [Option<CachedClipBoxKey>; 2] = [None, None];
+    let mut clip_plans: [Option<StaticLeafImageClipPlan>; 2] = [None, None];
+    for (slot, entry) in matched.clips.into_iter().enumerate() {
+        let Some((clip_node, clip_box_id)) = entry else {
+            continue;
+        };
+        let Some(rel_clip) = compute_local_relative_transform(tree, transforms, node, clip_node)
+        else {
+            return StaticLeafImageCacheOutcome::Ineligible { invalidate: true };
+        };
+        let mut inv_rel_clip = Mat2D::default();
+        if rel_clip.values() != &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+            && (!rel_clip.invert(&mut inv_rel_clip)
+                || !inv_rel_clip.values().iter().all(|v| v.is_finite()))
+        {
+            return StaticLeafImageCacheOutcome::Ineligible { invalidate: true };
+        }
+        let (clip_box, inner, axes) = compute_clip_box_geometry(layout, clip_box_id);
+        if let Some(key_slot) = clip_keys.get_mut(slot) {
+            *key_slot = Some(CachedClipBoxKey {
+                clip_x: axes.0,
+                clip_y: axes.1,
+                rect_bits: [
+                    norm_f32_bits(clip_box.min_x),
+                    norm_f32_bits(clip_box.min_y),
+                    norm_f32_bits(clip_box.max_x),
+                    norm_f32_bits(clip_box.max_y),
+                ],
+                radii_bits: [
+                    norm_f32_bits(inner[0].x),
+                    norm_f32_bits(inner[0].y),
+                    norm_f32_bits(inner[1].x),
+                    norm_f32_bits(inner[1].y),
+                    norm_f32_bits(inner[2].x),
+                    norm_f32_bits(inner[2].y),
+                    norm_f32_bits(inner[3].x),
+                    norm_f32_bits(inner[3].y),
+                ],
+                rel_xform_bits: mat2d_bits(rel_clip),
+            });
+        }
+        if let Some(plan_slot) = clip_plans.get_mut(slot) {
+            *plan_slot = Some(StaticLeafImageClipPlan {
+                clip_box,
+                inner,
+                axes,
+                rel_xform: rel_clip,
+                inv_rel_xform: inv_rel_clip,
+            });
+        }
+    }
+
+    let flight_blur = flights.render_override(node).and_then(|o| o.filter_blur);
+    let dpi = pixel_ratio.max(1.0);
+    let max_dim = host.borrow().max_canvas_dim().max(1);
+    let (base_w, base_h) = shader_node_dimensions(tree, layout, transforms, node);
+    let Some(entry) = filters.entry(filter_id) else {
+        return StaticLeafImageCacheOutcome::Ineligible { invalidate: true };
+    };
+    let raw_local_bounds = compute_static_leaf_image_local_bounds(
+        tree,
+        layout,
+        transforms,
+        shapes,
+        node,
+        matched.image_node,
+        (asset_rc.width(), asset_rc.height()),
+        owner_to_img,
+        combined_img_local,
+        base_w,
+        base_h,
+    );
+    let Some(geom) = finalize_element_filter_capture_geometry(
+        transforms,
+        node,
+        entry,
+        raw_local_bounds,
+        dpi,
+        max_dim,
+        flight_blur,
+        inside_active_capture,
+    ) else {
+        // Temporarily clipped completely offscreen — retain cached texture until idle TTL.
+        return StaticLeafImageCacheOutcome::Ineligible { invalidate: false };
+    };
+    let Some(spec) = entry.build_element_spec(geom.sx, geom.sy, flight_blur) else {
+        return StaticLeafImageCacheOutcome::Ineligible { invalidate: true };
+    };
+
+    let key = StaticLeafImageFilterKey {
+        ore_context: Rc::downgrade(&ore),
+        asset_id: img_entry.asset_id,
+        asset_revision: media.asset_revision(img_entry.asset_id),
+        image_identity: asset_rc.image_identity(),
+        image_dims: (asset_rc.width(), asset_rc.height()),
+        image_weak: Rc::downgrade(&asset_rc),
+        img_local_xform_bits: mat2d_bits(combined_img_local),
+        sampler: img_entry.sampler,
+        blend_mode: img_entry.blend_mode,
+        img_capture_opacity_bits: norm_f32_bits(img_capture_opacity),
+        capture_bounds_bits: [
+            norm_f32_bits(geom.min_x),
+            norm_f32_bits(geom.min_y),
+            norm_f32_bits(geom.w),
+            norm_f32_bits(geom.h),
+        ],
+        exact_px: (geom.exact_w, geom.exact_h),
+        clip_boxes: clip_keys,
+        filter_spec: CachedCssFilterSpecKey::from_spec(&spec),
+    };
+
+    if let Some(output) =
+        filters.try_hit_static_image_filter(filter_id, &ore, &asset_rc, &key, factory)
+    {
+        return StaticLeafImageCacheOutcome::Hit(CachedStaticImageHit {
+            output,
+            host,
+            w: geom.w,
+            h: geom.h,
+            world: geom.world,
+            composite_opacity,
+        });
+    }
+    StaticLeafImageCacheOutcome::MissEligible(Box::new(StaticLeafImageMissPlan {
+        key,
+        host,
+        asset: asset_rc,
+        img_local_xform: combined_img_local,
+        sampler: img_entry.sampler,
+        blend_mode: img_entry.blend_mode,
+        img_capture_opacity,
+        clips: clip_plans,
+        geom,
+        flight_blur,
+        composite_opacity,
+    }))
+}
+
+fn composite_cached_static_image_filter(
+    hit: &CachedStaticImageHit,
+    effect_stack: &mut [ActiveOffscreenCapture],
+    root_renderer: &mut dyn Renderer,
+    factory: &mut dyn Factory,
+    stats: &mut DrawStats,
+) {
+    let img = hit
+        .host
+        .borrow_mut()
+        .content_canvas_image(&hit.output.canvas)
+        .unwrap_or_else(|| hit.output.canvas.borrow().render_image());
+    let renderer = active_renderer(effect_stack, root_renderer);
+    draw_subrect_image(
+        factory,
+        renderer,
+        img.as_ref(),
+        hit.output.active_width,
+        hit.output.active_height,
+        hit.w,
+        hit.h,
+        hit.world,
+        hit.composite_opacity,
+    );
+    stats.images_drawn = stats.images_drawn.saturating_add(1);
+    stats.filters_applied = stats.filters_applied.saturating_add(1);
+    stats.static_filter_cache_hits = stats.static_filter_cache_hits.saturating_add(1);
 }
 
 /// Returns `true` when `owner` or any awake descendant requires ORE execution
