@@ -30,7 +30,9 @@ use objc2_metal::{
     MTLRegion, MTLResource, MTLResourceOptions, MTLSize, MTLStorageMode, MTLTexture,
 };
 
-use crate::mechanical_port::source::renderer::include::rive::renderer::ore::ore_context_metal_hpp::UncommittedTextureHazard;
+use crate::mechanical_port::source::renderer::include::rive::renderer::ore::ore_context_metal_hpp::{
+    UncommittedTextureHazard, is_command_buffer_committed,
+};
 
 // namespace rive::ore
 
@@ -198,9 +200,9 @@ impl TextureMetal {
                 "upload: non-3D texture blit upload requires region depth == 1".into(),
             ));
         }
-        if command_buffer.status() != objc2_metal::MTLCommandBufferStatus::NotEnqueued {
+        if is_command_buffer_committed(command_buffer.status()) {
             return Err(TextureUploadError::Validation(
-                "upload: active command buffer is no longer NotEnqueued for blit upload".into(),
+                "upload: active command buffer is already committed for blit upload".into(),
             ));
         }
         if matches!(

@@ -724,12 +724,14 @@ impl NativeMetalFactory {
         }
         let mechanical = self.mechanical_context().ok()?;
         let domain = mechanical.borrow().resource_domain();
-        let image = mechanical
+        let (image, lease) = mechanical
             .borrow_mut()
-            .adopt_image_handle(texture, width, height);
-        image
-            .map(|image| image.with_execution_domain(domain, Rc::clone(&mechanical) as Rc<dyn Any>))
-            .map(|image| Box::new(image) as Box<dyn RenderImage>)
+            .adopt_image_handle(texture, width, height)?;
+        Some(Box::new(image.with_execution_domain_and_owner(
+            domain,
+            Rc::clone(&mechanical) as Rc<dyn Any>,
+            lease,
+        )) as Box<dyn RenderImage>)
     }
 
     /// Uploads tightly packed, premultiplied RGBA8 through the exact pinned
@@ -944,7 +946,7 @@ pub(crate) fn sync_mutable_render_buffer_slot(
                 committed_flush_serial = tracker.flush_serial_snapshot().1;
             }
         }
-        debug_assert!(
+        assert!(
             required_serial <= committed_flush_serial,
             "mutable RenderBuffer slot {back_idx} wrapped onto an uncommitted batch that could not be split"
         );

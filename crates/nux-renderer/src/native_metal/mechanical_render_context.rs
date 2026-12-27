@@ -255,6 +255,11 @@ struct MechanicalRenderContextImpl {
     execution: Objc2MetalExecution,
     completion_slot: Arc<Mutex<Option<PostFlushContinuation>>>,
     in_flight_tracker: Arc<InFlightTracker>,
+    #[cfg(feature = "native-ore-metal-experimental")]
+    rive_hazard_tracker: nux_ore_metal::metal::context::ExternalRiveHazardTracker,
+    #[cfg(feature = "native-ore-metal-experimental")]
+    ore_batch_finalizer:
+        Arc<Mutex<Option<nux_ore_metal::metal::context::ExternalBatchFinalizer>>>,
     clock_origin: Instant,
 }
 
@@ -454,6 +459,11 @@ impl RenderContextImplContract for MechanicalRenderContextImpl {
         context.set_async_error_hook(Some(Arc::new(move |error| {
             errors.record_error(Some(error));
         })));
+        context.attach_external_rive_hazard_tracker(Some(self.rive_hazard_tracker.clone()));
+        *self
+            .ore_batch_finalizer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(context.external_batch_finalizer());
         Some(Box::new(OreContext::Metal(Rc::new(RefCell::new(*context)))))
     }
 
@@ -2401,9 +2411,10 @@ mod committed_frame_guard_tests {
             factory.wait_for_gpu().expect("drain");
         });
 
-        // 3. Holding a `Factory::ore()` borrow across presentation or abort
-        //    must fail cleanly WITHOUT committing `shared_cb` or losing
-        //    `ore_active`; once dropped, finalization & presentation succeed!
+        // 3. Suspended ORE finalizes lock-free via `ExternalBatchFinalizer` even
+        //    while a caller holds `Factory::ore().borrow()`, allowing both
+        //    mutable `RenderBuffer` wraparound splits and presentation to
+        //    succeed cleanly!
         let ore_handle = factory.ore().expect("Factory::ore handle");
         autoreleasepool(|_| {
             let Some(drawable) = layer.nextDrawable() else {
@@ -2412,8 +2423,78 @@ mod committed_frame_guard_tests {
             factory.begin_frame_command_batch();
             assert!(factory.begin_batch_ore_frame().expect("ORE slice"));
             factory.end_batch_ore_frame();
+            for step in 0..3_usize {
+                let v = step as f32;
+                for (dst, src) in vertices
+                    .map_mut()
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip([v, 0.0, v + 8.0, 0.0, v, 8.0])
+                {
+                    *dst = src.to_ne_bytes();
+                }
+                vertices.unmap();
+                let mut cf = canvas1.begin_frame(0xff00_0000).expect("mesh canvas");
+                cf.renderer().draw_image_mesh(
+                    Some(adopted_image.as_ref()),
+                    ImageSampler::LINEAR_CLAMP,
+                    Some(vertices.as_ref()),
+                    Some(uvs.as_ref()),
+                    Some(indices.as_ref()),
+                    3,
+                    3,
+                    BlendMode::SrcOver,
+                    1.0,
+                );
+                cf.finish().expect("mesh canvas finish");
+            }
+            {
+                let _ore_borrow = ore_handle.borrow();
+                // Wrapping slot 0 while holding `ore_handle.borrow()` splits the
+                // suspended mixed batch cleanly without failing or corrupting!
+                for (dst, src) in vertices
+                    .map_mut()
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip([9.0_f32, 0.0, 17.0, 0.0, 9.0, 8.0])
+                {
+                    *dst = src.to_ne_bytes();
+                }
+                vertices.unmap();
+                let screen = factory
+                    .begin_drawable_frame(&drawable, 0xff00_0000)
+                    .expect("screen while ORE suspended and borrowed");
+                screen
+                    .finish()
+                    .expect("present must succeed when ORE is suspended even while borrowed");
+            }
+            factory.wait_for_gpu().expect("drain suspended borrow present");
+            assert!(!factory.has_async_gpu_error());
+        });
 
-            // Hold an immutable ORE borrow while attempting to present and abort.
+        // 4. Holding a `Factory::ore()` borrow across presentation or abort on
+        //    an ACTIVELY RECORDING mixed batch (`rive_flushes > 0`) must fail
+        //    cleanly WITHOUT committing `shared_cb` or losing `ore_active`;
+        //    once dropped, finalization & presentation succeed with zero error!
+        autoreleasepool(|_| {
+            let Some(drawable) = layer.nextDrawable() else {
+                return;
+            };
+            factory.begin_frame_command_batch();
+            {
+                let mut cf = canvas1.begin_frame(0xff00_0000).expect("mixed canvas");
+                cf.renderer().draw_image(
+                    Some(adopted_image.as_ref()),
+                    ImageSampler::LINEAR_CLAMP,
+                    BlendMode::SrcOver,
+                    1.0,
+                );
+                cf.finish().expect("mixed canvas finish");
+            }
+            assert!(factory.begin_batch_ore_frame().expect("active ORE slice"));
+
             {
                 let _ore_borrow = ore_handle.borrow();
                 let screen = factory
@@ -2421,34 +2502,135 @@ mod committed_frame_guard_tests {
                     .expect("screen");
                 let err = screen
                     .finish()
-                    .expect_err("present must fail when ORE RefCell is borrowed");
+                    .expect_err("present must fail when active ORE RefCell is borrowed");
                 assert!(
                     err.to_string().contains("actively borrowed"),
                     "unexpected error: {err}"
                 );
-                // Aborting while ORE is still borrowed and `rive_flushes == 0`
-                // must preserve the uncommitted batch rather than committing it.
+                // Aborting a MIXED batch while ORE is actively borrowed must
+                // preserve the uncommitted batch rather than committing without
+                // ORE's completion handler.
                 factory.abort_frame_command_batch();
             }
 
-            // Now that `_ore_borrow` has dropped, ORE must still be suspended on
-            // the uncommitted CB and finalize + present cleanly!
-            let still_suspended = factory
-                .with_ore_context(|ore| ore.is_suspended_external_command_buffer())
-                .expect("ORE stats");
-            assert!(
-                still_suspended,
-                "uncommitted batch must remain intact until ORE borrow releases"
-            );
             let screen = factory
                 .begin_drawable_frame(&drawable, 0xff00_0000)
-                .expect("retry screen");
+                .expect("retry mixed screen");
             screen
                 .finish()
-                .expect("retry present must finalize and commit cleanly");
-            factory.wait_for_gpu().expect("drain retry present");
+                .expect("retry mixed present must finalize and commit cleanly");
+            factory.wait_for_gpu().expect("drain retry mixed present");
             assert!(!factory.has_async_gpu_error());
         });
+
+        // 5. Unrelated newly created ORE textures keep their CPU `replaceRegion`
+        //    path even while an ORE render pass is open after a Rive canvas flush!
+        {
+            use nux_ore_metal::types::{
+                ClearColor, ColorAttachment, LoadOp, RenderPassDesc, StoreOp, TextureViewDesc,
+            };
+            let (unrelated_tex, rt_view) = factory
+                .with_ore_context(|ore| {
+                    let unrelated = ore
+                        .makeTexture(&TextureDesc {
+                            r#type: TextureType::texture2D,
+                            format: TextureFormat::rgba8unorm,
+                            width: 4,
+                            height: 4,
+                            depthOrArrayLayers: 1,
+                            numMipmaps: 1,
+                            sampleCount: 1,
+                            ..TextureDesc::default()
+                        })
+                        .expect("unrelated ORE texture");
+                    let rt = ore
+                        .makeTexture(&TextureDesc {
+                            r#type: TextureType::texture2D,
+                            format: TextureFormat::rgba8unorm,
+                            width: 8,
+                            height: 8,
+                            depthOrArrayLayers: 1,
+                            numMipmaps: 1,
+                            sampleCount: 1,
+                            renderTarget: true,
+                            ..TextureDesc::default()
+                        })
+                        .expect("rt texture");
+                    let view = ore
+                        .makeTextureView(&TextureViewDesc {
+                            texture: Some(&rt),
+                            ..TextureViewDesc::default()
+                        })
+                        .expect("rt view");
+                    (unrelated, view)
+                })
+                .expect("ORE resources");
+
+            factory.begin_frame_command_batch();
+            {
+                let mut cf = canvas1.begin_frame(0xff00_0000).expect("canvas before pass");
+                cf.renderer().draw_image(
+                    Some(adopted_image.as_ref()),
+                    ImageSampler::LINEAR_CLAMP,
+                    BlendMode::SrcOver,
+                    1.0,
+                );
+                cf.finish().expect("canvas finish");
+            }
+            assert!(factory.begin_batch_ore_frame().expect("ORE slice"));
+            {
+                let mut ore = ore_handle.borrow_mut();
+                let mut pass = ore
+                    .beginRenderPass(
+                        &RenderPassDesc {
+                            colorAttachments: [
+                                ColorAttachment {
+                                    view: Some(&rt_view),
+                                    loadOp: LoadOp::clear,
+                                    storeOp: StoreOp::store,
+                                    clearColor: ClearColor::default(),
+                                    ..ColorAttachment::default()
+                                },
+                                ColorAttachment::default(),
+                                ColorAttachment::default(),
+                                ColorAttachment::default(),
+                            ],
+                            ..RenderPassDesc::default()
+                        },
+                        None,
+                    )
+                    .expect("open ORE render pass");
+                let px = [128_u8; 4 * 4 * 4];
+                unrelated_tex
+                    .downcast_ref::<nux_ore_metal::metal::texture::TextureMetal>()
+                    .expect("TextureMetal")
+                    .upload(&TextureDataDesc {
+                        data: Some(&px),
+                        dataSize: px.len() as u32,
+                        bytesPerRow: 16,
+                        rowsPerImage: 4,
+                        mipLevel: 0,
+                        layer: 0,
+                        x: 0,
+                        y: 0,
+                        z: 0,
+                        width: 4,
+                        height: 4,
+                        depth: 1,
+                    })
+                    .expect("unrelated ORE texture upload must succeed even during open render pass after Rive canvas");
+                pass.finish();
+            }
+            factory.end_batch_ore_frame();
+            factory.abort_frame_command_batch();
+            factory.wait_for_gpu().expect("drain unrelated upload test");
+        }
+
+        // 6. Dropping the adopted `RenderImage` retires its tracked identity
+        //    once GPU work completes (no unbounded accumulation on video frames).
+        drop(adopted_image);
+        factory.wait_for_gpu().expect("drain after adopted image drop");
+        assert!(!factory.has_async_gpu_error());
     }
 }
 
@@ -2497,7 +2679,10 @@ pub(super) struct MechanicalRenderContext {
     frame_command_buffers_committed: usize,
     last_frame_command_buffers_committed: usize,
     #[cfg(feature = "native-ore-metal-experimental")]
-    ore_hazard_bridge: Option<nux_ore_metal::metal::context::ExternalRiveHazardBridge>,
+    rive_hazard_tracker: nux_ore_metal::metal::context::ExternalRiveHazardTracker,
+    #[cfg(feature = "native-ore-metal-experimental")]
+    ore_batch_finalizer:
+        Arc<Mutex<Option<nux_ore_metal::metal::context::ExternalBatchFinalizer>>>,
 }
 
 impl Drop for MechanicalRenderContext {
@@ -2545,6 +2730,10 @@ impl MechanicalRenderContext {
         let device_handle = execution.device_handle();
         let completion_slot = Arc::new(Mutex::new(None));
         let in_flight_tracker = Arc::new(InFlightTracker::default());
+        #[cfg(feature = "native-ore-metal-experimental")]
+        let rive_hazard_tracker = nux_ore_metal::metal::context::ExternalRiveHazardTracker::new();
+        #[cfg(feature = "native-ore-metal-experimental")]
+        let ore_batch_finalizer = Arc::new(Mutex::new(None));
         #[cfg(test)]
         mechanical_metal::source_execution::set_next_context_compile_hold_for_test(
             options.compile_hold_for_test,
@@ -2559,6 +2748,10 @@ impl MechanicalRenderContext {
             execution,
             completion_slot: Arc::clone(&completion_slot),
             in_flight_tracker: Arc::clone(&in_flight_tracker),
+            #[cfg(feature = "native-ore-metal-experimental")]
+            rive_hazard_tracker: rive_hazard_tracker.clone(),
+            #[cfg(feature = "native-ore-metal-experimental")]
+            ore_batch_finalizer: Arc::clone(&ore_batch_finalizer),
             clock_origin: Instant::now(),
         });
         #[cfg_attr(not(feature = "rive-decoders"), allow(unused_mut))]
@@ -2591,7 +2784,9 @@ impl MechanicalRenderContext {
             frame_command_buffers_committed: 0,
             last_frame_command_buffers_committed: 0,
             #[cfg(feature = "native-ore-metal-experimental")]
-            ore_hazard_bridge: None,
+            rive_hazard_tracker,
+            #[cfg(feature = "native-ore-metal-experimental")]
+            ore_batch_finalizer,
         })
     }
 
@@ -2821,16 +3016,13 @@ impl MechanicalRenderContext {
     }
 
     #[cfg(feature = "native-ore-metal-experimental")]
-    fn ore_hazard_bridge(&mut self) -> Option<nux_ore_metal::metal::context::ExternalRiveHazardBridge> {
-        if self.ore_hazard_bridge.is_none() {
-            let context = self.render_context.as_ref().get_ref();
-            if let Some(OreContext::Metal(ore)) = context.m_ore_context.as_deref() {
-                if let Ok(ore) = ore.try_borrow() {
-                    self.ore_hazard_bridge = Some(ore.external_rive_hazard_bridge());
-                }
-            }
-        }
-        self.ore_hazard_bridge.clone()
+    fn ore_batch_finalizer(
+        &self,
+    ) -> Option<nux_ore_metal::metal::context::ExternalBatchFinalizer> {
+        self.ore_batch_finalizer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
     }
 
     pub(super) fn adopt_image_handle(
@@ -2838,11 +3030,7 @@ impl MechanicalRenderContext {
         texture: Retained<ProtocolObject<dyn MTLTexture>>,
         width: u32,
         height: u32,
-    ) -> Option<RiveRenderImageHandle> {
-        #[cfg(feature = "native-ore-metal-experimental")]
-        if let Some(bridge) = self.ore_hazard_bridge() {
-            bridge.mark_rive_adopted_texture(&texture);
-        }
+    ) -> Option<(RiveRenderImageHandle, Option<Rc<dyn std::any::Any>>)> {
         let implementation = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
         let implementation_metal = unsafe { metal_impl_mut(implementation) };
         let handle = implementation_metal
@@ -2859,9 +3047,16 @@ impl MechanicalRenderContext {
                 .retire_handle(handle);
             return None;
         };
-        let texture = unsafe { rcp::from_ptr(Box::into_raw(Box::new(native)).cast::<Texture>()) };
-        let image = make_rcp(|| unsafe { RiveRenderImage::new(texture) });
-        RiveRenderImageHandle::from_exact(image)
+        let texture_rcp =
+            unsafe { rcp::from_ptr(Box::into_raw(Box::new(native)).cast::<Texture>()) };
+        let image = make_rcp(|| unsafe { RiveRenderImage::new(texture_rcp) });
+        let handle = RiveRenderImageHandle::from_exact(image)?;
+        #[cfg(feature = "native-ore-metal-experimental")]
+        let lease: Option<Rc<dyn std::any::Any>> =
+            Some(Rc::new(self.rive_hazard_tracker.acquire_adopted_texture(&texture)));
+        #[cfg(not(feature = "native-ore-metal-experimental"))]
+        let lease: Option<Rc<dyn std::any::Any>> = None;
+        Some((handle, lease))
     }
 
     pub(super) fn begin_frame(&mut self, clear_color: u32) -> Result<(), RendererError> {
@@ -3065,9 +3260,6 @@ impl MechanicalRenderContext {
         match unsafe { &mut *ore } {
             OreContext::Metal(context) => {
                 let mut borrowed = context.try_borrow_mut().ok()?;
-                if self.ore_hazard_bridge.is_none() {
-                    self.ore_hazard_bridge = Some(borrowed.external_rive_hazard_bridge());
-                }
                 Some(callback(&mut borrowed))
             }
             #[cfg(feature = "native-ore-vulkan-experimental")]
@@ -3157,7 +3349,13 @@ impl MechanicalRenderContext {
     }
 
     #[cfg(feature = "native-ore-metal-experimental")]
-    fn notify_ore_external_committed_on_context(context: &mut RenderContext) {
+    fn notify_ore_external_committed_on_context(
+        context: &mut RenderContext,
+        finalizer: Option<&nux_ore_metal::metal::context::ExternalBatchFinalizer>,
+    ) {
+        if let Some(finalizer) = finalizer {
+            finalizer.notify_external_command_buffers_committed();
+        }
         if let Some(OreContext::Metal(ore)) = context.m_ore_context.as_deref_mut() {
             if let Ok(mut ore) = ore.try_borrow_mut() {
                 ore.notify_external_command_buffers_committed();
@@ -3171,9 +3369,10 @@ impl MechanicalRenderContext {
     /// when ORE's external CB matches `batch.command_buffer` so standalone ORE
     /// frames are never hijacked (P1 #3).
     ///
-    /// Returns `Err` without clearing `batch.ore_active` if `RefCell<ContextMetal>`
-    /// is actively borrowed by a caller (`Factory::ore()`), preventing callers
-    /// from committing `batch.command_buffer` without ORE's completion handler.
+    /// Suspended ORE frames finalize lock-free via `ExternalBatchFinalizer` even
+    /// if a caller holds an immutable `Factory::ore()` `RefCell` borrow. Only an
+    /// actively-recording ORE slice whose `RefCell<ContextMetal>` is borrowed
+    /// returns `Err` (preserving `batch.ore_active == true`).
     #[cfg(feature = "native-ore-metal-experimental")]
     fn finalize_batch_ore_on_cb(
         &mut self,
@@ -3181,6 +3380,16 @@ impl MechanicalRenderContext {
     ) -> Result<(), RendererError> {
         if !batch.ore_active {
             return Ok(());
+        }
+        if let Some(finalizer) = self.ore_batch_finalizer() {
+            if let Some(submission) =
+                finalizer.finalize_suspended_external_cb(&batch.command_buffer)
+            {
+                batch.ore_active = false;
+                batch.ore_slices = batch.ore_slices.max(1);
+                batch.ore_tokens.push(submission);
+                return Ok(());
+            }
         }
         let submission = {
             let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
@@ -3191,9 +3400,6 @@ impl MechanicalRenderContext {
                             .into(),
                     )
                 })?;
-                if self.ore_hazard_bridge.is_none() {
-                    self.ore_hazard_bridge = Some(ore.external_rive_hazard_bridge());
-                }
                 ore.is_external_command_buffer_matching(&batch.command_buffer)
                     .then(|| ore.end_frame_external())
                     .flatten()
@@ -3228,9 +3434,11 @@ impl MechanicalRenderContext {
                 .metal
                 .set_uncommitted_ring_mask(0);
         }
-        // Clear any mid-frame split canvas/ORE completions accumulated for the
-        // aborted frame so they cannot bleed into the next frame (P2 #8).
-        self.clear_frame_sub_completions();
+        if self.shared_cb.is_none() {
+            // Clear any mid-frame split canvas/ORE completions accumulated for
+            // the aborted frame so they cannot bleed into the next frame (P2 #8).
+            self.clear_frame_sub_completions();
+        }
     }
 
     fn retire_aborted_batch(
@@ -3243,24 +3451,26 @@ impl MechanicalRenderContext {
         #[cfg(not(feature = "native-ore-metal-experimental"))]
         let ore_finalize_failed = false;
 
-        if ore_finalize_failed && batch.rive_flushes == 0 {
-            // Never commit a shared CB while ORE still owns it and could not
-            // install its completion handler. Preserve the batch for retry once
-            // the caller drops its `Factory::ore()` borrow (or retire the
-            // uncommitted handle without committing during `Drop`).
+        if ore_finalize_failed {
             if preserve_on_ore_borrow_conflict {
+                // Never commit an active ORE shared CB (even a mixed batch with
+                // `rive_flushes > 0`) while ORE cannot install its completion
+                // handler. Preserve the batch intact so the next operation once
+                // the `Factory::ore()` borrow drops finalizes and retires it
+                // cleanly without Metal errors.
                 self.shared_cb = Some(batch);
                 return;
             }
-            #[cfg(feature = "native-ore-metal-experimental")]
-            if let Some(bridge) = self.ore_hazard_bridge() {
-                bridge.clear_uncommitted_rive_cb_if_matching(&batch.command_buffer);
+            if batch.rive_flushes == 0 {
+                #[cfg(feature = "native-ore-metal-experimental")]
+                self.rive_hazard_tracker
+                    .clear_uncommitted_rive_cb_if_matching(&batch.command_buffer);
+                let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
+                let implementation = unsafe { metal_impl_mut(context) };
+                implementation.metal.set_uncommitted_ring_mask(0);
+                implementation.execution.retire_handle(batch.command_handle);
+                return;
             }
-            let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
-            let implementation = unsafe { metal_impl_mut(context) };
-            implementation.metal.set_uncommitted_ring_mask(0);
-            implementation.execution.retire_handle(batch.command_handle);
-            return;
         }
 
         let has_ore_work = {
@@ -3274,7 +3484,7 @@ impl MechanicalRenderContext {
             }
         };
         #[cfg(feature = "native-ore-metal-experimental")]
-        let hazard_bridge = self.ore_hazard_bridge();
+        let finalizer = self.ore_batch_finalizer();
         let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
         let implementation = unsafe { metal_impl_mut(context) };
         implementation.metal.set_uncommitted_ring_mask(0);
@@ -3283,15 +3493,15 @@ impl MechanicalRenderContext {
                 .metal
                 .commit_command_buffer(&mut implementation.execution, Some(batch.command_handle));
             #[cfg(feature = "native-ore-metal-experimental")]
-            if let Some(bridge) = hazard_bridge {
-                if batch.rive_flushes > 0 {
-                    bridge.record_committed_rive_cb(batch.command_buffer.clone());
-                } else {
-                    bridge.clear_uncommitted_rive_cb_if_matching(&batch.command_buffer);
-                }
+            if batch.rive_flushes > 0 {
+                self.rive_hazard_tracker
+                    .record_committed_rive_cb(batch.command_buffer.clone());
+            } else {
+                self.rive_hazard_tracker
+                    .clear_uncommitted_rive_cb_if_matching(&batch.command_buffer);
             }
             #[cfg(feature = "native-ore-metal-experimental")]
-            Self::notify_ore_external_committed_on_context(context);
+            Self::notify_ore_external_committed_on_context(context, finalizer.as_ref());
             if batch.command_buffer.status() != MTLCommandBufferStatus::NotEnqueued {
                 batch.command_buffer.waitUntilCompleted();
             }
@@ -3305,9 +3515,8 @@ impl MechanicalRenderContext {
             self.in_flight_tracker.mark_committed_through_encoded();
         } else {
             #[cfg(feature = "native-ore-metal-experimental")]
-            if let Some(bridge) = hazard_bridge {
-                bridge.clear_uncommitted_rive_cb_if_matching(&batch.command_buffer);
-            }
+            self.rive_hazard_tracker
+                .clear_uncommitted_rive_cb_if_matching(&batch.command_buffer);
             implementation.execution.retire_handle(batch.command_handle);
         }
     }
@@ -3368,15 +3577,14 @@ impl MechanicalRenderContext {
             }
         };
         #[cfg(feature = "native-ore-metal-experimental")]
-        let hazard_bridge = self.ore_hazard_bridge();
+        let finalizer = self.ore_batch_finalizer();
         let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
         let implementation = unsafe { metal_impl_mut(context) };
         implementation.metal.set_uncommitted_ring_mask(0);
         if batch.rive_flushes == 0 && !has_ore_work {
             #[cfg(feature = "native-ore-metal-experimental")]
-            if let Some(bridge) = hazard_bridge {
-                bridge.clear_uncommitted_rive_cb_if_matching(&batch.command_buffer);
-            }
+            self.rive_hazard_tracker
+                .clear_uncommitted_rive_cb_if_matching(&batch.command_buffer);
             implementation.execution.retire_handle(batch.command_handle);
             return Ok(());
         }
@@ -3389,15 +3597,15 @@ impl MechanicalRenderContext {
             .metal
             .commit_command_buffer(&mut implementation.execution, Some(batch.command_handle));
         #[cfg(feature = "native-ore-metal-experimental")]
-        if let Some(bridge) = hazard_bridge {
-            if batch.rive_flushes > 0 {
-                bridge.record_committed_rive_cb(batch.command_buffer.clone());
-            } else {
-                bridge.clear_uncommitted_rive_cb_if_matching(&batch.command_buffer);
-            }
+        if batch.rive_flushes > 0 {
+            self.rive_hazard_tracker
+                .record_committed_rive_cb(batch.command_buffer.clone());
+        } else {
+            self.rive_hazard_tracker
+                .clear_uncommitted_rive_cb_if_matching(&batch.command_buffer);
         }
         #[cfg(feature = "native-ore-metal-experimental")]
-        Self::notify_ore_external_committed_on_context(context);
+        Self::notify_ore_external_committed_on_context(context, finalizer.as_ref());
         self.frame_command_buffers_committed =
             self.frame_command_buffers_committed.saturating_add(1);
         // Only register Rive render submissions in `in_flight_tracker` when
@@ -3482,9 +3690,6 @@ impl MechanicalRenderContext {
                         return Err(RendererError::NativeMetal(
                             "ORE rejected external Metal command buffer".into(),
                         ));
-                    }
-                    if self.ore_hazard_bridge.is_none() {
-                        self.ore_hazard_bridge = Some(ore.external_rive_hazard_bridge());
                     }
                     if let Some(batch) = self.shared_cb.as_mut() {
                         batch.ore_active = true;
@@ -3893,6 +4098,12 @@ impl MechanicalRenderContext {
                 }
             }
             if !unarmed || prior_rive_flushes > 0 || prior_ore_slices > 0 {
+                #[cfg(feature = "native-ore-metal-experimental")]
+                let finalizer = self
+                    .ore_batch_finalizer
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .clone();
                 {
                     let implementation = unsafe { metal_impl_mut(context) };
                     implementation
@@ -3900,7 +4111,7 @@ impl MechanicalRenderContext {
                         .commit_command_buffer(&mut implementation.execution, Some(command_handle));
                 }
                 #[cfg(feature = "native-ore-metal-experimental")]
-                Self::notify_ore_external_committed_on_context(context);
+                Self::notify_ore_external_committed_on_context(context, finalizer.as_ref());
                 if command_buffer.status() != MTLCommandBufferStatus::NotEnqueued {
                     command_buffer.waitUntilCompleted();
                 }
@@ -3922,9 +4133,8 @@ impl MechanicalRenderContext {
             }
             context.abortFrameExecutable();
             #[cfg(feature = "native-ore-metal-experimental")]
-            if let Some(bridge) = self.ore_hazard_bridge() {
-                bridge.clear_uncommitted_rive_cb_if_matching(&command_buffer);
-            }
+            self.rive_hazard_tracker
+                .clear_uncommitted_rive_cb_if_matching(&command_buffer);
             self.active_frame = false;
             self.frame_queue = None;
             // Deliver any deferred pre-`postFlush` completion callback strictly
@@ -3970,7 +4180,7 @@ impl MechanicalRenderContext {
                 command_buffer.presentDrawable(drawable);
             });
             #[cfg(feature = "native-ore-metal-experimental")]
-            let hazard_bridge = self.ore_hazard_bridge();
+            let finalizer = self.ore_batch_finalizer();
             let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
             {
                 let implementation = unsafe { metal_impl_mut(context) };
@@ -3979,11 +4189,10 @@ impl MechanicalRenderContext {
                     .commit_command_buffer(&mut implementation.execution, Some(command_handle));
             }
             #[cfg(feature = "native-ore-metal-experimental")]
-            if let Some(bridge) = hazard_bridge {
-                bridge.record_committed_rive_cb(command_buffer.clone());
-            }
+            self.rive_hazard_tracker
+                .record_committed_rive_cb(command_buffer.clone());
             #[cfg(feature = "native-ore-metal-experimental")]
-            Self::notify_ore_external_committed_on_context(context);
+            Self::notify_ore_external_committed_on_context(context, finalizer.as_ref());
             self.frame_command_buffers_committed =
                 self.frame_command_buffers_committed.saturating_add(1);
             self.last_frame_command_buffers_committed = self.frame_command_buffers_committed;
@@ -4034,7 +4243,7 @@ impl MechanicalRenderContext {
         // single coalesced frame command buffer and commit once without waiting.
         command_buffer.presentDrawable(drawable);
         #[cfg(feature = "native-ore-metal-experimental")]
-        let hazard_bridge = self.ore_hazard_bridge();
+        let finalizer = self.ore_batch_finalizer();
         let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
         {
             let implementation = unsafe { metal_impl_mut(context) };
@@ -4043,11 +4252,10 @@ impl MechanicalRenderContext {
                 .commit_command_buffer(&mut implementation.execution, Some(command_handle));
         }
         #[cfg(feature = "native-ore-metal-experimental")]
-        if let Some(bridge) = hazard_bridge {
-            bridge.record_committed_rive_cb(command_buffer.clone());
-        }
+        self.rive_hazard_tracker
+            .record_committed_rive_cb(command_buffer.clone());
         #[cfg(feature = "native-ore-metal-experimental")]
-        Self::notify_ore_external_committed_on_context(context);
+        Self::notify_ore_external_committed_on_context(context, finalizer.as_ref());
         self.frame_command_buffers_committed =
             self.frame_command_buffers_committed.saturating_add(1);
         self.last_frame_command_buffers_committed = self.frame_command_buffers_committed;
@@ -4174,8 +4382,8 @@ impl MechanicalRenderContext {
             batch.rive_tokens.push(token);
         }
         #[cfg(feature = "native-ore-metal-experimental")]
-        if let (Some(bridge), Some(cb)) = (self.ore_hazard_bridge(), shared_cb_for_hazard) {
-            bridge.set_uncommitted_rive_cb(Some(cb));
+        if let Some(cb) = shared_cb_for_hazard {
+            self.rive_hazard_tracker.set_uncommitted_rive_cb(Some(cb));
         }
         Ok(())
     }
@@ -4380,9 +4588,8 @@ impl MechanicalRenderContext {
             CommittedFrameWaitGuard::with_command(completion.clone(), command_wait.clone());
         commit(unsafe { metal_impl_mut(context) }, command_buffer);
         #[cfg(feature = "native-ore-metal-experimental")]
-        if let Some(bridge) = self.ore_hazard_bridge() {
-            bridge.record_committed_rive_cb(command_wait.clone());
-        }
+        self.rive_hazard_tracker
+            .record_committed_rive_cb(command_wait.clone());
         // Only committed commands enter the teardown fence. The existing
         // unwind guard commits/drains an armed callback before propagating a
         // flush panic, so an unsent command can never deadlock final release.
