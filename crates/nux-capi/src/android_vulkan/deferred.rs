@@ -540,6 +540,10 @@ impl DeferredFrameSink for AndroidVulkanFrameSink {
         self.failure.is_none()
     }
 
+    fn replay_ok(&self) -> bool {
+        self.failure.is_none()
+    }
+
     fn end_ore_frame(&mut self) {
         if self.screen.borrow().is_none() {
             self.native.borrow().end_standalone_ore_frame();

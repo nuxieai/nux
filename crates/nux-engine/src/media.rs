@@ -80,6 +80,8 @@ pub struct MediaTable {
     assets: CompactU64HashMap<u32, Rc<dyn RenderImage>>,
     asset_names: CompactStringU32Map<u32>,
     asset_sizes: CompactU64HashMap<u32, (f32, f32)>,
+    asset_revisions: CompactU64HashMap<u32, u64>,
+    asset_revision_counter: u64,
 }
 
 impl MediaTable {
@@ -90,7 +92,26 @@ impl MediaTable {
             assets: CompactU64HashMap::new(),
             asset_names: CompactStringU32Map::new(),
             asset_sizes: CompactU64HashMap::new(),
+            asset_revisions: CompactU64HashMap::new(),
+            asset_revision_counter: 0,
         }
+    }
+
+    #[inline]
+    fn bump_asset_revision(&mut self, asset_id: u32) {
+        self.asset_revision_counter = self.asset_revision_counter.wrapping_add(1);
+        if self.asset_revision_counter == 0 {
+            self.asset_revision_counter = 1;
+        }
+        self.asset_revisions
+            .insert(asset_id, self.asset_revision_counter);
+    }
+
+    /// Monotonic per-asset revision incremented whenever `asset_id` is registered,
+    /// replaced, or cleared to a placeholder.
+    #[inline]
+    pub fn asset_revision(&self, asset_id: u32) -> u64 {
+        self.asset_revisions.get(&asset_id).copied().unwrap_or(0)
     }
 
     #[inline]
@@ -109,9 +130,38 @@ impl MediaTable {
         self.assets.get(&asset_id).map(|rc| rc.as_ref())
     }
 
+    #[inline]
+    fn normalize_declared_size(width: f32, height: f32) -> Option<(f32, f32)> {
+        (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
+            .then_some((width, height))
+    }
+
+    #[inline]
+    fn declared_size_matches(&self, asset_id: u32, size: Option<(f32, f32)>) -> bool {
+        match (self.asset_sizes.get(&asset_id), size) {
+            (Some(&(ow, oh)), Some((nw, nh))) => {
+                ow.to_bits() == nw.to_bits() && oh.to_bits() == nh.to_bits()
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     /// Register a decoded GPU `RenderImage` under `asset_id`.
-    pub fn register_image(&mut self, asset_id: u32, image: Rc<dyn RenderImage>) {
+    /// Returns `true` when the asset's image content changed (or is mutable).
+    pub fn register_image(&mut self, asset_id: u32, image: Rc<dyn RenderImage>) -> bool {
+        let same_immutable = self.assets.get(&asset_id).is_some_and(|existing| {
+            Rc::ptr_eq(existing, &image)
+                && existing.has_immutable_content()
+                && existing.width() == image.width()
+                && existing.height() == image.height()
+        });
+        if same_immutable {
+            return false;
+        }
         self.assets.insert(asset_id, image);
+        self.bump_asset_revision(asset_id);
+        true
     }
 
     /// Register a decoded GPU `RenderImage` under both `asset_id` and `name`
@@ -121,12 +171,13 @@ impl MediaTable {
         asset_id: u32,
         name: impl Into<String>,
         image: Rc<dyn RenderImage>,
-    ) {
-        self.register_named_image_sized(asset_id, name, image, 0.0, 0.0);
+    ) -> bool {
+        self.register_named_image_sized(asset_id, name, image, 0.0, 0.0)
     }
 
     /// Register a decoded GPU `RenderImage` with optional declared intrinsic
     /// `(width, height)` override when both are finite and `> 0.0`.
+    /// Returns `true` when the asset's image content or declared size changed.
     pub fn register_named_image_sized(
         &mut self,
         asset_id: u32,
@@ -134,39 +185,66 @@ impl MediaTable {
         image: Rc<dyn RenderImage>,
         width: f32,
         height: f32,
-    ) {
+    ) -> bool {
+        let name = name.into();
+        let next_size = Self::normalize_declared_size(width, height);
+        let same_immutable = self.assets.get(&asset_id).is_some_and(|existing| {
+            Rc::ptr_eq(existing, &image)
+                && existing.has_immutable_content()
+                && existing.width() == image.width()
+                && existing.height() == image.height()
+        });
+        let same_size = self.declared_size_matches(asset_id, next_size);
+        if self.asset_names.get(&name) != Some(asset_id) {
+            self.asset_names.insert(name, asset_id);
+        }
+        if same_immutable && same_size {
+            return false;
+        }
         self.assets.insert(asset_id, image);
-        self.asset_names.insert(name.into(), asset_id);
-        if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
-            self.asset_sizes.insert(asset_id, (width, height));
+        if let Some(sz) = next_size {
+            self.asset_sizes.insert(asset_id, sz);
         } else {
             self.asset_sizes.remove(&asset_id);
         }
+        self.bump_asset_revision(asset_id);
+        true
     }
 
     /// Reserve a named image asset slot before decoded pixels arrive (or clear
     /// its decoded pixels while keeping the name registered).
-    pub fn register_image_placeholder(&mut self, asset_id: u32, name: impl Into<String>) {
-        self.register_image_placeholder_sized(asset_id, name, 0.0, 0.0);
+    pub fn register_image_placeholder(&mut self, asset_id: u32, name: impl Into<String>) -> bool {
+        self.register_image_placeholder_sized(asset_id, name, 0.0, 0.0)
     }
 
     /// Reserve a named image placeholder slot with declared intrinsic
     /// `(width, height)` so CSS replaced-element layout reserves its aspect
     /// ratio before decoded pixels arrive.
+    /// Returns `true` when an existing image was cleared or the declared size changed.
     pub fn register_image_placeholder_sized(
         &mut self,
         asset_id: u32,
         name: impl Into<String>,
         width: f32,
         height: f32,
-    ) {
-        self.assets.remove(&asset_id);
-        self.asset_names.insert(name.into(), asset_id);
-        if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
-            self.asset_sizes.insert(asset_id, (width, height));
+    ) -> bool {
+        let name = name.into();
+        let next_size = Self::normalize_declared_size(width, height);
+        let had_asset = self.assets.remove(&asset_id).is_some();
+        let same_size = self.declared_size_matches(asset_id, next_size);
+        if self.asset_names.get(&name) != Some(asset_id) {
+            self.asset_names.insert(name, asset_id);
+        }
+        if !had_asset && same_size {
+            return false;
+        }
+        if let Some(sz) = next_size {
+            self.asset_sizes.insert(asset_id, sz);
         } else {
             self.asset_sizes.remove(&asset_id);
         }
+        self.bump_asset_revision(asset_id);
+        true
     }
 
     /// Iterate over all alive `Image` node indices in flat table order.
@@ -347,9 +425,9 @@ impl MediaTable {
         resolve_replaced_size(style, input, natural)
     }
 
-    /// Compute the local image placement transform inside its world box, honoring
-    /// `fit`, `alignment`, and `origin`.
-    pub fn draw_transform(&self, id: ImageId, world: Mat2D) -> Option<(&dyn RenderImage, Mat2D)> {
+    /// Compute the image asset and local placement transform (independent of
+    /// ancestor world transforms), honoring `fit`, `alignment`, and `origin`.
+    pub fn local_draw_transform(&self, id: ImageId) -> Option<(&Rc<dyn RenderImage>, Mat2D)> {
         let entry = self.image(id)?;
         let asset = self.assets.get(&entry.asset_id)?;
         let nat_w = asset.width() as f32;
@@ -400,6 +478,13 @@ impl MediaTable {
                 -entry.origin_y * nat_h,
             )
         };
+        Some((asset, local))
+    }
+
+    /// Compute the local image placement transform inside its world box, honoring
+    /// `fit`, `alignment`, and `origin`.
+    pub fn draw_transform(&self, id: ImageId, world: Mat2D) -> Option<(&dyn RenderImage, Mat2D)> {
+        let (asset, local) = self.local_draw_transform(id)?;
         Some((asset.as_ref(), world * local))
     }
 }

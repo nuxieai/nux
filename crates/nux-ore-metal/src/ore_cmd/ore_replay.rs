@@ -90,9 +90,23 @@ pub fn replayPassCommand(
                     churned(dropDraws, "render pass view", c.colors[i].view);
                     break;
                 }
+                if targets[i].is_none() && c.colors[i].resolveTarget != INVALID_HANDLE {
+                    churned(
+                        dropDraws,
+                        "render pass resolve target",
+                        c.colors[i].resolveTarget,
+                    );
+                    break;
+                }
+            }
+            if !*dropDraws && depth.is_none() && c.depthStencil.view != INVALID_HANDLE {
+                churned(dropDraws, "depth stencil view", c.depthStencil.view);
             }
             if !*dropDraws {
                 *pass = ctx.beginRenderPass(&desc, None);
+                if pass.is_none() {
+                    *dropDraws = true;
+                }
             }
         }
         CommandType::setPipeline => {
@@ -178,6 +192,8 @@ pub fn replayPassCommand(
                         c.firstVertex,
                         c.firstInstance,
                     );
+                } else {
+                    *dropDraws = true;
                 }
             }
         }
@@ -192,6 +208,8 @@ pub fn replayPassCommand(
                         c.baseVertex,
                         c.firstInstance,
                     );
+                } else {
+                    *dropDraws = true;
                 }
             }
         }
@@ -242,13 +260,14 @@ pub fn replayOreStream(
     real: &mut dyn FnMut(u32) -> Option<AnyResourceHandle>,
     canvasAt: &mut dyn FnMut(u32) -> Option<CanvasTextureInfo>,
     imageAt: &mut dyn FnMut(u32) -> Option<CanvasTextureInfo>,
-) {
+) -> bool {
     let mut reader = OreCommandReader::new(commands, blobs);
     let mut pass = None;
     let mut dropDraws = false;
+    let mut hadFailure = false;
     while let Some(kind) = reader.next::<CommandType>() {
-        if !replayOreLifecycle(ctx, table, kind, &mut reader, real, canvasAt, imageAt)
-            && !replayPassCommand(
+        if !replayOreLifecycle(ctx, table, kind, &mut reader, real, canvasAt, imageAt) {
+            if !replayPassCommand(
                 ctx,
                 &mut pass,
                 &mut dropDraws,
@@ -262,12 +281,17 @@ pub fn replayOreStream(
                         table.failureNote(h).map(str::to_owned)
                     }
                 }),
-            )
-        {
-            debug_assert!(false, "unknown ORE opcode");
-            break;
+            ) {
+                debug_assert!(false, "unknown ORE opcode");
+                hadFailure = true;
+                break;
+            }
+            if dropDraws {
+                hadFailure = true;
+            }
         }
     }
+    !hadFailure
 }
 pub fn replayCommandBuffer(
     ctx: &mut dyn ContextApi,

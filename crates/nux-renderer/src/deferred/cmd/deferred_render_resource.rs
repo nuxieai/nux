@@ -642,6 +642,9 @@ impl RenderImage for DeferredRenderImage {
     fn deferred_image_id(&self) -> Option<u32> {
         Some(self.base.id)
     }
+    fn has_immutable_content(&self) -> bool {
+        true
+    }
 }
 
 pub struct DeferredImageMeshInstances {

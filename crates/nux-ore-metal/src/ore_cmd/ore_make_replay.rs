@@ -48,15 +48,16 @@ impl OreResident {
     pub fn set(&mut self, id: u32, obj: Option<AnyResourceHandle>, generation: u32, kind: OreKind) {
         self.failureNotes.remove(&id);
         let id = id as usize;
-        if id > self.objects.len() {
-            debug_assert!(false, "non-dense ORE resource id");
-            return;
-        }
-        if id == self.objects.len() {
-            self.objects.push(obj);
-            self.generations.push(generation);
-            self.kinds.push(kind);
-            return;
+        if id >= self.objects.len() {
+            // An abandoned frame or skipped ORE slice (`!ore_frame_ready()`) can
+            // advance the producer's `IdAllocator` past `self.objects.len()` and
+            // recycle freed IDs in LIFO order on retry. Grow sparsely with empty
+            // slots so recreated resources land cleanly while uncreated handles
+            // from skipped frames still resolve to `None`.
+            let new_len = id.saturating_add(1);
+            self.objects.resize(new_len, None);
+            self.generations.resize(new_len, 0);
+            self.kinds.resize(new_len, OreKind::none);
         }
         self.objects[id] = obj;
         self.generations[id] = generation;

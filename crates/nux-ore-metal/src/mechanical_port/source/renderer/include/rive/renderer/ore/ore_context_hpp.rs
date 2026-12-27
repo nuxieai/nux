@@ -390,6 +390,9 @@ pub trait ContextApi {
     fn internBindGroupLayout(&self, layoutId: u64, layout: AnyResourceHandle) {
         self.contextBase().internBindGroupLayout(layoutId, layout);
     }
+    fn clearInternedBindGroupLayouts(&self) {
+        self.contextBase().clearInternedBindGroupLayouts();
+    }
     fn canvasTargetFormat(&self) -> TextureFormat {
         TextureFormat::rgba8unorm
     }
@@ -646,6 +649,12 @@ impl Context {
         let slot = map.values.len() as u32;
         map.values.push(layout);
         map.index.insert(layoutId, slot);
+    }
+
+    pub fn clearInternedBindGroupLayouts(&self) {
+        let mut map = self.internedLayouts.borrow_mut();
+        map.index.clear();
+        map.values.clear();
     }
 
     // Context::drop detaches every still-open pass before releasing state.

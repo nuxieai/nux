@@ -761,9 +761,16 @@ fn with_rendered_player<T>(
     recording.restore();
     drop(recording);
     let frame = take_frame(&mut session);
+    let frame_commit_token = Arc::clone(&frame.frame_commit_token);
     let mut sink = AndroidVulkanFrameSink::new(native, clear_color)?;
     replayer.borrow_mut().replay_frame(&frame, &mut sink);
-    let (output, delivered) = complete(sink, &state)?;
+    let (output, delivered) = match complete(sink, &state) {
+        Ok(result) => result,
+        Err(error) => {
+            frame_commit_token.store(false, Ordering::Release);
+            return Err(error);
+        }
+    };
     if matches!(delivered, RenderDelivery::Submitted) {
         *state.pending.borrow_mut() = Some(PendingPresentation {
             occurrence: Rc::clone(&player.artboard),

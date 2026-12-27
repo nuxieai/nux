@@ -1928,6 +1928,17 @@ pub trait RenderImage: Any {
         Mat2D::IDENTITY
     }
 
+    /// Whether this image's pixel contents are immutable for the lifetime of
+    /// this handle and therefore safe to cache filtered GPU outputs against.
+    ///
+    /// Defaults to `false` so canvas-backed, writable, or externally-mutated
+    /// images (such as `RenderCanvas::render_image()`, GPU canvas outputs, or
+    /// adopted video/camera textures) never produce stale cached filter pixels.
+    /// Immutable decoded or uploaded bitmap image types opt in explicitly.
+    fn has_immutable_content(&self) -> bool {
+        false
+    }
+
     /// Install the owner callback used by asynchronously decoded browser
     /// images. Backends whose `decode_image` result is already complete keep
     /// the default: there is no later completion event to report.

@@ -111,6 +111,20 @@ pub trait DeferredCanvasHost {
         None
     }
 
+    /// Returns a shared completion token for the currently recording deferred
+    /// frame when recorded GPU work executes later during replay (`None` for
+    /// immediate backends whose GPU work has already executed inline).
+    ///
+    /// The token starts `false` and transitions to `true` only once the
+    /// recorded frame's ORE work has replayed and submitted cleanly. Abandoned
+    /// or failed frames leave (or reset) the token `false`, so cached filter
+    /// outputs never trust unrendered textures on subsequent frames.
+    fn deferred_frame_commit_token(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
     /// Re-opens `canvas` for 2D vector drawing while preserving its existing
     /// pixels (`LoadAction::preserveRenderTarget`).
     fn resume_canvas_content(&mut self, _canvas: RenderCanvasHandle) -> Option<Box<dyn Renderer>> {

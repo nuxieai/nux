@@ -54,15 +54,15 @@ impl<T: Clone> Default for Resident<T> {
 impl<T: Clone> Resident<T> {
     pub fn set(&mut self, id: u32, object: Option<T>, generation: u32) {
         let slot = id as usize;
-        if slot > self.objects.len() {
-            debug_assert!(false, "nonsequential producer id");
-            return;
-        }
-        if slot == self.objects.len() {
-            self.objects.push(object);
-            self.generations.push(generation);
-            self.versions.push(0);
-            return;
+        if slot >= self.objects.len() {
+            // Abandoned deferred frames can advance the producer's ID allocator
+            // and recycle freed temporary resource IDs (such as clip paths) in
+            // LIFO order on retry. Grow sparsely with empty slots so newly
+            // created resources land cleanly while skipped IDs remain `None`.
+            let new_len = slot.saturating_add(1);
+            self.objects.resize_with(new_len, || None);
+            self.generations.resize(new_len, 0);
+            self.versions.resize(new_len, 0);
         }
         self.drop_version_aliases(id);
         self.objects[slot] = object;

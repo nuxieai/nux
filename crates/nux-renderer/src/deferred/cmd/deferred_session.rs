@@ -26,6 +26,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     rc::{Rc, Weak},
+    sync::{Arc, atomic::AtomicBool},
 };
 
 #[derive(Default)]
@@ -199,6 +200,7 @@ pub struct SessionRouting {
     ore_tracked_offset: usize,
     pub has_ore_marker: bool,
     pub has_interleaved_ore: bool,
+    frame_commit_token: Arc<AtomicBool>,
 }
 impl SessionRouting {
     pub fn new(
@@ -236,6 +238,7 @@ impl SessionRouting {
             ore_tracked_offset: 0,
             has_ore_marker: false,
             has_interleaved_ore: false,
+            frame_commit_token: Arc::new(AtomicBool::new(false)),
         }
     }
     pub fn ore_stream_offset(&self) -> u32 {
@@ -772,6 +775,7 @@ impl SessionRouting {
         self.canvases_written_since_last_ore.clear();
         self.canvases_sampled_since_last_ore.clear();
         self.unknown_canvas_since_last_ore = false;
+        self.frame_commit_token = Arc::new(AtomicBool::new(false));
     }
 }
 impl DeferredRouteHost for SessionRouting {
@@ -995,6 +999,9 @@ impl DeferredSession {
     }
     pub fn close_open_range(&mut self) {
         self.routing.borrow_mut().close_open_range();
+    }
+    pub(super) fn frame_commit_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.routing.borrow().frame_commit_token)
     }
     pub fn reset_frame(&mut self) {
         {
@@ -1323,6 +1330,9 @@ impl DeferredCanvasHost for DeferredSession {
     }
     fn is_recording_canvas_content(&self) -> Option<bool> {
         Some(self.routing.borrow().is_recording_canvas_content())
+    }
+    fn deferred_frame_commit_token(&self) -> Option<Arc<AtomicBool>> {
+        Some(self.frame_commit_token())
     }
     fn resume_canvas_content(&mut self, canvas: RenderCanvasHandle) -> Option<Box<dyn Renderer>> {
         let id = self.routing.borrow_mut().resume_canvas_content(canvas);

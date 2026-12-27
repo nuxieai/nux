@@ -4,18 +4,163 @@
 //! `LayoutComponent` or `Artboard`) and drives [`FilterGpuCache`] for GPU execution.
 //! Zero per-frame cost when no box in the scene carries an active filter.
 
+use std::rc::{Rc, Weak};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use crate::compact_map::CompactU64U32Map;
 
 use nux_render_api::{
-    BackdropFilterSpec, ColorInt, ColorMatrix5x4, CssFilterSpec, DropShadowSpec, Factory,
-    FilterGpuCache, FilterPassOutput, FilterSurfaceState, MAX_FILTER_BLUR_RADIUS_PT,
-    RenderCanvasHandle,
+    BackdropFilterSpec, BlendMode, ColorInt, ColorMatrix5x4, CssFilterSpec, DropShadowSpec,
+    Factory, FilterGpuCache, FilterPassOutput, FilterSurfaceState, ImageSampler,
+    MAX_FILTER_BLUR_RADIUS_PT, MAX_SHADER_AGGREGATE_TARGET_BYTES, OreContextHandle,
+    RenderCanvasHandle, RenderImage, WeakOreContextHandle, weak_ore_matches,
 };
 
 use crate::flight::FlightTable;
 use crate::id::{FilterId, NodeIdx};
 use crate::nxcb::BorrowedValue;
 use crate::tree::{NodeFlags, NodeKind, TreeTable};
+
+/// Maximum aggregate GPU target bytes retained across `FilterTable`'s cached
+/// static leaf-image filter outputs (`64 MiB`, unified with `FilterRunner` and
+/// `OffscreenTargetPool`).
+pub const MAX_STATIC_IMAGE_FILTER_CACHE_BYTES: u64 = MAX_SHADER_AGGREGATE_TARGET_BYTES;
+
+/// Number of unused frames before an idle cached static leaf-image filter output
+/// is evicted (matching `OffscreenTargetPool::IDLE_EVICT_FRAMES`).
+pub const STATIC_IMAGE_FILTER_IDLE_EVICT_FRAMES: u64 = 60;
+
+/// Consecutive cache hits before releasing intermediate blur/shadow scratch
+/// textures on a settled static leaf-image filter entry.
+const STATIC_IMAGE_SCRATCH_RELEASE_HITS: u16 = 2;
+
+#[inline]
+pub(crate) fn norm_f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Exact bit-level key for one `PushClipBox` inside a static filtered leaf `<image>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CachedClipBoxKey {
+    pub clip_x: bool,
+    pub clip_y: bool,
+    pub rect_bits: [u32; 4],
+    pub radii_bits: [u32; 8],
+    pub rel_xform_bits: [u32; 6],
+}
+
+/// Exact bit-level key for a resolved device-pixel [`CssFilterSpec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CachedCssFilterSpecKey {
+    pub blur_px_bits: u32,
+    pub min_decimation_k: u32,
+    pub color_matrix_bits: [u32; 20],
+    pub drop_shadow: Option<[u32; 4]>,
+}
+
+impl CachedCssFilterSpecKey {
+    pub(crate) fn from_spec(spec: &CssFilterSpec) -> Self {
+        let cm = &spec.color_matrix;
+        let color_matrix_bits = [
+            norm_f32_bits(cm.r[0]),
+            norm_f32_bits(cm.r[1]),
+            norm_f32_bits(cm.r[2]),
+            norm_f32_bits(cm.r[3]),
+            norm_f32_bits(cm.g[0]),
+            norm_f32_bits(cm.g[1]),
+            norm_f32_bits(cm.g[2]),
+            norm_f32_bits(cm.g[3]),
+            norm_f32_bits(cm.b[0]),
+            norm_f32_bits(cm.b[1]),
+            norm_f32_bits(cm.b[2]),
+            norm_f32_bits(cm.b[3]),
+            norm_f32_bits(cm.a[0]),
+            norm_f32_bits(cm.a[1]),
+            norm_f32_bits(cm.a[2]),
+            norm_f32_bits(cm.a[3]),
+            norm_f32_bits(cm.offset[0]),
+            norm_f32_bits(cm.offset[1]),
+            norm_f32_bits(cm.offset[2]),
+            norm_f32_bits(cm.offset[3]),
+        ];
+        let drop_shadow = spec.drop_shadow.filter(|s| s.is_active()).map(|s| {
+            [
+                norm_f32_bits(s.offset_x_px),
+                norm_f32_bits(s.offset_y_px),
+                norm_f32_bits(s.blur_px),
+                s.color,
+            ]
+        });
+        Self {
+            blur_px_bits: norm_f32_bits(spec.blur_px),
+            min_decimation_k: spec.min_decimation_k,
+            color_matrix_bits,
+            drop_shadow,
+        }
+    }
+}
+
+/// Complete invalidation key capturing every local-space visual input that
+/// affects the ORE-filtered output of a pure static leaf `<image filter="...">`.
+#[derive(Clone)]
+pub(crate) struct StaticLeafImageFilterKey {
+    pub ore_context: WeakOreContextHandle,
+    pub asset_id: u32,
+    pub asset_revision: u64,
+    pub image_identity: usize,
+    pub image_dims: (u32, u32),
+    pub image_weak: Weak<dyn RenderImage>,
+    pub img_local_xform_bits: [u32; 6],
+    pub sampler: ImageSampler,
+    pub blend_mode: BlendMode,
+    pub img_capture_opacity_bits: u32,
+    pub capture_bounds_bits: [u32; 4],
+    pub exact_px: (u32, u32),
+    pub clip_boxes: [Option<CachedClipBoxKey>; 2],
+    pub filter_spec: CachedCssFilterSpecKey,
+}
+
+impl StaticLeafImageFilterKey {
+    pub(crate) fn matches(
+        &self,
+        ore: &OreContextHandle,
+        current_image: &Rc<dyn RenderImage>,
+        other: &Self,
+    ) -> bool {
+        weak_ore_matches(&self.ore_context, ore)
+            && self
+                .image_weak
+                .upgrade()
+                .is_some_and(|prev| Rc::ptr_eq(&prev, current_image))
+            && self.asset_id == other.asset_id
+            && self.asset_revision == other.asset_revision
+            && self.image_identity == other.image_identity
+            && self.image_dims == other.image_dims
+            && self.img_local_xform_bits == other.img_local_xform_bits
+            && self.sampler == other.sampler
+            && self.blend_mode == other.blend_mode
+            && self.img_capture_opacity_bits == other.img_capture_opacity_bits
+            && self.capture_bounds_bits == other.capture_bounds_bits
+            && self.exact_px == other.exact_px
+            && self.clip_boxes == other.clip_boxes
+            && self.filter_spec == other.filter_spec
+    }
+}
+
+struct CachedLeafImageFilter {
+    key: StaticLeafImageFilterKey,
+    active_width: u32,
+    active_height: u32,
+    hit_streak: u16,
+    commit_token: Option<Arc<AtomicBool>>,
+}
 
 /// Schema type key for `BoxFilter`.
 pub const TYPE_BOX_FILTER: u16 = 61006;
@@ -66,6 +211,23 @@ pub struct BoxFilterEntry {
     // Retained GPU output & scratch targets
     pub element_surface: FilterSurfaceState,
     pub backdrop_surface: FilterSurfaceState,
+    static_image_cache: Option<CachedLeafImageFilter>,
+    /// Deferred frame completion token for the most recent ORE pass that
+    /// allocated or updated `element_surface` / `backdrop_surface`, tracked
+    /// independently of `static_image_cache` so uncommitted GPU views/UBOs are
+    /// never reused after an abandoned frame even if filter params or DPR change.
+    element_surface_commit_token: Option<Arc<AtomicBool>>,
+    backdrop_surface_commit_token: Option<Arc<AtomicBool>>,
+    /// Independent LRU & idle-TTL tracking for `element_surface` so surfaces
+    /// invalidated without an immediate redraw remain eligible for eviction.
+    element_surface_last_used_frame: u64,
+    element_surface_last_used_seq: u64,
+    element_surface_stale: bool,
+    accounted_element_bytes: u64,
+    accounted_backdrop_bytes: u64,
+    accounted_cached: bool,
+    accounted_stale_element: bool,
+    accounted_has_element_surface: bool,
 }
 
 impl BoxFilterEntry {
@@ -92,6 +254,17 @@ impl BoxFilterEntry {
             backdrop_saturate: 1.0,
             element_surface: FilterSurfaceState::default(),
             backdrop_surface: FilterSurfaceState::default(),
+            static_image_cache: None,
+            element_surface_commit_token: None,
+            backdrop_surface_commit_token: None,
+            element_surface_last_used_frame: 0,
+            element_surface_last_used_seq: 0,
+            element_surface_stale: false,
+            accounted_element_bytes: 0,
+            accounted_backdrop_bytes: 0,
+            accounted_cached: false,
+            accounted_stale_element: false,
+            accounted_has_element_surface: false,
         }
     }
 
@@ -245,6 +418,19 @@ pub struct FilterTable {
     gpu_cache: FilterGpuCache,
     pixel_ratio: f32,
     reduce_transparency: bool,
+    frame_counter: u64,
+    cache_use_seq: u64,
+    max_cache_bytes: u64,
+    total_retained_bytes: u64,
+    cached_static_image_count: usize,
+    cached_static_image_bytes: u64,
+    stale_element_surface_count: usize,
+    element_surface_count: usize,
+    /// Deferred frame completion token for the frame that recorded `gpu_cache`'s
+    /// pipeline/layout/sampler creation commands. If that cold frame is
+    /// abandoned or fails ORE replay, clearing `gpu_cache` on the next frame
+    /// ensures self-contained pipeline recreation.
+    pipelines_commit_token: Option<Arc<AtomicBool>>,
 }
 
 impl Default for FilterTable {
@@ -262,6 +448,470 @@ impl FilterTable {
             gpu_cache: FilterGpuCache::new(),
             pixel_ratio: 1.0,
             reduce_transparency: false,
+            frame_counter: 0,
+            cache_use_seq: 0,
+            max_cache_bytes: MAX_STATIC_IMAGE_FILTER_CACHE_BYTES,
+            total_retained_bytes: 0,
+            cached_static_image_count: 0,
+            cached_static_image_bytes: 0,
+            stale_element_surface_count: 0,
+            element_surface_count: 0,
+            pipelines_commit_token: None,
+        }
+    }
+
+    /// Reconciles deferred `FilterGpuCache` pipelines against `current_token`:
+    /// if the cold deferred frame that recorded pipeline/layout/sampler creation
+    /// commands was abandoned or failed replay (token is from an earlier frame
+    /// and still `false`), clears `gpu_cache` and retained surfaces so the retry
+    /// emits self-contained ORE creation commands.
+    fn reconcile_deferred_pipelines(
+        &mut self,
+        current_token: Option<&Arc<AtomicBool>>,
+        factory: &mut dyn Factory,
+    ) {
+        let abandoned = self.pipelines_commit_token.as_ref().is_some_and(|prev| {
+            let same_frame = current_token.is_some_and(|cur| Arc::ptr_eq(prev, cur));
+            !same_frame && !prev.load(Ordering::Acquire)
+        });
+        if abandoned {
+            self.clear_gpu_cache();
+            if let Some(ore) = factory.ore() {
+                ore.borrow().clearInternedBindGroupLayouts();
+            }
+        }
+    }
+
+    #[inline]
+    fn sync_entry_accounting(&mut self, idx: usize) {
+        let Some(entry) = self.entries.get_mut(idx) else {
+            return;
+        };
+        let new_eb = if entry.alive {
+            entry.element_surface.retained_bytes()
+        } else {
+            0
+        };
+        let new_bb = if entry.alive {
+            entry.backdrop_surface.retained_bytes()
+        } else {
+            0
+        };
+        if new_eb == 0 {
+            entry.element_surface_stale = false;
+        }
+        let new_cached = entry.alive && entry.static_image_cache.is_some();
+        let new_stale = entry.alive && !new_cached && entry.element_surface_stale && new_eb > 0;
+        let new_has_elem = entry.alive && new_eb > 0;
+
+        let old_total = entry
+            .accounted_element_bytes
+            .saturating_add(entry.accounted_backdrop_bytes);
+        let new_total = new_eb.saturating_add(new_bb);
+        self.total_retained_bytes = self
+            .total_retained_bytes
+            .saturating_sub(old_total)
+            .saturating_add(new_total);
+
+        if entry.accounted_cached {
+            self.cached_static_image_count = self.cached_static_image_count.saturating_sub(1);
+            self.cached_static_image_bytes = self
+                .cached_static_image_bytes
+                .saturating_sub(entry.accounted_element_bytes);
+        }
+        if new_cached {
+            self.cached_static_image_count = self.cached_static_image_count.saturating_add(1);
+            self.cached_static_image_bytes = self.cached_static_image_bytes.saturating_add(new_eb);
+        }
+        if entry.accounted_stale_element {
+            self.stale_element_surface_count = self.stale_element_surface_count.saturating_sub(1);
+        }
+        if new_stale {
+            self.stale_element_surface_count = self.stale_element_surface_count.saturating_add(1);
+        }
+        if entry.accounted_has_element_surface {
+            self.element_surface_count = self.element_surface_count.saturating_sub(1);
+        }
+        if new_has_elem {
+            self.element_surface_count = self.element_surface_count.saturating_add(1);
+        }
+
+        entry.accounted_element_bytes = new_eb;
+        entry.accounted_backdrop_bytes = new_bb;
+        entry.accounted_cached = new_cached;
+        entry.accounted_stale_element = new_stale;
+        entry.accounted_has_element_surface = new_has_elem;
+    }
+
+    #[inline]
+    fn clear_element_surface_at(&mut self, idx: usize) {
+        if let Some(entry) = self.entries.get_mut(idx) {
+            entry.static_image_cache = None;
+            entry.element_surface.clear();
+            entry.element_surface_commit_token = None;
+            entry.element_surface_stale = false;
+        }
+        self.sync_entry_accounting(idx);
+    }
+
+    #[inline]
+    fn invalidate_static_cache_and_mark_stale_at(&mut self, idx: usize) {
+        let uncommitted = self.entries.get(idx).is_some_and(|entry| {
+            entry.alive
+                && entry
+                    .element_surface_commit_token
+                    .as_ref()
+                    .is_some_and(|tok| !tok.load(Ordering::Acquire))
+        });
+        if uncommitted {
+            self.clear_element_surface_at(idx);
+            return;
+        }
+        if let Some(entry) = self.entries.get_mut(idx)
+            && entry.alive
+        {
+            let had_cache = entry.static_image_cache.take().is_some();
+            if (had_cache || entry.element_surface_stale)
+                && entry.element_surface.retained_bytes() > 0
+            {
+                entry.element_surface_stale = true;
+            }
+        }
+        self.sync_entry_accounting(idx);
+    }
+
+    /// Advances the filter cache frame clock and evicts retained element filter
+    /// surfaces (cached or stale/idle) unused for at least
+    /// [`STATIC_IMAGE_FILTER_IDLE_EVICT_FRAMES`].
+    pub fn begin_frame(&mut self) {
+        self.frame_counter = self.frame_counter.saturating_add(1);
+        if self.element_surface_count == 0 {
+            return;
+        }
+        let now = self.frame_counter;
+        for idx in 0..self.entries.len() {
+            let should_evict = self.entries.get(idx).is_some_and(|entry| {
+                entry.alive
+                    && entry.accounted_has_element_surface
+                    && now.saturating_sub(entry.element_surface_last_used_frame)
+                        >= STATIC_IMAGE_FILTER_IDLE_EVICT_FRAMES
+            });
+            if should_evict {
+                self.clear_element_surface_at(idx);
+            }
+        }
+    }
+
+    /// Configures the aggregate GPU byte cap enforced across cached static
+    /// leaf-image filter outputs (defaults to [`MAX_STATIC_IMAGE_FILTER_CACHE_BYTES`]),
+    /// immediately evicting stale and LRU entries if the new cap is lower.
+    pub fn set_max_cache_bytes(&mut self, max_bytes: u64) {
+        self.max_cache_bytes = max_bytes;
+        self.enforce_cache_budget(None);
+    }
+
+    #[inline]
+    pub fn max_cache_bytes(&self) -> u64 {
+        self.max_cache_bytes
+    }
+
+    /// Number of currently cached static leaf-image filter entries.
+    #[inline]
+    pub fn cached_static_image_count(&self) -> usize {
+        self.cached_static_image_count
+    }
+
+    /// Total GPU backing bytes currently retained by cached static leaf-image
+    /// filter entries.
+    #[inline]
+    pub fn cached_static_image_bytes(&self) -> u64 {
+        self.cached_static_image_bytes
+    }
+
+    /// Total GPU backing bytes currently retained across all alive `BoxFilter`
+    /// element and backdrop surfaces.
+    #[inline]
+    pub fn total_retained_gpu_bytes(&self) -> u64 {
+        self.total_retained_bytes
+    }
+
+    /// Drops the static leaf-image cache metadata for `id`, marking any
+    /// retained `element_surface` stale so it remains eligible for idle and
+    /// budget eviction if the node stops running element filter passes.
+    pub fn invalidate_static_image_cache(&mut self, id: FilterId) {
+        self.invalidate_static_cache_and_mark_stale_at(id.as_usize());
+    }
+
+    /// Immediately invalidates and frees GPU textures for every cached static
+    /// leaf-image filter referencing `asset_id` (called on image swap/unload).
+    pub fn invalidate_asset(&mut self, asset_id: u32) {
+        if self.cached_static_image_count == 0 {
+            return;
+        }
+        for idx in 0..self.entries.len() {
+            let matches = self.entries.get(idx).is_some_and(|entry| {
+                entry.alive
+                    && entry
+                        .static_image_cache
+                        .as_ref()
+                        .is_some_and(|c| c.key.asset_id == asset_id)
+            });
+            if matches {
+                self.clear_element_surface_at(idx);
+            }
+        }
+    }
+
+    /// Looks up a previously rendered static leaf-image filter output for `id`.
+    /// Returns `Some(FilterPassOutput)` on exact cache hit (ensuring canvas
+    /// backing and advancing LRU/scratch-release state), or `None` on miss,
+    /// uncommitted deferred frame, or when a post-resize oversized backing has
+    /// settled and should shrink once.
+    pub(crate) fn try_hit_static_image_filter(
+        &mut self,
+        id: FilterId,
+        ore: &OreContextHandle,
+        current_image: &Rc<dyn RenderImage>,
+        candidate: &StaticLeafImageFilterKey,
+        factory: &mut dyn Factory,
+    ) -> Option<FilterPassOutput> {
+        let current_token = factory
+            .canvas_content_host()
+            .and_then(|h| h.borrow().deferred_frame_commit_token());
+        self.reconcile_deferred_pipelines(current_token.as_ref(), factory);
+        let idx = id.as_usize();
+        let uncommitted = self.entries.get(idx).is_some_and(|entry| {
+            entry.alive
+                && (entry
+                    .element_surface_commit_token
+                    .as_ref()
+                    .is_some_and(|tok| !tok.load(Ordering::Acquire))
+                    || entry.static_image_cache.as_ref().is_some_and(|cached| {
+                        cached
+                            .commit_token
+                            .as_ref()
+                            .is_some_and(|tok| !tok.load(Ordering::Acquire))
+                    }))
+        });
+        if uncommitted {
+            self.clear_element_surface_at(idx);
+            return None;
+        }
+        let (active_width, active_height, hit_streak) = {
+            let entry = self.entries.get_mut(idx).filter(|e| e.alive)?;
+            let cached = entry.static_image_cache.as_mut()?;
+            if !cached.key.matches(ore, current_image, candidate)
+                || !entry.element_surface.matches_ore_context(ore)
+                || cached.active_width != candidate.exact_px.0
+                || cached.active_height != candidate.exact_px.1
+                || entry.element_surface.output_active_dimensions()
+                    != Some((cached.active_width, cached.active_height))
+            {
+                return None;
+            }
+            cached.hit_streak = cached.hit_streak.saturating_add(1);
+            (cached.active_width, cached.active_height, cached.hit_streak)
+        };
+        let should_shrink = self
+            .entries
+            .get(idx)
+            .is_some_and(|e| e.element_surface.should_shrink_settled_output(hit_streak));
+        if should_shrink {
+            self.clear_element_surface_at(idx);
+            return None;
+        }
+        let canvas = {
+            let entry = self.entries.get_mut(idx).filter(|e| e.alive)?;
+            if hit_streak >= STATIC_IMAGE_SCRATCH_RELEASE_HITS {
+                entry.element_surface.release_scratch();
+            }
+            let canvas = entry.element_surface.output_canvas()?.clone();
+            self.cache_use_seq = self.cache_use_seq.saturating_add(1);
+            entry.element_surface_last_used_frame = self.frame_counter;
+            entry.element_surface_last_used_seq = self.cache_use_seq;
+            entry.element_surface_stale = false;
+            canvas
+        };
+        self.sync_entry_accounting(idx);
+        factory.ensure_canvas_backing(&canvas);
+        Some(FilterPassOutput {
+            canvas,
+            active_width,
+            active_height,
+        })
+    }
+
+    /// Associates a freshly rendered static leaf-image filter output in
+    /// `entry.element_surface` with `key` and enforces `self.max_cache_bytes`
+    /// via LRU eviction.
+    pub(crate) fn store_static_image_filter(
+        &mut self,
+        id: FilterId,
+        key: StaticLeafImageFilterKey,
+        active_width: u32,
+        active_height: u32,
+        commit_token: Option<Arc<AtomicBool>>,
+    ) {
+        let idx = id.as_usize();
+        {
+            let Some(entry) = self.entries.get_mut(idx).filter(|e| e.alive) else {
+                return;
+            };
+            if entry.element_surface.output_canvas().is_none()
+                || entry.element_surface.output_active_dimensions()
+                    != Some((active_width, active_height))
+            {
+                entry.static_image_cache = None;
+                self.sync_entry_accounting(idx);
+                return;
+            }
+            self.cache_use_seq = self.cache_use_seq.saturating_add(1);
+            entry.element_surface_last_used_frame = self.frame_counter;
+            entry.element_surface_last_used_seq = self.cache_use_seq;
+            entry.element_surface_stale = false;
+            entry.static_image_cache = Some(CachedLeafImageFilter {
+                key,
+                active_width,
+                active_height,
+                hit_streak: 0,
+                commit_token,
+            });
+        }
+        self.sync_entry_accounting(idx);
+        self.enforce_cache_budget(Some(id));
+    }
+
+    #[inline]
+    fn within_cache_budget(&self) -> bool {
+        self.total_retained_bytes <= self.max_cache_bytes
+            && self.cached_static_image_bytes <= self.max_cache_bytes
+    }
+
+    fn enforce_cache_budget(&mut self, protected: Option<FilterId>) {
+        // O(1) fast path: skip scanning when within budget or nothing evictable exists.
+        if self.within_cache_budget()
+            || (self.cached_static_image_count == 0 && self.stale_element_surface_count == 0)
+        {
+            return;
+        }
+
+        // Single O(N) collection + O(K log K) sort:
+        // 1. Evict stale invalidated surfaces first.
+        // 2. Release intermediate blur/shadow scratch on prior-frame cached
+        //    entries, then current-frame cached entries, then `protected`.
+        // 3. Evict prior-frame cached outputs in LRU order.
+        // 4. Never evict another current-frame cached output to admit
+        //    `protected` (which causes cascading eviction and alternating
+        //    filtered/unfiltered flicker under tight pool budgets); instead
+        //    decline caching `protected` while still letting the caller
+        //    composite `filtered.canvas` for this frame. Only evict
+        //    current-frame outputs when `protected` is `None` (explicit cap
+        //    reduction via `set_max_cache_bytes`).
+        let now = self.frame_counter;
+        let mut stale_victims: Vec<(usize, u64, u64)> = Vec::new();
+        let mut prior_cached_victims: Vec<(usize, u64, u64)> = Vec::new();
+        let mut current_cached_victims: Vec<(usize, u64, u64)> = Vec::new();
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if !entry.alive || protected.is_some_and(|p| p.as_usize() == idx) {
+                continue;
+            }
+            if entry.accounted_stale_element {
+                stale_victims.push((
+                    idx,
+                    entry.element_surface_last_used_frame,
+                    entry.element_surface_last_used_seq,
+                ));
+            } else if entry.accounted_cached {
+                let rec = (
+                    idx,
+                    entry.element_surface_last_used_frame,
+                    entry.element_surface_last_used_seq,
+                );
+                if entry.element_surface_last_used_frame < now {
+                    prior_cached_victims.push(rec);
+                } else {
+                    current_cached_victims.push(rec);
+                }
+            }
+        }
+
+        stale_victims.sort_unstable_by_key(|&(_, f, seq)| (f, seq));
+        for (idx, _, _) in stale_victims {
+            self.clear_element_surface_at(idx);
+            if self.within_cache_budget() {
+                return;
+            }
+        }
+
+        prior_cached_victims.sort_unstable_by_key(|&(_, f, seq)| (f, seq));
+        current_cached_victims.sort_unstable_by_key(|&(_, f, seq)| (f, seq));
+        for &(idx, _, _) in prior_cached_victims
+            .iter()
+            .chain(current_cached_victims.iter())
+        {
+            let released = self.entries.get_mut(idx).is_some_and(|entry| {
+                if entry.element_surface.has_scratch() {
+                    entry.element_surface.release_scratch();
+                    true
+                } else {
+                    false
+                }
+            });
+            if released {
+                self.sync_entry_accounting(idx);
+                if self.within_cache_budget() {
+                    return;
+                }
+            }
+        }
+
+        // Release intermediate blur/shadow scratch on the newly stored protected
+        // entry BEFORE evicting any live cached output (its final filtered output
+        // texture is already rendered and remains cached).
+        if let Some(pid) = protected {
+            let idx = pid.as_usize();
+            let released = self.entries.get_mut(idx).is_some_and(|entry| {
+                if entry.alive
+                    && (entry.accounted_cached || entry.accounted_stale_element)
+                    && entry.element_surface.has_scratch()
+                {
+                    entry.element_surface.release_scratch();
+                    true
+                } else {
+                    false
+                }
+            });
+            if released {
+                self.sync_entry_accounting(idx);
+                if self.within_cache_budget() {
+                    return;
+                }
+            }
+        }
+
+        for (idx, _, _) in prior_cached_victims {
+            self.clear_element_surface_at(idx);
+            if self.within_cache_budget() {
+                return;
+            }
+        }
+
+        if let Some(pid) = protected {
+            let idx = pid.as_usize();
+            let evictable = self
+                .entries
+                .get(idx)
+                .is_some_and(|e| e.alive && (e.accounted_cached || e.accounted_stale_element));
+            if evictable {
+                self.clear_element_surface_at(idx);
+            }
+        } else {
+            for (idx, _, _) in current_cached_victims {
+                self.clear_element_surface_at(idx);
+                if self.within_cache_budget() {
+                    return;
+                }
+            }
         }
     }
 
@@ -273,10 +923,14 @@ impl FilterTable {
         }
         self.reduce_transparency = on;
         if on {
-            for entry in &mut self.entries {
-                if entry.alive {
+            for idx in 0..self.entries.len() {
+                if let Some(entry) = self.entries.get_mut(idx)
+                    && entry.alive
+                {
                     entry.backdrop_surface.clear();
+                    entry.backdrop_surface_commit_token = None;
                 }
+                self.sync_entry_accounting(idx);
             }
         }
         true
@@ -298,6 +952,17 @@ impl FilterTable {
             return false;
         }
         self.pixel_ratio = clamped;
+        if self.cached_static_image_count > 0 {
+            for idx in 0..self.entries.len() {
+                if self
+                    .entries
+                    .get(idx)
+                    .is_some_and(|e| e.alive && e.accounted_cached)
+                {
+                    self.invalidate_static_cache_and_mark_stale_at(idx);
+                }
+            }
+        }
         true
     }
 
@@ -330,17 +995,28 @@ impl FilterTable {
     }
 
     pub fn retire_filter(&mut self, id: FilterId) {
-        if let Some(entry) = self.entries.get_mut(id.as_usize())
-            && entry.alive
-        {
+        let idx = id.as_usize();
+        let owner_node = {
+            let Some(entry) = self.entries.get_mut(idx) else {
+                return;
+            };
+            if !entry.alive {
+                return;
+            }
             entry.alive = false;
             entry.element_surface.clear();
             entry.backdrop_surface.clear();
-            if self.owner_to_filter.get(&entry.owner_node) == Some(id) {
-                self.owner_to_filter.remove(&entry.owner_node);
-            }
-            self.free_ids.push(id);
+            entry.static_image_cache = None;
+            entry.element_surface_commit_token = None;
+            entry.backdrop_surface_commit_token = None;
+            entry.element_surface_stale = false;
+            entry.owner_node
+        };
+        self.sync_entry_accounting(idx);
+        if self.owner_to_filter.get(&owner_node) == Some(id) {
+            self.owner_to_filter.remove(&owner_node);
         }
+        self.free_ids.push(id);
     }
 
     #[inline]
@@ -541,7 +1217,7 @@ impl FilterTable {
             *slot = v;
             true
         };
-        match (property, value) {
+        let changed = match (property, value) {
             (PROP_FILTER_BLUR, BorrowedValue::Number(v)) => {
                 set_f32(&mut entry.filter_blur, clamp_blur_pt(v))
             }
@@ -602,7 +1278,31 @@ impl FilterTable {
                 set_f32(&mut entry.backdrop_saturate, v.max(0.0))
             }
             _ => false,
+        };
+        if changed && (PROP_FILTER_BLUR..=PROP_FILTER_DROP_SHADOW_COLOR).contains(&property) {
+            let idx = id.as_usize();
+            let now_inactive = self
+                .entries
+                .get(idx)
+                .is_some_and(|e| !e.has_active_element_filter());
+            if now_inactive {
+                self.clear_element_surface_at(idx);
+            } else {
+                self.invalidate_static_cache_and_mark_stale_at(idx);
+            }
+        } else if changed
+            && (PROP_BACKDROP_BLUR..=PROP_BACKDROP_SATURATE).contains(&property)
+        {
+            let idx = id.as_usize();
+            if let Some(entry) = self.entries.get_mut(idx)
+                && !entry.has_active_backdrop_filter()
+            {
+                entry.backdrop_surface.clear();
+                entry.backdrop_surface_commit_token = None;
+            }
+            self.sync_entry_accounting(idx);
         }
+        changed
     }
 
     pub fn read_number(&self, id: FilterId, property: u16) -> Option<f32> {
@@ -681,6 +1381,59 @@ impl FilterTable {
         flight_blur_override: Option<f32>,
         factory: &mut dyn Factory,
     ) -> Option<FilterPassOutput> {
+        self.execute_element_filter_inner(
+            id,
+            source_canvas,
+            source_active_size,
+            capture_scale_x,
+            capture_scale_y,
+            flight_blur_override,
+            factory,
+            true,
+        )
+    }
+
+    /// Internal variant for static leaf-image cache misses that defers the
+    /// single budget check to [`Self::store_static_image_filter`] on success.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_element_filter_for_static_cache(
+        &mut self,
+        id: FilterId,
+        source_canvas: &RenderCanvasHandle,
+        source_active_size: Option<(u32, u32)>,
+        capture_scale_x: f32,
+        capture_scale_y: f32,
+        flight_blur_override: Option<f32>,
+        factory: &mut dyn Factory,
+    ) -> Option<FilterPassOutput> {
+        let out = self.execute_element_filter_inner(
+            id,
+            source_canvas,
+            source_active_size,
+            capture_scale_x,
+            capture_scale_y,
+            flight_blur_override,
+            factory,
+            false,
+        );
+        if out.is_none() {
+            self.enforce_cache_budget(None);
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_element_filter_inner(
+        &mut self,
+        id: FilterId,
+        source_canvas: &RenderCanvasHandle,
+        source_active_size: Option<(u32, u32)>,
+        capture_scale_x: f32,
+        capture_scale_y: f32,
+        flight_blur_override: Option<f32>,
+        factory: &mut dyn Factory,
+        enforce_budget: bool,
+    ) -> Option<FilterPassOutput> {
         let sx = if capture_scale_x.is_finite() && capture_scale_x > 0.0 {
             capture_scale_x
         } else {
@@ -691,17 +1444,63 @@ impl FilterTable {
         } else {
             sx
         };
-        let entry = self.entries.get_mut(id.as_usize()).filter(|e| e.alive)?;
-        let spec = entry.build_element_spec(sx, sy, flight_blur_override)?;
-        self.gpu_cache
-            .execute_element_filter(
-                factory,
-                &mut entry.element_surface,
-                source_canvas,
-                source_active_size,
-                &spec,
-            )
-            .unwrap_or_default()
+        let current_token = factory
+            .canvas_content_host()
+            .and_then(|h| h.borrow().deferred_frame_commit_token());
+        self.reconcile_deferred_pipelines(current_token.as_ref(), factory);
+        let idx = id.as_usize();
+        let surface_abandoned = self.entries.get(idx).is_some_and(|entry| {
+            entry.alive
+                && entry
+                    .element_surface_commit_token
+                    .as_ref()
+                    .is_some_and(|prev| {
+                        let same_frame =
+                            current_token.as_ref().is_some_and(|cur| Arc::ptr_eq(prev, cur));
+                        !same_frame && !prev.load(Ordering::Acquire)
+                    })
+        });
+        if surface_abandoned {
+            self.clear_element_surface_at(idx);
+        }
+        let prev_pipeline_gen = self.gpu_cache.pipeline_generation();
+        let out = {
+            let entry = self.entries.get_mut(idx).filter(|e| e.alive)?;
+            entry.static_image_cache = None;
+            let Some(spec) = entry.build_element_spec(sx, sy, flight_blur_override) else {
+                entry.element_surface.clear();
+                entry.element_surface_commit_token = None;
+                entry.element_surface_stale = false;
+                self.sync_entry_accounting(idx);
+                return None;
+            };
+            self.cache_use_seq = self.cache_use_seq.saturating_add(1);
+            entry.element_surface_last_used_frame = self.frame_counter;
+            entry.element_surface_last_used_seq = self.cache_use_seq;
+            entry.element_surface_stale = false;
+            let res = self
+                .gpu_cache
+                .execute_element_filter(
+                    factory,
+                    &mut entry.element_surface,
+                    source_canvas,
+                    source_active_size,
+                    &spec,
+                )
+                .unwrap_or_default();
+            if res.is_some() || entry.element_surface.retained_bytes() > 0 {
+                entry.element_surface_commit_token = current_token.clone();
+            }
+            res
+        };
+        if self.gpu_cache.pipeline_generation() != prev_pipeline_gen {
+            self.pipelines_commit_token = current_token;
+        }
+        self.sync_entry_accounting(idx);
+        if enforce_budget {
+            self.enforce_cache_budget(Some(id));
+        }
+        out
     }
 
     /// Executes the ORE `backdrop-filter:` pass for `id` reading `roi_uv` from `scene_canvas`.
@@ -734,33 +1533,81 @@ impl FilterTable {
         } else {
             min_decimation_k
         };
-        let entry = self.entries.get_mut(id.as_usize()).filter(|e| e.alive)?;
-        let spec =
-            entry.build_backdrop_spec(scale, roi_uv, effective_min_k, flight_blur_override)?;
-        self.gpu_cache
-            .execute_backdrop_filter(
-                factory,
-                &mut entry.backdrop_surface,
-                scene_canvas,
-                out_w,
-                out_h,
-                &spec,
-            )
-            .unwrap_or_default()
+        let current_token = factory
+            .canvas_content_host()
+            .and_then(|h| h.borrow().deferred_frame_commit_token());
+        self.reconcile_deferred_pipelines(current_token.as_ref(), factory);
+        let idx = id.as_usize();
+        let backdrop_abandoned = self.entries.get(idx).is_some_and(|entry| {
+            entry.alive
+                && entry
+                    .backdrop_surface_commit_token
+                    .as_ref()
+                    .is_some_and(|prev| {
+                        let same_frame =
+                            current_token.as_ref().is_some_and(|cur| Arc::ptr_eq(prev, cur));
+                        !same_frame && !prev.load(Ordering::Acquire)
+                    })
+        });
+        if backdrop_abandoned {
+            if let Some(entry) = self.entries.get_mut(idx) {
+                entry.backdrop_surface.clear();
+                entry.backdrop_surface_commit_token = None;
+            }
+            self.sync_entry_accounting(idx);
+        }
+        let prev_pipeline_gen = self.gpu_cache.pipeline_generation();
+        let out = {
+            let entry = self.entries.get_mut(idx).filter(|e| e.alive)?;
+            let spec =
+                entry.build_backdrop_spec(scale, roi_uv, effective_min_k, flight_blur_override)?;
+            let res = self
+                .gpu_cache
+                .execute_backdrop_filter(
+                    factory,
+                    &mut entry.backdrop_surface,
+                    scene_canvas,
+                    out_w,
+                    out_h,
+                    &spec,
+                )
+                .unwrap_or_default();
+            if res.is_some() || entry.backdrop_surface.retained_bytes() > 0 {
+                entry.backdrop_surface_commit_token = current_token.clone();
+            }
+            res
+        };
+        if self.gpu_cache.pipeline_generation() != prev_pipeline_gen {
+            self.pipelines_commit_token = current_token;
+        }
+        self.sync_entry_accounting(idx);
+        self.enforce_cache_budget(Some(id));
+        out
     }
 
     /// Releases retained GPU filter surfaces for sleeping or collapsed `BoxFilter` nodes
     /// (including nodes asleep via any ancestor).
     pub fn release_asleep_targets(&mut self, tree: &TreeTable) {
-        for entry in &mut self.entries {
-            if !entry.alive {
-                continue;
-            }
-            if !tree.node_is_awake_in_tree(entry.node)
-                || (entry.owner_node.is_some() && !tree.node_is_awake_in_tree(entry.owner_node))
-            {
-                entry.element_surface.clear();
-                entry.backdrop_surface.clear();
+        if self.total_retained_bytes == 0 {
+            return;
+        }
+        for idx in 0..self.entries.len() {
+            let asleep = self.entries.get(idx).is_some_and(|entry| {
+                entry.alive
+                    && (!tree.node_is_awake_in_tree(entry.node)
+                        || (entry.owner_node.is_some()
+                            && !tree.node_is_awake_in_tree(entry.owner_node)))
+            });
+            if asleep {
+                if let Some(entry) = self.entries.get_mut(idx) {
+                    entry.element_surface.clear();
+                    entry.backdrop_surface.clear();
+                    entry.static_image_cache = None;
+                    entry.element_surface_commit_token = None;
+                    entry.backdrop_surface_commit_token = None;
+                    entry.element_surface_stale = false;
+                }
+                self.sync_entry_accounting(idx);
             }
         }
     }
@@ -770,7 +1617,22 @@ impl FilterTable {
         for entry in &mut self.entries {
             entry.element_surface.clear();
             entry.backdrop_surface.clear();
+            entry.static_image_cache = None;
+            entry.element_surface_commit_token = None;
+            entry.backdrop_surface_commit_token = None;
+            entry.element_surface_stale = false;
+            entry.accounted_element_bytes = 0;
+            entry.accounted_backdrop_bytes = 0;
+            entry.accounted_cached = false;
+            entry.accounted_stale_element = false;
+            entry.accounted_has_element_surface = false;
         }
+        self.total_retained_bytes = 0;
+        self.cached_static_image_count = 0;
+        self.cached_static_image_bytes = 0;
+        self.stale_element_surface_count = 0;
+        self.element_surface_count = 0;
+        self.pipelines_commit_token = None;
         self.gpu_cache.clear();
     }
 }

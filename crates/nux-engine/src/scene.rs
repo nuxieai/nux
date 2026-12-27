@@ -1080,7 +1080,9 @@ impl Scene {
     /// (and in script / `<scene3d>` asset tables for ID-bound inputs), preserving
     /// any existing name alias already associated with `asset_id`.
     pub fn register_image(&mut self, asset_id: u32, image: Rc<dyn RenderImage>) {
-        self.media.register_image(asset_id, Rc::clone(&image));
+        if self.media.register_image(asset_id, Rc::clone(&image)) {
+            self.filters.invalidate_asset(asset_id);
+        }
         self.scripts
             .update_image_asset_by_id(asset_id, Rc::clone(&image));
         if self.scene3d.update_image_asset_by_id(asset_id, image) {
@@ -1121,13 +1123,16 @@ impl Scene {
         width: f32,
         height: f32,
     ) {
-        self.media.register_named_image_sized(
+        let media_changed = self.media.register_named_image_sized(
             asset_id,
             name.clone(),
             Rc::clone(&image),
             width,
             height,
         );
+        if media_changed {
+            self.filters.invalidate_asset(asset_id);
+        }
         let clean_name = (!name.is_empty()).then_some(name.clone());
         self.scripts
             .register_image_asset_with_id(asset_id, clean_name.clone(), Rc::clone(&image));
@@ -1165,8 +1170,12 @@ impl Scene {
         width: f32,
         height: f32,
     ) {
-        self.media
+        let media_changed = self
+            .media
             .register_image_placeholder_sized(asset_id, name.clone(), width, height);
+        if media_changed {
+            self.filters.invalidate_asset(asset_id);
+        }
         let clean_name = (!name.is_empty()).then_some(name.as_str());
         self.scripts
             .register_image_placeholder(asset_id, clean_name);
@@ -38155,5 +38164,1420 @@ mod tests {
         scene.advance(0.0);
         let s3 = scene.draw(&mut r2, &mut interleaved);
         assert_eq!(s3.draw.isolations_applied, 0);
+    }
+
+    #[test]
+    fn static_leaf_filtered_image_cache_hits_invalidates_and_enforces_budget() {
+        use std::any::Any;
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        use nux_render_api::{
+            ColorInt, DeferredCanvasHost, DeferredCanvasHostHandle, GpuCanvasError,
+            GpuCanvasPipelineShaders, GpuCanvasPlan, GpuCanvasShader, GpuCanvasShaderArtifact,
+            GpuCanvasShaderLoad, GpuCanvasShaderProfile, ImageDecodeError, OreContextHandle,
+            RecordingFactory, RenderCanvas, RenderCanvasError, RenderCanvasFrame,
+            RenderCanvasFrameMode, RenderCanvasHandle, RenderGpuCanvasShader, RenderImage,
+            RenderImageSizeState, RenderPaint, RenderPath, RenderShader, Renderer,
+        };
+
+        use crate::filter::{
+            PROP_BACKDROP_BLUR, PROP_FILTER_BLUR, PROP_FILTER_DROP_SHADOW_BLUR,
+            PROP_FILTER_DROP_SHADOW_COLOR, PROP_FILTER_DROP_SHADOW_OFFSET_Y, PROP_FILTER_SATURATE,
+            STATIC_IMAGE_FILTER_IDLE_EVICT_FRAMES, TYPE_BOX_FILTER,
+        };
+        use crate::media::{PROP_IMAGE_ASSET_ID, PROP_IMAGE_FIT, TYPE_IMAGE};
+
+        const TYPE_LAYOUT_STYLE: u16 = 420;
+        const TYPE_LAYOUT_PARTICIPANT: u16 = 1066;
+        const PROP_CORNER_RADIUS_TL: u16 = 640;
+        const TYPE_SOLID_COLOR: u16 = 18;
+        const PROP_SOLID_COLOR_VALUE: u16 = 37;
+        const INSET_LEFT_KIND: u16 = 61060;
+        const TYPE_VIDEO: u16 = 60001;
+
+        struct StubImg {
+            w: u32,
+            h: u32,
+            size_state: RenderImageSizeState,
+            identity: Rc<()>,
+            immutable: bool,
+        }
+        impl StubImg {
+            fn new(w: u32, h: u32) -> Rc<dyn RenderImage> {
+                Rc::new(Self {
+                    w,
+                    h,
+                    size_state: RenderImageSizeState::default(),
+                    identity: Rc::new(()),
+                    immutable: true,
+                })
+            }
+            fn new_mutable(w: u32, h: u32) -> Rc<dyn RenderImage> {
+                Rc::new(Self {
+                    w,
+                    h,
+                    size_state: RenderImageSizeState::default(),
+                    identity: Rc::new(()),
+                    immutable: false,
+                })
+            }
+        }
+        impl RenderImage for StubImg {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.size_state
+            }
+            fn width(&self) -> u32 {
+                self.w
+            }
+            fn height(&self) -> u32 {
+                self.h
+            }
+            fn as_any(&self) -> &(dyn Any + 'static) {
+                self
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(Self {
+                    w: self.w,
+                    h: self.h,
+                    size_state: RenderImageSizeState::default(),
+                    identity: Rc::clone(&self.identity),
+                    immutable: self.immutable,
+                })
+            }
+            fn image_identity(&self) -> usize {
+                Rc::as_ptr(&self.identity) as usize
+            }
+            fn has_immutable_content(&self) -> bool {
+                self.immutable
+            }
+        }
+
+        struct CountingCanvas {
+            w: u32,
+            h: u32,
+            img: Rc<dyn RenderImage>,
+        }
+        impl RenderCanvas for CountingCanvas {
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn width(&self) -> u32 {
+                self.w
+            }
+            fn height(&self) -> u32 {
+                self.h
+            }
+            fn render_image(&self) -> Rc<dyn RenderImage> {
+                Rc::clone(&self.img)
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _: ColorInt,
+                _: RenderCanvasFrameMode,
+            ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                Err(RenderCanvasError::unsupported())
+            }
+        }
+
+        struct CountingActivePass;
+        #[allow(non_snake_case)]
+        impl nux_ore_metal::context::ActiveRenderPass for CountingActivePass {
+            fn isFinished(&self) -> bool {
+                false
+            }
+            fn finish(&self) {}
+        }
+
+        struct CountingRenderPass;
+        #[allow(non_snake_case)]
+        impl nux_ore_metal::render_pass::RenderPassApi for CountingRenderPass {
+            fn asAny(&self) -> &dyn Any {
+                self
+            }
+            fn asAnyMut(&mut self) -> &mut dyn Any {
+                self
+            }
+            fn intoAny(self: Box<Self>) -> Box<dyn Any> {
+                self
+            }
+            fn activeToken(
+                &self,
+            ) -> std::rc::Weak<dyn nux_ore_metal::context::ActiveRenderPass> {
+                std::rc::Weak::<CountingActivePass>::new()
+            }
+            fn setPipeline(
+                &mut self,
+                _: Option<&nux_ore_metal::gpu_resource::AnyResourceHandle>,
+            ) {
+            }
+            fn setBindGroup(
+                &mut self,
+                _: u32,
+                _: Option<&nux_ore_metal::gpu_resource::AnyResourceHandle>,
+                _: Option<&[u32]>,
+                _: u32,
+            ) {
+            }
+            fn setVertexBuffer(
+                &mut self,
+                _: u32,
+                _: Option<&nux_ore_metal::gpu_resource::AnyResourceHandle>,
+                _: u32,
+            ) {
+            }
+            fn setIndexBuffer(
+                &mut self,
+                _: Option<&nux_ore_metal::gpu_resource::AnyResourceHandle>,
+                _: nux_ore_metal::types::IndexFormat,
+                _: u32,
+            ) {
+            }
+            fn setViewport(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+            fn setScissorRect(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+            fn setStencilReference(&mut self, _: u32) {}
+            fn setBlendColor(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+            fn draw(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+            fn drawIndexed(&mut self, _: u32, _: u32, _: u32, _: i32, _: u32) {}
+            fn finish(&mut self) {}
+            fn validate(&self) {}
+        }
+
+        struct CountingOreContext {
+            base: nux_ore_metal::context::Context,
+            next_handle: u32,
+            render_passes: Rc<Cell<usize>>,
+            pipelines_made: Rc<Cell<usize>>,
+        }
+        impl CountingOreContext {
+            fn new(render_passes: Rc<Cell<usize>>, pipelines_made: Rc<Cell<usize>>) -> Self {
+                Self {
+                    base: nux_ore_metal::new_context_backend_base(
+                        nux_ore_metal::types::Features::default(),
+                        None,
+                    ),
+                    next_handle: 1,
+                    render_passes,
+                    pipelines_made,
+                }
+            }
+            fn alloc(&mut self) -> u32 {
+                let h = self.next_handle;
+                self.next_handle += 1;
+                h
+            }
+        }
+        #[allow(non_snake_case)]
+        impl nux_ore_metal::context::ContextApi for CountingOreContext {
+            fn contextBase(&self) -> &nux_ore_metal::context::Context {
+                &self.base
+            }
+            fn features(&self) -> nux_ore_metal::types::Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, message: &str) {
+                self.base.setLastError(message);
+            }
+            fn makeBuffer(
+                &mut self,
+                desc: &nux_ore_metal::types::BufferDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                let h = self.alloc();
+                Some(
+                    nux_ore_metal::gpu_resource::ResourceHandle::new_buffer(
+                        None,
+                        nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredBuffer::new(
+                            h,
+                            1,
+                            None,
+                            None,
+                            desc.size,
+                            desc.usage,
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeTexture(
+                &mut self,
+                desc: &nux_ore_metal::types::TextureDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                let h = self.alloc();
+                Some(
+                    nux_ore_metal::gpu_resource::ResourceHandle::new_texture(
+                        None,
+                        nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredTexture::new(
+                            h, 1, None, None, desc,
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeTextureViewImpl(
+                &mut self,
+                desc: &nux_ore_metal::types::TextureViewDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                let h = self.alloc();
+                Some(
+                    nux_ore_metal::gpu_resource::ResourceHandle::new(
+                        None,
+                        nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredTextureView::new(
+                            h,
+                            1,
+                            None,
+                            None,
+                            desc.texture.cloned(),
+                            desc,
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeSampler(
+                &mut self,
+                _: &nux_ore_metal::types::SamplerDesc,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                let h = self.alloc();
+                Some(
+                    nux_ore_metal::gpu_resource::ResourceHandle::new(
+                        None,
+                        nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredSampler::new(
+                            h, 1, None, None,
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeShaderModule(
+                &mut self,
+                desc: &nux_ore_metal::types::ShaderModuleDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                let h = self.alloc();
+                let mut m =
+                    nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredShaderModule::new(
+                        h, 1, None, None,
+                    );
+                m.base.applyBindingMapFromDesc(desc);
+                Some(nux_ore_metal::gpu_resource::ResourceHandle::new(None, m).erase())
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                desc: &nux_ore_metal::types::BindGroupLayoutDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                let h = self.alloc();
+                Some(
+                    nux_ore_metal::gpu_resource::ResourceHandle::new(
+                        None,
+                        nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredBindGroupLayout::new(
+                            h, 1, None, None, desc,
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            fn makePipeline(
+                &mut self,
+                desc: &nux_ore_metal::types::PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                self.pipelines_made.set(self.pipelines_made.get() + 1);
+                let h = self.alloc();
+                let p = nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredPipeline::new(
+                    h, 1, None, None, desc,
+                )?;
+                Some(nux_ore_metal::gpu_resource::ResourceHandle::new(None, p).erase())
+            }
+            fn makeBindGroup(
+                &mut self,
+                desc: &nux_ore_metal::types::BindGroupDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                let h = self.alloc();
+                Some(
+                    nux_ore_metal::gpu_resource::ResourceHandle::new(
+                        None,
+                        nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredBindGroup::new(
+                            h, 1, None, None, desc,
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            fn isRecording(&self) -> bool {
+                true
+            }
+            fn recordWrapCanvasImage(
+                &mut self,
+                canvas: nux_ore_metal::context::CanvasTextureInfo,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                #[allow(unsafe_code)]
+                unsafe {
+                    self.wrapRiveTexture(std::ptr::null_mut(), canvas.width, canvas.height)
+                }
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &nux_ore_metal::types::RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn nux_ore_metal::render_pass::RenderPassApi>> {
+                self.render_passes.set(self.render_passes.get() + 1);
+                Some(Box::new(CountingRenderPass))
+            }
+            fn beginFrame(&mut self, _: &nux_ore_metal::context::FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            #[allow(unsafe_code)]
+            unsafe fn wrapCanvasTexture(
+                &mut self,
+                _: *mut std::ffi::c_void,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                let tex = self.makeTexture(&nux_ore_metal::types::TextureDesc {
+                    width: 64,
+                    height: 64,
+                    depthOrArrayLayers: 1,
+                    format: nux_ore_metal::types::TextureFormat::rgba8unorm,
+                    renderTarget: true,
+                    numMipmaps: 1,
+                    sampleCount: 1,
+                    ..nux_ore_metal::types::TextureDesc::default()
+                })?;
+                let view_desc = nux_ore_metal::types::TextureViewDesc {
+                    texture: Some(&tex),
+                    dimension: nux_ore_metal::types::TextureViewDimension::texture2D,
+                    aspect: nux_ore_metal::types::TextureAspect::all,
+                    baseMipLevel: 0,
+                    mipCount: 1,
+                    baseLayer: 0,
+                    layerCount: 1,
+                };
+                self.makeTextureViewImpl(&view_desc)
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut std::ffi::c_void,
+                w: u32,
+                h: u32,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                let tex = self.makeTexture(&nux_ore_metal::types::TextureDesc {
+                    width: w.max(1),
+                    height: h.max(1),
+                    depthOrArrayLayers: 1,
+                    format: nux_ore_metal::types::TextureFormat::rgba8unorm,
+                    renderTarget: true,
+                    numMipmaps: 1,
+                    sampleCount: 1,
+                    ..nux_ore_metal::types::TextureDesc::default()
+                })?;
+                let view_desc = nux_ore_metal::types::TextureViewDesc {
+                    texture: Some(&tex),
+                    dimension: nux_ore_metal::types::TextureViewDimension::texture2D,
+                    aspect: nux_ore_metal::types::TextureAspect::all,
+                    baseMipLevel: 0,
+                    mipCount: 1,
+                    baseLayer: 0,
+                    layerCount: 1,
+                };
+                self.makeTextureViewImpl(&view_desc)
+            }
+            fn shaderTarget(&self) -> nux_ore_metal::context::ShaderTarget {
+                #[cfg(target_vendor = "apple")]
+                {
+                    nux_ore_metal::context::ShaderTarget::msl
+                }
+                #[cfg(not(target_vendor = "apple"))]
+                {
+                    nux_ore_metal::context::ShaderTarget::spirv
+                }
+            }
+        }
+
+        struct CountingHost {
+            inner: RecordingFactory,
+            captures_begun: Rc<Cell<usize>>,
+            interleaved_flushes: Rc<Cell<usize>>,
+            commit_token: Rc<RefCell<Option<Arc<std::sync::atomic::AtomicBool>>>>,
+        }
+        impl DeferredCanvasHost for CountingHost {
+            fn supports_interleaved_ore(&self) -> bool {
+                true
+            }
+            fn deferred_frame_commit_token(
+                &self,
+            ) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+                self.commit_token.borrow().clone()
+            }
+            fn flush_interleaved_ore(&mut self) {
+                self.interleaved_flushes
+                    .set(self.interleaved_flushes.get() + 1);
+            }
+            fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
+                Some(Rc::new(RefCell::new(Box::new(CountingCanvas {
+                    w,
+                    h,
+                    img: StubImg::new(w, h),
+                }))))
+            }
+            fn begin_canvas_content(
+                &mut self,
+                _: RenderCanvasHandle,
+                _: ColorInt,
+            ) -> Option<Box<dyn Renderer>> {
+                self.captures_begun.set(self.captures_begun.get() + 1);
+                Some(Box::new(self.inner.make_renderer()))
+            }
+            fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {}
+            fn content_canvas_image(
+                &mut self,
+                canvas: &RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                Some(canvas.borrow().render_image())
+            }
+        }
+
+        struct CountingOreFactory {
+            inner: RecordingFactory,
+            ore: OreContextHandle,
+            host: DeferredCanvasHostHandle,
+            ore_passes: Rc<Cell<usize>>,
+            pipelines_made: Rc<Cell<usize>>,
+            captures_begun: Rc<Cell<usize>>,
+            interleaved_flushes: Rc<Cell<usize>>,
+            commit_token: Rc<RefCell<Option<Arc<std::sync::atomic::AtomicBool>>>>,
+        }
+        impl CountingOreFactory {
+            fn new() -> Self {
+                let ore_passes = Rc::new(Cell::new(0));
+                let pipelines_made = Rc::new(Cell::new(0));
+                let captures_begun = Rc::new(Cell::new(0));
+                let interleaved_flushes = Rc::new(Cell::new(0));
+                let commit_token = Rc::new(RefCell::new(None));
+                let ore: OreContextHandle = Rc::new(RefCell::new(CountingOreContext::new(
+                    Rc::clone(&ore_passes),
+                    Rc::clone(&pipelines_made),
+                )));
+                let host: DeferredCanvasHostHandle = Rc::new(RefCell::new(CountingHost {
+                    inner: RecordingFactory::new(),
+                    captures_begun: Rc::clone(&captures_begun),
+                    interleaved_flushes: Rc::clone(&interleaved_flushes),
+                    commit_token: Rc::clone(&commit_token),
+                }));
+                Self {
+                    inner: RecordingFactory::new(),
+                    ore,
+                    host,
+                    ore_passes,
+                    pipelines_made,
+                    captures_begun,
+                    interleaved_flushes,
+                    commit_token,
+                }
+            }
+            fn reset_counters(&self) {
+                self.ore_passes.set(0);
+                self.pipelines_made.set(0);
+                self.captures_begun.set(0);
+                self.interleaved_flushes.set(0);
+            }
+        }
+        impl Factory for CountingOreFactory {
+            fn make_render_buffer(
+                &mut self,
+                t: nux_render_api::RenderBufferType,
+                f: nux_render_api::RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn nux_render_api::RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, c, st)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, c, st)
+            }
+            fn make_render_path(
+                &mut self,
+                p: nux_render_api::RawPath,
+                fr: nux_render_api::FillRule,
+            ) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(p, fr)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(&mut self, d: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(d)
+            }
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                Some(Rc::clone(&self.ore))
+            }
+            fn canvas_content_host(&mut self) -> Option<DeferredCanvasHostHandle> {
+                Some(Rc::clone(&self.host))
+            }
+            fn make_render_canvas(
+                &mut self,
+                width: u32,
+                height: u32,
+            ) -> Result<Box<dyn RenderCanvas>, RenderCanvasError> {
+                Ok(Box::new(CountingCanvas {
+                    w: width,
+                    h: height,
+                    img: StubImg::new(width, height),
+                }))
+            }
+            fn gpu_canvas_shader_profile(&self) -> GpuCanvasShaderProfile {
+                #[cfg(target_vendor = "apple")]
+                {
+                    GpuCanvasShaderProfile::TrustedAppleMetal
+                }
+                #[cfg(not(target_vendor = "apple"))]
+                {
+                    GpuCanvasShaderProfile::TrustedVulkanSpirV
+                }
+            }
+            fn make_gpu_canvas_shader(
+                &mut self,
+                s: &GpuCanvasShader,
+            ) -> Result<Arc<dyn RenderGpuCanvasShader>, GpuCanvasError> {
+                self.inner.make_gpu_canvas_shader(s)
+            }
+            fn load_gpu_canvas_shader(&mut self, s: &GpuCanvasShader) -> GpuCanvasShaderLoad {
+                self.inner.load_gpu_canvas_shader(s)
+            }
+            fn make_gpu_canvas_shader_artifact(
+                &mut self,
+                s: &GpuCanvasShaderArtifact,
+            ) -> Result<Arc<dyn RenderGpuCanvasShader>, GpuCanvasError> {
+                self.inner.make_gpu_canvas_shader_artifact(s)
+            }
+            fn load_gpu_canvas_shader_artifact(
+                &mut self,
+                s: &GpuCanvasShaderArtifact,
+            ) -> GpuCanvasShaderLoad {
+                self.inner.load_gpu_canvas_shader_artifact(s)
+            }
+            fn make_gpu_canvas_shader_occurrence(
+                &mut self,
+                p: &Arc<dyn RenderGpuCanvasShader>,
+            ) -> Result<Arc<dyn RenderGpuCanvasShader>, GpuCanvasError> {
+                self.inner.make_gpu_canvas_shader_occurrence(p)
+            }
+            fn make_gpu_canvas_image_view(
+                &mut self,
+                image: Rc<dyn RenderImage>,
+            ) -> Result<Rc<dyn RenderImage>, GpuCanvasError> {
+                self.inner.make_gpu_canvas_image_view(image)
+            }
+            fn make_gpu_canvas_image(
+                &mut self,
+                v: &Arc<dyn RenderGpuCanvasShader>,
+                f: &Arc<dyn RenderGpuCanvasShader>,
+                p: &GpuCanvasPlan,
+            ) -> Result<Box<dyn RenderImage>, GpuCanvasError> {
+                self.inner.make_gpu_canvas_image(v, f, p)
+            }
+            fn make_gpu_canvas_image_with_pipelines(
+                &mut self,
+                ps: &[GpuCanvasPipelineShaders],
+                p: &GpuCanvasPlan,
+            ) -> Result<Box<dyn RenderImage>, GpuCanvasError> {
+                self.inner.make_gpu_canvas_image_with_pipelines(ps, p)
+            }
+        }
+
+        // --- 1. Steady, translating, rotating, fading, and enclosing-capture cache hits ---
+        let mut scene = Scene::with_size(440.0, 952.0);
+        scene.set_pixel_ratio(2.0);
+        scene.register_named_image(1, "photo_a", StubImg::new(320, 436));
+        scene.register_named_image(2, "photo_b", StubImg::new(320, 436));
+
+        let mut b = NxcbBuilder::new();
+        // Enclosing translucent container (id=1) with a background fill (3/4) so
+        // `PushIsolation` captures it into an outer offscreen canvas (like `Cc(11)`!).
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_OPACITY, 0.85)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 400.0)
+            .create(3, TYPE_FILL, Some(ObjectRef::Id(1)), None)
+            .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+            .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFF22_2222)
+            // Pure filtered leaf `<image fit="cover" border-radius=10 filter="blur(4px) saturate(0.9) drop-shadow(0 4px 6px #00000080)">`
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), INSET_LEFT_KIND, 1)
+            .set_number(ObjectRef::Id(11), INSET_LEFT_KIND + 1, 20.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::INSET_TOP_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::INSET_TOP_KIND + 1, 20.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 160.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::OVERFLOW_X, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::OVERFLOW_Y, 2)
+            .create(12, TYPE_LAYOUT_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_number(ObjectRef::Id(12), PROP_CORNER_RADIUS_TL, 10.0)
+            .create(13, TYPE_BOX_FILTER, Some(ObjectRef::Id(10)), None)
+            .set_number(ObjectRef::Id(13), PROP_FILTER_SATURATE, 0.9)
+            .set_number(ObjectRef::Id(13), PROP_FILTER_BLUR, 4.0)
+            .set_number(ObjectRef::Id(13), PROP_FILTER_DROP_SHADOW_OFFSET_Y, 4.0)
+            .set_number(ObjectRef::Id(13), PROP_FILTER_DROP_SHADOW_BLUR, 6.0)
+            .set_color(ObjectRef::Id(13), PROP_FILTER_DROP_SHADOW_COLOR, 0x8000_0000)
+            .create(14, TYPE_IMAGE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(14), PROP_IMAGE_ASSET_ID, 1)
+            .set_unsigned(ObjectRef::Id(14), PROP_IMAGE_FIT, 2)
+            .create(15, TYPE_LAYOUT_PARTICIPANT, Some(ObjectRef::Id(14)), None)
+            .create(16, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(14)), None)
+            .set_unsigned(ObjectRef::Id(16), css_keys::WIDTH_KIND, 2)
+            .set_number(ObjectRef::Id(16), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(16), css_keys::HEIGHT_KIND, 2)
+            .set_number(ObjectRef::Id(16), css_keys::HEIGHT_KIND + 1, 100.0);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        let mut factory = CountingOreFactory::new();
+        let mut renderer = factory.inner.make_renderer();
+
+        // Frame 0 (cold miss): outer isolation capture + inner filter capture + ORE passes + interleaved flush.
+        let s0 = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(s0.draw.filters_applied, 1);
+        assert_eq!(s0.draw.static_filter_cache_hits, 0);
+        assert_eq!(factory.captures_begun.get(), 2, "outer isolation + inner filter capture");
+        assert!(factory.ore_passes.get() >= 3, "blur+shadow+cm must run ORE passes on cold miss");
+        assert_eq!(factory.interleaved_flushes.get(), 1, "cold miss inside capture flushes ORE once");
+        assert_eq!(scene.filters.cached_static_image_count(), 1);
+        let bytes_cold = scene.filters.cached_static_image_bytes();
+
+        // Frame 1 (steady): CACHE HIT -> 0 inner captures, 0 ORE passes, 0 interleaved flushes!
+        factory.reset_counters();
+        let s1 = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(s1.draw.filters_applied, 1);
+        assert_eq!(s1.draw.static_filter_cache_hits, 1);
+        assert_eq!(factory.captures_begun.get(), 1, "only outer isolation capture; 0 inner captures");
+        assert_eq!(factory.ore_passes.get(), 0, "0 ORE filter passes on cache hit");
+        assert_eq!(factory.interleaved_flushes.get(), 0, "0 interleaved ORE splits on cache hit");
+
+        // Frame 2 (pure translation + scratch reclamation on 2nd consecutive hit!):
+        let mut b_move = NxcbBuilder::new();
+        b_move
+            .set_number(ObjectRef::Id(11), INSET_LEFT_KIND + 1, 56.0)
+            .set_number(ObjectRef::Id(11), css_keys::INSET_TOP_KIND + 1, 44.0);
+        scene.apply_command_buffer(&b_move.finish()).expect("move");
+        scene.advance(0.0);
+        factory.reset_counters();
+        let s2 = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(s2.draw.static_filter_cache_hits, 1, "pure translation must hit static cache");
+        assert_eq!(factory.ore_passes.get(), 0);
+        assert_eq!(factory.captures_begun.get(), 1);
+        assert!(
+            scene.filters.cached_static_image_bytes() < bytes_cold,
+            "2nd consecutive cache hit must reclaim intermediate blur/shadow scratch textures"
+        );
+
+        // Frame 3 (rotation + opacity fade): still CACHE HIT!
+        let mut b_rot = NxcbBuilder::new();
+        b_rot
+            .set_number(ObjectRef::Id(10), PROP_ROTATION, 0.22)
+            .set_number(ObjectRef::Id(10), PROP_OPACITY, 0.55);
+        scene.apply_command_buffer(&b_rot.finish()).expect("rot");
+        scene.advance(0.0);
+        factory.reset_counters();
+        let s3 = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(s3.draw.static_filter_cache_hits, 1, "rotation + owner opacity must hit cache");
+        assert_eq!(factory.ore_passes.get(), 0);
+        assert_eq!(factory.captures_begun.get(), 1);
+
+        // --- 2. Exact invalidation matrix ---
+        // (a) Filter param change (`saturate(0.9) -> saturate(0.2)`)
+        let mut b_sat = NxcbBuilder::new();
+        b_sat.set_number(ObjectRef::Id(13), PROP_FILTER_SATURATE, 0.2);
+        scene.apply_command_buffer(&b_sat.finish()).expect("sat");
+        scene.advance(0.0);
+        factory.reset_counters();
+        let s_sat = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(s_sat.draw.static_filter_cache_hits, 0, "filter param change must invalidate");
+        assert!(factory.ore_passes.get() > 0);
+        factory.reset_counters();
+        assert_eq!(scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits, 1);
+
+        // (b) Image asset swap (`asset_id: 1 -> 2`)
+        let mut b_swap = NxcbBuilder::new();
+        b_swap.set_unsigned(ObjectRef::Id(14), PROP_IMAGE_ASSET_ID, 2);
+        scene.apply_command_buffer(&b_swap.finish()).expect("swap");
+        scene.advance(0.0);
+        factory.reset_counters();
+        assert_eq!(
+            scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits,
+            0,
+            "image asset swap must invalidate"
+        );
+        assert!(factory.ore_passes.get() > 0);
+        factory.reset_counters();
+        assert_eq!(scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits, 1);
+
+        // (c) Asset reload under SAME `asset_id` (2) -> immediately clears cache & re-renders
+        scene.register_image(2, StubImg::new(320, 436));
+        assert_eq!(scene.filters.cached_static_image_count(), 0);
+        factory.reset_counters();
+        assert_eq!(
+            scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits,
+            0,
+            "same-ID asset reload must invalidate"
+        );
+        assert!(factory.ore_passes.get() > 0);
+
+        // (d) Layout size change
+        let mut b_size = NxcbBuilder::new();
+        b_size.set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 180.0);
+        scene.apply_command_buffer(&b_size.finish()).expect("size");
+        scene.advance(0.0);
+        factory.reset_counters();
+        assert_eq!(
+            scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits,
+            0,
+            "size change must invalidate"
+        );
+        assert!(factory.ore_passes.get() > 0);
+
+        // (e) DPR change
+        scene.set_pixel_ratio(3.0);
+        factory.reset_counters();
+        assert_eq!(
+            scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits,
+            0,
+            "DPR change must invalidate"
+        );
+        assert!(factory.ore_passes.get() > 0);
+        factory.reset_counters();
+        assert_eq!(scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits, 1);
+
+        // (f) Border-radius change
+        let mut b_rad = NxcbBuilder::new();
+        b_rad.set_number(ObjectRef::Id(12), PROP_CORNER_RADIUS_TL, 24.0);
+        scene.apply_command_buffer(&b_rad.finish()).expect("radius");
+        scene.advance(0.0);
+        factory.reset_counters();
+        assert_eq!(
+            scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits,
+            0,
+            "border-radius change must invalidate"
+        );
+        assert!(factory.ore_passes.get() > 0);
+
+        // (g) Image visibility hidden -> invalidates; restoring visible re-renders & re-caches
+        let mut b_hide = NxcbBuilder::new();
+        b_hide.set_unsigned(ObjectRef::Id(16), css_keys::VISIBILITY, 1);
+        scene.apply_command_buffer(&b_hide.finish()).expect("hide");
+        scene.advance(0.0);
+        factory.reset_counters();
+        assert_eq!(scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits, 0);
+        assert_eq!(scene.filters.cached_static_image_count(), 0);
+        let mut b_show = NxcbBuilder::new();
+        b_show.set_unsigned(ObjectRef::Id(16), css_keys::VISIBILITY, 0);
+        scene.apply_command_buffer(&b_show.finish()).expect("show");
+        scene.advance(0.0);
+        let _ = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(scene.filters.cached_static_image_count(), 1);
+
+        // (h) Placeholder unload -> immediately drops cached output & never caches placeholder
+        scene.register_image_placeholder(2, "photo_b");
+        assert_eq!(scene.filters.cached_static_image_count(), 0);
+        assert_eq!(scene.filters.cached_static_image_bytes(), 0);
+        let _ = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(scene.filters.cached_static_image_count(), 0);
+        scene.register_named_image(2, "photo_b", StubImg::new(320, 436));
+        let _ = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(scene.filters.cached_static_image_count(), 1);
+
+        // (i) Mounting a painted child under the filtered image box -> ineligible & invalidated
+        let mut b_child = NxcbBuilder::new();
+        b_child
+            .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(21), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 20.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 20.0)
+            .create(22, TYPE_FILL, Some(ObjectRef::Id(20)), None)
+            .create(23, TYPE_SOLID_COLOR, Some(ObjectRef::Id(22)), None)
+            .set_color(ObjectRef::Id(23), PROP_SOLID_COLOR_VALUE, 0xFF00_FF00);
+        scene.apply_command_buffer(&b_child.finish()).expect("mount child");
+        scene.advance(0.0);
+        factory.reset_counters();
+        assert_eq!(scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits, 0);
+        assert_eq!(scene.filters.cached_static_image_count(), 0);
+        // Drop child -> becomes pure leaf image again & caches!
+        let mut b_drop_child = NxcbBuilder::new();
+        b_drop_child.drop_element(ObjectRef::Id(20));
+        scene.apply_command_buffer(&b_drop_child.finish()).expect("drop child");
+        scene.advance(0.0);
+        let _ = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(scene.filters.cached_static_image_count(), 1);
+
+        // (j) Adding `backdrop-filter` disqualifies static leaf image caching
+        let mut b_bf = NxcbBuilder::new();
+        b_bf.set_number(ObjectRef::Id(13), PROP_BACKDROP_BLUR, 8.0);
+        scene.apply_command_buffer(&b_bf.finish()).expect("bf");
+        scene.advance(0.0);
+        assert_eq!(scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits, 0);
+        assert_eq!(scene.filters.cached_static_image_count(), 0);
+        let mut b_nobf = NxcbBuilder::new();
+        b_nobf.set_number(ObjectRef::Id(13), PROP_BACKDROP_BLUR, 0.0);
+        scene.apply_command_buffer(&b_nobf.finish()).expect("nobf");
+        scene.advance(0.0);
+        let _ = scene.draw(&mut renderer, &mut factory);
+        assert_eq!(scene.filters.cached_static_image_count(), 1);
+
+        // (k) `picture_choices` 1-level wrapper `choice_box` (`Box -> choice_box(clip) -> Image`)
+        //     must hit cache when steady and invalidate immediately when switching choices!
+        let mut pc_scene = Scene::with_size(400.0, 400.0);
+        pc_scene.set_pixel_ratio(1.0);
+        pc_scene.register_named_image(1, "a", StubImg::new(100, 100));
+        pc_scene.register_named_image(2, "b", StubImg::new(100, 100));
+        let mut b_pc = NxcbBuilder::new();
+        b_pc.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_X, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 2)
+            .create(3, TYPE_BOX_FILTER, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(3), PROP_FILTER_SATURATE, 0.9)
+            // Choice 0 (active)
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(11), css_keys::OVERFLOW_X, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::OVERFLOW_Y, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 2)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 2)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(12, TYPE_IMAGE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(12), PROP_IMAGE_ASSET_ID, 1)
+            .create(13, TYPE_LAYOUT_PARTICIPANT, Some(ObjectRef::Id(12)), None)
+            .create(14, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(12)), None)
+            .set_unsigned(ObjectRef::Id(14), css_keys::WIDTH_KIND, 2)
+            .set_number(ObjectRef::Id(14), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(14), css_keys::HEIGHT_KIND, 2)
+            .set_number(ObjectRef::Id(14), css_keys::HEIGHT_KIND + 1, 100.0)
+            // Choice 1 (collapsed `display: none` = 3)
+            .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(21), css_keys::DISPLAY, 3)
+            .set_unsigned(ObjectRef::Id(21), css_keys::OVERFLOW_X, 2)
+            .set_unsigned(ObjectRef::Id(21), css_keys::OVERFLOW_Y, 2)
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 2)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 2)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(22, TYPE_IMAGE, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(22), PROP_IMAGE_ASSET_ID, 2)
+            .create(23, TYPE_LAYOUT_PARTICIPANT, Some(ObjectRef::Id(22)), None)
+            .create(24, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(22)), None)
+            .set_unsigned(ObjectRef::Id(24), css_keys::WIDTH_KIND, 2)
+            .set_number(ObjectRef::Id(24), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(24), css_keys::HEIGHT_KIND, 2)
+            .set_number(ObjectRef::Id(24), css_keys::HEIGHT_KIND + 1, 100.0);
+        pc_scene.apply_command_buffer(&b_pc.finish()).expect("pc");
+        pc_scene.advance(0.0);
+        factory.reset_counters();
+        assert_eq!(pc_scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits, 0);
+        factory.reset_counters();
+        assert_eq!(pc_scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits, 1);
+        assert_eq!(factory.ore_passes.get(), 0);
+        assert_eq!(factory.captures_begun.get(), 0);
+        // Switch active choice 0 -> 1
+        let mut b_sw = NxcbBuilder::new();
+        b_sw.set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 3)
+            .set_unsigned(ObjectRef::Id(21), css_keys::DISPLAY, 1);
+        pc_scene.apply_command_buffer(&b_sw.finish()).expect("switch");
+        pc_scene.advance(0.0);
+        factory.reset_counters();
+        assert_eq!(
+            pc_scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits,
+            0,
+            "switching picture_choices branch must invalidate"
+        );
+        assert!(factory.ore_passes.get() > 0);
+        factory.reset_counters();
+        assert_eq!(pc_scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits, 1);
+
+        // (l) Filtered `<video>` must NEVER be cached
+        let mut vid_scene = Scene::with_size(200.0, 200.0);
+        let mut b_vid = NxcbBuilder::new();
+        b_vid
+            .create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(3, TYPE_BOX_FILTER, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(3), PROP_FILTER_SATURATE, 0.5)
+            .create(4, TYPE_VIDEO, Some(ObjectRef::Id(1)), None);
+        vid_scene.apply_command_buffer(&b_vid.finish()).expect("vid");
+        vid_scene.advance(0.0);
+        let _ = vid_scene.draw(&mut renderer, &mut factory);
+        let _ = vid_scene.draw(&mut renderer, &mut factory);
+        assert_eq!(vid_scene.filters.cached_static_image_count(), 0);
+
+        // --- 3. Bounded memory LRU eviction, idle TTL eviction, and zero leaks ---
+        // Create 12 distinct 100x100 filtered leaf images (40,000 bytes each) under a
+        // strict 120,000-byte cache cap -> at most 3 entries retained at any moment!
+        let mut budget_scene = Scene::with_size(400.0, 400.0);
+        budget_scene.set_pixel_ratio(1.0);
+        budget_scene.filters.set_max_cache_bytes(120_000);
+        let mut b_many = NxcbBuilder::new();
+        for idx in 0..12u32 {
+            let aid = idx + 1;
+            budget_scene.register_named_image(aid, format!("img_{idx}"), StubImg::new(100, 100));
+            let base = u64::from(idx + 1) * 10;
+            b_many
+                .create(base, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(base + 1, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(base)), None)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), css_keys::WIDTH_KIND + 1, 100.0)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), css_keys::HEIGHT_KIND + 1, 100.0)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::OVERFLOW_X, 2)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::OVERFLOW_Y, 2)
+                .create(base + 2, TYPE_BOX_FILTER, Some(ObjectRef::Id(base)), None)
+                .set_number(ObjectRef::Id(base + 2), PROP_FILTER_SATURATE, 0.8)
+                .create(base + 3, TYPE_IMAGE, Some(ObjectRef::Id(base)), None)
+                .set_unsigned(ObjectRef::Id(base + 3), PROP_IMAGE_ASSET_ID, aid)
+                .create(base + 4, TYPE_LAYOUT_PARTICIPANT, Some(ObjectRef::Id(base + 3)), None)
+                .create(base + 5, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(base + 3)), None)
+                .set_unsigned(ObjectRef::Id(base + 5), css_keys::WIDTH_KIND, 2)
+                .set_number(ObjectRef::Id(base + 5), css_keys::WIDTH_KIND + 1, 100.0)
+                .set_unsigned(ObjectRef::Id(base + 5), css_keys::HEIGHT_KIND, 2)
+                .set_number(ObjectRef::Id(base + 5), css_keys::HEIGHT_KIND + 1, 100.0);
+        }
+        budget_scene.apply_command_buffer(&b_many.finish()).expect("many");
+        budget_scene.advance(0.0);
+        let _ = budget_scene.draw(&mut renderer, &mut factory);
+        assert!(
+            budget_scene.filters.cached_static_image_count() <= 3,
+            "expected <= 3 cached entries under 120KB cap, got {}",
+            budget_scene.filters.cached_static_image_count()
+        );
+        assert!(
+            budget_scene.filters.cached_static_image_bytes() <= 120_000,
+            "cached bytes {} exceeded 120KB cap",
+            budget_scene.filters.cached_static_image_bytes()
+        );
+        // Dropping every filtered image node releases all retained GPU bytes cleanly.
+        let mut b_drop_all = NxcbBuilder::new();
+        for idx in 0..12u32 {
+            b_drop_all.drop_element(ObjectRef::Id(u64::from(idx + 1) * 10));
+        }
+        budget_scene.apply_command_buffer(&b_drop_all.finish()).expect("drop all");
+        assert_eq!(budget_scene.filters.cached_static_image_count(), 0);
+        assert_eq!(budget_scene.filters.cached_static_image_bytes(), 0);
+        assert_eq!(budget_scene.filters.total_retained_gpu_bytes(), 0);
+
+        // Idle TTL eviction after `STATIC_IMAGE_FILTER_IDLE_EVICT_FRAMES` unused frames.
+        for _ in 0..STATIC_IMAGE_FILTER_IDLE_EVICT_FRAMES {
+            scene.filters.begin_frame();
+        }
+        assert_eq!(scene.filters.cached_static_image_count(), 0);
+        assert_eq!(scene.filters.cached_static_image_bytes(), 0);
+
+        // --- 4. Mutable RenderImage (e.g. RenderCanvas::render_image()) must NEVER cache ---
+        let mut mut_scene = Scene::with_size(200.0, 200.0);
+        mut_scene.set_pixel_ratio(1.0);
+        let mutable_img = StubImg::new_mutable(100, 100);
+        mut_scene.register_named_image(1, "canvas_tex", Rc::clone(&mutable_img));
+        let mut b_mut = NxcbBuilder::new();
+        b_mut
+            .create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_X, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 2)
+            .create(3, TYPE_BOX_FILTER, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(3), PROP_FILTER_SATURATE, 0.7)
+            .create(4, TYPE_IMAGE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(4), PROP_IMAGE_ASSET_ID, 1)
+            .create(5, TYPE_LAYOUT_PARTICIPANT, Some(ObjectRef::Id(4)), None)
+            .create(6, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(4)), None)
+            .set_unsigned(ObjectRef::Id(6), css_keys::WIDTH_KIND, 2)
+            .set_number(ObjectRef::Id(6), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(6), css_keys::HEIGHT_KIND, 2)
+            .set_number(ObjectRef::Id(6), css_keys::HEIGHT_KIND + 1, 100.0);
+        mut_scene.apply_command_buffer(&b_mut.finish()).expect("mut");
+        mut_scene.advance(0.0);
+        factory.reset_counters();
+        assert_eq!(mut_scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits, 0);
+        assert_eq!(mut_scene.filters.cached_static_image_count(), 0);
+        factory.reset_counters();
+        assert_eq!(mut_scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits, 0);
+        assert!(factory.ore_passes.get() > 0, "mutable image must re-run ORE filter every frame");
+        assert_eq!(mut_scene.filters.cached_static_image_count(), 0);
+
+        // --- 5. Unclipped 100x100 filtered image at (100, 100) rotated 0.01 rad at @1x ---
+        // Must compute exact owner-local bounds (100x100, NOT 100.00001 -> 101px) and hit cache!
+        let mut unclipped = Scene::with_size(400.0, 400.0);
+        unclipped.set_pixel_ratio(1.0);
+        let static_100 = StubImg::new(100, 100);
+        unclipped.register_named_image(1, "unclipped_a", Rc::clone(&static_100));
+        let mut b_uc = NxcbBuilder::new();
+        b_uc.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), INSET_LEFT_KIND, 1)
+            .set_number(ObjectRef::Id(2), INSET_LEFT_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::INSET_TOP_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::INSET_TOP_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .create(3, TYPE_BOX_FILTER, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(3), PROP_FILTER_SATURATE, 0.8)
+            .create(4, TYPE_IMAGE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(4), PROP_IMAGE_ASSET_ID, 1)
+            .create(5, TYPE_LAYOUT_PARTICIPANT, Some(ObjectRef::Id(4)), None)
+            .create(6, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(4)), None)
+            .set_unsigned(ObjectRef::Id(6), css_keys::WIDTH_KIND, 2)
+            .set_number(ObjectRef::Id(6), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(6), css_keys::HEIGHT_KIND, 2)
+            .set_number(ObjectRef::Id(6), css_keys::HEIGHT_KIND + 1, 100.0);
+        unclipped.apply_command_buffer(&b_uc.finish()).expect("uc");
+        unclipped.advance(0.0);
+        factory.reset_counters();
+        assert_eq!(unclipped.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits, 0);
+        assert_eq!(unclipped.filters.cached_static_image_bytes(), 100 * 100 * 4);
+        // Rotate by 0.01 rad: local bounds remain exact (100x100) and hit cache!
+        let mut b_uc_rot = NxcbBuilder::new();
+        b_uc_rot.set_number(ObjectRef::Id(1), PROP_ROTATION, 0.01);
+        unclipped.apply_command_buffer(&b_uc_rot.finish()).expect("uc rot");
+        unclipped.advance(0.0);
+        factory.reset_counters();
+        assert_eq!(
+            unclipped.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits,
+            1,
+            "unclipped rotated filtered leaf image must reuse cached 100x100 output"
+        );
+        assert_eq!(factory.ore_passes.get(), 0);
+        assert_eq!(factory.captures_begun.get(), 0);
+
+        // --- 6. Unchanged re-registration preserves cache (bulk asset sync parity) ---
+        unclipped.register_named_image(1, "unclipped_a", Rc::clone(&static_100));
+        assert_eq!(
+            unclipped.filters.cached_static_image_count(),
+            1,
+            "re-registering the exact same immutable Rc must not invalidate cached filter"
+        );
+        factory.reset_counters();
+        assert_eq!(unclipped.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits, 1);
+        assert_eq!(factory.ore_passes.get(), 0);
+
+        // --- 7. Identity filter frees surface immediately & stale surfaces stay evictable ---
+        let mut b_stale = NxcbBuilder::new();
+        b_stale.set_number(ObjectRef::Id(3), PROP_FILTER_SATURATE, 0.5);
+        unclipped.apply_command_buffer(&b_stale.finish()).expect("stale");
+        assert_eq!(unclipped.filters.cached_static_image_count(), 0);
+        // Still retains reusable surface until either redrawn, budget-evicted, or idle-evicted.
+        assert!(unclipped.filters.total_retained_gpu_bytes() > 0);
+        unclipped.filters.set_max_cache_bytes(0);
+        assert_eq!(
+            unclipped.filters.total_retained_gpu_bytes(),
+            0,
+            "invalidated stale filter surface must remain evictable under budget pressure"
+        );
+        unclipped
+            .filters
+            .set_max_cache_bytes(crate::filter::MAX_STATIC_IMAGE_FILTER_CACHE_BYTES);
+        let _ = unclipped.draw(&mut renderer, &mut factory);
+        assert!(unclipped.filters.total_retained_gpu_bytes() > 0);
+        // Changing filter to identity immediately releases the GPU surface!
+        let mut b_ident = NxcbBuilder::new();
+        b_ident.set_number(ObjectRef::Id(3), PROP_FILTER_SATURATE, 1.0);
+        unclipped.apply_command_buffer(&b_ident.finish()).expect("identity");
+        assert_eq!(
+            unclipped.filters.total_retained_gpu_bytes(),
+            0,
+            "switching element filter to identity must release retained GPU surfaces immediately"
+        );
+
+        // --- 8. Abandoned cold deferred frame recreates BOTH pipelines and surface on retry ---
+        let mut cold_scene = Scene::with_size(200.0, 200.0);
+        cold_scene.set_pixel_ratio(1.0);
+        cold_scene.register_named_image(1, "cold_img", StubImg::new(100, 100));
+        let mut b_cold = NxcbBuilder::new();
+        b_cold
+            .create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_X, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 2)
+            .create(3, TYPE_BOX_FILTER, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(3), PROP_FILTER_SATURATE, 0.6)
+            .create(4, TYPE_IMAGE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(4), PROP_IMAGE_ASSET_ID, 1)
+            .create(5, TYPE_LAYOUT_PARTICIPANT, Some(ObjectRef::Id(4)), None)
+            .create(6, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(4)), None)
+            .set_unsigned(ObjectRef::Id(6), css_keys::WIDTH_KIND, 2)
+            .set_number(ObjectRef::Id(6), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(6), css_keys::HEIGHT_KIND, 2)
+            .set_number(ObjectRef::Id(6), css_keys::HEIGHT_KIND + 1, 100.0);
+        cold_scene.apply_command_buffer(&b_cold.finish()).expect("cold");
+        cold_scene.advance(0.0);
+
+        // Cold Frame 0 compiles ORE pipelines into an abandoned deferred frame (`tok0 == false`).
+        let tok0 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *factory.commit_token.borrow_mut() = Some(Arc::clone(&tok0));
+        factory.reset_counters();
+        assert_eq!(cold_scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits, 0);
+        assert!(factory.pipelines_made.get() > 0, "cold frame 0 must compile ORE filter pipelines");
+
+        // Retry Frame 1 sees `tok0 == false` from previous frame -> MUST clear `gpu_cache` and
+        // re-emit pipeline creation commands so Frame 1 is self-contained!
+        let tok1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *factory.commit_token.borrow_mut() = Some(Arc::clone(&tok1));
+        factory.reset_counters();
+        assert_eq!(
+            cold_scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits,
+            0,
+            "abandoned cold frame must not produce a cache hit on retry"
+        );
+        assert!(
+            factory.pipelines_made.get() > 0,
+            "retry after abandoned cold deferred frame must recreate FilterGpuCache pipelines"
+        );
+        assert!(factory.ore_passes.get() > 0);
+
+        // Once Frame 1 replays cleanly (`tok1 == true`), Frame 2 hits cache with 0 pipeline rebuilds!
+        tok1.store(true, std::sync::atomic::Ordering::Release);
+        let tok2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *factory.commit_token.borrow_mut() = Some(Arc::clone(&tok2));
+        factory.reset_counters();
+        assert_eq!(cold_scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits, 1);
+        assert_eq!(factory.pipelines_made.get(), 0);
+        assert_eq!(factory.ore_passes.get(), 0);
+        *factory.commit_token.borrow_mut() = None;
+
+        // --- 9. Protected scratch is released BEFORE evicting other live cached outputs ---
+        // 3 blurred 100x100 images (blur=4 -> halo=12 -> 124x124 output = 61,504 bytes each;
+        // 3 outputs = 184,512 bytes, while 3 outputs + 1 blur scratch exceeds 220,000 bytes).
+        // Releasing protected scratch before evicting live outputs lets all 3 stay cached!
+        let mut scratch_budget = Scene::with_size(400.0, 400.0);
+        scratch_budget.set_pixel_ratio(1.0);
+        let output_each = 124u64 * 124 * 4; // 61,504 bytes
+        scratch_budget.filters.set_max_cache_bytes(output_each * 3 + 16_000);
+        let mut b_sb = NxcbBuilder::new();
+        for idx in 0..3u32 {
+            let aid = idx + 1;
+            scratch_budget.register_named_image(aid, format!("sb_{idx}"), StubImg::new(100, 100));
+            let base = u64::from(idx + 1) * 10;
+            b_sb.create(base, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(base + 1, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(base)), None)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), css_keys::WIDTH_KIND + 1, 100.0)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), css_keys::HEIGHT_KIND + 1, 100.0)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::OVERFLOW_X, 2)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::OVERFLOW_Y, 2)
+                .create(base + 2, TYPE_BOX_FILTER, Some(ObjectRef::Id(base)), None)
+                .set_number(ObjectRef::Id(base + 2), PROP_FILTER_BLUR, 4.0)
+                .create(base + 3, TYPE_IMAGE, Some(ObjectRef::Id(base)), None)
+                .set_unsigned(ObjectRef::Id(base + 3), PROP_IMAGE_ASSET_ID, aid)
+                .create(base + 4, TYPE_LAYOUT_PARTICIPANT, Some(ObjectRef::Id(base + 3)), None)
+                .create(base + 5, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(base + 3)), None)
+                .set_unsigned(ObjectRef::Id(base + 5), css_keys::WIDTH_KIND, 2)
+                .set_number(ObjectRef::Id(base + 5), css_keys::WIDTH_KIND + 1, 100.0)
+                .set_unsigned(ObjectRef::Id(base + 5), css_keys::HEIGHT_KIND, 2)
+                .set_number(ObjectRef::Id(base + 5), css_keys::HEIGHT_KIND + 1, 100.0);
+        }
+        scratch_budget.apply_command_buffer(&b_sb.finish()).expect("sb");
+        scratch_budget.advance(0.0);
+        let _ = scratch_budget.draw(&mut renderer, &mut factory);
+        assert_eq!(
+            scratch_budget.filters.cached_static_image_count(),
+            3,
+            "releasing protected scratch before evicting outputs must keep all 3 blurred images cached"
+        );
+        assert!(
+            scratch_budget.filters.total_retained_gpu_bytes() <= output_each * 3 + 16_000,
+            "retained bytes must stay within cap"
+        );
+        factory.reset_counters();
+        let sb_f1 = scratch_budget.draw(&mut renderer, &mut factory);
+        assert_eq!(sb_f1.draw.static_filter_cache_hits, 3);
+        assert_eq!(factory.ore_passes.get(), 0);
+
+        // --- 10. Working-set protection prevents 4/5 alternating filter flicker under 64 MiB cap ---
+        // 5 unchanged 2048x2048 color-filtered images (16 MiB each = 80 MiB > 64 MiB budget):
+        // after warming, Frames 1..=5 MUST steadily apply all 5 filters with 4 steady hits/frame
+        // (zero cascading current-frame eviction!).
+        let mut five_scene = Scene::with_size(2048.0, 2048.0);
+        five_scene.set_pixel_ratio(1.0);
+        let mut b_five = NxcbBuilder::new();
+        for idx in 0..5u32 {
+            let aid = idx + 1;
+            five_scene.register_named_image(aid, format!("big_{idx}"), StubImg::new(2048, 2048));
+            let base = u64::from(idx + 1) * 10;
+            b_five
+                .create(base, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(base + 1, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(base)), None)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), css_keys::WIDTH_KIND + 1, 2048.0)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), css_keys::HEIGHT_KIND + 1, 2048.0)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::OVERFLOW_X, 2)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::OVERFLOW_Y, 2)
+                .create(base + 2, TYPE_BOX_FILTER, Some(ObjectRef::Id(base)), None)
+                .set_number(ObjectRef::Id(base + 2), PROP_FILTER_SATURATE, 0.8)
+                .create(base + 3, TYPE_IMAGE, Some(ObjectRef::Id(base)), None)
+                .set_unsigned(ObjectRef::Id(base + 3), PROP_IMAGE_ASSET_ID, aid)
+                .create(base + 4, TYPE_LAYOUT_PARTICIPANT, Some(ObjectRef::Id(base + 3)), None)
+                .create(base + 5, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(base + 3)), None)
+                .set_unsigned(ObjectRef::Id(base + 5), css_keys::WIDTH_KIND, 2)
+                .set_number(ObjectRef::Id(base + 5), css_keys::WIDTH_KIND + 1, 100.0)
+                .set_unsigned(ObjectRef::Id(base + 5), css_keys::HEIGHT_KIND, 2)
+                .set_number(ObjectRef::Id(base + 5), css_keys::HEIGHT_KIND + 1, 100.0);
+        }
+        five_scene.apply_command_buffer(&b_five.finish()).expect("five");
+        five_scene.advance(0.0);
+        let _ = five_scene.draw(&mut renderer, &mut factory);
+        for frame_i in 1..=5 {
+            let st = five_scene.draw(&mut renderer, &mut factory);
+            assert_eq!(
+                st.draw.filters_applied, 5,
+                "frame {frame_i} must apply all 5 filters without alternating 4/5 flicker"
+            );
+            assert_eq!(
+                st.draw.static_filter_cache_hits, 4,
+                "frame {frame_i} must sustain 4 steady cache hits without cascading eviction"
+            );
+            assert_eq!(five_scene.filters.cached_static_image_count(), 4);
+            assert!(
+                five_scene.filters.total_retained_gpu_bytes()
+                    <= crate::filter::MAX_STATIC_IMAGE_FILTER_CACHE_BYTES
+            );
+        }
+
+        // --- 11. Uncommitted surface cleared on property invalidation & pipeline replacement tracked ---
+        // Warm pipelines on factory A (`tok_a == true`), then render a brand-new uncommitted filter
+        // (`tok_uncommitted == false`) and mutate its `saturate` before retry -> uncommitted
+        // surface must be cleared immediately on invalidation rather than retained as stale!
+        let tok_warm = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        *factory.commit_token.borrow_mut() = Some(Arc::clone(&tok_warm));
+        let mut warm_scene = Scene::with_size(200.0, 200.0);
+        warm_scene.set_pixel_ratio(1.0);
+        warm_scene.register_named_image(1, "w1", StubImg::new(80, 80));
+        let mut b_warm = NxcbBuilder::new();
+        b_warm
+            .create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_X, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 2)
+            .create(3, TYPE_BOX_FILTER, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(3), PROP_FILTER_SATURATE, 0.7)
+            .create(4, TYPE_IMAGE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(4), PROP_IMAGE_ASSET_ID, 1)
+            .create(5, TYPE_LAYOUT_PARTICIPANT, Some(ObjectRef::Id(4)), None)
+            .create(6, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(4)), None)
+            .set_unsigned(ObjectRef::Id(6), css_keys::WIDTH_KIND, 2)
+            .set_number(ObjectRef::Id(6), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(6), css_keys::HEIGHT_KIND, 2)
+            .set_number(ObjectRef::Id(6), css_keys::HEIGHT_KIND + 1, 100.0);
+        warm_scene.apply_command_buffer(&b_warm.finish()).expect("warm");
+        warm_scene.advance(0.0);
+        let _ = warm_scene.draw(&mut renderer, &mut factory);
+        assert!(warm_scene.filters.total_retained_gpu_bytes() > 0);
+        // Now trigger an uncommitted re-render (`tok_bad == false`) and mutate saturate before retry.
+        let tok_bad = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *factory.commit_token.borrow_mut() = Some(Arc::clone(&tok_bad));
+        let mut b_mut1 = NxcbBuilder::new();
+        b_mut1.set_number(ObjectRef::Id(3), PROP_FILTER_SATURATE, 0.5);
+        warm_scene.apply_command_buffer(&b_mut1.finish()).expect("mut1");
+        let _ = warm_scene.draw(&mut renderer, &mut factory);
+        assert!(warm_scene.filters.total_retained_gpu_bytes() > 0);
+        // Mutating saturate while `tok_bad` is still false must clear the uncommitted surface!
+        let mut b_mut2 = NxcbBuilder::new();
+        b_mut2.set_number(ObjectRef::Id(3), PROP_FILTER_SATURATE, 0.3);
+        warm_scene.apply_command_buffer(&b_mut2.finish()).expect("mut2");
+        assert_eq!(
+            warm_scene.filters.total_retained_gpu_bytes(),
+            0,
+            "invalidating an uncommitted deferred surface must clear its uncreated GPU resources immediately"
+        );
+        // Switching to a replacement ORE context on an abandoned frame must track the new
+        // pipeline generation's commit token and recreate pipelines on retry!
+        let mut factory_b = CountingOreFactory::new();
+        let tok_b0 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *factory_b.commit_token.borrow_mut() = Some(Arc::clone(&tok_b0));
+        factory_b.reset_counters();
+        let _ = warm_scene.draw(&mut renderer, &mut factory_b);
+        assert!(
+            factory_b.pipelines_made.get() > 0,
+            "switching ORE contexts must compile replacement pipelines"
+        );
+        // Retry on factory_b after `tok_b0` was abandoned -> MUST recreate pipelines again!
+        let tok_b1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *factory_b.commit_token.borrow_mut() = Some(Arc::clone(&tok_b1));
+        factory_b.reset_counters();
+        let _ = warm_scene.draw(&mut renderer, &mut factory_b);
+        assert!(
+            factory_b.pipelines_made.get() > 0,
+            "abandoning the first frame on a replacement ORE context must recreate pipelines on retry"
+        );
+        *factory.commit_token.borrow_mut() = None;
     }
 }

@@ -681,6 +681,62 @@ impl FilterSurfaceState {
         self.output.as_ref().map(|out| (out.width, out.height))
     }
 
+    /// Returns the retained filtered output canvas, if allocated.
+    pub fn output_canvas(&self) -> Option<&RenderCanvasHandle> {
+        self.output.as_ref().map(|out| &out.canvas)
+    }
+
+    /// Returns `true` when this surface's retained output belongs to `ore` and
+    /// its current canvas target format.
+    pub fn matches_ore_context(&self, ore: &OreContextHandle) -> bool {
+        let ore_ptr = Rc::as_ptr(ore) as *const () as usize;
+        let format = ore.borrow().canvasTargetFormat();
+        self.ore_key == Some((ore_ptr, format))
+    }
+
+    /// Returns `true` if any intermediate blur/drop-shadow scratch textures are
+    /// currently retained.
+    pub fn has_scratch(&self) -> bool {
+        !self.downsample_chain.is_empty()
+            || self.ping_a.is_some()
+            || self.ping_b.is_some()
+            || self.shadow_tmp.is_some()
+    }
+
+    /// Releases intermediate blur/drop-shadow scratch textures while keeping the
+    /// retained `output` canvas intact.
+    pub fn release_scratch(&mut self) {
+        self.downsample_chain.clear();
+        self.ping_a = None;
+        self.ping_b = None;
+        self.shadow_tmp = None;
+    }
+
+    /// Returns `true` when `state.output` carries oversized bucketed backing
+    /// headroom and `hit_streak` has reached `FILTER_TARGET`'s settle/fast shrink
+    /// threshold, allowing the caller to drop the oversized backing and re-render
+    /// once at exact active dimensions.
+    pub fn should_shrink_settled_output(&self, hit_streak: u16) -> bool {
+        let Some(out) = self.output.as_ref() else {
+            return false;
+        };
+        if out.width <= out.active_width && out.height <= out.active_height {
+            return false;
+        }
+        let backing_bytes = rgba_bytes(out.width, out.height);
+        let active_bytes = rgba_bytes(out.active_width, out.active_height);
+        let excess_bytes = backing_bytes.saturating_sub(active_bytes);
+        let policy = CapacityReusePolicy::FILTER_TARGET;
+        let fast_shrink = backing_bytes > active_bytes.saturating_mul(2)
+            && excess_bytes >= policy.fast_shrink_min_excess_bytes;
+        let threshold = if fast_shrink {
+            policy.fast_shrink_frames
+        } else {
+            policy.settle_shrink_frames
+        };
+        hit_streak >= threshold
+    }
+
     /// Approximate GPU target bytes currently retained by this filter surface.
     pub fn retained_bytes(&self) -> u64 {
         let mut total = 0u64;
@@ -723,6 +779,7 @@ struct CompiledFilterPipelines {
 #[derive(Default)]
 pub struct FilterGpuCache {
     pipelines: Option<CompiledFilterPipelines>,
+    pipeline_generation: u64,
 }
 
 impl FilterGpuCache {
@@ -732,6 +789,19 @@ impl FilterGpuCache {
 
     pub fn clear(&mut self) {
         self.pipelines = None;
+    }
+
+    #[inline]
+    pub fn has_pipelines(&self) -> bool {
+        self.pipelines.is_some()
+    }
+
+    /// Monotonic counter incremented every time [`Self::ensure_pipelines`]
+    /// compiles or replaces its ORE filter pipelines (including when switching
+    /// ORE contexts or target formats).
+    #[inline]
+    pub fn pipeline_generation(&self) -> u64 {
+        self.pipeline_generation
     }
 
     fn ensure_pipelines(
@@ -751,6 +821,7 @@ impl FilterGpuCache {
             return Ok(key);
         }
         self.pipelines = Some(compile_filter_pipelines(ore, key, profile, target_format)?);
+        self.pipeline_generation = self.pipeline_generation.wrapping_add(1);
         Ok(key)
     }
 
@@ -2593,5 +2664,15 @@ mod tests {
                 backing_h: 200,
             }
         );
+    }
+
+    #[test]
+    fn filter_surface_state_scratch_and_settle_shrink_helpers_behave_accurately() {
+        let mut state = FilterSurfaceState::default();
+        assert!(state.output_canvas().is_none());
+        assert!(!state.has_scratch());
+        assert!(!state.should_shrink_settled_output(100));
+        state.release_scratch();
+        assert!(!state.has_scratch());
     }
 }

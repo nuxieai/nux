@@ -797,16 +797,21 @@ pub(crate) fn replay_render_commands_with_optional_factory(
             }
             RenderCmd::ClipPath => {
                 let c: ClipPathPod = reader.read();
-                with_renderer(&mut renderer, &current_canvas, in_canvas, |r| {
-                    if let Some(path) = table.paths.get_version(c.path, c.version) {
+                let path = table.paths.get_version(c.path, c.version);
+                let present = with_renderer(&mut renderer, &current_canvas, in_canvas, |r| {
+                    if let Some(path) = &path {
                         r.clip_path(path.borrow().as_ref());
                     }
                 });
+                if present && path.is_none() {
+                    dropped(hooks, kind, c.path, c.version);
+                }
             }
             RenderCmd::ClipStroke => {
                 let c: ClipStrokePod = reader.read();
-                with_renderer(&mut renderer, &current_canvas, in_canvas, |r| {
-                    if let Some(path) = table.paths.get_version(c.path, c.version) {
+                let path = table.paths.get_version(c.path, c.version);
+                let present = with_renderer(&mut renderer, &current_canvas, in_canvas, |r| {
+                    if let Some(path) = &path {
                         r.clip_stroke(
                             path.borrow().as_ref(),
                             &StrokeParams {
@@ -818,6 +823,9 @@ pub(crate) fn replay_render_commands_with_optional_factory(
                         );
                     }
                 });
+                if present && path.is_none() {
+                    dropped(hooks, kind, c.path, c.version);
+                }
             }
             RenderCmd::DrawImage => {
                 let c: DrawImagePod = reader.read();
