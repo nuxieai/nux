@@ -508,6 +508,9 @@ pub struct HearingDecl {
     /// Optional fallback root action (`else <action>`) run when `within`
     /// expires while away.
     pub otherwise: Option<usize>,
+    /// Canonical sorted capability names required to run this hearing
+    /// (union of declared `needs` on `on` and its target action's requirements).
+    pub needs: Vec<String>,
 }
 
 /// How often an `on` line may start an Experience for one person.
@@ -574,6 +577,8 @@ pub struct TaskDecl {
     /// Whether the task explicitly declared `needs cloud` (requiring a server
     /// runtime and refused in standalone mode).
     pub needs_cloud: bool,
+    /// Canonical sorted capability names required to arm and run this task.
+    pub needs: Vec<String>,
 }
 
 impl TaskDecl {

@@ -869,3 +869,78 @@ component App
         vec!["standalone.server_only_task"]
     );
 }
+
+#[test]
+fn action_needs_tracks_refresh_resource_when_args_and_status_calls() {
+    use primer_compile::{CheckOptions, ExternalPackages, check_with_options};
+
+    let lib = "\
+resource audit: string  needs audit.read
+resource user_id: string  needs profile.read
+source flag(id: string): boolean  needs flags.<id>
+source lookup(who: string): string  needs lookup.read
+";
+    let mods = [("acme/flags", lib)];
+    let opts = || CheckOptions {
+        external: ExternalPackages {
+            prefixes: &["acme"],
+            modules: &mods,
+            ..ExternalPackages::default()
+        },
+        ..CheckOptions::default()
+    };
+
+    // 1. `refresh enabled` requires `flags.beta`
+    let refresh_missing = "\
+use flag from \"acme/flags\"
+
+event client started()
+
+component App
+  resource enabled = flag(id=\"beta\")
+
+  on started
+    ping
+
+  action ping  needs device
+    refresh enabled
+";
+    let err = check_with_options(&[("main.pr", refresh_missing)], opts(), "main")
+        .expect_err("refresh must infer source's parameterized capability");
+    assert_eq!(err.refusals.iter().map(|r| r.id).collect::<Vec<_>>(), vec!["action.needs"]);
+    assert!(err.refusals[0].message.contains("flags.beta"), "{}", err.refusals[0].message);
+
+    let refresh_ok = refresh_missing.replace("action ping  needs device", "action ping  needs flags.beta");
+    check_with_options(&[("main.pr", &refresh_ok)], opts(), "main")
+        .expect("refresh with matching needs compiles");
+
+    // 2. Reading `beta` or `current(beta)` must also pull in `beta`'s arguments
+    //    (`profile.read`) and `when` guard (`audit.read`).
+    let status_missing = "\
+use audit, user_id, lookup from \"acme/flags\"
+
+event client started()
+
+component App
+  state ready = false
+  resource beta = lookup(who=user_id) when audit != \"\"
+
+  on started
+    inspect
+
+  action inspect  needs lookup.read
+    ready = current(beta)
+";
+    let err = check_with_options(&[("main.pr", status_missing)], opts(), "main")
+        .expect_err("current(beta) must infer resource's args and when capabilities");
+    assert_eq!(err.refusals.iter().map(|r| r.id).collect::<Vec<_>>(), vec!["action.needs"]);
+    assert!(err.refusals[0].message.contains("audit.read"), "{}", err.refusals[0].message);
+    assert!(err.refusals[0].message.contains("profile.read"), "{}", err.refusals[0].message);
+
+    let status_ok = status_missing.replace(
+        "action inspect  needs lookup.read",
+        "action inspect  needs lookup.read, audit.read, profile.read",
+    );
+    check_with_options(&[("main.pr", &status_ok)], opts(), "main")
+        .expect("current(beta) with full transitive needs compiles");
+}

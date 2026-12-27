@@ -105,6 +105,12 @@ pub struct CompiledTest {
     /// For a `take`, its total length on the take's own clock, in
     /// milliseconds, worked out once by the compiler; `None` for a `test`.
     pub duration_ms: Option<i64>,
+    /// Canonical capability names required by each root `on` hearing, keyed by
+    /// host event name, used by test runners to enforce `provide` overrides.
+    pub hearing_needs: Vec<(String, Vec<String>)>,
+    /// Canonical capability names required by each root `task`, keyed by task
+    /// name, used by test runners to enforce `provide` overrides.
+    pub task_needs: Vec<(String, Vec<String>)>,
 }
 
 /// The kinds of compiled story: a test that plays a person, a `take` that
@@ -645,9 +651,25 @@ impl<'p> Emit<'p> {
         let types = self.types.rows;
         let times = self.hosts.next_times(self.meter);
         let connection = self.connection();
+        let hearing_needs: Vec<(String, Vec<String>)> = self
+            .m()
+            .each(&root.hearings)
+            .map(|h| {
+                self.meter.charge(h.host.len().saturating_add(h.needs.len()));
+                (h.host.clone(), h.needs.clone())
+            })
+            .collect();
+        let task_needs: Vec<(String, Vec<String>)> = self
+            .m()
+            .each(&root.tasks)
+            .map(|t| {
+                self.meter.charge(t.name.text.len().saturating_add(t.needs.len()));
+                (t.name.text.clone(), t.needs.clone())
+            })
+            .collect();
         let mut out = Vec::new();
         for test in self.m().each(&root.tests) {
-            if let Ok(test) = self.test(test, &times, connection) {
+            if let Ok(test) = self.test(test, &times, connection, &hearing_needs, &task_needs) {
                 out.push(test);
             }
         }
@@ -670,7 +692,14 @@ impl<'p> Emit<'p> {
         self.hosts.resource_row(declared)
     }
 
-    fn test(&mut self, test: &'p TestDecl, times: &[NextTime], connection: Option<ResourceId>) -> Result<CompiledTest, Stop> {
+    fn test(
+        &mut self,
+        test: &'p TestDecl,
+        times: &[NextTime],
+        connection: Option<ResourceId>,
+        hearing_needs: &[(String, Vec<String>)],
+        task_needs: &[(String, Vec<String>)],
+    ) -> Result<CompiledTest, Stop> {
         let mut now: i64 = 0;
         let mut given: BTreeMap<RowKey, Value> = BTreeMap::new();
         let mut answers = Vec::new();
@@ -713,6 +742,22 @@ impl<'p> Emit<'p> {
         let named: usize = self.m().each(&test.devices).map(String::len).sum();
         self.meter.charge(test.name.text.len().saturating_add(file.len()).saturating_add(times.len()).saturating_add(named));
         let times = times.to_vec();
+        let hearing_needs = self
+            .m()
+            .each(hearing_needs)
+            .map(|(host, caps)| {
+                self.meter.charge(host.len().saturating_add(caps.len()));
+                (host.clone(), caps.clone())
+            })
+            .collect();
+        let task_needs = self
+            .m()
+            .each(task_needs)
+            .map(|(task, caps)| {
+                self.meter.charge(task.len().saturating_add(caps.len()));
+                (task.clone(), caps.clone())
+            })
+            .collect();
         Ok(CompiledTest {
             name: test.name.text.clone(),
             file,
@@ -726,6 +771,8 @@ impl<'p> Emit<'p> {
             unnamed: test.unnamed,
             settings: test.settings,
             duration_ms: test.duration_ms,
+            hearing_needs,
+            task_needs,
         })
     }
 

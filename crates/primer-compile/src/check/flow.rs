@@ -423,6 +423,9 @@ impl<'a> Checker<'a> {
                             }
                             let declared_core = crate::capabilities::CoreNeeds::from_declared(&declared);
                             core_needs.merge(declared_core);
+                            for cap in self.meter.each(declared.static_domain_ids()) {
+                                domain_needs.insert(cap);
+                            }
                             if declared_core.needs_client() {
                                 client = true;
                             }
@@ -2908,6 +2911,26 @@ impl<'a> Checker<'a> {
                 );
                 self.refuse(file, needs.span, ids::EVENT_AWAY, message, ids::EVENT_AWAY.remedy());
             }
+            let mut need_core = declared_needs
+                .as_ref()
+                .map(crate::capabilities::CoreNeeds::from_declared)
+                .unwrap_or_default();
+            let mut need_domain = BTreeSet::new();
+            if let Some(declared) = &declared_needs {
+                for cap in self.meter.each(declared.static_domain_ids()) {
+                    need_domain.insert(cap);
+                }
+            }
+            if let Some(work) = self.components.get(component).and_then(|c| c.actions.get(action)) {
+                need_core.merge(work.core_needs);
+                if work.handing.presents() {
+                    need_core.ui = true;
+                }
+                for cap in self.meter.each(&work.domain_needs) {
+                    need_domain.insert(cap.clone());
+                }
+            }
+            let needs = need_core.canonical_names(&need_domain);
             let decl = out::HearingDecl {
                 span: hearing.span,
                 event: hearing.event.clone(),
@@ -2919,6 +2942,7 @@ impl<'a> Checker<'a> {
                 navigate,
                 within,
                 otherwise,
+                needs,
             };
             hearings.push((decl, event, written.span));
         }
@@ -3265,6 +3289,37 @@ impl<'a> Checker<'a> {
                 self.refuse(file, at, ids::ONCE_INSIDE, message, ids::ONCE_INSIDE.remedy());
             }
             let once = written.once.is_some() && starts.is_some();
+            let mut need_core = declared_needs
+                .as_ref()
+                .map(crate::capabilities::CoreNeeds::from_declared)
+                .unwrap_or_default();
+            if only_here {
+                need_core.ui = true;
+            }
+            if task_phone_flag {
+                need_core.device = true;
+            }
+            let mut need_domain = BTreeSet::new();
+            if let Some(declared) = &declared_needs {
+                for cap in self.meter.each(declared.static_domain_ids()) {
+                    need_domain.insert(cap);
+                }
+            }
+            let mut cond_exprs: Vec<&out::Expr> = vec![&when];
+            if let Some(key_expr) = &key {
+                cond_exprs.push(key_expr);
+            }
+            self.exprs_needs(component, cond_exprs, Vec::new(), &mut need_core, &mut need_domain);
+            if let Some(work) = self.components.get(component).and_then(|c| c.actions.get(action)) {
+                need_core.merge(work.core_needs);
+                if work.handing.presents() {
+                    need_core.ui = true;
+                }
+                for cap in self.meter.each(&work.domain_needs) {
+                    need_domain.insert(cap.clone());
+                }
+            }
+            let needs = need_core.canonical_names(&need_domain);
             tasks.push(TaskDecl {
                 span: task.span,
                 name: task.name.clone(),
@@ -3281,6 +3336,7 @@ impl<'a> Checker<'a> {
                 within,
                 otherwise,
                 needs_cloud: decl_needs_cloud,
+                needs,
             });
             phones.push(phone);
         }
@@ -4088,9 +4144,10 @@ impl<'a> Checker<'a> {
         false
     }
 
-    /// Collects core and domain capabilities required by any `resource` or
-    /// asked `source` read inside `steps` (following derives, facts, and
-    /// helper function bodies once each).
+    /// Collects core and domain capabilities required by any `resource`,
+    /// `refresh`, or asked `source` read (including status calls, arguments,
+    /// and `when` guards) inside `steps`, following derives, facts, and helper
+    /// function bodies once each.
     fn steps_expr_needs(
         &self,
         component: usize,
@@ -4098,11 +4155,8 @@ impl<'a> Checker<'a> {
         core: &mut crate::capabilities::CoreNeeds,
         domain: &mut BTreeSet<String>,
     ) {
-        let comp = self.components.get(component);
-        let mut seen_derives = vec![false; comp.map_or(0, |c| c.derive_values.len())]; // unmetered: bounded by component derives
-        let mut seen_facts = vec![false; self.facts.len()]; // unmetered: bounded by program facts
-        let mut seen_fns = vec![false; self.functions.len()]; // unmetered: bounded by program functions
         let mut expr_stack: Vec<&out::Expr> = Vec::new();
+        let mut read_queue: Vec<usize> = Vec::new();
         let mut step_stack: Vec<&Step> = self.meter.each(steps.iter()).collect();
         while let Some(step) = step_stack.pop() {
             if !self.meter.charge(1) {
@@ -4137,10 +4191,67 @@ impl<'a> Checker<'a> {
                         expr_stack.push(arg);
                     }
                 }
-                Step::Request { .. } | Step::Clear { .. } | Step::Refresh { .. } | Step::Fire { .. } => {}
+                Step::Refresh { read, .. } => read_queue.push(*read),
+                Step::Request { .. } | Step::Clear { .. } | Step::Fire { .. } => {}
             }
         }
-        while let Some(expr) = expr_stack.pop() {
+        self.exprs_needs(component, expr_stack, read_queue, core, domain);
+    }
+
+    /// Walks expressions and asked-resource indices to collect core and domain
+    /// capabilities from resources, asked sources (including their arguments
+    /// and `when` guards), derives, facts, and helper functions.
+    fn exprs_needs<'e>(
+        &'e self,
+        component: usize,
+        mut expr_stack: Vec<&'e out::Expr>,
+        mut read_queue: Vec<usize>,
+        core: &mut crate::capabilities::CoreNeeds,
+        domain: &mut BTreeSet<String>,
+    ) {
+        let comp = self.components.get(component);
+        let mut seen_reads = vec![false; comp.map_or(0, |c| c.reads.len())]; // unmetered: bounded by component reads
+        let mut seen_derives = vec![false; comp.map_or(0, |c| c.derive_values.len())]; // unmetered: bounded by component derives
+        let mut seen_facts = vec![false; self.facts.len()]; // unmetered: bounded by program facts
+        let mut seen_fns = vec![false; self.functions.len()]; // unmetered: bounded by program functions
+        loop {
+            while let Some(read_idx) = read_queue.pop() {
+                if !self.meter.charge(1) {
+                    return;
+                }
+                if let Some(flag) = seen_reads.get_mut(read_idx)
+                    && !*flag
+                {
+                    *flag = true;
+                    if let Some(read) = comp.and_then(|c| c.reads.get(read_idx)) {
+                        if let Some(ext) = self.externs.get(read.source.0) {
+                            if let Some(needs) = &ext.needs {
+                                core.merge(crate::capabilities::CoreNeeds::from_declared(needs));
+                                self.resolve_call_domain_needs(
+                                    needs,
+                                    &ext.signature.parameters,
+                                    &read.arguments,
+                                    domain,
+                                );
+                            } else {
+                                match ext.place {
+                                    Side::Client | Side::Web => core.device = true,
+                                    Side::Server => core.cloud = true,
+                                }
+                            }
+                        }
+                        for arg in self.meter.each(&read.arguments) {
+                            expr_stack.push(&arg.value);
+                        }
+                        if let Some(when) = &read.when {
+                            expr_stack.push(when);
+                        }
+                    }
+                }
+            }
+            let Some(expr) = expr_stack.pop() else {
+                break;
+            };
             if !self.meter.charge(1) {
                 return;
             }
@@ -4162,25 +4273,14 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                out::ExprKind::Read(out::Read::Asked(read_idx)) => {
-                    if let Some(read) = comp.and_then(|c| c.reads.get(*read_idx))
-                        && let Some(ext) = self.externs.get(read.source.0)
-                    {
-                        if let Some(needs) = &ext.needs {
-                            core.merge(crate::capabilities::CoreNeeds::from_declared(needs));
-                            self.resolve_call_domain_needs(
-                                needs,
-                                &ext.signature.parameters,
-                                &read.arguments,
-                                domain,
-                            );
-                        } else {
-                            match ext.place {
-                                Side::Client | Side::Web => core.device = true,
-                                Side::Server => core.cloud = true,
-                            }
-                        }
-                    }
+                out::ExprKind::Read(out::Read::Asked(read_idx))
+                | out::ExprKind::Call(
+                    out::Call::ReadPending(read_idx)
+                    | out::Call::ReadFailed(read_idx)
+                    | out::Call::ReadFailure(read_idx)
+                    | out::Call::Current(read_idx),
+                ) => {
+                    read_queue.push(*read_idx);
                 }
                 out::ExprKind::Read(out::Read::Derive(derive_idx)) => {
                     if let Some(flag) = seen_derives.get_mut(*derive_idx)

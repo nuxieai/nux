@@ -649,7 +649,7 @@ impl Walk<'_> {
             self.core(&at, ty);
             self.expr(&at, value);
         }
-        for ActionDecl { span: _, name: action, receives, steps, writes: _, home: _ } in actions {
+        for ActionDecl { span: _, name: action, receives, steps, writes: _, home: _, needs: _ } in actions {
             let at = format!("{name} action {}", action.text);
             self.fields(&at, receives);
             self.steps(&at, steps);
@@ -663,7 +663,7 @@ impl Walk<'_> {
                 self.fills(&at, route.component, &route.fills, None);
             }
         }
-        for TaskDecl { span: _, name: task, when, key, schedule: _, action, only_here: _, phone: _, starts: _, once: _, waits, open, within: _, otherwise: _, needs_cloud: _ } in tasks {
+        for TaskDecl { span: _, name: task, when, key, schedule: _, action, only_here: _, phone: _, starts: _, once: _, waits, open, within: _, otherwise: _, needs_cloud: _, needs: _ } in tasks {
             let at = format!("{name} task {}", task.text);
             self.expr(&at, when);
             if !matches!(when.ty, Ty::Boolean) {
