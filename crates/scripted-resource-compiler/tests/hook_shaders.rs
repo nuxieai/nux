@@ -1925,3 +1925,124 @@ fn fs_material(f: NuxFrag3d) -> NuxMaterialOut {
     assert!(validate_wgsl_shader_rstb(&unicode_ws_pub.rstb).is_ok());
     assert!(contains(&unicode_ws_pub.rstb, b"_nux_eval_light"));
 }
+
+#[test]
+fn layer_effect_subrect_rewriting_reflection_and_fallbacks() {
+    // 1. Standard `textureSample(nux_layer, ...)` rewrites through `_nux_layer_uv`,
+    //    sets `supports_layer_subrect = true`, preserves `uses_time = false`, and
+    //    passes canonical 4-backend publish + reassembly validation.
+    let basic = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let a = textureSample(nux_layer, nux_sampler, in.uv + vec2<f32>(0.02, 0.0));
+    let b = textureSampleLevel(nux_layer, nux_sampler, in.uv, 0.0);
+    return (a + b) * 0.5;
+}
+"#;
+    let basic_pub = assemble_hook_wgsl_publish_artifact(
+        basic,
+        ShaderHookKind::LayerEffect,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("basic LayerEffect must compile across all 4 targets");
+    assert!(basic_pub.interface.reads.uses_layer);
+    assert!(basic_pub.interface.reads.supports_layer_subrect);
+    assert!(
+        !basic_pub.interface.reads.uses_time,
+        "_nux_layer_uv must not falsely mark uses_time"
+    );
+    assert!(
+        !basic_pub.interface.reads.uses_pointer,
+        "_nux_layer_uv must not falsely mark uses_pointer"
+    );
+    assert!(validate_wgsl_shader_rstb(&basic_pub.rstb).is_ok());
+
+    // 2. `textureSampleGrad` rewrites coordinates AND derivatives cleanly.
+    let grad_wgsl = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return textureSampleGrad(nux_layer, nux_sampler, in.uv, dpdx(in.uv), dpdy(in.uv));
+}
+"#;
+    let grad_pub = assemble_hook_wgsl_publish_artifact(
+        grad_wgsl,
+        ShaderHookKind::LayerEffect,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("textureSampleGrad LayerEffect must compile");
+    assert!(grad_pub.interface.reads.supports_layer_subrect);
+    assert!(validate_wgsl_shader_rstb(&grad_pub.rstb).is_ok());
+
+    // 3. Multi-pass `@pass` reading `nux_layer` sets `supports_layer_subrect = true`
+    //    while leaving named pass sampling untouched.
+    let multipass = r#"
+/// @pass extract reads=nux_layer
+@fragment
+fn fs_extract(in: NuxVert) -> @location(0) vec4<f32> {
+    return textureSample(nux_layer, nux_layer_sampler, in.uv);
+}
+/// @pass composite reads=extract,nux_layer
+@fragment
+fn fs_composite(in: NuxVert) -> @location(0) vec4<f32> {
+    let e = textureSample(extract, extract_sampler, in.uv);
+    let l = textureSample(nux_layer, nux_layer_sampler, in.uv);
+    return (e + l) * 0.5;
+}
+"#;
+    let mp_pub = assemble_hook_wgsl_publish_artifact(
+        multipass,
+        ShaderHookKind::LayerEffect,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("multi-pass LayerEffect must compile");
+    assert!(mp_pub.interface.reads.supports_layer_subrect);
+    assert!(validate_wgsl_shader_rstb(&mp_pub.rstb).is_ok());
+
+    // 4. Shaders using `textureDimensions(nux_layer)`, `textureLoad(nux_layer, ...)`,
+    //    or 4-arg constant texel offset must safely disable `supports_layer_subrect`
+    //    and still compile cleanly.
+    for fallback_wgsl in [
+        r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(nux_layer));
+    return textureSample(nux_layer, nux_sampler, in.uv + vec2<f32>(1.0 / dims.x, 0.0));
+}
+"#,
+        r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let px = textureLoad(nux_layer, vec2<i32>(0, 0), 0);
+    return (px + textureSample(nux_layer, nux_sampler, in.uv)) * 0.5;
+}
+"#,
+        r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return textureSample(nux_layer, nux_sampler, in.uv, vec2<i32>(1, 0));
+}
+"#,
+    ] {
+        let fb = assemble_hook_wgsl_publish_artifact(
+            fallback_wgsl,
+            ShaderHookKind::LayerEffect,
+            ShaderGeometryKind::Quad,
+        )
+        .expect("fallback LayerEffect shader must still compile");
+        assert!(fb.interface.reads.uses_layer);
+        assert!(
+            !fb.interface.reads.supports_layer_subrect,
+            "fallback LayerEffect must keep supports_layer_subrect = false"
+        );
+        assert!(validate_wgsl_shader_rstb(&fb.rstb).is_ok());
+    }
+
+    // 5. Invalid LayerEffect WGSL retains exact authored line number in diagnostics.
+    let bad_wgsl = "@fragment\nfn fs_main(in: NuxVert) -> @location(0) vec4<f32> {\n    let c = textureSample(nux_layer, nux_sampler, in.uv);\n    return c + unknown_ident;\n}\n";
+    let err = reflect_hook_wgsl(bad_wgsl, ShaderHookKind::LayerEffect, ShaderGeometryKind::Quad)
+        .expect_err("unknown_ident must fail validation");
+    assert!(
+        err.to_string().contains("wgsl:4:"),
+        "expected authored line 4 in error, got: {err}"
+    );
+}

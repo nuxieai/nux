@@ -86,6 +86,8 @@ pub struct ShaderReadFlags {
     pub uses_prev: bool,
     pub uses_stroke_uv: bool,
     pub separate_glyphs: bool,
+    #[serde(default)]
+    pub supports_layer_subrect: bool,
 }
 
 impl ShaderReadFlags {
@@ -96,10 +98,11 @@ impl ShaderReadFlags {
             | (u8::from(self.uses_prev) << 3)
             | (u8::from(self.uses_stroke_uv) << 4)
             | (u8::from(self.separate_glyphs) << 5)
+            | (u8::from(self.supports_layer_subrect) << 6)
     }
 
     pub fn from_bits(bits: u8) -> Option<Self> {
-        if bits & !0x3F != 0 {
+        if bits & !0x7F != 0 {
             return None;
         }
         Some(Self {
@@ -109,6 +112,7 @@ impl ShaderReadFlags {
             uses_prev: (bits & (1 << 3)) != 0,
             uses_stroke_uv: (bits & (1 << 4)) != 0,
             separate_glyphs: (bits & (1 << 5)) != 0,
+            supports_layer_subrect: (bits & (1 << 6)) != 0,
         })
     }
 }
@@ -971,7 +975,318 @@ fn analyze_static_reads(
         collect_called_functions(&func.body, &mut worklist);
     }
 
+    if hook == ShaderHookKind::LayerEffect && reads.uses_layer {
+        reads.supports_layer_subrect = is_layer_subrect_safe(module, info, reachable_eps, &visited);
+    }
+
     reads
+}
+
+/// Proves via validated `naga` IR that every reachable use of `nux_layer` in a
+/// `LayerEffect` shader is a coordinate-mapped `ImageSample` via `_nux_layer_uv`
+/// (with no texel `offset`, no `gather`, no `textureLoad`, no `textureDimensions`,
+/// and no pass-by-argument aliasing), so the runtime may back `nux_layer` with a
+/// 64px-bucketed pooled canvas.
+fn is_layer_subrect_safe(
+    module: &naga::Module,
+    info: &naga::valid::ModuleInfo,
+    reachable_eps: Option<&BTreeSet<usize>>,
+    visited_fns: &BTreeSet<usize>,
+) -> bool {
+    let Some((layer_gv, _)) = module.global_variables.iter().find(|(_, gv)| {
+        gv.binding.as_ref().is_some_and(|b| b.group == 0)
+            && gv.name.as_deref() == Some("nux_layer")
+    }) else {
+        return false;
+    };
+    let Some((uv_fn, uv_func)) = module
+        .functions
+        .iter()
+        .find(|(_, f)| f.name.as_deref() == Some("_nux_layer_uv"))
+    else {
+        return false;
+    };
+    let grad_fn = module
+        .functions
+        .iter()
+        .find(|(_, f)| f.name.as_deref() == Some("_nux_layer_grad"))
+        .map(|(h, _)| h);
+
+    // Verify `_nux_layer_uv` actually reads the `NuxFrame` sub-rect fields (indices 11 & 12)
+    // and never touches `nux_layer` itself.
+    let Some(nux_frame_ty) = find_struct_type_by_name(module, "NuxFrame") else {
+        return false;
+    };
+    let scale_min_idx = find_struct_member_index(module, nux_frame_ty, "_nux_layer_uv_scale_min");
+    let max_idx = find_struct_member_index(module, nux_frame_ty, "_nux_layer_uv_max");
+    let (Some(scale_min_idx), Some(max_idx)) = (scale_min_idx, max_idx) else {
+        return false;
+    };
+    let uv_fn_info = &info[uv_fn];
+    let mut reads_scale_min = false;
+    let mut reads_max = false;
+    for (_, expr) in uv_func.expressions.iter() {
+        if matches!(*expr, naga::Expression::GlobalVariable(gv) if gv == layer_gv) {
+            return false;
+        }
+        if let naga::Expression::AccessIndex { base, index } = *expr
+            && expr_resolves_to_struct(module, uv_fn_info, base, nux_frame_ty)
+        {
+            if index == scale_min_idx {
+                reads_scale_min = true;
+            } else if index == max_idx {
+                reads_max = true;
+            }
+        }
+    }
+    if !reads_scale_min || !reads_max {
+        return false;
+    }
+
+    fn expr_mentions_any(
+        expr: &naga::Expression,
+        targets: &BTreeSet<naga::Handle<naga::Expression>>,
+    ) -> bool {
+        let has = |h: naga::Handle<naga::Expression>| targets.contains(&h);
+        match expr {
+            naga::Expression::Compose { components, .. } => components.iter().any(|&c| has(c)),
+            naga::Expression::Access { base, index } => has(*base) || has(*index),
+            naga::Expression::AccessIndex { base, .. }
+            | naga::Expression::Splat { value: base, .. }
+            | naga::Expression::Swizzle { vector: base, .. }
+            | naga::Expression::Load { pointer: base }
+            | naga::Expression::Unary { expr: base, .. }
+            | naga::Expression::As { expr: base, .. }
+            | naga::Expression::Relational { argument: base, .. }
+            | naga::Expression::Derivative { expr: base, .. }
+            | naga::Expression::ArrayLength(base) => has(*base),
+            naga::Expression::ImageSample {
+                image,
+                sampler,
+                coordinate,
+                array_index,
+                offset,
+                level,
+                depth_ref,
+                ..
+            } => {
+                has(*image)
+                    || has(*sampler)
+                    || has(*coordinate)
+                    || array_index.is_some_and(has)
+                    || offset.is_some_and(has)
+                    || depth_ref.is_some_and(has)
+                    || match level {
+                        naga::SampleLevel::Exact(e) | naga::SampleLevel::Bias(e) => has(*e),
+                        naga::SampleLevel::Gradient { x, y } => has(*x) || has(*y),
+                        _ => false,
+                    }
+            }
+            naga::Expression::ImageLoad {
+                image,
+                coordinate,
+                array_index,
+                sample,
+                level,
+            } => {
+                has(*image)
+                    || has(*coordinate)
+                    || array_index.is_some_and(has)
+                    || sample.is_some_and(has)
+                    || level.is_some_and(has)
+            }
+            naga::Expression::ImageQuery { image, query } => {
+                has(*image)
+                    || match query {
+                        naga::ImageQuery::Size { level } => level.is_some_and(has),
+                        _ => false,
+                    }
+            }
+            naga::Expression::Binary { left, right, .. } => has(*left) || has(*right),
+            naga::Expression::Select {
+                condition,
+                accept,
+                reject,
+            } => has(*condition) || has(*accept) || has(*reject),
+            naga::Expression::Math {
+                arg,
+                arg1,
+                arg2,
+                arg3,
+                ..
+            } => {
+                has(*arg)
+                    || arg1.is_some_and(has)
+                    || arg2.is_some_and(has)
+                    || arg3.is_some_and(has)
+            }
+            _ => false,
+        }
+    }
+
+    fn block_uses_layer_handle(
+        block: &naga::Block,
+        targets: &BTreeSet<naga::Handle<naga::Expression>>,
+    ) -> bool {
+        for stmt in block.iter() {
+            match stmt {
+                naga::Statement::Block(b) => {
+                    if block_uses_layer_handle(b, targets) {
+                        return true;
+                    }
+                }
+                naga::Statement::If {
+                    condition,
+                    accept,
+                    reject,
+                } => {
+                    if targets.contains(condition)
+                        || block_uses_layer_handle(accept, targets)
+                        || block_uses_layer_handle(reject, targets)
+                    {
+                        return true;
+                    }
+                }
+                naga::Statement::Switch { selector, cases } => {
+                    if targets.contains(selector)
+                        || cases
+                            .iter()
+                            .any(|c| block_uses_layer_handle(&c.body, targets))
+                    {
+                        return true;
+                    }
+                }
+                naga::Statement::Loop {
+                    body,
+                    continuing,
+                    break_if,
+                } => {
+                    if break_if.is_some_and(|e| targets.contains(&e))
+                        || block_uses_layer_handle(body, targets)
+                        || block_uses_layer_handle(continuing, targets)
+                    {
+                        return true;
+                    }
+                }
+                naga::Statement::Call { arguments, .. } => {
+                    if arguments.iter().any(|a| targets.contains(a)) {
+                        return true;
+                    }
+                }
+                naga::Statement::Store { pointer, value } => {
+                    if targets.contains(pointer) || targets.contains(value) {
+                        return true;
+                    }
+                }
+                naga::Statement::ImageStore {
+                    image,
+                    coordinate,
+                    array_index,
+                    value,
+                } => {
+                    if targets.contains(image)
+                        || targets.contains(coordinate)
+                        || array_index.is_some_and(|a| targets.contains(&a))
+                        || targets.contains(value)
+                    {
+                        return true;
+                    }
+                }
+                naga::Statement::Return { value: Some(v) } if targets.contains(v) => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    let check_function = |func: &naga::Function, saw_sample: &mut bool| -> bool {
+        let layer_exprs: BTreeSet<naga::Handle<naga::Expression>> = func
+            .expressions
+            .iter()
+            .filter_map(|(h, e)| {
+                matches!(*e, naga::Expression::GlobalVariable(gv) if gv == layer_gv).then_some(h)
+            })
+            .collect();
+        if layer_exprs.is_empty() {
+            return true;
+        }
+        if block_uses_layer_handle(&func.body, &layer_exprs) {
+            return false;
+        }
+        for (_, expr) in func.expressions.iter() {
+            if let naga::Expression::ImageSample {
+                image,
+                sampler,
+                gather,
+                coordinate,
+                array_index,
+                offset,
+                level,
+                depth_ref,
+                ..
+            } = expr
+                && layer_exprs.contains(image)
+            {
+                if layer_exprs.contains(sampler)
+                    || layer_exprs.contains(coordinate)
+                    || gather.is_some()
+                    || array_index.is_some()
+                    || offset.is_some()
+                    || depth_ref.is_some()
+                {
+                    return false;
+                }
+                if !matches!(func.expressions[*coordinate], naga::Expression::CallResult(f) if f == uv_fn)
+                {
+                    return false;
+                }
+                match level {
+                    naga::SampleLevel::Auto
+                    | naga::SampleLevel::Zero
+                    | naga::SampleLevel::Exact(_)
+                    | naga::SampleLevel::Bias(_) => {}
+                    naga::SampleLevel::Gradient { x, y } => {
+                        let Some(gf) = grad_fn else {
+                            return false;
+                        };
+                        if !matches!(func.expressions[*x], naga::Expression::CallResult(f) if f == gf)
+                            || !matches!(func.expressions[*y], naga::Expression::CallResult(f) if f == gf)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                *saw_sample = true;
+                continue;
+            }
+            if expr_mentions_any(expr, &layer_exprs) {
+                return false;
+            }
+        }
+        true
+    };
+
+    let ep_included = |ep_idx: usize| reachable_eps.is_none_or(|set| set.contains(&ep_idx));
+    let mut saw_sample = false;
+    for (ep_idx, ep) in module.entry_points.iter().enumerate() {
+        if !ep_included(ep_idx) {
+            continue;
+        }
+        if !check_function(&ep.function, &mut saw_sample) {
+            return false;
+        }
+    }
+    for (fn_handle, func) in module.functions.iter() {
+        if !visited_fns.contains(&fn_handle.index()) {
+            continue;
+        }
+        if !check_function(func, &mut saw_sample) {
+            return false;
+        }
+    }
+    saw_sample
 }
 
 /// Conservatively proves whether `fs_material` unconditionally returns an unlit

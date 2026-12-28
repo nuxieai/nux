@@ -1747,6 +1747,7 @@ impl ShaderTable {
             scroll: entry.scroll,
             _pad0: [0.0, 0.0],
             safe_area: [0.0; 4],
+            ..NuxFrameUniforms::default()
         };
         let overrides = self.collect_uniform_inputs_compact(id);
         let inputs_ubo = asset
@@ -1775,6 +1776,40 @@ impl ShaderTable {
     pub fn effect_resolution_scale(&self, id: ShaderId) -> f32 {
         self.shader(id)
             .map_or(1.0, |e| e.resolution_scale.clamp(0.25, 2.0))
+    }
+
+    /// Returns `true` when `ShaderEffect` `id` can safely sample `nux_layer`
+    /// from a 64px-bucketed offscreen capture canvas whose backing dimensions
+    /// exceed its active `(exact_w, exact_h)` sub-rect.
+    ///
+    /// True whenever the effect does not sample `nux_layer` at all, OR when
+    /// `naga` IR reflection proved every reachable `nux_layer` sample routes
+    /// through `_nux_layer_uv` (`reads.supports_layer_subrect`).
+    pub(crate) fn effect_supports_bucketed_layer(&self, id: ShaderId) -> bool {
+        let Some(entry) = self.shader(id) else {
+            return false;
+        };
+        let Some(asset) = entry.asset_id.and_then(|aid| self.assets.get(&aid)) else {
+            return false;
+        };
+        let mut child_passes: Vec<(u32, u32, u32)> = self
+            .passes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.alive && p.owner == id)
+            .filter_map(|(idx, p)| p.asset_id.map(|aid| (p.pass_order, idx as u32, aid)))
+            .collect();
+        if !child_passes.is_empty() {
+            crate::compact_sort::sort_by_key(&mut child_passes, |p| (p.0, p.1));
+            if let Some(&(_, _, first_aid)) = child_passes.first() {
+                let Some(first_asset) = self.assets.get(&first_aid) else {
+                    return false;
+                };
+                return !first_asset.interface.effective_uses_layer()
+                    || first_asset.interface.reads.supports_layer_subrect;
+            }
+        }
+        !asset.interface.effective_uses_layer() || asset.interface.reads.supports_layer_subrect
     }
 
     /// Predicts the exact active pixel dimensions `(pixel_w, pixel_h)` that
@@ -1999,6 +2034,7 @@ impl ShaderTable {
             layer_canvas,
             None,
             None,
+            None,
             media,
             videos,
             renderer,
@@ -2016,6 +2052,7 @@ impl ShaderTable {
         world: Mat2D,
         opacity: f32,
         layer_canvas: Option<&RenderCanvasHandle>,
+        layer_active_px: Option<(u32, u32)>,
         media: &MediaTable,
         videos: &VideoTable,
         renderer: &mut dyn Renderer,
@@ -2028,6 +2065,7 @@ impl ShaderTable {
             world,
             opacity,
             layer_canvas,
+            layer_active_px,
             None,
             None,
             media,
@@ -2062,6 +2100,7 @@ impl ShaderTable {
             opacity,
             None,
             None,
+            None,
             visible_local_bounds,
             media,
             videos,
@@ -2091,6 +2130,7 @@ impl ShaderTable {
             height,
             world,
             opacity,
+            None,
             None,
             None,
             visible_local_bounds,
@@ -2123,6 +2163,7 @@ impl ShaderTable {
             height,
             world,
             opacity,
+            None,
             None,
             Some(paint_vertices),
             None,
@@ -2349,6 +2390,7 @@ impl ShaderTable {
         world: Mat2D,
         opacity: f32,
         layer_canvas: Option<&RenderCanvasHandle>,
+        layer_active_px: Option<(u32, u32)>,
         paint_vertices: Option<&[PaintVertex]>,
         visible_local_bounds: Option<(f32, f32, f32, f32)>,
         media: &MediaTable,
@@ -2359,7 +2401,15 @@ impl ShaderTable {
         if width <= 0.0 || height <= 0.0 || opacity <= 0.0 {
             return None;
         }
-        let (frame, _) = self.pack_frame_and_inputs(id, width, height)?;
+        let (mut frame, _) = self.pack_frame_and_inputs(id, width, height)?;
+        if let Some(canvas) = layer_canvas {
+            let (bw, bh) = {
+                let c = canvas.borrow();
+                (c.width().max(1), c.height().max(1))
+            };
+            let (aw, ah) = layer_active_px.unwrap_or((bw, bh));
+            frame.set_layer_subrect(aw, ah, bw, bh);
+        }
         let (
             asset_id,
             geometry,
@@ -2756,12 +2806,16 @@ impl ShaderTable {
                         };
                         let child_depth =
                             role == ShaderNodeRole::Surface && depth_enabled && pass_pos == 0;
+                        let mut pass_frame = frame;
+                        if pass_pos > 0 {
+                            pass_frame.reset_layer_subrect();
+                        }
                         let params = ShaderHookPassParams {
                             asset_id: pass_aid,
                             artifact_bytes: &pass_asset.artifact_bytes,
                             provenance: pass_asset.provenance.clone(),
                             interface: &pass_asset.interface,
-                            frame,
+                            frame: pass_frame,
                             inputs_ubo: &pass_ubo,
                             geometry: if is_final_ribbon_pass {
                                 effective_geometry

@@ -120,11 +120,15 @@ pub struct ShaderReadFlags {
     pub uses_prev: bool,
     pub uses_stroke_uv: bool,
     pub separate_glyphs: bool,
+    /// True when every `nux_layer` sample in this `LayerEffect` shader maps
+    /// through `NuxFrame` sub-rect UV scale/bounds (`_nux_layer_uv`), allowing
+    /// the runtime to back `nux_layer` with a 64px-bucketed pooled canvas.
+    pub supports_layer_subrect: bool,
 }
 
 impl ShaderReadFlags {
     pub fn from_bits(bits: u8) -> Option<Self> {
-        if bits & !0x3F != 0 {
+        if bits & !0x7F != 0 {
             return None;
         }
         Some(Self {
@@ -134,6 +138,7 @@ impl ShaderReadFlags {
             uses_prev: (bits & (1 << 3)) != 0,
             uses_stroke_uv: (bits & (1 << 4)) != 0,
             separate_glyphs: (bits & (1 << 5)) != 0,
+            supports_layer_subrect: (bits & (1 << 6)) != 0,
         })
     }
 
@@ -144,6 +149,7 @@ impl ShaderReadFlags {
             | (u8::from(self.uses_prev) << 3)
             | (u8::from(self.uses_stroke_uv) << 4)
             | (u8::from(self.separate_glyphs) << 5)
+            | (u8::from(self.supports_layer_subrect) << 6)
     }
 }
 
@@ -621,9 +627,9 @@ pub enum ShaderUniformValue {
     Uint(u32),
 }
 
-/// Canonical Group 0 `NuxFrame` UBO layout (64 bytes, 16-byte aligned), matching
+/// Canonical Group 0 `NuxFrame` UBO layout (96 bytes, 16-byte aligned), matching
 /// `scripted-resource-compiler/src/shader/hooks.rs`.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct NuxFrameUniforms {
     /// Width and height of the shader surface in logical CSS pixels.
@@ -643,16 +649,76 @@ pub struct NuxFrameUniforms {
     /// Safe-area insets (top, right, bottom, left) — packed as `[top, right]`, `[bottom, left]`.
     pub _pad0: [f32; 2],
     pub safe_area: [f32; 4],
+    /// Active sub-rect UV scale `(active_w / backing_w, active_h / backing_h)` for `nux_layer`.
+    pub layer_uv_scale: [f32; 2],
+    /// Active sub-rect UV min clamp `(0.5 / backing_w, 0.5 / backing_h)` for `nux_layer`.
+    pub layer_uv_min: [f32; 2],
+    /// Active sub-rect UV max clamp `((active_w - 0.5) / backing_w, (active_h - 0.5) / backing_h)`.
+    pub layer_uv_max: [f32; 2],
+}
+
+impl Default for NuxFrameUniforms {
+    fn default() -> Self {
+        Self {
+            size: [0.0, 0.0],
+            time: 0.0,
+            dt: 0.0,
+            pointer: [0.0, 0.0],
+            pointer_down: 0.0,
+            dpi: 0.0,
+            scroll: [0.0, 0.0],
+            _pad0: [0.0, 0.0],
+            safe_area: [0.0; 4],
+            layer_uv_scale: [1.0, 1.0],
+            layer_uv_min: [0.0, 0.0],
+            layer_uv_max: [1.0, 1.0],
+        }
+    }
 }
 
 impl NuxFrameUniforms {
-    pub const BYTE_SIZE: usize = 64;
+    pub const BYTE_SIZE: usize = 96;
+
+    /// Configures `nux_layer` UV sub-rect scale and half-texel edge clamp bounds
+    /// for an active top-left sub-rectangle `[0..active_w, 0..active_h]` inside
+    /// a pooled backing texture of `(backing_w, backing_h)`.
+    pub fn set_layer_subrect(
+        &mut self,
+        active_w: u32,
+        active_h: u32,
+        backing_w: u32,
+        backing_h: u32,
+    ) {
+        let bw = backing_w.max(1);
+        let bh = backing_h.max(1);
+        let aw = active_w.clamp(1, bw) as f32;
+        let ah = active_h.clamp(1, bh) as f32;
+        let bwf = bw as f32;
+        let bhf = bh as f32;
+        let half_u = 0.5 / bwf;
+        let half_v = 0.5 / bhf;
+        self.layer_uv_scale = [aw / bwf, ah / bhf];
+        self.layer_uv_min = [half_u, half_v];
+        self.layer_uv_max = [
+            ((aw - 0.5) / bwf).max(half_u),
+            ((ah - 0.5) / bhf).max(half_v),
+        ];
+    }
+
+    /// Resets `nux_layer` UV sub-rect transform back to full `[0..1, 0..1]` identity.
+    pub fn reset_layer_subrect(&mut self) {
+        self.layer_uv_scale = [1.0, 1.0];
+        self.layer_uv_min = [0.0, 0.0];
+        self.layer_uv_max = [1.0, 1.0];
+    }
 
     pub fn to_le_bytes(self) -> [u8; Self::BYTE_SIZE] {
         let mut out = [0u8; Self::BYTE_SIZE];
-        // Layout matches Primer's `struct NuxFrame` (first 8 f32s = 32 bytes):
-        //   time, dt, width, height, pixel_ratio, pointer_x, pointer_y, pointer_down
-        // followed by 32 bytes of extended frame tail (scroll, pad, safe_area).
+        // Layout matches Primer's `struct NuxFrame` (96 bytes, 16-byte aligned):
+        //   0..32:  time, dt, width, height, pixel_ratio, pointer_x, pointer_y, pointer_down
+        //   32..64: scroll, pad0, safe_area
+        //   64..80: layer_uv_scale.xy, layer_uv_min.xy
+        //   80..96: layer_uv_max.xy, 0.0, 0.0
         let floats = [
             self.time,
             self.dt,
@@ -670,6 +736,14 @@ impl NuxFrameUniforms {
             self.safe_area[1],
             self.safe_area[2],
             self.safe_area[3],
+            self.layer_uv_scale[0],
+            self.layer_uv_scale[1],
+            self.layer_uv_min[0],
+            self.layer_uv_min[1],
+            self.layer_uv_max[0],
+            self.layer_uv_max[1],
+            0.0,
+            0.0,
         ];
         for (i, f) in floats.iter().enumerate() {
             let start = i * 4;
@@ -1313,6 +1387,7 @@ mod tests {
                 uses_prev: false,
                 uses_stroke_uv: false,
                 separate_glyphs: false,
+                supports_layer_subrect: false,
             }
             .to_bits(),
         );
@@ -1404,7 +1479,7 @@ mod tests {
 
     #[test]
     fn packs_nux_frame_in_primer_abi_field_order() {
-        let frame = NuxFrameUniforms {
+        let mut frame = NuxFrameUniforms {
             size: [320.0, 240.0],
             time: 1.25,
             dt: 0.016,
@@ -1414,7 +1489,9 @@ mod tests {
             scroll: [10.0, 20.0],
             _pad0: [0.0, 0.0],
             safe_area: [1.0, 2.0, 3.0, 4.0],
+            ..NuxFrameUniforms::default()
         };
+        frame.set_layer_subrect(145, 95, 192, 128);
         let bytes = frame.to_le_bytes();
         let read_f32 =
             |offset: usize| f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
@@ -1426,6 +1503,18 @@ mod tests {
         assert_eq!(read_f32(20), 42.0); // pointer_x
         assert_eq!(read_f32(24), 84.0); // pointer_y
         assert_eq!(read_f32(28), 1.0); // pointer_down
+        assert!((read_f32(64) - 145.0 / 192.0).abs() < 1e-6); // layer_uv_scale.x
+        assert!((read_f32(68) - 95.0 / 128.0).abs() < 1e-6); // layer_uv_scale.y
+        assert!((read_f32(72) - 0.5 / 192.0).abs() < 1e-6); // layer_uv_min.x
+        assert!((read_f32(76) - 0.5 / 128.0).abs() < 1e-6); // layer_uv_min.y
+        assert!((read_f32(80) - 144.5 / 192.0).abs() < 1e-6); // layer_uv_max.x
+        assert!((read_f32(84) - 94.5 / 128.0).abs() < 1e-6); // layer_uv_max.y
+        assert_eq!(ShaderReadFlags::from_bits(0x80), None);
+        assert!(
+            ShaderReadFlags::from_bits(0x40)
+                .expect("bit 6 is supports_layer_subrect")
+                .supports_layer_subrect
+        );
     }
 
     #[test]

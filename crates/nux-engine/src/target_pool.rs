@@ -19,14 +19,48 @@ use nux_render_api::{DeferredCanvasHost, RenderCanvasHandle};
 /// (`64 MiB`, matching `MAX_SHADER_AGGREGATE_TARGET_BYTES`).
 pub const MAX_POOL_TARGET_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Bucket rounding granularity (in device pixels) for pooled offscreen capture targets.
+pub const BUCKET_GRANULARITY_PX: u32 = 64;
+
+/// Hard maximum number of idle canvases retained per `(width, height)` bucket.
+pub const MAX_POOL_ENTRIES_PER_BUCKET: usize = 16;
+
+/// Steady-state maximum idle canvases retained per `(width, height)` bucket once
+/// surplus burst entries have gone unused for at least [`BURST_TRIM_IDLE_FRAMES`].
+pub const MAX_IDLE_ENTRIES_PER_BUCKET: usize = 4;
+
+/// Unused frame threshold before trimming per-bucket surplus down to
+/// [`MAX_IDLE_ENTRIES_PER_BUCKET`].
+const BURST_TRIM_IDLE_FRAMES: u64 = 2;
+
 /// Number of unused frames before an idle pooled canvas is evicted.
 pub const IDLE_EVICT_FRAMES: u64 = 60;
+
+/// Rounds `dim` up to the next [`BUCKET_GRANULARITY_PX`] (`64px`) bucket,
+/// clamped to `max_dim.max(dim)`.
+#[inline]
+pub fn round_up_bucket_dim(dim: u32, max_dim: u32) -> u32 {
+    if dim == 0 {
+        return 0;
+    }
+    let cap = max_dim.max(dim);
+    let rem = dim % BUCKET_GRANULARITY_PX;
+    let rounded = if rem == 0 {
+        dim
+    } else {
+        dim.saturating_add(BUCKET_GRANULARITY_PX.saturating_sub(rem))
+    };
+    rounded.min(cap)
+}
 
 struct PooledCanvas {
     canvas: RenderCanvasHandle,
     width: u32,
     height: u32,
     bytes: u64,
+    /// Exact (unpadded) RGBA8 bytes requested for the active lease, used by
+    /// [`OffscreenTargetPool::release_unused`] to unwind exact/slack accounting.
+    last_exact_bytes: u64,
     last_used_frame: u64,
 }
 
@@ -55,6 +89,12 @@ pub struct OffscreenTargetPool {
 impl Default for OffscreenTargetPool {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for OffscreenTargetPool {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -110,7 +150,37 @@ impl OffscreenTargetPool {
                 retained.push(entry);
             }
         }
-        self.available = retained;
+        // Enforce bounded per-bucket retention: keep newest entries first so
+        // sustained multi-element frames reuse up to `MAX_POOL_ENTRIES_PER_BUCKET`
+        // targets per bucket while burst surplus unused for `>= BURST_TRIM_IDLE_FRAMES`
+        // trims immediately down to `MAX_IDLE_ENTRIES_PER_BUCKET`.
+        retained.sort_by(|a, b| {
+            (a.width, a.height)
+                .cmp(&(b.width, b.height))
+                .then_with(|| b.last_used_frame.cmp(&a.last_used_frame))
+        });
+        let mut bounded = Vec::with_capacity(retained.len());
+        let mut cur_dims: Option<(u32, u32)> = None;
+        let mut bucket_kept = 0usize;
+        for entry in retained {
+            let dims = (entry.width, entry.height);
+            if cur_dims != Some(dims) {
+                cur_dims = Some(dims);
+                bucket_kept = 0;
+            }
+            let evictable = Rc::strong_count(&entry.canvas) == 1;
+            let age = now.saturating_sub(entry.last_used_frame);
+            let over_hard_cap = bucket_kept >= MAX_POOL_ENTRIES_PER_BUCKET;
+            let over_idle_cap =
+                bucket_kept >= MAX_IDLE_ENTRIES_PER_BUCKET && age >= BURST_TRIM_IDLE_FRAMES;
+            if evictable && (over_hard_cap || over_idle_cap) {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+            } else {
+                bucket_kept = bucket_kept.saturating_add(1);
+                bounded.push(entry);
+            }
+        }
+        self.available = bounded;
     }
 
     /// Leases an offscreen canvas of exact dimensions `(width, height)` for the
@@ -126,17 +196,17 @@ impl OffscreenTargetPool {
         width: u32,
         height: u32,
     ) -> Option<RenderCanvasHandle> {
-        let handle = self.acquire_inner(host, width, height)?;
         let exact_bytes = u64::from(width)
-            .saturating_mul(u64::from(height))
-            .saturating_mul(4);
+            .checked_mul(u64::from(height))
+            .and_then(|px| px.checked_mul(4))?;
+        let handle = self.acquire_inner(host, width, height, exact_bytes)?;
         self.curr_frame_exact_bytes = self.curr_frame_exact_bytes.saturating_add(exact_bytes);
         Some(handle)
     }
 
-    /// Returns a freshly leased exact-dimension canvas back to the available
-    /// pool within the same frame when a speculative reservation is aborted
-    /// before any content is recorded into it.
+    /// Returns a freshly leased canvas back to the available pool within the
+    /// same frame when a speculative reservation or `begin_canvas_content` is
+    /// aborted before any content is recorded into it.
     pub(crate) fn release_unused(&mut self, handle: &RenderCanvasHandle) {
         if let Some(pos) = self
             .in_use
@@ -144,10 +214,11 @@ impl OffscreenTargetPool {
             .position(|e| Rc::ptr_eq(&e.canvas, handle))
         {
             let entry = self.in_use.swap_remove(pos);
-            let exact_bytes = u64::from(entry.width)
-                .saturating_mul(u64::from(entry.height))
-                .saturating_mul(4);
-            self.curr_frame_exact_bytes = self.curr_frame_exact_bytes.saturating_sub(exact_bytes);
+            let slack = entry.bytes.saturating_sub(entry.last_exact_bytes);
+            self.curr_frame_exact_bytes = self
+                .curr_frame_exact_bytes
+                .saturating_sub(entry.last_exact_bytes);
+            self.curr_frame_slack_bytes = self.curr_frame_slack_bytes.saturating_sub(slack);
             self.available.push(entry);
         }
     }
@@ -157,6 +228,7 @@ impl OffscreenTargetPool {
         host: &mut dyn DeferredCanvasHost,
         width: u32,
         height: u32,
+        exact_bytes: u64,
     ) -> Option<RenderCanvasHandle> {
         if width == 0 || height == 0 {
             return None;
@@ -174,6 +246,7 @@ impl OffscreenTargetPool {
         }) {
             let mut entry = self.available.swap_remove(pos);
             entry.last_used_frame = self.frame_counter;
+            entry.last_exact_bytes = exact_bytes;
             let handle = Rc::clone(&entry.canvas);
             self.in_use.push(entry);
             return Some(handle);
@@ -208,39 +281,40 @@ impl OffscreenTargetPool {
             width,
             height,
             bytes: needed_bytes,
+            last_exact_bytes: exact_bytes,
             last_used_frame: self.frame_counter,
         });
         Some(handle)
     }
 
-    /// Leases an offscreen canvas covering at least `(width, height)` for
-    /// `PushIsolation` and `PushFilter` captures, eliminating per-frame
-    /// reallocation thrashing when translating/viewport-clamped bounds shift by
-    /// 1-3px per frame:
+    /// Leases a 64px-bucketed offscreen canvas covering at least `(width, height)`
+    /// (clamped to `max_dim`), eliminating per-frame GPU texture/PLS thrashing
+    /// across animating, springing, rotating, and viewport-clamped capture bounds:
     ///
-    /// 1. Exact match in `available` -> immediate reuse.
-    /// 2. Smallest `available` canvas within `+128px` on each axis -> reuse
-    ///    with zero allocation (handles shrinking/jittering bounds).
-    /// 3. If an `available` canvas was just outgrown within `128px` (active
-    ///    upward resize), allocates a 64px-bucketed canvas (up to `max_dim`)
-    ///    so subsequent growth frames reuse it.
-    /// 4. Otherwise allocates exact `(width, height)` with zero wasted padding.
+    /// 1. Exact `(width, height)` hit in `available` -> immediate reuse (`slack = 0`).
+    /// 2. Canonical 64px bucket `(round_up_bucket_dim(width), round_up_bucket_dim(height))`
+    ///    hit in `available` -> immediate reuse with zero allocation.
+    /// 3. Smallest covering `available` canvas within `+128px` slack on each axis
+    ///    -> reuse with zero allocation (handles shrinking/oscillating bounds).
+    /// 4. Allocates the canonical 64px bucket `(bucket_w, bucket_h)` when within
+    ///    `max_bucket_bytes` and pool-wide slack reservation, falling back cleanly
+    ///    to exact `(width, height)` when tight budgets or host limits forbid slack.
     ///
     /// Returns `(canvas, actual_width, actual_height)`.
-    pub fn acquire_for_isolation(
+    pub fn acquire_bucketed(
         &mut self,
         host: &mut dyn DeferredCanvasHost,
         width: u32,
         height: u32,
         max_dim: u32,
     ) -> Option<(RenderCanvasHandle, u32, u32)> {
-        self.acquire_for_isolation_with_cap(host, width, height, max_dim, self.max_bytes)
+        self.acquire_bucketed_with_cap(host, width, height, max_dim, self.max_bytes)
     }
 
-    /// Like [`Self::acquire_for_isolation`], additionally bounding reused or
-    /// bucketed canvas slack to at most `max_bucket_bytes` (falling back to exact
-    /// `(width, height)` when headroom would exceed `max_bucket_bytes`).
-    pub fn acquire_for_isolation_with_cap(
+    /// Like [`Self::acquire_bucketed`], additionally bounding reused or bucketed
+    /// canvas backing bytes to at most `max_bucket_bytes` (falling back to exact
+    /// `(width, height)` when bucketed headroom would exceed `max_bucket_bytes`).
+    pub fn acquire_bucketed_with_cap(
         &mut self,
         host: &mut dyn DeferredCanvasHost,
         width: u32,
@@ -270,12 +344,16 @@ impl OffscreenTargetPool {
                 .saturating_sub(self.curr_frame_slack_bytes)
         };
 
-        // 1. Exact dimension hit.
+        let bucket_w = round_up_bucket_dim(width, max_dim);
+        let bucket_h = round_up_bucket_dim(height, max_dim);
+
+        // 1. Exact dimension hit (zero slack, always allowed even under pressure).
         if let Some(pos) = self.available.iter().position(|e| {
             e.width == width && e.height == height && Rc::strong_count(&e.canvas) == 1
         }) {
             let mut entry = self.available.swap_remove(pos);
             entry.last_used_frame = self.frame_counter;
+            entry.last_exact_bytes = exact_bytes;
             let handle = Rc::clone(&entry.canvas);
             let (ew, eh) = (entry.width, entry.height);
             self.in_use.push(entry);
@@ -283,7 +361,30 @@ impl OffscreenTargetPool {
             return Some((handle, ew, eh));
         }
 
-        // 2. Reuse smallest available canvas that covers `(width, height)` within 128px slack,
+        // 2. Canonical 64px bucket hit.
+        if (bucket_w != width || bucket_h != height)
+            && let Some(pos) = self.available.iter().position(|e| {
+                let slack = e.bytes.saturating_sub(exact_bytes);
+                e.width == bucket_w
+                    && e.height == bucket_h
+                    && Rc::strong_count(&e.canvas) == 1
+                    && e.bytes <= bucket_cap
+                    && slack <= remaining_pool_slack
+            })
+        {
+            let mut entry = self.available.swap_remove(pos);
+            entry.last_used_frame = self.frame_counter;
+            entry.last_exact_bytes = exact_bytes;
+            let slack = entry.bytes.saturating_sub(exact_bytes);
+            let handle = Rc::clone(&entry.canvas);
+            let (ew, eh) = (entry.width, entry.height);
+            self.in_use.push(entry);
+            self.curr_frame_exact_bytes = self.curr_frame_exact_bytes.saturating_add(exact_bytes);
+            self.curr_frame_slack_bytes = self.curr_frame_slack_bytes.saturating_add(slack);
+            return Some((handle, ew, eh));
+        }
+
+        // 3. Reuse smallest available canvas that covers `(width, height)` within 128px slack,
         //    within `bucket_cap`, and within the remaining pool-wide slack budget.
         const MAX_SLACK: u32 = 128;
         let max_w = width.saturating_add(MAX_SLACK);
@@ -308,6 +409,7 @@ impl OffscreenTargetPool {
         {
             let mut entry = self.available.swap_remove(pos);
             entry.last_used_frame = self.frame_counter;
+            entry.last_exact_bytes = exact_bytes;
             let slack = entry.bytes.saturating_sub(exact_bytes);
             let handle = Rc::clone(&entry.canvas);
             let (ew, eh) = (entry.width, entry.height);
@@ -317,50 +419,28 @@ impl OffscreenTargetPool {
             return Some((handle, ew, eh));
         }
 
-        // 3. Detect active upward resize from a recently-used slightly smaller canvas
-        //    and round up to 64px buckets (+64px headroom) so remaining animation frames hit,
-        //    only when pool-wide slack budget allows it without starving sibling captures.
-        let is_growing = remaining_pool_slack > 0
-            && self.available.iter().any(|e| {
-                Rc::strong_count(&e.canvas) == 1
-                    && (e.width <= width && e.height <= height)
-                    && (e.width < width || e.height < height)
-                    && width.saturating_sub(e.width) <= MAX_SLACK
-                    && height.saturating_sub(e.height) <= MAX_SLACK
-            });
-        let (alloc_w, alloc_h) = if is_growing {
-            let align64 = |v: u32| -> u32 {
-                let rem = v % 64;
-                if rem == 0 {
-                    v
-                } else {
-                    v.saturating_add(64u32.saturating_sub(rem))
-                }
-            };
-            let bw = align64(width.saturating_add(64)).min(max_dim.max(width));
-            let bh = align64(height.saturating_add(64)).min(max_dim.max(height));
-            let in_use_bytes = self
-                .in_use
-                .iter()
-                .fold(0u64, |acc, e| acc.saturating_add(e.bytes));
-            let bucket_bytes = u64::from(bw)
-                .checked_mul(u64::from(bh))
-                .and_then(|px| px.checked_mul(4));
-            if bucket_bytes.is_some_and(|b| {
-                let slack = b.saturating_sub(exact_bytes);
-                b <= bucket_cap
-                    && slack <= remaining_pool_slack
-                    && in_use_bytes.saturating_add(b) <= self.max_bytes
-            }) {
-                (bw, bh)
-            } else {
-                (width, height)
-            }
+        // 4. Allocate the canonical 64px bucket when affordable within `bucket_cap`,
+        //    remaining pool slack, and active `in_use` budget; otherwise fall back
+        //    to exact `(width, height)`.
+        let in_use_bytes = self
+            .in_use
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.bytes));
+        let bucket_bytes = u64::from(bucket_w)
+            .checked_mul(u64::from(bucket_h))
+            .and_then(|px| px.checked_mul(4));
+        let (alloc_w, alloc_h) = if bucket_bytes.is_some_and(|b| {
+            let slack = b.saturating_sub(exact_bytes);
+            b <= bucket_cap
+                && slack <= remaining_pool_slack
+                && in_use_bytes.saturating_add(b) <= self.max_bytes
+        }) {
+            (bucket_w, bucket_h)
         } else {
             (width, height)
         };
 
-        if let Some(handle) = self.acquire_inner(host, alloc_w, alloc_h) {
+        if let Some(handle) = self.acquire_inner(host, alloc_w, alloc_h, exact_bytes) {
             let actual_bytes = u64::from(alloc_w)
                 .saturating_mul(u64::from(alloc_h))
                 .saturating_mul(4);
@@ -371,11 +451,37 @@ impl OffscreenTargetPool {
             return Some((handle, alloc_w, alloc_h));
         }
         if alloc_w != width || alloc_h != height {
-            let handle = self.acquire_inner(host, width, height)?;
+            let handle = self.acquire_inner(host, width, height, exact_bytes)?;
             self.curr_frame_exact_bytes = self.curr_frame_exact_bytes.saturating_add(exact_bytes);
             return Some((handle, width, height));
         }
         None
+    }
+
+    /// Leases a 64px-bucketed offscreen canvas for `PushIsolation` and `PushFilter`
+    /// captures (alias for [`Self::acquire_bucketed`]).
+    pub fn acquire_for_isolation(
+        &mut self,
+        host: &mut dyn DeferredCanvasHost,
+        width: u32,
+        height: u32,
+        max_dim: u32,
+    ) -> Option<(RenderCanvasHandle, u32, u32)> {
+        self.acquire_bucketed(host, width, height, max_dim)
+    }
+
+    /// Like [`Self::acquire_for_isolation`], additionally bounding reused or
+    /// bucketed canvas slack to at most `max_bucket_bytes` (alias for
+    /// [`Self::acquire_bucketed_with_cap`]).
+    pub fn acquire_for_isolation_with_cap(
+        &mut self,
+        host: &mut dyn DeferredCanvasHost,
+        width: u32,
+        height: u32,
+        max_dim: u32,
+        max_bucket_bytes: u64,
+    ) -> Option<(RenderCanvasHandle, u32, u32)> {
+        self.acquire_bucketed_with_cap(host, width, height, max_dim, max_bucket_bytes)
     }
 
     /// Releases all pooled canvases (called on `Sleep` or scene reset).
@@ -557,35 +663,37 @@ mod tests {
     }
 
     #[test]
-    fn acquire_for_isolation_preserves_exact_initial_size_reuses_slack_and_buckets_growth() {
+    fn acquire_for_isolation_buckets_to_64px_reuses_slack_and_clamps_to_max_dim() {
         let mut pool = OffscreenTargetPool::new();
         let mut host = CountingHost { allocations: 0 };
 
-        // 1. Brand-new static isolation target allocates exact requested dimensions.
+        // 1. Initial capture rounds up to canonical 64px bucket (300x150 -> 320x192).
         pool.begin_frame();
         let r0 = pool.acquire_for_isolation(&mut host, 300, 150, 4096);
         assert!(r0.is_some(), "initial isolation acquire should succeed");
         if let Some((c0, w0, h0)) = r0 {
-            assert_eq!((w0, h0), (300, 150));
+            assert_eq!((w0, h0), (320, 192));
             assert_eq!(host.allocations, 1);
             drop(c0);
         }
 
-        // 2. Shrinking bounds within +128px slack reuse existing backing with zero allocations.
-        pool.begin_frame();
-        let r1 = pool.acquire_for_isolation(&mut host, 290, 140, 4096);
-        assert!(r1.is_some(), "slack reuse acquire should succeed");
-        if let Some((c1, w1, h1)) = r1 {
-            assert_eq!((w1, h1), (300, 150));
-            assert_eq!(host.allocations, 1);
-            drop(c1);
+        // 2. Varying sizes within the same 64px bucket or shrinking within +128px slack
+        //    reuse the exact same pooled target with ZERO new allocations.
+        for (req_w, req_h) in [(290, 140), (305, 155), (320, 192), (240, 110)] {
+            pool.begin_frame();
+            let r = pool.acquire_for_isolation(&mut host, req_w, req_h, 4096);
+            assert!(r.is_some(), "bucketed/slack reuse acquire should succeed");
+            if let Some((c, w, h)) = r {
+                assert_eq!((w, h), (320, 192));
+                assert_eq!(host.allocations, 1);
+                drop(c);
+            }
         }
 
-        // 3. Active upward growth from an available slightly smaller target allocates
-        //    a 64px-bucketed canvas (+64px headroom) so subsequent growth frames hit.
+        // 3. Crossing above 320x192 allocates the next canonical 64px bucket (384x256).
         pool.begin_frame();
-        let r2 = pool.acquire_for_isolation(&mut host, 305, 155, 4096);
-        assert!(r2.is_some(), "growth bucket acquire should succeed");
+        let r2 = pool.acquire_for_isolation(&mut host, 325, 200, 4096);
+        assert!(r2.is_some(), "next bucket acquire should succeed");
         if let Some((c2, w2, h2)) = r2 {
             assert_eq!((w2, h2), (384, 256));
             assert_eq!(host.allocations, 2);
@@ -593,7 +701,7 @@ mod tests {
         }
 
         // 4. Subsequent growth steps up to (384, 256) reuse with zero allocations.
-        for (req_w, req_h) in [(320, 170), (350, 200), (384, 256)] {
+        for (req_w, req_h) in [(330, 205), (350, 220), (384, 256)] {
             pool.begin_frame();
             let r = pool.acquire_for_isolation(&mut host, req_w, req_h, 4096);
             assert!(r.is_some(), "bucketed reuse acquire should succeed");
@@ -604,15 +712,161 @@ mod tests {
             }
         }
 
-        // 5. Growth clamped to `max_dim` never exceeds `max_dim`.
+        // 5. Bucket rounding clamped to `max_dim` never exceeds `max_dim`.
         pool.begin_frame();
         let r3 = pool.acquire_for_isolation(&mut host, 390, 260, 400);
         assert!(r3.is_some(), "clamped growth acquire should succeed");
         if let Some((c3, w3, h3)) = r3 {
-            assert_eq!((w3, h3), (400, 384));
+            assert_eq!((w3, h3), (400, 320));
             assert_eq!(host.allocations, 3);
             drop(c3);
         }
+    }
+
+    #[test]
+    fn bucketed_pool_reuses_within_64px_bucket_and_across_rotations_with_zero_warm_allocs() {
+        let mut pool = OffscreenTargetPool::new();
+        let mut host = CountingHost { allocations: 0 };
+
+        // 1. Sizes inside one 64px bucket (129..=192 x 65..=128) + shrinking into slack
+        //    (120x80 <= 192-128 slack) reuse the SAME pooled canvas pointer with 0 warm allocs!
+        pool.begin_frame();
+        let (first, bw, bh) = pool.acquire_bucketed(&mut host, 145, 95, 4096).unwrap();
+        assert_eq!((bw, bh), (192, 128));
+        assert_eq!(host.allocations, 1);
+        let first_ptr = Rc::as_ptr(&first);
+        drop(first);
+
+        for (w, h) in [
+            (130, 110),
+            (120, 80),
+            (190, 120),
+            (145, 95),
+            (135, 70),
+            (120, 80),
+            (130, 110),
+        ] {
+            pool.begin_frame();
+            let (c, aw, ah) = pool.acquire_bucketed(&mut host, w, h, 4096).unwrap();
+            assert_eq!((aw, ah), (192, 128));
+            assert_eq!(
+                Rc::as_ptr(&c),
+                first_ptr,
+                "size ({w}x{h}) must reuse the exact same pooled target"
+            );
+            assert_eq!(host.allocations, 1, "expected 0 warm allocs for ({w}x{h})");
+            drop(c);
+        }
+
+        // 2. Starting at 120x80 -> 145x95 -> 130x110 and repeating across frames incurs
+        //    0 warm allocations after warmup.
+        let mut pool2 = OffscreenTargetPool::new();
+        let mut host2 = CountingHost { allocations: 0 };
+        for (w, h) in [(120, 80), (145, 95), (130, 110)] {
+            pool2.begin_frame();
+            let (c, aw, ah) = pool2.acquire_bucketed(&mut host2, w, h, 4096).unwrap();
+            assert!(aw >= w && ah >= h && aw % 64 == 0 && ah % 64 == 0);
+            drop(c);
+        }
+        let warmup_allocs = host2.allocations;
+        assert_eq!(warmup_allocs, 2, "120x80 -> 128x128 and 145x95 -> 192x128");
+        for _ in 0..20 {
+            for (w, h) in [(120, 80), (145, 95), (130, 110)] {
+                pool2.begin_frame();
+                let (c, aw, ah) = pool2.acquire_bucketed(&mut host2, w, h, 4096).unwrap();
+                assert!(aw >= w && ah >= h);
+                assert_eq!(host2.allocations, warmup_allocs);
+                drop(c);
+            }
+        }
+
+        // 3. Rotating / aspect-changing bounds (width grows while height shrinks) must NOT
+        //    thrash allocations on every frame.
+        let mut rot_pool = OffscreenTargetPool::new();
+        let mut rot_host = CountingHost { allocations: 0 };
+        rot_pool.begin_frame();
+        let (r0, rw, rh) = rot_pool.acquire_bucketed(&mut rot_host, 200, 150, 4096).unwrap();
+        assert_eq!((rw, rh), (256, 192));
+        let rot_ptr = Rc::as_ptr(&r0);
+        drop(r0);
+        for step in 1..=25u32 {
+            rot_pool.begin_frame();
+            let req_w = 200 + step * 2;
+            let req_h = 150 - step;
+            let (c, aw, ah) = rot_pool
+                .acquire_bucketed(&mut rot_host, req_w, req_h, 4096)
+                .unwrap();
+            assert_eq!((aw, ah), (256, 192));
+            assert_eq!(Rc::as_ptr(&c), rot_ptr);
+            assert_eq!(rot_host.allocations, 1);
+            drop(c);
+        }
+    }
+
+    #[test]
+    fn per_bucket_caps_burst_trim_release_unused_and_drop_teardown() {
+        let mut pool = OffscreenTargetPool::new();
+        let mut host = CountingHost { allocations: 0 };
+
+        // 1. Burst of 20 same-bucket targets on Frame 1 -> trimmed to hard cap (16) on Frame 2.
+        pool.begin_frame();
+        let mut weaks = Vec::new();
+        let mut burst = Vec::new();
+        for _ in 0..20 {
+            let (c, bw, bh) = pool.acquire_bucketed(&mut host, 140, 90, 4096).unwrap();
+            assert_eq!((bw, bh), (192, 128));
+            weaks.push(Rc::downgrade(&c));
+            burst.push(c);
+        }
+        assert_eq!(pool.retained_count(), 20);
+        drop(burst);
+
+        // Frame 2: hard cap trims 20 -> MAX_POOL_ENTRIES_PER_BUCKET (16), and reusing 12
+        // sustained targets incurs 0 new allocations!
+        pool.begin_frame();
+        assert_eq!(pool.retained_count(), MAX_POOL_ENTRIES_PER_BUCKET);
+        let mut sustained = Vec::new();
+        for _ in 0..12 {
+            sustained.push(pool.acquire_bucketed(&mut host, 140, 90, 4096).unwrap().0);
+        }
+        assert_eq!(host.allocations, 20, "sustained reuse must allocate 0 new targets");
+        drop(sustained);
+
+        // Frame 3: only 2 used; on Frame 4 (`age >= 2`) unused surplus trims down to
+        // MAX_IDLE_ENTRIES_PER_BUCKET (4).
+        pool.begin_frame();
+        let mut pair = Vec::new();
+        for _ in 0..2 {
+            pair.push(pool.acquire_bucketed(&mut host, 140, 90, 4096).unwrap().0);
+        }
+        drop(pair);
+        pool.begin_frame();
+        assert_eq!(
+            pool.retained_count(),
+            MAX_IDLE_ENTRIES_PER_BUCKET,
+            "idle burst surplus must trim down to MAX_IDLE_ENTRIES_PER_BUCKET"
+        );
+        assert_eq!(
+            pool.total_bytes(),
+            (MAX_IDLE_ENTRIES_PER_BUCKET as u64) * 192 * 128 * 4
+        );
+
+        // 2. `release_unused` unwinds both exact and slack byte accounting accurately.
+        pool.begin_frame();
+        let (unused, _, _) = pool.acquire_bucketed(&mut host, 140, 90, 4096).unwrap();
+        assert_eq!(pool.in_use_count(), 1);
+        pool.release_unused(&unused);
+        drop(unused);
+        assert_eq!(pool.in_use_count(), 0);
+        assert_eq!(pool.curr_frame_exact_bytes, 0);
+        assert_eq!(pool.curr_frame_slack_bytes, 0);
+
+        // 3. Dropping the pool releases 100% of retained RenderCanvasHandles cleanly.
+        drop(pool);
+        assert!(
+            weaks.iter().all(|w| w.upgrade().is_none()),
+            "dropping OffscreenTargetPool must release every retained RenderCanvasHandle"
+        );
     }
 
     #[test]
@@ -685,7 +939,8 @@ mod tests {
             }
         }
         let mut cap_pool = OffscreenTargetPool::new();
-        let mut cap_host = CappedHost { max_w: 130 };
+        // Host rejects the 64px-bucketed width (128 > 124) -> must fall back cleanly to exact 120x100.
+        let mut cap_host = CappedHost { max_w: 124 };
         cap_pool.begin_frame();
         let init = cap_pool.acquire_for_isolation(&mut cap_host, 100, 100, 4096);
         assert!(init.is_some());
@@ -753,7 +1008,7 @@ mod tests {
                         per_filter_cap,
                     )
                     .expect("frame 0 sibling capture must fit");
-                assert_eq!((w, h), (start_dim, start_dim));
+                assert!(w >= start_dim && h >= start_dim);
                 f0_handles.push(c);
             }
             drop(f0_handles);

@@ -2446,12 +2446,14 @@ enum DirectOreProducerKey {
     Model3d { node: NodeIdx, model_id: Model3dId },
 }
 
+type ReservedShaderCapture = (u32, u32, RenderCanvasHandle, Option<(u32, u32)>);
+
 struct DirectOreProducerSpec {
     key: DirectOreProducerKey,
-    /// Pre-reserved offscreen capture canvas for a planned `ShaderEffect`
-    /// producer so `SceneTex` elision never commits to a capture that fails to
-    /// allocate at draw time.
-    reserved_capture: Option<(u32, u32, RenderCanvasHandle)>,
+    /// Pre-reserved offscreen capture canvas `(exact_w, exact_h, canvas, bucket_clip_px)`
+    /// for a planned `ShaderEffect` producer so `SceneTex` elision never commits
+    /// to a capture that fails to allocate at draw time.
+    reserved_capture: Option<ReservedShaderCapture>,
     /// Retained ORE canvas recorded at runtime once this producer executes
     /// (or pre-rendered during planning for opaque `Scene3d` producers occluding
     /// earlier overlapping paint).
@@ -2492,14 +2494,16 @@ impl DirectOreBackdropState {
         key: DirectOreProducerKey,
         target_w: u32,
         target_h: u32,
-    ) -> Option<RenderCanvasHandle> {
+    ) -> Option<(RenderCanvasHandle, Option<(u32, u32)>)> {
         let slot = self.producers.iter_mut().find(|p| p.key == key)?;
         if slot
             .reserved_capture
             .as_ref()
-            .is_some_and(|(w, h, _)| *w == target_w && *h == target_h)
+            .is_some_and(|(w, h, _, _)| *w == target_w && *h == target_h)
         {
-            slot.reserved_capture.take().map(|(_, _, c)| c)
+            slot.reserved_capture
+                .take()
+                .map(|(_, _, c, clip_px)| (c, clip_px))
         } else {
             None
         }
@@ -4912,8 +4916,15 @@ impl DrawOrder {
                     vh,
                 );
                 if direct_backdrop.is_none()
-                    && let Some(cap) =
-                        self.begin_clamped_offscreen_capture(host, vw, vh, Mat2D::default())
+                    && let Some((cap, bucket_clip_px)) = self
+                        .begin_bucketed_clamped_offscreen_capture(
+                            host,
+                            factory,
+                            vw,
+                            vh,
+                            Mat2D::default(),
+                            crate::target_pool::MAX_POOL_TARGET_BYTES,
+                        )
                 {
                     push_offscreen_capture(
                         &mut effect_stack,
@@ -4930,6 +4941,9 @@ impl DrawOrder {
                         1.0,
                         1.0,
                     );
+                    if let Some(pushed) = effect_stack.last_mut() {
+                        pushed.bucket_clip_px = bucket_clip_px;
+                    }
                 }
             }
         }
@@ -5625,16 +5639,30 @@ impl DrawOrder {
             } else {
                 let cand = planned_candidates.get(job.producer_idx)?;
                 let reserved_capture = if let Some((tw, th)) = cand.capture_target_px {
-                    let Some(canvas) = self.target_pool.acquire(&mut *host.borrow_mut(), tw, th)
-                    else {
+                    let acquired = if let Some(bucket_cap) = cand.capture_bucket_cap {
+                        self.target_pool
+                            .acquire_bucketed_with_cap(
+                                &mut *host.borrow_mut(),
+                                tw,
+                                th,
+                                max_dim,
+                                bucket_cap,
+                            )
+                            .map(|(c, bw, bh)| (c, (bw > tw || bh > th).then_some((tw, th))))
+                    } else {
+                        self.target_pool
+                            .acquire(&mut *host.borrow_mut(), tw, th)
+                            .map(|c| (c, None))
+                    };
+                    let Some((canvas, clip_px)) = acquired else {
                         for spec in &producers {
-                            if let Some((_, _, h)) = spec.reserved_capture.as_ref() {
+                            if let Some((_, _, h, _)) = spec.reserved_capture.as_ref() {
                                 self.target_pool.release_unused(h);
                             }
                         }
                         return None;
                     };
-                    Some((tw, th, canvas))
+                    Some((tw, th, canvas, clip_px))
                 } else {
                     None
                 };
@@ -5677,7 +5705,7 @@ impl DrawOrder {
                     }
                 } else {
                     for spec in &producers {
-                        if let Some((_, _, h)) = spec.reserved_capture.as_ref() {
+                        if let Some((_, _, h, _)) = spec.reserved_capture.as_ref() {
                             self.target_pool.release_unused(h);
                         }
                     }
@@ -5983,6 +6011,7 @@ impl DrawOrder {
             .borrow_mut()
             .begin_canvas_content(canvas.clone(), 0x0000_0000)
         else {
+            self.target_pool.release_unused(&canvas);
             return false;
         };
         let bucket_clip_px = (target_w > plan.geom.exact_w || target_h > plan.geom.exact_h)
@@ -6149,28 +6178,32 @@ impl DrawOrder {
     }
 
     #[inline(never)]
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn begin_offscreen_capture_with_canvas(
         host: DeferredCanvasHostHandle,
         canvas: RenderCanvasHandle,
+        factory: &mut dyn Factory,
         w: f32,
         h: f32,
         world: Mat2D,
-        target_w: u32,
-        target_h: u32,
-    ) -> Option<(
-        DeferredCanvasHostHandle,
-        RenderCanvasHandle,
-        Box<dyn Renderer>,
-        Mat2D,
-        f32,
-        f32,
-    )> {
+        exact_w: u32,
+        exact_h: u32,
+        bucket_clip_px: Option<(u32, u32)>,
+    ) -> Option<OffscreenCaptureTarget> {
         let mut cap_renderer = host
             .borrow_mut()
             .begin_canvas_content(canvas.clone(), 0x0000_0000)?;
-        let sx = target_w as f32 / w;
-        let sy = target_h as f32 / h;
+        if let Some((clip_w, clip_h)) = bucket_clip_px {
+            let mut raw = RawPath::default();
+            raw.add_rect(
+                Aabb::new(0.0, 0.0, clip_w as f32, clip_h as f32),
+                nux_kernels::math::path_types::PathDirection::Clockwise,
+            );
+            let clip_rp = make_nonzero_render_path(factory, &raw);
+            cap_renderer.clip_path(clip_rp.as_ref());
+        }
+        let sx = exact_w as f32 / w;
+        let sy = exact_h as f32 / h;
         let inv_world = RenderMat2D(*world.values())
             .invert()
             .unwrap_or(RenderMat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
@@ -6188,91 +6221,92 @@ impl DrawOrder {
         Some((host, canvas, cap_renderer, capture_xform, sx, sy))
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     fn begin_offscreen_capture(
-        &mut self,
-        host: DeferredCanvasHostHandle,
-        w: f32,
-        h: f32,
-        world: Mat2D,
-        target_w: u32,
-        target_h: u32,
-    ) -> Option<(
-        DeferredCanvasHostHandle,
-        RenderCanvasHandle,
-        Box<dyn Renderer>,
-        Mat2D,
-        f32,
-        f32,
-    )> {
-        let canvas = self
-            .target_pool
-            .acquire(&mut *host.borrow_mut(), target_w, target_h)?;
-        Self::begin_offscreen_capture_with_canvas(host, canvas, w, h, world, target_w, target_h)
-    }
-
-    #[inline(never)]
-    fn begin_clamped_offscreen_capture(
-        &mut self,
-        host: DeferredCanvasHostHandle,
-        w: f32,
-        h: f32,
-        world: Mat2D,
-    ) -> Option<(
-        DeferredCanvasHostHandle,
-        RenderCanvasHandle,
-        Box<dyn Renderer>,
-        Mat2D,
-        f32,
-        f32,
-    )> {
-        let max_dim = host.borrow().max_canvas_dim().max(1);
-        let dpi = self.pixel_ratio.max(1.0);
-        let mut req_w = (w * dpi).ceil();
-        let mut req_h = (h * dpi).ceil();
-        let longest = req_w.max(req_h);
-        if longest > max_dim as f32 {
-            let fit = max_dim as f32 / longest;
-            req_w = (req_w * fit).floor();
-            req_h = (req_h * fit).floor();
-        }
-        let target_w = req_w.max(1.0).min(max_dim as f32) as u32;
-        let target_h = req_h.max(1.0).min(max_dim as f32) as u32;
-        self.begin_offscreen_capture(host, w, h, world, target_w, target_h)
-    }
-
-    /// Acquires a pooled offscreen canvas for `PushIsolation` and `PushFilter`
-    /// captures via [`OffscreenTargetPool::acquire_for_isolation`]: exact-sized
-    /// on static allocations, slack-reused on shrinking bounds, and 64px-bucketed
-    /// on active upward growth so translating/viewport-clamped/resizing containers
-    /// do not reallocate GPU textures every frame.
-    ///
-    /// Preserves exact pixel density (`sx = exact_w / w`, `sy = exact_h / h`) and
-    /// clips the capture renderer to `[0..exact_w, 0..exact_h]` whenever the
-    /// reused canvas is larger than `(exact_w, exact_h)` so padding stays
-    /// transparent (`0x0000_0000`).
-    #[inline(never)]
-    fn begin_bucketed_isolation_capture(
         &mut self,
         host: DeferredCanvasHostHandle,
         factory: &mut dyn Factory,
         w: f32,
         h: f32,
         world: Mat2D,
-    ) -> Option<(OffscreenCaptureTarget, Option<(u32, u32)>)> {
-        self.begin_bucketed_isolation_capture_with_cap(
+        target_w: u32,
+        target_h: u32,
+    ) -> Option<OffscreenCaptureTarget> {
+        let canvas = self
+            .target_pool
+            .acquire(&mut *host.borrow_mut(), target_w, target_h)?;
+        match Self::begin_offscreen_capture_with_canvas(
             host,
+            canvas.clone(),
             factory,
             w,
             h,
             world,
-            crate::target_pool::MAX_POOL_TARGET_BYTES,
-        )
+            target_w,
+            target_h,
+            None,
+        ) {
+            Some(opened) => Some(opened),
+            None => {
+                self.target_pool.release_unused(&canvas);
+                None
+            }
+        }
     }
 
+    /// Acquires a 64px-bucketed pooled offscreen canvas for explicit device-pixel
+    /// active dimensions `(exact_w, exact_h)` via
+    /// [`OffscreenTargetPool::acquire_bucketed_with_cap`], clearing the entire
+    /// backing canvas to transparent black and clipping capture draws strictly to
+    /// `[0..exact_w, 0..exact_h]` whenever the pooled backing exceeds `(exact_w, exact_h)`.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn begin_bucketed_isolation_capture_with_cap(
+    fn begin_bucketed_offscreen_capture_px(
+        &mut self,
+        host: DeferredCanvasHostHandle,
+        factory: &mut dyn Factory,
+        w: f32,
+        h: f32,
+        world: Mat2D,
+        exact_w: u32,
+        exact_h: u32,
+        max_dim: u32,
+        max_bucket_bytes: u64,
+    ) -> Option<(OffscreenCaptureTarget, Option<(u32, u32)>)> {
+        let (canvas, target_w, target_h) = self.target_pool.acquire_bucketed_with_cap(
+            &mut *host.borrow_mut(),
+            exact_w,
+            exact_h,
+            max_dim,
+            max_bucket_bytes,
+        )?;
+        let bucket_clip_px =
+            (target_w > exact_w || target_h > exact_h).then_some((exact_w, exact_h));
+        match Self::begin_offscreen_capture_with_canvas(
+            host,
+            canvas.clone(),
+            factory,
+            w,
+            h,
+            world,
+            exact_w,
+            exact_h,
+            bucket_clip_px,
+        ) {
+            Some(opened) => Some((opened, bucket_clip_px)),
+            None => {
+                self.target_pool.release_unused(&canvas);
+                None
+            }
+        }
+    }
+
+    /// Computes DPI-scaled, `max_canvas_dim()`-clamped active dimensions for
+    /// logical `(w, h)` and opens a 64px-bucketed pooled capture via
+    /// [`Self::begin_bucketed_offscreen_capture_px`].
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn begin_bucketed_clamped_offscreen_capture(
         &mut self,
         host: DeferredCanvasHostHandle,
         factory: &mut dyn Factory,
@@ -6293,47 +6327,52 @@ impl DrawOrder {
         }
         let exact_w = req_w.max(1.0).min(max_dim as f32) as u32;
         let exact_h = req_h.max(1.0).min(max_dim as f32) as u32;
-        let sx = exact_w as f32 / w;
-        let sy = exact_h as f32 / h;
-
-        let (canvas, target_w, target_h) = self.target_pool.acquire_for_isolation_with_cap(
-            &mut *host.borrow_mut(),
+        self.begin_bucketed_offscreen_capture_px(
+            host,
+            factory,
+            w,
+            h,
+            world,
             exact_w,
             exact_h,
             max_dim,
             max_bucket_bytes,
-        )?;
-        let mut cap_renderer = host
-            .borrow_mut()
-            .begin_canvas_content(canvas.clone(), 0x0000_0000)?;
-        let bucket_clip_px = (target_w > exact_w || target_h > exact_h).then_some((exact_w, exact_h));
-        if let Some((clip_w, clip_h)) = bucket_clip_px {
-            let mut raw = RawPath::default();
-            raw.add_rect(
-                Aabb::new(0.0, 0.0, clip_w as f32, clip_h as f32),
-                nux_kernels::math::path_types::PathDirection::Clockwise,
-            );
-            let clip_rp = make_nonzero_render_path(factory, &raw);
-            cap_renderer.clip_path(clip_rp.as_ref());
-        }
-        let inv_world = RenderMat2D(*world.values())
-            .invert()
-            .unwrap_or(RenderMat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
-        let inv_mat = Mat2D::new(
-            inv_world.0[0],
-            inv_world.0[1],
-            inv_world.0[2],
-            inv_world.0[3],
-            inv_world.0[4],
-            inv_world.0[5],
-        );
-        #[allow(clippy::arithmetic_side_effects)]
-        let capture_xform = Mat2D::from_scale(sx, sy) * inv_mat;
-        cap_renderer.transform(RenderMat2D(*capture_xform.values()));
-        Some((
-            (host, canvas, cap_renderer, capture_xform, sx, sy),
-            bucket_clip_px,
-        ))
+        )
+    }
+
+    /// Acquires a 64px-bucketed pooled offscreen canvas for `PushIsolation` and
+    /// `PushFilter` captures.
+    #[inline(never)]
+    fn begin_bucketed_isolation_capture(
+        &mut self,
+        host: DeferredCanvasHostHandle,
+        factory: &mut dyn Factory,
+        w: f32,
+        h: f32,
+        world: Mat2D,
+    ) -> Option<(OffscreenCaptureTarget, Option<(u32, u32)>)> {
+        self.begin_bucketed_clamped_offscreen_capture(
+            host,
+            factory,
+            w,
+            h,
+            world,
+            crate::target_pool::MAX_POOL_TARGET_BYTES,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn begin_bucketed_isolation_capture_with_cap(
+        &mut self,
+        host: DeferredCanvasHostHandle,
+        factory: &mut dyn Factory,
+        w: f32,
+        h: f32,
+        world: Mat2D,
+        max_bucket_bytes: u64,
+    ) -> Option<(OffscreenCaptureTarget, Option<(u32, u32)>)> {
+        self.begin_bucketed_clamped_offscreen_capture(host, factory, w, h, world, max_bucket_bytes)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6444,6 +6483,7 @@ impl DrawOrder {
                         allow_interleaved_ore,
                     );
                     let mut capture_target = None;
+                    let mut bucket_clip_px = None;
                     let mut fallback_unshaded = false;
                     let next_backdrop_depth =
                         top_cap.map_or(0, |c| c.backdrop_depth.saturating_add(1));
@@ -6470,9 +6510,8 @@ impl DrawOrder {
                         {
                             let max_dim = host.borrow().max_canvas_dim().max(1);
                             // Snap sub-1e-3px `inv_owner * world` float round-trip noise before
-                            // ceiling so rotating/scaling ancestors do not jitter exact-size
-                            // `nux_layer` captures by +1px, while preserving exact 1:1 pixel
-                            // density (authored shaders sample `nux_layer` across full [0..1]).
+                            // ceiling so rotating/scaling ancestors do not jitter active capture
+                            // dimensions by +1px, while preserving exact 1:1 pixel density.
                             let snap_ceil_px = |v: f32| -> f32 {
                                 if v <= 1.0 { v.ceil() } else { (v - 1e-3).ceil() }
                             };
@@ -6486,6 +6525,14 @@ impl DrawOrder {
                                 let total_bytes = shaders
                                     .effect_total_target_bytes(shader_id, w, h, target_w, target_h);
                                 if total_bytes <= crate::shader::MAX_SHADER_AGGREGATE_TARGET_BYTES {
+                                    let exact_capture_bytes = u64::from(target_w)
+                                        .saturating_mul(u64::from(target_h))
+                                        .saturating_mul(4);
+                                    let shader_retained_bytes =
+                                        total_bytes.saturating_sub(exact_capture_bytes);
+                                    let max_bucket_bytes =
+                                        crate::shader::MAX_SHADER_AGGREGATE_TARGET_BYTES
+                                            .saturating_sub(shader_retained_bytes);
                                     let reserved = if effect_stack.is_empty() {
                                         direct_backdrop.as_deref_mut().and_then(|db| {
                                             db.take_reserved_capture(
@@ -6500,18 +6547,21 @@ impl DrawOrder {
                                     } else {
                                         None
                                     };
-                                    capture_target = if let Some(canvas) = reserved {
+                                    capture_target = if let Some((canvas, res_clip_px)) = reserved {
                                         if let Some(opened) =
                                             Self::begin_offscreen_capture_with_canvas(
                                                 host.clone(),
                                                 canvas.clone(),
+                                                factory,
                                                 w,
                                                 h,
                                                 world,
                                                 target_w,
                                                 target_h,
+                                                res_clip_px,
                                             )
                                         {
+                                            bucket_clip_px = res_clip_px;
                                             Some(opened)
                                         } else {
                                             // `begin_canvas_content` rejected the local-sized
@@ -6531,26 +6581,48 @@ impl DrawOrder {
                                                 .unwrap_or(0.0);
                                             if vw > 0.0
                                                 && vh > 0.0
-                                                && let Some(fb) = self
-                                                    .begin_clamped_offscreen_capture(
+                                                && let Some((fb, fb_clip_px)) = self
+                                                    .begin_bucketed_clamped_offscreen_capture(
                                                         host,
+                                                        factory,
                                                         vw,
                                                         vh,
                                                         Mat2D::default(),
+                                                        crate::target_pool::MAX_POOL_TARGET_BYTES,
                                                     )
                                             {
                                                 w = vw;
                                                 h = vh;
                                                 world = Mat2D::default();
                                                 fallback_unshaded = true;
+                                                bucket_clip_px = fb_clip_px;
                                                 Some(fb)
                                             } else {
                                                 None
                                             }
                                         }
+                                    } else if shaders.effect_supports_bucketed_layer(shader_id) {
+                                        if let Some((opened, clip_px)) = self
+                                            .begin_bucketed_offscreen_capture_px(
+                                                host,
+                                                factory,
+                                                w,
+                                                h,
+                                                world,
+                                                target_w,
+                                                target_h,
+                                                max_dim,
+                                                max_bucket_bytes,
+                                            )
+                                        {
+                                            bucket_clip_px = clip_px;
+                                            Some(opened)
+                                        } else {
+                                            None
+                                        }
                                     } else {
                                         self.begin_offscreen_capture(
-                                            host, w, h, world, target_w, target_h,
+                                            host, factory, w, h, world, target_w, target_h,
                                         )
                                     };
                                 }
@@ -6573,10 +6645,11 @@ impl DrawOrder {
                         composite_opacity,
                         world_opacity,
                     );
-                    if fallback_unshaded
-                        && let Some(pushed) = effect_stack.last_mut()
-                    {
-                        pushed.fallback_unshaded = true;
+                    if let Some(pushed) = effect_stack.last_mut() {
+                        pushed.bucket_clip_px = bucket_clip_px;
+                        if fallback_unshaded {
+                            pushed.fallback_unshaded = true;
+                        }
                     }
                 }
                 return;
@@ -6604,6 +6677,7 @@ impl DrawOrder {
                             capture.world,
                             capture.opacity,
                             Some(canvas),
+                            capture.bucket_clip_px,
                             media,
                             videos,
                             renderer,
@@ -6945,12 +7019,15 @@ impl DrawOrder {
                             .unwrap_or(0.0);
                         if vw > 0.0
                             && vh > 0.0
-                            && let Some(cap) = self.begin_clamped_offscreen_capture(
-                                host,
-                                vw,
-                                vh,
-                                Mat2D::default(),
-                            )
+                            && let Some((cap, bucket_clip_px)) = self
+                                .begin_bucketed_clamped_offscreen_capture(
+                                    host,
+                                    factory,
+                                    vw,
+                                    vh,
+                                    Mat2D::default(),
+                                    crate::target_pool::MAX_POOL_TARGET_BYTES,
+                                )
                         {
                             push_offscreen_capture(
                                 effect_stack,
@@ -6967,6 +7044,9 @@ impl DrawOrder {
                                 1.0,
                                 1.0,
                             );
+                            if let Some(pushed) = effect_stack.last_mut() {
+                                pushed.bucket_clip_px = bucket_clip_px;
+                            }
                         }
                     }
                     return;
@@ -6978,6 +7058,7 @@ impl DrawOrder {
                 let next_backdrop_depth =
                     effective_backdrop_depth(effect_stack, node).saturating_add(1);
                 let mut capture_target = None;
+                let mut bucket_clip_px = None;
                 let dpi = self.pixel_ratio.max(1.0);
                 let (base_w, base_h) = shader_node_dimensions(tree, layout, transforms, node);
                 let mut w = base_w;
@@ -7017,8 +7098,19 @@ impl DrawOrder {
                             if min_x != 0.0 || min_y != 0.0 {
                                 world = world * Mat2D::from_translate(min_x, min_y);
                             }
-                            capture_target =
-                                self.begin_clamped_offscreen_capture(host, w, h, world);
+                            if let Some((cap, clip_px)) = self
+                                .begin_bucketed_clamped_offscreen_capture(
+                                    host,
+                                    factory,
+                                    w,
+                                    h,
+                                    world,
+                                    crate::target_pool::MAX_POOL_TARGET_BYTES,
+                                )
+                            {
+                                capture_target = Some(cap);
+                                bucket_clip_px = clip_px;
+                            }
                         }
                     }
                 }
@@ -7036,6 +7128,9 @@ impl DrawOrder {
                     1.0,
                     parent_world_opacity.min(world_opacity),
                 );
+                if let Some(pushed) = effect_stack.last_mut() {
+                    pushed.bucket_clip_px = bucket_clip_px;
+                }
                 return;
             }
             DrawOp::PopBackdropRoot { node } => {
@@ -13112,6 +13207,7 @@ struct DirectOreCandidate {
     origin_px: (f32, f32),
     expected_active: (u32, u32),
     capture_target_px: Option<(u32, u32)>,
+    capture_bucket_cap: Option<u64>,
     scene3d_dims: Option<(Scene3dId, f32, f32)>,
     needs_opaque_precheck: bool,
     provably_opaque: bool,
@@ -13811,12 +13907,23 @@ impl DirectOreBackdropPlanner<'_> {
                             self.scene_sy,
                         )
                     {
+                        let capture_bucket_cap =
+                            self.shaders.effect_supports_bucketed_layer(shader_id).then(|| {
+                                let exact_capture_bytes = u64::from(target_w)
+                                    .saturating_mul(u64::from(target_h))
+                                    .saturating_mul(4);
+                                let shader_retained_bytes =
+                                    total_bytes.saturating_sub(exact_capture_bytes);
+                                crate::shader::MAX_SHADER_AGGREGATE_TARGET_BYTES
+                                    .saturating_sub(shader_retained_bytes)
+                            });
                         self.candidates.push(DirectOreCandidate {
                             key: DirectOreProducerKey::ShaderEffect { node, shader_id },
                             world_rect,
                             origin_px: (ox, oy),
                             expected_active: (act_w, act_h),
                             capture_target_px: Some((target_w, target_h)),
+                            capture_bucket_cap,
                             scene3d_dims: None,
                             needs_opaque_precheck: false,
                             provably_opaque: false,
@@ -14156,6 +14263,7 @@ impl DirectOreBackdropPlanner<'_> {
                                     origin_px: (ox, oy),
                                     expected_active: (act_w, act_h),
                                     capture_target_px: None,
+                                    capture_bucket_cap: None,
                                     scene3d_dims: None,
                                     needs_opaque_precheck: false,
                                     provably_opaque: false,
@@ -14207,6 +14315,7 @@ impl DirectOreBackdropPlanner<'_> {
                                     origin_px: (ox, oy),
                                     expected_active: (act_w, act_h),
                                     capture_target_px: None,
+                                    capture_bucket_cap: None,
                                     scene3d_dims: Some((scene3d_id, w, h)),
                                     needs_opaque_precheck: false,
                                     provably_opaque,
@@ -14258,6 +14367,7 @@ impl DirectOreBackdropPlanner<'_> {
                                     origin_px: (ox, oy),
                                     expected_active: (act_w, act_h),
                                     capture_target_px: None,
+                                    capture_bucket_cap: None,
                                     scene3d_dims: None,
                                     needs_opaque_precheck: false,
                                     provably_opaque: false,
