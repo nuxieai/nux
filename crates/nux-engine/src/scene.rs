@@ -7243,6 +7243,7 @@ impl Scene {
         marker_nodes: &[NodeIdx],
         factory: &mut dyn Factory,
     ) -> Vec<InterleavedDrawOp> {
+        self.draw_order.sync_render_domains(factory);
         self.shaders.prewarm_mounted_assets(factory);
         self.scene3d.prewarm_builtin_shaders(factory);
         self.scene3d.prewarm_registered_materials(factory);
@@ -7261,6 +7262,8 @@ impl Scene {
             &self.filters,
             marker_nodes,
         );
+        self.filters
+            .begin_frame_with_pool(Some(self.draw_order.output_pool_mut()));
         self.sweep_evicted_canvas_caches(factory);
         ops
     }
@@ -40686,6 +40689,122 @@ mod tests {
             let s_live = rm_scene.draw(&mut renderer, &mut rm_factory);
             assert_eq!(s_live.draw.shaders_drawn, 1);
             assert_eq!(rm_factory.ore_passes.get(), 1);
+        }
+
+        // --- 16. Regression (Round 2 P1 #1): Culled cached static image from Factory A
+        //         expiring on Factory B MUST NOT recycle its A-domain canvas into B's output_pool! ---
+        {
+            let mut dom_scene = Scene::with_size(200.0, 200.0);
+            dom_scene.set_pixel_ratio(1.0);
+            dom_scene.register_named_image(1, "dom_img", StubImg::new(96, 96));
+            let mut bdom = NxcbBuilder::new();
+            bdom.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 96.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 96.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_X, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 2)
+                .create(3, TYPE_BOX_FILTER, Some(ObjectRef::Id(1)), None)
+                .set_number(ObjectRef::Id(3), PROP_FILTER_SATURATE, 0.6)
+                .create(4, TYPE_IMAGE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(4), PROP_IMAGE_ASSET_ID, 1)
+                .create(5, TYPE_LAYOUT_PARTICIPANT, Some(ObjectRef::Id(4)), None)
+                .create(6, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(4)), None)
+                .set_unsigned(ObjectRef::Id(6), css_keys::WIDTH_KIND, 2)
+                .set_number(ObjectRef::Id(6), css_keys::WIDTH_KIND + 1, 100.0)
+                .set_unsigned(ObjectRef::Id(6), css_keys::HEIGHT_KIND, 2)
+                .set_number(ObjectRef::Id(6), css_keys::HEIGHT_KIND + 1, 100.0);
+            dom_scene.apply_command_buffer(&bdom.finish()).expect("dom scene");
+            dom_scene.advance(0.0);
+
+            let mut fac_a = CountingOreFactory::new();
+            let mut fac_b = CountingOreFactory::new();
+            let s_a = dom_scene.draw(&mut renderer, &mut fac_a);
+            assert_eq!(s_a.draw.filters_applied, 1);
+            assert_eq!(dom_scene.filters.cached_static_image_count(), 1);
+
+            // Cull the box via opacity=0 (without sleeping, so static cache survives until TTL!)
+            let mut hide = NxcbBuilder::new();
+            hide.set_number(ObjectRef::Id(1), PROP_OPACITY, 0.0);
+            dom_scene.apply_command_buffer(&hide.finish()).expect("hide");
+            dom_scene.advance(0.0);
+
+            // Render on Factory B for `STATIC_IMAGE_FILTER_IDLE_EVICT_FRAMES + 2` frames:
+            // the culled Factory A cached image expires during `FilterTable::begin_frame_with_pool`,
+            // and its Factory A canvas MUST be discarded rather than entering Factory B's output_pool!
+            for _ in 0..(STATIC_IMAGE_FILTER_IDLE_EVICT_FRAMES + 2) {
+                let _ = dom_scene.draw(&mut renderer, &mut fac_b);
+            }
+            assert_eq!(dom_scene.filters.cached_static_image_count(), 0);
+            assert_eq!(
+                dom_scene.draw_order.output_pool().retained_count(),
+                0,
+                "expired Factory A cached image must NEVER enter Factory B's output_pool"
+            );
+        }
+
+        // --- 17. Regression (Round 2 P2 #6): Interleaved draw advances FilterScratchPool
+        //         so managed mode is active and idle scratch evicts cleanly! ---
+        {
+            let mut il_scene = Scene::with_size(200.0, 200.0);
+            il_scene.set_pixel_ratio(1.0);
+            let mut bil = NxcbBuilder::new();
+            bil.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 96.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 96.0)
+                .create(3, TYPE_BOX_FILTER, Some(ObjectRef::Id(1)), None)
+                .set_number(ObjectRef::Id(3), PROP_FILTER_BLUR, 8.0)
+                .create(4, TYPE_FILL, Some(ObjectRef::Id(1)), None)
+                .create(5, TYPE_SOLID_COLOR, Some(ObjectRef::Id(4)), None)
+                .set_color(ObjectRef::Id(5), PROP_SOLID_COLOR_VALUE, 0xFF22_88CC);
+            il_scene.apply_command_buffer(&bil.finish()).expect("il scene");
+            il_scene.advance(0.0);
+
+            let mut il_factory = CountingOreFactory::new();
+            let ops = il_scene.prepare_interleaved_draw_ops(&[], &mut il_factory);
+            for op in ops {
+                if let crate::draw_order::InterleavedDrawOp::Op(draw_op) = op {
+                    il_scene.execute_draw_op(draw_op, &mut renderer, &mut il_factory);
+                }
+            }
+            assert!(
+                il_scene.filters.total_retained_gpu_bytes() > 0,
+                "interleaved blur draw must populate shared filter scratch"
+            );
+            // Switch blur to 0 (color-only) and drive `FILTER_SCRATCH_IDLE_EVICT_FRAMES`
+            // interleaved frames -> managed scratch stays warm across Frame 1 (not discarded
+            // immediately like unmanaged mode!) and evicts cleanly at the idle TTL!
+            let mut cm_only = NxcbBuilder::new();
+            cm_only
+                .set_number(ObjectRef::Id(3), PROP_FILTER_BLUR, 0.0)
+                .set_number(ObjectRef::Id(3), PROP_FILTER_SATURATE, 0.5);
+            il_scene.apply_command_buffer(&cm_only.finish()).expect("cm only");
+            il_scene.advance(0.0);
+            let ops1 = il_scene.prepare_interleaved_draw_ops(&[], &mut il_factory);
+            for op in ops1 {
+                if let crate::draw_order::InterleavedDrawOp::Op(draw_op) = op {
+                    il_scene.execute_draw_op(draw_op, &mut renderer, &mut il_factory);
+                }
+            }
+            assert!(
+                il_scene.filters.total_retained_gpu_bytes() > 0,
+                "interleaved prepare must enable managed scratch mode so color-only frame does not immediately discard blur scratch"
+            );
+            for _ in 0..nux_render_api::FILTER_SCRATCH_IDLE_EVICT_FRAMES {
+                let _ = il_scene.prepare_interleaved_draw_ops(&[], &mut il_factory);
+            }
+            assert_eq!(
+                il_scene.filters.total_retained_gpu_bytes(),
+                0,
+                "interleaved prepare must advance scratch frame counter so idle scratch evicts at TTL"
+            );
         }
     }
 

@@ -8,7 +8,10 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use crate::{ColorInt, GUARANTEED_TEXTURE_SIZE, RenderCanvas, RenderImage, Renderer};
+use crate::{
+    ColorInt, Factory, GUARANTEED_TEXTURE_SIZE, PersistentFactoryWeak, RenderCanvas, RenderImage,
+    Renderer,
+};
 
 pub type OreContextHandle = Rc<RefCell<dyn nux_ore_metal::context::ContextApi>>;
 pub type WeakOreContextHandle = Weak<RefCell<dyn nux_ore_metal::context::ContextApi>>;
@@ -185,6 +188,63 @@ pub trait DeferredCanvasHost {
     }
 }
 
+/// Non-owning identity of the rendering domain (`render_context` /
+/// `persistent_context` and stable underlying ORE context) that allocated a
+/// [`RenderCanvasHandle`]. Stored on retained surfaces and checked when
+/// recycling into a [`RenderCanvasPool`] so canvases allocated on one device
+/// or renderer can never enter another device's pool.
+#[derive(Clone, Default)]
+pub struct CanvasDomainTag {
+    render_ctx: Option<PersistentFactoryWeak>,
+    ore: Option<WeakOreContextHandle>,
+}
+
+impl CanvasDomainTag {
+    /// Captures the active rendering domain of `factory`.
+    pub fn from_factory(factory: &mut dyn Factory) -> Self {
+        let render_ctx = factory
+            .render_context()
+            .or_else(|| factory.persistent_context())
+            .map(|c| c.downgrade());
+        let ore = factory.ore().as_ref().map(stable_ore_weak);
+        Self { render_ctx, ore }
+    }
+
+    /// Returns `true` when this domain is bound to a concrete `render_context`
+    /// or ORE context (as opposed to a stateless headless mock factory).
+    #[inline]
+    pub fn is_bound_to_context(&self) -> bool {
+        self.render_ctx.is_some() || self.ore.is_some()
+    }
+
+    /// Returns `true` when any bound `render_context` or ORE handle has already
+    /// been destroyed.
+    #[inline]
+    pub fn is_dead(&self) -> bool {
+        self.render_ctx.as_ref().is_some_and(|w| !w.is_alive())
+            || self.ore.as_ref().is_some_and(|w| w.upgrade().is_none())
+    }
+
+    /// Returns `true` when both `self` and `other` belong to the exact same
+    /// live rendering domain (ABA-proof via `Weak::upgrade` + `Rc::ptr_eq`).
+    pub fn matches(&self, other: &Self) -> bool {
+        let ctx_matches = match (&self.render_ctx, &other.render_ctx) {
+            (Some(a), Some(b)) => a.ptr_eq_live(b),
+            (None, None) => true,
+            _ => false,
+        };
+        let ore_matches = match (&self.ore, &other.ore) {
+            (Some(a), Some(b)) => a
+                .upgrade()
+                .zip(b.upgrade())
+                .is_some_and(|(ra, rb)| weak_ore_matches(&stable_ore_weak(&ra), &rb)),
+            (None, None) => true,
+            _ => false,
+        };
+        ctx_matches && ore_matches
+    }
+}
+
 /// Frame-managed pool of offscreen [`RenderCanvasHandle`] targets exposed by
 /// `nux-engine`'s `OffscreenTargetPool` so `nux-render-api` GPU runners
 /// ([`crate::FilterGpuCache`], [`crate::ShaderHookGpuCache`]) can lease
@@ -239,7 +299,15 @@ pub trait RenderCanvasPool {
 
     /// Recycles a retired, resized, or evicted retained canvas back into the pool
     /// so future frames reuse its GPU backing textures instead of destroying them.
-    fn recycle_retained_canvas(&mut self, canvas: RenderCanvasHandle);
+    ///
+    /// When `domain` is supplied (or the pool is bound to a concrete render
+    /// domain), implementations MUST discard canvases whose originating domain
+    /// does not match the pool's active render domain.
+    fn recycle_retained_canvas(
+        &mut self,
+        canvas: RenderCanvasHandle,
+        domain: Option<&CanvasDomainTag>,
+    );
 }
 
 #[cfg(test)]

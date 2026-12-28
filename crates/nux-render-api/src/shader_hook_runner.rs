@@ -731,7 +731,7 @@ pub(crate) fn insert_cached_canvas_view(
     );
 }
 
-pub(crate) const MAX_CACHED_SHARED_CANVAS_VIEWS: usize = 32;
+pub(crate) const MAX_CACHED_SHARED_CANVAS_VIEWS: usize = 256;
 
 /// Weak-keyed cache of wrapped ORE canvas sample and color-attachment views
 /// shared across surfaces in a scene GPU cache (`FilterGpuCache` or
@@ -841,10 +841,15 @@ pub(crate) fn recycle_retained_target<'p>(
     pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
 ) {
     // Drop ORE view BEFORE recycling or dropping the underlying canvas.
-    let RetainedTarget { view, canvas, .. } = target;
+    let RetainedTarget {
+        view,
+        canvas,
+        domain,
+        ..
+    } = target;
     drop(view);
     if let Some(p) = pool {
-        p.recycle_retained_canvas(canvas);
+        p.recycle_retained_canvas(canvas, Some(&domain));
     }
 }
 
@@ -864,6 +869,7 @@ pub(crate) struct RetainedTarget {
     // Drop consumer-before-producer: ORE target view drops before underlying canvas.
     pub(crate) view: AnyResourceHandle,
     pub(crate) canvas: RenderCanvasHandle,
+    pub(crate) domain: crate::CanvasDomainTag,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) active_width: u32,
@@ -4054,17 +4060,19 @@ pub(crate) fn apply_retained_target_decision_with_pool<'p>(
                 };
                 (bw, bh, Rc::new(RefCell::new(boxed)))
             };
+            let domain = crate::CanvasDomainTag::from_factory(factory);
             factory.ensure_canvas_backing(&canvas);
             let info = canvas_texture_info(&canvas);
             let Some(view) = (unsafe { ore.borrow_mut().wrapCanvasTextureInfo(info) }) else {
                 if let Some(p) = pool.as_deref_mut() {
-                    p.recycle_retained_canvas(canvas);
+                    p.recycle_retained_canvas(canvas, Some(&domain));
                 }
                 return Err("shader hook render canvas could not be wrapped".to_owned());
             };
             if let Some(old) = slot.replace(RetainedTarget {
                 canvas,
                 view,
+                domain,
                 width: final_bw,
                 height: final_bh,
                 active_width: width,
@@ -8130,7 +8138,11 @@ mod tests {
                 let c = self.available.remove(pos);
                 Some((c, width, height))
             }
-            fn recycle_retained_canvas(&mut self, canvas: RenderCanvasHandle) {
+            fn recycle_retained_canvas(
+                &mut self,
+                canvas: RenderCanvasHandle,
+                _domain: Option<&crate::CanvasDomainTag>,
+            ) {
                 if Rc::strong_count(&canvas) == 1 {
                     self.available.push(canvas);
                 } else {
@@ -8290,5 +8302,89 @@ mod tests {
             avail_before_retire + 2,
             "retiring feedback shader must recycle both front and prev canvases back into pool"
         );
+
+        // Regression (Round 2 P2 #5): SharedCanvasViewCache accommodates > 32
+        // simultaneous pooled outputs (e.g. 40 animated shaders across multiple
+        // size buckets) without Belady LRU wrap thrashing!
+        let mut many_pool = HookTestPool::new();
+        let mut many_states: Vec<ShaderHookSurfaceState> =
+            (0..40).map(|_| ShaderHookSurfaceState::default()).collect();
+        let dims_cycle = [(64u32, 64u32), (80, 80), (96, 96)];
+        // Warm Frame 0: 40 shaders allocate 40 pooled canvases + wrap 40 color views.
+        many_pool.begin_frame();
+        let tok_m0 = Arc::new(AtomicBool::new(false));
+        *token_slot.borrow_mut() = Some(Arc::clone(&tok_m0));
+        let mut m0_outs = Vec::new();
+        for (i, st) in many_states.iter_mut().enumerate() {
+            let (w, h) = dims_cycle[i % dims_cycle.len()];
+            let params = ShaderHookPassParams {
+                asset_id: 1,
+                artifact_bytes: &layer_rstb,
+                provenance: None,
+                interface: &layer_iface,
+                frame: NuxFrameUniforms::default(),
+                inputs_ubo: &ubo_bytes,
+                geometry: ShaderHookDrawGeometry::Quad,
+                paint_vertices: None,
+                width: w,
+                height: h,
+                has_feedback: false,
+                depth: false,
+                layer_canvas: Some(&pooled_layers[0]),
+                user_textures: &user_tex,
+                scissor_rect: None,
+                allow_capacity_reuse: false,
+                allow_user_texture_cache: true,
+            };
+            let out = cache
+                .execute_pass_with_pool(&mut factory, st, &params, Some(&mut many_pool), false)
+                .expect("40-shader f0")
+                .expect("out");
+            m0_outs.push(out.canvas);
+        }
+        tok_m0.store(true, Ordering::Release);
+        drop(m0_outs);
+        let wraps_after_40 = stats.borrow().wrap_canvas_color;
+        // Frames 1..=2 in identical order: 0 new color-view wraps (no >32 LRU thrash!).
+        for frame_i in 1..=2 {
+            many_pool.begin_frame();
+            let tok = Arc::new(AtomicBool::new(false));
+            *token_slot.borrow_mut() = Some(Arc::clone(&tok));
+            let mut outs = Vec::new();
+            for (i, st) in many_states.iter_mut().enumerate() {
+                let (w, h) = dims_cycle[i % dims_cycle.len()];
+                let params = ShaderHookPassParams {
+                    asset_id: 1,
+                    artifact_bytes: &layer_rstb,
+                    provenance: None,
+                    interface: &layer_iface,
+                    frame: NuxFrameUniforms::default(),
+                    inputs_ubo: &ubo_bytes,
+                    geometry: ShaderHookDrawGeometry::Quad,
+                    paint_vertices: None,
+                    width: w,
+                    height: h,
+                    has_feedback: false,
+                    depth: false,
+                    layer_canvas: Some(&pooled_layers[0]),
+                    user_textures: &user_tex,
+                    scissor_rect: None,
+                    allow_capacity_reuse: false,
+                    allow_user_texture_cache: true,
+                };
+                let out = cache
+                    .execute_pass_with_pool(&mut factory, st, &params, Some(&mut many_pool), false)
+                    .expect("40-shader warm")
+                    .expect("out");
+                outs.push(out.canvas);
+            }
+            tok.store(true, Ordering::Release);
+            drop(outs);
+            assert_eq!(
+                stats.borrow().wrap_canvas_color,
+                wraps_after_40,
+                "frame {frame_i}: 40 pooled shader outputs must incur 0 color-view LRU thrash"
+            );
+        }
     }
 }
