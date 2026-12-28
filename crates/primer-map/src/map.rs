@@ -365,6 +365,9 @@ pub struct MapPreviewProp {
     /// Whether the value is written out as a literal (including literal lists,
     /// shapes made by name, `none`, and `some(...)`).
     pub literal: bool,
+    /// Whether this prop was omitted on the preview's use and filled from its
+    /// declared default or implicit `option<T>` `none`.
+    pub omitted: bool,
     /// The starting value evaluated for the machine, with shape and field names.
     pub value: MapPreviewValue,
 }
@@ -597,6 +600,9 @@ pub struct MapShape {
     pub name: String,
     pub file: u32,
     pub fields: Vec<String>,
+    /// Field names that declare an explicit `= <default>` expression (so
+    /// omitting them differs from writing explicit `none`).
+    pub defaulted_fields: Vec<String>,
     pub in_files: Vec<u32>,
 }
 
@@ -1242,7 +1248,16 @@ impl Map {
                 comma(&mut out, file_at);
                 let _ = write!(out, "{file}");
             }
-            out.push_str("]}");
+            out.push(']');
+            if !shape.defaulted_fields.is_empty() {
+                out.push_str(",\"defaultedFields\":[");
+                for (df_at, field) in shape.defaulted_fields.iter().enumerate() {
+                    comma(&mut out, df_at);
+                    out.push_str(&json_string(field));
+                }
+                out.push(']');
+            }
+            out.push('}');
         }
         out.push_str("],\"components\":[");
         for (at, component) in self.components.iter().enumerate() {
@@ -1607,7 +1622,11 @@ impl MapPreview {
                 json_string(prop.ty.as_str())
             );
             extent(out, &prop.at);
-            let _ = write!(out, ",\"literal\":{},\"value\":", prop.literal);
+            let _ = write!(out, ",\"literal\":{}", prop.literal);
+            if prop.omitted {
+                out.push_str(",\"omitted\":true");
+            }
+            out.push_str(",\"value\":");
             preview_value_json(out, &prop.value);
             out.push('}');
         }

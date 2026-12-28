@@ -8574,15 +8574,27 @@ impl<'a> Checker<'a> {
         let shape_depths = self.shape_depths;
         let shapes = meter
             .each(self.shapes.into_iter().enumerate())
-            .map(|(index, info)| out::ShapeDecl {
-                file: FileId(info.file),
-                span: info.syntax.span,
-                name: info.syntax.name.clone(),
-                label: info.label,
-                fields: info.fields,
-                holds_entry: shape_entries.get(index).copied().unwrap_or(false),
-                depth: shape_depths.get(index).copied().unwrap_or(1),
-                in_files: shape_in_files.get_mut(index).map(std::mem::take).unwrap_or_default(),
+            .map(|(index, info)| {
+                let defaulted_fields = meter
+                    .each(info.fields.iter().enumerate())
+                    .filter_map(|(f_idx, field)| {
+                        info.defaults
+                            .get(f_idx)
+                            .is_some_and(Option::is_some)
+                            .then(|| field.name.text.clone())
+                    })
+                    .collect();
+                out::ShapeDecl {
+                    file: FileId(info.file),
+                    span: info.syntax.span,
+                    name: info.syntax.name.clone(),
+                    label: info.label,
+                    fields: info.fields,
+                    defaulted_fields,
+                    holds_entry: shape_entries.get(index).copied().unwrap_or(false),
+                    depth: shape_depths.get(index).copied().unwrap_or(1),
+                    in_files: shape_in_files.get_mut(index).map(std::mem::take).unwrap_or_default(),
+                }
             })
             .collect();
         let resources = meter
