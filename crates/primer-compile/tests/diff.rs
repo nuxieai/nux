@@ -969,5 +969,362 @@ component App
         !diff_programs(&ob, &obr).is_empty(),
         "swapping export operation if/else returns must surface in diff"
     );
+
+    // 4. Deep (>64) binary operator swap (`1 + 0` vs `1 - 0` at the leaf) must not collide.
+    let op_after_op = op_before.replacen("1 + 0", "1 - 0", 1);
+    let oo = check_ok(&[("main.pr", op_after_op.as_str())]);
+    assert!(
+        !diff_programs(&ob, &oo).is_empty(),
+        "deep (>64) leaf binary operator change (+ -> -) must surface under hash_expr"
+    );
+}
+
+/// Regression for Round 2 review findings:
+/// 1. Route swipe resolution stays within page's own controls (ignoring child component IDs).
+/// 2. Swapping mutation `then` vs `else` bodies (same names) surfaces distinct polarity.
+/// 3. Nested server step answer changes propagate into awaited locals and unconditional answers.
+/// 4. Ternary navigation expression polarity swaps surface in diff.
+/// 5. Bound press arguments propagate resource capabilities to the control entry.
+/// 6. 14-derive doubling DAG stays compact and fast while detecting leaf edits.
+#[test]
+fn round2_swipe_namespace_mutation_polarity_server_answer_nav_ternary_press_needs_and_derive_dag() {
+    // 1. Route swipe namespace: child has `id="close"` wired to `buy`, page has `id="close"` wired to `close`.
+    let swipe_before = r#"
+use product, purchase, Purchase from "nux/store"
+
+routes nav
+  home "/"
+    sheet "/sheet"
+
+event client opened()
+
+component App
+  resource plan = product(ios="sku.pro")
+  mutation tx: Purchase then done else on_err
+  state closed = false
+
+  on opened
+    start
+
+  action start
+    nav = open(nav, path("sheet"))
+
+  action close
+    closed = true
+    nav = back(nav)
+
+  action buy
+    send tx = purchase(plan)
+
+  action done(result: Purchase)
+    closed = true
+
+  action on_err(err: Failure)
+    closed = false
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home()
+      if e.name == "sheet"
+        Sheet(close=close, buy=buy) presentation="sheet" swipe="close"
+
+component Home
+  view
+    text "Home"
+
+component ChildClose
+  props
+    act: action
+
+  view
+    button id="close" press=act
+      text "Child"
+
+component Sheet
+  props
+    close: action
+    buy: action
+
+  view
+    column
+      ChildClose(act=buy)
+      button id="close" press=close
+        text "Close"
+      button id="buy" press=buy
+        text "Buy"
+"#;
+    let swipe_after = swipe_before.replace("swipe=\"close\"", "swipe=\"buy\"");
+    let sb = check_ok(&[("main.pr", swipe_before)]);
+    let sa = check_ok(&[("main.pr", swipe_after.as_str())]);
+    let d_swipe = diff_programs(&sb, &sa);
+    assert!(
+        d_swipe.entries.iter().any(|e| {
+            e.key == "route:sheet::swipe"
+                && e.added_calls.iter().any(|c| c.target == "nux/store.purchase")
+        }),
+        "route swipe must resolve page's #close (not ChildClose's #close):\n{}",
+        d_swipe.text()
+    );
+
+    // 2. Swapping mutation `then` vs `else` bodies (same names) between `nav = back(nav)` and `exit`.
+    let mut_before = r#"
+use product, purchase, Purchase from "nux/store"
+
+routes nav
+  paywall "/"
+
+event client opened()
+
+component App
+  resource plan = product(ios="sku.pro")
+  mutation tx: Purchase then on_done else on_err
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("paywall"))
+
+  action buy
+    send tx = purchase(plan)
+
+  action on_done(result: Purchase)
+    nav = back(nav)
+
+  action on_err(err: Failure)
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "paywall"
+        Paywall(buy=buy)
+
+component Paywall
+  props
+    buy: action
+
+  view
+    button id="buy" press=buy
+      text "Buy"
+"#;
+    let mut_after = mut_before
+        .replace("  action on_done(result: Purchase)\n    nav = back(nav)\n\n  action on_err(err: Failure)\n    exit",
+                 "  action on_done(result: Purchase)\n    exit\n\n  action on_err(err: Failure)\n    nav = back(nav)");
+    let mb = check_ok(&[("main.pr", mut_before)]);
+    let ma = check_ok(&[("main.pr", mut_after.as_str())]);
+    assert!(
+        !diff_programs(&mb, &ma).is_empty(),
+        "swapping mutation then/else bodies must produce non-empty diff"
+    );
+
+    // 3. Nested server send answer change propagates through awaited local into downstream send.
+    let crm = r#"
+export shape Contact
+  id: string
+
+export send post_message(channel: string, text: string)  needs server
+"#;
+    let srv_before = r##"
+use post_message, Contact from "crm"
+
+routes nav
+  demo "/"
+
+event client opened()
+
+send make_contact(email: string): Contact  needs server
+  Contact(id=email)
+
+send book_call(email: string): Contact  needs server
+  let contact = make_contact(email=email)
+  post_message(channel="#sales", text=contact.id)
+  contact
+
+component Offer
+  mutation booked: Contact
+
+  on opened
+    begin
+
+  action begin
+    nav = push(nav, path("demo"))
+
+  action book
+    send booked = book_call(email="ana@example.com")
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "demo"
+        Demo(book=book)
+
+component Demo
+  props
+    book: action
+
+  view
+    button id="book" press=book
+      text "Book"
+"##;
+    let srv_after = srv_before.replace("Contact(id=email)", "Contact(id=\"constant\")");
+    let svb = check_ok(&[("main.pr", srv_before), ("crm.pr", crm)]);
+    let sva = check_ok(&[("main.pr", srv_after.as_str()), ("crm.pr", crm)]);
+    let d_srv = diff_programs(&svb, &sva);
+    assert!(
+        d_srv.entries.iter().any(|e| {
+            e.key == "view:demo::#book::press"
+                && e.added_calls
+                    .iter()
+                    .any(|c| c.target.ends_with("post_message") && c.args_fingerprint.contains("constant"))
+        }),
+        "nested server step answer change must propagate into downstream post_message args:\n{}",
+        d_srv.text()
+    );
+
+    // 4. Conditional ternary nav expression polarity swap.
+    let nav_before = r#"
+routes nav
+  home "/"
+  detail "/detail"
+
+event client opened()
+
+component App
+  state closed = false
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("home"))
+
+  action go_next
+    nav = closed ? back(nav) : push(nav, path("detail"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Page(act=go_next)
+      if e.name == "detail"
+        Page(act=go_next)
+
+component Page
+  props
+    act: action
+
+  view
+    button id="go" press=act
+      text "Go"
+"#;
+    let nav_after = nav_before.replace(
+        "nav = closed ? back(nav) : push(nav, path(\"detail\"))",
+        "nav = closed ? push(nav, path(\"detail\")) : back(nav)",
+    );
+    let nb = check_ok(&[("main.pr", nav_before)]);
+    let na = check_ok(&[("main.pr", nav_after.as_str())]);
+    assert!(
+        !diff_programs(&nb, &na).is_empty(),
+        "swapping ternary nav branches must produce non-empty diff"
+    );
+
+    // 5. Bound press arguments attribute resource capabilities to the control entry.
+    let res_lib_a = r#"
+export resource notice: string  needs alpha.read
+"#;
+    let res_lib_b = r#"
+export resource notice: string  needs beta.read
+"#;
+    let press_main = r#"
+use notice from "ext"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state last = ""
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("home"))
+
+  action save(msg: string)
+    last = msg
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(save=save, msg=notice)
+
+component Home
+  props
+    save: action(string)
+    msg: string
+
+  view
+    button id="save" press=save(msg)
+      text "Save"
+"#;
+    let pb = check_ok(&[("main.pr", press_main), ("ext.pr", res_lib_a)]);
+    let pa = check_ok(&[("main.pr", press_main), ("ext.pr", res_lib_b)]);
+    let d_press = diff_programs(&pb, &pa);
+    let save_entry = d_press
+        .entries
+        .iter()
+        .find(|e| e.key == "view:home::#save::press")
+        .expect("resource capability change on bound press arg must attribute to #save::press");
+    assert!(save_entry.added_needs.iter().any(|n| n == "beta.read"));
+    assert!(save_entry.removed_needs.iter().any(|n| n == "alpha.read"));
+
+    // 6. 14-derive doubling DAG stays compact and fast while still detecting leaf edits.
+    let mut dag_lines = String::from("  derive d0 = 1\n");
+    for i in 1..=14 {
+        let prev = i - 1;
+        dag_lines.push_str(&format!("  derive d{i} = d{prev} + d{prev}\n"));
+    }
+    let dag_before = format!(
+        r#"
+use product from "nux/store"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+{dag_lines}  resource plan = product(ios="sku.v1") when d14 > 0
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home()
+
+component Home
+  view
+    text "Home"
+"#
+    );
+    let dag_after = dag_before.replace("  derive d0 = 1\n", "  derive d0 = 2\n");
+    let db = check_ok(&[("main.pr", dag_before.as_str())]);
+    let da = check_ok(&[("main.pr", dag_after.as_str())]);
+    let d_dag = diff_programs(&db, &da);
+    assert!(
+        d_dag.entries.iter().any(|e| e.key == "resource:plan"),
+        "leaf edit in 14-derive doubling DAG must surface on resource:plan"
+    );
+    assert!(
+        d_dag.text().len() < 4096,
+        "14-derive doubling DAG diff output must stay compact (got {} bytes)",
+        d_dag.text().len()
+    );
 }
 
