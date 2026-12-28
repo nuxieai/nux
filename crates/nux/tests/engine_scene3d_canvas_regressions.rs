@@ -1505,3 +1505,1034 @@ fn non_haptic_canvases_skip_visibility_sweep_while_pending_haptic_still_cancels_
         }]
     );
 }
+
+#[test]
+fn deferred_session_scene3d_cached_bg1_reuses_backed_images_and_recovers_cleanly() {
+    use nux_ore_metal::context::{
+        ActiveRenderPass, CanvasTextureInfo, Context, ContextApi, FrameDescriptor, ReplayCaps,
+        ShaderTarget,
+    };
+    use nux_ore_metal::gpu_resource::{AnyResourceHandle, ResourceHandle};
+    use nux_ore_metal::ore_cmd::ore_deferred_resource::{
+        DeferredBindGroup, DeferredBindGroupLayout, DeferredBuffer, DeferredPipeline,
+        DeferredSampler, DeferredShaderModule, DeferredTexture, DeferredTextureView,
+    };
+    use nux_ore_metal::render_pass::RenderPassApi;
+    use nux_ore_metal::types::{
+        BindGroupDesc, BindGroupLayoutDesc, BufferDesc, Features, IndexFormat, PipelineDesc,
+        RenderPassDesc, SamplerDesc, ShaderModuleDesc, TextureDesc, TextureFormat, TextureViewDesc,
+        TextureViewDimension,
+    };
+    use nux_render_api::shader_asset::{
+        NUX_INTERFACE_SECTION, RSTB_MAGIC, RSTB_VERSION, WGSL_BINDING_MAP_TARGET,
+        WGSL_SOURCE_TARGET,
+    };
+    use nux_render_api::{
+        ColorInt, DeferredCanvasHost, DeferredCanvasHostHandle, FillRule, ImageDecodeError,
+        Material3dFlags, NullFactory, NullRenderer, OreContextHandle, PersistentFactoryContext,
+        RawPath, RenderBuffer, RenderBufferFlags, RenderBufferType, RenderCanvas,
+        RenderCanvasError, RenderCanvasFrame, RenderCanvasFrameMode, RenderCanvasHandle,
+        RenderImage, RenderImageSizeState, RenderPaint, RenderPath, RenderShader, Renderer,
+        ShaderGeometryKind, ShaderHookKind, ShaderInterface, ShaderReadFlags, TextureSlot,
+        encode_shader_interface,
+    };
+    use nux_renderer::deferred::cmd::deferred_replayer::{
+        DeferredFrameSink, DeferredReplayer, take_frame,
+    };
+    use nux_renderer::deferred::cmd::deferred_session::DeferredSession;
+    use nux_renderer::deferred::cmd::render_replay::RendererOwner;
+    use std::any::Any;
+    use std::cell::Cell;
+    use std::ffi::c_void;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Valid 1x1 RGBA PNGs with distinct bytes so `DeferredFactory::decode_image`
+    // does not deduplicate them across distinct image assets.
+    let make_1x1_png = |rgba: [u8; 4]| -> Vec<u8> {
+        let mut out = Vec::new();
+        // Minimal valid uncompressed PNG built via adler32/crc32 using standard chunks.
+        // We only need distinct pixel payloads; encode using zlib store block (level 0).
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            let len = u32::try_from(data.len()).expect("png chunk fits u32");
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let mut crc_in = Vec::with_capacity(4usize.saturating_add(data.len()));
+            crc_in.extend_from_slice(kind);
+            crc_in.extend_from_slice(data);
+            out.extend_from_slice(&crc32(&crc_in).to_be_bytes());
+        }
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let ihdr = [
+            0, 0, 0, 1, // width = 1
+            0, 0, 0, 1, // height = 1
+            8, // bit depth
+            6, // RGBA
+            0, 0, 0,
+        ];
+        push_chunk(&mut out, b"IHDR", &ihdr);
+        let raw = [0u8, rgba[0], rgba[1], rgba[2], rgba[3]];
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for &b in &raw {
+            s1 = (s1.saturating_add(u32::from(b))) % 65521;
+            s2 = (s2.saturating_add(s1)) % 65521;
+        }
+        let adler = (s2 << 16) | s1;
+        let mut zlib = vec![0x78, 0x01, 0x01, 0x05, 0x00, 0xFA, 0xFF];
+        zlib.extend_from_slice(&raw);
+        zlib.extend_from_slice(&adler.to_be_bytes());
+        push_chunk(&mut out, b"IDAT", &zlib);
+        push_chunk(&mut out, b"IEND", &[]);
+        out
+    };
+
+    // Build a minimal valid Material3D RSTB v4 + NXIF artifact with Group 0 PBR
+    // bindings (UBO + 6 textures + 6 samplers) and Group 1 user texture binding 1
+    // + sampler binding 9.
+    let make_material3d_tex_rstb = || -> Vec<u8> {
+        let iface = ShaderInterface {
+            hook_kind: ShaderHookKind::Material3d,
+            geometry: ShaderGeometryKind::Quad,
+            reads: ShaderReadFlags::default(),
+            ubo_size: 0,
+            fields: Vec::new(),
+            textures: vec![TextureSlot {
+                name: "albedoTex".to_owned(),
+                group: 1,
+                binding: 1,
+                sampled: true,
+            }],
+            passes: Vec::new(),
+            material_flags: Material3dFlags::default(),
+        };
+        let nxif = encode_shader_interface(&iface).expect("encode NXIF");
+        let wgsl_src = b"@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } @fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+        let mut wgsl_blob = vec![2u8];
+        for (stage, name) in [(0u8, b"vs_main" as &[u8]), (1u8, b"fs_main" as &[u8])] {
+            wgsl_blob.push(stage);
+            let name_len = u16::try_from(name.len()).expect("entry name fits u16");
+            wgsl_blob.extend_from_slice(&name_len.to_le_bytes());
+            wgsl_blob.extend_from_slice(name);
+            wgsl_blob.extend_from_slice(&name_len.to_le_bytes());
+            wgsl_blob.extend_from_slice(name);
+        }
+        let src_len = u32::try_from(wgsl_src.len()).expect("wgsl src fits u32");
+        wgsl_blob.extend_from_slice(&src_len.to_le_bytes());
+        wgsl_blob.extend_from_slice(wgsl_src);
+
+        // BindingMap v3 / alloc v2, 18-byte entries:
+        // Group 0: binding 0 UBO, bindings 1..=6 sampledTexture (kind=3), bindings 7..=12 sampler (kind=5)
+        // Group 1: binding 1 sampledTexture (kind=3), binding 9 sampler (kind=5)
+        let mut entries: Vec<(u8, u8, u8, u8)> = vec![(0, 0, 0, 3)];
+        for b in 1..=6u8 {
+            entries.push((0, b, 3, 2));
+        }
+        for b in 7..=12u8 {
+            entries.push((0, b, 5, 2));
+        }
+        entries.push((1, 1, 3, 2));
+        entries.push((1, 9, 5, 2));
+        let mut bmap = Vec::new();
+        bmap.push(3); // blob_version
+        bmap.push(2); // allocator_version
+        bmap.extend_from_slice(&18u16.to_le_bytes());
+        let entry_count = u32::try_from(entries.len()).expect("entries fit u32");
+        bmap.extend_from_slice(&entry_count.to_le_bytes());
+        bmap.extend_from_slice(&9u16.to_le_bytes());
+        bmap.extend_from_slice(&0u16.to_le_bytes());
+        for (group, binding, kind, stage_mask) in entries {
+            bmap.push(group);
+            bmap.push(binding);
+            bmap.push(kind);
+            bmap.push(stage_mask);
+            bmap.push(0); // backendSpace
+            bmap.extend_from_slice(&u16::from(binding).to_le_bytes()); // VS slot
+            bmap.extend_from_slice(&u16::from(binding).to_le_bytes()); // FS slot
+            bmap.extend_from_slice(&0u16.to_le_bytes()); // CS slot
+            bmap.push(0); // TextureViewDim::2D
+            bmap.push(0); // TextureSampleType::Float
+            bmap.push(0); // multisampled = false
+            bmap.extend_from_slice(&0u32.to_le_bytes()); // minBindingSize
+        }
+
+        let variants: &[(u8, &[u8])] = &[
+            (WGSL_SOURCE_TARGET, &wgsl_blob),
+            (WGSL_BINDING_MAP_TARGET, &bmap),
+        ];
+        let sections: &[(u8, &[u8])] = &[(NUX_INTERFACE_SECTION, &nxif)];
+        let mut out = vec![0x00u8];
+        out.extend_from_slice(&RSTB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&RSTB_VERSION.to_le_bytes());
+        out.push(u8::try_from(variants.len()).expect("variants fit u8"));
+        out.push(u8::try_from(sections.len()).expect("sections fit u8"));
+        let mut offset = 0u32;
+        for &(target, blob) in variants {
+            let blob_len = u32::try_from(blob.len()).expect("blob fits u32");
+            out.push(target);
+            out.extend_from_slice(&offset.to_le_bytes());
+            out.extend_from_slice(&blob_len.to_le_bytes());
+            offset = offset.saturating_add(blob_len);
+        }
+        for &(tag, payload) in sections {
+            let payload_len = u16::try_from(payload.len()).expect("section fits u16");
+            out.push(tag);
+            out.extend_from_slice(&payload_len.to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+        for &(_, blob) in variants {
+            out.extend_from_slice(blob);
+        }
+        out
+    };
+
+    #[derive(Clone)]
+    struct BackedReplayImage {
+        size_state: RenderImageSizeState,
+        identity: Rc<()>,
+        tex_token: usize,
+        width: u32,
+        height: u32,
+    }
+    impl RenderImage for BackedReplayImage {
+        fn image_size_state(&self) -> &RenderImageSizeState {
+            &self.size_state
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn retain_image(&self) -> Rc<dyn RenderImage> {
+            Rc::new(self.clone())
+        }
+        fn image_identity(&self) -> usize {
+            Rc::as_ptr(&self.identity) as usize
+        }
+        fn ore_texture_info(&self) -> Option<CanvasTextureInfo> {
+            Some(CanvasTextureInfo {
+                canvas: std::ptr::null_mut(),
+                texture: self.tex_token as *mut c_void,
+                width: self.width,
+                height: self.height,
+                owner: None,
+            })
+        }
+        fn width(&self) -> u32 {
+            self.width
+        }
+        fn height(&self) -> u32 {
+            self.height
+        }
+        fn has_immutable_content(&self) -> bool {
+            true
+        }
+    }
+
+    struct ReplayDecodeFactory {
+        inner: NullFactory,
+        fail_decode: Rc<Cell<bool>>,
+        next_tex_token: Rc<Cell<usize>>,
+    }
+    impl Factory for ReplayDecodeFactory {
+        fn make_render_buffer(
+            &mut self,
+            t: RenderBufferType,
+            f: RenderBufferFlags,
+            s: usize,
+        ) -> Box<dyn RenderBuffer> {
+            self.inner.make_render_buffer(t, f, s)
+        }
+        fn make_linear_gradient(
+            &mut self,
+            sx: f32,
+            sy: f32,
+            ex: f32,
+            ey: f32,
+            c: &[ColorInt],
+            s: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner.make_linear_gradient(sx, sy, ex, ey, c, s)
+        }
+        fn make_radial_gradient(
+            &mut self,
+            cx: f32,
+            cy: f32,
+            r: f32,
+            c: &[ColorInt],
+            s: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner.make_radial_gradient(cx, cy, r, c, s)
+        }
+        fn make_render_path(&mut self, p: RawPath, f: FillRule) -> Box<dyn RenderPath> {
+            self.inner.make_render_path(p, f)
+        }
+        fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+            self.inner.make_empty_render_path()
+        }
+        fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+            self.inner.make_render_paint()
+        }
+        fn decode_image(&mut self, _: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+            if self.fail_decode.get() {
+                return Err(ImageDecodeError);
+            }
+            let token = self.next_tex_token.get();
+            self.next_tex_token.set(token.saturating_add(1));
+            Ok(Box::new(BackedReplayImage {
+                size_state: RenderImageSizeState::default(),
+                identity: Rc::new(()),
+                tex_token: token,
+                width: 1,
+                height: 1,
+            }))
+        }
+    }
+
+    struct ReplayActivePass;
+    impl ActiveRenderPass for ReplayActivePass {
+        fn isFinished(&self) -> bool {
+            false
+        }
+        fn finish(&self) {}
+    }
+    struct ReplayPass {
+        draws: Rc<Cell<usize>>,
+        bound_bg1: Rc<RefCell<Vec<u32>>>,
+        current_bg1: Option<u32>,
+    }
+    impl RenderPassApi for ReplayPass {
+        fn asAny(&self) -> &dyn Any {
+            self
+        }
+        fn asAnyMut(&mut self) -> &mut dyn Any {
+            self
+        }
+        fn intoAny(self: Box<Self>) -> Box<dyn Any> {
+            self
+        }
+        fn activeToken(&self) -> std::rc::Weak<dyn ActiveRenderPass> {
+            std::rc::Weak::<ReplayActivePass>::new()
+        }
+        fn setPipeline(&mut self, _: Option<&AnyResourceHandle>) {}
+        fn setVertexBuffer(&mut self, _: u32, _: Option<&AnyResourceHandle>, _: u32) {}
+        fn setIndexBuffer(&mut self, _: Option<&AnyResourceHandle>, _: IndexFormat, _: u32) {}
+        fn setBindGroup(
+            &mut self,
+            group_index: u32,
+            bg: Option<&AnyResourceHandle>,
+            _: Option<&[u32]>,
+            _: u32,
+        ) {
+            if group_index == 1 {
+                self.current_bg1 = bg
+                    .and_then(|h| h.downcast_ref::<DeferredBindGroup>())
+                    .map(DeferredBindGroup::clientHandle);
+            }
+        }
+        fn setViewport(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+        fn setScissorRect(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+        fn setStencilReference(&mut self, _: u32) {}
+        fn setBlendColor(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+        fn draw(&mut self, _: u32, _: u32, _: u32, _: u32) {
+            self.draws.set(self.draws.get().saturating_add(1));
+            if let Some(bg_id) = self.current_bg1 {
+                self.bound_bg1.borrow_mut().push(bg_id);
+            }
+        }
+        fn drawIndexed(&mut self, _: u32, _: u32, _: u32, _: i32, _: u32) {
+            self.draws.set(self.draws.get().saturating_add(1));
+            if let Some(bg_id) = self.current_bg1 {
+                self.bound_bg1.borrow_mut().push(bg_id);
+            }
+        }
+        fn finish(&mut self) {}
+        fn validate(&self) {}
+    }
+
+    struct ReplayOreSpy {
+        base: Context,
+        next_id: u32,
+        wrap_rive_textures: Rc<RefCell<Vec<usize>>>,
+        bg1_allocs: Rc<Cell<usize>>,
+        draws: Rc<Cell<usize>>,
+        bound_bg1: Rc<RefCell<Vec<u32>>>,
+    }
+    impl ReplayOreSpy {
+        fn alloc(&mut self) -> u32 {
+            let id = self.next_id;
+            self.next_id = self.next_id.saturating_add(1);
+            id
+        }
+    }
+    #[allow(non_snake_case)]
+    impl ContextApi for ReplayOreSpy {
+        fn contextBase(&self) -> &Context {
+            &self.base
+        }
+        fn isRecording(&self) -> bool {
+            false
+        }
+        fn featuresKnown(&self) -> bool {
+            true
+        }
+        fn features(&self) -> Features {
+            self.base.features()
+        }
+        fn lastError(&self) -> String {
+            self.base.lastError()
+        }
+        fn clearLastError(&self) {
+            self.base.clearLastError();
+        }
+        fn setLastError(&self, m: &str) {
+            self.base.setLastError(m);
+        }
+        fn makeBuffer(&mut self, desc: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+            let h = self.alloc();
+            Some(
+                ResourceHandle::new_buffer(
+                    None,
+                    DeferredBuffer::new(h, 1, None, None, desc.size, desc.usage),
+                )
+                .erase(),
+            )
+        }
+        fn makeTexture(&mut self, desc: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+            let h = self.alloc();
+            Some(
+                ResourceHandle::new_texture(None, DeferredTexture::new(h, 1, None, None, desc))
+                    .erase(),
+            )
+        }
+        fn makeTextureViewImpl(&mut self, desc: &TextureViewDesc<'_>) -> Option<AnyResourceHandle> {
+            let h = self.alloc();
+            Some(
+                ResourceHandle::new(
+                    None,
+                    DeferredTextureView::new(h, 1, None, None, desc.texture.cloned(), desc),
+                )
+                .erase(),
+            )
+        }
+        fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+            let h = self.alloc();
+            Some(ResourceHandle::new(None, DeferredSampler::new(h, 1, None, None)).erase())
+        }
+        fn makeShaderModule(&mut self, desc: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+            let h = self.alloc();
+            let mut m = DeferredShaderModule::new(h, 1, None, None);
+            if desc.bindingMapBytes.is_some() && desc.bindingMapSize > 0 {
+                m.base.applyBindingMapFromDesc(desc);
+            }
+            Some(ResourceHandle::new(None, m).erase())
+        }
+        fn makeBindGroupLayout(
+            &mut self,
+            desc: &BindGroupLayoutDesc<'_>,
+        ) -> Option<AnyResourceHandle> {
+            let h = self.alloc();
+            Some(
+                ResourceHandle::new(None, DeferredBindGroupLayout::new(h, 1, None, None, desc))
+                    .erase(),
+            )
+        }
+        fn makePipeline(
+            &mut self,
+            desc: &PipelineDesc<'_>,
+            _: Option<&mut String>,
+        ) -> Option<AnyResourceHandle> {
+            let h = self.alloc();
+            let p = DeferredPipeline::new(h, 1, None, None, desc)?;
+            Some(ResourceHandle::new(None, p).erase())
+        }
+        fn makeBindGroup(&mut self, desc: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+            let h = self.alloc();
+            if desc.label == Some("nux.scene3d.bg1") {
+                self.bg1_allocs.set(self.bg1_allocs.get().saturating_add(1));
+            }
+            Some(ResourceHandle::new(None, DeferredBindGroup::new(h, 1, None, None, desc)).erase())
+        }
+        fn beginRenderPass(
+            &mut self,
+            _: &RenderPassDesc<'_>,
+            _: Option<&mut String>,
+        ) -> Option<Box<dyn RenderPassApi>> {
+            Some(Box::new(ReplayPass {
+                draws: Rc::clone(&self.draws),
+                bound_bg1: Rc::clone(&self.bound_bg1),
+                current_bg1: None,
+            }))
+        }
+        fn beginFrame(&mut self, _: &FrameDescriptor) {}
+        fn endFrame(&mut self) {}
+        fn waitForGPU(&mut self) {}
+        unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+            let tex = self.makeTexture(&TextureDesc {
+                width: 64,
+                height: 64,
+                depthOrArrayLayers: 1,
+                format: TextureFormat::rgba8unorm,
+                renderTarget: true,
+                numMipmaps: 1,
+                sampleCount: 1,
+                ..TextureDesc::default()
+            })?;
+            self.makeTextureViewImpl(&TextureViewDesc {
+                texture: Some(&tex),
+                dimension: TextureViewDimension::texture2D,
+                baseMipLevel: 0,
+                mipCount: 1,
+                baseLayer: 0,
+                layerCount: 1,
+                ..TextureViewDesc::default()
+            })
+        }
+        unsafe fn wrapRiveTexture(
+            &mut self,
+            texture: *mut c_void,
+            w: u32,
+            h: u32,
+        ) -> Option<AnyResourceHandle> {
+            self.wrap_rive_textures.borrow_mut().push(texture as usize);
+            let tex = self.makeTexture(&TextureDesc {
+                width: w.max(1),
+                height: h.max(1),
+                depthOrArrayLayers: 1,
+                format: TextureFormat::rgba8unorm,
+                renderTarget: true,
+                numMipmaps: 1,
+                sampleCount: 1,
+                ..TextureDesc::default()
+            })?;
+            self.makeTextureViewImpl(&TextureViewDesc {
+                texture: Some(&tex),
+                dimension: TextureViewDimension::texture2D,
+                baseMipLevel: 0,
+                mipCount: 1,
+                baseLayer: 0,
+                layerCount: 1,
+                ..TextureViewDesc::default()
+            })
+        }
+        fn shaderTarget(&self) -> ShaderTarget {
+            ShaderTarget::wgsl
+        }
+    }
+
+    struct DummyCanvas(u32, u32, Rc<dyn RenderImage>);
+    impl RenderCanvas for DummyCanvas {
+        fn width(&self) -> u32 {
+            self.0
+        }
+        fn height(&self) -> u32 {
+            self.1
+        }
+        fn is_backed(&self) -> bool {
+            true
+        }
+        fn render_image(&self) -> Rc<dyn RenderImage> {
+            Rc::clone(&self.2)
+        }
+        fn ore_texture_info(&self) -> Option<CanvasTextureInfo> {
+            Some(CanvasTextureInfo {
+                canvas: std::ptr::dangling_mut::<c_void>(),
+                texture: 2usize as *mut c_void,
+                width: self.0,
+                height: self.1,
+                owner: None,
+            })
+        }
+        fn begin_frame_with_mode(
+            &mut self,
+            _: ColorInt,
+            _: RenderCanvasFrameMode,
+        ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+            Err(RenderCanvasError::unsupported())
+        }
+    }
+
+    struct SessionCanvasHost {
+        session: DeferredSession,
+    }
+    impl DeferredCanvasHost for SessionCanvasHost {
+        fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
+            let img: Rc<dyn RenderImage> =
+                Rc::from(NullFactory::new().decode_image(&[]).expect("null image"));
+            Some(Rc::new(RefCell::new(Box::new(DummyCanvas(w, h, img)))))
+        }
+        fn content_canvas_image(
+            &mut self,
+            canvas: &RenderCanvasHandle,
+        ) -> Option<Rc<dyn RenderImage>> {
+            self.session.content_canvas_image(canvas)
+        }
+        fn begin_canvas_content(
+            &mut self,
+            canvas: RenderCanvasHandle,
+            clear_color: ColorInt,
+        ) -> Option<Box<dyn Renderer>> {
+            self.session.begin_canvas_content(canvas, clear_color)
+        }
+        fn end_canvas_content(&mut self, canvas: &RenderCanvasHandle) {
+            self.session.end_canvas_content(canvas);
+        }
+        fn supports_interleaved_ore(&self) -> bool {
+            self.session.supports_interleaved_ore()
+        }
+        fn is_recording_canvas_content(&self) -> Option<bool> {
+            self.session.is_recording_canvas_content()
+        }
+        fn deferred_frame_commit_token(&self) -> Option<Arc<AtomicBool>> {
+            self.session.deferred_frame_commit_token()
+        }
+        fn resume_canvas_content(
+            &mut self,
+            canvas: RenderCanvasHandle,
+        ) -> Option<Box<dyn Renderer>> {
+            self.session.resume_canvas_content(canvas)
+        }
+        fn flush_interleaved_ore(&mut self) {
+            self.session.flush_interleaved_ore();
+        }
+        fn begin_independent_ore(&self) -> Option<u32> {
+            self.session.begin_independent_ore()
+        }
+        fn hoist_independent_ore(
+            &mut self,
+            output_canvas: &RenderCanvasHandle,
+            ore_begin: Option<u32>,
+        ) {
+            self.session.hoist_independent_ore(output_canvas, ore_begin);
+        }
+    }
+
+    struct SessionFactory {
+        session: DeferredSession,
+        host: DeferredCanvasHostHandle,
+    }
+    impl Factory for SessionFactory {
+        fn ore(&mut self) -> Option<OreContextHandle> {
+            self.session.ore()
+        }
+        fn gpu_canvas_shader_profile(&self) -> nux_render_api::GpuCanvasShaderProfile {
+            self.session.gpu_canvas_shader_profile()
+        }
+        fn make_render_canvas(
+            &mut self,
+            width: u32,
+            height: u32,
+        ) -> Result<Box<dyn RenderCanvas>, RenderCanvasError> {
+            let img: Rc<dyn RenderImage> =
+                Rc::from(NullFactory::new().decode_image(&[]).expect("null image"));
+            Ok(Box::new(DummyCanvas(width, height, img)))
+        }
+        fn canvas_content_host(&mut self) -> Option<DeferredCanvasHostHandle> {
+            Some(Rc::clone(&self.host))
+        }
+        fn make_render_buffer(
+            &mut self,
+            t: RenderBufferType,
+            f: RenderBufferFlags,
+            s: usize,
+        ) -> Box<dyn RenderBuffer> {
+            self.session.make_render_buffer(t, f, s)
+        }
+        fn make_linear_gradient(
+            &mut self,
+            sx: f32,
+            sy: f32,
+            ex: f32,
+            ey: f32,
+            c: &[ColorInt],
+            s: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.session.make_linear_gradient(sx, sy, ex, ey, c, s)
+        }
+        fn make_radial_gradient(
+            &mut self,
+            cx: f32,
+            cy: f32,
+            r: f32,
+            c: &[ColorInt],
+            s: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.session.make_radial_gradient(cx, cy, r, c, s)
+        }
+        fn make_render_path(&mut self, p: RawPath, f: FillRule) -> Box<dyn RenderPath> {
+            self.session.make_render_path(p, f)
+        }
+        fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+            self.session.make_empty_render_path()
+        }
+        fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+            self.session.make_render_paint()
+        }
+        fn decode_image(&mut self, bytes: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+            self.session.decode_image(bytes)
+        }
+    }
+
+    struct ReplaySink {
+        factory: PersistentFactory<ReplayDecodeFactory>,
+        ore: OreContextHandle,
+    }
+    impl DeferredFrameSink for ReplaySink {
+        fn factory(&mut self) -> PersistentFactoryContext {
+            self.factory
+                .persistent_context()
+                .expect("replay factory context")
+        }
+        fn render_context(&mut self) -> Option<PersistentFactoryContext> {
+            self.factory.persistent_context()
+        }
+        fn ore_context(&mut self) -> Option<OreContextHandle> {
+            Some(Rc::clone(&self.ore))
+        }
+        fn begin_screen_frame(&mut self, _: u64) -> Option<RendererOwner> {
+            Some(Rc::new(RefCell::new(Box::new(NullRenderer))))
+        }
+    }
+
+    let caps = ReplayCaps {
+        features: Features::default(),
+        featuresKnown: true,
+        shaderTarget: ShaderTarget::wgsl,
+        canvasTargetFormat: TextureFormat::rgba8unorm,
+    };
+    let session = DeferredSession::with_caps(caps);
+    let host: DeferredCanvasHostHandle = Rc::new(RefCell::new(SessionCanvasHost {
+        session: session.clone(),
+    }));
+    let mut factory = SessionFactory {
+        session: session.clone(),
+        host,
+    };
+
+    let fail_decode = Rc::new(Cell::new(false));
+    let next_tex_token = Rc::new(Cell::new(0x100usize));
+    let wrap_rive_textures = Rc::new(RefCell::new(Vec::new()));
+    let bg1_allocs = Rc::new(Cell::new(0usize));
+    let replay_draws = Rc::new(Cell::new(0usize));
+    let bound_bg1 = Rc::new(RefCell::new(Vec::new()));
+    let replay_ore: OreContextHandle = Rc::new(RefCell::new(ReplayOreSpy {
+        base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+        next_id: 1,
+        wrap_rive_textures: Rc::clone(&wrap_rive_textures),
+        bg1_allocs: Rc::clone(&bg1_allocs),
+        draws: Rc::clone(&replay_draws),
+        bound_bg1: Rc::clone(&bound_bg1),
+    }));
+    let mut sink = ReplaySink {
+        factory: PersistentFactory::new(ReplayDecodeFactory {
+            inner: NullFactory::new(),
+            fail_decode: Rc::clone(&fail_decode),
+            next_tex_token: Rc::clone(&next_tex_token),
+        }),
+        ore: replay_ore,
+    };
+    let mut replayer = DeferredReplayer::default();
+
+    let mut scene = Scene::with_size(256.0, 256.0);
+    scene
+        .register_shader_asset(10, "shaders/textured.wgsl", make_material3d_tex_rstb())
+        .expect("register Material3d shader");
+    let s3d_script = r#"
+        return function(scene)
+            local box = Mesh3D.box(1.0, 1.0, 1.0)
+            local mat = scene:material("shaders/textured.wgsl")
+            mat:setTexture("albedoTex", "tex")
+            local ent = scene:spawn(box)
+            ent:setMaterial(mat)
+            local angle = 0.0
+            return {
+                advance = function(self, dt)
+                    angle = angle + dt
+                    ent:setEuler(0, angle, 0)
+                    return true
+                end,
+            }
+        end
+    "#;
+    scene.register_script_bytecode(20, "s3d_bg1.luau", compile_luau(s3d_script));
+
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+        .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+        .set_number(
+            ObjectRef::Id(2),
+            css_keys::WIDTH_KIND.saturating_add(1),
+            256.0,
+        )
+        .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+        .set_number(
+            ObjectRef::Id(2),
+            css_keys::HEIGHT_KIND.saturating_add(1),
+            256.0,
+        )
+        .create(3, TYPE_SCENE3D, Some(ObjectRef::Id(1)), None)
+        .set_unsigned(ObjectRef::Id(3), PROP_SCENE3D_SCRIPT_ASSET_ID, 20);
+    scene
+        .apply_command_buffer(&b.finish())
+        .expect("mount scene3d");
+
+    let render_and_replay = |scene: &mut Scene,
+                             factory: &mut SessionFactory,
+                             session: &mut DeferredSession,
+                             replayer: &mut DeferredReplayer,
+                             sink: &mut ReplaySink,
+                             replay: bool|
+     -> bool {
+        let _ = scene.step(0.016);
+        {
+            let mut renderer = session.make_screen_renderer(0);
+            let _ = scene.draw(renderer.as_mut(), factory);
+        }
+        let frame = take_frame(session);
+        if replay {
+            replayer.replay_frame(&frame, sink);
+        }
+        frame.frame_commit_token.load(Ordering::Acquire)
+    };
+
+    // 1. Unbacked replay failure on Frame 0: `decode_image` fails during replay so
+    //    `WrapCanvasView` + `MakeBindGroup` skip as unresolved, dropping draws and
+    //    leaving `frame_commit_token == false`.
+    let img0: Rc<dyn RenderImage> = Rc::from(
+        factory
+            .decode_image(&make_1x1_png([10, 20, 30, 255]))
+            .expect("decode deferred img0"),
+    );
+    assert!(img0.deferred_image_id().is_some());
+    assert!(img0.deferred_image_generation().is_some());
+    assert!(img0.has_immutable_content());
+    scene
+        .scene3d
+        .register_image_asset_with_id(1, Some("tex".to_owned()), img0);
+    fail_decode.set(true);
+    let mut sess = session.clone();
+    let f0_ok = render_and_replay(
+        &mut scene,
+        &mut factory,
+        &mut sess,
+        &mut replayer,
+        &mut sink,
+        true,
+    );
+    assert!(
+        !f0_ok,
+        "unbacked deferred user texture must fail commit token on replay"
+    );
+    assert_eq!(replay_draws.get(), 0);
+    assert_eq!(bg1_allocs.get(), 0);
+
+    // 2. Replace with backed `DeferredRenderImage` (`img1`): replays cleanly, wraps
+    //    once, allocates 1 Group 1 BindGroup, commits `frame_commit_token == true`!
+    fail_decode.set(false);
+    let img1: Rc<dyn RenderImage> = Rc::from(
+        factory
+            .decode_image(&make_1x1_png([40, 50, 60, 255]))
+            .expect("decode deferred img1"),
+    );
+    let img1_id = img1.deferred_image_id().expect("img1 deferred id");
+    let img1_gen = img1.deferred_image_generation().expect("img1 deferred gen");
+    scene
+        .scene3d
+        .register_image_asset_with_id(1, Some("tex".to_owned()), img1);
+    let f1_ok = render_and_replay(
+        &mut scene,
+        &mut factory,
+        &mut sess,
+        &mut replayer,
+        &mut sink,
+        true,
+    );
+    assert!(f1_ok, "backed deferred image must commit cleanly");
+    assert_eq!(wrap_rive_textures.borrow().len(), 1);
+    assert_eq!(bg1_allocs.get(), 1);
+    assert_eq!(replay_draws.get(), 1);
+    let first_bg1_handle = *bound_bg1
+        .borrow()
+        .first()
+        .expect("frame 1 draw must bind Group 1");
+    let first_tex_token = *wrap_rive_textures
+        .borrow()
+        .first()
+        .expect("first wrapped texture");
+
+    // 3. Steady warm deferred frames: 0 warm wraps, 0 warm BindGroup allocs, draws bind the
+    //    exact cached Group 1 handle every frame!
+    for expected_draws in 2..=5usize {
+        let ok = render_and_replay(
+            &mut scene,
+            &mut factory,
+            &mut sess,
+            &mut replayer,
+            &mut sink,
+            true,
+        );
+        assert!(ok, "warm deferred frame must commit cleanly");
+        assert_eq!(
+            wrap_rive_textures.borrow().len(),
+            1,
+            "warm deferred frames must not re-wrap cached immutable texture"
+        );
+        assert_eq!(
+            bg1_allocs.get(),
+            1,
+            "warm deferred frames must allocate 0 Group 1 BindGroups after warmup"
+        );
+        assert_eq!(replay_draws.get(), expected_draws);
+        assert_eq!(bound_bg1.borrow().len(), expected_draws);
+        assert_eq!(
+            bound_bg1.borrow().last().copied(),
+            Some(first_bg1_handle),
+            "warm deferred draw must bind the cached Group 1 handle"
+        );
+    }
+
+    // 4. Replace image asset & drain destroys so `DeferredRenderImage` ID recycles
+    //    with a bumped generation: `cached_bg1` invalidates cleanly and binds the
+    //    new GPU texture without stale handles!
+    scene.scene3d.unregister_image_asset(1, Some("tex"));
+    let pending = sess.take_pending_destroys();
+    replayer.replay_destroys(&pending.commands, &pending.ore_commands);
+    let img2: Rc<dyn RenderImage> = Rc::from(
+        factory
+            .decode_image(&make_1x1_png([70, 80, 90, 255]))
+            .expect("decode deferred img2"),
+    );
+    let img2_id = img2.deferred_image_id().expect("img2 deferred id");
+    let img2_gen = img2.deferred_image_generation().expect("img2 deferred gen");
+    assert_eq!(
+        img2_id, img1_id,
+        "draining destroys after unregistering image must release and recycle the deferred image slot"
+    );
+    assert!(
+        img2_gen > img1_gen,
+        "recycled deferred image slot must advance its generation ({img2_gen} > {img1_gen})"
+    );
+    scene
+        .scene3d
+        .register_image_asset_with_id(1, Some("tex".to_owned()), img2);
+    let f_rep_ok = render_and_replay(
+        &mut scene,
+        &mut factory,
+        &mut sess,
+        &mut replayer,
+        &mut sink,
+        true,
+    );
+    assert!(f_rep_ok, "replacement deferred image must commit cleanly");
+    assert_eq!(wrap_rive_textures.borrow().len(), 2);
+    assert_eq!(bg1_allocs.get(), 2);
+    assert_eq!(replay_draws.get(), 6);
+    assert_eq!(bound_bg1.borrow().len(), 6);
+    let second_bg1_handle = *bound_bg1
+        .borrow()
+        .last()
+        .expect("replacement draw must bind Group 1");
+    assert_ne!(
+        second_bg1_handle, first_bg1_handle,
+        "replacement deferred texture must bind a newly created Group 1 handle"
+    );
+    let second_tex_token = *wrap_rive_textures
+        .borrow()
+        .get(1)
+        .expect("second wrapped texture");
+    assert_ne!(
+        first_tex_token, second_tex_token,
+        "replacement texture must bind the new GPU texture backing"
+    );
+    // Warm hit after replacement -> 0 new allocs, binds `second_bg1_handle`!
+    let f_rep_warm = render_and_replay(
+        &mut scene,
+        &mut factory,
+        &mut sess,
+        &mut replayer,
+        &mut sink,
+        true,
+    );
+    assert!(f_rep_warm);
+    assert_eq!(wrap_rive_textures.borrow().len(), 2);
+    assert_eq!(bg1_allocs.get(), 2);
+    assert_eq!(replay_draws.get(), 7);
+    assert_eq!(bound_bg1.borrow().len(), 7);
+    assert_eq!(bound_bg1.borrow().last().copied(), Some(second_bg1_handle));
+
+    // 5. Abandoned frame after decoding `img3`: decode & replay `img3` first so its
+    //    pixels exist in `replayer.table.images`, then abandon the first Scene3D
+    //    frame using `img3`. The following replayed frame MUST evict the uncommitted
+    //    Group 1 entry and re-record `WrapCanvasView` + `MakeBindGroup` cleanly!
+    let img3: Rc<dyn RenderImage> = Rc::from(
+        factory
+            .decode_image(&make_1x1_png([110, 120, 130, 255]))
+            .expect("decode deferred img3"),
+    );
+    // Commit `DecodeImage(img3)` onto `replayer.table.images` before switching material.
+    let commit_decode_frame = take_frame(&mut sess);
+    replayer.replay_frame(&commit_decode_frame, &mut sink);
+    scene
+        .scene3d
+        .register_image_asset_with_id(1, Some("tex".to_owned()), img3);
+    let abandoned_ok = render_and_replay(
+        &mut scene,
+        &mut factory,
+        &mut sess,
+        &mut replayer,
+        &mut sink,
+        false, // abandon without replaying!
+    );
+    assert!(!abandoned_ok);
+    assert_eq!(bg1_allocs.get(), 2);
+    let recovered_ok = render_and_replay(
+        &mut scene,
+        &mut factory,
+        &mut sess,
+        &mut replayer,
+        &mut sink,
+        true,
+    );
+    assert!(
+        recovered_ok,
+        "frame after abandoned deferred frame must evict uncommitted bg1 and commit cleanly"
+    );
+    assert_eq!(wrap_rive_textures.borrow().len(), 3);
+    assert_eq!(bg1_allocs.get(), 3);
+    assert_eq!(replay_draws.get(), 8);
+    assert_eq!(bound_bg1.borrow().len(), 8);
+    let third_bg1_handle = *bound_bg1
+        .borrow()
+        .last()
+        .expect("recovered draw must bind Group 1");
+    assert_ne!(
+        third_bg1_handle, second_bg1_handle,
+        "recovered draw must bind the newly created Group 1 handle"
+    );
+    // Steady warm hit after recovery -> 0 new allocs, reuses `third_bg1_handle`!
+    let recovered_warm = render_and_replay(
+        &mut scene,
+        &mut factory,
+        &mut sess,
+        &mut replayer,
+        &mut sink,
+        true,
+    );
+    assert!(recovered_warm);
+    assert_eq!(wrap_rive_textures.borrow().len(), 3);
+    assert_eq!(bg1_allocs.get(), 3);
+    assert_eq!(replay_draws.get(), 9);
+    assert_eq!(bound_bg1.borrow().len(), 9);
+    assert_eq!(bound_bg1.borrow().last().copied(), Some(third_bg1_handle));
+}

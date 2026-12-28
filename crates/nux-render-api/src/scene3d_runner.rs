@@ -15,6 +15,8 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use crate::compact_hash_map::{CompactU64HashMap, CompactU64HashSet, SliceSlotInterner};
 
@@ -547,6 +549,7 @@ struct RetainedShadowColorTarget {
 }
 
 const MAX_CACHED_BG_PER_SLOT: usize = 4;
+const MAX_GROUP1_USER_TEXTURES: usize = 7;
 
 /// Stable resource identity key combining the handle's pointer address with any
 /// deferred ORE `(client_handle, generation)` pair so recycled deferred slots
@@ -586,20 +589,82 @@ struct CachedShadowBgKey {
     base_sampler: OreResourceKey,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedBg1TextureKey {
+    binding: u8,
+    image_identity: usize,
+    deferred_id: Option<u32>,
+    deferred_generation: Option<u32>,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CachedBg1Key {
     layout: OreResourceKey,
     mat_ubo: Option<OreResourceKey>,
     fallback_view: OreResourceKey,
     fallback_sampler: OreResourceKey,
-    user_textures: Vec<(u8, usize, u32, u32)>,
+    user_textures: [Option<CachedBg1TextureKey>; MAX_GROUP1_USER_TEXTURES],
 }
 
 struct CachedBg1Entry {
     key: CachedBg1Key,
-    _retained_images: Vec<Rc<dyn RenderImage>>,
-    _wrapped_views: Vec<(u8, AnyResourceHandle)>,
+    // Drop in consumer-before-producer order: bind group -> wrapped views ->
+    // retained images so deferred DestroyResource commands release dependents
+    // before their underlying image backing.
     bind_group: AnyResourceHandle,
+    _wrapped_views: Vec<(u8, AnyResourceHandle)>,
+    _retained_images: Vec<Rc<dyn RenderImage>>,
+    /// Frame commit token of the deferred recording frame that emitted
+    /// `WrapCanvasView` + `MakeBindGroup` for this entry (`None` on immediate
+    /// contexts or sessionless recorders without a commit token). On later
+    /// frames, entries whose creation frame never committed (`false`) are
+    /// evicted so unbacked replay textures, skipped frames, or abandoned
+    /// frames re-record cleanly instead of pinning unresolved handles.
+    deferred_commit_token: Option<Arc<AtomicBool>>,
+}
+
+impl CachedBg1Entry {
+    #[inline]
+    fn is_deferred_uncommitted(&self, current_token: Option<&Arc<AtomicBool>>) -> bool {
+        let Some(prev) = self.deferred_commit_token.as_ref() else {
+            return false;
+        };
+        let same_frame = current_token.is_some_and(|cur| Arc::ptr_eq(prev, cur));
+        !same_frame && !prev.load(AtomicOrdering::Acquire)
+    }
+}
+
+fn collect_layout_user_textures<'a>(
+    layout1: &AnyResourceHandle,
+    user_textures: &'a [ShaderHookTextureBinding<'a>],
+) -> (
+    [Option<&'a ShaderHookTextureBinding<'a>>; MAX_GROUP1_USER_TEXTURES],
+    usize,
+) {
+    let mut active = [None; MAX_GROUP1_USER_TEXTURES];
+    if user_textures.is_empty() {
+        return (active, 0);
+    }
+    let Some(base) = layout1.bindGroupLayoutBase() else {
+        return (active, 0);
+    };
+    let mut count = 0usize;
+    for entry in base.entries() {
+        if entry.kind == BindingKind::sampledTexture && (1..=7).contains(&entry.binding) {
+            let b = entry.binding as u8;
+            let idx = usize::from(b - 1);
+            if active[idx].is_some() {
+                continue;
+            }
+            if let Some(tex) = user_textures.iter().find(|t| t.binding == b) {
+                active[idx] = Some(tex);
+                count += 1;
+            }
+        }
+    }
+    (active, count)
 }
 
 fn lookup_cached_bg<K: PartialEq>(
@@ -1261,6 +1326,9 @@ impl Scene3dGpuCache {
         let Some(ore) = factory.ore() else {
             return Ok(None);
         };
+        let deferred_commit_token = factory
+            .canvas_content_host()
+            .and_then(|host| host.borrow().deferred_frame_commit_token());
 
         if params.draws.len() > MAX_SCENE3D_DRAWS_PER_FRAME {
             return Err(format!(
@@ -2269,6 +2337,7 @@ impl Scene3dGpuCache {
             return Ok(None);
         };
 
+        let mut pending_bg1_entries: Vec<(usize, Option<CachedBg1Entry>)> = Vec::new();
         let draw_bind_groups: Vec<(
             AnyResourceHandle,
             Option<AnyResourceHandle>,
@@ -2316,6 +2385,15 @@ impl Scene3dGpuCache {
             }
             if state.cached_bg1.len() < ordered_indices.len() {
                 state.cached_bg1.resize_with(ordered_indices.len(), Vec::new);
+            }
+            // Evict any deferred Group 1 entries whose creation frame never
+            // committed (abandoned frame, skipped ORE replay, or unbacked user
+            // texture at replay time) before lookup so unresolved handles are
+            // dropped and rebuilt cleanly on this frame.
+            for entries in &mut state.cached_bg1 {
+                entries.retain(|entry| {
+                    !entry.is_deferred_uncommitted(deferred_commit_token.as_ref())
+                });
             }
             let fallback_white_key = ore_resource_key(fallback_white_view);
             let fallback_sampler_key = ore_resource_key(fallback_sampler);
@@ -2429,7 +2507,7 @@ impl Scene3dGpuCache {
                     bg0
                 };
 
-                let bg1 = if custom_mat_id.is_some()
+                let (bg1, pending_bg1_entry) = if custom_mat_id.is_some()
                     && let (Some(layout1), Some(mat)) = (
                         variant_set.group1_layout.as_ref(),
                         draw.custom_material.as_ref(),
@@ -2481,26 +2559,37 @@ impl Scene3dGpuCache {
                     } else {
                         None
                     };
+                    let (active_user_textures, active_tex_count) =
+                        collect_layout_user_textures(layout1, mat.user_textures);
+                    let is_recording = ctx.isRecording();
                     // On deferred recording contexts, `wrap_image_for_sampling` returns a
                     // reserved handle before replay verifies whether the image is backed.
-                    // If an image is not yet backed at replay time, the bind group is skipped
-                    // as unresolved — so never cache deferred user-texture Group 1 bind
-                    // groups (UBO-only Material3D shaders remain cached on all contexts).
+                    // Caching user-texture Group 1 bind groups on deferred contexts is safe
+                    // when (1) the host exposes `deferred_frame_commit_token` so any skipped
+                    // or unbacked replay handle is evicted on the next frame, and (2) every
+                    // bound user image has immutable backing content (e.g. `DeferredRenderImage`
+                    // or decoded bitmap `RiveRenderImage`), never mutable canvas/video targets.
                     let can_cache_bg1 = mat.allow_user_texture_cache
-                        && (mat.user_textures.is_empty() || !ctx.isRecording());
+                        && (active_tex_count == 0
+                            || !is_recording
+                            || (deferred_commit_token.is_some()
+                                && active_user_textures
+                                    .iter()
+                                    .flatten()
+                                    .all(|tex| tex.image.has_immutable_content())));
                     if can_cache_bg1 {
-                        let mut user_tex_keys: Vec<(u8, usize, u32, u32)> =
-                            Vec::with_capacity(mat.user_textures.len());
-                        for tex in mat.user_textures {
-                            user_tex_keys.push((
-                                tex.binding,
-                                tex.image.image_identity(),
-                                tex.image.width(),
-                                tex.image.height(),
-                            ));
-                        }
-                        if user_tex_keys.len() > 1 {
-                            user_tex_keys.sort_unstable_by_key(|&(binding, _, _, _)| binding);
+                        let mut user_tex_keys = [None; MAX_GROUP1_USER_TEXTURES];
+                        for (idx, tex_opt) in active_user_textures.iter().enumerate() {
+                            if let Some(tex) = tex_opt {
+                                user_tex_keys[idx] = Some(CachedBg1TextureKey {
+                                    binding: tex.binding,
+                                    image_identity: tex.image.image_identity(),
+                                    deferred_id: tex.image.deferred_image_id(),
+                                    deferred_generation: tex.image.deferred_image_generation(),
+                                    width: tex.image.width(),
+                                    height: tex.image.height(),
+                                });
+                            }
                         }
                         let bg1_key = CachedBg1Key {
                             layout: ore_resource_key(layout1),
@@ -2509,21 +2598,21 @@ impl Scene3dGpuCache {
                             fallback_sampler: fallback_sampler_key,
                             user_textures: user_tex_keys,
                         };
-                        let bg1 = if let Some(pos) = state.cached_bg1[slot_idx]
+                        if let Some(pos) = state.cached_bg1[slot_idx]
                             .iter()
                             .position(|entry| entry.key == bg1_key)
                         {
                             if pos != 0 {
                                 state.cached_bg1[slot_idx][..=pos].rotate_right(1);
                             }
-                            state.cached_bg1[slot_idx][0].bind_group.clone()
+                            (Some(state.cached_bg1[slot_idx][0].bind_group.clone()), None)
                         } else {
                             let mut wrapped_views: Vec<(u8, AnyResourceHandle)> =
-                                Vec::with_capacity(mat.user_textures.len());
+                                Vec::with_capacity(active_tex_count);
                             let mut retained_images: Vec<Rc<dyn RenderImage>> =
-                                Vec::with_capacity(mat.user_textures.len());
+                                Vec::with_capacity(active_tex_count);
                             let mut all_wrapped = true;
-                            for tex in mat.user_textures {
+                            for tex in active_user_textures.iter().flatten() {
                                 if let Some(view) = wrap_image_for_sampling(&mut *ctx, tex.image) {
                                     retained_images.push(tex.image.retain_image());
                                     wrapped_views.push((tex.binding, view));
@@ -2541,53 +2630,56 @@ impl Scene3dGpuCache {
                                 "nux.scene3d.bg1",
                                 "scene3d Group 1 bind group",
                             )?;
-                            // Only cache when every requested user texture wrapped cleanly so a
-                            // transient wrap failure or not-yet-backed image recovers on the next frame.
-                            if all_wrapped {
-                                let entries = &mut state.cached_bg1[slot_idx];
-                                if entries.len() >= MAX_CACHED_BG_PER_SLOT {
-                                    entries.pop();
-                                }
-                                entries.insert(
-                                    0,
-                                    CachedBg1Entry {
-                                        key: bg1_key,
-                                        _retained_images: retained_images,
-                                        _wrapped_views: wrapped_views,
-                                        bind_group: bg.clone(),
-                                    },
-                                );
-                            }
-                            bg
-                        };
-                        Some(bg1)
+                            // Only cache when every requested user texture wrapped cleanly, and
+                            // defer insertion until Pass 1 actually binds `bg` via `setBindGroup`
+                            // so skipped draws or failed passes cannot pin an unverified handle.
+                            let pending = all_wrapped.then(|| CachedBg1Entry {
+                                key: bg1_key,
+                                _retained_images: retained_images,
+                                _wrapped_views: wrapped_views,
+                                bind_group: bg.clone(),
+                                deferred_commit_token: if is_recording {
+                                    deferred_commit_token.clone()
+                                } else {
+                                    None
+                                },
+                            });
+                            (Some(bg), pending)
+                        }
                     } else {
-                        // Live video material or deferred user-texture material: never cache
-                        // Group 1 bind groups or retain stale image handles on this slot.
+                        // Live video, mutable deferred texture, or sessionless deferred
+                        // user-texture material: never cache Group 1 bind groups or retain
+                        // stale image handles on this slot.
                         state.cached_bg1[slot_idx].retain(|e| e._retained_images.is_empty());
                         let mut wrapped_views: Vec<(u8, AnyResourceHandle)> =
-                            Vec::with_capacity(mat.user_textures.len());
-                        for tex in mat.user_textures {
+                            Vec::with_capacity(active_tex_count);
+                        for tex in active_user_textures.iter().flatten() {
                             if let Some(view) = wrap_image_for_sampling(&mut *ctx, tex.image) {
                                 wrapped_views.push((tex.binding, view));
                             }
                         }
-                        Some(build_group1_bind_group(
-                            &mut *ctx,
-                            layout1,
-                            mat_ubo,
-                            &wrapped_views,
-                            fallback_white_view,
-                            fallback_sampler,
-                            "nux.scene3d.bg1",
-                            "scene3d Group 1 bind group",
-                        )?)
+                        (
+                            Some(build_group1_bind_group(
+                                &mut *ctx,
+                                layout1,
+                                mat_ubo,
+                                &wrapped_views,
+                                fallback_white_view,
+                                fallback_sampler,
+                                "nux.scene3d.bg1",
+                                "scene3d Group 1 bind group",
+                            )?),
+                            None,
+                        )
                     }
                 } else {
                     state.cached_bg1[slot_idx].retain(|e| e._retained_images.is_empty());
-                    None
+                    (None, None)
                 };
 
+                if let Some(entry) = pending_bg1_entry {
+                    pending_bg1_entries.push((slot_idx, Some(entry)));
+                }
                 groups.push((bg0, bg1, custom_mat_id, use_inst));
             }
             // Ensure idle tail slots never pin large user `RenderImage`s when draw count drops.
@@ -2626,7 +2718,13 @@ impl Scene3dGpuCache {
             return Err("scene3d main render pass creation failed".to_owned());
         };
         {
+            let mut pending_cursor = 0usize;
             for (slot_idx, &draw_idx) in ordered_indices.iter().enumerate() {
+                while pending_cursor < pending_bg1_entries.len()
+                    && pending_bg1_entries[pending_cursor].0 < slot_idx
+                {
+                    pending_cursor += 1;
+                }
                 let draw = &params.draws[draw_idx];
                 let Some((vb, ib, index_count)) = resolve_draw_buffers(
                     &uploaded_assets,
@@ -2651,6 +2749,17 @@ impl Scene3dGpuCache {
                 pass.setBindGroup(0, Some(bg0), None, 0);
                 if let Some(bg1) = bg1 {
                     pass.setBindGroup(1, Some(bg1), None, 0);
+                    if let Some((pending_slot, pending_entry)) =
+                        pending_bg1_entries.get_mut(pending_cursor)
+                        && *pending_slot == slot_idx
+                        && let Some(entry) = pending_entry.take()
+                    {
+                        let entries = &mut state.cached_bg1[slot_idx];
+                        if entries.len() >= MAX_CACHED_BG_PER_SLOT {
+                            entries.pop();
+                        }
+                        entries.insert(0, entry);
+                    }
                 }
                 pass.setVertexBuffer(0, Some(vb), 0);
                 let eff_inst = effective_draw_instance_count(draw);
@@ -7554,6 +7663,793 @@ mod tests {
             spy.borrow().bg1_allocs,
             1,
             "UBO-only / textureless Material3D Group 1 must still cache on deferred recording contexts"
+        );
+    }
+
+    #[test]
+    fn deferred_cached_bg1_reuses_committed_immutable_textures_and_invalidates_cleanly() {
+        use crate::{
+            ColorInt, DeferredCanvasHost, DeferredCanvasHostHandle, FillRule, ImageDecodeError,
+            NullFactory, RawPath, RenderBuffer, RenderBufferFlags, RenderBufferType, RenderCanvas,
+            RenderCanvasError, RenderCanvasFrame, RenderCanvasFrameMode, RenderImage,
+            RenderImageSizeState, RenderPaint, RenderPath, RenderShader, Renderer,
+        };
+        use nux_ore_metal::context::{Context, FrameDescriptor, ShaderTarget};
+        use nux_ore_metal::gpu_resource::ResourceHandle;
+        use nux_ore_metal::ore_cmd::ore_deferred_resource::{
+            DeferredBindGroup, DeferredBindGroupLayout, DeferredBuffer, DeferredSampler,
+            DeferredTexture, DeferredTextureView,
+        };
+        use nux_ore_metal::render_pass::RenderPassApi;
+        use nux_ore_metal::types::{
+            BindGroupDesc, BindGroupLayoutDesc, BindGroupLayoutEntry, BufferDesc, Features,
+            RenderPassDesc, SamplerDesc, ShaderModuleDesc, StageVisibility, TextureDesc,
+            TextureViewDesc,
+        };
+        use std::any::Any;
+        use std::ffi::c_void;
+
+        #[derive(Clone)]
+        struct DeferredStubImg {
+            size_state: RenderImageSizeState,
+            identity: Rc<()>,
+            deferred_id: Option<u32>,
+            deferred_gen: Option<u32>,
+            immutable: bool,
+            width: u32,
+            height: u32,
+        }
+        impl DeferredStubImg {
+            fn deferred_immutable(id: u32, generation: u32) -> Self {
+                Self {
+                    size_state: RenderImageSizeState::default(),
+                    identity: Rc::new(()),
+                    deferred_id: Some(id),
+                    deferred_gen: Some(generation),
+                    immutable: true,
+                    width: 16,
+                    height: 16,
+                }
+            }
+            fn with_same_identity_bumped_gen(&self, generation: u32) -> Self {
+                Self {
+                    size_state: RenderImageSizeState::default(),
+                    identity: Rc::clone(&self.identity),
+                    deferred_id: self.deferred_id,
+                    deferred_gen: Some(generation),
+                    immutable: self.immutable,
+                    width: self.width,
+                    height: self.height,
+                }
+            }
+            fn mutable_canvas() -> Self {
+                Self {
+                    size_state: RenderImageSizeState::default(),
+                    identity: Rc::new(()),
+                    deferred_id: None,
+                    deferred_gen: None,
+                    immutable: false,
+                    width: 16,
+                    height: 16,
+                }
+            }
+        }
+        impl RenderImage for DeferredStubImg {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.size_state
+            }
+            fn image_identity(&self) -> usize {
+                Rc::as_ptr(&self.identity) as usize
+            }
+            fn deferred_image_id(&self) -> Option<u32> {
+                self.deferred_id
+            }
+            fn deferred_image_generation(&self) -> Option<u32> {
+                self.deferred_gen
+            }
+            fn has_immutable_content(&self) -> bool {
+                self.immutable
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(self.clone())
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn width(&self) -> u32 {
+                self.size_state.visible_width(self.width)
+            }
+            fn height(&self) -> u32 {
+                self.size_state.visible_height(self.height)
+            }
+        }
+
+        struct StubCvs {
+            width: u32,
+            height: u32,
+            image: Rc<dyn RenderImage>,
+        }
+        impl RenderCanvas for StubCvs {
+            fn width(&self) -> u32 {
+                self.width
+            }
+            fn height(&self) -> u32 {
+                self.height
+            }
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn render_image(&self) -> Rc<dyn RenderImage> {
+                Rc::clone(&self.image)
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _: ColorInt,
+                _: RenderCanvasFrameMode,
+            ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                Err(RenderCanvasError::unsupported())
+            }
+        }
+
+        struct TokenHost {
+            token: Option<Arc<AtomicBool>>,
+        }
+        impl DeferredCanvasHost for TokenHost {
+            fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
+                Some(Rc::new(RefCell::new(Box::new(StubCvs {
+                    width: w,
+                    height: h,
+                    image: Rc::new(DeferredStubImg::mutable_canvas()),
+                }))))
+            }
+            fn content_canvas_image(
+                &mut self,
+                canvas: &RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                Some(canvas.borrow().render_image())
+            }
+            fn begin_canvas_content(
+                &mut self,
+                _: RenderCanvasHandle,
+                _: ColorInt,
+            ) -> Option<Box<dyn Renderer>> {
+                None
+            }
+            fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {}
+            fn deferred_frame_commit_token(&self) -> Option<Arc<AtomicBool>> {
+                self.token.clone()
+            }
+        }
+
+        struct RecordingOreSpy {
+            next_id: u32,
+            wrap_image_calls: usize,
+            wrap_foreign_calls: usize,
+            bg1_allocs: usize,
+        }
+        impl RecordingOreSpy {
+            fn new() -> Self {
+                Self {
+                    next_id: 1,
+                    wrap_image_calls: 0,
+                    wrap_foreign_calls: 0,
+                    bg1_allocs: 0,
+                }
+            }
+            fn alloc(&mut self) -> (u32, u32) {
+                let id = self.next_id;
+                self.next_id += 1;
+                (id, id)
+            }
+        }
+        struct CountingPass {
+            binds: Rc<RefCell<usize>>,
+        }
+        impl nux_ore_metal::context::ActiveRenderPass for CountingPass {
+            fn isFinished(&self) -> bool {
+                true
+            }
+            fn finish(&self) {}
+        }
+        impl RenderPassApi for CountingPass {
+            fn asAny(&self) -> &dyn Any {
+                self
+            }
+            fn asAnyMut(&mut self) -> &mut dyn Any {
+                self
+            }
+            fn intoAny(self: Box<Self>) -> Box<dyn Any> {
+                self
+            }
+            fn activeToken(&self) -> std::rc::Weak<dyn nux_ore_metal::context::ActiveRenderPass> {
+                std::rc::Weak::<CountingPass>::new()
+                    as std::rc::Weak<dyn nux_ore_metal::context::ActiveRenderPass>
+            }
+            fn setPipeline(&mut self, _: Option<&AnyResourceHandle>) {}
+            fn setVertexBuffer(&mut self, _: u32, _: Option<&AnyResourceHandle>, _: u32) {}
+            fn setIndexBuffer(&mut self, _: Option<&AnyResourceHandle>, _: IndexFormat, _: u32) {}
+            fn setBindGroup(
+                &mut self,
+                group_index: u32,
+                bg: Option<&AnyResourceHandle>,
+                _: Option<&[u32]>,
+                _: u32,
+            ) {
+                if group_index == 1 && bg.is_some() {
+                    *self.binds.borrow_mut() += 1;
+                }
+            }
+            fn setViewport(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+            fn setScissorRect(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+            fn setStencilReference(&mut self, _: u32) {}
+            fn setBlendColor(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+            fn draw(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+            fn drawIndexed(&mut self, _: u32, _: u32, _: u32, _: i32, _: u32) {}
+            fn finish(&mut self) {}
+            fn validate(&self) {}
+        }
+
+        struct RecordingOreWithPass {
+            base: Context,
+            spy: Rc<RefCell<RecordingOreSpy>>,
+            binds: Rc<RefCell<usize>>,
+        }
+        impl ContextApi for RecordingOreWithPass {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn isRecording(&self) -> bool {
+                true
+            }
+            fn featuresKnown(&self) -> bool {
+                true
+            }
+            fn features(&self) -> Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, m: &str) {
+                self.base.setLastError(m);
+            }
+            fn makeBuffer(&mut self, desc: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                let (h, g) = self.spy.borrow_mut().alloc();
+                Some(
+                    ResourceHandle::new_buffer(
+                        None,
+                        DeferredBuffer::new(h, g, None, None, desc.size, desc.usage),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeTexture(&mut self, desc: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                let (h, g) = self.spy.borrow_mut().alloc();
+                Some(
+                    ResourceHandle::new_texture(None, DeferredTexture::new(h, g, None, None, desc))
+                        .erase(),
+                )
+            }
+            fn makeTextureViewImpl(
+                &mut self,
+                desc: &TextureViewDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let (h, g) = self.spy.borrow_mut().alloc();
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(h, g, None, None, desc.texture.cloned(), desc),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                let (h, g) = self.spy.borrow_mut().alloc();
+                Some(ResourceHandle::new(None, DeferredSampler::new(h, g, None, None)).erase())
+            }
+            fn makeShaderModule(
+                &mut self,
+                desc: &ShaderModuleDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let mut m = nux_ore_metal::new_shader_module_backend_base();
+                m.applyBindingMapFromDesc(desc);
+                Some(ResourceHandle::new(None, m).erase())
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                desc: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let (h, g) = self.spy.borrow_mut().alloc();
+                Some(
+                    ResourceHandle::new(None, DeferredBindGroupLayout::new(h, g, None, None, desc))
+                        .erase(),
+                )
+            }
+            fn makePipeline(
+                &mut self,
+                desc: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                let base = nux_ore_metal::new_pipeline_backend_base_without_manager(desc)?;
+                Some(ResourceHandle::new(None, base).erase())
+            }
+            fn makeBindGroup(&mut self, desc: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                let mut spy = self.spy.borrow_mut();
+                let (h, g) = spy.alloc();
+                if desc.label == Some("nux.scene3d.bg1") {
+                    spy.bg1_allocs += 1;
+                }
+                Some(
+                    ResourceHandle::new(None, DeferredBindGroup::new(h, g, None, None, desc))
+                        .erase(),
+                )
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                Some(Box::new(CountingPass {
+                    binds: Rc::clone(&self.binds),
+                }))
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                let (h, g) = self.spy.borrow_mut().alloc();
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(
+                            h,
+                            g,
+                            None,
+                            None,
+                            None,
+                            &TextureViewDesc::default(),
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                panic!("recording context must use deferred wrap helpers")
+            }
+            fn recordWrapCanvasImage(
+                &mut self,
+                _: nux_ore_metal::context::CanvasTextureInfo,
+            ) -> Option<AnyResourceHandle> {
+                let (h, g) = self.spy.borrow_mut().alloc();
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(
+                            h,
+                            g,
+                            None,
+                            None,
+                            None,
+                            &TextureViewDesc::default(),
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            fn recordWrapImageView(
+                &mut self,
+                _: u32,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                let mut spy = self.spy.borrow_mut();
+                spy.wrap_image_calls += 1;
+                let (h, g) = spy.alloc();
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(
+                            h,
+                            g,
+                            None,
+                            None,
+                            None,
+                            &TextureViewDesc::default(),
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            fn recordWrapForeignImageView(
+                &mut self,
+                _: nux_ore_metal::context::CanvasImageInfo,
+            ) -> Option<AnyResourceHandle> {
+                let mut spy = self.spy.borrow_mut();
+                spy.wrap_foreign_calls += 1;
+                let (h, g) = spy.alloc();
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(
+                            h,
+                            g,
+                            None,
+                            None,
+                            None,
+                            &TextureViewDesc::default(),
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                ShaderTarget::wgsl
+            }
+        }
+
+        struct RecordingFactory {
+            inner: NullFactory,
+            ore: OreContextHandle,
+            host: Rc<RefCell<TokenHost>>,
+        }
+        impl Factory for RecordingFactory {
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                Some(Rc::clone(&self.ore))
+            }
+            fn canvas_content_host(&mut self) -> Option<DeferredCanvasHostHandle> {
+                Some(self.host.clone())
+            }
+            fn make_render_canvas(
+                &mut self,
+                width: u32,
+                height: u32,
+            ) -> Result<Box<dyn RenderCanvas>, RenderCanvasError> {
+                Ok(Box::new(StubCvs {
+                    width,
+                    height,
+                    image: Rc::new(DeferredStubImg::mutable_canvas()),
+                }))
+            }
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[ColorInt],
+                s: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, c, s)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[ColorInt],
+                s: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, c, s)
+            }
+            fn make_render_path(&mut self, p: RawPath, f: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(p, f)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                bytes: &[u8],
+            ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(bytes)
+            }
+        }
+
+        let spy = Rc::new(RefCell::new(RecordingOreSpy::new()));
+        let binds = Rc::new(RefCell::new(0usize));
+        let ore: OreContextHandle = Rc::new(RefCell::new(RecordingOreWithPass {
+            base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+            spy: Rc::clone(&spy),
+            binds: Rc::clone(&binds),
+        }));
+        let host = Rc::new(RefCell::new(TokenHost { token: None }));
+        let mut factory = RecordingFactory {
+            inner: NullFactory::new(),
+            ore: Rc::clone(&ore),
+            host: Rc::clone(&host),
+        };
+        let mut cache = Scene3dGpuCache::new();
+        let mut surface = Scene3dSurfaceState::default();
+
+        let install_custom_mat = |cache: &mut Scene3dGpuCache, ore: &OreContextHandle| {
+            let mut compiled = compile_scene3d_pbr_pipelines(
+                ore,
+                nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                GpuCanvasShaderProfile::WebGpu,
+                TextureFormat::rgba8unorm,
+                1,
+            )
+            .expect("compile custom test material");
+            let entries = [
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    kind: BindingKind::sampledTexture,
+                    visibility: StageVisibility {
+                        mask: StageVisibility::kFragment,
+                    },
+                    ..BindGroupLayoutEntry::default()
+                },
+                BindGroupLayoutEntry {
+                    binding: 9,
+                    kind: BindingKind::sampler,
+                    visibility: StageVisibility {
+                        mask: StageVisibility::kFragment,
+                    },
+                    ..BindGroupLayoutEntry::default()
+                },
+            ];
+            compiled.non_instanced.group1_layout = ore.borrow_mut().makeBindGroupLayout(
+                &BindGroupLayoutDesc {
+                    groupIndex: 1,
+                    entries: Some(&entries),
+                    entryCount: entries.len() as u32,
+                    label: Some("test.deferred.group1.tex"),
+                },
+            );
+            cache.custom_materials.insert((88, 1), compiled);
+        };
+        install_custom_mat(&mut cache, &ore);
+
+        let verts = [0u8; 3 * SCENE3D_VERTEX_STRIDE as usize];
+        let indices = [0u8; 12];
+        let ubo = [0u8; SCENE3D_UBO_BYTE_SIZE];
+        let shadow_ubo = [0u8; SCENE3D_SHADOW_UBO_BYTE_SIZE];
+        let iface = ShaderInterface {
+            hook_kind: crate::nxif::ShaderHookKind::Material3d,
+            geometry: crate::nxif::ShaderGeometryKind::Quad,
+            reads: crate::nxif::ShaderReadFlags::default(),
+            material_flags: crate::nxif::Material3dFlags::default(),
+            ubo_size: 0,
+            fields: Vec::new(),
+            textures: Vec::new(),
+            passes: Vec::new(),
+        };
+
+        let run_draw = |cache: &mut Scene3dGpuCache,
+                        factory: &mut RecordingFactory,
+                        surface: &mut Scene3dSurfaceState,
+                        img: &dyn RenderImage,
+                        resolved_geometry: bool| {
+            let tex_bindings = [ShaderHookTextureBinding {
+                binding: 1,
+                image: img,
+            }];
+            let geometry = if resolved_geometry {
+                Scene3dGeometryRef::ProceduralMesh {
+                    mesh_id: 1,
+                    revision: 1,
+                    vertex_bytes: &verts,
+                    index_bytes: &indices,
+                    index_count: 3,
+                }
+            } else {
+                Scene3dGeometryRef::ModelPrimitive {
+                    asset_id: 9999,
+                    primitive_index: 0,
+                    dynamic_vertex_bytes: None,
+                }
+            };
+            let draws = [Scene3dPassDraw {
+                geometry,
+                ubo_bytes: &ubo,
+                shadow_ubo_bytes: &shadow_ubo,
+                blend_mode: Scene3dBlendMode::Opaque,
+                double_sided: false,
+                mirrored: false,
+                cast_shadow: false,
+                sort_depth: 1.0,
+                instance_bytes: None,
+                instance_cache_key: None,
+                instance_count: 1,
+                custom_material: Some(Scene3dMaterialShader {
+                    asset_id: 88,
+                    artifact_bytes: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                    provenance: None,
+                    interface: &iface,
+                    inputs_ubo: &[],
+                    user_textures: &tex_bindings,
+                    allow_user_texture_cache: true,
+                }),
+                texture_asset_id: None,
+                base_color_texture: None,
+                metallic_roughness_texture: None,
+                emissive_texture: None,
+                normal_texture: None,
+                occlusion_texture: None,
+                use_contact_shadow_texture: false,
+            }];
+            let params = Scene3dPassParams {
+                pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                shadow_shader_rstb: &[],
+                assets: &[],
+                draws: &draws,
+                width: 32,
+                height: 32,
+                clear_color: [0.0, 0.0, 0.0, 1.0],
+                directional_shadow: false,
+                contact_shadow_image: None,
+                sample_count: 1,
+            };
+            cache
+                .execute_pass(factory, surface, &params)
+                .expect("deferred execute_pass")
+        };
+
+        let img_a = DeferredStubImg::deferred_immutable(10, 1);
+
+        // 1. Skipped draw (unresolved geometry) never poisons `cached_bg1`, even
+        //    if the frame commits (`token = true`), because `setBindGroup(1)` never ran!
+        let tok_skip = Arc::new(AtomicBool::new(false));
+        host.borrow_mut().token = Some(Arc::clone(&tok_skip));
+        run_draw(&mut cache, &mut factory, &mut surface, &img_a, false);
+        tok_skip.store(true, AtomicOrdering::Release);
+        assert_eq!(*binds.borrow(), 0);
+        assert!(
+            surface.cached_bg1.iter().all(Vec::is_empty),
+            "unbound draw must never populate cached_bg1 on deferred contexts"
+        );
+
+        // 2. Frame 0 with backed immutable deferred texture: wraps once, allocates 1 bg1,
+        //    and reuses it within the same recording frame before commit.
+        spy.borrow_mut().wrap_image_calls = 0;
+        spy.borrow_mut().bg1_allocs = 0;
+        let tok_f0 = Arc::new(AtomicBool::new(false));
+        host.borrow_mut().token = Some(Arc::clone(&tok_f0));
+        run_draw(&mut cache, &mut factory, &mut surface, &img_a, true);
+        assert_eq!(spy.borrow().wrap_image_calls, 1);
+        assert_eq!(spy.borrow().bg1_allocs, 1);
+        assert_eq!(surface.cached_bg1[0].len(), 1);
+        // Same-frame second execution reuses the in-frame Group 1 entry cleanly.
+        run_draw(&mut cache, &mut factory, &mut surface, &img_a, true);
+        assert_eq!(spy.borrow().wrap_image_calls, 1);
+        assert_eq!(spy.borrow().bg1_allocs, 1);
+
+        // 3. Uncommitted Frame 0 (e.g. unbacked texture at replay time or abandoned frame):
+        //    next frame MUST evict the uncommitted entry and re-record cleanly!
+        let tok_f1 = Arc::new(AtomicBool::new(false));
+        host.borrow_mut().token = Some(Arc::clone(&tok_f1));
+        run_draw(&mut cache, &mut factory, &mut surface, &img_a, true);
+        assert_eq!(
+            spy.borrow().wrap_image_calls,
+            2,
+            "uncommitted deferred bg1 entry must be evicted and re-wrapped on next frame"
+        );
+        assert_eq!(
+            spy.borrow().bg1_allocs,
+            2,
+            "uncommitted deferred bg1 entry must rebuild BindGroup on next frame"
+        );
+
+        // 4. Commit Frame 1 (`tok_f1 = true`) -> warm Frames 2 & 3 hit `cached_bg1` with
+        //    ZERO wrap calls and ZERO BindGroup allocations!
+        tok_f1.store(true, AtomicOrdering::Release);
+        for _ in 0..3 {
+            let tok_warm = Arc::new(AtomicBool::new(false));
+            host.borrow_mut().token = Some(Arc::clone(&tok_warm));
+            run_draw(&mut cache, &mut factory, &mut surface, &img_a, true);
+            tok_warm.store(true, AtomicOrdering::Release);
+        }
+        assert_eq!(
+            spy.borrow().wrap_image_calls,
+            2,
+            "warm deferred frames with committed immutable texture must do 0 image wraps"
+        );
+        assert_eq!(
+            spy.borrow().bg1_allocs,
+            2,
+            "warm deferred frames with committed immutable texture must do 0 bg1 allocs"
+        );
+
+        // 5. Async failure flipping creation token back to `false` invalidates cleanly!
+        tok_f1.store(false, AtomicOrdering::Release);
+        let tok_f5 = Arc::new(AtomicBool::new(false));
+        host.borrow_mut().token = Some(Arc::clone(&tok_f5));
+        run_draw(&mut cache, &mut factory, &mut surface, &img_a, true);
+        tok_f5.store(true, AtomicOrdering::Release);
+        assert_eq!(spy.borrow().wrap_image_calls, 3);
+        assert_eq!(spy.borrow().bg1_allocs, 3);
+
+        // 6. Generation bump on same `(image_identity, deferred_id)` misses cleanly (zero ABA)!
+        let img_a_gen2 = img_a.with_same_identity_bumped_gen(2);
+        let tok_gen2 = Arc::new(AtomicBool::new(false));
+        host.borrow_mut().token = Some(Arc::clone(&tok_gen2));
+        run_draw(&mut cache, &mut factory, &mut surface, &img_a_gen2, true);
+        tok_gen2.store(true, AtomicOrdering::Release);
+        assert_eq!(
+            spy.borrow().wrap_image_calls,
+            4,
+            "deferred image generation bump must invalidate cached_bg1"
+        );
+        assert_eq!(spy.borrow().bg1_allocs, 4);
+
+        // 7. Mutable (`!has_immutable_content()`) texture on deferred context is NEVER cached!
+        let mutable_canvas_img = DeferredStubImg::mutable_canvas();
+        for _ in 0..2 {
+            let tok_mut = Arc::new(AtomicBool::new(false));
+            host.borrow_mut().token = Some(Arc::clone(&tok_mut));
+            run_draw(
+                &mut cache,
+                &mut factory,
+                &mut surface,
+                &mutable_canvas_img,
+                true,
+            );
+            tok_mut.store(true, AtomicOrdering::Release);
+        }
+        assert_eq!(
+            spy.borrow().wrap_foreign_calls,
+            2,
+            "mutable deferred textures must never cache across frames"
+        );
+        assert_eq!(spy.borrow().bg1_allocs, 6);
+        assert!(
+            surface
+                .cached_bg1
+                .iter()
+                .all(|slot| slot.iter().all(|e| e._retained_images.is_empty())),
+            "switching to mutable deferred texture must drop image-retaining cached_bg1 entries"
+        );
+
+        // 8. Bounded LRU (`MAX_CACHED_BG_PER_SLOT = 4`) and session-change invalidation!
+        for i in 0..6u32 {
+            let img = DeferredStubImg::deferred_immutable(100 + i, 1);
+            let tok = Arc::new(AtomicBool::new(false));
+            host.borrow_mut().token = Some(Arc::clone(&tok));
+            run_draw(&mut cache, &mut factory, &mut surface, &img, true);
+            tok.store(true, AtomicOrdering::Release);
+            assert!(
+                surface.cached_bg1[0].len() <= MAX_CACHED_BG_PER_SLOT,
+                "cached_bg1 must remain bounded by MAX_CACHED_BG_PER_SLOT"
+            );
+        }
+        assert_eq!(surface.cached_bg1[0].len(), MAX_CACHED_BG_PER_SLOT);
+
+        // New ORE context (session switch) clears `cached_bg1` completely.
+        let new_ore: OreContextHandle = Rc::new(RefCell::new(RecordingOreWithPass {
+            base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+            spy: Rc::new(RefCell::new(RecordingOreSpy::new())),
+            binds: Rc::new(RefCell::new(0)),
+        }));
+        cache.clear();
+        install_custom_mat(&mut cache, &new_ore);
+        factory.ore = Rc::clone(&new_ore);
+        let tok_new = Arc::new(AtomicBool::new(false));
+        host.borrow_mut().token = Some(Arc::clone(&tok_new));
+        run_draw(&mut cache, &mut factory, &mut surface, &img_a, true);
+        tok_new.store(true, AtomicOrdering::Release);
+        assert_eq!(
+            surface.cached_bg1[0].len(),
+            1,
+            "new deferred ORE session must clear prior session cached_bg1 entries"
         );
     }
 }
