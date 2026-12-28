@@ -1834,11 +1834,13 @@ impl<'a> StandaloneSession<'a> {
             // so a newly mounted screen's autofocus field can claim focus cleanly,
             // and capture trigger restoration for any departing overlay on the
             // active top screen.
-            if let Some((fi, fp, fc, fo)) = self.focused.clone() {
-                let still_live = fi == instance
-                    && live_comps.iter().any(|(p, c)| *p == fp && *c == fc)
-                    && self.object_live_in(fi, &fp, fc, fo)
-                    && !self.control_is_disabled(fi, &fp, fc, fo);
+            if let Some(focused) = self.focused.clone() {
+                let (fi, fp, fc, fo) = &focused;
+                let still_live = *fi == instance
+                    && live_comps.iter().any(|(p, c)| p == fp && c == fc)
+                    && !self.control_under_hidden_overlay(&focused)
+                    && self.object_live_in(*fi, fp, *fc, *fo)
+                    && !self.control_is_disabled(*fi, fp, *fc, *fo);
                 if !still_live {
                     self.focused = None;
                     focus_explicitly_set = false;
