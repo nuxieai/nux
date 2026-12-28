@@ -466,6 +466,7 @@ mod task_length;
 mod task_schedule;
 mod task_when;
 mod template_not_text;
+mod test_ambiguous_id;
 mod test_answer_fields;
 mod test_call;
 mod test_called;
@@ -476,6 +477,8 @@ mod test_file_place;
 mod test_given_connection;
 mod test_given_preference;
 mod test_key;
+mod test_key_outside_for;
+mod test_key_type_mismatch;
 mod test_navigate_event;
 mod test_navigate_unheard;
 mod test_no_submit;
@@ -486,6 +489,7 @@ mod test_on_alone;
 mod test_on_event;
 mod test_place;
 mod test_prefer;
+mod test_qualified_in_take;
 mod test_saved;
 mod test_sent;
 mod test_set_twice;
@@ -497,6 +501,7 @@ mod test_type_target;
 mod test_typed_length;
 mod test_unknown_event;
 mod test_unknown_id;
+mod test_unknown_scope;
 mod test_unknown_step;
 mod test_value_not_fixed;
 mod text_escape;
@@ -1021,6 +1026,7 @@ pub mod public {
     pub use super::task_schedule::TASK_SCHEDULE;
     pub use super::task_when::TASK_WHEN;
     pub use super::template_not_text::TEMPLATE_NOT_TEXT;
+    pub use super::test_ambiguous_id::TEST_AMBIGUOUS_ID;
     pub use super::test_answer_fields::TEST_ANSWER_FIELDS;
     pub use super::test_call::TEST_CALL;
     pub use super::test_called::TEST_CALLED;
@@ -1031,6 +1037,8 @@ pub mod public {
     pub use super::test_given_connection::TEST_GIVEN_CONNECTION;
     pub use super::test_given_preference::TEST_GIVEN_PREFERENCE;
     pub use super::test_key::TEST_KEY;
+    pub use super::test_key_outside_for::TEST_KEY_OUTSIDE_FOR;
+    pub use super::test_key_type_mismatch::TEST_KEY_TYPE_MISMATCH;
     pub use super::test_navigate_event::TEST_NAVIGATE_EVENT;
     pub use super::test_navigate_unheard::TEST_NAVIGATE_UNHEARD;
     pub use super::test_no_submit::TEST_NO_SUBMIT;
@@ -1041,6 +1049,7 @@ pub mod public {
     pub use super::test_on_event::TEST_ON_EVENT;
     pub use super::test_place::TEST_PLACE;
     pub use super::test_prefer::TEST_PREFER;
+    pub use super::test_qualified_in_take::TEST_QUALIFIED_IN_TAKE;
     pub use super::test_saved::TEST_SAVED;
     pub use super::test_sent::TEST_SENT;
     pub use super::test_set_twice::TEST_SET_TWICE;
@@ -1052,6 +1061,7 @@ pub mod public {
     pub use super::test_typed_length::TEST_TYPED_LENGTH;
     pub use super::test_unknown_event::TEST_UNKNOWN_EVENT;
     pub use super::test_unknown_id::TEST_UNKNOWN_ID;
+    pub use super::test_unknown_scope::TEST_UNKNOWN_SCOPE;
     pub use super::test_unknown_step::TEST_UNKNOWN_STEP;
     pub use super::test_value_not_fixed::TEST_VALUE_NOT_FIXED;
     pub use super::text_escape::TEXT_ESCAPE;
@@ -1577,6 +1587,7 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(task_schedule::ORDER), task_schedule::TASK_SCHEDULE),
     (Some(task_when::ORDER), task_when::TASK_WHEN),
     (Some(template_not_text::ORDER), template_not_text::TEMPLATE_NOT_TEXT),
+    (Some(test_ambiguous_id::ORDER), test_ambiguous_id::TEST_AMBIGUOUS_ID),
     (Some(test_answer_fields::ORDER), test_answer_fields::TEST_ANSWER_FIELDS),
     (Some(test_call::ORDER), test_call::TEST_CALL),
     (Some(test_called::ORDER), test_called::TEST_CALLED),
@@ -1587,6 +1598,8 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(test_given_connection::ORDER), test_given_connection::TEST_GIVEN_CONNECTION),
     (Some(test_given_preference::ORDER), test_given_preference::TEST_GIVEN_PREFERENCE),
     (Some(test_key::ORDER), test_key::TEST_KEY),
+    (Some(test_key_outside_for::ORDER), test_key_outside_for::TEST_KEY_OUTSIDE_FOR),
+    (Some(test_key_type_mismatch::ORDER), test_key_type_mismatch::TEST_KEY_TYPE_MISMATCH),
     (Some(test_navigate_event::ORDER), test_navigate_event::TEST_NAVIGATE_EVENT),
     (Some(test_navigate_unheard::ORDER), test_navigate_unheard::TEST_NAVIGATE_UNHEARD),
     (Some(test_no_submit::ORDER), test_no_submit::TEST_NO_SUBMIT),
@@ -1597,6 +1610,7 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(test_on_event::ORDER), test_on_event::TEST_ON_EVENT),
     (Some(test_place::ORDER), test_place::TEST_PLACE),
     (Some(test_prefer::ORDER), test_prefer::TEST_PREFER),
+    (Some(test_qualified_in_take::ORDER), test_qualified_in_take::TEST_QUALIFIED_IN_TAKE),
     (Some(test_saved::ORDER), test_saved::TEST_SAVED),
     (Some(test_sent::ORDER), test_sent::TEST_SENT),
     (Some(test_set_twice::ORDER), test_set_twice::TEST_SET_TWICE),
@@ -1608,6 +1622,7 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(test_typed_length::ORDER), test_typed_length::TEST_TYPED_LENGTH),
     (Some(test_unknown_event::ORDER), test_unknown_event::TEST_UNKNOWN_EVENT),
     (Some(test_unknown_id::ORDER), test_unknown_id::TEST_UNKNOWN_ID),
+    (Some(test_unknown_scope::ORDER), test_unknown_scope::TEST_UNKNOWN_SCOPE),
     (Some(test_unknown_step::ORDER), test_unknown_step::TEST_UNKNOWN_STEP),
     (Some(test_value_not_fixed::ORDER), test_value_not_fixed::TEST_VALUE_NOT_FIXED),
     (Some(text_escape::ORDER), text_escape::TEXT_ESCAPE),
@@ -2218,6 +2233,7 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/task_schedule.rs", task_schedule::TASK_SCHEDULE),
     ("src/refusals/kinds/task_when.rs", task_when::TASK_WHEN),
     ("src/refusals/kinds/template_not_text.rs", template_not_text::TEMPLATE_NOT_TEXT),
+    ("src/refusals/kinds/test_ambiguous_id.rs", test_ambiguous_id::TEST_AMBIGUOUS_ID),
     ("src/refusals/kinds/test_answer_fields.rs", test_answer_fields::TEST_ANSWER_FIELDS),
     ("src/refusals/kinds/test_call.rs", test_call::TEST_CALL),
     ("src/refusals/kinds/test_called.rs", test_called::TEST_CALLED),
@@ -2228,6 +2244,8 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/test_given_connection.rs", test_given_connection::TEST_GIVEN_CONNECTION),
     ("src/refusals/kinds/test_given_preference.rs", test_given_preference::TEST_GIVEN_PREFERENCE),
     ("src/refusals/kinds/test_key.rs", test_key::TEST_KEY),
+    ("src/refusals/kinds/test_key_outside_for.rs", test_key_outside_for::TEST_KEY_OUTSIDE_FOR),
+    ("src/refusals/kinds/test_key_type_mismatch.rs", test_key_type_mismatch::TEST_KEY_TYPE_MISMATCH),
     ("src/refusals/kinds/test_navigate_event.rs", test_navigate_event::TEST_NAVIGATE_EVENT),
     ("src/refusals/kinds/test_navigate_unheard.rs", test_navigate_unheard::TEST_NAVIGATE_UNHEARD),
     ("src/refusals/kinds/test_no_submit.rs", test_no_submit::TEST_NO_SUBMIT),
@@ -2238,6 +2256,7 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/test_on_event.rs", test_on_event::TEST_ON_EVENT),
     ("src/refusals/kinds/test_place.rs", test_place::TEST_PLACE),
     ("src/refusals/kinds/test_prefer.rs", test_prefer::TEST_PREFER),
+    ("src/refusals/kinds/test_qualified_in_take.rs", test_qualified_in_take::TEST_QUALIFIED_IN_TAKE),
     ("src/refusals/kinds/test_saved.rs", test_saved::TEST_SAVED),
     ("src/refusals/kinds/test_sent.rs", test_sent::TEST_SENT),
     ("src/refusals/kinds/test_set_twice.rs", test_set_twice::TEST_SET_TWICE),
@@ -2249,6 +2268,7 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/test_typed_length.rs", test_typed_length::TEST_TYPED_LENGTH),
     ("src/refusals/kinds/test_unknown_event.rs", test_unknown_event::TEST_UNKNOWN_EVENT),
     ("src/refusals/kinds/test_unknown_id.rs", test_unknown_id::TEST_UNKNOWN_ID),
+    ("src/refusals/kinds/test_unknown_scope.rs", test_unknown_scope::TEST_UNKNOWN_SCOPE),
     ("src/refusals/kinds/test_unknown_step.rs", test_unknown_step::TEST_UNKNOWN_STEP),
     ("src/refusals/kinds/test_value_not_fixed.rs", test_value_not_fixed::TEST_VALUE_NOT_FIXED),
     ("src/refusals/kinds/text_escape.rs", text_escape::TEXT_ESCAPE),
@@ -2308,6 +2328,7 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
 super::written_places! {
     ActionRead,
     Alone,
+    AmbiguousId,
     AnswerType,
     AppearanceNotControl,
     ArithmeticTypes,
@@ -2443,6 +2464,8 @@ super::written_places! {
     InOrderCount,
     InOrderNamed,
     ItemOf,
+    KeyOutsideFor,
+    KeyTypeMismatch,
     KeyframesTagAttribute,
     KeyframesTagNoKeyable,
     LetTwice,
@@ -2530,6 +2553,7 @@ super::written_places! {
     PreviewTwice,
     ProductTrialField,
     PropNotAction,
+    QualifiedInTake,
     QuestionDotNever,
     QuestionMark,
     QuotedNumber,
@@ -2693,6 +2717,7 @@ super::written_places! {
     UnknownMutation,
     UnknownParameter,
     UnknownRead,
+    UnknownScope,
     UnknownSent,
     UnknownSource,
     UnknownState,
@@ -3309,6 +3334,8 @@ const _: () = {
     let _: u32 = task_when::ORDER;
     let _: bool = task_when::READER;
     let _: u32 = template_not_text::ORDER;
+    let _: u32 = test_ambiguous_id::ORDER;
+    let _: &[&str] = test_ambiguous_id::WRITTEN;
     let _: u32 = test_answer_fields::ORDER;
     let _: u32 = test_call::ORDER;
     let _: &[&str] = test_call::WRITTEN;
@@ -3326,6 +3353,10 @@ const _: () = {
     let _: u32 = test_given_preference::ORDER;
     let _: &[&str] = test_given_preference::WRITTEN;
     let _: u32 = test_key::ORDER;
+    let _: u32 = test_key_outside_for::ORDER;
+    let _: &[&str] = test_key_outside_for::WRITTEN;
+    let _: u32 = test_key_type_mismatch::ORDER;
+    let _: &[&str] = test_key_type_mismatch::WRITTEN;
     let _: u32 = test_navigate_event::ORDER;
     let _: u32 = test_navigate_unheard::ORDER;
     let _: u32 = test_no_submit::ORDER;
@@ -3341,6 +3372,8 @@ const _: () = {
     let _: u32 = test_place::ORDER;
     let _: u32 = test_prefer::ORDER;
     let _: bool = test_prefer::READER;
+    let _: u32 = test_qualified_in_take::ORDER;
+    let _: &[&str] = test_qualified_in_take::WRITTEN;
     let _: u32 = test_saved::ORDER;
     let _: u32 = test_sent::ORDER;
     let _: &[&str] = test_sent::WRITTEN;
@@ -3358,6 +3391,8 @@ const _: () = {
     let _: &[&str] = test_unknown_event::WRITTEN;
     let _: u32 = test_unknown_id::ORDER;
     let _: &[&str] = test_unknown_id::WRITTEN;
+    let _: u32 = test_unknown_scope::ORDER;
+    let _: &[&str] = test_unknown_scope::WRITTEN;
     let _: u32 = test_unknown_step::ORDER;
     let _: bool = test_unknown_step::READER;
     let _: u32 = test_value_not_fixed::ORDER;

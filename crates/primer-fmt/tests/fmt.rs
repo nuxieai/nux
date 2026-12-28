@@ -964,3 +964,27 @@ test \"focus and escape\"
     assert!(fmt_test.contains("  expect focused none\n"));
     assert!(fmt_test.contains("  press key \"Escape\"\n"));
 }
+
+#[test]
+fn formats_nested_in_and_key_test_selectors_canonically() {
+    let test_src = "\
+test \"scoped and keyed selectors\"
+  event opened
+  tap  \"buy\"   in  \"annual\"   key = \"pro\"
+  expect  text  \"price\"  in  \"annual\"  key = \"pro\"  ==  \"$59\"
+  type  \"email\"  in  \"form\"  key = 1 ,  true  key  \"Enter\"
+  expect  missing  \"row\"  key = 500ms
+";
+    let formatted = format_source(test_src);
+    assert_eq!(formatted, format_source(&formatted));
+    assert!(formatted.contains("  tap \"buy\" in \"annual\" key=\"pro\"\n"), "{formatted}");
+    assert!(
+        formatted.contains("  expect text \"price\" in \"annual\" key=\"pro\" == \"$59\"\n"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("  type \"email\" in \"form\" key=1, true key \"Enter\"\n"),
+        "{formatted}"
+    );
+    assert!(formatted.contains("  expect missing \"row\" key=500ms\n"), "{formatted}");
+}

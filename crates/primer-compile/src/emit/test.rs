@@ -49,7 +49,8 @@ use primer_plan::{ActionId, ComponentId, DeriveId, ExternId, FactId, Measure, Mu
 use super::known::{Asked, Host};
 pub use super::types::Conversion;
 use super::{Emit, Stop};
-use crate::checked::{AsWritten, Compared, ExprKind, GivenKey, Held, HeldPart, HeldRead, HostKey, Key, Read, TestDecl, TestDoes, TestElement, Ty, Under};
+use crate::checked::{AsWritten, CheckedStep, Compared, ExprKind, GivenKey, Held, HeldPart, HeldRead, HostKey, Key, Read, TestDecl, TestDoes, TestElement, Ty, Under};
+pub use crate::checked::RowKeyLiteral;
 pub use crate::checked::Typed;
 pub use crate::checked::ReadIs;
 pub use crate::checked::TestSettings;
@@ -458,26 +459,31 @@ pub struct SentValue {
 }
 
 /// An element a step names by its `id`: on each component a route
-/// presents whose view has the `id`, where it is. It is there when the
-/// Experience is open, the app is open, the component on top is one of
-/// these, and each view `if` above it shows its side.
+/// presents whose view (or nested component / keyed `for` row) has the `id`,
+/// where it is. It is there when the Experience is open, the app is open,
+/// the component on top is one of these, each enclosing `if`/`match` above
+/// it shows its side, and every keyed `for` row along `within` is rendered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Element {
     /// The `id`, as written between its quotes.
     pub id: String,
+    /// Optional `in "<scope>"` ancestor component scope IDs, outermost first.
+    pub scopes: Vec<String>,
+    /// Optional `key=<lit>[, <lit>...]` row key literals, outermost first.
+    pub keys: Vec<RowKeyLiteral>,
     pub on: Vec<ElementOn>,
 }
 
-/// An element of one presented component's view, or at the top of the
-/// view of a component used there.
+/// An element of one presented component's view, inside a nested component,
+/// or inside a keyed `for` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElementOn {
     /// The presented component's row, and its name.
     pub component: ComponentId,
     pub screen: String,
-    /// Each use the element is within, from the presented component's
-    /// view down: the machine's path to the instance whose view holds it
-    /// (none for its own), and that component's row.
+    /// Each use or keyed `for` row the element is within, from the presented
+    /// component's view down: the machine's path to the instance whose view
+    /// holds it (none for its own), and that component's row.
     pub within: Vec<Within>,
     pub view: ComponentId,
     /// The element's object, in `view`: an element with an `id`, and the
@@ -486,8 +492,8 @@ pub struct ElementOn {
     /// Each view `if` above it on the presented component, outermost first.
     pub under: Vec<IfSide>,
     /// Additional view `if`/`match`/conditional-`children` guards on nested
-    /// components along `within`, paired with the prefix length of `within` at
-    /// which each guard lives.
+    /// components or `for` rows along `within`, paired with the prefix length
+    /// of `within` at which each guard lives.
     pub nested_under: Vec<(usize, IfSide)>,
     /// The `text` lines its text is read from, in the order written: its
     /// own words, or the lines inside it. Their words, each counted only
@@ -496,12 +502,20 @@ pub struct ElementOn {
     pub lines: Vec<TextPart>,
 }
 
-/// One use an element is within: the region that shows it and the arm, as
-/// a step of the machine's path names it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which instance inside a region a [`Within`] step enters: one arm of a
+/// component use / conditional / slot region, or one keyed row of a `for`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WithinKey {
+    Arm(u32),
+    Row(RowKeyLiteral),
+}
+
+/// One use or keyed `for` row an element is within: the region that shows it
+/// and the arm or row key, as a step of the machine's path names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Within {
     pub region: RegionId,
-    pub arm: u32,
+    pub key: WithinKey,
 }
 
 /// One side of a view's `if`, or one case of a view's `match`: its
@@ -1265,7 +1279,16 @@ impl<'p> Emit<'p> {
             on.extend(self.m().each(entries));
         }
         self.meter.charge(element.id.text.len());
-        Ok(Element { id: element.id.text.clone(), on })
+        for scope in self.m().each(&element.scopes) {
+            self.meter.charge(scope.len().saturating_add(1));
+        }
+        self.meter.charge(element.keys.len());
+        Ok(Element {
+            id: element.id.text.clone(),
+            scopes: element.scopes.clone(),
+            keys: element.keys.clone(),
+            on,
+        })
     }
 
     /// One presented component's element, as a step reads it. Returns one
@@ -1278,46 +1301,94 @@ impl<'p> Emit<'p> {
             return Err(self.fault("a step's element on a component with no row in the plan"));
         };
         let root_file = format!("{}{}", program.files.get(declared.file.0).map_or("", |file| file.path.as_str()), words::SOURCE_EXTENSION);
-        // Down each use (and any slot-fill `children` placement) to the
-        // component whose view holds the element, fanning out across all
-        // `children` placements of a slotted receiver.
+        // Down each use, slot-fill `children`, or keyed `for` row to the
+        // lowered component whose view holds the element, fanning out across
+        // all `children` placements of a slotted receiver.
+        // `step_views[step_depth]` records `(within_depth, lowered_component)`
+        // for `step_depth` in `0..=one.steps.len()`.
         let mut paths: Vec<(Vec<Within>, Vec<(usize, IfSide)>, ComponentId, Vec<(usize, ComponentId)>)> =
             vec![(Vec::new(), Vec::new(), row, vec![(0usize, row)])];
         let max_paths = program.max_instances() as usize;
-        for (step_idx, used) in self.m().each(one.uses.iter().enumerate()) {
+        for step in self.m().each(&one.steps) {
             let mut next_paths = Vec::new();
             for (within, nested_under, view, step_views) in self.m().each(paths) {
-                let Some((region, arm, shown)) = self.view_uses.get(&(view, *used)).copied() else {
-                    return Err(self.fault("a step's use with no region"));
-                };
-                if step_idx < one.slot_uses
-                    && let Some(slot_comp) = self.view_slot_fills.get(&(view, *used)).copied()
-                {
-                    let mut visited = Vec::new();
-                    let sub_paths = self.follow_slot_children(shown, slot_comp, &mut visited)?;
-                    let base_depth = within.len().saturating_add(1);
-                    for (sub_within, sub_nu) in self.m().each(sub_paths) {
-                        if next_paths.len() >= max_paths {
-                            break;
-                        }
-                        self.meter.charge(within.len().saturating_add(sub_within.len()).saturating_add(nested_under.len()).saturating_add(sub_nu.len()).saturating_add(1));
-                        let mut w = within.clone();
-                        w.push(Within { region, arm });
-                        w.extend(self.m().each(sub_within));
-                        let mut nu = nested_under.clone();
-                        for (depth, side) in self.m().each(sub_nu) {
-                            nu.push((base_depth.saturating_add(depth), side));
-                        }
-                        let mut sv = step_views.clone();
-                        sv.push((w.len(), slot_comp));
-                        next_paths.push((w, nu, slot_comp, sv));
+                match step {
+                    CheckedStep::UseComponent { span } => {
+                        let Some((region, arm, shown)) = self.view_uses.get(&(view, *span)).copied() else {
+                            return Err(self.fault("a step's use with no region"));
+                        };
+                        let mut w = within;
+                        w.push(Within { region, key: WithinKey::Arm(arm) });
+                        let mut sv = step_views;
+                        sv.push((w.len(), shown));
+                        next_paths.push((w, nested_under, shown, sv));
                     }
-                } else {
-                    let mut w = within;
-                    w.push(Within { region, arm });
-                    let mut sv = step_views;
-                    sv.push((w.len(), shown));
-                    next_paths.push((w, nested_under, shown, sv));
+                    CheckedStep::UseSlot { span } => {
+                        let Some((region, arm, shown)) = self.view_uses.get(&(view, *span)).copied() else {
+                            return Err(self.fault("a step's slot use with no region"));
+                        };
+                        if let Some(slot_comp) = self.view_slot_fills.get(&(view, *span)).copied() {
+                            let mut visited = Vec::new();
+                            let sub_paths = self.follow_slot_children(shown, slot_comp, &mut visited)?;
+                            let base_depth = within.len().saturating_add(1);
+                            for (sub_within, sub_nu) in self.m().each(sub_paths) {
+                                if next_paths.len() >= max_paths {
+                                    break;
+                                }
+                                self.meter.charge(within.len().saturating_add(sub_within.len()).saturating_add(nested_under.len()).saturating_add(sub_nu.len()).saturating_add(1));
+                                let mut w = within.clone();
+                                w.push(Within { region, key: WithinKey::Arm(arm) });
+                                w.extend(self.m().each(sub_within));
+                                let mut nu = nested_under.clone();
+                                for (depth, side) in self.m().each(sub_nu) {
+                                    nu.push((base_depth.saturating_add(depth), side));
+                                }
+                                let mut sv = step_views.clone();
+                                sv.push((w.len(), slot_comp));
+                                next_paths.push((w, nu, slot_comp, sv));
+                            }
+                        } else {
+                            let mut w = within;
+                            w.push(Within { region, key: WithinKey::Arm(arm) });
+                            let mut sv = step_views;
+                            sv.push((w.len(), shown));
+                            next_paths.push((w, nested_under, shown, sv));
+                        }
+                    }
+                    CheckedStep::ForRow { span, key, into_slot } => {
+                        let Some((region, row_comp)) = self.view_fors.get(&(view, *span)).copied() else {
+                            return Err(self.fault("a step's `for` row with no region"));
+                        };
+                        if *into_slot
+                            && let Some(slot_comp) = self.view_slot_fills.get(&(view, *span)).copied()
+                        {
+                            let mut visited = Vec::new();
+                            let sub_paths = self.follow_slot_children(row_comp, slot_comp, &mut visited)?;
+                            let base_depth = within.len().saturating_add(1);
+                            for (sub_within, sub_nu) in self.m().each(sub_paths) {
+                                if next_paths.len() >= max_paths {
+                                    break;
+                                }
+                                self.meter.charge(within.len().saturating_add(sub_within.len()).saturating_add(nested_under.len()).saturating_add(sub_nu.len()).saturating_add(1));
+                                let mut w = within.clone();
+                                w.push(Within { region, key: WithinKey::Row(key.clone()) });
+                                w.extend(self.m().each(sub_within));
+                                let mut nu = nested_under.clone();
+                                for (depth, side) in self.m().each(sub_nu) {
+                                    nu.push((base_depth.saturating_add(depth), side));
+                                }
+                                let mut sv = step_views.clone();
+                                sv.push((w.len(), slot_comp));
+                                next_paths.push((w, nu, slot_comp, sv));
+                            }
+                        } else {
+                            let mut w = within;
+                            w.push(Within { region, key: WithinKey::Row(key.clone()) });
+                            let mut sv = step_views;
+                            sv.push((w.len(), row_comp));
+                            next_paths.push((w, nested_under, row_comp, sv));
+                        }
+                    }
                 }
             }
             paths = next_paths;
@@ -1326,36 +1397,40 @@ impl<'p> Emit<'p> {
             }
         }
         let holder_file = match program.components.get(one.view.0) {
-            Some(holder) if !one.uses.is_empty() => format!("{}{}", program.files.get(holder.file.0).map_or("", |file| file.path.as_str()), words::SOURCE_EXTENSION),
+            Some(holder) if !one.steps.is_empty() => format!("{}{}", program.files.get(holder.file.0).map_or("", |file| file.path.as_str()), words::SOURCE_EXTENSION),
             _ => root_file.clone(),
         };
         let mut out = Vec::new();
         for (within, mut nested_under, view, step_views) in self.m().each(paths) {
             let mut under = Vec::new();
-            for side in self.m().each(&one.under) {
-                let found = self
-                    .m()
-                    .each(&step_views)
-                    .find_map(|&(depth, comp)| self.view_regions.get(&(comp, side.span)).copied().map(|region| (depth, region)));
-                let Some((depth, region)) = found else {
+            for (step_depth, guard_comp, side) in self.m().each(&one.under) {
+                let Some(&(within_depth, lowered_comp)) = step_views.get(*step_depth) else {
+                    return Err(self.fault("a view's `if` or `match` guard depth past the step path"));
+                };
+                let Some(region) = self.view_regions.get(&(lowered_comp, side.span)).copied() else {
                     return Err(self.fault("a view's `if` or `match` with no region"));
                 };
+                let guard_file = program
+                    .components
+                    .get(guard_comp.0)
+                    .map(|c| format!("{}{}", program.files.get(c.file.0).map_or("", |file| file.path.as_str()), words::SOURCE_EXTENSION))
+                    .unwrap_or_else(|| root_file.clone());
                 let case = side.case.as_ref().map_or(0, String::len);
                 let chain: usize = self.m().each(&side.chain).map(|(condition, _)| condition.len()).sum();
-                self.meter.charge(side.condition.len().saturating_add(root_file.len()).saturating_add(case).saturating_add(chain));
+                self.meter.charge(side.condition.len().saturating_add(guard_file.len()).saturating_add(case).saturating_add(chain));
                 let if_side = IfSide {
                     region,
                     arm: side.arm,
                     condition: side.condition.clone(),
                     case: side.case.clone(),
-                    file: root_file.clone(),
+                    file: guard_file,
                     line: side.span.start.line,
                     chain: side.chain.clone(),
                 };
-                if depth == 0 {
+                if within_depth == 0 {
                     under.push(if_side);
                 } else {
-                    nested_under.push((depth, if_side));
+                    nested_under.push((within_depth, if_side));
                 }
             }
             let Some(object) = self.view_objects.get(&(view, one.element)).copied() else {
@@ -1432,7 +1507,7 @@ impl<'p> Emit<'p> {
                         },
                     ));
                 }
-                results.push((vec![Within { region, arm: 0 }], nu));
+                results.push((vec![Within { region, key: WithinKey::Arm(0) }], nu));
             }
         }
 
@@ -1460,7 +1535,7 @@ impl<'p> Emit<'p> {
                 );
                 if shown == target_slot {
                     if results.len() < max_paths {
-                        results.push((vec![Within { region, arm }], vec![guard]));
+                        results.push((vec![Within { region, key: WithinKey::Arm(arm) }], vec![guard]));
                     }
                 } else if let Some(inner_slot) = self.view_slot_fills.get(&(receiver, use_span)).copied() {
                     let first_paths = self.follow_slot_children(shown, inner_slot, visited)?;
@@ -1472,9 +1547,9 @@ impl<'p> Emit<'p> {
                             }
                             self.meter.charge(w1.len().saturating_add(w2.len()).saturating_add(nu1.len()).saturating_add(nu2.len()).saturating_add(1));
                             let mut w = Vec::with_capacity(1 + w1.len() + w2.len());
-                            w.push(Within { region, arm });
-                            w.extend(self.m().each(w1.iter().copied()));
-                            w.extend(self.m().each(w2.iter().copied()));
+                            w.push(Within { region, key: WithinKey::Arm(arm) });
+                            w.extend(self.m().each(w1.iter().cloned()));
+                            w.extend(self.m().each(w2.iter().cloned()));
                             let mut nu = vec![guard.clone()];
                             for (d, s) in self.m().each(nu1) {
                                 nu.push((d.saturating_add(1), s.clone()));
@@ -1494,7 +1569,7 @@ impl<'p> Emit<'p> {
                         }
                         self.meter.charge(sub_w.len().saturating_add(sub_nu.len()).saturating_add(1));
                         let mut w = Vec::with_capacity(1 + sub_w.len());
-                        w.push(Within { region, arm });
+                        w.push(Within { region, key: WithinKey::Arm(arm) });
                         w.extend(self.m().each(sub_w));
                         let mut nu = vec![guard.clone()];
                         for (d, s) in self.m().each(sub_nu) {
@@ -1539,9 +1614,9 @@ impl<'p> Emit<'p> {
                         }
                         self.meter.charge(w1.len().saturating_add(w2.len()).saturating_add(nu1.len()).saturating_add(nu2.len()).saturating_add(1));
                         let mut w = Vec::with_capacity(1 + w1.len() + w2.len());
-                        w.push(Within { region, arm });
-                        w.extend(self.m().each(w1.iter().copied()));
-                        w.extend(self.m().each(w2.iter().copied()));
+                        w.push(Within { region, key: WithinKey::Arm(arm) });
+                        w.extend(self.m().each(w1.iter().cloned()));
+                        w.extend(self.m().each(w2.iter().cloned()));
                         let mut nu = vec![guard.clone()];
                         for (d, s) in self.m().each(nu1) {
                             nu.push((d.saturating_add(1), s.clone()));

@@ -402,35 +402,133 @@ pub enum Typed {
     Enter,
 }
 
+/// One literal row key for targeting a keyed `for` loop row in a test step.
+///
+/// Uses canonical IEEE-754 bits for numbers so `RowKeyLiteral`, `WithinKey`,
+/// `Within`, `ElementOn`, and `Element` all derive `Eq`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RowKeyLiteral {
+    /// A `string` or `enum` row key (both held as `Value::Text` at runtime).
+    Text(String),
+    /// Canonical finite `f64` bits (`-0.0` normalized to `+0.0`).
+    Number(u64),
+    Bool(bool),
+    /// Whole milliseconds (matching `primer_plan::Value::Duration`).
+    Duration(i64),
+}
+
+impl RowKeyLiteral {
+    /// Constructs a canonical finite number row key (`-0.0` normalized to `+0.0`).
+    pub fn number(value: f64) -> Option<Self> {
+        if !value.is_finite() {
+            return None;
+        }
+        let normalized = if value == 0.0 { 0.0 } else { value };
+        Some(Self::Number(normalized.to_bits()))
+    }
+
+    /// Converts a duration literal (`negative` for `-5s`) into whole milliseconds.
+    pub fn from_duration(duration: &Duration, negative: bool) -> Self {
+        let unit: i64 = match duration.unit {
+            crate::syntax::Unit::Milliseconds => 1,
+            crate::syntax::Unit::Seconds => 1_000,
+            crate::syntax::Unit::Minutes => 60_000,
+            crate::syntax::Unit::Hours => 3_600_000,
+            crate::syntax::Unit::Days => 86_400_000,
+        };
+        let ms = i64::from(duration.count).saturating_mul(unit);
+        Self::Duration(if negative { ms.saturating_neg() } else { ms })
+    }
+
+    /// Converts to the runtime `primer_plan::Value` matching `nux_machine::Key::Row`.
+    pub fn to_value(&self) -> primer_plan::Value {
+        match self {
+            Self::Text(text) => primer_plan::Value::text(text.as_str()),
+            Self::Number(bits) => primer_plan::Value::number(f64::from_bits(*bits))
+                .unwrap_or(primer_plan::Value::Number(primer_plan::Number::ZERO)),
+            Self::Bool(b) => primer_plan::Value::Bool(*b),
+            Self::Duration(ms) => primer_plan::Value::Duration(*ms),
+        }
+    }
+
+    /// Formats this key literal as canonical Primer test syntax (for `key=...`).
+    pub fn format_primer(&self) -> String {
+        match self {
+            Self::Text(text) => words::quoted(text)
+                .unwrap_or_else(|| format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))),
+            Self::Number(bits) => {
+                let n = f64::from_bits(*bits);
+                if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
+                    format!("{}", n as i64)
+                } else {
+                    format!("{n}")
+                }
+            }
+            Self::Bool(b) => if *b { words::TRUE } else { words::FALSE }.to_owned(),
+            Self::Duration(ms) => {
+                let ms = *ms;
+                if ms == 0 {
+                    "0ms".to_owned()
+                } else if ms % 86_400_000 == 0 {
+                    format!("{}d", ms / 86_400_000)
+                } else if ms % 3_600_000 == 0 {
+                    format!("{}h", ms / 3_600_000)
+                } else if ms % 60_000 == 0 {
+                    format!("{}m", ms / 60_000)
+                } else if ms % 1_000 == 0 {
+                    format!("{}s", ms / 1_000)
+                } else {
+                    format!("{ms}ms")
+                }
+            }
+        }
+    }
+}
+
+/// One descent step from a presented screen component down to a targeted element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckedStep {
+    /// Descend through a `ViewNode::Use` into the used component's own `view`.
+    UseComponent { span: Span },
+    /// Descend through a `ViewNode::Use` into its passed slot children (`used.children`).
+    UseSlot { span: Span },
+    /// Descend through a `ViewNode::For` loop into one keyed row (`key=...`).
+    /// When `into_slot` is true, descends into `row.row.children` via the row's
+    /// slot fill rather than into `row.row.component`'s own `view`.
+    ForRow { span: Span, key: RowKeyLiteral, into_slot: bool },
+}
+
 /// An element a step of a test names by its `id`: on each component a
-/// route of the root presents whose view has the `id`, where it is. Which
-/// one is read is the component on top when the step runs.
+/// route of the root presents whose view (or nested component / keyed `for`
+/// row) has the `id`, where it is. Which one is read is the component on
+/// top when the step runs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TestElement {
     pub id: Text,
+    /// Ancestor scope IDs written with `in "<scope>"`, outermost first.
+    pub scopes: Vec<String>,
+    /// Row key literals written with `key=<lit>[, <lit>...]`, outermost first.
+    pub keys: Vec<RowKeyLiteral>,
     pub on: Vec<ElementOn>,
 }
 
-/// An element of one presented component's view: the component, the
-/// element (by where it is written, which names its object), its tag,
-/// where a refusal points at it, each view `if` above it, outermost
-/// first, and the `text` lines its text is read from. A step that names a
-/// use acts on the element at the top of the view of the component used:
-/// `uses` are where each use on the way is written, from the presented
-/// component's view down, and `view` the component whose view holds the
-/// element (the presented one when `uses` is empty); `under` is the
-/// presented one's, and the lines are `view`'s.
+/// An element of one presented component's view (or inside a nested component
+/// or keyed `for` row): the presented component, each descent step (`steps`),
+/// the checked component holding the element (`view`, or enclosing component
+/// for an inline `for` prior to lowering), the element span, its tag, every
+/// enclosing `if`/`match` guard paired with `(step_depth, guard_component)`,
+/// and the `text` lines its text is read from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ElementOn {
     pub component: ComponentId,
-    pub uses: Vec<Span>,
-    /// Leading prefix of `uses` that descend into a use's passed slot children
-    /// (rather than into the used component's own root element via `leads`).
-    pub slot_uses: usize,
+    pub steps: Vec<CheckedStep>,
     pub view: ComponentId,
     pub element: Span,
     pub tag: Name,
-    pub under: Vec<Under>,
+    /// `(step_depth, guard_component, Under)` where `step_depth` is in
+    /// `0..=steps.len()` (0 on the presented screen component, `k+1` inside the
+    /// component entered by `steps[k]`).
+    pub under: Vec<(usize, ComponentId, Under)>,
     pub lines: Vec<TextLine>,
     /// When it is an `input`: the most UTF-16 code units it takes, and whether
     /// it has a `submit=`.

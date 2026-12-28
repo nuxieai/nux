@@ -2334,3 +2334,427 @@ component ListScreen
     let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
     assert!(passed(&tested), "for-row anchor failures:\n{}", failures.join("\n\n"));
 }
+
+#[test]
+fn wave2_nested_components_and_keyed_for_rows_work_end_to_end() {
+    let main = r#"shape Plan
+  id: string
+  label: string
+
+routes nav
+  shop "/"
+
+event client opened()
+
+component App
+  state picked = ""
+  state modal_open = false
+  state email = ""
+  state submitted = false
+  state focused_input = false
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("shop"))
+
+  action choose(id: string)
+    picked = id
+
+  action toggle_modal
+    modal_open = not modal_open
+
+  action close_modal
+    modal_open = false
+
+  action set_email(v: string)
+    email = v
+
+  action submit_email
+    submitted = true
+
+  action clear_focus
+    focused_input = false
+
+  view
+    for e in stack(nav) key=e.id
+      Shop(
+        picked=picked,
+        modal_open=modal_open,
+        email=email,
+        focused_input=focused_input,
+        choose=choose,
+        toggle_modal=toggle_modal,
+        close_modal=close_modal,
+        set_email=set_email,
+        submit_email=submit_email,
+        clear_focus=clear_focus
+      )
+
+component Shop
+  props
+    picked: string
+    modal_open: boolean
+    email: string
+    focused_input: boolean
+    choose: action(string)
+    toggle_modal: action
+    close_modal: action
+    set_email: action(string)
+    submit_email: action
+    clear_focus: action
+
+  state plans = [Plan(id="pro", label="Pro Plan"), Plan(id="max", label="Max Plan")]
+
+  view
+    column
+      // Unambiguous nested component with overlay + focus + input
+      HeaderBar(
+        modal_open=modal_open,
+        email=email,
+        focused_input=focused_input,
+        toggle_modal=toggle_modal,
+        close_modal=close_modal,
+        set_email=set_email,
+        submit_email=submit_email,
+        clear_focus=clear_focus
+      )
+
+      // Repeated nested component disambiguated by `in "<scope>"`
+      PlanCard(title="Annual", pick=choose("annual")) id="annual"
+      PlanCard(title="Monthly", pick=choose("monthly")) id="monthly"
+
+      // Mixed standalone + keyed `for` list with the SAME inner id ("buy")
+      for p in plans key=p.id
+        PlanRow(title=p.label, pick=choose(p.id)) id="row"
+
+      // Inline `for` loop with nested `if` guard
+      for p in plans key=p.id
+        column
+          text p.label id="inline_label"
+          button id="inline_pick" press=choose(p.id)
+            text p.label
+          if picked == p.id
+            text "Selected" id="selected_badge"
+
+component HeaderBar
+  props
+    modal_open: boolean
+    email: string
+    focused_input: boolean
+    toggle_modal: action
+    close_modal: action
+    set_email: action(string)
+    submit_email: action
+    clear_focus: action
+
+  view
+    column
+      button id="open_modal" anchor="--help" press=toggle_modal
+        text "Help"
+      if modal_open
+        overlay anchor="--help" placement="bottom-start" trap-focus=true dismiss=close_modal
+          column
+            text "Contact Support" id="modal_title"
+            input id="support_email" label="Email" value=email change=set_email submit=submit_email focus=focused_input blur=clear_focus
+            button id="modal_done" press=close_modal
+              text "Done"
+
+component PlanCard
+  props
+    title: string
+    pick: action
+
+  view
+    column
+      text title id="card_title"
+      button id="buy" press=pick
+        text title
+
+component PlanRow
+  props
+    title: string
+    pick: action
+
+  view
+    button id="buy" press=pick
+      text title
+"#;
+
+    let test_pr = r#"test "nested components, scopes, component-for, inline-for, and nested overlays all resolve"
+  event opened
+  expect route shop
+
+  // Unambiguous nested component + overlay + focus + type + key "Enter"
+  expect missing "modal_title"
+  tap "open_modal"
+  expect has "modal_title"
+  expect text "modal_title" == "Contact Support"
+  focus "support_email"
+  expect focused "support_email"
+  type "support_email" "hi@nuxie.io"
+  type "support_email" key "Enter"
+  expect state email == "hi@nuxie.io"
+  expect state submitted == true
+  blur "support_email"
+  expect focused none
+  tap "modal_done"
+  expect missing "modal_title"
+
+  // Scoped repeated components
+  expect text "card_title" in "annual" == "Annual"
+  expect text "card_title" in "monthly" == "Monthly"
+  tap "buy" in "monthly"
+  expect state picked == "monthly"
+  tap "buy" in "annual"
+  expect state picked == "annual"
+
+  // Component-row `for` via Row(...) id="row" (leads) AND nested id="buy"
+  expect text "row" key="pro" == "Pro Plan"
+  tap "row" key="max"
+  expect state picked == "max"
+  tap "buy" key="pro"
+  expect state picked == "pro"
+  expect missing "row" key="enterprise"
+
+  // Inline `for` + inner `if` guard
+  expect text "inline_label" key="pro" == "Pro Plan"
+  expect has "selected_badge" key="pro"
+  expect missing "selected_badge" key="max"
+  tap "inline_pick" key="max"
+  expect state picked == "max"
+  expect has "selected_badge" key="max"
+  expect missing "selected_badge" key="pro"
+  expect missing "inline_pick" key="ghost"
+"#;
+
+    let files = [("main.pr", main), ("main.test.pr", test_pr)];
+    let built = match compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(b) => b,
+        Compiled::Refused(r) => panic!("wave2 end-to-end fixture refused:\n{}", r.text(&files)),
+    };
+    let tested = test_folder(&built, &files, "wave2-e2e");
+    let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&tested), "wave2 end-to-end failures:\n{}", failures.join("\n\n"));
+
+    // Verify missing row key failure reports present keys cleanly!
+    let bad_key_test = r#"test "missing row key diagnostic"
+  event opened
+  tap "inline_pick" key="ghost"
+"#;
+    let bad_files = [("main.pr", main), ("main.test.pr", bad_key_test)];
+    let bad_built = match compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &bad_files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(b) => b,
+        Compiled::Refused(r) => panic!("missing-key fixture refused:\n{}", r.text(&bad_files)),
+    };
+    let bad_tested = test_folder(&bad_built, &bad_files, "wave2-missing-key");
+    let msg = bad_tested[0]
+        .failure
+        .as_ref()
+        .expect("missing row key must fail")
+        .to_string();
+    assert!(
+        msg.contains("no row has key `\"ghost\"`") && msg.contains("`\"pro\"`") && msg.contains("`\"max\"`"),
+        "expected missing row key diagnostic with present keys, got:\n{msg}"
+    );
+}
+
+#[test]
+fn wave2_all_row_key_types_mixed_disambiguation_and_nested_for_keys_work() {
+    let main = r#"type Tier = enum<"free", "pro">
+
+shape EnumRow
+  tier: Tier
+  label: string
+
+shape NumRow
+  id: number
+  label: string
+
+shape BoolRow
+  active: boolean
+  label: string
+
+shape DurRow
+  wait: duration
+  label: string
+
+shape Group
+  id: string
+  children: EnumRow[]
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state hit = ""
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("home"))
+
+  action mark(tag: string)
+    hit = tag
+
+  view
+    for e in stack(nav) key=e.id
+      Home(mark=mark)
+
+component Home
+  props
+    mark: action(string)
+
+  state enum_rows = [EnumRow(tier="free", label="Free"), EnumRow(tier="pro", label="Pro")]
+  state num_rows = [NumRow(id=0, label="Zero"), NumRow(id=-3, label="MinusThree")]
+  state bool_rows = [BoolRow(active=true, label="On"), BoolRow(active=false, label="Off")]
+  state dur_rows = [DurRow(wait=500ms, label="HalfSec"), DurRow(wait=2s, label="TwoSec")]
+  state groups = [Group(id="g1", children=[EnumRow(tier="pro", label="NestedPro")])]
+
+  view
+    column
+      // Standalone + keyed `for` sharing nested component id="buy"
+      BuyButton(label="Standalone", pick=mark("standalone"))
+      for r in enum_rows key=r.tier
+        BuyButton(label=r.label, pick=mark(`enum:${r.label}`))
+      for r in num_rows key=r.id
+        button id="num_btn" press=mark(`num:${r.label}`)
+          text r.label
+      for r in bool_rows key=r.active
+        button id="bool_btn" press=mark(`bool:${r.label}`)
+          text r.label
+      for r in dur_rows key=r.wait
+        button id="dur_btn" press=mark(`dur:${r.label}`)
+          text r.label
+      for g in groups key=g.id
+        column
+          for c in g.children key=c.tier
+            button id="nested_btn" press=mark(`nested:${g.id}:${c.label}`)
+              text c.label
+
+component BuyButton
+  props
+    label: string
+    pick: action
+  view
+    button id="buy" press=pick
+      text label
+"#;
+
+    let test_pr = r#"test "mixed standalone + enum, number (-0.0), bool, duration, and 2-level nested for keys"
+  event opened
+  tap "buy"
+  expect state hit == "standalone"
+  tap "buy" key="pro"
+  expect state hit == "enum:Pro"
+  tap "num_btn" key=-0.0
+  expect state hit == "num:Zero"
+  tap "num_btn" key=-3
+  expect state hit == "num:MinusThree"
+  tap "bool_btn" key=true
+  expect state hit == "bool:On"
+  tap "bool_btn" key=false
+  expect state hit == "bool:Off"
+  tap "dur_btn" key=500ms
+  expect state hit == "dur:HalfSec"
+  tap "dur_btn" key=2s
+  expect state hit == "dur:TwoSec"
+  tap "nested_btn" key="g1", "pro"
+  expect state hit == "nested:g1:NestedPro"
+"#;
+
+    let files = [("main.pr", main), ("main.test.pr", test_pr)];
+    let built = match compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(b) => b,
+        Compiled::Refused(r) => panic!("wave2 key-types fixture refused:\n{}", r.text(&files)),
+    };
+    let tested = test_folder(&built, &files, "wave2-key-types");
+    let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&tested), "wave2 key-types failures:\n{}", failures.join("\n\n"));
+
+    // Verify all compile-time refusals:
+    // 1. Bad enum member
+    let bad_enum = "test \"bad enum\"\n  event opened\n  tap \"buy\" key=\"vip\"\n";
+    let r = match compile(&Folder { root: ROOT, header: HEADER, files: &[("main.pr", main), ("main.test.pr", bad_enum)], assets: &[], drawings: &[] }) {
+        Compiled::Refused(r) => r,
+        Compiled::Built(_) => panic!("unknown enum member key must be refused"),
+    };
+    assert!(r.refusals.iter().any(|x| x.id == "test.key_type_mismatch"), "got {:?}", r.refusals);
+
+    // 2. Wrong key count for 2-level nested `for`
+    let bad_count = "test \"bad count\"\n  event opened\n  tap \"nested_btn\" key=\"g1\"\n";
+    let r = match compile(&Folder { root: ROOT, header: HEADER, files: &[("main.pr", main), ("main.test.pr", bad_count)], assets: &[], drawings: &[] }) {
+        Compiled::Refused(r) => r,
+        Compiled::Built(_) => panic!("wrong key count must be refused"),
+    };
+    assert!(r.refusals.iter().any(|x| x.id == "test.key_type_mismatch"), "got {:?}", r.refusals);
+
+    // 3. `take` with ambiguous standalone + for-row bare id must refuse with `test.ambiguous_id`
+    let main_with_take = format!("{main}\ntake walk\n  event opened\n  tap \"buy\"\n");
+    let r = match compile(&Folder { root: ROOT, header: HEADER, files: &[("main.pr", &main_with_take)], assets: &[], drawings: &[] }) {
+        Compiled::Refused(r) => r,
+        Compiled::Built(_) => panic!("ambiguous bare id in take must be refused"),
+    };
+    assert!(r.refusals.iter().any(|x| x.id == "test.ambiguous_id"), "got {:?}", r.refusals);
+
+    // 4. `moment` key refused with `test.key_type_mismatch`
+    let moment_main = r#"shape EventRow
+  at: moment
+  title: string
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource items: EventRow[] needs client
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(items=items, leave=leave)
+
+component Home
+  props
+    items: EventRow[]
+    leave: action
+  view
+    column
+      for item in items key=item.at
+        button id="ev" press=leave
+          text item.title
+"#;
+    let moment_test = "test \"moment key\"\n  event opened\n  tap \"ev\" key=0\n";
+    let r = match compile(&Folder { root: ROOT, header: HEADER, files: &[("main.pr", moment_main), ("main.test.pr", moment_test)], assets: &[], drawings: &[] }) {
+        Compiled::Refused(r) => r,
+        Compiled::Built(_) => panic!("moment key must be refused"),
+    };
+    assert!(r.refusals.iter().any(|x| x.id == "test.key_type_mismatch"), "got {:?}", r.refusals);
+}
