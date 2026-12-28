@@ -1941,6 +1941,13 @@ component Screen
   expect state dismissed == 1
   expect focused "info"
 
+  // Closing an overlay via action without prior focus inside it still restores live anchor "info"
+  focus "email"
+  tap "info"
+  tap "close_inside"
+  expect missing "tip_text"
+  expect focused "info"
+
   // Focus inside overlay and close via action -> restores live anchor "info"
   tap "info"
   focus "close_inside"
