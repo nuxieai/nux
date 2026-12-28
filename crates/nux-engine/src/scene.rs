@@ -771,6 +771,7 @@ struct OverlayEntry {
     has_dismiss: bool,
     hidden_by_unmounted_anchor: bool,
     unmount_dismissed: bool,
+    escape_dismissing: bool,
     trigger_focus: Option<NodeIdx>,
 }
 
@@ -5010,9 +5011,15 @@ impl Scene {
     /// `EnginePressKind::Dismiss`) and restore keyboard focus to its trigger
     /// or anchor when still mounted and enabled.
     pub fn handle_escape(&mut self) -> bool {
-        let Some(top_ov) = self.topmost_active_overlay() else {
+        let Some(top_idx) = self
+            .overlays
+            .iter()
+            .rposition(|ov| self.is_overlay_entry_active(ov))
+        else {
             return false;
         };
+        let top_ov = self.overlays[top_idx];
+        self.overlays[top_idx].escape_dismissing = true;
         self.pending_presses.push(PressReport {
             node: top_ov.node,
             object: self.object_ref_for_node(top_ov.node),
@@ -8112,7 +8119,7 @@ impl Scene {
             return;
         };
         let top_ov = self.overlays[top_idx];
-        if !top_ov.trap_focus {
+        if !top_ov.trap_focus || top_ov.escape_dismissing {
             return;
         }
         let cur_focus = self.input.focused_node();
@@ -8185,6 +8192,7 @@ impl Scene {
                 && !self.layout.is_css_hidden(ov_box);
             if !ov_visible {
                 ov.hidden_by_unmounted_anchor = false;
+                ov.escape_dismissing = false;
                 continue;
             }
 
@@ -8334,6 +8342,7 @@ impl Scene {
             has_dismiss: false,
             hidden_by_unmounted_anchor: false,
             unmount_dismissed: false,
+            escape_dismissing: false,
             trigger_focus,
         });
         self.overlays.len() - 1
@@ -40835,7 +40844,10 @@ mod tests {
             .create(22, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(20)), None)
             .create(23, crate::scroll::TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(22)), None)
             .create(24, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(22)), None)
-            .create(26, crate::input::TYPE_TEXT_INPUT, Some(ObjectRef::Id(24)), None);
+            .create(26, crate::input::TYPE_TEXT_INPUT, Some(ObjectRef::Id(24)), None)
+            .create(27, crate::semantics::TYPE_SEMANTIC_DATA, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(27), crate::semantics::PROP_SEMANTIC_ROLE, 11)
+            .set_text(ObjectRef::Id(27), crate::semantics::PROP_SEMANTIC_LABEL, "Email");
         scene.apply_command_buffer(&b.finish()).expect("mount clipped input");
         scene.advance(0.0);
 
@@ -40852,6 +40864,11 @@ mod tests {
             scene.advance_focus(false),
             Some(ti_idx),
             "Tab must see exactly one focus stop for compiled input"
+        );
+        let snap = scene.semantic_snapshot();
+        assert!(
+            snap.iter().any(|n| n.label == "Email" && (n.state_flags & crate::semantics::STATE_BIT_FOCUSED) != 0),
+            "semantic snapshot must report STATE_BIT_FOCUSED on outer control box owning focused TextInput: {snap:?}"
         );
 
         // 2. Mount lower overlay A (30) inside the clipped container (10) anchored to (20)
@@ -40926,9 +40943,20 @@ mod tests {
             rep_stack.presses
         );
 
-        // 5. Escape on overlay B restores focus to the saved trigger (nested TextInput 26)!
+        // 5. Escape on overlay B restores focus to the saved trigger (nested TextInput 26)
+        //    and preserves it through the full dismissal `step()` before overlay removal!
         assert!(scene.handle_escape());
         assert_eq!(scene.input.focused_node(), Some(ti_idx), "Escape must restore focus to nested TextInput trigger");
+        let rep_esc = scene.step(0.0);
+        assert!(
+            rep_esc.presses.iter().any(|p| p.kind == EnginePressKind::Dismiss && p.object == Some(ObjectRef::Id(40))),
+            "Escape step must report Dismiss on trapping overlay B"
+        );
+        assert_eq!(
+            scene.input.focused_node(),
+            Some(ti_idx),
+            "trapping overlay must NOT recapture focus back inside itself during Escape dismissal step"
+        );
 
         // 6. Clearing overlay B's anchor hides it: island (42) reports visible=false and all-hits excludes it.
         let mut bu = NxcbBuilder::new();

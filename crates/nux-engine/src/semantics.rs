@@ -396,7 +396,8 @@ impl SemanticsTable {
                 p0.y.max(p1.y),
             );
             let text_input_node = crate::input::find_input_box_text_input(tree, node);
-            let focused = input.focused_node() == Some(node);
+            let focused = input.focused_node() == Some(node)
+                || (text_input_node.is_some() && input.focused_node() == text_input_node);
             let mut state_flags = e.state_flags;
             if focused {
                 state_flags |= STATE_BIT_FOCUSED;
