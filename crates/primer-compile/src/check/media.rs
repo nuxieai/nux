@@ -3883,6 +3883,13 @@ impl<'a> Checker<'a> {
                 }
                 cur = inner;
             }
+            if let ExprKind::Field { of, field: Field::Shape { shape, index } } = &cur.kind
+                && cur_proj.len() < MAX_EMIT_DEPTH
+            {
+                cur_proj.push((shape.0, *index));
+                work.push((of, cur_proj));
+                continue;
+            }
             if let Some(&(proj_shape, field_idx)) = cur_proj.last()
                 && let ExprKind::Call(Call::Shape { shape, fields }) = &cur.kind
                 && shape.0 == proj_shape
@@ -3897,22 +3904,20 @@ impl<'a> Checker<'a> {
                 self.collect_media_value_projected_folder_pictures(&val, &cur_proj, 0, out);
                 continue;
             }
-            if cur_proj.is_empty() {
-                match &cur.kind {
-                    ExprKind::Call(Call::Shape { fields, .. }) => {
-                        for field in self.meter.each(fields) {
-                            work.push((field, Vec::new()));
-                        }
-                        continue;
+            match &cur.kind {
+                ExprKind::List(items) => {
+                    for item in self.meter.each(items) {
+                        work.push((item, cur_proj.clone()));
                     }
-                    ExprKind::List(items) => {
-                        for item in self.meter.each(items) {
-                            work.push((item, Vec::new()));
-                        }
-                        continue;
-                    }
-                    _ => {}
+                    continue;
                 }
+                ExprKind::Call(Call::Shape { fields, .. }) if cur_proj.is_empty() => {
+                    for field in self.meter.each(fields) {
+                        work.push((field, Vec::new()));
+                    }
+                    continue;
+                }
+                _ => {}
             }
             self.collect_checked_expr_folder_pictures_projected(
                 component,
