@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use crate::compact_hash_map::{CompactU64HashMap, CompactU64HashSet, SliceSlotInterner};
 
-use nux_ore_metal::bind_group_layout::{bindingMapForStages, makeBindGroupLayoutFromBindingMap};
+use nux_ore_metal::bind_group_layout::{bindingMapForEntries, makeBindGroupLayoutFromBindingMap};
 use nux_ore_metal::context::{
     ContextApi, ShaderPrewarmPipelineHint, ShaderPrewarmVertexBufferHint,
 };
@@ -39,12 +39,13 @@ use crate::model3d_runner::{
     MAX_SHARED_MODEL3D_GPU_CACHE_BYTES, MODEL3D_MSAA_SAMPLES, Model3dAddressMode,
     Model3dAssetEvictionObserver, Model3dFilterMode, Model3dImageData, Model3dMeshPrimitiveData,
     Model3dSamplerSpec, Model3dTextureData, RetainedDepthTarget, RetainedMsaaColorTarget,
-    SharedModel3dAssetCache, UploadedModelAsset, build_color_depth_pass_desc, decode_builtin_verified_artifact,
-    ensure_default_pbr_fallbacks, ensure_depth_target, ensure_depth_target_msaa,
-    ensure_msaa_color_target, estimate_model_asset_gpu_bytes, make_model3d_sampler,
+    SharedModel3dAssetCache, UploadedModelAsset, build_color_depth_pass_desc,
+    decode_builtin_verified_artifact, ensure_default_pbr_fallbacks, ensure_depth_target,
+    ensure_depth_target_msaa, ensure_msaa_color_target, estimate_model_asset_gpu_bytes,
+    estimate_primitive_deform_gpu_bytes, make_model3d_sampler, make_zero_rgba32f_fallback_texture,
     ore_confirmed_max_samples, ore_supports_memoryless_render_targets, pbr_vertex_attributes,
-    resolve_pbr_texture, resolve_pbr_texture_set,
-    shared_model3d_cache_limit, upload_model_asset_slices, upload_rgba_texture_with_mipmaps,
+    resolve_pbr_texture, resolve_pbr_texture_set, shared_model3d_cache_limit,
+    upload_model_asset_slices, upload_primitive_deform_buffers, upload_rgba_texture_with_mipmaps,
 };
 use crate::nxif::ShaderInterface;
 use crate::shader_hook_runner::{
@@ -68,6 +69,9 @@ const SCENE3D_SHADOW_SHADER_ASSET_ID: u32 = u32::MAX - 3;
 pub const SCENE3D_UBO_BYTE_SIZE: usize = 720;
 /// Locked shadow-pass `ShadowGlobals` UBO byte size (`2 * mat4x4 + 3 * vec4` = 176 bytes).
 pub const SCENE3D_SHADOW_UBO_BYTE_SIZE: usize = 176;
+/// Locked Group 0 `NuxDeform3d` GPU deformation UBO byte size
+/// (`vec4<u32>` + `64 * vec4<f32>` active morphs + `128 * 3 * vec4<f32>` joints = 7,184 bytes).
+pub const SCENE3D_DEFORM_UBO_BYTE_SIZE: usize = 7184;
 /// Minimum dynamic uniform buffer offset alignment in bytes (WebGPU / Vulkan / Metal floor).
 pub const SCENE3D_MIN_DYNAMIC_UBO_ALIGNMENT: u32 = 256;
 /// Triple-buffered ring depth so frame `N+1` / `N+2` never overwrite a UBO slab
@@ -84,12 +88,16 @@ pub const SCENE3D_UBO_NATIVE_BACKING_MULTIPLIER: u64 = 2;
 const SCENE3D_UBO_SLAB_MAX_CHUNK_BYTES: u32 = 1024 * 1024;
 /// Minimum initial chunk capacity for a non-empty dynamic UBO slab (4 KiB).
 const SCENE3D_UBO_SLAB_MIN_CHUNK_BYTES: u32 = 4096;
-/// Dynamic UBO binding index opted in on Scene3D Group 0 and Group 1 layouts.
-const SCENE3D_DYNAMIC_UBO_BINDINGS: &[u32] = &[0];
+/// Dynamic UBO binding indices opted in on Scene3D Group 0 layouts (`0` = frame/draw UBO, `13` = deform UBO).
+const SCENE3D_GROUP0_DYNAMIC_UBO_BINDINGS: &[u32] = &[0, 13];
+/// Dynamic UBO binding index opted in on Scene3D Group 1 layouts (`0` = custom Material3D `Inputs` UBO).
+const SCENE3D_GROUP1_DYNAMIC_UBO_BINDINGS: &[u32] = &[0];
 /// Locked Slot 0 interleaved `PbrVertex` stride (56 bytes).
 pub const SCENE3D_VERTEX_STRIDE: u32 = 56;
 /// Locked Slot 1 per-instance `InstanceData` stride (5 x `vec4<f32>` = 80 bytes).
 pub const SCENE3D_INSTANCE_STRIDE: u32 = 80;
+/// Locked Slot 1 per-vertex `SkinIn` stride (`joints: uint16x4` + `weights: float4` = 24 bytes).
+pub const SCENE3D_SKIN_STRIDE: u32 = 24;
 /// Directional shadow map resolution (square 1024x1024 RGBA8 + Depth32F = 8 MiB).
 pub const SCENE3D_SHADOW_MAP_SIZE: u32 = 1024;
 /// Per-axis offscreen render target clamp (2048x2048).
@@ -107,31 +115,31 @@ pub const MAX_SCENE3D_SUBMITTED_INDICES_PER_FRAME: u64 = 24_000_000;
 /// SHA-256 of repository-embedded `crates/nux-model3d/shaders/scene3d_pbr.rstb`
 /// (4-backend `All`, iOS `AppleMetal`, and Android `AndroidVulkan` canonical slices).
 const BUILTIN_SCENE3D_PBR_SHA256: [u8; 32] = [
-    0x6a, 0xb0, 0x50, 0x34, 0xfd, 0xf0, 0x30, 0x07, 0xd9, 0xc9, 0x24, 0x49, 0xa9, 0xaf, 0x2d, 0xa4,
-    0x1a, 0x71, 0x86, 0xca, 0x8a, 0xba, 0x22, 0xd3, 0xce, 0xdb, 0xcd, 0x95, 0x4b, 0x13, 0x8c, 0x74,
+    0x6f, 0xc6, 0xcb, 0xef, 0x43, 0x99, 0xf8, 0x39, 0x17, 0x30, 0x25, 0x66, 0xa5, 0x45, 0xe3, 0xb6,
+    0x8e, 0xb1, 0x03, 0x28, 0xde, 0x45, 0xe8, 0x2c, 0x8d, 0x4e, 0xaf, 0x87, 0x6b, 0xb2, 0xf6, 0x16,
 ];
 const BUILTIN_SCENE3D_PBR_APPLE_METAL_SHA256: [u8; 32] = [
-    0xbb, 0xf4, 0x32, 0x4f, 0xcf, 0xbd, 0x55, 0x19, 0x6c, 0x8b, 0x3a, 0x01, 0x5a, 0x4d, 0x44, 0x2a,
-    0x06, 0x07, 0xb2, 0xc8, 0x83, 0x67, 0xd9, 0x4f, 0x9f, 0x6a, 0x6f, 0xa7, 0x20, 0x59, 0xc8, 0xb0,
+    0x7e, 0xa4, 0xee, 0x13, 0x46, 0x28, 0xf1, 0x7e, 0x23, 0xea, 0x2a, 0x3b, 0x9f, 0x05, 0xe3, 0x6d,
+    0x47, 0x9b, 0xec, 0x48, 0x60, 0xb7, 0xec, 0xb8, 0x85, 0xe4, 0x9f, 0xa5, 0x47, 0x32, 0x5f, 0xd6,
 ];
 const BUILTIN_SCENE3D_PBR_ANDROID_VULKAN_SHA256: [u8; 32] = [
-    0x94, 0x32, 0x39, 0x59, 0x39, 0x26, 0x60, 0x76, 0x94, 0x72, 0xb3, 0x52, 0x33, 0xf2, 0xc5, 0x02,
-    0x33, 0xb9, 0x38, 0xcb, 0x15, 0xf9, 0x78, 0x24, 0xf6, 0xcc, 0xdb, 0xf4, 0xe6, 0xe8, 0xfe, 0xb9,
+    0xde, 0xec, 0xee, 0xcb, 0x9f, 0x54, 0x75, 0xe6, 0x53, 0x22, 0x64, 0x4b, 0x4f, 0x06, 0x09, 0xd4,
+    0x84, 0xef, 0x46, 0x4e, 0x0e, 0xb3, 0x9c, 0xd5, 0xc9, 0x9b, 0x34, 0xf8, 0xc5, 0x81, 0xd5, 0x48,
 ];
 
 /// SHA-256 of repository-embedded `crates/nux-model3d/shaders/scene3d_shadow.rstb`
 /// (4-backend `All`, iOS `AppleMetal`, and Android `AndroidVulkan` canonical slices).
 const BUILTIN_SCENE3D_SHADOW_SHA256: [u8; 32] = [
-    0x43, 0x8c, 0xdd, 0x35, 0x23, 0xd4, 0x46, 0x3a, 0xae, 0x21, 0x74, 0x13, 0x3a, 0x57, 0x9a, 0x77,
-    0x43, 0x76, 0x70, 0xa2, 0xc3, 0xcf, 0x4c, 0x9c, 0x5d, 0x8a, 0xd0, 0x53, 0xaa, 0xb9, 0xba, 0xbb,
+    0x37, 0x6b, 0xf6, 0xea, 0xb4, 0x88, 0x3c, 0xbf, 0x6f, 0x25, 0xd4, 0xbe, 0x28, 0x73, 0x4b, 0x4f,
+    0x10, 0x60, 0xd2, 0x63, 0xdd, 0x86, 0x20, 0x8d, 0x19, 0x31, 0x11, 0x23, 0x9c, 0xb2, 0x8b, 0xea,
 ];
 const BUILTIN_SCENE3D_SHADOW_APPLE_METAL_SHA256: [u8; 32] = [
-    0x62, 0x42, 0x58, 0xb0, 0x84, 0x3b, 0xa6, 0x76, 0x7a, 0x45, 0x50, 0x73, 0x03, 0xeb, 0x66, 0x45,
-    0xf2, 0x25, 0x8e, 0xdd, 0xfb, 0x1e, 0x51, 0x2e, 0xc2, 0x6d, 0x4e, 0xd8, 0xbb, 0xfa, 0x57, 0x10,
+    0x5f, 0x79, 0xc8, 0x87, 0x02, 0xaa, 0x0a, 0xa3, 0xee, 0xb9, 0xb9, 0x55, 0xdc, 0x15, 0x56, 0x29,
+    0x71, 0xad, 0x9d, 0x2d, 0x7f, 0x4f, 0x36, 0xb6, 0xaa, 0x21, 0x63, 0x19, 0xb5, 0x73, 0xa3, 0x62,
 ];
 const BUILTIN_SCENE3D_SHADOW_ANDROID_VULKAN_SHA256: [u8; 32] = [
-    0x19, 0xf6, 0x57, 0xf1, 0x75, 0x67, 0xb0, 0xaf, 0x6a, 0xbb, 0x1f, 0x4f, 0x70, 0x7f, 0x41, 0xe6,
-    0xd9, 0x3c, 0x50, 0x02, 0x8d, 0x40, 0xd2, 0x43, 0xc7, 0x69, 0x98, 0x5a, 0x7b, 0x84, 0x84, 0x61,
+    0xd2, 0x4c, 0x22, 0x8f, 0x54, 0x56, 0x97, 0xa5, 0xba, 0x16, 0xbf, 0x28, 0x81, 0xcc, 0x3b, 0x26,
+    0x23, 0xb4, 0x70, 0xee, 0x68, 0xa5, 0x01, 0xd8, 0xc9, 0x5a, 0x10, 0xd6, 0xc3, 0x97, 0x8a, 0xa9,
 ];
 
 /// Geometry source for one `<scene3d>` draw submission.
@@ -140,6 +148,13 @@ pub enum Scene3dGeometryRef<'a> {
         asset_id: u32,
         primitive_index: usize,
         dynamic_vertex_bytes: Option<&'a [u8]>,
+        /// Optional monotonic cache revision for `dynamic_vertex_bytes`; when
+        /// unchanged across frames, the runner skips re-uploading the GPU VB.
+        dynamic_vertex_revision: Option<u64>,
+        /// Optional packed `NuxDeform3d` UBO enabling GPU vertex-shader skeletal
+        /// skinning and morph-target deformation (`vs_main_deformed`) with zero
+        /// per-frame CPU vertex baking or vertex-buffer re-uploads.
+        deform_ubo_bytes: Option<&'a [u8; SCENE3D_DEFORM_UBO_BYTE_SIZE]>,
     },
     ProceduralMesh {
         mesh_id: u64,
@@ -271,6 +286,24 @@ pub fn material3d_artifact_supports_instancing(
     artifact_bytes: &[u8],
     provenance: Option<&GpuCanvasShaderProvenance>,
 ) -> bool {
+    material3d_artifact_has_vertex_entry(artifact_bytes, provenance, "vs_main_instanced")
+}
+
+/// Returns `true` if `artifact_bytes` decodes as a valid shader artifact that
+/// defines a `vs_main_deformed` vertex entry point (GPU skeletal skinning +
+/// morph targets) on at least one profile.
+pub fn material3d_artifact_supports_deformation(
+    artifact_bytes: &[u8],
+    provenance: Option<&GpuCanvasShaderProvenance>,
+) -> bool {
+    material3d_artifact_has_vertex_entry(artifact_bytes, provenance, "vs_main_deformed")
+}
+
+fn material3d_artifact_has_vertex_entry(
+    artifact_bytes: &[u8],
+    provenance: Option<&GpuCanvasShaderProvenance>,
+    entry_name: &str,
+) -> bool {
     if artifact_bytes.is_empty() {
         return false;
     }
@@ -283,8 +316,7 @@ pub fn material3d_artifact_supports_instancing(
     profiles.iter().any(|&profile| {
         decode_hook_artifact(0, artifact_bytes, provenance.cloned(), profile).is_ok_and(|art| {
             art.entries().iter().any(|e| {
-                e.stage == GpuCanvasShaderStage::Vertex
-                    && e.logical_entry_point == "vs_main_instanced"
+                e.stage == GpuCanvasShaderStage::Vertex && e.logical_entry_point == entry_name
             })
         })
     })
@@ -387,6 +419,13 @@ struct UploadedProceduralMesh {
     index_count: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scene3dVertexMode {
+    Single,
+    Instanced,
+    Deformed,
+}
+
 struct PipelineVariantSet {
     group0_layout: AnyResourceHandle,
     group1_layout: Option<AnyResourceHandle>,
@@ -396,7 +435,7 @@ struct PipelineVariantSet {
     fs_entry: String,
     format: TextureFormat,
     sample_count: u32,
-    instanced: bool,
+    vertex_mode: Scene3dVertexMode,
     label: String,
     /// Lazily compiled `(blend_mode, double_sided, mirrored)` permutations
     /// indexed by [`Self::variant_index`]. Keeping all 12 slots on-demand
@@ -441,7 +480,7 @@ impl PipelineVariantSet {
             self.group1_layout.as_ref(),
             self.format,
             self.sample_count,
-            self.instanced,
+            self.vertex_mode,
             &self.label,
             blend_mode,
             double_sided,
@@ -465,22 +504,35 @@ struct CompiledScene3dPipelines {
     _shader: ExactGpuCanvasShaderOccurrence,
     non_instanced: PipelineVariantSet,
     instanced: Option<PipelineVariantSet>,
+    deformed: Option<PipelineVariantSet>,
 }
 
 impl CompiledScene3dPipelines {
-    fn variants(&self, instanced: bool) -> &PipelineVariantSet {
-        if instanced && let Some(ref set) = self.instanced {
-            set
-        } else {
-            &self.non_instanced
+    fn variants(&self, mode: Scene3dVertexMode) -> &PipelineVariantSet {
+        match mode {
+            Scene3dVertexMode::Instanced => self.instanced.as_ref().unwrap_or(&self.non_instanced),
+            Scene3dVertexMode::Deformed => self.deformed.as_ref().unwrap_or(&self.non_instanced),
+            Scene3dVertexMode::Single => &self.non_instanced,
         }
     }
 
-    fn variants_mut(&mut self, instanced: bool) -> &mut PipelineVariantSet {
-        if instanced && let Some(ref mut set) = self.instanced {
-            set
-        } else {
-            &mut self.non_instanced
+    fn variants_mut(&mut self, mode: Scene3dVertexMode) -> &mut PipelineVariantSet {
+        match mode {
+            Scene3dVertexMode::Instanced => {
+                if let Some(ref mut set) = self.instanced {
+                    set
+                } else {
+                    &mut self.non_instanced
+                }
+            }
+            Scene3dVertexMode::Deformed => {
+                if let Some(ref mut set) = self.deformed {
+                    set
+                } else {
+                    &mut self.non_instanced
+                }
+            }
+            Scene3dVertexMode::Single => &mut self.non_instanced,
         }
     }
 }
@@ -491,7 +543,7 @@ struct ShadowVariantSet {
     vs_entry: String,
     fs_mod: AnyResourceHandle,
     fs_entry: String,
-    instanced: bool,
+    vertex_mode: Scene3dVertexMode,
     /// Lazily compiled `(double_sided, mirrored)` shadow permutations indexed
     /// by [`Self::variant_index`].
     variants: [Option<AnyResourceHandle>; 4],
@@ -525,7 +577,7 @@ impl ShadowVariantSet {
             &self.fs_mod,
             &self.fs_entry,
             &self.group0_layout,
-            self.instanced,
+            self.vertex_mode,
             double_sided,
             winding,
         )?;
@@ -542,22 +594,35 @@ struct CompiledShadowPipelines {
     _shader: ExactGpuCanvasShaderOccurrence,
     non_instanced: ShadowVariantSet,
     instanced: Option<ShadowVariantSet>,
+    deformed: Option<ShadowVariantSet>,
 }
 
 impl CompiledShadowPipelines {
-    fn variants(&self, instanced: bool) -> &ShadowVariantSet {
-        if instanced && let Some(ref set) = self.instanced {
-            set
-        } else {
-            &self.non_instanced
+    fn variants(&self, mode: Scene3dVertexMode) -> &ShadowVariantSet {
+        match mode {
+            Scene3dVertexMode::Instanced => self.instanced.as_ref().unwrap_or(&self.non_instanced),
+            Scene3dVertexMode::Deformed => self.deformed.as_ref().unwrap_or(&self.non_instanced),
+            Scene3dVertexMode::Single => &self.non_instanced,
         }
     }
 
-    fn variants_mut(&mut self, instanced: bool) -> &mut ShadowVariantSet {
-        if instanced && let Some(ref mut set) = self.instanced {
-            set
-        } else {
-            &mut self.non_instanced
+    fn variants_mut(&mut self, mode: Scene3dVertexMode) -> &mut ShadowVariantSet {
+        match mode {
+            Scene3dVertexMode::Instanced => {
+                if let Some(ref mut set) = self.instanced {
+                    set
+                } else {
+                    &mut self.non_instanced
+                }
+            }
+            Scene3dVertexMode::Deformed => {
+                if let Some(ref mut set) = self.deformed {
+                    set
+                } else {
+                    &mut self.non_instanced
+                }
+            }
+            Scene3dVertexMode::Single => &mut self.non_instanced,
         }
     }
 }
@@ -918,6 +983,8 @@ struct CachedBg0Key {
     ubo: OreResourceKey,
     ubo_offset: u32,
     ubo_size: u32,
+    deform_ubo: Option<(OreResourceKey, u32, u32)>,
+    morph_view: Option<OreResourceKey>,
     views: [OreResourceKey; 6],
     samplers: [OreResourceKey; 6],
 }
@@ -928,6 +995,8 @@ struct CachedShadowBgKey {
     ubo: OreResourceKey,
     ubo_offset: u32,
     ubo_size: u32,
+    deform_ubo: Option<(OreResourceKey, u32, u32)>,
+    morph_view: Option<OreResourceKey>,
     base_view: OreResourceKey,
     base_sampler: OreResourceKey,
 }
@@ -992,14 +1061,18 @@ enum PendingBg1Insert {
     },
 }
 
-fn layout_binding0_ubo_info(layout: &AnyResourceHandle) -> Option<(bool, u32)> {
+fn layout_binding_ubo_info(layout: &AnyResourceHandle, binding: u32) -> Option<(bool, u32)> {
     let base = layout.bindGroupLayoutBase()?;
-    let entry = base.findEntry(0)?;
+    let entry = base.findEntry(binding)?;
     if entry.kind == BindingKind::uniformBuffer {
         Some((entry.hasDynamicOffset, entry.minBindingSize))
     } else {
         None
     }
+}
+
+fn layout_binding0_ubo_info(layout: &AnyResourceHandle) -> Option<(bool, u32)> {
+    layout_binding_ubo_info(layout, 0)
 }
 
 fn collect_layout_user_textures<'a>(
@@ -1187,9 +1260,12 @@ pub struct Scene3dSurfaceState {
     shadow_depth: Option<RetainedDepthTarget>,
     procedural_meshes: CompactU64HashMap<u64, UploadedProceduralMesh>,
     ubo_slab_ring: Scene3dUboSlabRing,
-    dynamic_vbs: Vec<Option<(AnyResourceHandle, u32)>>,
+    dynamic_vbs: Vec<Option<(AnyResourceHandle, u32, Option<u64>)>>,
     instance_vbs: Vec<Option<(AnyResourceHandle, u32)>>,
     cached_instance_vbs: CompactU64HashMap<u64, (AnyResourceHandle, u32, u64)>,
+    /// Shared zero-filled `SkinIn` (24 B/vert) vertex buffer bound to Slot 1 for
+    /// morph-only GPU-deformed draws that carry no `JOINTS_0`/`WEIGHTS_0` stream.
+    dummy_skin_vb: Option<(AnyResourceHandle, u32)>,
     bg_cache_ore: Option<WeakOreContextHandle>,
     bg_cache_generation: u64,
     bg_cache_assets_generation: u64,
@@ -1213,8 +1289,12 @@ impl Scene3dSurfaceState {
 
     fn prune_bind_groups_for_ubo(&mut self, dead_ubo: OreResourceKey) {
         let mut model_bgs = self.model_bg_cache.0.borrow_mut();
-        model_bgs.cached_bg0.retain(|k, _| k.ubo != dead_ubo);
-        model_bgs.cached_shadow_bgs.retain(|k, _| k.ubo != dead_ubo);
+        model_bgs
+            .cached_bg0
+            .retain(|k, _| k.ubo != dead_ubo && k.deform_ubo.map(|(u, _, _)| u) != Some(dead_ubo));
+        model_bgs
+            .cached_shadow_bgs
+            .retain(|k, _| k.ubo != dead_ubo && k.deform_ubo.map(|(u, _, _)| u) != Some(dead_ubo));
         drop(model_bgs);
         for entry in &mut self.cached_bg1 {
             entry
@@ -1339,6 +1419,7 @@ impl Scene3dSurfaceState {
         self.dynamic_vbs.clear();
         self.instance_vbs.clear();
         self.cached_instance_vbs.clear();
+        self.dummy_skin_vb = None;
         self.bg_cache_ore = None;
         self.bg_cache_assets_ptr = 0;
         self.frame_seq = 0;
@@ -1361,6 +1442,7 @@ pub struct Scene3dGpuCache {
     uploaded_assets: SharedModel3dAssetCache,
     fallback_white_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
     fallback_normal_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
+    fallback_morph_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
     contact_shadow_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
     contact_shadow_sampler: Option<AnyResourceHandle>,
     fallback_sampler: Option<AnyResourceHandle>,
@@ -1377,14 +1459,15 @@ fn draw_casts_directional_shadow(draw: &Scene3dPassDraw<'_>) -> bool {
             .is_some_and(|m| m.interface.material_flags.has_vertex_hook)
 }
 
-/// One exact `(blend_mode, double_sided, mirrored, instanced)` pipeline variant
-/// needed for a custom `Material3d` shader on an upcoming frame.
+/// One exact `(blend_mode, double_sided, mirrored, instanced, deformed)`
+/// pipeline variant needed for a custom `Material3d` shader on an upcoming frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CustomMaterialVariantSpec {
     pub blend_mode: Scene3dBlendMode,
     pub double_sided: bool,
     pub mirrored: bool,
     pub instanced: bool,
+    pub deformed: bool,
 }
 
 /// Descriptor passed to [`Scene3dGpuCache::prepare_custom_materials_for_samples`]
@@ -1407,8 +1490,11 @@ pub struct Material3dPrewarmSpec<'a> {
     pub blend_mode: Scene3dBlendMode,
     pub double_sided: bool,
     /// When `true`, prewarm the 2-vertex-buffer `vs_main_instanced` pipeline
-    /// used by `InstanceBatch3D` draws; when `false`, prewarm `vs_main`.
+    /// used by `InstanceBatch3D` draws.
     pub instanced: bool,
+    /// When `true`, prewarm the 2-vertex-buffer `vs_main_deformed` pipeline
+    /// used by GPU-skinned/morphed `.glb` draws.
+    pub deformed: bool,
     /// When `true`, marks this variant as speculative (dynamic `AlphaBlend`,
     /// secondary `instanced`, or deferred route) so bounded caches never evict
     /// active Frame-0 PSOs to admit it.
@@ -1535,6 +1621,20 @@ impl Scene3dGpuCache {
             .map(|p| p.instanced.is_some())
     }
 
+    /// Returns whether compiled custom material `asset_id` has a GPU-deformed
+    /// (`vs_main_deformed`) pipeline (`Some(true)`), lacks one and falls back to
+    /// CPU vertex deformation (`Some(false)`), or has not yet been compiled on
+    /// GPU (`None`) for `sample_count`.
+    pub fn custom_material_supports_deformation_for_samples(
+        &self,
+        asset_id: u32,
+        sample_count: u32,
+    ) -> Option<bool> {
+        self.custom_materials
+            .get(&(asset_id, sample_count.max(1)))
+            .map(|p| p.deformed.is_some())
+    }
+
     /// Pre-compile any uncompiled custom `Material3d` shaders and exact variants
     /// referenced by the upcoming frame for `sample_count` on the active ORE
     /// backend BEFORE `Scene3dTable::draw_scene3d` executes the pass.
@@ -1641,6 +1741,15 @@ impl Scene3dGpuCache {
             step_mode: VertexStepMode::instance,
             attributes: i_attrs,
         };
+        let s_attrs: Vec<(u32, u32, VertexFormat)> = skin_vertex_attributes()
+            .into_iter()
+            .map(|a| (a.shaderSlot, a.offset, a.format))
+            .collect();
+        let skin_vb_hint = ShaderPrewarmVertexBufferHint {
+            stride: SCENE3D_SKIN_STRIDE,
+            step_mode: VertexStepMode::vertex,
+            attributes: s_attrs,
+        };
         let mut decoded_cache: CompactU64HashMap<u32, Option<GpuCanvasShaderArtifact>> =
             CompactU64HashMap::new();
         let mut admitted = Vec::with_capacity(specs.len());
@@ -1676,7 +1785,16 @@ impl Scene3dGpuCache {
                     continue;
                 }
             };
-            let vs_entry = if spec.instanced {
+            let vs_entry = if spec.deformed {
+                let Some(entry) = artifact.entries().iter().find(|e| {
+                    e.stage == GpuCanvasShaderStage::Vertex
+                        && e.logical_entry_point == "vs_main_deformed"
+                }) else {
+                    admitted.push(true);
+                    continue;
+                };
+                Some(entry.physical_entry_point.clone())
+            } else if spec.instanced {
                 let Some(entry) = artifact.entries().iter().find(|e| {
                     e.stage == GpuCanvasShaderStage::Vertex
                         && e.logical_entry_point == "vs_main_instanced"
@@ -1715,7 +1833,9 @@ impl Scene3dGpuCache {
                         .find(|e| e.stage == GpuCanvasShaderStage::Fragment)
                 })
                 .map(|e| e.physical_entry_point.clone());
-            let vertex_buffers = if spec.instanced {
+            let vertex_buffers = if spec.deformed {
+                vec![vb_hint.clone(), skin_vb_hint.clone()]
+            } else if spec.instanced {
                 vec![vb_hint.clone(), inst_vb_hint.clone()]
             } else {
                 vec![vb_hint.clone()]
@@ -1776,7 +1896,20 @@ impl Scene3dGpuCache {
             let mut ctx = ore.borrow_mut();
             let mut invalidated = false;
             for &v in required_variants {
-                if v.instanced {
+                if v.deformed {
+                    if let Some(def) = pipes.deformed.as_mut()
+                        && def
+                            .ensure_variant(&mut *ctx, v.blend_mode, v.double_sided, v.mirrored)
+                            .is_err()
+                    {
+                        pipes.deformed = None;
+                        self.custom_material_failure_generation =
+                            self.custom_material_failure_generation.wrapping_add(1);
+                        self.bind_group_cache_generation =
+                            self.bind_group_cache_generation.wrapping_add(1);
+                        invalidated = true;
+                    }
+                } else if v.instanced {
                     if let Some(inst) = pipes.instanced.as_mut()
                         && inst
                             .ensure_variant(&mut *ctx, v.blend_mode, v.double_sided, v.mirrored)
@@ -1808,6 +1941,7 @@ impl Scene3dGpuCache {
             return invalidated;
         }
         let requested_instanced = required_variants.iter().any(|v| v.instanced);
+        let requested_deformed = required_variants.iter().any(|v| v.deformed);
         match compile_custom_material_pipelines(
             ore,
             asset_id,
@@ -1820,12 +1954,13 @@ impl Scene3dGpuCache {
         ) {
             Ok(compiled) => {
                 let dropped_instanced = requested_instanced && compiled.instanced.is_none();
-                if dropped_instanced {
+                let dropped_deformed = requested_deformed && compiled.deformed.is_none();
+                if dropped_instanced || dropped_deformed {
                     self.custom_material_failure_generation =
                         self.custom_material_failure_generation.wrapping_add(1);
                 }
                 self.custom_materials.insert(key, compiled);
-                dropped_instanced
+                dropped_instanced || dropped_deformed
             }
             Err(_) => {
                 if self.failed_custom_materials.insert(key) {
@@ -1846,6 +1981,7 @@ impl Scene3dGpuCache {
         self.uploaded_assets.clear_assets();
         self.fallback_white_tex = None;
         self.fallback_normal_tex = None;
+        self.fallback_morph_tex = None;
         self.contact_shadow_tex = None;
         self.contact_shadow_sampler = None;
         self.fallback_sampler = None;
@@ -1944,8 +2080,56 @@ impl Scene3dGpuCache {
         let ordered_indices = sort_scene3d_draw_indices(params.draws);
         let (unique_dyn_streams, draw_dyn_vb_slots) =
             dedup_scene3d_dynamic_vertex_slots(params.draws, &ordered_indices);
+        let (unique_deform_ubos, draw_deform_slots) =
+            dedup_scene3d_deform_ubo_slots(params.draws, &ordered_indices);
         let (unique_inst_streams, unique_cached_inst_streams, draw_inst_vb_slots) =
             dedup_scene3d_instance_slots(params.draws, &ordered_indices);
+
+        // Identify all `(asset_id, primitive_index)` pairs referenced by GPU-deformed
+        // draws and compute the largest morph-only vertex stream needing `dummy_skin_vb`.
+        let mut needed_deform_prims: Vec<(u32, usize)> = Vec::new();
+        let mut needed_dummy_skin_bytes: u64 = 0;
+        {
+            let uploaded_assets = self.uploaded_assets.0.borrow();
+            for (slot_idx, &draw_idx) in ordered_indices.iter().enumerate() {
+                if draw_deform_slots[slot_idx].is_none() {
+                    continue;
+                }
+                if let Scene3dGeometryRef::ModelPrimitive {
+                    asset_id,
+                    primitive_index,
+                    ..
+                } = params.draws[draw_idx].geometry
+                {
+                    if !needed_deform_prims.contains(&(asset_id, primitive_index)) {
+                        needed_deform_prims.push((asset_id, primitive_index));
+                    }
+                    let existing_deform = uploaded_assets
+                        .get(&asset_id)
+                        .and_then(|a| a.primitives.get(primitive_index))
+                        .and_then(Option::as_ref)
+                        .and_then(|p| p.deform.as_ref());
+                    if let Some(d) = existing_deform {
+                        if d.skin_vertex_buffer.is_none() {
+                            let bytes = u64::from(d.vertex_count)
+                                .saturating_mul(u64::from(SCENE3D_SKIN_STRIDE));
+                            needed_dummy_skin_bytes = needed_dummy_skin_bytes.max(bytes);
+                        }
+                    } else if let Some(d) = params
+                        .assets
+                        .iter()
+                        .find(|a| a.asset_id == asset_id)
+                        .and_then(|a| a.primitives.get(primitive_index))
+                        .and_then(|p| p.deform.as_ref())
+                        && d.skin_vertex_bytes.is_none()
+                    {
+                        let bytes = u64::from(d.vertex_count)
+                            .saturating_mul(u64::from(SCENE3D_SKIN_STRIDE));
+                        needed_dummy_skin_bytes = needed_dummy_skin_bytes.max(bytes);
+                    }
+                }
+            }
+        }
 
         // Tally unique referenced procedural meshes BEFORE uploading them so index-heavy
         // procedural meshes cannot exceed the 64 MiB per-scene GPU memory cap.
@@ -1980,6 +2164,9 @@ impl Scene3dGpuCache {
             0
         };
         let mut preflight_plan = ChunkPlanCursor::new(ubo_alignment);
+        for _ in 0..unique_deform_ubos.len() {
+            preflight_plan.push_slice(SCENE3D_DEFORM_UBO_BYTE_SIZE as u32)?;
+        }
         for _ in 0..shadow_caster_count {
             preflight_plan.push_slice(SCENE3D_SHADOW_UBO_BYTE_SIZE as u32)?;
         }
@@ -1995,13 +2182,15 @@ impl Scene3dGpuCache {
         let frame_ubo_bytes = ubo_slab_budget_bytes(preflight_plan.total_bytes());
         let dynamic_and_instance_bytes: u64 = unique_dyn_streams
             .iter()
-            .chain(unique_inst_streams.iter())
+            .map(|(s, _)| *s)
+            .chain(unique_inst_streams.iter().copied())
             .fold(0u64, |acc, s| acc.saturating_add(s.len() as u64))
             .saturating_add(
                 unique_cached_inst_streams
                     .values()
                     .fold(0u64, |acc, &(_, s)| acc.saturating_add(s.len() as u64)),
-            );
+            )
+            .saturating_add(needed_dummy_skin_bytes);
         let aggregate_bytes = target_bytes
             .saturating_add(frame_ubo_bytes)
             .saturating_add(dynamic_and_instance_bytes)
@@ -2035,15 +2224,39 @@ impl Scene3dGpuCache {
             ));
         }
 
-        // Pre-flight check static glTF geometry & texture cache budget across all
-        // referenced models in this frame BEFORE allocating GPU targets or buffers.
+        // Pre-flight check static glTF geometry, texture, and lazily-uploaded GPU
+        // deformation buffer cache budget across all referenced models in this frame
+        // BEFORE allocating GPU targets or buffers.
         let mut frame_asset_bytes_by_id: CompactU64HashMap<u32, u64> = CompactU64HashMap::new();
         let mut frame_static_asset_bytes = 0u64;
-        for asset in params.assets {
-            if !frame_asset_bytes_by_id.contains_key(&asset.asset_id) {
-                let bytes = estimate_model_asset_gpu_bytes(asset.primitives, asset.images);
-                frame_asset_bytes_by_id.insert(asset.asset_id, bytes);
-                frame_static_asset_bytes = frame_static_asset_bytes.saturating_add(bytes);
+        {
+            let uploaded_assets = self.uploaded_assets.0.borrow();
+            for asset in params.assets {
+                if !frame_asset_bytes_by_id.contains_key(&asset.asset_id) {
+                    let mut bytes = uploaded_assets.get(&asset.asset_id).map_or_else(
+                        || estimate_model_asset_gpu_bytes(asset.primitives, asset.images),
+                        |u| u.gpu_bytes,
+                    );
+                    for &(aid, pi) in &needed_deform_prims {
+                        if aid != asset.asset_id {
+                            continue;
+                        }
+                        let already_uploaded = uploaded_assets
+                            .get(&aid)
+                            .and_then(|u| u.primitives.get(pi))
+                            .and_then(Option::as_ref)
+                            .is_some_and(|p| p.deform.is_some());
+                        if !already_uploaded
+                            && let Some(deform) =
+                                asset.primitives.get(pi).and_then(|p| p.deform.as_ref())
+                        {
+                            bytes =
+                                bytes.saturating_add(estimate_primitive_deform_gpu_bytes(deform));
+                        }
+                    }
+                    frame_asset_bytes_by_id.insert(asset.asset_id, bytes);
+                    frame_static_asset_bytes = frame_static_asset_bytes.saturating_add(bytes);
+                }
             }
         }
         let single_static_asset = frame_asset_bytes_by_id.len() == 1;
@@ -2107,7 +2320,7 @@ impl Scene3dGpuCache {
             Vec::new()
         };
         if !ordered_indices.is_empty() {
-            let (resolved_draws, resolved_shadow_draws) = {
+            let (resolved_draws, resolved_shadow_draws, draw_prim_has_deform) = {
                 let uploaded_assets = self.uploaded_assets.0.borrow();
                 let mut frame_assets_by_id: CompactU64HashMap<u32, &Scene3dAssetUpload<'_>> =
                     CompactU64HashMap::with_capacity(params.assets.len());
@@ -2152,44 +2365,70 @@ impl Scene3dGpuCache {
                         }
                     }
                 };
-                let resolved_draws: Vec<usize> = ordered_indices
+                let draw_prim_has_deform: Vec<bool> = ordered_indices
                     .iter()
-                    .copied()
-                    .filter(|&draw_idx| params.draws.get(draw_idx).is_some_and(&draw_will_resolve))
+                    .enumerate()
+                    .map(|(slot_idx, &draw_idx)| {
+                        if draw_deform_slots[slot_idx].is_none() {
+                            return false;
+                        }
+                        let Scene3dGeometryRef::ModelPrimitive {
+                            asset_id,
+                            primitive_index,
+                            ..
+                        } = params.draws[draw_idx].geometry
+                        else {
+                            return false;
+                        };
+                        uploaded_assets
+                            .get(&asset_id)
+                            .and_then(|a| a.primitives.get(primitive_index))
+                            .and_then(Option::as_ref)
+                            .is_some_and(|p| p.deform.is_some())
+                            || frame_assets_by_id
+                                .get(&asset_id)
+                                .and_then(|a| a.primitives.get(primitive_index))
+                                .is_some_and(|p| p.deform.is_some())
+                    })
                     .collect();
-                let resolved_shadow_draws: Vec<usize> = if want_shadow && !shadow_casters.is_empty()
-                {
-                    shadow_casters
-                        .iter()
-                        .map(|&(_, draw_idx)| draw_idx)
-                        .filter(|&draw_idx| {
-                            params.draws.get(draw_idx).is_some_and(&draw_will_resolve)
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                (resolved_draws, resolved_shadow_draws)
+                let resolved_draws: Vec<(usize, usize)> = ordered_indices
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &draw_idx)| {
+                        params.draws.get(draw_idx).is_some_and(draw_will_resolve)
+                    })
+                    .map(|(slot_idx, &draw_idx)| (slot_idx, draw_idx))
+                    .collect();
+                let resolved_shadow_draws: Vec<(usize, usize)> =
+                    if want_shadow && !shadow_casters.is_empty() {
+                        shadow_casters
+                            .iter()
+                            .copied()
+                            .filter(|&(_, draw_idx)| {
+                                params.draws.get(draw_idx).is_some_and(draw_will_resolve)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                (resolved_draws, resolved_shadow_draws, draw_prim_has_deform)
             };
             // Pass 1: Compile any uncompiled custom Material3d shaders and ONLY
-            // the exact `(blend_mode, double_sided, mirrored, instanced)`
-            // variants referenced by resolved draws. If an instanced custom
-            // variant fails, drop `instanced` so instanced draws fall back to
-            // built-in PBR; if a non-instanced custom variant fails, evict the
-            // custom material so ALL resolved draws sharing it (including
-            // earlier draws in this frame) fall back cleanly to built-in PBR in
-            // Pass 2.
-            for &draw_idx in &resolved_draws {
+            // the exact `(blend_mode, double_sided, mirrored, instanced, deformed)`
+            // variants referenced by resolved draws.
+            for &(slot_idx, draw_idx) in &resolved_draws {
                 let Some(draw) = params.draws.get(draw_idx) else {
                     continue;
                 };
                 if let Some(ref mat) = draw.custom_material {
-                    let wants_inst = effective_draw_instance_count(draw) > 0;
+                    let wants_deform = draw_prim_has_deform[slot_idx];
+                    let wants_inst = !wants_deform && effective_draw_instance_count(draw) > 0;
                     let variant = CustomMaterialVariantSpec {
                         blend_mode: draw.blend_mode,
                         double_sided: draw.double_sided,
                         mirrored: draw.mirrored,
                         instanced: wants_inst,
+                        deformed: wants_deform,
                     };
                     self.ensure_custom_material_compiled(
                         &ore,
@@ -2207,21 +2446,31 @@ impl Scene3dGpuCache {
             // Pass 2: Ensure built-in PBR variants for every resolved draw not
             // backed by a surviving custom material (including any earlier
             // draws whose shared custom material was evicted in Pass 1).
-            for &draw_idx in &resolved_draws {
+            for &(slot_idx, draw_idx) in &resolved_draws {
                 let Some(draw) = params.draws.get(draw_idx) else {
                     continue;
                 };
-                let wants_inst = effective_draw_instance_count(draw) > 0;
+                let wants_deform = draw_prim_has_deform[slot_idx];
+                let wants_inst = !wants_deform && effective_draw_instance_count(draw) > 0;
                 let has_surviving_custom = draw.custom_material.as_ref().is_some_and(|m| {
                     self.custom_materials
                         .get(&(m.asset_id, sample_count))
-                        .is_some_and(|p| !wants_inst || p.instanced.is_some())
+                        .is_some_and(|p| {
+                            (!wants_inst || p.instanced.is_some())
+                                && (!wants_deform || p.deformed.is_some())
+                        })
                 });
                 if !has_surviving_custom
                     && let Some(pbr_pipes) = self.pbr_pipelines.get_mut(&sample_count)
                 {
-                    let use_inst = wants_inst && pbr_pipes.instanced.is_some();
-                    pbr_pipes.variants_mut(use_inst).ensure_variant(
+                    let mode = if wants_deform && pbr_pipes.deformed.is_some() {
+                        Scene3dVertexMode::Deformed
+                    } else if wants_inst && pbr_pipes.instanced.is_some() {
+                        Scene3dVertexMode::Instanced
+                    } else {
+                        Scene3dVertexMode::Single
+                    };
+                    pbr_pipes.variants_mut(mode).ensure_variant(
                         &mut *ctx,
                         draw.blend_mode,
                         draw.double_sided,
@@ -2233,13 +2482,20 @@ impl Scene3dGpuCache {
                 && !resolved_shadow_draws.is_empty()
                 && let Some(ref mut shadow_pipes) = self.shadow_pipelines
             {
-                for &draw_idx in &resolved_shadow_draws {
+                for &(slot_idx, draw_idx) in &resolved_shadow_draws {
                     let Some(draw) = params.draws.get(draw_idx) else {
                         continue;
                     };
-                    let wants_inst = effective_draw_instance_count(draw) > 0;
-                    let use_inst = wants_inst && shadow_pipes.instanced.is_some();
-                    shadow_pipes.variants_mut(use_inst).ensure_variant(
+                    let wants_deform = draw_prim_has_deform[slot_idx];
+                    let wants_inst = !wants_deform && effective_draw_instance_count(draw) > 0;
+                    let mode = if wants_deform && shadow_pipes.deformed.is_some() {
+                        Scene3dVertexMode::Deformed
+                    } else if wants_inst && shadow_pipes.instanced.is_some() {
+                        Scene3dVertexMode::Instanced
+                    } else {
+                        Scene3dVertexMode::Single
+                    };
+                    shadow_pipes.variants_mut(mode).ensure_variant(
                         &mut *ctx,
                         draw.double_sided,
                         draw.mirrored,
@@ -2251,18 +2507,48 @@ impl Scene3dGpuCache {
         // Resolve surviving custom material pipelines and build the exact post-compile
         // dynamic UBO slab plan (including reflected Group 1 `minBindingSize`) BEFORE
         // reclaiming retained GPU memory or allocating targets/geometry/VB/UBO slabs.
-        let (draw_resolved_pipes, actual_plan, shadow_slices, draw_slices, mat_slices) = {
+        let (
+            draw_resolved_pipes,
+            actual_plan,
+            deform_slices,
+            shadow_slices,
+            draw_slices,
+            mat_slices,
+        ) = {
             let Some(pbr_pipes) = self.pbr_pipelines.get(&sample_count) else {
                 return Ok(None);
             };
-            let draw_resolved_pipes: Vec<(Option<u32>, bool)> = ordered_indices
+            let uploaded_assets = self.uploaded_assets.0.borrow();
+            let draw_resolved_pipes: Vec<(Option<u32>, Scene3dVertexMode)> = ordered_indices
                 .iter()
-                .map(|&draw_idx| {
+                .enumerate()
+                .map(|(slot_idx, &draw_idx)| {
                     let draw = &params.draws[draw_idx];
-                    let wants_inst = effective_draw_instance_count(draw) > 0;
-                    // If an instanced batch references a custom Material3D shader that lacks
-                    // `vs_main_instanced`, fall back to the built-in instanced PBR pipeline
-                    // rather than silently collapsing the batch to a single draw.
+                    let prim_has_deform = draw_deform_slots[slot_idx].is_some()
+                        && match draw.geometry {
+                            Scene3dGeometryRef::ModelPrimitive {
+                                asset_id,
+                                primitive_index,
+                                ..
+                            } => {
+                                uploaded_assets
+                                    .get(&asset_id)
+                                    .and_then(|a| a.primitives.get(primitive_index))
+                                    .and_then(Option::as_ref)
+                                    .is_some_and(|p| p.deform.is_some())
+                                    || params
+                                        .assets
+                                        .iter()
+                                        .find(|a| a.asset_id == asset_id)
+                                        .and_then(|a| a.primitives.get(primitive_index))
+                                        .is_some_and(|p| p.deform.is_some())
+                            }
+                            _ => false,
+                        };
+                    let wants_inst = !prim_has_deform && effective_draw_instance_count(draw) > 0;
+                    // If an instanced or deformed draw references a custom Material3D shader
+                    // that lacks `vs_main_instanced` / `vs_main_deformed`, fall back cleanly
+                    // to the built-in PBR pipeline rather than binding a mismatched layout.
                     let custom_mat_id =
                         draw.custom_material
                             .as_ref()
@@ -2270,17 +2556,32 @@ impl Scene3dGpuCache {
                             .filter(|&aid| {
                                 self.custom_materials
                                     .get(&(aid, sample_count))
-                                    .is_some_and(|p| !wants_inst || p.instanced.is_some())
+                                    .is_some_and(|p| {
+                                        (!wants_inst || p.instanced.is_some())
+                                            && (!prim_has_deform || p.deformed.is_some())
+                                    })
                             });
                     let pipes = custom_mat_id
                         .and_then(|aid| self.custom_materials.get(&(aid, sample_count)))
                         .unwrap_or(pbr_pipes);
-                    let use_inst = wants_inst && pipes.instanced.is_some();
-                    (custom_mat_id, use_inst)
+                    let mode = if prim_has_deform && pipes.deformed.is_some() {
+                        Scene3dVertexMode::Deformed
+                    } else if wants_inst && pipes.instanced.is_some() {
+                        Scene3dVertexMode::Instanced
+                    } else {
+                        Scene3dVertexMode::Single
+                    };
+                    (custom_mat_id, mode)
                 })
                 .collect();
+            drop(uploaded_assets);
 
             let mut actual_plan = ChunkPlanCursor::new(ubo_alignment);
+            let mut deform_slices: Vec<SlabSlice> = Vec::with_capacity(unique_deform_ubos.len());
+            for _ in 0..unique_deform_ubos.len() {
+                deform_slices
+                    .push(actual_plan.push_slice(SCENE3D_DEFORM_UBO_BYTE_SIZE as u32)?);
+            }
             let mut shadow_slices: Vec<SlabSlice> = Vec::with_capacity(shadow_casters.len());
             if want_shadow && self.shadow_pipelines.is_some() {
                 for _ in 0..shadow_casters.len() {
@@ -2294,11 +2595,11 @@ impl Scene3dGpuCache {
             for (slot_idx, &draw_idx) in ordered_indices.iter().enumerate() {
                 draw_slices.push(actual_plan.push_slice(SCENE3D_UBO_BYTE_SIZE as u32)?);
                 let draw = &params.draws[draw_idx];
-                let (custom_mat_id, use_inst) = draw_resolved_pipes[slot_idx];
+                let (custom_mat_id, mode) = draw_resolved_pipes[slot_idx];
                 let mat_slice = if let Some(aid) = custom_mat_id
                     && let Some(mat) = draw.custom_material.as_ref()
                     && let Some(pipes) = self.custom_materials.get(&(aid, sample_count))
-                    && let Some(layout1) = pipes.variants(use_inst).group1_layout.as_ref()
+                    && let Some(layout1) = pipes.variants(mode).group1_layout.as_ref()
                     && let Some((is_dynamic, min_binding_size)) = layout_binding0_ubo_info(layout1)
                 {
                     let req = mat
@@ -2318,6 +2619,7 @@ impl Scene3dGpuCache {
             (
                 draw_resolved_pipes,
                 actual_plan,
+                deform_slices,
                 shadow_slices,
                 draw_slices,
                 mat_slices,
@@ -2390,14 +2692,21 @@ impl Scene3dGpuCache {
                 }
             }
             projected_retained = projected_retained
-                .saturating_add(slice_pool_retained_bytes(
+                .saturating_add(dyn_slice_pool_retained_bytes(
                     &state.dynamic_vbs,
                     &unique_dyn_streams,
                 ))
                 .saturating_add(slice_pool_retained_bytes(
                     &state.instance_vbs,
                     &unique_inst_streams,
-                ));
+                ))
+                .saturating_add(
+                    state
+                        .dummy_skin_vb
+                        .as_ref()
+                        .map_or(0u64, |(_, cap)| u64::from(*cap))
+                        .max(needed_dummy_skin_bytes),
+                );
             for (batch_id, (_, cap, _)) in state.cached_instance_vbs.iter() {
                 if let Some(&(_, bytes)) = unique_cached_inst_streams.get(&batch_id) {
                     let cap_u64 = u64::from(*cap);
@@ -2415,12 +2724,24 @@ impl Scene3dGpuCache {
             if projected_retained > MAX_SCENE3D_AGGREGATE_GPU_BYTES {
                 let mut excess = projected_retained - MAX_SCENE3D_AGGREGATE_GPU_BYTES;
                 // First trim idle pool tail slots beyond this frame's active counts.
-                trim_sized_pool_tail(&mut state.dynamic_vbs, unique_dyn_streams.len(), &mut excess);
+                trim_dyn_sized_pool_tail(&mut state.dynamic_vbs, unique_dyn_streams.len(), &mut excess);
                 trim_sized_pool_tail(
                     &mut state.instance_vbs,
                     unique_inst_streams.len(),
                     &mut excess,
                 );
+                if excess > 0
+                    && let Some((_, cap)) = state.dummy_skin_vb.as_ref()
+                {
+                    let cap_u64 = u64::from(*cap);
+                    if needed_dummy_skin_bytes == 0 {
+                        state.dummy_skin_vb = None;
+                        excess = excess.saturating_sub(cap_u64);
+                    } else if cap_u64 > needed_dummy_skin_bytes {
+                        state.dummy_skin_vb = None;
+                        excess = excess.saturating_sub(cap_u64 - needed_dummy_skin_bytes);
+                    }
+                }
                 // Trim idle UBO slab tail chunks in the active ring slot.
                 while state.ubo_slab_ring.frames[ring_idx].chunks.len()
                     > actual_plan.chunk_sizes.len()
@@ -2517,7 +2838,7 @@ impl Scene3dGpuCache {
                         excess = excess.saturating_sub(saved);
                     }
                 }
-                shrink_slice_pool(&mut state.dynamic_vbs, &unique_dyn_streams, &mut excess);
+                shrink_dyn_slice_pool(&mut state.dynamic_vbs, &unique_dyn_streams, &mut excess);
                 shrink_slice_pool(&mut state.instance_vbs, &unique_inst_streams, &mut excess);
                 // Reclaim non-current UBO ring slots (oldest first) under memory pressure.
                 for step in 1..SCENE3D_UBO_RING_SLOTS {
@@ -2635,6 +2956,12 @@ impl Scene3dGpuCache {
                 "nux.scene3d.fallback_white",
                 "nux.scene3d.fallback_normal",
             )?;
+            if !needed_deform_prims.is_empty() && self.fallback_morph_tex.is_none() {
+                self.fallback_morph_tex = Some(make_zero_rgba32f_fallback_texture(
+                    &mut *ctx,
+                    "nux.scene3d.fallback_morph",
+                )?);
+            }
             if self.shadow_nearest_sampler.is_none() {
                 // CRITICAL: linear filtering corrupts 24-bit base-255 RGB packed depth!
                 self.shadow_nearest_sampler = Some(make_model3d_sampler(
@@ -2675,13 +3002,13 @@ impl Scene3dGpuCache {
                 let mut cache_bytes: u64 = uploaded_assets.values().map(|a| a.gpu_bytes).sum();
                 for asset in params.assets {
                     if !uploaded_assets.contains_key(&asset.asset_id) {
-                        let asset_bytes = frame_asset_bytes_by_id
+                        let base_asset_bytes =
+                            estimate_model_asset_gpu_bytes(asset.primitives, asset.images);
+                        let planned_asset_bytes = frame_asset_bytes_by_id
                             .get(&asset.asset_id)
                             .copied()
-                            .unwrap_or_else(|| {
-                                estimate_model_asset_gpu_bytes(asset.primitives, asset.images)
-                            });
-                        if cache_bytes.saturating_add(asset_bytes)
+                            .unwrap_or(base_asset_bytes);
+                        if cache_bytes.saturating_add(planned_asset_bytes)
                             > MAX_SHARED_MODEL3D_GPU_CACHE_BYTES
                         {
                             let evict_ids: Vec<u32> = uploaded_assets
@@ -2689,7 +3016,7 @@ impl Scene3dGpuCache {
                                 .filter(|k| !frame_asset_bytes_by_id.contains_key(k))
                                 .collect();
                             for k in evict_ids {
-                                if cache_bytes.saturating_add(asset_bytes)
+                                if cache_bytes.saturating_add(planned_asset_bytes)
                                     <= MAX_SHARED_MODEL3D_GPU_CACHE_BYTES
                                 {
                                     break;
@@ -2699,16 +3026,73 @@ impl Scene3dGpuCache {
                                     self.uploaded_assets.bump_eviction_generation();
                                 }
                             }
-                            if cache_bytes.saturating_add(asset_bytes) > frame_static_limit {
+                            if cache_bytes.saturating_add(planned_asset_bytes) > frame_static_limit
+                            {
                                 return Err(format!(
                                     "scene3d static glTF GPU cache budget exceeded ({} > {frame_static_limit} bytes)",
-                                    cache_bytes.saturating_add(asset_bytes)
+                                    cache_bytes.saturating_add(planned_asset_bytes)
                                 ));
                             }
                         }
-                        let uploaded = upload_scene3d_asset(&mut *ctx, asset, asset_bytes)?;
+                        let uploaded = upload_scene3d_asset(&mut *ctx, asset, base_asset_bytes)?;
                         cache_bytes = cache_bytes.saturating_add(uploaded.gpu_bytes);
                         uploaded_assets.insert(asset.asset_id, uploaded);
+                    }
+                }
+                // Lazily upload immutable GPU deformation buffers (undeformed VB,
+                // skin VB, morph-delta rgba32float texture) ONLY for primitives
+                // actually drawn with GPU deformation on this frame.
+                for &(aid, pi) in &needed_deform_prims {
+                    let already_uploaded = uploaded_assets
+                        .get(&aid)
+                        .and_then(|a| a.primitives.get(pi))
+                        .and_then(Option::as_ref)
+                        .is_some_and(|p| p.deform.is_some());
+                    if already_uploaded {
+                        continue;
+                    }
+                    let Some(deform_data) = params
+                        .assets
+                        .iter()
+                        .find(|a| a.asset_id == aid)
+                        .and_then(|a| a.primitives.get(pi))
+                        .and_then(|p| p.deform.as_ref())
+                    else {
+                        continue;
+                    };
+                    let extra_bytes = estimate_primitive_deform_gpu_bytes(deform_data);
+                    if cache_bytes.saturating_add(extra_bytes) > MAX_SHARED_MODEL3D_GPU_CACHE_BYTES
+                    {
+                        let evict_ids: Vec<u32> = uploaded_assets
+                            .keys()
+                            .filter(|k| !frame_asset_bytes_by_id.contains_key(k))
+                            .collect();
+                        for k in evict_ids {
+                            if cache_bytes.saturating_add(extra_bytes)
+                                <= MAX_SHARED_MODEL3D_GPU_CACHE_BYTES
+                            {
+                                break;
+                            }
+                            if let Some(removed) = uploaded_assets.remove(&k) {
+                                cache_bytes = cache_bytes.saturating_sub(removed.gpu_bytes);
+                                self.uploaded_assets.bump_eviction_generation();
+                            }
+                        }
+                        if cache_bytes.saturating_add(extra_bytes) > frame_static_limit {
+                            return Err(format!(
+                                "scene3d static glTF deform GPU cache budget exceeded ({} > {frame_static_limit} bytes)",
+                                cache_bytes.saturating_add(extra_bytes)
+                            ));
+                        }
+                    }
+                    let uploaded_deform = upload_primitive_deform_buffers(&mut *ctx, deform_data)?;
+                    if let Some(asset_entry) = uploaded_assets.get_mut(&aid)
+                        && let Some(Some(prim_entry)) = asset_entry.primitives.get_mut(pi)
+                    {
+                        let added = uploaded_deform.gpu_bytes;
+                        prim_entry.deform = Some(uploaded_deform);
+                        asset_entry.gpu_bytes = asset_entry.gpu_bytes.saturating_add(added);
+                        cache_bytes = cache_bytes.saturating_add(added);
                     }
                 }
             }
@@ -2752,14 +3136,42 @@ impl Scene3dGpuCache {
                     .dynamic_vbs
                     .resize_with(unique_dyn_streams.len(), || None);
             }
-            for (vb_slot, dyn_bytes) in unique_dyn_streams.iter().enumerate() {
-                ensure_dynamic_vertex_buffer_with_headroom(
+            for (vb_slot, &(dyn_bytes, dyn_rev)) in unique_dyn_streams.iter().enumerate() {
+                ensure_dynamic_vertex_buffer_with_revision(
                     &mut *ctx,
                     &mut state.dynamic_vbs[vb_slot],
                     dyn_bytes,
+                    dyn_rev,
                     &mut bucket_headroom,
                     "nux.scene3d.dyn_vb",
                 )?;
+            }
+            if needed_dummy_skin_bytes > 0 {
+                let needed_u32 = u32::try_from(needed_dummy_skin_bytes)
+                    .map_err(|_| "scene3d dummy skin VB size overflow".to_owned())?;
+                if state
+                    .dummy_skin_vb
+                    .as_ref()
+                    .is_none_or(|(_, cap)| *cap < needed_u32)
+                {
+                    let is_growth = state.dummy_skin_vb.is_some();
+                    state.dummy_skin_vb = None;
+                    let cap = if is_growth {
+                        alloc_capacity_with_headroom(needed_u32, &mut bucket_headroom)
+                    } else {
+                        needed_u32
+                    };
+                    let zeros = vec![0u8; cap as usize];
+                    let vb = make_ore_buffer(
+                        &mut *ctx,
+                        BufferUsage::vertex,
+                        &zeros,
+                        true,
+                        "nux.scene3d.dummy_skin_vb",
+                        "scene3d dummy skin vertex buffer",
+                    )?;
+                    state.dummy_skin_vb = Some((vb, cap));
+                }
             }
 
             if state.instance_vbs.len() < unique_inst_streams.len() {
@@ -2871,6 +3283,13 @@ impl Scene3dGpuCache {
                 buf.clear();
                 buf.resize(chunk_used as usize, 0);
             }
+            for (di, &deform_bytes) in unique_deform_ubos.iter().enumerate() {
+                if let Some(&slice) = deform_slices.get(di) {
+                    let dst = &mut state.ubo_slab_ring.staging[slice.chunk_idx];
+                    let start = slice.offset as usize;
+                    dst[start..start + SCENE3D_DEFORM_UBO_BYTE_SIZE].copy_from_slice(deform_bytes);
+                }
+            }
             for (si, &(_, draw_idx)) in shadow_casters.iter().enumerate() {
                 if let Some(&slice) = shadow_slices.get(si) {
                     let dst = &mut state.ubo_slab_ring.staging[slice.chunk_idx];
@@ -2969,7 +3388,7 @@ impl Scene3dGpuCache {
         {
             let shadow_pipes: &CompiledShadowPipelines = shadow_pipes;
 
-            let shadow_bgs: Vec<(AnyResourceHandle, Option<u32>)> = {
+            let shadow_bgs: Vec<(AnyResourceHandle, [Option<u32>; 2], Scene3dVertexMode)> = {
                 let mut ctx = ore.borrow_mut();
                 let Some((_, fallback_white_view)) = self.fallback_white_tex.as_ref() else {
                     return Ok(None);
@@ -2977,21 +3396,66 @@ impl Scene3dGpuCache {
                 let Some(fallback_sampler) = self.fallback_sampler.as_ref() else {
                     return Ok(None);
                 };
+                let fallback_morph_view = self
+                    .fallback_morph_tex
+                    .as_ref()
+                    .map(|(_, v)| v)
+                    .unwrap_or(fallback_white_view);
                 let mut model_bgs = state.model_bg_cache.0.borrow_mut();
                 let mut bgs = Vec::with_capacity(shadow_casters.len());
-                for (si, &(_, draw_idx)) in shadow_casters.iter().enumerate() {
+                for (si, &(slot_idx, draw_idx)) in shadow_casters.iter().enumerate() {
                     let draw = &params.draws[draw_idx];
+                    let deform_slot = draw_deform_slots[slot_idx];
+                    let prim_deform = deform_slot.and_then(|_| match draw.geometry {
+                        Scene3dGeometryRef::ModelPrimitive {
+                            asset_id,
+                            primitive_index,
+                            ..
+                        } => uploaded_assets
+                            .get(&asset_id)
+                            .and_then(|a| a.primitives.get(primitive_index))
+                            .and_then(Option::as_ref)
+                            .and_then(|p| p.deform.as_ref()),
+                        _ => None,
+                    });
                     let eff_inst = effective_draw_instance_count(draw);
-                    let is_inst = eff_inst > 0 && shadow_pipes.instanced.is_some();
-                    let variant_set = shadow_pipes.variants(is_inst);
+                    let mode = if prim_deform.is_some() && shadow_pipes.deformed.is_some() {
+                        Scene3dVertexMode::Deformed
+                    } else if eff_inst > 0 && shadow_pipes.instanced.is_some() {
+                        Scene3dVertexMode::Instanced
+                    } else {
+                        Scene3dVertexMode::Single
+                    };
+                    let variant_set = shadow_pipes.variants(mode);
                     let slice = shadow_slices[si];
                     let ubo = &state.ubo_slab_ring.frames[ring_idx].chunks[slice.chunk_idx].buffer;
                     let is_dynamic = layout_binding0_ubo_info(&variant_set.group0_layout)
                         .is_some_and(|(dyn_off, _)| dyn_off);
-                    let (ubo_bind_offset, dyn_offset) = if is_dynamic {
+                    let (ubo_bind_offset, dyn_offset0) = if is_dynamic {
                         (0u32, Some(slice.offset))
                     } else {
                         (slice.offset, None)
+                    };
+                    let (deform_bind, dyn_offset1, morph_view_opt) = if mode
+                        == Scene3dVertexMode::Deformed
+                        && let Some(dslot) = deform_slot
+                        && let Some(dslice) = deform_slices.get(dslot).copied()
+                    {
+                        let dbuf =
+                            &state.ubo_slab_ring.frames[ring_idx].chunks[dslice.chunk_idx].buffer;
+                        let d_dyn = layout_binding_ubo_info(&variant_set.group0_layout, 13)
+                            .is_some_and(|(dyn_off, _)| dyn_off);
+                        let (doff, ddyn) = if d_dyn {
+                            (0u32, Some(dslice.offset))
+                        } else {
+                            (dslice.offset, None)
+                        };
+                        let mview = prim_deform
+                            .and_then(|d| d.morph_texture.as_ref().map(|(_, v)| v))
+                            .unwrap_or(fallback_morph_view);
+                        (Some((dbuf, doff, dslice.bound_size)), ddyn, Some(mview))
+                    } else {
+                        (None, None, None)
                     };
                     let asset_opt = draw
                         .texture_asset_id
@@ -3007,6 +3471,9 @@ impl Scene3dGpuCache {
                         ubo: ore_resource_key(ubo),
                         ubo_offset: ubo_bind_offset,
                         ubo_size: slice.bound_size,
+                        deform_ubo: deform_bind
+                            .map(|(b, off, sz)| (ore_resource_key(b), off, sz)),
+                        morph_view: morph_view_opt.map(ore_resource_key),
                         base_view: ore_resource_key(base_view),
                         base_sampler: ore_resource_key(base_samp),
                     };
@@ -3017,28 +3484,16 @@ impl Scene3dGpuCache {
                     ) {
                         cached
                     } else {
-                        let ubos = [UBOEntry {
-                            slot: 0,
-                            buffer: Some(ubo),
-                            offset: ubo_bind_offset,
-                            size: slice.bound_size,
-                        }];
-                        let textures = [TexEntry {
-                            slot: 1,
-                            view: Some(base_view),
-                        }];
-                        let samplers = [SampEntry {
-                            slot: 2,
-                            sampler: Some(base_samp),
-                        }];
-                        let bg = make_ore_bind_group(
+                        let bg = build_scene3d_shadow_bind_group(
                             &mut *ctx,
                             &variant_set.group0_layout,
-                            &ubos,
-                            &textures,
-                            &samplers,
-                            "nux.scene3d.shadow_bg0",
-                            "scene3d shadow bind group",
+                            ubo,
+                            ubo_bind_offset,
+                            slice.bound_size,
+                            base_view,
+                            base_samp,
+                            deform_bind,
+                            morph_view_opt,
                         )?;
                         let is_recording = ctx.isRecording();
                         insert_bg_map(
@@ -3055,7 +3510,7 @@ impl Scene3dGpuCache {
                         );
                         bg
                     };
-                    bgs.push((bg, dyn_offset));
+                    bgs.push((bg, [dyn_offset0, dyn_offset1], mode));
                 }
                 bgs
             };
@@ -3079,42 +3534,67 @@ impl Scene3dGpuCache {
             {
                 for (si, &(slot_idx, draw_idx)) in shadow_casters.iter().enumerate() {
                     let draw = &params.draws[draw_idx];
-                    let Some((vb, ib, index_count)) = resolve_draw_buffers(
+                    let (ref shadow_bg, shadow_dyn_offs, mode) = shadow_bgs[si];
+                    let Some((vb, skin_vb, ib, index_count)) = resolve_draw_buffers(
                         &uploaded_assets,
                         draw,
+                        mode == Scene3dVertexMode::Deformed,
                         draw_dyn_vb_slots.get(slot_idx).copied().flatten(),
                         &state.dynamic_vbs,
+                        state.dummy_skin_vb.as_ref().map(|(b, _)| b),
                         &state.procedural_meshes,
                     ) else {
                         continue;
                     };
-                    let inst_vb = resolve_instance_vb(
-                        draw_inst_vb_slots.get(slot_idx).copied().flatten(),
-                        &state.instance_vbs,
-                        &state.cached_instance_vbs,
-                    );
+                    let inst_vb = if mode == Scene3dVertexMode::Instanced {
+                        resolve_instance_vb(
+                            draw_inst_vb_slots.get(slot_idx).copied().flatten(),
+                            &state.instance_vbs,
+                            &state.cached_instance_vbs,
+                        )
+                    } else {
+                        None
+                    };
                     let eff_inst = effective_draw_instance_count(draw);
-                    let use_inst =
-                        inst_vb.is_some() && eff_inst > 0 && shadow_pipes.instanced.is_some();
-                    let variant_set = shadow_pipes.variants(use_inst);
+                    let final_mode = match mode {
+                        Scene3dVertexMode::Deformed if skin_vb.is_some() => {
+                            Scene3dVertexMode::Deformed
+                        }
+                        Scene3dVertexMode::Instanced if inst_vb.is_some() && eff_inst > 0 => {
+                            Scene3dVertexMode::Instanced
+                        }
+                        _ => Scene3dVertexMode::Single,
+                    };
+                    if final_mode != mode {
+                        continue;
+                    }
+                    let variant_set = shadow_pipes.variants(final_mode);
                     let Some(pipeline) = variant_set.pipeline_for(draw.double_sided, draw.mirrored)
                     else {
                         continue;
                     };
                     pass.setPipeline(Some(pipeline));
-                    let (ref shadow_bg, shadow_dyn_off) = shadow_bgs[si];
-                    if let Some(off) = shadow_dyn_off {
-                        let offs = [off];
-                        pass.setBindGroup(0, Some(shadow_bg), Some(&offs), 1);
-                    } else {
-                        pass.setBindGroup(0, Some(shadow_bg), None, 0);
-                    }
+                    bind_group_with_dynamic_offsets(&mut *pass, 0, shadow_bg, shadow_dyn_offs);
                     pass.setVertexBuffer(0, Some(vb), 0);
-                    if use_inst && let Some(ivb) = inst_vb {
-                        pass.setVertexBuffer(1, Some(ivb), 0);
+                    match final_mode {
+                        Scene3dVertexMode::Deformed => {
+                            if let Some(svb) = skin_vb {
+                                pass.setVertexBuffer(1, Some(svb), 0);
+                            }
+                        }
+                        Scene3dVertexMode::Instanced => {
+                            if let Some(ivb) = inst_vb {
+                                pass.setVertexBuffer(1, Some(ivb), 0);
+                            }
+                        }
+                        Scene3dVertexMode::Single => {}
                     }
                     pass.setIndexBuffer(Some(ib), IndexFormat::uint32, 0);
-                    let instances = if use_inst { eff_inst } else { 1 };
+                    let instances = if final_mode == Scene3dVertexMode::Instanced {
+                        eff_inst
+                    } else {
+                        1
+                    };
                     pass.drawIndexed(index_count, instances, 0, 0, 0);
                 }
                 pass.finish();
@@ -3125,12 +3605,12 @@ impl Scene3dGpuCache {
         let mut pending_bg1_entries: Vec<Option<PendingBg1Insert>> = Vec::new();
         struct PreparedMainDrawBindGroups {
             bg0: AnyResourceHandle,
-            bg0_dyn_offset: Option<u32>,
+            bg0_dyn_offsets: [Option<u32>; 2],
             bg1: Option<AnyResourceHandle>,
             bg1_dyn_offset: Option<u32>,
             pending_bg1_idx: Option<usize>,
             custom_mat_id: Option<u32>,
-            use_inst: bool,
+            mode: Scene3dVertexMode,
         }
         let draw_bind_groups: Vec<PreparedMainDrawBindGroups> = {
             let mut ctx = ore.borrow_mut();
@@ -3147,6 +3627,11 @@ impl Scene3dGpuCache {
             let Some(shadow_nearest_sampler) = self.shadow_nearest_sampler.as_ref() else {
                 return Ok(None);
             };
+            let fallback_morph_view = self
+                .fallback_morph_tex
+                .as_ref()
+                .map(|(_, v)| v)
+                .unwrap_or(fallback_white_view);
             let shadow_view = if want_shadow && let Some(ref sc) = state.shadow_color {
                 &sc.view
             } else {
@@ -3162,21 +3647,54 @@ impl Scene3dGpuCache {
             let mut groups = Vec::with_capacity(ordered_indices.len());
             for (slot_idx, &draw_idx) in ordered_indices.iter().enumerate() {
                 let draw = &params.draws[draw_idx];
-                let (custom_mat_id, use_inst) = draw_resolved_pipes[slot_idx];
+                let (custom_mat_id, mode) = draw_resolved_pipes[slot_idx];
                 let pipes = custom_mat_id
                     .and_then(|aid| self.custom_materials.get(&(aid, sample_count)))
                     .unwrap_or(pbr_pipes);
-                let variant_set = pipes.variants(use_inst);
+                let variant_set = pipes.variants(mode);
 
                 let draw_slice = draw_slices[slot_idx];
                 let ubo =
                     &state.ubo_slab_ring.frames[ring_idx].chunks[draw_slice.chunk_idx].buffer;
                 let bg0_is_dynamic = layout_binding0_ubo_info(&variant_set.group0_layout)
                     .is_some_and(|(dyn_off, _)| dyn_off);
-                let (bg0_ubo_offset, bg0_dyn_offset) = if bg0_is_dynamic {
+                let (bg0_ubo_offset, bg0_dyn_offset0) = if bg0_is_dynamic {
                     (0u32, Some(draw_slice.offset))
                 } else {
                     (draw_slice.offset, None)
+                };
+
+                let (deform_bind, bg0_dyn_offset1, morph_view_opt) = if mode
+                    == Scene3dVertexMode::Deformed
+                    && let Some(dslot) = draw_deform_slots[slot_idx]
+                    && let Some(dslice) = deform_slices.get(dslot).copied()
+                {
+                    let dbuf =
+                        &state.ubo_slab_ring.frames[ring_idx].chunks[dslice.chunk_idx].buffer;
+                    let d_dyn = layout_binding_ubo_info(&variant_set.group0_layout, 13)
+                        .is_some_and(|(dyn_off, _)| dyn_off);
+                    let (doff, ddyn) = if d_dyn {
+                        (0u32, Some(dslice.offset))
+                    } else {
+                        (dslice.offset, None)
+                    };
+                    let prim_morph_view = match draw.geometry {
+                        Scene3dGeometryRef::ModelPrimitive {
+                            asset_id,
+                            primitive_index,
+                            ..
+                        } => uploaded_assets
+                            .get(&asset_id)
+                            .and_then(|a| a.primitives.get(primitive_index))
+                            .and_then(Option::as_ref)
+                            .and_then(|p| p.deform.as_ref())
+                            .and_then(|d| d.morph_texture.as_ref().map(|(_, v)| v)),
+                        _ => None,
+                    };
+                    let mview = prim_morph_view.unwrap_or(fallback_morph_view);
+                    (Some((dbuf, doff, dslice.bound_size)), ddyn, Some(mview))
+                } else {
+                    (None, None, None)
                 };
 
                 let asset_opt = draw
@@ -3218,6 +3736,8 @@ impl Scene3dGpuCache {
                     ubo: ore_resource_key(ubo),
                     ubo_offset: bg0_ubo_offset,
                     ubo_size: draw_slice.bound_size,
+                    deform_ubo: deform_bind.map(|(b, off, sz)| (ore_resource_key(b), off, sz)),
+                    morph_view: morph_view_opt.map(ore_resource_key),
                     views: [
                         ore_resource_key(base_view),
                         ore_resource_key(mr_view),
@@ -3262,6 +3782,8 @@ impl Scene3dGpuCache {
                             occ_samp,
                             shadow_nearest_sampler,
                         ],
+                        deform_bind,
+                        morph_view_opt,
                     )?;
                     insert_bg_map(
                         &mut model_bgs.cached_bg0,
@@ -3578,12 +4100,12 @@ impl Scene3dGpuCache {
 
                 groups.push(PreparedMainDrawBindGroups {
                     bg0,
-                    bg0_dyn_offset,
+                    bg0_dyn_offsets: [bg0_dyn_offset0, bg0_dyn_offset1],
                     bg1,
                     bg1_dyn_offset,
                     pending_bg1_idx,
                     custom_mat_id,
-                    use_inst,
+                    mode,
                 });
             }
             // If a layout only received non-cacheable user-texture draws on this
@@ -3638,33 +4160,33 @@ impl Scene3dGpuCache {
         {
             for (slot_idx, &draw_idx) in ordered_indices.iter().enumerate() {
                 let draw = &params.draws[draw_idx];
-                let Some((vb, ib, index_count)) = resolve_draw_buffers(
+                let prepared = &draw_bind_groups[slot_idx];
+                let Some((vb, skin_vb, ib, index_count)) = resolve_draw_buffers(
                     &uploaded_assets,
                     draw,
+                    prepared.mode == Scene3dVertexMode::Deformed,
                     draw_dyn_vb_slots.get(slot_idx).copied().flatten(),
                     &state.dynamic_vbs,
+                    state.dummy_skin_vb.as_ref().map(|(b, _)| b),
                     &state.procedural_meshes,
                 ) else {
                     continue;
                 };
-                let prepared = &draw_bind_groups[slot_idx];
+                if prepared.mode == Scene3dVertexMode::Deformed && skin_vb.is_none() {
+                    continue;
+                }
                 let pipes = prepared
                     .custom_mat_id
                     .and_then(|aid| self.custom_materials.get(&(aid, sample_count)))
                     .unwrap_or(pbr_pipes);
-                let variant_set = pipes.variants(prepared.use_inst);
+                let variant_set = pipes.variants(prepared.mode);
                 let Some(pipeline) =
                     variant_set.pipeline_for(draw.blend_mode, draw.double_sided, draw.mirrored)
                 else {
                     continue;
                 };
                 pass.setPipeline(Some(pipeline));
-                if let Some(off) = prepared.bg0_dyn_offset {
-                    let offs = [off];
-                    pass.setBindGroup(0, Some(&prepared.bg0), Some(&offs), 1);
-                } else {
-                    pass.setBindGroup(0, Some(&prepared.bg0), None, 0);
-                }
+                bind_group_with_dynamic_offsets(&mut *pass, 0, &prepared.bg0, prepared.bg0_dyn_offsets);
                 if let Some(ref bg1) = prepared.bg1 {
                     if let Some(off) = prepared.bg1_dyn_offset {
                         let offs = [off];
@@ -3707,17 +4229,28 @@ impl Scene3dGpuCache {
                 }
                 pass.setVertexBuffer(0, Some(vb), 0);
                 let eff_inst = effective_draw_instance_count(draw);
-                let instances = if prepared.use_inst
-                    && eff_inst > 0
-                    && let Some(ivb) = resolve_instance_vb(
-                        draw_inst_vb_slots.get(slot_idx).copied().flatten(),
-                        &state.instance_vbs,
-                        &state.cached_instance_vbs,
-                    ) {
-                    pass.setVertexBuffer(1, Some(ivb), 0);
-                    eff_inst
-                } else {
-                    1
+                let instances = match prepared.mode {
+                    Scene3dVertexMode::Deformed => {
+                        if let Some(svb) = skin_vb {
+                            pass.setVertexBuffer(1, Some(svb), 0);
+                        }
+                        1
+                    }
+                    Scene3dVertexMode::Instanced => {
+                        if eff_inst > 0
+                            && let Some(ivb) = resolve_instance_vb(
+                                draw_inst_vb_slots.get(slot_idx).copied().flatten(),
+                                &state.instance_vbs,
+                                &state.cached_instance_vbs,
+                            )
+                        {
+                            pass.setVertexBuffer(1, Some(ivb), 0);
+                            eff_inst
+                        } else {
+                            1
+                        }
+                    }
+                    Scene3dVertexMode::Single => 1,
                 };
                 pass.setIndexBuffer(Some(ib), IndexFormat::uint32, 0);
                 pass.drawIndexed(index_count, instances, 0, 0, 0);
@@ -3806,13 +4339,45 @@ fn estimate_scene3d_submitted_indices(
     (main_total, shadow_total)
 }
 
+fn bind_group_with_dynamic_offsets(
+    pass: &mut dyn nux_ore_metal::render_pass::RenderPassApi,
+    group_index: u32,
+    bg: &AnyResourceHandle,
+    offsets: [Option<u32>; 2],
+) {
+    match offsets {
+        [Some(o0), Some(o1)] => {
+            let offs = [o0, o1];
+            pass.setBindGroup(group_index, Some(bg), Some(&offs), 2);
+        }
+        [Some(o0), None] => {
+            let offs = [o0];
+            pass.setBindGroup(group_index, Some(bg), Some(&offs), 1);
+        }
+        [None, Some(o1)] => {
+            let offs = [o1];
+            pass.setBindGroup(group_index, Some(bg), Some(&offs), 1);
+        }
+        [None, None] => {
+            pass.setBindGroup(group_index, Some(bg), None, 0);
+        }
+    }
+}
+
 fn resolve_draw_buffers<'a>(
     uploaded_assets: &'a CompactU64HashMap<u32, UploadedModelAsset>,
     draw: &Scene3dPassDraw<'_>,
+    use_gpu_deform: bool,
     dyn_vb_slot: Option<usize>,
-    dynamic_vbs: &'a [Option<(AnyResourceHandle, u32)>],
+    dynamic_vbs: &'a [Option<(AnyResourceHandle, u32, Option<u64>)>],
+    dummy_skin_vb: Option<&'a AnyResourceHandle>,
     procedural_meshes: &'a CompactU64HashMap<u64, UploadedProceduralMesh>,
-) -> Option<(&'a AnyResourceHandle, &'a AnyResourceHandle, u32)> {
+) -> Option<(
+    &'a AnyResourceHandle,
+    Option<&'a AnyResourceHandle>,
+    &'a AnyResourceHandle,
+    u32,
+)> {
     match draw.geometry {
         Scene3dGeometryRef::ModelPrimitive {
             asset_id,
@@ -3821,18 +4386,31 @@ fn resolve_draw_buffers<'a>(
         } => {
             let asset = uploaded_assets.get(&asset_id)?;
             let prim = asset.primitives.get(primitive_index)?.as_ref()?;
+            if use_gpu_deform && let Some(ref deform) = prim.deform {
+                let vb = deform
+                    .undeformed_vertex_buffer
+                    .as_ref()
+                    .unwrap_or(&prim.vertex_buffer);
+                let skin_vb = deform.skin_vertex_buffer.as_ref().or(dummy_skin_vb);
+                return Some((vb, skin_vb, &prim.index_buffer, prim.index_count));
+            }
             let vb = if let Some(slot) = dyn_vb_slot
-                && let Some((dyn_vb, _)) = dynamic_vbs.get(slot).and_then(|o| o.as_ref())
+                && let Some((dyn_vb, _, _)) = dynamic_vbs.get(slot).and_then(|o| o.as_ref())
             {
                 dyn_vb
             } else {
                 &prim.vertex_buffer
             };
-            Some((vb, &prim.index_buffer, prim.index_count))
+            Some((vb, None, &prim.index_buffer, prim.index_count))
         }
         Scene3dGeometryRef::ProceduralMesh { mesh_id, .. } => {
             let mesh = procedural_meshes.get(&mesh_id)?;
-            Some((&mesh.vertex_buffer, &mesh.index_buffer, mesh.index_count))
+            Some((
+                &mesh.vertex_buffer,
+                None,
+                &mesh.index_buffer,
+                mesh.index_count,
+            ))
         }
     }
 }
@@ -3860,6 +4438,92 @@ fn sanitize_color_channel(v: f32) -> f32 {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_scene3d_shadow_bind_group(
+    ctx: &mut dyn ContextApi,
+    layout0: &AnyResourceHandle,
+    ubo: &AnyResourceHandle,
+    ubo_offset: u32,
+    ubo_size: u32,
+    base_view: &AnyResourceHandle,
+    base_samp: &AnyResourceHandle,
+    deform_ubo: Option<(&AnyResourceHandle, u32, u32)>,
+    morph_view: Option<&AnyResourceHandle>,
+) -> Result<AnyResourceHandle, String> {
+    let mut ubos = Vec::with_capacity(2);
+    let mut textures = Vec::with_capacity(2);
+    let mut samplers = Vec::with_capacity(1);
+    if let Some(base) = layout0.bindGroupLayoutBase() {
+        for entry in base.entries() {
+            match (entry.binding, entry.kind) {
+                (0, BindingKind::uniformBuffer) => {
+                    ubos.push(UBOEntry {
+                        slot: 0,
+                        buffer: Some(ubo),
+                        offset: ubo_offset,
+                        size: ubo_size,
+                    });
+                }
+                (1, BindingKind::sampledTexture) => {
+                    textures.push(TexEntry {
+                        slot: 1,
+                        view: Some(base_view),
+                    });
+                }
+                (2, BindingKind::sampler) => {
+                    samplers.push(SampEntry {
+                        slot: 2,
+                        sampler: Some(base_samp),
+                    });
+                }
+                (13, BindingKind::uniformBuffer) => {
+                    if let Some((dbuf, doff, dsz)) = deform_ubo {
+                        ubos.push(UBOEntry {
+                            slot: 13,
+                            buffer: Some(dbuf),
+                            offset: doff,
+                            size: dsz,
+                        });
+                    }
+                }
+                (14, BindingKind::sampledTexture) => {
+                    if let Some(mview) = morph_view {
+                        textures.push(TexEntry {
+                            slot: 14,
+                            view: Some(mview),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else {
+        ubos.push(UBOEntry {
+            slot: 0,
+            buffer: Some(ubo),
+            offset: ubo_offset,
+            size: ubo_size,
+        });
+        textures.push(TexEntry {
+            slot: 1,
+            view: Some(base_view),
+        });
+        samplers.push(SampEntry {
+            slot: 2,
+            sampler: Some(base_samp),
+        });
+    }
+    make_ore_bind_group(
+        ctx,
+        layout0,
+        &ubos,
+        &textures,
+        &samplers,
+        "nux.scene3d.shadow_bg0",
+        "scene3d shadow bind group",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_scene3d_group0_bind_group(
     ctx: &mut dyn ContextApi,
     layout0: &AnyResourceHandle,
@@ -3868,9 +4532,11 @@ fn build_scene3d_group0_bind_group(
     ubo_size: u32,
     views: [&AnyResourceHandle; 6],
     samplers_in: [&AnyResourceHandle; 6],
+    deform_ubo: Option<(&AnyResourceHandle, u32, u32)>,
+    morph_view: Option<&AnyResourceHandle>,
 ) -> Result<AnyResourceHandle, String> {
-    let mut ubos = Vec::with_capacity(1);
-    let mut textures = Vec::with_capacity(6);
+    let mut ubos = Vec::with_capacity(2);
+    let mut textures = Vec::with_capacity(7);
     let mut samplers = Vec::with_capacity(6);
     if let Some(base) = layout0.bindGroupLayoutBase() {
         for entry in base.entries() {
@@ -3894,6 +4560,24 @@ fn build_scene3d_group0_bind_group(
                         slot: entry.binding,
                         sampler: Some(samplers_in[(entry.binding - 7) as usize]),
                     });
+                }
+                (13, BindingKind::uniformBuffer) => {
+                    if let Some((dbuf, doff, dsz)) = deform_ubo {
+                        ubos.push(UBOEntry {
+                            slot: 13,
+                            buffer: Some(dbuf),
+                            offset: doff,
+                            size: dsz,
+                        });
+                    }
+                }
+                (14, BindingKind::sampledTexture) => {
+                    if let Some(mview) = morph_view {
+                        textures.push(TexEntry {
+                            slot: 14,
+                            view: Some(mview),
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -4013,6 +4697,81 @@ fn ubo_slab_chunk_capacity(needed: u32, headroom: &mut u64) -> u32 {
     } else {
         needed
     }
+}
+
+fn dyn_slice_pool_retained_bytes(
+    slots: &[Option<(AnyResourceHandle, u32, Option<u64>)>],
+    streams: &[(&[u8], Option<u64>)],
+) -> u64 {
+    let mut total = 0u64;
+    for (i, (s, _)) in streams.iter().enumerate() {
+        let needed = s.len() as u64;
+        let cap = slots
+            .get(i)
+            .and_then(|o| o.as_ref())
+            .map_or(0u64, |(_, c, _)| u64::from(*c));
+        total = total.saturating_add(cap.max(needed));
+    }
+    for slot in slots.iter().skip(streams.len()) {
+        if let Some((_, c, _)) = slot.as_ref() {
+            total = total.saturating_add(u64::from(*c));
+        }
+    }
+    total
+}
+
+fn trim_dyn_sized_pool_tail(
+    slots: &mut Vec<Option<(AnyResourceHandle, u32, Option<u64>)>>,
+    active_len: usize,
+    excess: &mut u64,
+) {
+    while slots.len() > active_len && *excess > 0 {
+        if let Some(Some((_, cap, _))) = slots.pop() {
+            *excess = excess.saturating_sub(u64::from(cap));
+        }
+    }
+}
+
+fn shrink_dyn_slice_pool(
+    slots: &mut [Option<(AnyResourceHandle, u32, Option<u64>)>],
+    streams: &[(&[u8], Option<u64>)],
+    excess: &mut u64,
+) {
+    for (slot, (s, _)) in slots.iter_mut().zip(streams.iter()) {
+        if *excess == 0 {
+            break;
+        }
+        let needed = s.len() as u64;
+        if let Some((_, cap, _)) = slot.as_ref() {
+            let cap_u64 = u64::from(*cap);
+            if cap_u64 > needed {
+                *slot = None;
+                *excess = excess.saturating_sub(cap_u64 - needed);
+            }
+        }
+    }
+}
+
+fn ensure_dynamic_vertex_buffer_with_revision(
+    ctx: &mut dyn ContextApi,
+    slot: &mut Option<(AnyResourceHandle, u32, Option<u64>)>,
+    bytes: &[u8],
+    revision: Option<u64>,
+    headroom: &mut u64,
+    label: &str,
+) -> Result<(), String> {
+    let byte_len = bytes.len() as u32;
+    if let Some((_, cap, cached_rev)) = slot.as_ref()
+        && *cap >= byte_len
+        && revision.is_some()
+        && *cached_rev == revision
+    {
+        return Ok(());
+    }
+    let mut inner = slot.take().map(|(b, c, _)| (b, c));
+    ensure_dynamic_vertex_buffer_with_headroom(ctx, &mut inner, bytes, headroom, label)?;
+    *slot = inner.map(|(b, c)| (b, c, revision));
+    Ok(())
 }
 
 fn slice_pool_retained_bytes(slots: &[Option<(AnyResourceHandle, u32)>], streams: &[&[u8]]) -> u64 {
@@ -4317,6 +5076,23 @@ pub(crate) fn instance_vertex_attributes() -> [VertexAttribute; 5] {
     ]
 }
 
+pub(crate) fn skin_vertex_attributes() -> [VertexAttribute; 2] {
+    [
+        VertexAttribute {
+            offset: 0,
+            shaderSlot: 5,
+            format: VertexFormat::uint16x4,
+            pad: [0; 3],
+        },
+        VertexAttribute {
+            offset: 8,
+            shaderSlot: 6,
+            format: VertexFormat::float4,
+            pad: [0; 3],
+        },
+    ]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_color_variant_set(
     ctx: &mut dyn ContextApi,
@@ -4326,15 +5102,20 @@ fn build_color_variant_set(
     fs_entry: &str,
     format: TextureFormat,
     sample_count: u32,
-    instanced: bool,
+    vertex_mode: Scene3dVertexMode,
     label: &str,
 ) -> Result<PipelineVariantSet, String> {
-    let binding_map = bindingMapForStages(vs_mod.shaderModuleBase(), fs_mod.shaderModuleBase());
+    let binding_map = bindingMapForEntries(
+        vs_mod.shaderModuleBase(),
+        Some(vs_entry),
+        fs_mod.shaderModuleBase(),
+        Some(fs_entry),
+    );
     let group0_layout = makeBindGroupLayoutFromBindingMap(
         ctx,
         &binding_map,
         0,
-        SCENE3D_DYNAMIC_UBO_BINDINGS,
+        SCENE3D_GROUP0_DYNAMIC_UBO_BINDINGS,
         vs_mod.shaderModuleBase(),
         fs_mod.shaderModuleBase(),
         Some(vs_entry),
@@ -4346,7 +5127,7 @@ fn build_color_variant_set(
         ctx,
         &binding_map,
         1,
-        SCENE3D_DYNAMIC_UBO_BINDINGS,
+        SCENE3D_GROUP1_DYNAMIC_UBO_BINDINGS,
         vs_mod.shaderModuleBase(),
         fs_mod.shaderModuleBase(),
         Some(vs_entry),
@@ -4362,7 +5143,7 @@ fn build_color_variant_set(
         fs_entry: fs_entry.to_owned(),
         format,
         sample_count: sample_count.max(1),
-        instanced,
+        vertex_mode,
         label: label.to_owned(),
         variants: std::array::from_fn(|_| None),
     })
@@ -4379,7 +5160,7 @@ fn build_single_color_pipeline(
     group1_layout: Option<&AnyResourceHandle>,
     format: TextureFormat,
     sample_count: u32,
-    instanced: bool,
+    vertex_mode: Scene3dVertexMode,
     label: &str,
     blend_mode: Scene3dBlendMode,
     double_sided: bool,
@@ -4396,6 +5177,7 @@ fn build_single_color_pipeline(
 
     let v_attrs = pbr_vertex_attributes();
     let i_attrs = instance_vertex_attributes();
+    let s_attrs = skin_vertex_attributes();
     let buffers_single = [VertexBufferLayout {
         stride: SCENE3D_VERTEX_STRIDE,
         stepMode: VertexStepMode::vertex,
@@ -4416,10 +5198,24 @@ fn build_single_color_pipeline(
             attributeCount: i_attrs.len() as u32,
         },
     ];
-    let (vb_slice, vb_count): (&[VertexBufferLayout<'_>], u32) = if instanced {
-        (&buffers_inst, 2)
-    } else {
-        (&buffers_single, 1)
+    let buffers_deform = [
+        VertexBufferLayout {
+            stride: SCENE3D_VERTEX_STRIDE,
+            stepMode: VertexStepMode::vertex,
+            attributes: Some(&v_attrs),
+            attributeCount: v_attrs.len() as u32,
+        },
+        VertexBufferLayout {
+            stride: SCENE3D_SKIN_STRIDE,
+            stepMode: VertexStepMode::vertex,
+            attributes: Some(&s_attrs),
+            attributeCount: s_attrs.len() as u32,
+        },
+    ];
+    let (vb_slice, vb_count): (&[VertexBufferLayout<'_>], u32) = match vertex_mode {
+        Scene3dVertexMode::Single => (&buffers_single, 1),
+        Scene3dVertexMode::Instanced => (&buffers_inst, 2),
+        Scene3dVertexMode::Deformed => (&buffers_deform, 2),
     };
 
     let transparent = blend_mode.is_transparent();
@@ -4488,6 +5284,12 @@ fn compile_scene3d_color_shader(
         "vs_main_instanced",
         false,
     )?;
+    let vs_deform = pick_shader_entry(
+        &shader,
+        GpuCanvasShaderStage::Vertex,
+        "vs_main_deformed",
+        false,
+    )?;
 
     let mut ctx = ore.borrow_mut();
     let non_instanced = build_color_variant_set(
@@ -4498,7 +5300,7 @@ fn compile_scene3d_color_shader(
         &fs_entry,
         format,
         sample_count,
-        false,
+        Scene3dVertexMode::Single,
         label,
     )?;
     let instanced = if let Some((vs_im, vs_ie)) = vs_inst {
@@ -4510,7 +5312,22 @@ fn compile_scene3d_color_shader(
             &fs_entry,
             format,
             sample_count,
-            true,
+            Scene3dVertexMode::Instanced,
+            label,
+        )?)
+    } else {
+        None
+    };
+    let deformed = if let Some((vs_dm, vs_de)) = vs_deform {
+        Some(build_color_variant_set(
+            &mut *ctx,
+            &vs_dm,
+            &vs_de,
+            &fs_mod,
+            &fs_entry,
+            format,
+            sample_count,
+            Scene3dVertexMode::Deformed,
             label,
         )?)
     } else {
@@ -4521,6 +5338,7 @@ fn compile_scene3d_color_shader(
         _shader: shader,
         non_instanced,
         instanced,
+        deformed,
     })
 }
 
@@ -4562,7 +5380,15 @@ fn compile_custom_material_pipelines(
     // on demand inside `execute_pass`, with automatic PBR fallback on failure.
     let mut ctx = ore.borrow_mut();
     for &v in required_variants {
-        if v.instanced {
+        if v.deformed {
+            if let Some(def) = compiled.deformed.as_mut()
+                && def
+                    .ensure_variant(&mut *ctx, v.blend_mode, v.double_sided, v.mirrored)
+                    .is_err()
+            {
+                compiled.deformed = None;
+            }
+        } else if v.instanced {
             if let Some(inst) = compiled.instanced.as_mut()
                 && inst
                     .ensure_variant(&mut *ctx, v.blend_mode, v.double_sided, v.mirrored)
@@ -4585,14 +5411,19 @@ fn build_shadow_variant_set(
     vs_entry: &str,
     fs_mod: &AnyResourceHandle,
     fs_entry: &str,
-    instanced: bool,
+    vertex_mode: Scene3dVertexMode,
 ) -> Result<ShadowVariantSet, String> {
-    let binding_map = bindingMapForStages(vs_mod.shaderModuleBase(), fs_mod.shaderModuleBase());
+    let binding_map = bindingMapForEntries(
+        vs_mod.shaderModuleBase(),
+        Some(vs_entry),
+        fs_mod.shaderModuleBase(),
+        Some(fs_entry),
+    );
     let group0_layout = makeBindGroupLayoutFromBindingMap(
         ctx,
         &binding_map,
         0,
-        SCENE3D_DYNAMIC_UBO_BINDINGS,
+        SCENE3D_GROUP0_DYNAMIC_UBO_BINDINGS,
         vs_mod.shaderModuleBase(),
         fs_mod.shaderModuleBase(),
         Some(vs_entry),
@@ -4606,7 +5437,7 @@ fn build_shadow_variant_set(
         vs_entry: vs_entry.to_owned(),
         fs_mod: fs_mod.clone(),
         fs_entry: fs_entry.to_owned(),
-        instanced,
+        vertex_mode,
         variants: std::array::from_fn(|_| None),
     })
 }
@@ -4619,7 +5450,7 @@ fn build_single_shadow_pipeline(
     fs_mod: &AnyResourceHandle,
     fs_entry: &str,
     group0_layout: &AnyResourceHandle,
-    instanced: bool,
+    vertex_mode: Scene3dVertexMode,
     double_sided: bool,
     winding: FaceWinding,
 ) -> Result<AnyResourceHandle, String> {
@@ -4677,6 +5508,7 @@ fn build_single_shadow_pipeline(
             pad: [0; 3],
         },
     ];
+    let s_attrs = skin_vertex_attributes();
     let buffers_single = [VertexBufferLayout {
         stride: SCENE3D_VERTEX_STRIDE,
         stepMode: VertexStepMode::vertex,
@@ -4697,10 +5529,24 @@ fn build_single_shadow_pipeline(
             attributeCount: inst_attrs.len() as u32,
         },
     ];
-    let (vb_slice, vb_count): (&[VertexBufferLayout<'_>], u32) = if instanced {
-        (&buffers_inst, 2)
-    } else {
-        (&buffers_single, 1)
+    let buffers_deform = [
+        VertexBufferLayout {
+            stride: SCENE3D_VERTEX_STRIDE,
+            stepMode: VertexStepMode::vertex,
+            attributes: Some(&pos_attr),
+            attributeCount: pos_attr.len() as u32,
+        },
+        VertexBufferLayout {
+            stride: SCENE3D_SKIN_STRIDE,
+            stepMode: VertexStepMode::vertex,
+            attributes: Some(&s_attrs),
+            attributeCount: s_attrs.len() as u32,
+        },
+    ];
+    let (vb_slice, vb_count): (&[VertexBufferLayout<'_>], u32) = match vertex_mode {
+        Scene3dVertexMode::Single => (&buffers_single, 1),
+        Scene3dVertexMode::Instanced => (&buffers_inst, 2),
+        Scene3dVertexMode::Deformed => (&buffers_deform, 2),
     };
 
     let mut desc = PipelineDesc {
@@ -4766,13 +5612,42 @@ fn compile_scene3d_shadow_pipelines(
         "vs_main_instanced",
         false,
     )?;
+    let vs_deform = pick_shader_entry(
+        &shader,
+        GpuCanvasShaderStage::Vertex,
+        "vs_main_deformed",
+        false,
+    )?;
 
     let mut ctx = ore.borrow_mut();
-    let non_instanced =
-        build_shadow_variant_set(&mut *ctx, &vs_mod, &vs_entry, &fs_mod, &fs_entry, false)?;
+    let non_instanced = build_shadow_variant_set(
+        &mut *ctx,
+        &vs_mod,
+        &vs_entry,
+        &fs_mod,
+        &fs_entry,
+        Scene3dVertexMode::Single,
+    )?;
     let instanced = if let Some((vs_im, vs_ie)) = vs_inst {
         Some(build_shadow_variant_set(
-            &mut *ctx, &vs_im, &vs_ie, &fs_mod, &fs_entry, true,
+            &mut *ctx,
+            &vs_im,
+            &vs_ie,
+            &fs_mod,
+            &fs_entry,
+            Scene3dVertexMode::Instanced,
+        )?)
+    } else {
+        None
+    };
+    let deformed = if let Some((vs_dm, vs_de)) = vs_deform {
+        Some(build_shadow_variant_set(
+            &mut *ctx,
+            &vs_dm,
+            &vs_de,
+            &fs_mod,
+            &fs_entry,
+            Scene3dVertexMode::Deformed,
         )?)
     } else {
         None
@@ -4782,6 +5657,7 @@ fn compile_scene3d_shadow_pipelines(
         _shader: shader,
         non_instanced,
         instanced,
+        deformed,
     })
 }
 
@@ -4809,20 +5685,61 @@ pub fn sort_scene3d_draw_indices(draws: &[Scene3dPassDraw<'_>]) -> Vec<usize> {
 fn dedup_scene3d_dynamic_vertex_slots<'a>(
     draws: &[Scene3dPassDraw<'a>],
     ordered_indices: &[usize],
-) -> (Vec<&'a [u8]>, Vec<Option<usize>>) {
+) -> (Vec<(&'a [u8], Option<u64>)>, Vec<Option<usize>>) {
     let mut interner = SliceSlotInterner::new();
+    let mut revisions: Vec<Option<u64>> = Vec::new();
     let mut draw_slots: Vec<Option<usize>> = Vec::with_capacity(ordered_indices.len());
     for &draw_idx in ordered_indices {
         let slot = match draws[draw_idx].geometry {
             Scene3dGeometryRef::ModelPrimitive {
                 dynamic_vertex_bytes: Some(bytes),
+                dynamic_vertex_revision,
                 ..
-            } if !bytes.is_empty() => Some(interner.intern(bytes)),
+            } if !bytes.is_empty() => {
+                let s = interner.intern(bytes);
+                if s == revisions.len() {
+                    revisions.push(dynamic_vertex_revision);
+                } else if revisions[s] != dynamic_vertex_revision {
+                    revisions[s] = None;
+                }
+                Some(s)
+            }
             _ => None,
         };
         draw_slots.push(slot);
     }
-    (interner.into_unique(), draw_slots)
+    let unique = interner
+        .into_unique()
+        .into_iter()
+        .zip(revisions)
+        .collect();
+    (unique, draw_slots)
+}
+
+fn dedup_scene3d_deform_ubo_slots<'a>(
+    draws: &[Scene3dPassDraw<'a>],
+    ordered_indices: &[usize],
+) -> (Vec<&'a [u8; SCENE3D_DEFORM_UBO_BYTE_SIZE]>, Vec<Option<usize>>) {
+    let mut interner = SliceSlotInterner::new();
+    let mut unique: Vec<&'a [u8; SCENE3D_DEFORM_UBO_BYTE_SIZE]> = Vec::new();
+    let mut draw_slots: Vec<Option<usize>> = Vec::with_capacity(ordered_indices.len());
+    for &draw_idx in ordered_indices {
+        let slot = match draws[draw_idx].geometry {
+            Scene3dGeometryRef::ModelPrimitive {
+                deform_ubo_bytes: Some(ubo),
+                ..
+            } => {
+                let s = interner.intern(ubo.as_slice());
+                if s == unique.len() {
+                    unique.push(ubo);
+                }
+                Some(s)
+            }
+            _ => None,
+        };
+        draw_slots.push(slot);
+    }
+    (unique, draw_slots)
 }
 
 #[derive(Clone, Copy)]
@@ -4922,6 +5839,13 @@ mod tests {
             assert!(
                 art.entries()
                     .iter()
+                    .any(|e| e.stage == GpuCanvasShaderStage::Vertex
+                        && e.logical_entry_point == "vs_main_deformed"),
+                "scene3d_pbr.rstb missing vs_main_deformed on {profile:?}"
+            );
+            assert!(
+                art.entries()
+                    .iter()
                     .any(|e| e.stage == GpuCanvasShaderStage::Fragment
                         && e.logical_entry_point == "fs_main"),
                 "scene3d_pbr.rstb missing fs_main on {profile:?}"
@@ -4953,6 +5877,13 @@ mod tests {
                     .any(|e| e.stage == GpuCanvasShaderStage::Vertex
                         && e.logical_entry_point == "vs_main_instanced"),
                 "scene3d_shadow.rstb missing vs_main_instanced on {profile:?}"
+            );
+            assert!(
+                art.entries()
+                    .iter()
+                    .any(|e| e.stage == GpuCanvasShaderStage::Vertex
+                        && e.logical_entry_point == "vs_main_deformed"),
+                "scene3d_shadow.rstb missing vs_main_deformed on {profile:?}"
             );
         }
     }
@@ -5292,6 +6223,7 @@ mod tests {
             vertex_bytes: &vb,
             index_bytes: &ib,
             index_count: 1024,
+            deform: None,
         }];
         let imgs = [Model3dImageData {
             width: 64,
@@ -5478,6 +6410,8 @@ mod tests {
                 asset_id: 1,
                 primitive_index: 0,
                 dynamic_vertex_bytes: None,
+                dynamic_vertex_revision: None,
+                deform_ubo_bytes: None,
             },
             ubo_bytes: &[0u8; SCENE3D_UBO_BYTE_SIZE],
             shadow_ubo_bytes: &[0u8; SCENE3D_SHADOW_UBO_BYTE_SIZE],
@@ -5688,26 +6622,26 @@ mod tests {
         // variant; repeat ensures hit the cache with zero extra compiles.
         {
             let mut ctx = ctx_concrete.borrow_mut();
-            pbr.variants_mut(false)
+            pbr.variants_mut(Scene3dVertexMode::Single)
                 .ensure_variant(&mut *ctx, Scene3dBlendMode::Opaque, false, false)
                 .expect("opaque ccw");
-            pbr.variants_mut(false)
+            pbr.variants_mut(Scene3dVertexMode::Single)
                 .ensure_variant(&mut *ctx, Scene3dBlendMode::Opaque, false, false)
                 .expect("cached opaque ccw");
         }
         assert_eq!(ctx_concrete.borrow().pipeline_compiles, 1);
         assert!(
-            pbr.variants(false)
+            pbr.variants(Scene3dVertexMode::Single)
                 .pipeline_for(Scene3dBlendMode::Opaque, false, false)
                 .is_some()
         );
         assert!(
-            pbr.variants(false)
+            pbr.variants(Scene3dVertexMode::Single)
                 .pipeline_for(Scene3dBlendMode::AlphaBlend, false, false)
                 .is_none()
         );
         assert!(
-            pbr.variants(true)
+            pbr.variants(Scene3dVertexMode::Instanced)
                 .pipeline_for(Scene3dBlendMode::Opaque, false, false)
                 .is_none()
         );
@@ -5715,29 +6649,44 @@ mod tests {
         // Distinct blend/cull/winding/instancing combinations compile once each.
         {
             let mut ctx = ctx_concrete.borrow_mut();
-            pbr.variants_mut(false)
+            pbr.variants_mut(Scene3dVertexMode::Single)
                 .ensure_variant(&mut *ctx, Scene3dBlendMode::AlphaBlend, true, true)
                 .expect("blend double-sided cw");
-            pbr.variants_mut(true)
+            pbr.variants_mut(Scene3dVertexMode::Instanced)
                 .ensure_variant(&mut *ctx, Scene3dBlendMode::Additive, false, true)
                 .expect("instanced additive cw");
             shadow
-                .variants_mut(false)
+                .variants_mut(Scene3dVertexMode::Single)
                 .ensure_variant(&mut *ctx, false, false)
                 .expect("shadow ccw");
             shadow
-                .variants_mut(false)
+                .variants_mut(Scene3dVertexMode::Single)
                 .ensure_variant(&mut *ctx, false, false)
                 .expect("cached shadow ccw");
             shadow
-                .variants_mut(true)
+                .variants_mut(Scene3dVertexMode::Instanced)
                 .ensure_variant(&mut *ctx, true, true)
                 .expect("instanced shadow double-sided cw");
         }
         assert_eq!(ctx_concrete.borrow().pipeline_compiles, 5);
-        assert!(shadow.variants(false).pipeline_for(false, false).is_some());
-        assert!(shadow.variants(false).pipeline_for(true, false).is_none());
-        assert!(shadow.variants(true).pipeline_for(true, true).is_some());
+        assert!(
+            shadow
+                .variants(Scene3dVertexMode::Single)
+                .pipeline_for(false, false)
+                .is_some()
+        );
+        assert!(
+            shadow
+                .variants(Scene3dVertexMode::Single)
+                .pipeline_for(true, false)
+                .is_none()
+        );
+        assert!(
+            shadow
+                .variants(Scene3dVertexMode::Instanced)
+                .pipeline_for(true, true)
+                .is_some()
+        );
     }
 
     #[test]
@@ -5886,6 +6835,7 @@ mod tests {
             double_sided,
             mirrored: false,
             instanced,
+            deformed: false,
         };
         assert!(
             compile_custom_material_pipelines(
@@ -5980,6 +6930,7 @@ mod tests {
             double_sided: false,
             mirrored: false,
             instanced: false,
+            deformed: false,
         };
         assert!(
             compile_custom_material_pipelines(
@@ -6237,6 +7188,7 @@ mod tests {
                 blend_mode: Scene3dBlendMode::AlphaBlend,
                 double_sided: true,
                 instanced: false,
+                deformed: false,
                 speculative: false,
                 sample_count: 4,
             },
@@ -6247,6 +7199,7 @@ mod tests {
                 blend_mode: Scene3dBlendMode::AlphaBlend,
                 double_sided: false,
                 instanced: true,
+                deformed: false,
                 speculative: true,
                 sample_count: 4,
             },
@@ -6257,6 +7210,7 @@ mod tests {
                 blend_mode: Scene3dBlendMode::Opaque,
                 double_sided: false,
                 instanced: true,
+                deformed: false,
                 speculative: true,
                 sample_count: 4,
             },
@@ -8472,6 +9426,7 @@ mod tests {
             vertex_bytes: &verts,
             index_bytes: &indices,
             index_count: 3,
+            deform: None,
         }];
         let imgs = [Model3dImageData {
             width: 1,
@@ -8510,6 +9465,8 @@ mod tests {
                 asset_id: 700,
                 primitive_index: 0,
                 dynamic_vertex_bytes: None,
+                dynamic_vertex_revision: None,
+                deform_ubo_bytes: None,
             },
             ubo_bytes: &ubo,
             shadow_ubo_bytes: &shadow_ubo,
@@ -8649,6 +9606,8 @@ mod tests {
                 asset_id: 700,
                 primitive_index: 0,
                 dynamic_vertex_bytes: None,
+                dynamic_vertex_revision: None,
+                deform_ubo_bytes: None,
             },
             ubo_bytes: &ubo,
             shadow_ubo_bytes: &shadow_ubo,
@@ -9294,6 +10253,8 @@ mod tests {
                     asset_id: 9999,
                     primitive_index: 0,
                     dynamic_vertex_bytes: None,
+                    dynamic_vertex_revision: None,
+                    deform_ubo_bytes: None,
                 }
             };
             let draws = [Scene3dPassDraw {
@@ -14159,5 +15120,714 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gpu_deformed_draws_avoid_dynamic_vb_uploads_and_cpu_fallback_revision_skips_updates() {
+        use crate::{
+            ColorInt, FillRule, ImageDecodeError, Model3dPrimitiveDeformData, NullFactory,
+            RawPath, RenderBuffer, RenderBufferFlags, RenderBufferType, RenderCanvas,
+            RenderCanvasError, RenderCanvasFrame, RenderCanvasFrameMode, RenderImage,
+            RenderImageSizeState, RenderPaint, RenderPath, RenderShader,
+        };
+        use nux_ore_metal::buffer::{Buffer, BufferApi, BufferUpdateError};
+        use nux_ore_metal::context::{
+            ActiveRenderPass, Context, ContextApi, FrameDescriptor, ShaderTarget,
+        };
+        use nux_ore_metal::gpu_resource::{GPUResource, GpuResourcePayload, ResourceHandle};
+        use nux_ore_metal::ore_cmd::ore_deferred_resource::{
+            DeferredBindGroup, DeferredBindGroupLayout, DeferredSampler, DeferredTexture,
+            DeferredTextureView,
+        };
+        use nux_ore_metal::render_pass::RenderPassApi;
+        use nux_ore_metal::types::{
+            BindGroupDesc, BindGroupLayoutDesc, BufferDesc, BufferUsage, Features, IndexFormat,
+            PipelineDesc, RenderPassDesc, SamplerDesc, ShaderModuleDesc, TextureDesc,
+            TextureViewDesc,
+        };
+        use std::any::Any;
+        use std::cell::RefCell;
+        use std::ffi::c_void;
+
+        #[derive(Default)]
+        struct DeformTelemetry {
+            buf_allocs: Vec<String>,
+            buf_updates: Vec<String>,
+            tex_allocs: Vec<String>,
+            bg_allocs: usize,
+            group0_dynamic_offset_counts: Vec<usize>,
+        }
+
+        #[repr(C)]
+        struct TrackedBuffer {
+            base: Buffer,
+            label: String,
+            telemetry: Rc<RefCell<DeformTelemetry>>,
+        }
+        unsafe impl GpuResourcePayload for TrackedBuffer {
+            fn gpu_resource(&self) -> &GPUResource {
+                self.base.gpu_resource()
+            }
+            fn gpu_resource_mut(&mut self) -> &mut GPUResource {
+                self.base.gpu_resource_mut()
+            }
+        }
+        impl BufferApi for TrackedBuffer {
+            fn size(&self) -> u32 {
+                self.base.size()
+            }
+            fn usage(&self) -> BufferUsage {
+                self.base.usage()
+            }
+            fn update(&self, data: &[u8], size: u32, offset: u32) -> Result<(), BufferUpdateError> {
+                let end = offset
+                    .checked_add(size)
+                    .ok_or(BufferUpdateError::RangeOverflow)?;
+                if end > self.base.size() || data.len() < size as usize {
+                    return Err(BufferUpdateError::RangeOutOfBounds);
+                }
+                self.telemetry
+                    .borrow_mut()
+                    .buf_updates
+                    .push(self.label.clone());
+                Ok(())
+            }
+        }
+
+        struct DummyTok;
+        impl ActiveRenderPass for DummyTok {
+            fn isFinished(&self) -> bool {
+                false
+            }
+            fn finish(&self) {}
+        }
+        struct TrackedPass {
+            telemetry: Rc<RefCell<DeformTelemetry>>,
+        }
+        impl RenderPassApi for TrackedPass {
+            fn asAny(&self) -> &dyn Any {
+                self
+            }
+            fn asAnyMut(&mut self) -> &mut dyn Any {
+                self
+            }
+            fn intoAny(self: Box<Self>) -> Box<dyn Any> {
+                self
+            }
+            fn activeToken(&self) -> std::rc::Weak<dyn ActiveRenderPass> {
+                std::rc::Weak::<DummyTok>::new()
+            }
+            fn setPipeline(&mut self, _: Option<&AnyResourceHandle>) {}
+            fn setVertexBuffer(&mut self, _: u32, _: Option<&AnyResourceHandle>, _: u32) {}
+            fn setIndexBuffer(&mut self, _: Option<&AnyResourceHandle>, _: IndexFormat, _: u32) {}
+            fn setBindGroup(
+                &mut self,
+                group: u32,
+                _: Option<&AnyResourceHandle>,
+                _: Option<&[u32]>,
+                dynamic_offset_count: u32,
+            ) {
+                if group == 0 {
+                    self.telemetry
+                        .borrow_mut()
+                        .group0_dynamic_offset_counts
+                        .push(dynamic_offset_count as usize);
+                }
+            }
+            fn setViewport(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+            fn setScissorRect(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+            fn setStencilReference(&mut self, _: u32) {}
+            fn setBlendColor(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+            fn draw(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+            fn drawIndexed(&mut self, _: u32, _: u32, _: u32, _: i32, _: u32) {}
+            fn finish(&mut self) {}
+            fn validate(&self) {}
+        }
+
+        struct StubImg(RenderImageSizeState, Rc<()>, u32, u32);
+        impl RenderImage for StubImg {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.0
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(Self(
+                    RenderImageSizeState::default(),
+                    Rc::clone(&self.1),
+                    self.2,
+                    self.3,
+                ))
+            }
+            fn image_identity(&self) -> usize {
+                Rc::as_ptr(&self.1) as usize
+            }
+            fn width(&self) -> u32 {
+                self.2
+            }
+            fn height(&self) -> u32 {
+                self.3
+            }
+        }
+        struct StubCvs(u32, u32, Rc<dyn RenderImage>);
+        impl RenderCanvas for StubCvs {
+            fn width(&self) -> u32 {
+                self.0
+            }
+            fn height(&self) -> u32 {
+                self.1
+            }
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn render_image(&self) -> Rc<dyn RenderImage> {
+                Rc::clone(&self.2)
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _: ColorInt,
+                _: RenderCanvasFrameMode,
+            ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                Err(RenderCanvasError::unsupported())
+            }
+        }
+
+        struct DeformSpyOre {
+            base: Context,
+            next_id: u32,
+            telemetry: Rc<RefCell<DeformTelemetry>>,
+        }
+        impl DeformSpyOre {
+            fn alloc(&mut self) -> (u32, u32) {
+                let id = self.next_id;
+                self.next_id += 1;
+                (id, id)
+            }
+        }
+        impl ContextApi for DeformSpyOre {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn isRecording(&self) -> bool {
+                true
+            }
+            fn featuresKnown(&self) -> bool {
+                true
+            }
+            fn features(&self) -> Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, m: &str) {
+                self.base.setLastError(m);
+            }
+            fn makeBuffer(&mut self, desc: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                let label = desc.label.unwrap_or("").to_owned();
+                self.telemetry.borrow_mut().buf_allocs.push(label.clone());
+                let buf = TrackedBuffer {
+                    base: nux_ore_metal::new_buffer_backend_base_without_manager(
+                        desc.size,
+                        desc.usage,
+                    ),
+                    label,
+                    telemetry: Rc::clone(&self.telemetry),
+                };
+                Some(ResourceHandle::new_buffer(None, buf).erase())
+            }
+            fn makeTexture(&mut self, desc: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                self.telemetry
+                    .borrow_mut()
+                    .tex_allocs
+                    .push(desc.label.unwrap_or("").to_owned());
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new_texture(None, DeferredTexture::new(h, g, None, None, desc))
+                        .erase(),
+                )
+            }
+            fn makeTextureViewImpl(
+                &mut self,
+                desc: &TextureViewDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(h, g, None, None, desc.texture.cloned(), desc),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(ResourceHandle::new(None, DeferredSampler::new(h, g, None, None)).erase())
+            }
+            fn makeShaderModule(
+                &mut self,
+                desc: &ShaderModuleDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let mut m = nux_ore_metal::new_shader_module_backend_base();
+                m.applyBindingMapFromDesc(desc);
+                Some(ResourceHandle::new(None, m).erase())
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                desc: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new(None, DeferredBindGroupLayout::new(h, g, None, None, desc))
+                        .erase(),
+                )
+            }
+            fn makePipeline(
+                &mut self,
+                desc: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                let base = nux_ore_metal::new_pipeline_backend_base_without_manager(desc)?;
+                Some(ResourceHandle::new(None, base).erase())
+            }
+            fn makeBindGroup(&mut self, desc: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                self.telemetry.borrow_mut().bg_allocs += 1;
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new(None, DeferredBindGroup::new(h, g, None, None, desc))
+                        .erase(),
+                )
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                Some(Box::new(TrackedPass {
+                    telemetry: Rc::clone(&self.telemetry),
+                }))
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(
+                            h,
+                            g,
+                            None,
+                            None,
+                            None,
+                            &TextureViewDesc::default(),
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                ShaderTarget::wgsl
+            }
+        }
+
+        struct DeformSpyFactory {
+            inner: NullFactory,
+            ore: OreContextHandle,
+        }
+        impl Factory for DeformSpyFactory {
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                Some(Rc::clone(&self.ore))
+            }
+            fn make_render_canvas(
+                &mut self,
+                w: u32,
+                h: u32,
+            ) -> Result<Box<dyn RenderCanvas>, RenderCanvasError> {
+                let img: Rc<dyn RenderImage> =
+                    Rc::new(StubImg(RenderImageSizeState::default(), Rc::new(()), w, h));
+                Ok(Box::new(StubCvs(w, h, img)))
+            }
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[ColorInt],
+                s: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, c, s)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[ColorInt],
+                s: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, c, s)
+            }
+            fn make_render_path(&mut self, p: RawPath, f: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(p, f)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                bytes: &[u8],
+            ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(bytes)
+            }
+        }
+
+        let telemetry = Rc::new(RefCell::new(DeformTelemetry::default()));
+        let ore: OreContextHandle = Rc::new(RefCell::new(DeformSpyOre {
+            base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+            next_id: 1,
+            telemetry: Rc::clone(&telemetry),
+        }));
+        let mut factory = DeformSpyFactory {
+            inner: NullFactory::new(),
+            ore: Rc::clone(&ore),
+        };
+        let mut cache = Scene3dGpuCache::new();
+        let mut surface = Scene3dSurfaceState::default();
+
+        let verts = [0u8; 3 * SCENE3D_VERTEX_STRIDE as usize];
+        let indices = [0u8; 12];
+        let skin_bytes = [0u8; 3 * SCENE3D_SKIN_STRIDE as usize];
+        let morph_tex_bytes = [0u8; 16 * 1 * 16]; // 16x1 rgba32float
+        let prims = [
+            // Prim 0: morph-only (no skin VB -> uses shared `dummy_skin_vb`)
+            Model3dMeshPrimitiveData {
+                vertex_bytes: &verts,
+                index_bytes: &indices,
+                index_count: 3,
+                deform: Some(Model3dPrimitiveDeformData {
+                    vertex_count: 3,
+                    undeformed_vertex_bytes: None,
+                    skin_vertex_bytes: None,
+                    morph_tex_width: 16,
+                    morph_tex_height: 1,
+                    morph_tex_rgba32f_bytes: &morph_tex_bytes,
+                }),
+            },
+            // Prim 1: skinned + morphed (has undeformed VB + skin VB + morph tex)
+            Model3dMeshPrimitiveData {
+                vertex_bytes: &verts,
+                index_bytes: &indices,
+                index_count: 3,
+                deform: Some(Model3dPrimitiveDeformData {
+                    vertex_count: 3,
+                    undeformed_vertex_bytes: Some(&verts),
+                    skin_vertex_bytes: Some(&skin_bytes),
+                    morph_tex_width: 16,
+                    morph_tex_height: 1,
+                    morph_tex_rgba32f_bytes: &morph_tex_bytes,
+                }),
+            },
+        ];
+        let assets = [Scene3dAssetUpload {
+            asset_id: 901,
+            primitives: &prims,
+            images: &[],
+            textures: &[],
+        }];
+        let ubo = [0u8; SCENE3D_UBO_BYTE_SIZE];
+        let shadow_ubo = [0u8; SCENE3D_SHADOW_UBO_BYTE_SIZE];
+
+        // Phase 1: Animate BOTH morph-only + skinned GPU-deformed draws with directional
+        // shadows across 6 frames (mutating deform UBOs every frame).
+        for frame in 0..(SCENE3D_UBO_RING_SLOTS + 3) {
+            telemetry.borrow_mut().buf_allocs.clear();
+            telemetry.borrow_mut().buf_updates.clear();
+            telemetry.borrow_mut().tex_allocs.clear();
+            telemetry.borrow_mut().bg_allocs = 0;
+            telemetry.borrow_mut().group0_dynamic_offset_counts.clear();
+
+            let mut deform_ubo0 = [0u8; SCENE3D_DEFORM_UBO_BYTE_SIZE];
+            let mut deform_ubo1 = [0u8; SCENE3D_DEFORM_UBO_BYTE_SIZE];
+            deform_ubo0[16..20].copy_from_slice(&(frame as f32 * 0.25).to_le_bytes());
+            deform_ubo1[16..20].copy_from_slice(&(frame as f32 * 0.5 + 0.1).to_le_bytes());
+
+            let draws = [
+                Scene3dPassDraw {
+                    geometry: Scene3dGeometryRef::ModelPrimitive {
+                        asset_id: 901,
+                        primitive_index: 0,
+                        dynamic_vertex_bytes: None,
+                        dynamic_vertex_revision: None,
+                        deform_ubo_bytes: Some(&deform_ubo0),
+                    },
+                    ubo_bytes: &ubo,
+                    shadow_ubo_bytes: &shadow_ubo,
+                    blend_mode: Scene3dBlendMode::Opaque,
+                    double_sided: false,
+                    mirrored: false,
+                    cast_shadow: true,
+                    sort_depth: 1.0,
+                    instance_bytes: None,
+                    instance_cache_key: None,
+                    instance_count: 1,
+                    custom_material: None,
+                    texture_asset_id: Some(901),
+                    base_color_texture: None,
+                    metallic_roughness_texture: None,
+                    emissive_texture: None,
+                    normal_texture: None,
+                    occlusion_texture: None,
+                    use_contact_shadow_texture: false,
+                },
+                Scene3dPassDraw {
+                    geometry: Scene3dGeometryRef::ModelPrimitive {
+                        asset_id: 901,
+                        primitive_index: 1,
+                        dynamic_vertex_bytes: None,
+                        dynamic_vertex_revision: None,
+                        deform_ubo_bytes: Some(&deform_ubo1),
+                    },
+                    ubo_bytes: &ubo,
+                    shadow_ubo_bytes: &shadow_ubo,
+                    blend_mode: Scene3dBlendMode::Opaque,
+                    double_sided: false,
+                    mirrored: false,
+                    cast_shadow: true,
+                    sort_depth: 2.0,
+                    instance_bytes: None,
+                    instance_cache_key: None,
+                    instance_count: 1,
+                    custom_material: None,
+                    texture_asset_id: Some(901),
+                    base_color_texture: None,
+                    metallic_roughness_texture: None,
+                    emissive_texture: None,
+                    normal_texture: None,
+                    occlusion_texture: None,
+                    use_contact_shadow_texture: false,
+                },
+            ];
+            cache
+                .execute_pass(
+                    &mut factory,
+                    &mut surface,
+                    &Scene3dPassParams {
+                        pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                        shadow_shader_rstb: nux_model3d::RAW_SCENE3D_SHADOW_RSTB,
+                        assets: &assets,
+                        draws: &draws,
+                        width: 64,
+                        height: 64,
+                        clear_color: [0.0, 0.0, 0.0, 1.0],
+                        directional_shadow: true,
+                        contact_shadow_image: None,
+                        sample_count: 1,
+                    },
+                )
+                .expect("GPU deformed frame succeeds");
+
+            let tel = telemetry.borrow();
+            assert!(
+                !tel.buf_allocs.iter().any(|l| l == "nux.scene3d.dyn_vb"),
+                "frame {frame}: GPU deformed draws must NEVER allocate dynamic vertex buffers"
+            );
+            assert!(
+                !tel.buf_updates.iter().any(|l| l == "nux.scene3d.dyn_vb"),
+                "frame {frame}: GPU deformed draws must NEVER update dynamic vertex buffers"
+            );
+            // Both shadow pass (2 draws) and main pass (2 draws) must bind 2 dynamic offsets on Group 0!
+            assert_eq!(
+                tel.group0_dynamic_offset_counts,
+                vec![2, 2, 2, 2],
+                "frame {frame}: both shadow and main deformed draws must bind 2 Group 0 dynamic offsets"
+            );
+            if frame >= SCENE3D_UBO_RING_SLOTS {
+                assert!(
+                    tel.buf_allocs.is_empty(),
+                    "warm frame {frame}: expected 0 buffer allocs, got {:?}",
+                    tel.buf_allocs
+                );
+                assert!(
+                    tel.tex_allocs.is_empty(),
+                    "warm frame {frame}: expected 0 texture allocs, got {:?}",
+                    tel.tex_allocs
+                );
+                assert_eq!(
+                    tel.bg_allocs, 0,
+                    "warm frame {frame}: expected 0 bind group allocs"
+                );
+            }
+        }
+
+        // Verify uploaded asset gpu_bytes did NOT double-count deform buffers on Frame 0!
+        {
+            let uploaded = cache.uploaded_assets.0.borrow();
+            let entry = uploaded.get(&901).expect("asset 901 uploaded");
+            let expected_base = estimate_model_asset_gpu_bytes(&prims, &[]);
+            let expected_deform: u64 = prims
+                .iter()
+                .filter_map(|p| p.deform.as_ref())
+                .map(estimate_primitive_deform_gpu_bytes)
+                .sum();
+            assert_eq!(
+                entry.gpu_bytes,
+                expected_base + expected_deform,
+                "uploaded asset gpu_bytes must equal exact base + deform bytes (no double-counting)"
+            );
+        }
+
+        // Phase 2: CPU-fallback dynamic VB revision skips GPU VB upload when unchanged!
+        let dyn_vb_bytes = [0xABu8; 3 * SCENE3D_VERTEX_STRIDE as usize];
+        let run_cpu_fallback = |cache: &mut Scene3dGpuCache,
+                                factory: &mut DeformSpyFactory,
+                                surface: &mut Scene3dSurfaceState,
+                                rev: u64| {
+            let draw = [Scene3dPassDraw {
+                geometry: Scene3dGeometryRef::ModelPrimitive {
+                    asset_id: 901,
+                    primitive_index: 0,
+                    dynamic_vertex_bytes: Some(&dyn_vb_bytes),
+                    dynamic_vertex_revision: Some(rev),
+                    deform_ubo_bytes: None,
+                },
+                ubo_bytes: &ubo,
+                shadow_ubo_bytes: &shadow_ubo,
+                blend_mode: Scene3dBlendMode::Opaque,
+                double_sided: false,
+                mirrored: false,
+                cast_shadow: false,
+                sort_depth: 1.0,
+                instance_bytes: None,
+                instance_cache_key: None,
+                instance_count: 1,
+                custom_material: None,
+                texture_asset_id: Some(901),
+                base_color_texture: None,
+                metallic_roughness_texture: None,
+                emissive_texture: None,
+                normal_texture: None,
+                occlusion_texture: None,
+                use_contact_shadow_texture: false,
+            }];
+            cache
+                .execute_pass(
+                    factory,
+                    surface,
+                    &Scene3dPassParams {
+                        pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                        shadow_shader_rstb: &[],
+                        assets: &assets,
+                        draws: &draw,
+                        width: 64,
+                        height: 64,
+                        clear_color: [0.0, 0.0, 0.0, 1.0],
+                        directional_shadow: false,
+                        contact_shadow_image: None,
+                        sample_count: 1,
+                    },
+                )
+                .expect("CPU fallback frame succeeds");
+        };
+
+        // First CPU-fallback frame (rev 100): allocates dynamic VB with initialData once.
+        telemetry.borrow_mut().buf_allocs.clear();
+        telemetry.borrow_mut().buf_updates.clear();
+        run_cpu_fallback(&mut cache, &mut factory, &mut surface, 100);
+        assert_eq!(
+            telemetry
+                .borrow()
+                .buf_allocs
+                .iter()
+                .filter(|l| *l == "nux.scene3d.dyn_vb")
+                .count(),
+            1,
+            "first CPU fallback draw must allocate dynamic VB once"
+        );
+        assert_eq!(
+            telemetry
+                .borrow()
+                .buf_updates
+                .iter()
+                .filter(|l| *l == "nux.scene3d.dyn_vb")
+                .count(),
+            0,
+            "first CPU fallback draw uploads via initialData, not a redundant update"
+        );
+
+        // Second frame with UNCHANGED revision (rev 100): MUST skip VB alloc AND update!
+        telemetry.borrow_mut().buf_allocs.clear();
+        telemetry.borrow_mut().buf_updates.clear();
+        run_cpu_fallback(&mut cache, &mut factory, &mut surface, 100);
+        assert_eq!(
+            telemetry
+                .borrow()
+                .buf_allocs
+                .iter()
+                .filter(|l| *l == "nux.scene3d.dyn_vb")
+                .count(),
+            0,
+            "unchanged dynamic_vertex_revision must reuse existing dynamic VB"
+        );
+        assert_eq!(
+            telemetry
+                .borrow()
+                .buf_updates
+                .iter()
+                .filter(|l| *l == "nux.scene3d.dyn_vb")
+                .count(),
+            0,
+            "unchanged dynamic_vertex_revision must skip GPU dynamic VB re-upload"
+        );
+
+        // Third frame with NEW revision (rev 101): MUST reuse VB and update once!
+        telemetry.borrow_mut().buf_allocs.clear();
+        telemetry.borrow_mut().buf_updates.clear();
+        run_cpu_fallback(&mut cache, &mut factory, &mut surface, 101);
+        assert_eq!(
+            telemetry
+                .borrow()
+                .buf_allocs
+                .iter()
+                .filter(|l| *l == "nux.scene3d.dyn_vb")
+                .count(),
+            0,
+            "same-size changed dynamic_vertex_revision must reuse existing dynamic VB"
+        );
+        assert_eq!(
+            telemetry
+                .borrow()
+                .buf_updates
+                .iter()
+                .filter(|l| *l == "nux.scene3d.dyn_vb")
+                .count(),
+            1,
+            "changed dynamic_vertex_revision must re-upload dynamic VB"
+        );
     }
 }
