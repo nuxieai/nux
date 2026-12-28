@@ -11,11 +11,13 @@
 //! - Preserves all `//` comments (above lines, inside bracket continuations,
 //!   and trailing file comments) and blank-line grouping (collapsing >1
 //!   consecutive blank lines to 1).
+//! - Preserves standalone `\r` inside literals/comments (only normalizing CRLF
+//!   line endings to LF, matching `primer-compile/src/lines.rs::str::lines`).
 //! - Keeps `use` / `export use` declarations on a single line (obeying
 //!   `primer-compile`'s flat `use` grammar) with canonically sorted imports.
 //! - Normalizes declaration/clause and operator spacing (`mutation`, `task`,
-//!   `state`, `resource`, `on`, `export`, attributes vs assignments, generics,
-//!   ternaries, and pseudo-selectors).
+//!   `state`, `resource`, `on`, `fn`, `export`, `needs` capability patterns,
+//!   attributes vs assignments, generics, ternaries, and pseudo-selectors).
 //! - Deterministically wraps parenthesized/bracketed constructs (`(...)`,
 //!   `[...]`) exceeding [`MAX_LINE_WIDTH`] (100 columns) while strictly obeying
 //!   `primer-compile`'s bracket-continuation indentation rules (`inner <= above + 2`,
@@ -70,18 +72,36 @@ pub fn format_source(source: &str) -> String {
 /// Formats `source` with explicit [`FormatOptions`], returning both the
 /// formatted text and whether it differed from `source`.
 pub fn format_source_with_options(source: &str, options: FormatOptions) -> FormatResult {
-    let input_parsed_clean = primer_compile::read(source).refusals.is_empty();
-    let candidate = format::format_document(source, options);
-
-    // Fail-closed safety invariant: if the input parsed cleanly with
-    // `primer-compile::read`, the formatted output must also parse cleanly.
-    // If an unexpected syntactic edge case were ever encountered, fall back to
-    // lossless whitespace/line-ending normalization rather than producing
-    // invalid Primer source.
-    let formatted = if input_parsed_clean && !primer_compile::read(&candidate).refusals.is_empty() {
-        normalize_line_endings_only(source)
+    let parsed_in = primer_compile::read(source);
+    let formatted = if parsed_in.refusals.is_empty() {
+        let candidate = format::format_document(source, options);
+        if primer_compile::read(&candidate).refusals.is_empty() {
+            candidate
+        } else {
+            normalize_line_endings_only(source)
+        }
+    } else if parsed_in
+        .refusals
+        .iter()
+        .all(|refusal| refusal.id == "syntax.bad_indent")
+    {
+        // Recover cleanly when the only refusal is tab indentation: expand
+        // leading tabs to 2 spaces and format canonically if that parses clean.
+        let detabbed = expand_leading_tabs(source);
+        if primer_compile::read(&detabbed).refusals.is_empty() {
+            let candidate = format::format_document(&detabbed, options);
+            if primer_compile::read(&candidate).refusals.is_empty() {
+                candidate
+            } else {
+                normalize_line_endings_only(source)
+            }
+        } else {
+            normalize_line_endings_only(source)
+        }
     } else {
-        candidate
+        // Avoid destructive token rewrites on refused source (such as
+        // `comment.after_code` or foreign `{ ... }` blocks).
+        normalize_line_endings_only(source)
     };
 
     let changed = formatted != source;
@@ -100,15 +120,54 @@ pub fn format_line_snippet(line: &str, indent_spaces: usize) -> String {
     format::format_single_snippet(line, indent_spaces, FormatOptions::default())
 }
 
+fn expand_leading_tabs(source: &str) -> String {
+    let lf = source.replace("\r\n", "\n");
+    let mut out = String::with_capacity(lf.len());
+    for (idx, line) in lf.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let mut rest_start = 0usize;
+        for (byte_idx, ch) in line.char_indices() {
+            match ch {
+                ' ' => {
+                    out.push(' ');
+                    rest_start = byte_idx.saturating_add(1);
+                }
+                '\t' => {
+                    out.push_str("  ");
+                    rest_start = byte_idx.saturating_add(1);
+                }
+                _ => break,
+            }
+        }
+        out.push_str(line.get(rest_start..).unwrap_or_default());
+    }
+    out
+}
+
+/// Normalizes CRLF line endings to LF, strips trailing horizontal spaces/tabs,
+/// strips leading/trailing blank lines, and collapses >1 consecutive blank
+/// lines without splitting standalone `\r` characters inside source content.
 fn normalize_line_endings_only(source: &str) -> String {
-    let lf = source.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = lf.split('\n').map(str::trim_end).collect();
+    let lf = source.replace("\r\n", "\n");
+    let lines: Vec<&str> = lf
+        .split('\n')
+        .map(|l| l.trim_end_matches([' ', '\t']))
+        .collect();
     let mut start = 0usize;
-    while lines.get(start).is_some_and(|l| l.is_empty()) {
+    while lines
+        .get(start)
+        .is_some_and(|l| l.trim_matches([' ', '\t']).is_empty())
+    {
         start = start.saturating_add(1);
     }
     let mut end = lines.len();
-    while end > start && lines.get(end.saturating_sub(1)).is_some_and(|l| l.is_empty()) {
+    while end > start
+        && lines
+            .get(end.saturating_sub(1))
+            .is_some_and(|l| l.trim_matches([' ', '\t']).is_empty())
+    {
         end = end.saturating_sub(1);
     }
     let Some(slice) = lines.get(start..end) else {
@@ -120,7 +179,7 @@ fn normalize_line_endings_only(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut prev_blank = false;
     for line in slice {
-        if line.is_empty() {
+        if line.trim_matches([' ', '\t']).is_empty() {
             if !prev_blank {
                 out.push('\n');
                 prev_blank = true;

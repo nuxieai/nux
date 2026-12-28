@@ -74,17 +74,18 @@ enum FlatItem {
 
 /// Parses `source` into a nested tree of [`BlockItem`]s preserving comments,
 /// blank-line boundaries, and multi-line bracket continuations identically to
-/// `primer-compile/src/lines.rs`.
+/// `primer-compile/src/lines.rs` (splitting LF and CRLF only, preserving
+/// standalone `\r` inside literals and comments).
 pub(crate) fn parse_tree(source: &str) -> Vec<BlockItem> {
-    let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = source.replace("\r\n", "\n");
     let raw: Vec<&str> = normalized.split('\n').collect();
 
     let mut flat: Vec<FlatItem> = Vec::new();
     let mut index = 0usize;
 
     while let Some(&raw_line) = raw.get(index) {
-        let trimmed_end = raw_line.trim_end();
-        if trimmed_end.trim().is_empty() {
+        let trimmed_end = raw_line.trim_end_matches([' ', '\t']);
+        if trimmed_end.trim_matches([' ', '\t']).is_empty() {
             flat.push(FlatItem::Blank);
             index = index.saturating_add(1);
             continue;
@@ -113,8 +114,8 @@ pub(crate) fn parse_tree(source: &str) -> Vec<BlockItem> {
             let Some(&following) = raw.get(index) else {
                 break;
             };
-            let following_trimmed = following.trim_end();
-            if following_trimmed.trim().is_empty() {
+            let following_trimmed = following.trim_end_matches([' ', '\t']);
+            if following_trimmed.trim_matches([' ', '\t']).is_empty() {
                 // Blank line terminates bracket continuation in `lines.rs`.
                 break;
             }

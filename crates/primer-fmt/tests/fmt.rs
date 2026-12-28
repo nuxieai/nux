@@ -465,3 +465,194 @@ fn format_line_snippet_and_options_work() {
     );
     assert!(!res.changed);
 }
+
+#[test]
+fn preserves_standalone_cr_inside_comments_and_strings() {
+    // Standalone `\r` is NOT a line break in `primer-compile/src/lines.rs` (`str::lines`).
+    let src = "event client opened()\n\ncomponent App\n  state x = 1\n  on opened\n    go_next\n  action go_next\n    // disabled\r    x = 2\n    x = 1\n";
+    let formatted = assert_idempotent_and_compile_equivalent(src);
+    assert!(
+        formatted.contains("    // disabled\r    x = 2\n"),
+        "standalone CR inside comment must not activate commented-out code:\n{formatted:?}"
+    );
+}
+
+#[test]
+fn generic_returning_fn_and_wrapped_fn_signature_are_idempotent() {
+    let src = "\
+shape Choice
+  id: string
+
+fn first_choice(xs: Choice[]): option<Choice> = none
+
+fn pick_default_choice(primary_choices: Choice[], fallback_choices: Choice[], preferred_id: string): option<Choice> = none
+
+event client opened()
+
+component App
+  state picked: option<Choice> = first_choice([])
+  on opened
+    noop
+  action noop
+    picked = pick_default_choice([], [], \"a\")
+";
+    let formatted = assert_idempotent_and_compile_equivalent(src);
+    assert!(
+        formatted.contains("fn first_choice(xs: Choice[]): option<Choice> = none\n"),
+        "expected spaces around `=` on generic-returning fn:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("): option<Choice> = none\n"),
+        "expected spaces around `=` after wrapped fn signature:\n{formatted}"
+    );
+}
+
+#[test]
+fn preserves_tight_calls_to_contextual_keyword_identifiers() {
+    let src = "\
+fn given(x: number): number = x + 1
+
+event client opened()
+
+component App
+  state  count  =  0
+  on opened
+    bump
+  action bump
+    count = given(count)
+";
+    let formatted = assert_idempotent_and_compile_equivalent(src);
+    assert!(
+        formatted.contains("    count = given(count)\n"),
+        "tight call `given(count)` must not gain a space:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("  state count = 0\n"),
+        "unrelated spacing in the same file must still be formatted:\n{formatted}"
+    );
+}
+
+#[test]
+fn keeps_needs_capability_placeholders_tight_while_formatting_imports() {
+    let helper = "export shape Item\n  id: string\n";
+    let src = "\
+use Beta, Alpha from \"models\"
+
+source watch(topic: string): string needs server, realtime.<tool>.<topic>
+
+event client opened()
+
+component App
+  state x = \"\"
+  on opened
+    noop
+  action noop
+    x = \"ok\"
+";
+    let formatted = format_source(src);
+    assert_eq!(formatted, format_source(&formatted));
+    assert!(
+        formatted.starts_with("use Alpha, Beta from \"models\"\n"),
+        "imports must still sort when needs placeholders exist:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("source watch(topic: string): string needs server, realtime.<tool>.<topic>\n"),
+        "capability placeholders must stay tight without spaces around `<` / `>`:\n{formatted}"
+    );
+    // Verify the formatted file parses cleanly with zero refusals.
+    assert!(
+        primer_compile::read(&formatted).refusals.is_empty(),
+        "formatted needs clause produced parse refusals:\n{formatted}"
+    );
+    let _ = helper;
+}
+
+#[test]
+fn normalizes_match_in_fn_export_derive_and_state() {
+    let src = "\
+type Tier = enum<\"free\", \"pro\", \"team\">
+
+fn default_tier(): Tier = \"free\"
+
+fn price(tier: Tier): number = match tier { case \"free\" => 0, case \"pro\" => 9, case \"team\" => 29 }
+
+fn unwrap_or_zero(v: option<number>): number =
+  match v
+    case some(n) => n
+    case none => 0
+
+event client opened()
+
+component App
+  state initial_price: number = match default_tier() { case \"free\" => 0, case \"pro\" => 9, case \"team\" => 29 }
+  on opened
+    noop
+  action noop
+    initial_price = price(\"pro\") + unwrap_or_zero(some(1))
+";
+    let formatted = assert_idempotent_and_compile_equivalent(src);
+    assert!(
+        formatted.contains("fn price(tier: Tier): number =\n  match tier\n    case \"free\" => 0\n"),
+        "expected >2-arm fn match to expand:\n{formatted}"
+    );
+    assert!(
+        formatted.contains(
+            "fn unwrap_or_zero(v: option<number>): number = match v { case some(n) => n, case none => 0 }\n"
+        ),
+        "expected short 2-arm option fn match to collapse:\n{formatted}"
+    );
+    assert!(
+        formatted.contains(
+            "  state initial_price: number =\n    match default_tier()\n      case \"free\" => 0\n"
+        ),
+        "expected >2-arm state match to expand:\n{formatted}"
+    );
+}
+
+#[test]
+fn wraps_sibling_overlong_lists_and_single_item_long_lists() {
+    let src = "\
+event client opened()
+
+component App
+  state idx = 0
+  state banner = [\"This is an intentionally long single-element list item that exceeds one hundred columns when inline\"]
+  derive chosen = [\"first-sibling-entry-alpha\", \"first-sibling-entry-beta\", \"first-sibling-entry-gamma\"].at(idx) ?? [\"second-sibling-entry-alpha\", \"second-sibling-entry-beta\", \"second-sibling-entry-gamma\"].at(idx) ?? \"\"
+  on opened
+    noop
+  action noop
+    idx = 0
+";
+    let formatted = assert_idempotent_and_compile_equivalent(src);
+    assert!(
+        formatted.contains("  state banner = [\n    \"This is an intentionally long"),
+        "expected single-item long list to wrap:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("].at(idx) ?? [\n    \"second-sibling-entry-alpha\","),
+        "expected second sibling overlong list to wrap as well:\n{formatted}"
+    );
+    for line in formatted.lines() {
+        assert!(
+            line.chars().count() <= 105,
+            "expected wrapped lines near 100-col limit, got {} chars: {line}",
+            line.chars().count()
+        );
+    }
+}
+
+#[test]
+fn avoids_destructive_rewrites_on_refused_source() {
+    // Inline comment after code (refused with `comment.after_code`) must stay verbatim
+    // rather than mangling `//` into `/ /`.
+    let refused_comment = "component App\n  state x = 1 // set when closed  \r\n";
+    let formatted = format_source(refused_comment);
+    assert_eq!(formatted, "component App\n  state x = 1 // set when closed\n");
+    assert_eq!(formatted, format_source(&formatted));
+
+    // Foreign braces fixture must also remain idempotent without destructive edits.
+    let refused_braces = "component App {\n  state x = 1\n}\n";
+    let formatted_braces = format_source(refused_braces);
+    assert_eq!(formatted_braces, format_source(&formatted_braces));
+    assert_eq!(formatted_braces, refused_braces);
+}

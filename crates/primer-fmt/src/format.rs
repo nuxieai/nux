@@ -478,7 +478,7 @@ fn line_equals_mode(tokens: &[RawToken], ctx: BlockContext) -> EqualsMode {
         && h.kind == TokKind::Name
         && matches!(
             h.text.as_str(),
-            "state" | "derive" | "let" | "type" | "resource" | "send"
+            "state" | "derive" | "let" | "type" | "resource" | "send" | "fn"
         )
     {
         return EqualsMode::FirstTopLevelSpaced;
@@ -506,6 +506,7 @@ fn render_tokens(tokens: &[RawToken], eq_mode: EqualsMode, ctx: BlockContext) ->
     let mut ternary_depth = 0usize;
     let mut seen_top_eq = false;
     let mut last_was_spaced_eq = false;
+    let mut in_needs_clause = false;
 
     for (i, tok) in tokens.iter().enumerate() {
         let prev = i.checked_sub(1).and_then(|idx| tokens.get(idx));
@@ -536,16 +537,28 @@ fn render_tokens(tokens: &[RawToken], eq_mode: EqualsMode, ctx: BlockContext) ->
 
         let at_top = paren_depth == 0 && bracket_depth == 0 && brace_depth == 0;
 
-        // Classify whether this token opens a generic `<` or closes a generic `>`.
+        // Track trailing `needs ...` capability clause (where `<placeholder>`
+        // segments such as `realtime.<tool>.<topic>` must remain tight without
+        // spaces around `<`, `>`, or `.`). Exclude `needs=...` attributes.
+        if at_top
+            && tok.kind == TokKind::Name
+            && tok.text == "needs"
+            && !next.is_some_and(|n| n.kind == TokKind::Mark && n.text == "=")
+        {
+            in_needs_clause = true;
+        }
+
+        // Classify whether this token opens a generic/placeholder `<` or closes `>`.
         let is_generic_open = tok.kind == TokKind::Mark
             && tok.text == "<"
-            && prev.is_some_and(|p| {
-                p.kind == TokKind::Name
-                    && matches!(
-                        p.text.as_str(),
-                        "option" | "list" | "enum" | "map" | "set" | "result"
-                    )
-            });
+            && (in_needs_clause
+                || prev.is_some_and(|p| {
+                    p.kind == TokKind::Name
+                        && matches!(
+                            p.text.as_str(),
+                            "option" | "list" | "enum" | "map" | "set" | "result"
+                        )
+                }));
         let is_generic_close = tok.kind == TokKind::Mark && tok.text == ">" && angle_depth > 0;
 
         // Classify `=` at this position.
@@ -590,6 +603,7 @@ fn render_tokens(tokens: &[RawToken], eq_mode: EqualsMode, ctx: BlockContext) ->
                 tokens,
                 ctx,
                 at_top,
+                in_needs_clause,
                 is_generic_open,
                 is_generic_close,
                 is_spaced_eq,
@@ -639,6 +653,7 @@ fn should_space_between(
     tokens: &[RawToken],
     ctx: BlockContext,
     at_top: bool,
+    in_needs_clause: bool,
     is_generic_open: bool,
     is_generic_close: bool,
     is_spaced_eq: bool,
@@ -680,7 +695,15 @@ fn should_space_between(
     if curr.kind == TokKind::Mark {
         match curr.text.as_str() {
             ")" | "]" | "," | "." | "?." => return false,
-            "<" if is_generic_open => return false,
+            "<" if is_generic_open => {
+                // Inside a `needs` clause, `<placeholder>` after `,` or `needs`
+                // keeps a leading space (`needs <cap>`), while after `.` (`realtime.<tool>`)
+                // it was already kept tight by `prev == "."` above.
+                if in_needs_clause {
+                    return prev.kind != TokKind::Mark || prev.text == ",";
+                }
+                return false;
+            }
             ">" if is_generic_close => return false,
             "=" => return is_spaced_eq,
             ":" => {
@@ -696,17 +719,15 @@ fn should_space_between(
                     return false;
                 }
                 if prev.kind == TokKind::Name {
-                    if is_keyword_before_paren(&prev.text) {
+                    if is_strict_keyword_before_paren(&prev.text) {
                         return true;
                     }
-                    // Preserve space when author wrote `text (expr)` (view tag + expr),
-                    // since removing space would turn it into a function call `text(expr)`.
-                    if curr.had_space_before && is_view_tag_taking_expr(&prev.text) {
-                        return true;
-                    }
-                    // In Primer, `at_call()` requires `!placed.spaced`. Never drop an
-                    // author's space after a name if it wasn't a call, EXCEPT when it's
-                    // a known declaration header (handled above).
+                    // In Primer, `Cursor::at_call` distinguishes calls (`name(`)
+                    // from spaced keywords/tags (`given (x)`, `text (label)`) by
+                    // `!placed.spaced`. Preserve `curr.had_space_before` for all
+                    // contextual identifiers (including `given`, `when`, `case`,
+                    // `expect`, `for`, `else`, `text`) so valid calls like
+                    // `given(n)` stay tight while `text (label)` stays spaced.
                     return curr.had_space_before;
                 }
                 if prev.kind == TokKind::Mark && matches!(prev.text.as_str(), ")" | "]") {
@@ -715,12 +736,13 @@ fn should_space_between(
                 return true;
             }
             "[" => {
-                // Tight indexing `xs[0]` when preceded tightly by value token;
-                // otherwise spaced list literal `[1, 2]`.
+                // Tight indexing `xs[0]` and array type syntax `Choice[]` when
+                // preceded tightly by a value/type token; otherwise spaced list
+                // literal `[1, 2]`.
                 if !curr.had_space_before
                     && (prev.kind == TokKind::Name
                         || (prev.kind == TokKind::Mark && matches!(prev.text.as_str(), ")" | "]")))
-                    && !is_keyword_before_paren(&prev.text)
+                    && !is_strict_keyword_before_paren(&prev.text)
                 {
                     return false;
                 }
@@ -797,33 +819,55 @@ fn is_decl_param_open(tokens: &[RawToken], open_idx: usize) -> bool {
     }
 }
 
-fn is_keyword_before_paren(word: &str) -> bool {
+fn is_strict_keyword_before_paren(word: &str) -> bool {
     matches!(
         word,
-        "if" | "else"
-            | "when"
-            | "match"
-            | "case"
-            | "return"
-            | "and"
-            | "or"
-            | "not"
-            | "in"
-            | "expect"
-            | "given"
-            | "for"
-            | "while"
+        "if" | "match" | "return" | "and" | "or" | "not" | "in" | "while"
     )
 }
 
-fn is_view_tag_taking_expr(word: &str) -> bool {
-    matches!(
-        word,
-        "text" | "image" | "symbol" | "video" | "svg" | "canvas" | "shader" | "scene3d"
-    )
+/// Whether `tokens[..eq_idx]` is a whole-value declaration or assignment LHS
+/// that accepts a block `match` indented beneath `=` (`derive`, `export derive`,
+/// `state`, `let`, `fn`, `export fn`, or plain assignment `name =`).
+fn is_whole_value_match_lhs(tokens: &[RawToken], eq_idx: usize) -> bool {
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    if first.kind != TokKind::Name {
+        return false;
+    }
+    let head = if first.text == "export" {
+        tokens.get(1)
+    } else {
+        Some(first)
+    };
+    if let Some(h) = head
+        && h.kind == TokKind::Name
+        && matches!(h.text.as_str(), "derive" | "state" | "let" | "fn")
+    {
+        return true;
+    }
+    // Plain assignment statement `name =`.
+    eq_idx == 1
 }
 
-/// Checks if a block `derive x =\n  match s\n    case some(v) => ...\n    case none => ...`
+/// Finds the first top-level `=` (depth 0 outside `()`, `[]`, `{}`).
+fn find_top_level_equals(tokens: &[RawToken]) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.kind == TokKind::Mark {
+            match tok.text.as_str() {
+                "(" | "[" | "{" => depth = depth.saturating_add(1),
+                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                "=" if depth == 0 => return Some(idx),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Checks if a block `<lhs> =\n  match s\n    case some(v) => ...\n    case none => ...`
 /// is a short 2-arm option match that can collapse cleanly into compact inline
 /// `{ ... }` form within `options.max_width`.
 fn try_collapse_option_match(
@@ -837,19 +881,9 @@ fn try_collapse_option_match(
     }
     let joined = code.joined_code();
     let tokens = tokenize(&joined)?;
-    // Must end with `=` and be `derive name =`, `let name [: T] =`, or `name =`.
-    if !tokens
-        .last()
-        .is_some_and(|t| t.kind == TokKind::Mark && t.text == "=")
-    {
-        return None;
-    }
-    let head = tokens.first()?;
-    if head.kind != TokKind::Name {
-        return None;
-    }
-    let valid_lhs = matches!(head.text.as_str(), "derive" | "let") || tokens.len() == 2;
-    if !valid_lhs {
+    // Must end with a top-level `=` on a supported whole-value LHS.
+    let eq_idx = find_top_level_equals(&tokens)?;
+    if eq_idx != tokens.len().saturating_sub(1) || !is_whole_value_match_lhs(&tokens, eq_idx) {
         return None;
     }
 
@@ -942,9 +976,10 @@ fn try_collapse_option_match(
     }
 }
 
-/// Expands a whole-value inline braced `match` on `derive x = match ... { ... }`,
-/// `let x = match ... { ... }`, or `x = match ... { ... }` into canonical
-/// multi-line block form when it has >2 arms or exceeds `options.max_width`.
+/// Expands a whole-value inline braced `match` on `derive`, `export derive`,
+/// `state` (without `persist`), `let`, `fn`, `export fn`, or plain assignment
+/// into canonical multi-line block form when it has >2 arms or exceeds
+/// `options.max_width`.
 fn try_expand_inline_match(
     tokens: &[RawToken],
     indent_spaces: usize,
@@ -958,15 +993,8 @@ fn try_expand_inline_match(
     if eq_mode != EqualsMode::FirstTopLevelSpaced {
         return None;
     }
-    let head = tokens.first()?;
-    if head.kind != TokKind::Name {
-        return None;
-    }
-    let eq_idx = tokens
-        .iter()
-        .position(|t| t.kind == TokKind::Mark && t.text == "=")?;
-    let valid_lhs = matches!(head.text.as_str(), "derive" | "let") || eq_idx == 1;
-    if !valid_lhs {
+    let eq_idx = find_top_level_equals(tokens)?;
+    if !is_whole_value_match_lhs(tokens, eq_idx) {
         return None;
     }
     let rhs = tokens.get(eq_idx.saturating_add(1)..)?;
@@ -1057,7 +1085,23 @@ fn try_expand_inline_match(
     let subj_str = render_tokens(subj_toks, EqualsMode::Attribute, BlockContext::CodeBlock);
 
     let mut lines = Vec::with_capacity(parsed_arms.len().saturating_add(2));
-    lines.push(format!("{}{lhs_str} =", " ".repeat(indent_spaces)));
+    let header_line = format!("{lhs_str} =");
+    if indent_spaces.saturating_add(header_line.chars().count()) > options.max_width
+        && let Some(header_toks) = tokenize(&header_line)
+        && let Some(wrapped_hdr) = try_wrap_line(
+            &header_toks,
+            indent_spaces,
+            EqualsMode::FirstTopLevelSpaced,
+            ctx,
+            options,
+        )
+    {
+        for l in wrapped_hdr.lines() {
+            lines.push(l.to_owned());
+        }
+    } else {
+        lines.push(format!("{}{header_line}", " ".repeat(indent_spaces)));
+    }
     let match_indent = indent_spaces.saturating_add(2);
     let match_line_text = format!("match {subj_str}");
     if match_indent.saturating_add(match_line_text.chars().count()) > options.max_width
@@ -1100,8 +1144,9 @@ fn try_expand_inline_match(
 }
 
 /// Attempts deterministic multi-line wrapping of a long line by expanding its
-/// outermost wrappable `(...)` or `[...]` argument/item list (recursively
-/// wrapping nested arguments if they still exceed `options.max_width`).
+/// wrappable `(...)` or `[...]` argument/item lists left-to-right (recursively
+/// wrapping both nested items AND any remaining overlong sibling bracket groups
+/// in the trailing suffix).
 ///
 /// Strictly obeys `primer-compile/src/lines.rs`: every continuation steps by
 /// `+2` spaces (`inner <= above + 2`), zero blank lines inside continuations,
@@ -1113,7 +1158,10 @@ fn try_wrap_line(
     ctx: BlockContext,
     options: FormatOptions,
 ) -> Option<String> {
-    let (open_idx, close_idx, open_mark, close_mark) = find_wrappable_group(tokens)?;
+    let whole_single = render_tokens(tokens, eq_mode, ctx);
+    let whole_len = indent_spaces.saturating_add(whole_single.chars().count());
+    let (open_idx, close_idx, open_mark, close_mark) =
+        find_wrappable_group(tokens, indent_spaces, whole_len, eq_mode, ctx, options)?;
 
     let prefix_toks = tokens.get(..=open_idx)?;
     let inner_toks = tokens.get(open_idx.saturating_add(1)..close_idx)?;
@@ -1129,17 +1177,15 @@ fn try_wrap_line(
         return None;
     }
 
-    // Do not wrap a 1-item parenthesized grouping like `if (a or b)` unless
-    // its inner item itself contains a wrappable multi-item call/list.
-    if items.len() == 1 {
-        let only = items.first().copied().unwrap_or_default();
-        if find_wrappable_group(only).is_none() {
-            return None;
-        }
-    }
+    let prefix_has_top_eq = find_top_level_equals(prefix_toks).is_some();
+    let suffix_eq_mode = if eq_mode == EqualsMode::FirstTopLevelSpaced && !prefix_has_top_eq {
+        EqualsMode::FirstTopLevelSpaced
+    } else {
+        EqualsMode::Attribute
+    };
 
     let prefix_rendered = render_tokens(prefix_toks, eq_mode, ctx);
-    let suffix_rendered = render_tokens(suffix_toks, EqualsMode::Attribute, ctx);
+    let suffix_rendered = render_tokens(suffix_toks, suffix_eq_mode, ctx);
     let _ = (open_mark, close_mark);
 
     let item_indent = indent_spaces.saturating_add(2);
@@ -1184,20 +1230,42 @@ fn try_wrap_line(
         }
     }
 
-    push_spaces(&mut out, indent_spaces);
-    out.push_str(&suffix_rendered);
-    out.push('\n');
+    // If the trailing suffix after `)`/`]` itself exceeds `max_width` and
+    // contains another sibling bracket group (e.g. `[...].at(n) ?? [...].at(n)`),
+    // recursively wrap the remaining sibling groups cleanly on the closing line.
+    if indent_spaces.saturating_add(suffix_rendered.chars().count()) > options.max_width
+        && let Some(wrapped_suffix) =
+            try_wrap_line(suffix_toks, indent_spaces, suffix_eq_mode, ctx, options)
+    {
+        out.push_str(&wrapped_suffix);
+        if !wrapped_suffix.ends_with('\n') {
+            out.push('\n');
+        }
+    } else {
+        push_spaces(&mut out, indent_spaces);
+        out.push_str(&suffix_rendered);
+        out.push('\n');
+    }
     Some(out)
 }
 
-/// Finds the best top-level `(...)` or `[...]` group on `tokens` to wrap.
-/// Prefers the largest top-level group with >= 2 comma-separated items, or
-/// falls back to the largest top-level group containing a nested multi-item
-/// group.
-fn find_wrappable_group(tokens: &[RawToken]) -> Option<(usize, usize, &'static str, &'static str)> {
-    let mut best_multi: Option<(usize, usize, &'static str, &'static str, usize)> = None;
-    let mut best_nested: Option<(usize, usize, &'static str, &'static str, usize)> = None;
-
+/// Finds the first top-level `(...)` or `[...]` group on `tokens` whose
+/// closing column crosses `options.max_width` (falling back to the last
+/// wrappable group when only a trailing non-bracket suffix crosses the limit):
+/// - Any group with >= 2 comma-separated items,
+/// - Any single-item group whose item contains a nested wrappable group, OR
+/// - Any single-item list literal `[...]` (not tight indexing `xs[i]`) or tight
+///   call `name(...)` where putting its item on an indented continuation line
+///   strictly shrinks line width.
+fn find_wrappable_group(
+    tokens: &[RawToken],
+    indent_spaces: usize,
+    whole_len: usize,
+    eq_mode: EqualsMode,
+    ctx: BlockContext,
+    options: FormatOptions,
+) -> Option<(usize, usize, &'static str, &'static str)> {
+    let mut fallback: Option<(usize, usize, &'static str, &'static str)> = None;
     let mut i = 0usize;
     while let Some(tok) = tokens.get(i) {
         if tok.kind == TokKind::Mark && (tok.text == "(" || tok.text == "[") {
@@ -1208,23 +1276,55 @@ fn find_wrappable_group(tokens: &[RawToken]) -> Option<(usize, usize, &'static s
                     .into_iter()
                     .filter(|s| !s.is_empty())
                     .collect();
-                let span_len = close_idx.saturating_sub(i);
-                if parts.len() >= 2 {
-                    let take = best_multi
-                        .as_ref()
-                        .is_none_or(|(_, _, _, _, prev_len)| span_len > *prev_len);
-                    if take {
-                        best_multi = Some((i, close_idx, open_m, close_m, span_len));
+                let eligible = if parts.len() >= 2 {
+                    true
+                } else if parts.len() == 1 {
+                    let only = parts.first().copied().unwrap_or_default();
+                    let item_indent = indent_spaces.saturating_add(2);
+                    let only_rendered = render_tokens(only, EqualsMode::Attribute, ctx);
+                    let only_len = item_indent.saturating_add(only_rendered.chars().count());
+                    if find_wrappable_group(
+                        only,
+                        item_indent,
+                        only_len,
+                        EqualsMode::Attribute,
+                        ctx,
+                        options,
+                    )
+                    .is_some()
+                    {
+                        true
+                    } else {
+                        let prev = i.checked_sub(1).and_then(|idx| tokens.get(idx));
+                        let is_tight_index = open_m == "["
+                            && !tok.had_space_before
+                            && prev.is_some_and(|p| {
+                                (p.kind == TokKind::Name
+                                    && !is_strict_keyword_before_paren(&p.text))
+                                    || (p.kind == TokKind::Mark
+                                        && matches!(p.text.as_str(), ")" | "]"))
+                            });
+                        let is_list_literal = open_m == "[" && !is_tight_index;
+                        let is_call = open_m == "("
+                            && !tok.had_space_before
+                            && prev.is_some_and(|p| {
+                                p.kind == TokKind::Name
+                                    && !is_strict_keyword_before_paren(&p.text)
+                            });
+                        (is_list_literal || is_call) && only_len < whole_len
                     }
-                } else if parts.len() == 1
-                    && find_wrappable_group(parts.first().copied().unwrap_or_default()).is_some()
-                {
-                    let take = best_nested
-                        .as_ref()
-                        .is_none_or(|(_, _, _, _, prev_len)| span_len > *prev_len);
-                    if take {
-                        best_nested = Some((i, close_idx, open_m, close_m, span_len));
+                } else {
+                    false
+                };
+
+                if eligible {
+                    let up_to_close = tokens.get(..=close_idx).unwrap_or_default();
+                    let close_col = indent_spaces
+                        .saturating_add(render_tokens(up_to_close, eq_mode, ctx).chars().count());
+                    if close_col > options.max_width {
+                        return Some((i, close_idx, open_m, close_m));
                     }
+                    fallback = Some((i, close_idx, open_m, close_m));
                 }
                 i = close_idx.saturating_add(1);
                 continue;
@@ -1233,9 +1333,7 @@ fn find_wrappable_group(tokens: &[RawToken]) -> Option<(usize, usize, &'static s
         i = i.saturating_add(1);
     }
 
-    best_multi
-        .or(best_nested)
-        .map(|(o, c, om, cm, _)| (o, c, om, cm))
+    fallback
 }
 
 fn find_matching_close(
