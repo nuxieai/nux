@@ -3859,8 +3859,10 @@ impl<'a> Checker<'a> {
 
     /// Evaluates a checked compile-time fixed default expression (`prop` or
     /// `shape` field default) with an empty `Env::default()` and collects
-    /// folder pictures along `proj` from the evaluated value, falling back to
-    /// structural collection if evaluation cannot produce a concrete value.
+    /// folder pictures along `proj` from the evaluated value, peeling outer
+    /// shape/list constructors so an unsupported sibling field cannot block
+    /// evaluation of a projected picture field before falling back to
+    /// structural collection.
     fn collect_checked_default_folder_pictures(
         &self,
         component: usize,
@@ -3870,14 +3872,53 @@ impl<'a> Checker<'a> {
         out: &mut BTreeSet<usize>,
     ) {
         let env = Env::default();
-        if let Ok(val) = self.eval_expr(&env, checked_default, file) {
-            self.collect_media_value_projected_folder_pictures(&val, &proj, 0, out);
-        } else {
+        let mut work: Vec<(&Expr, Vec<(usize, usize)>)> = vec![(checked_default, proj)];
+        while let Some((mut cur, mut cur_proj)) = work.pop() {
+            if !self.meter.charge(1) {
+                return;
+            }
+            while let ExprKind::As(inner) | ExprKind::Unwrap(inner) = &cur.kind {
+                if !self.meter.charge(1) {
+                    return;
+                }
+                cur = inner;
+            }
+            if let Some(&(proj_shape, field_idx)) = cur_proj.last()
+                && let ExprKind::Call(Call::Shape { shape, fields }) = &cur.kind
+                && shape.0 == proj_shape
+            {
+                if let Some(field) = fields.get(field_idx) {
+                    cur_proj.pop();
+                    work.push((field, cur_proj));
+                }
+                continue;
+            }
+            if let Ok(val) = self.eval_expr(&env, cur, file) {
+                self.collect_media_value_projected_folder_pictures(&val, &cur_proj, 0, out);
+                continue;
+            }
+            if cur_proj.is_empty() {
+                match &cur.kind {
+                    ExprKind::Call(Call::Shape { fields, .. }) => {
+                        for field in self.meter.each(fields) {
+                            work.push((field, Vec::new()));
+                        }
+                        continue;
+                    }
+                    ExprKind::List(items) => {
+                        for item in self.meter.each(items) {
+                            work.push((item, Vec::new()));
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             self.collect_checked_expr_folder_pictures_projected(
                 component,
                 ExprOrigin::View,
-                checked_default,
-                proj,
+                cur,
+                cur_proj,
                 out,
             );
         }
