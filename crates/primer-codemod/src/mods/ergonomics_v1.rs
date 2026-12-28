@@ -3,13 +3,15 @@
 //! Automatically unwraps `mutation m: T ... then act` handlers whose exclusive
 //! 0-parameter action `act` starts with `match m` having an empty `case none`
 //! arm into `action act(r: T)`, subject to:
-//! 1. **Exclusive resolved handler ownership** (no other caller from `on`,
+//! 1. **Parse completeness** (no parse refusals or broken component lines),
+//! 2. **Exclusive resolved handler ownership** (no other caller from `on`,
 //!    `task`, controls, views, animators, other actions, or other mutations), and
-//! 2. **Full lifted-binder scope safety** across ALL binders lifted out of the
+//! 3. **Full lifted-binder scope safety** across ALL binders lifted out of the
 //!    `case some(r)` arm (both `r` and every top-level `let <x>` inside the
 //!    `some` arm) against preceding and trailing statements.
 //!
-//! Shared handlers, scope-conflicting handlers, and non-empty `case none`
+//! Shared handlers, mismatched-mutation handlers, scope-conflicting handlers,
+//! incomplete drafts, unpreservable comments, and non-empty `case none`
 //! handlers (whose promotion changes runtime behavior on transport failures)
 //! are left untouched and reported via [`ManualReview`].
 
@@ -17,8 +19,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use primer_compile::byte_range;
 use primer_compile::syntax::{
-    Action, Component, Declaration, Expr, ExprKind, Member, Mutation, Node, Pattern, Pos, Span,
-    Step, StepCase, TemplatePart,
+    Action, Comment, Component, Declaration, Expr, ExprKind, File, Member, Mutation, Node, Pattern,
+    Pos, Span, Step, StepCase, TemplatePart,
 };
 
 use crate::ast_edit::{
@@ -60,19 +62,91 @@ pub(super) fn run_mutation_unwrap(
     let mut edits = Vec::new();
     let mut reviews = Vec::new();
 
+    let file_reserved = collect_file_declared_names(&ctx.parsed.file);
+
     for decl in &ctx.parsed.file.declarations {
         if let Declaration::Component(comp) = decl {
-            transform_component(ctx, comp, promote_dead_none, &mut edits, &mut reviews);
+            transform_component(
+                ctx,
+                comp,
+                &file_reserved,
+                promote_dead_none,
+                &mut edits,
+                &mut reviews,
+            );
         }
     }
 
     FileTransform { edits, reviews }
 }
 
+fn collect_file_declared_names(file: &File) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for u in &file.uses {
+        for entry in &u.names {
+            names.insert(entry.name.text.clone());
+            if let Some(alias) = &entry.alias {
+                names.insert(alias.text.clone());
+            }
+        }
+    }
+    for decl in &file.declarations {
+        match decl {
+            Declaration::Component(c) => {
+                names.insert(c.name.text.clone());
+            }
+            Declaration::Shape(s) => {
+                names.insert(s.name.text.clone());
+            }
+            Declaration::TypeAlias(t) => {
+                names.insert(t.name.text.clone());
+            }
+            Declaration::Resource(r) => {
+                names.insert(r.name.text.clone());
+            }
+            Declaration::Send(s) => {
+                names.insert(s.name.text.clone());
+            }
+            Declaration::Function(f) => {
+                names.insert(f.name.text.clone());
+            }
+            Declaration::Operation(o) => {
+                names.insert(o.name.text.clone());
+            }
+            Declaration::Derive(d) => {
+                names.insert(d.name.text.clone());
+            }
+            Declaration::Style(s) => {
+                names.insert(s.name.text.clone());
+            }
+            Declaration::Font(f) => {
+                names.insert(f.name.text.clone());
+            }
+            Declaration::Event(e) => {
+                names.insert(e.name.text.clone());
+            }
+            Declaration::Keyframes(k) => {
+                names.insert(k.name.text.clone());
+            }
+            Declaration::Haptic(h) => {
+                names.insert(h.name.text.clone());
+            }
+            Declaration::Tag(t) => {
+                names.insert(t.name.text.clone());
+            }
+            Declaration::Theme(_) => {}
+        }
+    }
+    for table in &file.tables {
+        names.insert(table.name.text.clone());
+    }
+    names
+}
+
 struct ComponentRefs {
     then_owners: BTreeMap<String, usize>,
     other_refs: BTreeSet<String>,
-    member_names: BTreeSet<String>,
+    all_used_names: BTreeSet<String>,
 }
 
 fn collect_expr_refs(expr: &Expr, out: &mut BTreeSet<String>) {
@@ -105,7 +179,8 @@ fn collect_expr_refs(expr: &Expr, out: &mut BTreeSet<String>) {
             collect_expr_refs(of, out);
             collect_expr_refs(index, out);
         }
-        ExprKind::Lambda { value, .. } => {
+        ExprKind::Lambda { receives, value } => {
+            out.insert(receives.text.clone());
             collect_expr_refs(value, out);
         }
         ExprKind::Binary { left, right, .. } => {
@@ -182,35 +257,65 @@ fn collect_view_refs(nodes: &[Node], out: &mut BTreeSet<String>) {
     }
 }
 
-fn collect_action_call_refs(steps: &[Step], out: &mut BTreeSet<String>) {
+fn collect_action_call_refs(
+    steps: &[Step],
+    other_refs: &mut BTreeSet<String>,
+    all_names: &mut BTreeSet<String>,
+) {
     for step in steps {
         match step {
-            Step::Call { call, .. } => match &call.kind {
-                ExprKind::Name(name) => {
-                    out.insert(name.clone());
+            Step::Call { call, .. } => {
+                match &call.kind {
+                    ExprKind::Name(name) => {
+                        other_refs.insert(name.clone());
+                    }
+                    ExprKind::Call { name, .. } => {
+                        other_refs.insert(name.text.clone());
+                    }
+                    _ => collect_expr_refs(call, other_refs),
                 }
-                ExprKind::Call { name, .. } => {
-                    out.insert(name.text.clone());
+                collect_expr_refs(call, all_names);
+            }
+            Step::Assign { name, value, .. } => {
+                all_names.insert(name.text.clone());
+                collect_expr_refs(value, all_names);
+            }
+            Step::Send { mutation, call, .. } => {
+                all_names.insert(mutation.text.clone());
+                collect_expr_refs(call, all_names);
+            }
+            Step::Let { name, value, .. } => {
+                all_names.insert(name.text.clone());
+                collect_expr_refs(value, all_names);
+            }
+            Step::Refresh { read, .. } => {
+                all_names.insert(read.text.clone());
+            }
+            Step::Fire { trigger, .. } => {
+                all_names.insert(trigger.text.clone());
+            }
+            Step::Haptic { preset, intensity, .. } => {
+                collect_expr_refs(preset, all_names);
+                if let Some(i) = intensity {
+                    collect_expr_refs(i, all_names);
                 }
-                _ => collect_expr_refs(call, out),
-            },
-            Step::If { then, otherwise, .. } => {
-                collect_action_call_refs(then, out);
+            }
+            Step::If { condition, then, otherwise, .. } => {
+                collect_expr_refs(condition, all_names);
+                collect_action_call_refs(then, other_refs, all_names);
                 if let Some(els) = otherwise {
-                    collect_action_call_refs(&els.steps, out);
+                    collect_action_call_refs(&els.steps, other_refs, all_names);
                 }
             }
-            Step::Match { cases, .. } => {
+            Step::Match { value, cases, .. } => {
+                collect_expr_refs(value, all_names);
                 for case in cases {
-                    collect_action_call_refs(&case.steps, out);
+                    if let Pattern::Some(b) = &case.pattern {
+                        all_names.insert(b.text.clone());
+                    }
+                    collect_action_call_refs(&case.steps, other_refs, all_names);
                 }
             }
-            Step::Assign { .. }
-            | Step::Send { .. }
-            | Step::Let { .. }
-            | Step::Refresh { .. }
-            | Step::Fire { .. }
-            | Step::Haptic { .. } => {}
         }
     }
 }
@@ -218,66 +323,90 @@ fn collect_action_call_refs(steps: &[Step], out: &mut BTreeSet<String>) {
 fn collect_component_refs(comp: &Component) -> ComponentRefs {
     let mut then_owners: BTreeMap<String, usize> = BTreeMap::new();
     let mut other_refs = BTreeSet::new();
-    let mut member_names = BTreeSet::new();
+    let mut all_used_names = BTreeSet::new();
 
     for member in &comp.members {
         match member {
             Member::Props { fields, .. } => {
                 for f in fields {
-                    member_names.insert(f.name.text.clone());
+                    all_used_names.insert(f.name.text.clone());
+                    if let Some(default) = &f.default {
+                        collect_expr_refs(default, &mut all_used_names);
+                    }
                 }
             }
             Member::State(s) => {
-                member_names.insert(s.name.text.clone());
+                all_used_names.insert(s.name.text.clone());
+                collect_expr_refs(&s.value, &mut all_used_names);
             }
             Member::Derive(d) => {
-                member_names.insert(d.name.text.clone());
+                all_used_names.insert(d.name.text.clone());
+                collect_expr_refs(&d.value, &mut all_used_names);
             }
             Member::Asked(a) => {
-                member_names.insert(a.name.text.clone());
+                all_used_names.insert(a.name.text.clone());
+                collect_expr_refs(&a.call, &mut all_used_names);
+                if let Some(when) = &a.when {
+                    collect_expr_refs(when, &mut all_used_names);
+                }
             }
             Member::Mutation(m) => {
-                member_names.insert(m.name.text.clone());
+                all_used_names.insert(m.name.text.clone());
                 if let Some(then) = &m.then {
                     let count = then_owners.entry(then.action.text.clone()).or_insert(0);
                     *count = count.saturating_add(1);
+                    all_used_names.insert(then.action.text.clone());
                 }
                 if let Some(else_action) = &m.else_action {
                     other_refs.insert(else_action.action.text.clone());
+                    all_used_names.insert(else_action.action.text.clone());
                 }
             }
             Member::Action(act) => {
-                member_names.insert(act.name.text.clone());
-                collect_action_call_refs(&act.steps, &mut other_refs);
+                all_used_names.insert(act.name.text.clone());
+                collect_action_call_refs(&act.steps, &mut other_refs, &mut all_used_names);
             }
             Member::Hearing(h) => {
                 if let Some(otherwise) = &h.otherwise {
                     other_refs.insert(otherwise.text.clone());
+                    all_used_names.insert(otherwise.text.clone());
                 }
                 if let Some(action) = &h.action {
                     collect_expr_refs(action, &mut other_refs);
+                    collect_expr_refs(action, &mut all_used_names);
                 }
             }
             Member::Task(t) => {
-                member_names.insert(t.name.text.clone());
+                all_used_names.insert(t.name.text.clone());
+                if let Some(when) = &t.when {
+                    collect_expr_refs(when, &mut all_used_names);
+                }
+                if let Some(key) = &t.key {
+                    collect_expr_refs(key, &mut all_used_names);
+                }
                 if let Some(sched) = &t.schedule {
                     collect_expr_refs(&sched.action, &mut other_refs);
+                    collect_expr_refs(&sched.action, &mut all_used_names);
                     if let Some(otherwise) = &sched.otherwise {
                         other_refs.insert(otherwise.text.clone());
+                        all_used_names.insert(otherwise.text.clone());
                     }
                 }
             }
             Member::View { nodes, .. } => {
                 collect_view_refs(nodes, &mut other_refs);
+                collect_view_refs(nodes, &mut all_used_names);
             }
             Member::Animator(anim) => {
                 for layer in &anim.layers {
                     for attr in &layer.attributes {
                         collect_expr_refs(&attr.value, &mut other_refs);
+                        collect_expr_refs(&attr.value, &mut all_used_names);
                     }
                     for line in &layer.lines {
                         for attr in &line.attributes {
                             collect_expr_refs(&attr.value, &mut other_refs);
+                            collect_expr_refs(&attr.value, &mut all_used_names);
                         }
                     }
                 }
@@ -291,7 +420,7 @@ fn collect_component_refs(comp: &Component) -> ComponentRefs {
         }
     }
 
-    ComponentRefs { then_owners, other_refs, member_names }
+    ComponentRefs { then_owners, other_refs, all_used_names }
 }
 
 /// Checks whether `expr` reads any name in `targets` that is not shadowed by
@@ -306,7 +435,6 @@ fn expr_reads_any(
             !shadowed.contains(name) && targets.contains(name.as_str())
         }
         ExprKind::Call { name, arguments } => {
-            // Bare call target or arguments (e.g. `pending(m)` or `f(x)`).
             (!shadowed.contains(&name.text) && targets.contains(name.text.as_str()))
                 || arguments
                     .iter()
@@ -375,8 +503,6 @@ fn steps_reference_any(
     for step in steps {
         match step {
             Step::Assign { name, value, .. } => {
-                // Writing a state/mutation whose name is lifted would trigger
-                // `name.hides_state` or target conflict.
                 if targets.contains(name.text.as_str())
                     || expr_reads_any(value, targets, &shadowed)
                 {
@@ -550,32 +676,18 @@ fn steps_write_or_query_target(steps: &[Step], name: &str) -> bool {
     false
 }
 
-/// Checks whether any step in `steps` clears `mutation_name` (`m = none`).
-fn steps_clear_mutation(steps: &[Step], mutation_name: &str) -> bool {
-    for step in steps {
-        match step {
-            Step::Assign { name, .. } if name.text == mutation_name => return true,
-            Step::If { then, otherwise, .. } => {
-                if steps_clear_mutation(then, mutation_name)
-                    || otherwise
-                        .as_ref()
-                        .is_some_and(|els| steps_clear_mutation(&els.steps, mutation_name))
-                {
-                    return true;
-                }
-            }
-            Step::Match { cases, .. } => {
-                if cases
-                    .iter()
-                    .any(|c| steps_clear_mutation(&c.steps, mutation_name))
-                {
-                    return true;
-                }
-            }
-            _ => {}
-        }
+fn step_span(step: &Step) -> Span {
+    match step {
+        Step::Assign { span, .. }
+        | Step::Call { span, .. }
+        | Step::Send { span, .. }
+        | Step::Let { span, .. }
+        | Step::Refresh { span, .. }
+        | Step::Fire { span, .. }
+        | Step::Haptic { span, .. }
+        | Step::If { span, .. }
+        | Step::Match { span, .. } => *span,
     }
-    false
 }
 
 /// Dedents lines in `start_line..=end_line` so their minimum non-blank
@@ -626,6 +738,175 @@ fn dedent_line_block(
     Some(out)
 }
 
+/// Formats comments attached to a `case` header, indented to `target_indent`.
+fn format_comments(comments: &[Comment], target_indent: usize, nl: &str) -> Option<String> {
+    if comments.is_empty() {
+        return None;
+    }
+    let pad = " ".repeat(target_indent);
+    let mut out = String::new();
+    for (idx, comment) in comments.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(nl);
+        }
+        out.push_str(&pad);
+        out.push_str("//");
+        out.push_str(&comment.text);
+    }
+    Some(out)
+}
+
+/// Extracts the rewritten body of a `StepCase` (supporting both multi-line
+/// indented blocks and inline `case ... => step` arms) and prepends any
+/// comments attached to the `case` header.
+///
+/// Returns `Ok(None)` ONLY when `case.steps.is_empty()` and `case.comments.is_empty()`.
+/// Returns `Err(())` if `case.steps` is non-empty but source extraction fails.
+fn extract_case_body(
+    source: &str,
+    case: &StepCase,
+    target_indent: usize,
+    nl: &str,
+) -> Result<Option<String>, ()> {
+    let header_comments = format_comments(&case.comments, target_indent, nl);
+    if case.steps.is_empty() {
+        return Ok(header_comments);
+    }
+
+    let body = if case.at.end.line < case.span.end.line {
+        let start_line = case.at.end.line.saturating_add(1);
+        let end_line = case.span.end.line;
+        dedent_line_block(source, start_line, end_line, target_indent, nl).ok_or(())?
+    } else {
+        // Inline `case some(res) => step` or `case none => step` arm.
+        let first = case.steps.first().ok_or(())?;
+        let last = case.steps.last().ok_or(())?;
+        let steps_span = Span::new(step_span(first).start, step_span(last).end);
+        let (start_b, end_b) = byte_range(source, steps_span).ok_or(())?;
+        let raw = source.get(start_b..end_b).ok_or(())?.trim();
+        if raw.is_empty() {
+            return Err(());
+        }
+        let pad = " ".repeat(target_indent);
+        format!("{pad}{raw}")
+    };
+
+    match header_comments {
+        Some(c) => Ok(Some(format!("{c}{nl}{body}"))),
+        None => Ok(Some(body)),
+    }
+}
+
+/// Returns true when `line` contains a `//` comment outside string literals.
+fn line_has_comment(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i = i.saturating_add(2);
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i = i.saturating_add(1);
+            continue;
+        }
+        match b {
+            b'"' | b'`' => {
+                in_quote = Some(b);
+                i = i.saturating_add(1);
+            }
+            b'/' if bytes.get(i.saturating_add(1)) == Some(&b'/') => return true,
+            _ => i = i.saturating_add(1),
+        }
+    }
+    false
+}
+
+/// Checks whether a `match` block contains any comment lines or trailing
+/// header comments inside `match_span` that would NOT be preserved by copying
+/// `some_case` (and `none_case` when `include_none` is true).
+fn has_unpreserved_match_comments(
+    source: &str,
+    match_span: Span,
+    some_case: &StepCase,
+    none_case: &StepCase,
+    include_none: bool,
+) -> bool {
+    let mut preserved_lines: BTreeSet<u32> = BTreeSet::new();
+    for c in &some_case.comments {
+        preserved_lines.insert(c.span.start.line);
+    }
+    if some_case.at.end.line < some_case.span.end.line {
+        let mut l = some_case.at.end.line.saturating_add(1);
+        while l <= some_case.span.end.line {
+            preserved_lines.insert(l);
+            if l == some_case.span.end.line {
+                break;
+            }
+            l = l.saturating_add(1);
+        }
+    }
+    if include_none {
+        for c in &none_case.comments {
+            preserved_lines.insert(c.span.start.line);
+        }
+        if none_case.at.end.line < none_case.span.end.line {
+            let mut l = none_case.at.end.line.saturating_add(1);
+            while l <= none_case.span.end.line {
+                preserved_lines.insert(l);
+                if l == none_case.span.end.line {
+                    break;
+                }
+                l = l.saturating_add(1);
+            }
+        }
+    }
+
+    let mut line = match_span.start.line;
+    while line <= match_span.end.line {
+        if let Some(text) = line_text(source, line)
+            && !preserved_lines.contains(&line)
+            && line_has_comment(text)
+        {
+            return true;
+        }
+        if line == match_span.end.line {
+            break;
+        }
+        line = line.saturating_add(1);
+    }
+    false
+}
+
+/// Returns the header replacement span for `action name` or `action name()`,
+/// consuming any explicit empty parameter list `()` immediately following
+/// `name` so `action done()` rewrites cleanly to `action done(r: T)`.
+fn action_header_replace_span(source: &str, name_span: Span) -> Span {
+    let Some(line) = line_text(source, name_span.end.line) else {
+        return name_span;
+    };
+    let start_col = usize::try_from(name_span.end.column.saturating_sub(1)).unwrap_or(usize::MAX);
+    let chars: Vec<char> = line.chars().collect();
+    let mut idx = start_col;
+    if chars.get(idx) != Some(&'(') {
+        return name_span;
+    }
+    idx = idx.saturating_add(1);
+    while chars.get(idx).is_some_and(|c| c.is_whitespace()) {
+        idx = idx.saturating_add(1);
+    }
+    if chars.get(idx) == Some(&')') {
+        let end_col = u32::try_from(idx.saturating_add(2)).unwrap_or(name_span.end.column);
+        return Span::new(name_span.start, Pos::new(name_span.end.line, end_col));
+    }
+    name_span
+}
+
 fn leading_spaces(source: &str, line: u32) -> usize {
     line_text(source, line)
         .map(|text| text.len().saturating_sub(text.trim_start_matches(' ').len()))
@@ -663,13 +944,14 @@ fn find_some_and_none_cases(cases: &[StepCase]) -> Option<(&StepCase, &str, &Ste
 fn transform_component(
     ctx: &FileContext<'_>,
     comp: &Component,
+    file_reserved: &BTreeSet<String>,
     promote_dead_none: bool,
     edits: &mut Vec<FileEdit>,
     reviews: &mut Vec<ManualReview>,
 ) {
-    let refs = collect_component_refs(comp);
     let mut actions_by_name: BTreeMap<&str, &Action> = BTreeMap::new();
     let mut mutations: Vec<&Mutation> = Vec::new();
+    let mut mutation_names: BTreeSet<&str> = BTreeSet::new();
     for member in &comp.members {
         match member {
             Member::Action(act) => {
@@ -677,12 +959,45 @@ fn transform_component(
             }
             Member::Mutation(m) => {
                 mutations.push(m);
+                mutation_names.insert(m.name.text.as_str());
             }
             _ => {}
         }
     }
 
-    let mut reserved_names: BTreeSet<String> = refs.member_names.clone();
+    if mutations.is_empty() {
+        return;
+    }
+
+    // 0. Parse-completeness guard: never rewrite mutations when the parser
+    //    recovered from refusals or omitted broken lines in this file/component.
+    let has_parse_errors = !ctx.parsed.refusals.is_empty()
+        || !ctx.parsed.file.broken.is_empty()
+        || !comp.broken.is_empty();
+    if has_parse_errors {
+        let has_then = mutations.iter().any(|m| m.then.is_some());
+        if has_then {
+            reviews.push(ManualReview {
+                file: ctx.path.to_owned(),
+                at: comp.name.span,
+                code: if promote_dead_none {
+                    "promote_dead_none_v1.parse_errors"
+                } else {
+                    "ergonomics_v1.parse_errors"
+                },
+                message: format!(
+                    "Skipped mutation migration in `{}` because the file has parse errors; fix syntax errors first so incomplete statements are never dropped",
+                    comp.name.text
+                ),
+                suggestion: Some("Run `nux check` to resolve parse errors before re-running this codemod.".to_owned()),
+            });
+        }
+        return;
+    }
+
+    let refs = collect_component_refs(comp);
+    let mut reserved_names: BTreeSet<String> = file_reserved.clone();
+    reserved_names.extend(refs.all_used_names.iter().cloned());
     let nl = line_ending(ctx.source);
 
     for mutation in mutations {
@@ -697,22 +1012,45 @@ fn transform_component(
         if !act.receives.is_empty() || !act.untyped.is_empty() {
             continue;
         }
-        // Locate top-level `match <mutation>` step without a preceding clear of `mutation`.
+        // Locate top-level `match <mutation>` step, or detect a match against
+        // a different declared mutation.
         let mut match_candidate: Option<(usize, Span, &StepCase, &str, &StepCase)> = None;
+        let mut mismatched_other: Option<(Span, &str)> = None;
         for (idx, step) in act.steps.iter().enumerate() {
             if let Step::Match { span, value, cases, broken, .. } = step
                 && !*broken
-                && matches!(&value.kind, ExprKind::Name(n) if n == &mutation.name.text)
-                && let Some((some_case, binder, none_case)) = find_some_and_none_cases(cases)
+                && let ExprKind::Name(n) = &value.kind
             {
-                let before = act.steps.get(..idx).unwrap_or(&[]);
-                if !steps_clear_mutation(before, &mutation.name.text) {
-                    match_candidate = Some((idx, *span, some_case, binder, none_case));
+                if n == &mutation.name.text {
+                    if let Some((some_case, binder, none_case)) = find_some_and_none_cases(cases) {
+                        match_candidate = Some((idx, *span, some_case, binder, none_case));
+                    }
+                    break;
+                } else if mutation_names.contains(n.as_str()) && mismatched_other.is_none() {
+                    mismatched_other = Some((*span, n.as_str()));
                 }
-                break;
             }
         }
         let Some((match_idx, match_span, some_case, binder, none_case)) = match_candidate else {
+            if let Some((mismatch_span, other_mut)) = mismatched_other {
+                reviews.push(ManualReview {
+                    file: ctx.path.to_owned(),
+                    at: mismatch_span,
+                    code: if promote_dead_none {
+                        "promote_dead_none_v1.mismatched_mutation_match"
+                    } else {
+                        "ergonomics_v1.mismatched_mutation_match"
+                    },
+                    message: format!(
+                        "`{act_name}` is the `then` handler of `{}` but matches mutation `{other_mut}` instead",
+                        mutation.name.text
+                    ),
+                    suggestion: Some(format!(
+                        "Verify whether `{act_name}` should match `{}` or be wired to `{other_mut}`.",
+                        mutation.name.text
+                    )),
+                });
+            }
             continue;
         };
 
@@ -765,7 +1103,33 @@ fn transform_component(
             continue;
         }
 
-        // 3. Full lifted-binder scope-safety guard.
+        // 3. Comment-preservation guard: never silently delete comments attached
+        //    to removed `case none` or unpreserved lines inside the `match`.
+        if has_unpreserved_match_comments(
+            ctx.source,
+            match_span,
+            some_case,
+            none_case,
+            promote_dead_none,
+        ) {
+            reviews.push(ManualReview {
+                file: ctx.path.to_owned(),
+                at: match_span,
+                code: if promote_dead_none {
+                    "promote_dead_none_v1.unpreserved_comments"
+                } else {
+                    "ergonomics_v1.unpreserved_comments"
+                },
+                message: format!(
+                    "`match {}` in `{act_name}` has comments on a removed `case` line that would be lost by unwrapping",
+                    mutation.name.text
+                ),
+                suggestion: Some("Move or remove comments on `case none` before re-running this codemod.".to_owned()),
+            });
+            continue;
+        }
+
+        // 4. Full lifted-binder scope-safety guard.
         let mut lifted_binders: BTreeSet<&str> = BTreeSet::new();
         lifted_binders.insert(binder);
         for step in &some_case.steps {
@@ -782,11 +1146,9 @@ fn transform_component(
         let binder_set: BTreeSet<&str> = BTreeSet::from([binder]);
 
         let mut scope_conflict = false;
-        // (a) `r` cannot shadow a written/queried state or mutation anywhere in `act`.
         if steps_write_or_query_target(&act.steps, binder) {
             scope_conflict = true;
         }
-        // (b) `some_case` cannot declare a top-level `let` named `r`.
         if some_case
             .steps
             .iter()
@@ -794,7 +1156,6 @@ fn transform_component(
         {
             scope_conflict = true;
         }
-        // (c) Preceding steps cannot read `r` or declare a top-level `let` in `lifted_binders`.
         if steps_reference_any(preceding, &binder_set, &empty_shadow)
             || preceding
                 .iter()
@@ -802,7 +1163,6 @@ fn transform_component(
         {
             scope_conflict = true;
         }
-        // (d) Trailing steps cannot redeclare or reference ANY lifted binder (`r` OR arm-local `let`s).
         if steps_reference_any(trailing, &lifted_binders, &empty_shadow) {
             scope_conflict = true;
         }
@@ -838,17 +1198,26 @@ fn transform_component(
         let act_indent = leading_spaces(ctx.source, act.span.start.line);
         let body_indent = act_indent.saturating_add(2);
 
-        // Compute dedented `some` body (if non-empty).
-        let some_body_text = if some_case.steps.is_empty() {
-            None
-        } else {
-            let start_line = some_case.at.end.line.saturating_add(1);
-            let end_line = some_case.span.end.line;
-            dedent_line_block(ctx.source, start_line, end_line, match_indent, nl)
+        // Extract `some` arm body (supporting both multi-line blocks and inline `=>` arms).
+        let Ok(some_body_text) = extract_case_body(ctx.source, some_case, match_indent, nl) else {
+            reviews.push(ManualReview {
+                file: ctx.path.to_owned(),
+                at: some_case.span,
+                code: if promote_dead_none {
+                    "promote_dead_none_v1.extract_failed"
+                } else {
+                    "ergonomics_v1.extract_failed"
+                },
+                message: format!(
+                    "Could not safely extract the `case some({binder})` body in `{act_name}`"
+                ),
+                suggestion: None,
+            });
+            continue;
         };
 
-        // Ensure `act` does not end up completely empty (Parser rejects empty `action`).
-        if some_body_text.is_none() && preceding.is_empty() && trailing.is_empty() {
+        // Ensure `act` does not end up with zero executable steps (Parser rejects empty `action`).
+        if some_case.steps.is_empty() && preceding.is_empty() && trailing.is_empty() {
             reviews.push(ManualReview {
                 file: ctx.path.to_owned(),
                 at: act.name.span,
@@ -869,8 +1238,9 @@ fn transform_component(
             continue;
         }
 
+        let header_span = action_header_replace_span(ctx.source, act.name.span);
+
         if promote_dead_none {
-            // Additional guards for promoting non-empty `case none` -> `else <act>_failed`.
             if mutation.else_action.is_some() {
                 reviews.push(ManualReview {
                     file: ctx.path.to_owned(),
@@ -891,13 +1261,12 @@ fn transform_component(
                     at: none_case.at,
                     code: "promote_dead_none_v1.name_collision",
                     message: format!(
-                        "Cannot generate `action {failed_name}` because `{failed_name}` is already declared in this component"
+                        "Cannot generate `action {failed_name}` because `{failed_name}` is already declared or referenced in this file"
                     ),
                     suggestion: None,
                 });
                 continue;
             }
-            // Ensure `none_case.steps` does not reference `let`s bound before `match m`.
             let pre_lets: BTreeSet<&str> = preceding
                 .iter()
                 .filter_map(|s| match s {
@@ -920,11 +1289,18 @@ fn transform_component(
                 });
                 continue;
             }
-            let none_start = none_case.at.end.line.saturating_add(1);
-            let none_end = none_case.span.end.line;
-            let Some(none_body_text) =
-                dedent_line_block(ctx.source, none_start, none_end, body_indent, nl)
+            let Ok(Some(none_body_text)) =
+                extract_case_body(ctx.source, none_case, body_indent, nl)
             else {
+                reviews.push(ManualReview {
+                    file: ctx.path.to_owned(),
+                    at: none_case.span,
+                    code: "promote_dead_none_v1.extract_failed",
+                    message: format!(
+                        "Could not safely extract the `case none` body in `{act_name}`"
+                    ),
+                    suggestion: None,
+                });
                 continue;
             };
             let Some(mut_edit) = append_to_line(
@@ -943,7 +1319,7 @@ fn transform_component(
             edits.push(mut_edit.with_label("promote-dead-none-v1"));
             edits.push(
                 FileEdit::new(
-                    act.name.span,
+                    header_span,
                     format!("{}({binder}: {type_text})", act.name.text),
                 )
                 .with_label("promote-dead-none-v1"),
@@ -1000,7 +1376,7 @@ fn transform_component(
             // Strictly behavior-preserving unwrap (`ergonomics-v1`).
             edits.push(
                 FileEdit::new(
-                    act.name.span,
+                    header_span,
                     format!("{}({binder}: {type_text})", act.name.text),
                 )
                 .with_label("ergonomics-v1"),

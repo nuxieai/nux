@@ -670,4 +670,219 @@ component App
         assert!(report.files[0].after.contains("action done(r: Pong)\n    ok = r.ok\n```"));
         assert!(report.files[0].after.contains("```primer refused=mutation.then_params\n"));
     }
+
+    #[test]
+    fn ergonomics_v1_preserves_inline_arms_empty_parens_and_comments_and_guards_edges() {
+        let erg = find_codemod("ergonomics-v1").expect("registered");
+        let promote = find_codemod("promote-dead-none-v1").expect("registered");
+
+        // 1. Inline `case some(res) => ...` + trailing step + explicit `action done()`
+        //    rewrites cleanly without dropping the inline arm or leaving `done(res: Pong)()`.
+        let inline_and_parens = "\
+shape Pong
+  ok: boolean
+send ping(): Pong  needs client
+component App
+  state good = false
+  state done_flag = false
+  mutation pong: Pong  then done
+  action done()
+    match pong
+      // keep header comment
+      case some(res) => good = res.ok
+      case none
+    done_flag = true
+";
+        let report = run_codemod(
+            erg,
+            &[("main.pr".to_owned(), inline_and_parens.to_owned())],
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("idempotent inline rewrite");
+        assert!(report.reviews.is_empty(), "unexpected reviews: {:?}", report.reviews);
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(
+            report.files[0].after,
+            "\
+shape Pong
+  ok: boolean
+send ping(): Pong  needs client
+component App
+  state good = false
+  state done_flag = false
+  mutation pong: Pong  then done
+  action done(res: Pong)
+    // keep header comment
+    good = res.ok
+    done_flag = true
+"
+        );
+
+        // 2. Inline `case none => ...` promoted cleanly by `promote-dead-none-v1`.
+        let inline_none = "\
+shape Pong
+  ok: boolean
+send ping(): Pong  needs client
+component App
+  state good = false
+  state err = false
+  mutation pong: Pong  then done
+  action done()
+    match pong
+      case some(res) => good = res.ok
+      case none => err = true
+";
+        let promo_inline = run_codemod(
+            promote,
+            &[("main.pr".to_owned(), inline_none.to_owned())],
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("idempotent inline promote");
+        assert!(promo_inline.reviews.is_empty(), "unexpected reviews: {:?}", promo_inline.reviews);
+        assert_eq!(promo_inline.files.len(), 1);
+        assert_eq!(
+            promo_inline.files[0].after,
+            "\
+shape Pong
+  ok: boolean
+send ping(): Pong  needs client
+component App
+  state good = false
+  state err = false
+  mutation pong: Pong  then done  else done_failed
+  action done(res: Pong)
+    good = res.ok
+
+  action done_failed
+    err = true
+"
+        );
+
+        // 3. `promote-dead-none-v1` detects top-level `send done_failed()` and imported-name collisions.
+        let top_level_collision = "\
+shape Pong
+  ok: boolean
+send ping(): Pong  needs client
+send done_failed()  needs client
+component App
+  state good = false
+  mutation pong: Pong  then done
+  action done
+    match pong
+      case some(res)
+        good = res.ok
+      case none
+        done_failed()
+";
+        let coll_report = run_codemod(
+            promote,
+            &[("main.pr".to_owned(), top_level_collision.to_owned())],
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("idempotent collision");
+        assert!(coll_report.files.is_empty());
+        assert_eq!(coll_report.reviews.len(), 1);
+        assert_eq!(coll_report.reviews[0].code, "promote_dead_none_v1.name_collision");
+
+        let import_collision = "\
+use done_failed from \"nuxie/other\"
+shape Pong
+  ok: boolean
+send ping(): Pong  needs client
+component App
+  state good = false
+  state err = false
+  mutation pong: Pong  then done
+  action done
+    match pong
+      case some(res)
+        good = res.ok
+      case none
+        err = true
+";
+        let import_coll = run_codemod(
+            promote,
+            &[("main.pr".to_owned(), import_collision.to_owned())],
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("idempotent import collision");
+        assert!(import_coll.files.is_empty());
+        assert_eq!(import_coll.reviews.len(), 1);
+        assert_eq!(import_coll.reviews[0].code, "promote_dead_none_v1.name_collision");
+
+        // 4. Incomplete/broken file with parse error beneath `case none` is skipped safely.
+        let broken_none = "\
+shape Pong
+  ok: boolean
+send ping(): Pong  needs client
+component App
+  state good = false
+  mutation pong: Pong  then done
+  action done
+    match pong
+      case some(res)
+        good = res.ok
+      case none
+        good =
+";
+        let broken_report = run_codemod(
+            erg,
+            &[("main.pr".to_owned(), broken_none.to_owned())],
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("idempotent broken guard");
+        assert!(broken_report.files.is_empty(), "broken file must not be rewritten");
+        assert_eq!(broken_report.reviews.len(), 1);
+        assert_eq!(broken_report.reviews[0].code, "ergonomics_v1.parse_errors");
+
+        // 5. Comment attached to removed `case none` emits `unpreserved_comments`.
+        let none_comment = "\
+shape Pong
+  ok: boolean
+send ping(): Pong  needs client
+component App
+  state good = false
+  mutation pong: Pong  then done
+  action done
+    match pong
+      case some(res)
+        good = res.ok
+      // TODO: handle offline errors
+      case none
+";
+        let comment_report = run_codemod(
+            erg,
+            &[("main.pr".to_owned(), none_comment.to_owned())],
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("idempotent comment guard");
+        assert!(comment_report.files.is_empty(), "unpreserved comment must not be dropped");
+        assert_eq!(comment_report.reviews.len(), 1);
+        assert_eq!(comment_report.reviews[0].code, "ergonomics_v1.unpreserved_comments");
+
+        // 6. Mismatched `then` handler matching a different mutation emits `mismatched_mutation_match`.
+        let mismatched = "\
+shape Pong
+  ok: boolean
+send ping(): Pong  needs client
+component App
+  state good = false
+  mutation first: Pong  then done
+  mutation second: Pong
+  action done
+    match second
+      case some(res)
+        good = res.ok
+      case none
+";
+        let mismatch_report = run_codemod(
+            erg,
+            &[("main.pr".to_owned(), mismatched.to_owned())],
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("idempotent mismatch guard");
+        assert!(mismatch_report.files.is_empty());
+        assert_eq!(mismatch_report.reviews.len(), 1);
+        assert_eq!(mismatch_report.reviews[0].code, "ergonomics_v1.mismatched_mutation_match");
+    }
 }

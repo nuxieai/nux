@@ -170,17 +170,16 @@ pub(super) fn find(program: &Checked, tables: &Tables, meter: &Meter) -> Vec<War
         let Some(action) = root.actions.get(then_idx) else {
             continue;
         };
-        // Walk steps in execution order; stop if the action clears `mut_idx`
-        // before matching it (since clearing makes `case none` genuinely reachable).
+        // Walk all steps in `action`: `Step::Clear` (`m = none`) only queues a
+        // request applied after the whole action body executes against the
+        // pre-action snapshot (`transaction.rs::transact_inner`), so every
+        // `match m` in an exclusive `then` still reads the landed answer.
         let mut stack: Vec<&Step> = action.steps.iter().rev().collect(); // unmetered: charged as popped
         while let Some(step) = stack.pop() {
             if !meter.charge(1) {
                 break;
             }
             match step {
-                Step::Clear { mutation: cleared, .. } if *cleared == mut_idx => {
-                    break;
-                }
                 Step::Match { subject, cases, .. } => {
                     if matches!(&subject.kind, ExprKind::Read(Read::Mutation(m)) if *m == mut_idx) {
                         for case in meter.each(cases) {
