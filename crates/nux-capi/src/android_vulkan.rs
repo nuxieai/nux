@@ -107,7 +107,9 @@ impl AndroidVulkanRendererState {
             .borrow_mut()
             .drain_surface_frame()
             .map_err(renderer_failure)?;
-        self.pending.borrow_mut().take();
+        if self.pending.borrow_mut().take().is_some() {
+            self.factory.borrow().drain_pending_destroys();
+        }
         Ok(())
     }
 }
@@ -177,6 +179,7 @@ pub unsafe extern "C" fn nux_file_new_empty_android_vulkan(
             }
         };
         let factory = state.factory.clone();
+        let destroy_drain = state.factory.borrow().destroy_drain_weak();
         let generation = renderer.domain.generation.load(Ordering::Relaxed);
         drop(state);
         match super::create_empty_file_with_factory(
@@ -186,6 +189,7 @@ pub unsafe extern "C" fn nux_file_new_empty_android_vulkan(
             RendererDomainBinding::AndroidVulkan {
                 domain: Arc::clone(&renderer.domain),
                 generation,
+                destroy_drain,
             },
         ) {
             Ok(file) => {
@@ -671,6 +675,7 @@ fn with_rendered_player<T>(
         RendererDomainBinding::AndroidVulkan {
             domain: bound_domain,
             generation: bound_generation,
+            ..
         } if bound_domain.id == renderer_ref.domain.id
             && Arc::ptr_eq(&bound_domain, &renderer_ref.domain)
             && *bound_generation == generation => {}
@@ -887,6 +892,7 @@ pub unsafe extern "C" fn nux_renderer_android_vulkan_detach_surface(
             .try_borrow_mut()
             .map_err(|_| ApiFailure::new(NuxStatus::ReentrantCall, "renderer is active"))?;
         state.discard_pending()?;
+        state.factory.borrow().drain_pending_destroys();
         state
             .factory
             .borrow()
@@ -2470,6 +2476,140 @@ end
             assert_eq!(nux_renderer_android_vulkan_free(renderer), NuxStatus::Ok);
         }
     }
+
+    #[test]
+    fn sequential_files_drain_pending_destroys_and_image_cache_on_android_vulkan_teardown() {
+        let _guard = LIVE_VULKAN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        use crate::*;
+        unsafe {
+            let mut renderer = ptr::null_mut();
+            let mut result = ptr::null_mut();
+            let status = nux_renderer_new_android_vulkan(16, 16, &mut renderer, &mut result);
+            if status != NuxStatus::Ok {
+                if !result.is_null() {
+                    nux_capi_result_free(result);
+                }
+                return;
+            }
+            nux_capi_result_free(result);
+
+            let png_bytes = include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/renderer/image_paint/batdude.png"
+            ));
+            for cycle in 0..2 {
+                let mut file = ptr::null_mut();
+                result = ptr::null_mut();
+                assert_eq!(
+                    nux_file_new_empty_android_vulkan(
+                        renderer,
+                        16.0,
+                        16.0,
+                        &mut file,
+                        &mut result,
+                    ),
+                    NuxStatus::Ok
+                );
+                nux_capi_result_free(result);
+
+                let name = NuxStringView {
+                    data: b"hero".as_ptr().cast(),
+                    len: 4,
+                };
+                assert_eq!(
+                    nux_file_register_image(
+                        file,
+                        name,
+                        png_bytes.as_ptr(),
+                        png_bytes.len(),
+                        0.0,
+                        0.0,
+                    ),
+                    NuxStatus::Ok
+                );
+                let bad_name = NuxStringView {
+                    data: b"bad".as_ptr().cast(),
+                    len: 3,
+                };
+                let invalid = b"not-a-valid-image";
+                assert_eq!(
+                    nux_file_register_image(
+                        file,
+                        bad_name,
+                        invalid.as_ptr(),
+                        invalid.len(),
+                        0.0,
+                        0.0,
+                    ),
+                    NuxStatus::ImportError
+                );
+
+                let mut artboard = ptr::null_mut();
+                assert_eq!(
+                    nux_artboard_instance_new(file, 0, &mut artboard),
+                    NuxStatus::Ok
+                );
+                let mut player = ptr::null_mut();
+                assert_eq!(nux_player_new_default(artboard, &mut player), NuxStatus::Ok);
+
+                let mut frame = ptr::null_mut();
+                assert_eq!(
+                    nux_renderer_android_vulkan_render_player(
+                        renderer,
+                        player,
+                        0xff00_0000,
+                        NUX_ANDROID_VULKAN_RENDERER_FIT_NONE,
+                        0.0,
+                        &mut frame,
+                        ptr::null_mut(),
+                    ),
+                    NuxStatus::Ok
+                );
+                assert_eq!(nux_android_vulkan_frame_free(frame), NuxStatus::Ok);
+
+                let live_before = (&*renderer)
+                    .state
+                    .borrow()
+                    .factory
+                    .borrow()
+                    .replayer
+                    .borrow()
+                    .gpu_census();
+                assert_eq!(live_before.images, 1);
+
+                assert_eq!(nux_player_free(player), NuxStatus::Ok);
+                assert_eq!(nux_artboard_instance_free(artboard), NuxStatus::Ok);
+                assert_eq!(nux_file_free(file), NuxStatus::Ok);
+
+                let (live_after, cache_len, pending_empty) = {
+                    let state = (&*renderer).state.borrow();
+                    let factory = state.factory.borrow();
+                    let census = factory.replayer.borrow().gpu_census();
+                    let cache_len = factory.session.live_image_cache_len();
+                    let mut session = factory.session.clone();
+                    let empty = session.take_pending_destroys().empty();
+                    (census, cache_len, empty)
+                };
+                assert_eq!(
+                    live_after.live_objects(),
+                    0,
+                    "cycle {cycle}: Android Vulkan teardown must drain resident objects immediately"
+                );
+                assert_eq!(
+                    cache_len, 0,
+                    "cycle {cycle}: Android Vulkan teardown must prune dead image cache entries"
+                );
+                assert!(
+                    pending_empty,
+                    "cycle {cycle}: Android Vulkan teardown must leave 0 pending destroys"
+                );
+            }
+
+            assert_eq!(nux_renderer_android_vulkan_free(renderer), NuxStatus::Ok);
+        }
+    }
 }
 
 /// Run `present` for one video of a player imported through this renderer's
@@ -2490,8 +2630,9 @@ fn with_android_vulkan_video(
             let renderer = unsafe { &*renderer };
             super::video::with_video_target(player, component_id, |video, occurrence| {
                 match &occurrence.renderer_domain {
-                    RendererDomainBinding::AndroidVulkan { domain, generation }
-                        if Arc::ptr_eq(domain, &renderer.domain)
+                    RendererDomainBinding::AndroidVulkan {
+                        domain, generation, ..
+                    } if Arc::ptr_eq(domain, &renderer.domain)
                             && *generation
                                 == renderer.domain.generation.load(Ordering::Relaxed) => {}
                     _ => return Err(NuxStatus::HandleMismatch),

@@ -113,3 +113,146 @@ fn flushed_destroys_replay_again_with_the_next_frame_harmlessly() {
     assert_eq!(replayer.gpu_census().paths, 1);
     assert_eq!(replayer.gpu_census().paints, 1);
 }
+
+#[test]
+fn final_frame_ephemeral_destroys_drained_at_reset_are_taken_and_replayed() {
+    let mut session = DeferredSession::with_caps(Default::default());
+    let mut replayer = DeferredReplayer::default();
+    let mut sink = TestSink::default();
+
+    // Ephemeral 2D and ORE handles created and dropped DURING the final frame
+    // have their destroys eagerly emitted into [0..reset_destroys_end] by
+    // `take_frame`'s `reset_frame()`.
+    let paint = session.make_render_paint();
+    let path = session.make_empty_render_path();
+    let shader = session.make_linear_gradient(0.0, 0.0, 10.0, 0.0, &[0xffff0000, 0xff00ff00], &[0.0, 1.0]);
+    let ore_buf = session.ore_context.borrow_mut().makeBuffer(&BufferDesc {
+        usage: BufferUsage::uniform,
+        size: 64,
+        data: None,
+        immutable: false,
+        label: None,
+    });
+    assert!(ore_buf.is_some());
+    session
+        .screen_renderer(0)
+        .borrow_mut()
+        .draw_path(path.as_ref(), paint.as_ref());
+    drop(path);
+    drop(paint);
+    drop(shader);
+    drop(ore_buf);
+
+    replay_frame(&mut session, &mut replayer, &mut sink);
+    assert!(replayer.gpu_census().live_objects() >= 3);
+
+    // Idle teardown must return the reset-emitted destroy prefix so none of
+    // those final-frame ephemeral objects remain stranded in the replayer.
+    let pending = session.take_pending_destroys();
+    assert!(!pending.commands.is_empty());
+    assert!(!pending.ore_commands.is_empty());
+    replayer.replay_destroys(&pending.commands, &pending.ore_commands);
+    assert_eq!(replayer.gpu_census().live_objects(), 0);
+
+    // A second idle drain must not re-emit the already-consumed reset prefix.
+    assert!(session.take_pending_destroys().empty());
+}
+
+#[test]
+fn interleaved_makes_between_reset_and_take_pending_destroys_stay_excluded_and_replay_cleanly() {
+    let mut session = DeferredSession::with_caps(Default::default());
+    let mut replayer = DeferredReplayer::default();
+    let mut sink = TestSink::default();
+
+    // Frame 1 drops ephemeral 2D + ORE resources before `reset_frame()`.
+    let old_paint = session.make_render_paint();
+    let old_path = session.make_empty_render_path();
+    let old_ore = session.ore_context.borrow_mut().makeBuffer(&BufferDesc {
+        usage: BufferUsage::uniform,
+        size: 64,
+        data: None,
+        immutable: false,
+        label: None,
+    });
+    session
+        .screen_renderer(0)
+        .borrow_mut()
+        .draw_path(old_path.as_ref(), old_paint.as_ref());
+    drop(old_path);
+    drop(old_paint);
+    drop(old_ore);
+    replay_frame(&mut session, &mut replayer, &mut sink);
+    assert!(replayer.gpu_census().live_objects() >= 2);
+
+    // A coexisting scene records fresh Make commands BEFORE an idle drain runs.
+    let live_paint = session.make_render_paint();
+    let live_path = session.make_empty_render_path();
+    let live_ore = session.ore_context.borrow_mut().makeBuffer(&BufferDesc {
+        usage: BufferUsage::uniform,
+        size: 128,
+        data: None,
+        immutable: false,
+        label: None,
+    });
+    assert!(live_ore.is_some());
+
+    // `take_pending_destroys` must include ONLY the pure-destroy reset prefix
+    // (never the interleaved `Make*` commands), so `replay_destroys` clears
+    // Frame 1's dead resources without tripping the ORE non-destroy assertion.
+    let pending = session.take_pending_destroys();
+    assert!(!pending.empty());
+    replayer.replay_destroys(&pending.commands, &pending.ore_commands);
+    assert_eq!(replayer.gpu_census().live_objects(), 0);
+
+    // Frame 2 replays the coexisting scene's recorded Make commands cleanly.
+    session
+        .screen_renderer(0)
+        .borrow_mut()
+        .draw_path(live_path.as_ref(), live_paint.as_ref());
+    replay_frame(&mut session, &mut replayer, &mut sink);
+    assert_eq!(replayer.gpu_census().paths, 1);
+    assert_eq!(replayer.gpu_census().paints, 1);
+    drop(live_ore);
+    drop(live_path);
+    drop(live_paint);
+    let pending = session.take_pending_destroys();
+    replayer.replay_destroys(&pending.commands, &pending.ore_commands);
+    assert_eq!(replayer.gpu_census().live_objects(), 0);
+}
+
+#[test]
+fn take_pending_destroys_prunes_dead_deferred_images_and_digest_dedups_exact_bytes() {
+    let bytes = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/renderer/image_paint/batdude.png"
+    ));
+    let mut variant = bytes.to_vec();
+    variant.push(0);
+
+    let mut session = DeferredSession::with_caps(Default::default());
+    let mut replayer = DeferredReplayer::default();
+    let mut sink = TestSink::default();
+
+    let first = session.decode_image(bytes).expect("decode first");
+    let duplicate = session.decode_image(bytes).expect("dedup identical bytes");
+    assert_eq!(first.image_identity(), duplicate.image_identity());
+    let distinct = session.decode_image(&variant).expect("decode distinct variant");
+    assert_ne!(first.image_identity(), distinct.image_identity());
+    assert_eq!(session.live_image_cache_len(), 2);
+
+    replay_frame(&mut session, &mut replayer, &mut sink);
+    assert_eq!(replayer.gpu_census().images, 2);
+
+    drop(first);
+    drop(duplicate);
+    drop(distinct);
+
+    // Idle teardown must immediately prune dead image digest entries and
+    // destroy resident decoded images without waiting for another frame.
+    let pending = session.take_pending_destroys();
+    assert_eq!(session.live_image_cache_len(), 0);
+    assert!(!pending.commands.is_empty());
+    replayer.replay_destroys(&pending.commands, &pending.ore_commands);
+    assert_eq!(replayer.gpu_census().images, 0);
+    assert_eq!(replayer.gpu_census().live_objects(), 0);
+}

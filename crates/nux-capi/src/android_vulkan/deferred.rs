@@ -24,6 +24,7 @@ pub(crate) struct AndroidVulkanFactory {
     // context remains a separately borrowable owner used only by replay.
     pub(super) session: DeferredSession,
     pub(super) replayer: Rc<RefCell<DeferredReplayer>>,
+    pub(super) destroy_drain: Rc<crate::DeferredDestroyDrain>,
     pub(super) native: PersistentFactory<NativeVulkanFactory>,
 }
 
@@ -40,11 +41,23 @@ impl AndroidVulkanFactory {
             .ore_context
             .borrow_mut()
             .setTarget(native.borrow().ore_target_desc());
+        let replayer = Rc::new(RefCell::new(DeferredReplayer::default()));
+        let destroy_drain =
+            crate::DeferredDestroyDrain::new(session.clone(), Rc::clone(&replayer));
         Self {
             session,
-            replayer: Rc::new(RefCell::new(DeferredReplayer::default())),
+            replayer,
+            destroy_drain,
             native,
         }
+    }
+
+    pub(super) fn destroy_drain_weak(&self) -> std::rc::Weak<crate::DeferredDestroyDrain> {
+        Rc::downgrade(&self.destroy_drain)
+    }
+
+    pub(super) fn drain_pending_destroys(&self) {
+        self.destroy_drain.drain();
     }
 
     pub(super) fn resize(&mut self, width: u32, height: u32) -> Result<(), RendererError> {

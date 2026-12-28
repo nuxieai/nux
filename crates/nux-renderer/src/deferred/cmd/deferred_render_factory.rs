@@ -20,6 +20,23 @@ use std::{
     },
 };
 
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ImageDigestKey {
+    sha256: [u8; 32],
+    len: usize,
+}
+
+impl ImageDigestKey {
+    fn of(data: &[u8]) -> Self {
+        Self {
+            sha256: Sha256::digest(data).into(),
+            len: data.len(),
+        }
+    }
+}
+
 pub struct DeferredFactory {
     pub buffer: SharedRenderCommandBuffer,
     path_ids: SharedIdAllocator,
@@ -28,7 +45,7 @@ pub struct DeferredFactory {
     image_ids: SharedIdAllocator,
     buffer_ids: SharedIdAllocator,
     instances_ids: SharedIdAllocator,
-    images: HashMap<Vec<u8>, LiveImage>,
+    images: HashMap<ImageDigestKey, LiveImage>,
     pub(super) canvas_registry: Option<Rc<RefCell<ForeignImageRegistry>>>,
 }
 
@@ -63,12 +80,21 @@ impl DeferredFactory {
     ) -> DeferredRenderer {
         DeferredRenderer::new(self.buffer.clone(), canvases, None, SCREEN_TARGET)
     }
-    pub fn reset_frame(&mut self) {
+    pub fn prune_dead_images(&mut self) {
         self.images
             .retain(|_, image| image.resource.strong_count() > 0);
+        if self.images.is_empty() && self.images.capacity() > 0 {
+            self.images.shrink_to_fit();
+        }
+    }
+    pub fn live_image_cache_len(&self) -> usize {
+        self.images.len()
+    }
+    pub fn reset_frame(&mut self) {
+        self.prune_dead_images();
         let mut buffer = self.buffer.lock().unwrap();
         buffer.reset();
-        buffer.drain_destroys();
+        buffer.drain_destroys_at_reset();
     }
     fn allocate(&self, kind: ResourceKind, allocator: &SharedIdAllocator) -> DeferredResourceBase {
         let allocation = allocator.lock().unwrap().alloc();
@@ -274,7 +300,8 @@ impl Factory for DeferredFactory {
         Rc::new(RefCell::new(DeferredImageMeshInstances::new(base, count)))
     }
     fn decode_image(&mut self, data: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
-        if let Some(image) = self.images.get(data) {
+        let key = ImageDigestKey::of(data);
+        if let Some(image) = self.images.get(&key) {
             if let Some(base) = image.resource.upgrade() {
                 return Ok(Box::new(DeferredRenderImage {
                     size_state: image.size_state.clone(),
@@ -285,8 +312,7 @@ impl Factory for DeferredFactory {
             }
         }
         // Retain only lookup metadata, not ownership of decoded/GPU resources.
-        self.images
-            .retain(|_, image| image.resource.strong_count() > 0);
+        self.prune_dead_images();
         let base = self.allocate(ResourceKind::Image, &self.image_ids);
         let mut width = 0;
         let mut height = 0;
@@ -338,7 +364,7 @@ impl Factory for DeferredFactory {
         let base = Rc::new(base);
         let size_state = RenderImageSizeState::default();
         self.images.insert(
-            data.to_vec(),
+            key,
             LiveImage {
                 resource: Rc::downgrade(&base),
                 size_state: size_state.clone(),

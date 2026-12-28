@@ -371,6 +371,48 @@ impl ArtboardOccurrence {
     }
 }
 
+#[cfg(any(
+    all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
+    feature = "android-vulkan"
+))]
+pub(crate) struct DeferredDestroyDrain {
+    session: RefCell<nux_renderer::deferred::cmd::deferred_session::DeferredSession>,
+    replayer: Rc<RefCell<nux_renderer::deferred::cmd::deferred_replayer::DeferredReplayer>>,
+}
+
+#[cfg(any(
+    all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
+    feature = "android-vulkan"
+))]
+impl DeferredDestroyDrain {
+    pub(crate) fn new(
+        session: nux_renderer::deferred::cmd::deferred_session::DeferredSession,
+        replayer: Rc<RefCell<nux_renderer::deferred::cmd::deferred_replayer::DeferredReplayer>>,
+    ) -> Rc<Self> {
+        Rc::new(Self {
+            session: RefCell::new(session),
+            replayer,
+        })
+    }
+
+    pub(crate) fn drain(&self) {
+        let Ok(mut session) = self.session.try_borrow_mut() else {
+            return;
+        };
+        let Ok(mut replayer) = self.replayer.try_borrow_mut() else {
+            return;
+        };
+        let pending = session.take_pending_destroys();
+        if !pending.empty() {
+            replayer.replay_destroys(&pending.commands, &pending.ore_commands);
+            // Replaying paint or ORE wrapped-canvas destroys can drop the last
+            // reference to a deferred RenderCanvas backing and enqueue its
+            // texture/target in `CanvasRetirer`.
+            drop(session.take_retired_canvas_backings());
+        }
+    }
+}
+
 /// Renderer-owned resources cached by an occurrence belong to exactly one
 /// backend domain. Additional backend variants can be added here without
 /// changing the public lifecycle model.
@@ -385,12 +427,46 @@ enum RendererDomainBinding {
     Metal {
         domain: Arc<RendererDomain>,
         generation: u64,
+        destroy_drain: std::rc::Weak<DeferredDestroyDrain>,
     },
     #[cfg(feature = "android-vulkan")]
     AndroidVulkan {
         domain: Arc<RendererDomain>,
         generation: u64,
+        destroy_drain: std::rc::Weak<DeferredDestroyDrain>,
     },
+}
+
+impl RendererDomainBinding {
+    fn drain_pending_destroys(&self) {
+        match self {
+            Self::Callbacks { .. } => {}
+            #[cfg(all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")))]
+            Self::Metal {
+                domain,
+                generation,
+                destroy_drain,
+            } => {
+                if domain.generation.load(std::sync::atomic::Ordering::Relaxed) == *generation
+                    && let Some(drain) = destroy_drain.upgrade()
+                {
+                    drain.drain();
+                }
+            }
+            #[cfg(feature = "android-vulkan")]
+            Self::AndroidVulkan {
+                domain,
+                generation,
+                destroy_drain,
+            } => {
+                if domain.generation.load(std::sync::atomic::Ordering::Relaxed) == *generation
+                    && let Some(drain) = destroy_drain.upgrade()
+                {
+                    drain.drain();
+                }
+            }
+        }
+    }
 }
 
 #[cfg(any(
@@ -1992,7 +2068,9 @@ fn check_renderer_domain_current(domain: &RendererDomainBinding) -> Result<(), N
     match domain {
         RendererDomainBinding::Callbacks { .. } => Ok(()),
         #[cfg(all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")))]
-        RendererDomainBinding::Metal { domain, generation } => {
+        RendererDomainBinding::Metal {
+            domain, generation, ..
+        } => {
             if domain.generation.load(std::sync::atomic::Ordering::Relaxed) != *generation {
                 Err(NuxStatus::InvalidArgument)
             } else {
@@ -2000,7 +2078,9 @@ fn check_renderer_domain_current(domain: &RendererDomainBinding) -> Result<(), N
             }
         }
         #[cfg(feature = "android-vulkan")]
-        RendererDomainBinding::AndroidVulkan { domain, generation } => {
+        RendererDomainBinding::AndroidVulkan {
+            domain, generation, ..
+        } => {
             if domain.generation.load(std::sync::atomic::Ordering::Relaxed) != *generation {
                 Err(NuxStatus::InvalidArgument)
             } else {
@@ -2153,7 +2233,10 @@ pub unsafe extern "C" fn nux_file_register_image(
             Err(NuxStatus::InvalidArgument)
         }) {
             Ok(Ok(())) => NuxStatus::Ok,
-            Ok(Err(status)) | Err(status) => status,
+            Ok(Err(status)) | Err(status) => {
+                file.renderer_domain.drain_pending_destroys();
+                status
+            }
         }
     })
 }
@@ -2511,9 +2594,10 @@ pub unsafe extern "C" fn nux_file_free(file: *mut NuxFile) -> NuxStatus {
         if let Err(status) = remove_handle(file, HandleKind::File) {
             return status;
         }
-        unsafe {
-            drop(Box::from_raw(file));
-        }
+        let file = unsafe { Box::from_raw(file) };
+        let domain = file.renderer_domain.clone();
+        drop(file);
+        domain.drain_pending_destroys();
         NuxStatus::Ok
     })
 }
@@ -2808,7 +2892,10 @@ pub unsafe extern "C" fn nux_artboard_instance_free(
         if let Err(status) = remove_handle(instance, HandleKind::Artboard) {
             return status;
         }
-        unsafe { drop(Box::from_raw(instance)) };
+        let instance = unsafe { Box::from_raw(instance) };
+        let domain = instance.occurrence.renderer_domain.clone();
+        drop(instance);
+        domain.drain_pending_destroys();
         NuxStatus::Ok
     })
 }
@@ -5072,7 +5159,10 @@ pub unsafe extern "C" fn nux_player_free(player: *mut NuxPlayer) -> NuxStatus {
         if let Err(status) = remove_handle(player, HandleKind::Player) {
             return status;
         }
-        unsafe { drop(Box::from_raw(player)) };
+        let player = unsafe { Box::from_raw(player) };
+        let domain = player.artboard.renderer_domain.clone();
+        drop(player);
+        domain.drain_pending_destroys();
         NuxStatus::Ok
     })
 }
@@ -5209,9 +5299,10 @@ pub unsafe extern "C" fn nux_state_machine_instance_free(
         if let Err(status) = remove_handle(state_machine, HandleKind::StateMachine) {
             return status;
         }
-        unsafe {
-            drop(Box::from_raw(state_machine));
-        }
+        let state_machine = unsafe { Box::from_raw(state_machine) };
+        let domain = state_machine.occurrence.renderer_domain.clone();
+        drop(state_machine);
+        domain.drain_pending_destroys();
         NuxStatus::Ok
     })
 }
