@@ -4284,16 +4284,31 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
         // Capture warm GPU baseline on live Apple Metal!
         let warm_ore_before = ore_resource_snapshot();
         let warm_census_before = census();
-        let (warm_pool_count, warm_pool_bytes, warm_filter_bytes) = {
+        let (
+            warm_capture_pool_count,
+            warm_capture_pool_bytes,
+            warm_output_pool_count,
+            warm_output_pool_bytes,
+            warm_filter_bytes,
+        ) = {
             let p = unsafe { &*player };
             let eng = p.artboard.engine.as_ref().expect("engine").borrow();
             (
                 eng.player.scene.draw_order.target_pool().retained_count(),
                 eng.player.scene.draw_order.target_pool().total_bytes(),
+                eng.player.scene.draw_order.output_pool().retained_count(),
+                eng.player.scene.draw_order.output_pool().total_bytes(),
                 eng.player.scene.filters.total_retained_gpu_bytes(),
             )
         };
-        assert!(warm_pool_count >= 5, "filters, shader effect, and opacity must use target_pool");
+        assert!(
+            warm_capture_pool_count >= 4,
+            "filters, shader effect, and opacity must use target_pool; got {warm_capture_pool_count}"
+        );
+        assert!(
+            warm_output_pool_count >= 3,
+            "transient filter and shader effect outputs must use output_pool; got {warm_output_pool_count}"
+        );
 
         // 1. Run 8 warm frames alternating conditional branches A <-> B:
         //    MUST incur 0 new ORE textures, 0 new ORE BindGroups, 0 new ORE texture views,
@@ -4328,11 +4343,19 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
             let eng = p.artboard.engine.as_ref().expect("engine").borrow();
             assert_eq!(
                 eng.player.scene.draw_order.target_pool().retained_count(),
-                warm_pool_count
+                warm_capture_pool_count
             );
             assert_eq!(
                 eng.player.scene.draw_order.target_pool().total_bytes(),
-                warm_pool_bytes
+                warm_capture_pool_bytes
+            );
+            assert_eq!(
+                eng.player.scene.draw_order.output_pool().retained_count(),
+                warm_output_pool_count
+            );
+            assert_eq!(
+                eng.player.scene.draw_order.output_pool().total_bytes(),
+                warm_output_pool_bytes
             );
             assert_eq!(
                 eng.player.scene.filters.total_retained_gpu_bytes(),
@@ -4364,13 +4387,23 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
             let eng = p.artboard.engine.as_ref().expect("engine").borrow();
             assert_eq!(
                 eng.player.scene.draw_order.target_pool().retained_count(),
-                warm_pool_count,
+                warm_capture_pool_count,
                 "pulsing isolation target must stay warm across 75 idle frames without eviction/reallocation"
             );
             assert_eq!(
                 eng.player.scene.draw_order.target_pool().total_bytes(),
-                warm_pool_bytes,
+                warm_capture_pool_bytes,
                 "pulsing isolation pool bytes must stay strictly constant"
+            );
+            assert_eq!(
+                eng.player.scene.draw_order.output_pool().retained_count(),
+                warm_output_pool_count,
+                "output pool count must stay strictly constant across 75 idle frames"
+            );
+            assert_eq!(
+                eng.player.scene.draw_order.output_pool().total_bytes(),
+                warm_output_pool_bytes,
+                "output pool bytes must stay strictly constant across 75 idle frames"
             );
         }
 

@@ -2288,6 +2288,7 @@ impl Scene {
     pub fn set_reduce_motion(&mut self, reduced: bool) {
         self.reduce_motion = reduced;
         self.scrolls.set_reduce_motion(reduced);
+        self.shaders.set_reduce_motion(reduced);
         self.scene3d.set_reduced_motion(reduced);
         if reduced {
             // Drain any synchronous Scene3D emissions (wheel/trigger/init/pointer)
@@ -2825,10 +2826,14 @@ impl Scene {
         if asleep {
             self.motions
                 .reset_asleep_follow_haptics(&self.tree, &mut self.haptics);
-            self.shaders
-                .release_asleep_targets_into_pool(&self.tree, Some(self.draw_order.target_pool_mut()));
-            self.filters
-                .release_asleep_targets_into_pool(&self.tree, Some(self.draw_order.target_pool_mut()));
+            self.shaders.release_asleep_targets_into_pool(
+                &self.tree,
+                Some(self.draw_order.output_pool_mut()),
+            );
+            self.filters.release_asleep_targets_into_pool(
+                &self.tree,
+                Some(self.draw_order.output_pool_mut()),
+            );
             if !self.has_awake_offscreen_consumer() {
                 self.draw_order.clear_target_pool();
                 self.filters.release_scratch();
@@ -9992,11 +9997,11 @@ impl Scene {
                             .reset_asleep_follow_haptics(&self.tree, &mut self.haptics);
                         self.shaders.release_asleep_targets_into_pool(
                             &self.tree,
-                            Some(self.draw_order.target_pool_mut()),
+                            Some(self.draw_order.output_pool_mut()),
                         );
                         self.filters.release_asleep_targets_into_pool(
                             &self.tree,
-                            Some(self.draw_order.target_pool_mut()),
+                            Some(self.draw_order.output_pool_mut()),
                         );
                         self.filters.sweep_dead_canvas_caches_if_evicted();
                         self.shaders.sweep_dead_canvas_caches_if_evicted();
@@ -10292,7 +10297,7 @@ impl Scene {
                         .unwrap_or_else(|| self.tree.parent(r_idx));
                     self.shaders.retire_shader_into_pool(
                         sid,
-                        Some(self.draw_order.target_pool_mut()),
+                        Some(self.draw_order.output_pool_mut()),
                     );
                     if was_paint && parent_idx != NodeIdx::NONE {
                         if self.tree.kind(parent_idx) == NodeKind::Box {
@@ -10430,7 +10435,7 @@ impl Scene {
                 NodeKind::BoxFilter => {
                     self.filters.retire_filter_into_pool(
                         FilterId(self.tree.payload(r_idx)),
-                        Some(self.draw_order.target_pool_mut()),
+                        Some(self.draw_order.output_pool_mut()),
                     );
                     if r_idx == idx {
                         resync_parent_ctx = true;
@@ -11328,7 +11333,7 @@ impl Scene {
                     fid,
                     property,
                     value,
-                    Some(self.draw_order.target_pool_mut()),
+                    Some(self.draw_order.output_pool_mut()),
                 );
                 if changed && owner_node.is_some() && self.tree.is_idx_alive(owner_node) {
                     let is_active = self
@@ -39206,9 +39211,14 @@ mod tests {
             next_handle: u32,
             render_passes: Rc<Cell<usize>>,
             pipelines_made: Rc<Cell<usize>>,
+            target: nux_ore_metal::context::ShaderTarget,
         }
         impl CountingOreContext {
-            fn new(render_passes: Rc<Cell<usize>>, pipelines_made: Rc<Cell<usize>>) -> Self {
+            fn new_with_target(
+                render_passes: Rc<Cell<usize>>,
+                pipelines_made: Rc<Cell<usize>>,
+                target: nux_ore_metal::context::ShaderTarget,
+            ) -> Self {
                 Self {
                     base: nux_ore_metal::new_context_backend_base(
                         nux_ore_metal::types::Features::default(),
@@ -39217,7 +39227,15 @@ mod tests {
                     next_handle: 1,
                     render_passes,
                     pipelines_made,
+                    target,
                 }
+            }
+            fn new(render_passes: Rc<Cell<usize>>, pipelines_made: Rc<Cell<usize>>) -> Self {
+                #[cfg(target_vendor = "apple")]
+                let target = nux_ore_metal::context::ShaderTarget::msl;
+                #[cfg(not(target_vendor = "apple"))]
+                let target = nux_ore_metal::context::ShaderTarget::spirv;
+                Self::new_with_target(render_passes, pipelines_made, target)
             }
             fn alloc(&mut self) -> u32 {
                 let h = self.next_handle;
@@ -39444,19 +39462,13 @@ mod tests {
                 self.makeTextureViewImpl(&view_desc)
             }
             fn shaderTarget(&self) -> nux_ore_metal::context::ShaderTarget {
-                #[cfg(target_vendor = "apple")]
-                {
-                    nux_ore_metal::context::ShaderTarget::msl
-                }
-                #[cfg(not(target_vendor = "apple"))]
-                {
-                    nux_ore_metal::context::ShaderTarget::spirv
-                }
+                self.target
             }
         }
 
         struct CountingHost {
             inner: RecordingFactory,
+            canvases_made: Rc<Cell<usize>>,
             captures_begun: Rc<Cell<usize>>,
             interleaved_flushes: Rc<Cell<usize>>,
             commit_token: Rc<RefCell<Option<Arc<std::sync::atomic::AtomicBool>>>>,
@@ -39475,6 +39487,7 @@ mod tests {
                     .set(self.interleaved_flushes.get() + 1);
             }
             fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
+                self.canvases_made.set(self.canvases_made.get() + 1);
                 Some(Rc::new(RefCell::new(Box::new(CountingCanvas {
                     w,
                     h,
@@ -39502,6 +39515,7 @@ mod tests {
             inner: RecordingFactory,
             ore: OreContextHandle,
             host: DeferredCanvasHostHandle,
+            canvases_made: Rc<Cell<usize>>,
             ore_passes: Rc<Cell<usize>>,
             pipelines_made: Rc<Cell<usize>>,
             captures_begun: Rc<Cell<usize>>,
@@ -39509,18 +39523,14 @@ mod tests {
             commit_token: Rc<RefCell<Option<Arc<std::sync::atomic::AtomicBool>>>>,
         }
         impl CountingOreFactory {
-            fn new() -> Self {
-                let ore_passes = Rc::new(Cell::new(0));
-                let pipelines_made = Rc::new(Cell::new(0));
+            fn new_with_ore(ore: OreContextHandle, ore_passes: Rc<Cell<usize>>, pipelines_made: Rc<Cell<usize>>) -> Self {
+                let canvases_made = Rc::new(Cell::new(0));
                 let captures_begun = Rc::new(Cell::new(0));
                 let interleaved_flushes = Rc::new(Cell::new(0));
                 let commit_token = Rc::new(RefCell::new(None));
-                let ore: OreContextHandle = Rc::new(RefCell::new(CountingOreContext::new(
-                    Rc::clone(&ore_passes),
-                    Rc::clone(&pipelines_made),
-                )));
                 let host: DeferredCanvasHostHandle = Rc::new(RefCell::new(CountingHost {
                     inner: RecordingFactory::new(),
+                    canvases_made: Rc::clone(&canvases_made),
                     captures_begun: Rc::clone(&captures_begun),
                     interleaved_flushes: Rc::clone(&interleaved_flushes),
                     commit_token: Rc::clone(&commit_token),
@@ -39529,6 +39539,7 @@ mod tests {
                     inner: RecordingFactory::new(),
                     ore,
                     host,
+                    canvases_made,
                     ore_passes,
                     pipelines_made,
                     captures_begun,
@@ -39536,7 +39547,27 @@ mod tests {
                     commit_token,
                 }
             }
+            fn new() -> Self {
+                let ore_passes = Rc::new(Cell::new(0));
+                let pipelines_made = Rc::new(Cell::new(0));
+                let ore: OreContextHandle = Rc::new(RefCell::new(CountingOreContext::new(
+                    Rc::clone(&ore_passes),
+                    Rc::clone(&pipelines_made),
+                )));
+                Self::new_with_ore(ore, ore_passes, pipelines_made)
+            }
+            fn new_wgsl() -> Self {
+                let ore_passes = Rc::new(Cell::new(0));
+                let pipelines_made = Rc::new(Cell::new(0));
+                let ore: OreContextHandle = Rc::new(RefCell::new(CountingOreContext::new_with_target(
+                    Rc::clone(&ore_passes),
+                    Rc::clone(&pipelines_made),
+                    nux_ore_metal::context::ShaderTarget::wgsl,
+                )));
+                Self::new_with_ore(ore, ore_passes, pipelines_made)
+            }
             fn reset_counters(&self) {
+                self.canvases_made.set(0);
                 self.ore_passes.set(0);
                 self.pipelines_made.set(0);
                 self.captures_begun.set(0);
@@ -40446,6 +40477,216 @@ mod tests {
             "abandoning the first frame on a replacement ORE context must recreate pipelines on retry"
         );
         *factory.commit_token.borrow_mut() = None;
+
+        // --- 12. Regression (P1 #1): 3 non-static 2048x2048 color-matrix filters ---
+        // Transient ORE filter outputs use dedicated `output_pool` so 3x16 MiB = 48 MiB
+        // captures + 48 MiB outputs all apply cleanly without starving the 3rd capture!
+        let mut big_three_scene = Scene::with_size(2048.0, 2048.0);
+        big_three_scene.set_pixel_ratio(1.0);
+        let mut b3 = NxcbBuilder::new();
+        for idx in 0..3u64 {
+            let base = (idx + 1) * 10;
+            b3.create(base, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(base + 1, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(base)), None)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), css_keys::WIDTH_KIND + 1, 2048.0)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), css_keys::HEIGHT_KIND + 1, 2048.0)
+                .create(base + 2, TYPE_BOX_FILTER, Some(ObjectRef::Id(base)), None)
+                .set_number(ObjectRef::Id(base + 2), PROP_FILTER_SATURATE, 0.75)
+                .create(base + 3, TYPE_FILL, Some(ObjectRef::Id(base)), None)
+                .create(base + 4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(base + 3)), None)
+                .set_color(ObjectRef::Id(base + 4), PROP_SOLID_COLOR_VALUE, 0xFF33_6699);
+        }
+        big_three_scene.apply_command_buffer(&b3.finish()).expect("big three");
+        big_three_scene.advance(0.0);
+        factory.reset_counters();
+        let st_big0 = big_three_scene.draw(&mut renderer, &mut factory);
+        assert_eq!(
+            st_big0.draw.filters_applied, 3,
+            "3 non-static 2048x2048 color-matrix filters must all apply without capture starvation"
+        );
+        assert_eq!(big_three_scene.draw_order.target_pool().retained_count(), 3);
+        assert_eq!(big_three_scene.draw_order.output_pool().retained_count(), 3);
+        let warm_canvases_big = factory.canvases_made.get();
+        let st_big1 = big_three_scene.draw(&mut renderer, &mut factory);
+        assert_eq!(st_big1.draw.filters_applied, 3);
+        assert_eq!(
+            factory.canvases_made.get(),
+            warm_canvases_big,
+            "warm 3x2048x2048 filters must incur 0 additional canvas allocations"
+        );
+
+        // --- 13. Regression (P2 #5): 10 identical non-static blurred cards (> 8) ---
+        // Separate capture/output pools keep all 10 cards inside the 16-per-bucket cap
+        // with ZERO warm canvas reallocations across 40 steady frames.
+        let mut ten_cards = Scene::with_size(1400.0, 400.0);
+        ten_cards.set_pixel_ratio(1.0);
+        let mut b10 = NxcbBuilder::new();
+        for idx in 0..10u64 {
+            let base = (idx + 1) * 10;
+            b10.create(base, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(base + 1, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(base)), None)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(base + 1), INSET_LEFT_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), INSET_LEFT_KIND + 1, (idx as f32) * 130.0)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), css_keys::WIDTH_KIND + 1, 128.0)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), css_keys::HEIGHT_KIND + 1, 128.0)
+                .create(base + 2, TYPE_BOX_FILTER, Some(ObjectRef::Id(base)), None)
+                .set_number(ObjectRef::Id(base + 2), PROP_FILTER_BLUR, 8.0)
+                .create(base + 3, TYPE_FILL, Some(ObjectRef::Id(base)), None)
+                .create(base + 4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(base + 3)), None)
+                .set_color(ObjectRef::Id(base + 4), PROP_SOLID_COLOR_VALUE, 0xFFAA_4488);
+        }
+        ten_cards.apply_command_buffer(&b10.finish()).expect("ten cards");
+        ten_cards.advance(0.0);
+        factory.reset_counters();
+        let st_ten0 = ten_cards.draw(&mut renderer, &mut factory);
+        assert_eq!(st_ten0.draw.filters_applied, 10);
+        assert_eq!(ten_cards.draw_order.target_pool().retained_count(), 10);
+        assert_eq!(ten_cards.draw_order.output_pool().retained_count(), 10);
+        let warm_canvases_ten = factory.canvases_made.get();
+        assert_eq!(warm_canvases_ten, 20, "10 captures + 10 outputs on Frame 0");
+        for frame_i in 1..=40 {
+            let st = ten_cards.draw(&mut renderer, &mut factory);
+            assert_eq!(st.draw.filters_applied, 10);
+            assert_eq!(
+                factory.canvases_made.get(),
+                warm_canvases_ten,
+                "frame {frame_i}: 10 identical blurred cards must incur 0 steady-state canvas churn"
+            );
+        }
+
+        // --- 14. Regression (P1 #3): Switching factories clears both capture & output pools ---
+        let mut factory_c = CountingOreFactory::new();
+        let st_switch = ten_cards.draw(&mut renderer, &mut factory_c);
+        assert_eq!(st_switch.draw.filters_applied, 10);
+        assert_eq!(
+            factory_c.canvases_made.get(),
+            20,
+            "switching to a different ORE factory must evict old-domain capture/output pools and allocate fresh canvases on the new device"
+        );
+
+        // --- 15. Regression (P2 #6): Time-only ShaderDrawable preserves static cache under reduce_motion ---
+        {
+            use crate::shader::{PROP_SHADER_DRAWABLE_ASSET_ID, TYPE_SHADER_DRAWABLE};
+            use nux_render_api::shader_asset::{
+                NUX_INTERFACE_SECTION, RSTB_MAGIC, RSTB_VERSION, WGSL_BINDING_MAP_TARGET,
+                WGSL_SOURCE_TARGET,
+            };
+            use nux_render_api::{
+                Material3dFlags, ShaderGeometryKind, ShaderHookKind, ShaderInterface,
+                ShaderReadFlags, encode_shader_interface,
+            };
+
+            let iface = ShaderInterface {
+                hook_kind: ShaderHookKind::Surface,
+                geometry: ShaderGeometryKind::Quad,
+                reads: ShaderReadFlags {
+                    uses_time: true,
+                    ..ShaderReadFlags::default()
+                },
+                ubo_size: 0,
+                fields: Vec::new(),
+                textures: Vec::new(),
+                passes: Vec::new(),
+                material_flags: Material3dFlags::default(),
+            };
+            let nxif = encode_shader_interface(&iface).unwrap();
+            let mut wgsl_blob = vec![2u8]; // vs_main + fs_main
+            for &(stage, name) in &[(0u8, "vs_main"), (1u8, "fs_main")] {
+                wgsl_blob.push(stage);
+                wgsl_blob.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                wgsl_blob.extend_from_slice(name.as_bytes());
+                wgsl_blob.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                wgsl_blob.extend_from_slice(name.as_bytes());
+            }
+            let src = b"// reduce_motion time-only shader test";
+            wgsl_blob.extend_from_slice(&(src.len() as u32).to_le_bytes());
+            wgsl_blob.extend_from_slice(src);
+            // Canonical BindingMap v3 header (12 bytes, 0 entries).
+            let bmap: [u8; 12] = [3, 2, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let variants: &[(u8, &[u8])] = &[
+                (WGSL_SOURCE_TARGET, wgsl_blob.as_slice()),
+                (WGSL_BINDING_MAP_TARGET, bmap.as_slice()),
+            ];
+            let sections: &[(u8, &[u8])] = &[(NUX_INTERFACE_SECTION, nxif.as_slice())];
+            let mut envelope = vec![0u8];
+            envelope.extend_from_slice(&RSTB_MAGIC.to_le_bytes());
+            envelope.extend_from_slice(&RSTB_VERSION.to_le_bytes());
+            envelope.push(variants.len() as u8);
+            envelope.push(sections.len() as u8);
+            let mut offset = 0u32;
+            for &(tag, blob) in variants {
+                envelope.push(tag);
+                envelope.extend_from_slice(&offset.to_le_bytes());
+                envelope.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+                offset = offset.saturating_add(blob.len() as u32);
+            }
+            for &(tag, payload) in sections {
+                envelope.push(tag);
+                envelope.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+                envelope.extend_from_slice(payload);
+            }
+            for &(_, blob) in variants {
+                envelope.extend_from_slice(blob);
+            }
+
+            let mut rm_scene = Scene::with_size(120.0, 120.0);
+            rm_scene.set_pixel_ratio(1.0);
+            rm_scene
+                .register_shader_asset(1, "time_only.wgsl", envelope)
+                .expect("register time-only shader");
+            let mut brm = NxcbBuilder::new();
+            // Position partially offscreen (x = -20, width = 100) so `is_actively_changing`
+            // would enable scissoring and defeat static caching if `reduce_motion` were ignored.
+            brm.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), INSET_LEFT_KIND, 1)
+                .set_number(ObjectRef::Id(2), INSET_LEFT_KIND + 1, -20.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+                .create(3, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(3), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+            rm_scene.apply_command_buffer(&brm.finish()).expect("rm scene");
+            rm_scene.set_reduce_motion(true);
+            rm_scene.advance(1.0 / 60.0);
+
+            let mut rm_factory = CountingOreFactory::new_wgsl();
+            let s0 = rm_scene.draw(&mut renderer, &mut rm_factory);
+            assert_eq!(s0.draw.shaders_drawn, 1);
+            assert_eq!(rm_factory.ore_passes.get(), 1);
+
+            // Subsequent frames under reduce_motion=true MUST hit the static render cache
+            // with 0 ORE re-executions (even across advance(dt) and unrelated redraws)!
+            rm_factory.reset_counters();
+            for _ in 0..3 {
+                rm_scene.advance(1.0 / 60.0);
+                let s = rm_scene.draw(&mut renderer, &mut rm_factory);
+                assert_eq!(s.draw.shaders_drawn, 1);
+                assert_eq!(
+                    rm_factory.ore_passes.get(),
+                    0,
+                    "frozen time-only shader under reduce_motion=true must hit static render cache with 0 ORE re-executions"
+                );
+            }
+
+            // Turning reduce_motion off resumes live animated transient pooled execution.
+            rm_scene.set_reduce_motion(false);
+            rm_scene.advance(1.0 / 60.0);
+            let s_live = rm_scene.draw(&mut renderer, &mut rm_factory);
+            assert_eq!(s_live.draw.shaders_drawn, 1);
+            assert_eq!(rm_factory.ore_passes.get(), 1);
+        }
     }
 
     #[test]

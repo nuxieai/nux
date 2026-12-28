@@ -2886,6 +2886,10 @@ pub struct DrawOrder {
     interleaved_backdrop_splits: usize,
     last_flight_signature: Vec<(NodeIdx, FlightSlot)>,
     target_pool: OffscreenTargetPool,
+    /// Dedicated pooled backing store for ORE filter & shader-hook outputs
+    /// (kept separate from `target_pool` so transient ORE outputs never starve
+    /// Rive source captures or collide on per-bucket capacity).
+    output_pool: OffscreenTargetPool,
     pixel_ratio: f32,
     allow_occlusion_culling: bool,
     top_layer_overlays: Vec<NodeIdx>,
@@ -3298,6 +3302,7 @@ impl DrawOrder {
             interleaved_backdrop_splits: 0,
             last_flight_signature: Vec::new(),
             target_pool: OffscreenTargetPool::new(),
+            output_pool: OffscreenTargetPool::new(),
             pixel_ratio: 1.0,
             allow_occlusion_culling: false,
             top_layer_overlays: Vec::new(),
@@ -3338,6 +3343,7 @@ impl DrawOrder {
     /// paths (called on `Sleep` / reset).
     pub fn clear_target_pool(&mut self) {
         self.target_pool.clear();
+        self.output_pool.clear();
         self.static_path_cache.clear();
     }
 
@@ -3348,16 +3354,30 @@ impl DrawOrder {
         self.static_path_cache.len()
     }
 
-    /// Inspects the offscreen target pool.
+    /// Inspects the offscreen capture target pool.
     #[inline]
     pub fn target_pool(&self) -> &OffscreenTargetPool {
         &self.target_pool
     }
 
-    /// Mutable access to the offscreen target pool for recycling/retiring targets.
+    /// Mutable access to the offscreen capture target pool.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn target_pool_mut(&mut self) -> &mut OffscreenTargetPool {
         &mut self.target_pool
+    }
+
+    /// Inspects the offscreen ORE filter/shader output pool.
+    #[inline]
+    pub fn output_pool(&self) -> &OffscreenTargetPool {
+        &self.output_pool
+    }
+
+    /// Mutable access to the offscreen ORE filter/shader output pool for
+    /// recycling retired/asleep filter and shader outputs.
+    #[inline]
+    pub(crate) fn output_pool_mut(&mut self) -> &mut OffscreenTargetPool {
+        &mut self.output_pool
     }
 
     #[inline]
@@ -4265,6 +4285,7 @@ impl DrawOrder {
         marker_nodes: &[NodeIdx],
     ) -> Vec<InterleavedDrawOp> {
         self.target_pool.begin_frame();
+        self.output_pool.begin_frame();
         let _ = self.rebuild_dirty(tree, transforms, layout, flights, shaders, filters);
         unwind_effect_stack(&mut self.interleaved_effect_stack);
         self.interleaved_clip_stack.clear();
@@ -5361,9 +5382,12 @@ impl DrawOrder {
         renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
     ) -> DrawStats {
+        self.target_pool.sync_render_domain(factory);
+        self.output_pool.sync_render_domain(factory);
         self.target_pool.begin_frame();
+        self.output_pool.begin_frame();
         self.static_path_cache.begin_draw_pass(factory);
-        filters.begin_frame_with_pool(Some(&mut self.target_pool));
+        filters.begin_frame_with_pool(Some(&mut self.output_pool));
         shaders.prewarm_mounted_assets(factory);
         scene3d.prewarm_builtin_shaders(factory);
         scene3d.prewarm_registered_materials(factory);
@@ -5592,9 +5616,12 @@ impl DrawOrder {
         };
         resumed.transform(RenderMat2D(*backdrop.capture_xform.values()));
 
+        self.target_pool.sync_render_domain(factory);
+        self.output_pool.sync_render_domain(factory);
         self.target_pool.begin_frame();
+        self.output_pool.begin_frame();
         self.static_path_cache.begin_draw_pass(factory);
-        filters.begin_frame_with_pool(Some(&mut self.target_pool));
+        filters.begin_frame_with_pool(Some(&mut self.output_pool));
         shaders.prewarm_mounted_assets(factory);
         scene3d.prewarm_builtin_shaders(factory);
         scene3d.prewarm_registered_materials(factory);
@@ -5822,7 +5849,7 @@ impl DrawOrder {
                     input,
                     flights,
                     effect_stack,
-                    Some(&mut self.target_pool),
+                    Some(&mut self.output_pool),
                     factory,
                 ) {
                     StaticLeafImageCacheOutcome::Hit(hit) => {
@@ -6036,7 +6063,7 @@ impl DrawOrder {
                 root_scale,
                 min_decimation_k,
                 flight_bb,
-                Some(&mut self.target_pool),
+                Some(&mut self.output_pool),
                 factory,
             ) {
                 produced.push((
@@ -6438,7 +6465,7 @@ impl DrawOrder {
                         input,
                         flights,
                         effect_stack,
-                        Some(&mut self.target_pool),
+                        Some(&mut self.output_pool),
                         factory,
                     );
                     Some((pop_idx, outcome))
@@ -6709,7 +6736,7 @@ impl DrawOrder {
             plan.geom.sx,
             plan.geom.sy,
             plan.flight_blur,
-            Some(&mut self.target_pool),
+            Some(&mut self.output_pool),
             factory,
         ) {
             filters.store_static_image_filter(
@@ -6718,7 +6745,7 @@ impl DrawOrder {
                 filtered.active_width,
                 filtered.active_height,
                 commit_token,
-                Some(&mut self.target_pool),
+                Some(&mut self.output_pool),
             );
             if let Some(outer_host) = outer_capture_host {
                 // Flush the ORE filter segment before compositing into the
@@ -7328,7 +7355,7 @@ impl DrawOrder {
                             media,
                             videos,
                             renderer,
-                            Some(&mut self.target_pool),
+                            Some(&mut self.output_pool),
                             factory,
                         )
                     {
@@ -7636,7 +7663,7 @@ impl DrawOrder {
                         capture.capture_scale_x,
                         capture.capture_scale_y,
                         flight_blur,
-                        &mut self.target_pool,
+                        &mut self.output_pool,
                         factory,
                     ) {
                         if let Some(outer_host) = outer_capture_host {
@@ -8096,7 +8123,7 @@ impl DrawOrder {
                             db.scene_scale,
                             db.min_decimation_k,
                             flight_bb,
-                            Some(&mut self.target_pool),
+                            Some(&mut self.output_pool),
                             factory,
                         ) {
                             if in_capture
@@ -8321,7 +8348,7 @@ impl DrawOrder {
                             media,
                             videos,
                             renderer,
-                            &mut self.target_pool,
+                            &mut self.output_pool,
                             factory,
                             stats,
                         ) {
@@ -8547,7 +8574,7 @@ impl DrawOrder {
                         media,
                         videos,
                         renderer,
-                        &mut self.target_pool,
+                        &mut self.output_pool,
                         factory,
                         stats,
                     )
@@ -8674,7 +8701,7 @@ impl DrawOrder {
                                     media,
                                     videos,
                                     renderer,
-                                    &mut self.target_pool,
+                                    &mut self.output_pool,
                                     factory,
                                 ) {
                                     stats.shaders_drawn = stats.shaders_drawn.saturating_add(1);
@@ -8701,7 +8728,7 @@ impl DrawOrder {
                                 media,
                                 videos,
                                 renderer,
-                                &mut self.target_pool,
+                                &mut self.output_pool,
                                 factory,
                                 stats,
                             ) {
@@ -8763,7 +8790,7 @@ impl DrawOrder {
                                     media,
                                     videos,
                                     renderer,
-                                    Some(&mut self.target_pool),
+                                    Some(&mut self.output_pool),
                                     factory,
                                 );
                                 renderer.restore();
@@ -9080,7 +9107,7 @@ impl DrawOrder {
                     media,
                     videos,
                     renderer,
-                    Some(&mut self.target_pool),
+                    Some(&mut self.output_pool),
                     factory,
                 ) {
                     if at_root_effect_depth

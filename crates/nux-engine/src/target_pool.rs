@@ -13,7 +13,10 @@
 
 use std::rc::Rc;
 
-use nux_render_api::{DeferredCanvasHost, RenderCanvasHandle, RenderCanvasPool};
+use nux_render_api::{
+    DeferredCanvasHost, Factory, PersistentFactoryContext, PersistentFactoryWeak,
+    RenderCanvasHandle, RenderCanvasPool, WeakOreContextHandle, stable_ore_weak, weak_ore_matches,
+};
 
 /// Maximum aggregate RGBA8 backing bytes retained by the offscreen target pool
 /// (`64 MiB`, matching `MAX_SHADER_AGGREGATE_TARGET_BYTES`).
@@ -67,9 +70,21 @@ struct PooledCanvas {
     last_used_frame: u64,
 }
 
+#[derive(Default)]
+struct OffscreenPoolDomain {
+    /// Whether `sync_render_domain` has bound this pool to a factory at least once.
+    bound: bool,
+    /// Stable backing GPU render context (`factory.render_context()` or
+    /// fallback `factory.persistent_context()`).
+    render_ctx: Option<PersistentFactoryWeak>,
+    /// Stable underlying ORE context identity (`stable_ore_weak`).
+    ore: Option<WeakOreContextHandle>,
+}
+
 /// Reusable pool of offscreen [`RenderCanvasHandle`]s with per-frame lease
 /// tracking, byte-budget enforcement, and idle eviction.
 pub struct OffscreenTargetPool {
+    domain: OffscreenPoolDomain,
     available: Vec<PooledCanvas>,
     in_use: Vec<PooledCanvas>,
     total_bytes: u64,
@@ -110,6 +125,7 @@ impl OffscreenTargetPool {
     /// Creates an empty target pool with a custom aggregate byte limit.
     pub fn with_max_bytes(max_bytes: u64) -> Self {
         Self {
+            domain: OffscreenPoolDomain::default(),
             available: Vec::new(),
             in_use: Vec::new(),
             total_bytes: 0,
@@ -120,6 +136,37 @@ impl OffscreenTargetPool {
             curr_frame_slack_bytes: 0,
             pressure_exact_only_frames: 0,
         }
+    }
+
+    /// Scopes pooled canvases to `factory`'s active rendering domain
+    /// (`render_context` / `persistent_context` and `ore()` context), clearing
+    /// any canvases allocated under a different renderer or GPU device before
+    /// leasing or adopting them.
+    pub fn sync_render_domain(&mut self, factory: &mut dyn Factory) {
+        let cur_ctx = factory
+            .render_context()
+            .or_else(|| factory.persistent_context());
+        let cur_ore = factory.ore();
+        if self.domain.bound {
+            let ctx_matches = match (&self.domain.render_ctx, &cur_ctx) {
+                (Some(prev), Some(cur)) => prev.matches(cur),
+                (None, None) => true,
+                _ => false,
+            };
+            let ore_matches = match (&self.domain.ore, &cur_ore) {
+                (Some(prev), Some(cur)) => weak_ore_matches(prev, cur),
+                (None, None) => true,
+                _ => false,
+            };
+            if !(ctx_matches && ore_matches) {
+                self.clear();
+            }
+        }
+        self.domain = OffscreenPoolDomain {
+            bound: true,
+            render_ctx: cur_ctx.as_ref().map(PersistentFactoryContext::downgrade),
+            ore: cur_ore.as_ref().map(stable_ore_weak),
+        };
     }
 
     /// Starts a new frame: returns finished prior-frame leases to the available
@@ -732,6 +779,7 @@ impl OffscreenTargetPool {
     /// Releases all pooled canvases (called on `Sleep` or scene reset).
     pub fn clear(&mut self) {
         let had_entries = !self.available.is_empty() || !self.in_use.is_empty();
+        self.domain = OffscreenPoolDomain::default();
         self.available.clear();
         self.in_use.clear();
         self.total_bytes = 0;
@@ -764,6 +812,10 @@ impl OffscreenTargetPool {
 }
 
 impl RenderCanvasPool for OffscreenTargetPool {
+    fn sync_render_domain(&mut self, factory: &mut dyn Factory) {
+        OffscreenTargetPool::sync_render_domain(self, factory);
+    }
+
     fn acquire_bucketed_canvas(
         &mut self,
         host: &mut dyn DeferredCanvasHost,
@@ -1666,5 +1718,271 @@ mod tests {
         assert!(probe.strong_count() > 0);
         drop(pool);
         assert_eq!(probe.strong_count(), 0, "Drop must release all pooled canvases");
+    }
+
+    #[test]
+    fn sync_render_domain_clears_on_context_or_ore_switch_and_preserves_same_domain() {
+        use std::rc::Weak;
+
+        use nux_render_api::{
+            ColorInt, FillRule, ImageDecodeError, NullFactory, OreContextHandle, PersistentFactory,
+            RawPath, RenderBuffer, RenderBufferFlags, RenderBufferType, RenderPaint, RenderPath,
+            RenderShader,
+        };
+
+        struct StubOre {
+            base: nux_ore_metal::context::Context,
+            inline: Option<Weak<RefCell<dyn nux_ore_metal::context::ContextApi>>>,
+        }
+        #[allow(non_snake_case)]
+        impl nux_ore_metal::context::ContextApi for StubOre {
+            fn contextBase(&self) -> &nux_ore_metal::context::Context {
+                &self.base
+            }
+            fn inlineReplayContext(
+                &self,
+            ) -> Option<Weak<RefCell<dyn nux_ore_metal::context::ContextApi>>> {
+                self.inline.clone()
+            }
+            fn makeBuffer(
+                &mut self,
+                _: &nux_ore_metal::types::BufferDesc,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                None
+            }
+            fn makeTexture(
+                &mut self,
+                _: &nux_ore_metal::types::TextureDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                None
+            }
+            fn makeTextureViewImpl(
+                &mut self,
+                _: &nux_ore_metal::types::TextureViewDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                None
+            }
+            fn makeSampler(
+                &mut self,
+                _: &nux_ore_metal::types::SamplerDesc,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                None
+            }
+            fn makeShaderModule(
+                &mut self,
+                _: &nux_ore_metal::types::ShaderModuleDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                _: &nux_ore_metal::types::BindGroupLayoutDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                None
+            }
+            fn makePipeline(
+                &mut self,
+                _: &nux_ore_metal::types::PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroup(
+                &mut self,
+                _: &nux_ore_metal::types::BindGroupDesc<'_>,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                None
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &nux_ore_metal::types::RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn nux_ore_metal::render_pass::RenderPassApi>> {
+                None
+            }
+            fn beginFrame(&mut self, _: &nux_ore_metal::context::FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            fn features(&self) -> nux_ore_metal::types::Features {
+                nux_ore_metal::types::Features::default()
+            }
+            fn lastError(&self) -> String {
+                String::new()
+            }
+            fn clearLastError(&self) {}
+            fn setLastError(&self, _: &str) {}
+            #[allow(unsafe_code)]
+            unsafe fn wrapCanvasTexture(
+                &mut self,
+                _: *mut std::ffi::c_void,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                None
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut std::ffi::c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> nux_ore_metal::context::ShaderTarget {
+                nux_ore_metal::context::ShaderTarget::wgsl
+            }
+        }
+
+        struct DomainFactory {
+            inner: NullFactory,
+            ore: Option<OreContextHandle>,
+        }
+        impl Factory for DomainFactory {
+            fn is_render_context(&self) -> bool {
+                true
+            }
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                self.ore.clone()
+            }
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, c, st)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, c, st)
+            }
+            fn make_render_path(&mut self, p: RawPath, fr: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(p, fr)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(&mut self, b: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(b)
+            }
+        }
+
+        let make_ore = |inline: Option<Weak<RefCell<dyn nux_ore_metal::context::ContextApi>>>| -> OreContextHandle {
+            Rc::new(RefCell::new(StubOre {
+                base: nux_ore_metal::new_context_backend_base(
+                    nux_ore_metal::types::Features::default(),
+                    None,
+                ),
+                inline,
+            }))
+        };
+
+        let ore_a = make_ore(None);
+        let ore_a_wrapper = make_ore(Some(Rc::downgrade(&ore_a)));
+        let ore_b = make_ore(None);
+
+        let mut fac_a_direct = DomainFactory {
+            inner: NullFactory,
+            ore: Some(Rc::clone(&ore_a)),
+        };
+        let mut fac_a_wrapped_ore = DomainFactory {
+            inner: NullFactory,
+            ore: Some(Rc::clone(&ore_a_wrapper)),
+        };
+        let mut fac_b_direct = DomainFactory {
+            inner: NullFactory,
+            ore: Some(Rc::clone(&ore_b)),
+        };
+        let mut host = CountingHost { allocations: 0 };
+        let mut pool = OffscreenTargetPool::new();
+
+        // 1. Seed canvas on Domain A (direct ORE A).
+        pool.sync_render_domain(&mut fac_a_direct);
+        pool.begin_frame();
+        let c0 = pool.acquire(&mut host, 64, 64).unwrap();
+        let c0_ptr = Rc::as_ptr(&c0);
+        let c0_weak = Rc::downgrade(&c0);
+        drop(c0);
+        assert_eq!(pool.retained_count(), 1);
+
+        // 2. Ephemeral wrapper forwarding to the SAME underlying ORE A must NOT clear the pool!
+        pool.sync_render_domain(&mut fac_a_wrapped_ore);
+        pool.begin_frame();
+        let c1 = pool.acquire(&mut host, 64, 64).unwrap();
+        assert_eq!(Rc::as_ptr(&c1), c0_ptr);
+        assert_eq!(host.allocations, 1);
+        drop(c1);
+
+        // 3. Switching to a different ORE B via RenderCanvasPool::sync_render_domain MUST clear!
+        RenderCanvasPool::sync_render_domain(&mut pool, &mut fac_b_direct);
+        assert_eq!(
+            pool.retained_count(),
+            0,
+            "switching ORE context must immediately evict old-domain pooled canvases"
+        );
+        assert!(
+            c0_weak.upgrade().is_none(),
+            "old-domain pooled canvas must be dropped on ORE switch"
+        );
+        pool.begin_frame();
+        let c2 = pool.acquire(&mut host, 64, 64).unwrap();
+        assert_eq!(host.allocations, 2);
+        drop(c2);
+
+        // 4. Switching between two PersistentFactory render contexts (even with ore == None)
+        //    MUST also clear old-domain pooled canvases!
+        let mut pf1 = PersistentFactory::new(DomainFactory {
+            inner: NullFactory,
+            ore: None,
+        });
+        let mut pf2 = PersistentFactory::new(DomainFactory {
+            inner: NullFactory,
+            ore: None,
+        });
+        pool.sync_render_domain(&mut pf1);
+        pool.begin_frame();
+        let p1_c = pool.acquire(&mut host, 64, 64).unwrap();
+        let p1_weak = Rc::downgrade(&p1_c);
+        drop(p1_c);
+        assert_eq!(pool.retained_count(), 1);
+        let allocs_before_pf_switch = host.allocations;
+        // Same PersistentFactory clone preserves the pool:
+        let mut pf1_clone = pf1.clone();
+        pool.sync_render_domain(&mut pf1_clone);
+        assert_eq!(pool.retained_count(), 1);
+        // Distinct PersistentFactory clears immediately:
+        pool.sync_render_domain(&mut pf2);
+        assert_eq!(
+            pool.retained_count(),
+            0,
+            "switching PersistentFactory render_context must evict old-domain pooled canvases"
+        );
+        assert!(
+            p1_weak.upgrade().is_none(),
+            "old PersistentFactory pooled canvas must be dropped on render_context switch"
+        );
+        pool.begin_frame();
+        let p2_c = pool.acquire(&mut host, 64, 64).unwrap();
+        assert_eq!(host.allocations, allocs_before_pf_switch + 1);
+        drop(p2_c);
     }
 }

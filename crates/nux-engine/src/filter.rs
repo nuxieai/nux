@@ -1023,7 +1023,7 @@ impl FilterTable {
     pub fn retire_filter_into_pool<'p>(
         &mut self,
         id: FilterId,
-        mut pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+        pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
     ) {
         let idx = id.as_usize();
         let owner_node = {
