@@ -117,6 +117,28 @@ enum AnswerAgainst {
     Stated(Vec<Ty>),
 }
 
+/// Precomputed per-component reachability index for test-step element `id`
+/// lookups: interns every `id` string occurring in any component's view or tag
+/// table to a dense `u32` and propagates reachability upward along component
+/// use edges so icon/SVG subtrees without matching `id`s are skipped in O(1).
+pub(super) struct ComponentIdIndex {
+    intern: HashMap<String, u32>,
+    reachable_ids: Vec<std::collections::BTreeSet<u32>>,
+    reachable_incomplete: Vec<bool>,
+}
+
+impl ComponentIdIndex {
+    fn may_contain(&self, comp: usize, id: &str) -> bool {
+        if self.reachable_incomplete.get(comp).copied().unwrap_or(false) {
+            return true;
+        }
+        let Some(&sym) = self.intern.get(id) else {
+            return false;
+        };
+        self.reachable_ids.get(comp).is_some_and(|set| set.contains(&sym))
+    }
+}
+
 /// One descent step collected while walking a presented screen's view tree.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum RawStep {
@@ -2060,6 +2082,10 @@ impl<'a> Checker<'a> {
             return None;
         }
 
+        if self.test_id_index.is_none() {
+            self.test_id_index = Some(self.build_component_id_index());
+        }
+
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut cand_index: HashMap<CandidateKey, usize> = HashMap::new();
         let mut left_out = false;
@@ -2068,6 +2094,9 @@ impl<'a> Checker<'a> {
         let mut visited_ids: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
         for component in self.meter.each(presented.iter().copied()) {
+            if !self.component_may_contain_id(component, &id.text) {
+                continue;
+            }
             let Some(info) = self.components.get(component) else { continue };
             let mut active_comps = vec![component];
             let mut steps = Vec::new();
@@ -2872,6 +2901,193 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn component_may_contain_id(&self, comp: usize, id: &str) -> bool {
+        self.test_id_index.as_ref().is_none_or(|index| index.may_contain(comp, id))
+    }
+
+    fn build_component_id_index(&self) -> ComponentIdIndex {
+        let count = self.components.len();
+        let mut intern: HashMap<String, u32> = HashMap::new();
+        let mut reachable_ids: Vec<std::collections::BTreeSet<u32>> = self.meter.each(0..count).map(|_| std::collections::BTreeSet::new()).collect();
+        let mut reachable_incomplete: Vec<bool> = self.meter.each(0..count).map(|_| false).collect();
+        let mut parents: Vec<Vec<usize>> = self.meter.each(0..count).map(|_| Vec::new()).collect();
+
+        for comp_idx in self.meter.each(0..count) {
+            let Some(info) = self.components.get(comp_idx) else { continue };
+            reachable_incomplete[comp_idx] = self.incomplete_component(comp_idx);
+            let mut own = std::collections::BTreeSet::new();
+            if let Some(view_syntax) = info.view_syntax {
+                self.ids_in(view_syntax, &mut |name, _| {
+                    own.insert(self.intern_test_id(&mut intern, name));
+                });
+            }
+            for tag in self.meter.each(&info.host_tags) {
+                if let Some(id) = &tag.id {
+                    own.insert(self.intern_test_id(&mut intern, &id.text));
+                }
+            }
+            let mut seen_children = std::collections::BTreeSet::new();
+            let mut direct_children = Vec::new();
+            self.scan_component_ids_and_children(
+                &info.view,
+                &mut intern,
+                &mut own,
+                &mut seen_children,
+                &mut direct_children,
+            );
+            reachable_ids[comp_idx] = own;
+            for child in self.meter.each(direct_children) {
+                if let Some(p) = parents.get_mut(child) {
+                    p.push(comp_idx);
+                }
+            }
+        }
+
+        // Propagate `reachable_incomplete` upward along reverse component-use edges.
+        let mut inc_queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+        for (comp_idx, is_inc) in self.meter.each(reachable_incomplete.iter().copied().enumerate()) {
+            if is_inc {
+                inc_queue.push_back(comp_idx);
+            }
+        }
+        while let Some(c) = inc_queue.pop_front() {
+            if !self.meter.charge(1) {
+                break;
+            }
+            for parent in self.meter.each(parents[c].iter().copied()) {
+                if !reachable_incomplete[parent] {
+                    reachable_incomplete[parent] = true;
+                    inc_queue.push_back(parent);
+                }
+            }
+        }
+
+        // Propagate interned `u32` ID symbols upward along reverse component-use edges.
+        let mut id_queue: std::collections::VecDeque<(usize, u32)> = std::collections::VecDeque::new();
+        for (comp_idx, set) in self.meter.each(reachable_ids.iter().enumerate()) {
+            for &sym in self.meter.each(set) {
+                id_queue.push_back((comp_idx, sym));
+            }
+        }
+        while let Some((c, sym)) = id_queue.pop_front() {
+            if !self.meter.charge(1) {
+                break;
+            }
+            for parent in self.meter.each(parents[c].iter().copied()) {
+                if reachable_ids[parent].insert(sym) {
+                    id_queue.push_back((parent, sym));
+                }
+            }
+        }
+
+        ComponentIdIndex {
+            intern,
+            reachable_ids,
+            reachable_incomplete,
+        }
+    }
+
+    fn intern_test_id(&self, intern: &mut HashMap<String, u32>, name: &str) -> u32 {
+        if let Some(&sym) = intern.get(name) {
+            return sym;
+        }
+        let next = u32::try_from(intern.len()).unwrap_or(u32::MAX);
+        self.meter.charge(name.len().saturating_add(1));
+        intern.insert(name.to_owned(), next);
+        next
+    }
+
+    fn scan_component_ids_and_children(
+        &self,
+        nodes: &[ViewNode],
+        intern: &mut HashMap<String, u32>,
+        own: &mut std::collections::BTreeSet<u32>,
+        seen_children: &mut std::collections::BTreeSet<usize>,
+        direct_children: &mut Vec<usize>,
+    ) {
+        for node in self.meter.each(nodes) {
+            match node {
+                ViewNode::Element(el) => {
+                    if let Some(named) = &el.id {
+                        own.insert(self.intern_test_id(intern, &named.text));
+                    }
+                    self.scan_component_ids_and_children(&el.children, intern, own, seen_children, direct_children);
+                }
+                ViewNode::Use(used) => {
+                    if let Some(named) = &used.id {
+                        own.insert(self.intern_test_id(intern, &named.text));
+                    }
+                    if seen_children.insert(used.component.0) {
+                        direct_children.push(used.component.0);
+                    }
+                    self.scan_component_ids_and_children(&used.children, intern, own, seen_children, direct_children);
+                }
+                ViewNode::For(row) => {
+                    if row.inline {
+                        self.scan_component_ids_and_children(&row.body, intern, own, seen_children, direct_children);
+                    } else {
+                        if let Some(named) = &row.row.id {
+                            own.insert(self.intern_test_id(intern, &named.text));
+                        }
+                        if seen_children.insert(row.row.component.0) {
+                            direct_children.push(row.row.component.0);
+                        }
+                        self.scan_component_ids_and_children(&row.row.children, intern, own, seen_children, direct_children);
+                    }
+                }
+                ViewNode::If { then, otherwise, .. } => {
+                    self.scan_component_ids_and_children(core::slice::from_ref(then.as_ref()), intern, own, seen_children, direct_children);
+                    if let Some(otherwise) = otherwise {
+                        self.scan_component_ids_and_children(core::slice::from_ref(otherwise.as_ref()), intern, own, seen_children, direct_children);
+                    }
+                }
+                ViewNode::Match { cases, .. } => {
+                    for case in self.meter.each(cases) {
+                        self.scan_component_ids_and_children(core::slice::from_ref(&case.shows), intern, own, seen_children, direct_children);
+                    }
+                }
+                ViewNode::Children { .. } => {}
+            }
+        }
+    }
+
+    fn nodes_may_contain_id(&self, nodes: &[ViewNode], id: &str) -> bool {
+        for node in self.meter.each(nodes) {
+            let found = match node {
+                ViewNode::Element(el) => {
+                    el.id.as_ref().is_some_and(|named| named.text == id)
+                        || self.nodes_may_contain_id(&el.children, id)
+                }
+                ViewNode::Use(used) => {
+                    used.id.as_ref().is_some_and(|named| named.text == id)
+                        || self.nodes_may_contain_id(&used.children, id)
+                        || self.component_may_contain_id(used.component.0, id)
+                }
+                ViewNode::For(row) => {
+                    if row.inline {
+                        self.nodes_may_contain_id(&row.body, id)
+                    } else {
+                        row.row.id.as_ref().is_some_and(|named| named.text == id)
+                            || self.nodes_may_contain_id(&row.row.children, id)
+                            || self.component_may_contain_id(row.row.component.0, id)
+                    }
+                }
+                ViewNode::If { then, otherwise, .. } => {
+                    self.nodes_may_contain_id(core::slice::from_ref(then.as_ref()), id)
+                        || otherwise.as_ref().is_some_and(|o| self.nodes_may_contain_id(core::slice::from_ref(o.as_ref()), id))
+                }
+                ViewNode::Match { cases, .. } => {
+                    self.meter.each(cases).any(|case| self.nodes_may_contain_id(core::slice::from_ref(&case.shows), id))
+                }
+                ViewNode::Children { .. } => false,
+            };
+            if found {
+                return true;
+            }
+        }
+        false
+    }
+
     fn charge_row_key(&self, key: &RowKeyLiteral) {
         if let RowKeyLiteral::Text(s) = key {
             self.meter.charge(s.len().saturating_add(1));
@@ -3242,7 +3458,7 @@ impl<'a> Checker<'a> {
                 } else {
                     false
                 };
-                if !used.children.is_empty() {
+                if !used.children.is_empty() && self.nodes_may_contain_id(&used.children, id) {
                     let placements = self.receiver_slot_placements(used.component.0);
                     for placement in self.meter.each(placements) {
                         let saved_keys = for_keys.len();
@@ -3284,6 +3500,7 @@ impl<'a> Checker<'a> {
                 let target_comp = used.component.0;
                 if !active_comps.contains(&target_comp)
                     && active_comps.len() < crate::limits::MAX_LEVELS
+                    && self.component_may_contain_id(target_comp, id)
                     && let Some(child_info) = self.components.get(target_comp)
                 {
                     if self.incomplete_component(target_comp) {
@@ -3397,7 +3614,7 @@ impl<'a> Checker<'a> {
                     } else {
                         false
                     };
-                    if !row.row.children.is_empty() {
+                    if !row.row.children.is_empty() && self.nodes_may_contain_id(&row.row.children, id) {
                         let placements = self.receiver_slot_placements(row.row.component.0);
                         for placement in self.meter.each(placements) {
                             let saved_keys = for_keys.len();
@@ -3440,6 +3657,7 @@ impl<'a> Checker<'a> {
                     let row_comp = row.row.component.0;
                     if !active_comps.contains(&row_comp)
                         && active_comps.len() < crate::limits::MAX_LEVELS
+                        && self.component_may_contain_id(row_comp, id)
                         && let Some(row_info) = self.components.get(row_comp)
                     {
                         if self.incomplete_component(row_comp) {

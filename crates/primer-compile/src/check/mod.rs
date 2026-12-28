@@ -2677,6 +2677,8 @@ pub(crate) struct Checker<'a> {
     deferred_flat_blocks: Vec<usize>,
     /// Deferred flat blocks whose plain-box resolution raised refusals.
     deferred_flat_failed: HashSet<usize>,
+    /// Lazily-built per-component reachability index for Phase 8 test element `id` resolution.
+    test_id_index: Option<test::ComponentIdIndex>,
     /// Deferred flat blocks resolved by at least one graphics element.
     resolved_graphics_flat: HashSet<usize>,
     /// Deferred headings `(keyframes_index, heading_index)` resolved by a
@@ -3263,6 +3265,7 @@ impl<'a> Checker<'a> {
             deferred_failed: HashSet::new(),
             deferred_flat_blocks: Vec::new(),
             deferred_flat_failed: HashSet::new(),
+            test_id_index: None,
             resolved_graphics_flat: HashSet::new(),
             resolved_graphics_headings: HashSet::new(),
             graphics_contracts: HashMap::new(),
