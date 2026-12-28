@@ -121,6 +121,24 @@ struct NuxFrame {
     pointer_x: f32,
     pointer_y: f32,
     pointer_down: f32,
+};
+
+struct NuxVert {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+"#;
+
+const GROUP0_FRAME_STRUCT_LAYER_SUBRECT_PRELUDE: &str = r#"// --- Nuxie Engine Group 0 Frame Prelude ---
+struct NuxFrame {
+    time: f32,
+    dt: f32,
+    width: f32,
+    height: f32,
+    pixel_ratio: f32,
+    pointer_x: f32,
+    pointer_y: f32,
+    pointer_down: f32,
     _nux_scroll: vec2<f32>,
     _nux_pad0: vec2<f32>,
     _nux_safe_area: vec4<f32>,
@@ -138,13 +156,11 @@ const GROUP0_LAYER_SUBRECT_HELPERS: &str = r#"fn _nux_layer_uv(uv: vec2<f32>) ->
     let _nux_s = nux._nux_layer_uv_scale_min.xy;
     let _nux_lo = nux._nux_layer_uv_scale_min.zw;
     let _nux_hi = nux._nux_layer_uv_max.xy;
-    let _nux_has_scale = _nux_s.x > 0.0 && _nux_s.y > 0.0;
-    return select(uv, clamp(uv * _nux_s, _nux_lo, _nux_hi), _nux_has_scale);
+    return select(uv, clamp(uv * _nux_s, _nux_lo, _nux_hi), all(_nux_s > vec2<f32>(0.0)));
 }
 fn _nux_layer_grad(d: vec2<f32>) -> vec2<f32> {
     let _nux_s = nux._nux_layer_uv_scale_min.xy;
-    let _nux_has_scale = _nux_s.x > 0.0 && _nux_s.y > 0.0;
-    return select(d, d * _nux_s, _nux_has_scale);
+    return select(d, d * _nux_s, all(_nux_s > vec2<f32>(0.0)));
 }
 "#;
 
@@ -2755,8 +2771,13 @@ fn prepare_hook_wgsl_with_layer_subrect(
     let rewrote_layer_subrect = rewritten_body.is_some();
     let effective_authored_body = rewritten_body.as_deref().unwrap_or(authored_body);
 
+    let frame_prelude = if rewrote_layer_subrect {
+        GROUP0_FRAME_STRUCT_LAYER_SUBRECT_PRELUDE
+    } else {
+        GROUP0_FRAME_STRUCT_PRELUDE
+    };
     let mut out = String::with_capacity(
-        effective_authored_body.len() + GROUP0_FRAME_STRUCT_PRELUDE.len() + 2048,
+        effective_authored_body.len() + frame_prelude.len() + 2048,
     );
     let directive_range_in_expanded = 0..directives.len();
     if !directives.is_empty() {
@@ -2765,7 +2786,7 @@ fn prepare_hook_wgsl_with_layer_subrect(
             out.push('\n');
         }
     }
-    out.push_str(GROUP0_FRAME_STRUCT_PRELUDE);
+    out.push_str(frame_prelude);
     if uses_nux_ident || rewrote_layer_subrect {
         out.push_str(GROUP0_FRAME_BINDING);
     }

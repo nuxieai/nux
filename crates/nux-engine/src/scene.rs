@@ -31923,8 +31923,8 @@ mod tests {
         assert_eq!(allocs.get(), 1);
         assert_eq!(
             last_dims.get(),
-            (320, 192),
-            "isolation capture must scale by 3x DPR (300x150) and round up to 64px bucket (320x192)"
+            (300, 150),
+            "isolation capture must scale by 3x DPR"
         );
 
         let stats3 = scene.draw(&mut renderer, &mut factory);
@@ -32150,8 +32150,8 @@ mod tests {
         );
         assert_eq!(
             last_dims.get(),
-            (128, 128),
-            "capture bounds must expand to include unclipped Shape geometry (120x90 -> 64px bucket 128x128)"
+            (120, 90),
+            "capture bounds must expand to include unclipped Shape geometry"
         );
     }
 
@@ -32604,12 +32604,24 @@ mod tests {
         assert_eq!(allocs.get(), 1);
         assert_eq!(
             last_dims.get(),
-            (256, 256),
-            "PushFilter must expand capture bounds by 3*blur halo, scale by DPI (248x208), and round up to 64px bucket (256x256)"
+            (248, 208),
+            "PushFilter must expand capture bounds by 3*blur halo and scale by DPI"
         );
-        // Varying box bounds within the same 64px bucket (248x208 -> 254x216 -> 240x200)
-        // must reuse the same pooled canvas with zero new allocations.
-        for (bw, bh) in [(103.0f32, 84.0f32), (96.0, 76.0), (100.0, 80.0)] {
+        // Active resize triggers 64px bucketing once (254x216 -> 320x256), and all
+        // subsequent variations inside that bucket incur ZERO warm allocations.
+        {
+            let mut b_grow = NxcbBuilder::new();
+            b_grow
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 103.0)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 84.0);
+            scene.apply_command_buffer(&b_grow.finish()).expect("grow");
+            scene.advance(0.0);
+            let mut rv = factory.inner.make_renderer();
+            let _ = scene.draw(&mut rv, &mut factory);
+            assert_eq!(allocs.get(), 2);
+            assert_eq!(last_dims.get(), (320, 256));
+        }
+        for (bw, bh) in [(108.0f32, 88.0f32), (96.0, 76.0), (105.0, 82.0), (100.0, 80.0)] {
             let mut b_var = NxcbBuilder::new();
             b_var
                 .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, bw)
@@ -32620,8 +32632,8 @@ mod tests {
             let _ = scene.draw(&mut rv, &mut factory);
             assert_eq!(
                 allocs.get(),
-                1,
-                "varying filter bounds ({bw}x{bh}) within 64px bucket must incur 0 new canvas allocs"
+                2,
+                "varying filter bounds ({bw}x{bh}) within warmed 64px bucket must incur 0 new canvas allocs"
             );
         }
 
@@ -39810,13 +39822,24 @@ mod tests {
             assert_eq!(allocs.get(), 1);
             assert_eq!(
                 dims.borrow().as_slice(),
-                &[(192, 128)],
-                "PushShaderEffect with supports_layer_subrect must allocate 64px-bucketed 192x128"
+                &[(145, 95)],
+                "cold PushShaderEffect mount allocates exact 145x95 without wasting padding"
             );
 
-            // Vary dimensions inside 192x128 bucket and slack (130x110 -> 120x80 -> 188x122):
-            // ZERO new offscreen target allocations!
-            for (bw, bh) in [(130.0f32, 110.0f32), (120.0, 80.0), (188.0, 122.0), (145.0, 95.0)] {
+            // First resize (150x100) triggers 64px bucketing -> 192x192 (or 192x128:
+            // 150+32=182->192, 100+32=132->192) once; every subsequent variation and
+            // opposing-axis rotation inside that bucket incurs ZERO new warm allocs!
+            {
+                let mut bg = NxcbBuilder::new();
+                bg.set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 150.0)
+                    .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0);
+                scene.apply_command_buffer(&bg.finish()).expect("grow");
+                scene.advance(0.0);
+                let _ = scene.draw(&mut r, &mut factory);
+                assert_eq!(allocs.get(), 2);
+                assert_eq!(dims.borrow().last().copied(), Some((192, 192)));
+            }
+            for (bw, bh) in [(130.0f32, 110.0f32), (188.0, 122.0), (160.0, 140.0), (120.0, 80.0), (145.0, 95.0)] {
                 let mut bm = NxcbBuilder::new();
                 bm.set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, bw)
                     .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, bh);
@@ -39825,11 +39848,11 @@ mod tests {
                 let _ = scene.draw(&mut r, &mut factory);
                 assert_eq!(
                     allocs.get(),
-                    1,
-                    "varying PushShaderEffect bounds ({bw}x{bh}) must reuse pooled 192x128 target"
+                    2,
+                    "varying PushShaderEffect bounds ({bw}x{bh}) must reuse warmed 64px bucket with 0 warm allocs"
                 );
             }
-            assert_eq!(scene.draw_order.target_pool().retained_count(), 1);
+            assert_eq!(scene.draw_order.target_pool().retained_count(), 2);
         }
 
         // Dropping `Scene` must drop `OffscreenTargetPool` and release every pooled canvas handle!

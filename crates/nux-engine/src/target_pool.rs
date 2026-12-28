@@ -287,18 +287,23 @@ impl OffscreenTargetPool {
         Some(handle)
     }
 
-    /// Leases a 64px-bucketed offscreen canvas covering at least `(width, height)`
-    /// (clamped to `max_dim`), eliminating per-frame GPU texture/PLS thrashing
-    /// across animating, springing, rotating, and viewport-clamped capture bounds:
+    /// Leases an offscreen canvas covering at least `(width, height)` (clamped
+    /// to `max_dim`), eliminating per-frame GPU texture/PLS thrashing across
+    /// animating, springing, rotating, and viewport-clamped capture bounds while
+    /// preserving exact-first allocation on cold mounts so sibling captures near
+    /// the pool limit are never starved:
     ///
     /// 1. Exact `(width, height)` hit in `available` -> immediate reuse (`slack = 0`).
     /// 2. Canonical 64px bucket `(round_up_bucket_dim(width), round_up_bucket_dim(height))`
     ///    hit in `available` -> immediate reuse with zero allocation.
     /// 3. Smallest covering `available` canvas within `+128px` slack on each axis
     ///    -> reuse with zero allocation (handles shrinking/oscillating bounds).
-    /// 4. Allocates the canonical 64px bucket `(bucket_w, bucket_h)` when within
-    ///    `max_bucket_bytes` and pool-wide slack reservation, falling back cleanly
-    ///    to exact `(width, height)` when tight budgets or host limits forbid slack.
+    /// 4. If a recently-used (`age <= 4`) `available` canvas within `±128px` on
+    ///    both axes was just outgrown on at least one axis (including opposing-axis
+    ///    rotations where width grows while height shrinks), allocates a 64px-bucketed
+    ///    canvas covering both prior and current bounds (+32px minimum headroom on
+    ///    the growing axis, clamped to `max_dim`), bounded by `max_bucket_bytes` and
+    ///    the pool-wide slack reservation; otherwise allocates exact `(width, height)`.
     ///
     /// Returns `(canvas, actual_width, actual_height)`.
     pub fn acquire_bucketed(
@@ -419,23 +424,69 @@ impl OffscreenTargetPool {
             return Some((handle, ew, eh));
         }
 
-        // 4. Allocate the canonical 64px bucket when affordable within `bucket_cap`,
-        //    remaining pool slack, and active `in_use` budget; otherwise fall back
-        //    to exact `(width, height)`.
-        let in_use_bytes = self
-            .in_use
-            .iter()
-            .fold(0u64, |acc, e| acc.saturating_add(e.bytes));
-        let bucket_bytes = u64::from(bucket_w)
-            .checked_mul(u64::from(bucket_h))
-            .and_then(|px| px.checked_mul(4));
-        let (alloc_w, alloc_h) = if bucket_bytes.is_some_and(|b| {
-            let slack = b.saturating_sub(exact_bytes);
-            b <= bucket_cap
-                && slack <= remaining_pool_slack
-                && in_use_bytes.saturating_add(b) <= self.max_bytes
-        }) {
-            (bucket_w, bucket_h)
+        // 4. Detect active resize from a recently-used nearby canvas (including
+        //    opposing-axis rotations where width grows while height shrinks) and
+        //    allocate a 64px-bucketed target covering both prior and current extents.
+        //    Cold mounts (no recent nearby canvas) allocate exact `(width, height)`
+        //    so sibling captures near the 64 MiB limit are never starved on Frame 0
+        //    and static non-animating elements waste zero padding VRAM.
+        const RESIZE_HISTORY_FRAMES: u64 = 4;
+        const GROW_MIN_HEADROOM_PX: u32 = 32;
+        let prior_resize = if remaining_pool_slack > 0 {
+            self.available
+                .iter()
+                .filter(|e| {
+                    Rc::strong_count(&e.canvas) == 1
+                        && self.frame_counter.saturating_sub(e.last_used_frame)
+                            <= RESIZE_HISTORY_FRAMES
+                        && (e.width < width || e.height < height)
+                        && width.abs_diff(e.width) <= MAX_SLACK
+                        && height.abs_diff(e.height) <= MAX_SLACK
+                })
+                .min_by_key(|e| {
+                    u64::from(width.abs_diff(e.width))
+                        .saturating_add(u64::from(height.abs_diff(e.height)))
+                })
+                .map(|e| (e.width, e.height))
+        } else {
+            None
+        };
+        let (alloc_w, alloc_h) = if let Some((prev_w, prev_h)) = prior_resize {
+            let clamped_max_w = max_dim.max(width);
+            let clamped_max_h = max_dim.max(height);
+            let target_w = if width > prev_w {
+                round_up_bucket_dim(
+                    width.saturating_add(GROW_MIN_HEADROOM_PX).min(clamped_max_w),
+                    clamped_max_w,
+                )
+            } else {
+                round_up_bucket_dim(width.max(prev_w).min(clamped_max_w), clamped_max_w)
+            };
+            let target_h = if height > prev_h {
+                round_up_bucket_dim(
+                    height.saturating_add(GROW_MIN_HEADROOM_PX).min(clamped_max_h),
+                    clamped_max_h,
+                )
+            } else {
+                round_up_bucket_dim(height.max(prev_h).min(clamped_max_h), clamped_max_h)
+            };
+            let in_use_bytes = self
+                .in_use
+                .iter()
+                .fold(0u64, |acc, e| acc.saturating_add(e.bytes));
+            let bucket_bytes = u64::from(target_w)
+                .checked_mul(u64::from(target_h))
+                .and_then(|px| px.checked_mul(4));
+            if bucket_bytes.is_some_and(|b| {
+                let slack = b.saturating_sub(exact_bytes);
+                b <= bucket_cap
+                    && slack <= remaining_pool_slack
+                    && in_use_bytes.saturating_add(b) <= self.max_bytes
+            }) {
+                (target_w, target_h)
+            } else {
+                (width, height)
+            }
         } else {
             (width, height)
         };
@@ -667,46 +718,44 @@ mod tests {
         let mut pool = OffscreenTargetPool::new();
         let mut host = CountingHost { allocations: 0 };
 
-        // 1. Initial capture rounds up to canonical 64px bucket (300x150 -> 320x192).
+        // 1. Cold mount allocates exact (300x150) with zero wasted padding.
         pool.begin_frame();
         let r0 = pool.acquire_for_isolation(&mut host, 300, 150, 4096);
         assert!(r0.is_some(), "initial isolation acquire should succeed");
         if let Some((c0, w0, h0)) = r0 {
-            assert_eq!((w0, h0), (320, 192));
+            assert_eq!((w0, h0), (300, 150));
             assert_eq!(host.allocations, 1);
             drop(c0);
         }
 
-        // 2. Varying sizes within the same 64px bucket or shrinking within +128px slack
-        //    reuse the exact same pooled target with ZERO new allocations.
-        for (req_w, req_h) in [(290, 140), (305, 155), (320, 192), (240, 110)] {
-            pool.begin_frame();
-            let r = pool.acquire_for_isolation(&mut host, req_w, req_h, 4096);
-            assert!(r.is_some(), "bucketed/slack reuse acquire should succeed");
-            if let Some((c, w, h)) = r {
-                assert_eq!((w, h), (320, 192));
-                assert_eq!(host.allocations, 1);
-                drop(c);
-            }
+        // 2. Shrinking within 128px slack reuses exact (300x150) with zero allocations.
+        pool.begin_frame();
+        let r1 = pool.acquire_for_isolation(&mut host, 260, 120, 4096);
+        assert!(r1.is_some(), "shrink reuse acquire should succeed");
+        if let Some((c1, w1, h1)) = r1 {
+            assert_eq!((w1, h1), (300, 150));
+            assert_eq!(host.allocations, 1);
+            drop(c1);
         }
 
-        // 3. Crossing above 320x192 allocates the next canonical 64px bucket (384x256).
+        // 3. Active resize (305x155) detects nearby 300x150 and allocates 64px-bucketed
+        //    headroom (round_up(305+32)=384, round_up(155+32)=192).
         pool.begin_frame();
-        let r2 = pool.acquire_for_isolation(&mut host, 325, 200, 4096);
-        assert!(r2.is_some(), "next bucket acquire should succeed");
+        let r2 = pool.acquire_for_isolation(&mut host, 305, 155, 4096);
+        assert!(r2.is_some(), "resize bucket acquire should succeed");
         if let Some((c2, w2, h2)) = r2 {
-            assert_eq!((w2, h2), (384, 256));
+            assert_eq!((w2, h2), (384, 192));
             assert_eq!(host.allocations, 2);
             drop(c2);
         }
 
-        // 4. Subsequent growth steps up to (384, 256) reuse with zero allocations.
-        for (req_w, req_h) in [(330, 205), (350, 220), (384, 256)] {
+        // 4. Subsequent variations up to (384, 192) reuse the pooled bucket with ZERO allocs.
+        for (req_w, req_h) in [(320, 165), (350, 180), (384, 192), (310, 140)] {
             pool.begin_frame();
             let r = pool.acquire_for_isolation(&mut host, req_w, req_h, 4096);
             assert!(r.is_some(), "bucketed reuse acquire should succeed");
             if let Some((c, w, h)) = r {
-                assert_eq!((w, h), (384, 256));
+                assert_eq!((w, h), (384, 192));
                 assert_eq!(host.allocations, 2);
                 drop(c);
             }
@@ -714,10 +763,10 @@ mod tests {
 
         // 5. Bucket rounding clamped to `max_dim` never exceeds `max_dim`.
         pool.begin_frame();
-        let r3 = pool.acquire_for_isolation(&mut host, 390, 260, 400);
+        let r3 = pool.acquire_for_isolation(&mut host, 390, 200, 400);
         assert!(r3.is_some(), "clamped growth acquire should succeed");
         if let Some((c3, w3, h3)) = r3 {
-            assert_eq!((w3, h3), (400, 320));
+            assert_eq!((w3, h3), (400, 256));
             assert_eq!(host.allocations, 3);
             drop(c3);
         }
@@ -725,71 +774,59 @@ mod tests {
 
     #[test]
     fn bucketed_pool_reuses_within_64px_bucket_and_across_rotations_with_zero_warm_allocs() {
+        // 1. Starting at 120x80 -> 145x95 -> 130x110 allocates exact cold 120x80, then
+        //    buckets on first resize (145x95 -> 192x128), and incurs ZERO warm allocations
+        //    across repeated variations inside the bucket.
         let mut pool = OffscreenTargetPool::new();
         let mut host = CountingHost { allocations: 0 };
-
-        // 1. Sizes inside one 64px bucket (129..=192 x 65..=128) + shrinking into slack
-        //    (120x80 <= 192-128 slack) reuse the SAME pooled canvas pointer with 0 warm allocs!
         pool.begin_frame();
-        let (first, bw, bh) = pool.acquire_bucketed(&mut host, 145, 95, 4096).unwrap();
+        let (c0, w0, h0) = pool.acquire_bucketed(&mut host, 120, 80, 4096).unwrap();
+        assert_eq!((w0, h0), (120, 80));
+        drop(c0);
+
+        pool.begin_frame();
+        let (first_bucket, bw, bh) = pool.acquire_bucketed(&mut host, 145, 95, 4096).unwrap();
         assert_eq!((bw, bh), (192, 128));
-        assert_eq!(host.allocations, 1);
-        let first_ptr = Rc::as_ptr(&first);
-        drop(first);
+        assert_eq!(host.allocations, 2);
+        let bucket_ptr = Rc::as_ptr(&first_bucket);
+        drop(first_bucket);
 
-        for (w, h) in [
-            (130, 110),
-            (120, 80),
-            (190, 120),
-            (145, 95),
-            (135, 70),
-            (120, 80),
-            (130, 110),
-        ] {
-            pool.begin_frame();
-            let (c, aw, ah) = pool.acquire_bucketed(&mut host, w, h, 4096).unwrap();
-            assert_eq!((aw, ah), (192, 128));
-            assert_eq!(
-                Rc::as_ptr(&c),
-                first_ptr,
-                "size ({w}x{h}) must reuse the exact same pooled target"
-            );
-            assert_eq!(host.allocations, 1, "expected 0 warm allocs for ({w}x{h})");
-            drop(c);
-        }
-
-        // 2. Starting at 120x80 -> 145x95 -> 130x110 and repeating across frames incurs
-        //    0 warm allocations after warmup.
-        let mut pool2 = OffscreenTargetPool::new();
-        let mut host2 = CountingHost { allocations: 0 };
-        for (w, h) in [(120, 80), (145, 95), (130, 110)] {
-            pool2.begin_frame();
-            let (c, aw, ah) = pool2.acquire_bucketed(&mut host2, w, h, 4096).unwrap();
-            assert!(aw >= w && ah >= h && aw % 64 == 0 && ah % 64 == 0);
-            drop(c);
-        }
-        let warmup_allocs = host2.allocations;
-        assert_eq!(warmup_allocs, 2, "120x80 -> 128x128 and 145x95 -> 192x128");
-        for _ in 0..20 {
-            for (w, h) in [(120, 80), (145, 95), (130, 110)] {
-                pool2.begin_frame();
-                let (c, aw, ah) = pool2.acquire_bucketed(&mut host2, w, h, 4096).unwrap();
+        for _ in 0..10 {
+            for (w, h) in [(130, 110), (190, 125), (145, 95), (135, 70), (120, 80)] {
+                pool.begin_frame();
+                let (c, aw, ah) = pool.acquire_bucketed(&mut host, w, h, 4096).unwrap();
                 assert!(aw >= w && ah >= h);
-                assert_eq!(host2.allocations, warmup_allocs);
+                if (w, h) != (120, 80) {
+                    assert_eq!((aw, ah), (192, 128));
+                    assert_eq!(
+                        Rc::as_ptr(&c),
+                        bucket_ptr,
+                        "size ({w}x{h}) must reuse the exact same 192x128 pooled target"
+                    );
+                }
+                assert_eq!(host.allocations, 2, "expected 0 warm allocs for ({w}x{h})");
                 drop(c);
             }
         }
 
-        // 3. Rotating / aspect-changing bounds (width grows while height shrinks) must NOT
-        //    thrash allocations on every frame.
+        // 2. Rotating / aspect-changing bounds (width grows while height shrinks:
+        //    200x150 -> 202x149 -> ... -> 250x125 -> 196x156) must bucket on the first
+        //    rotation step (256x192) and incur ZERO allocations across all remaining frames.
         let mut rot_pool = OffscreenTargetPool::new();
         let mut rot_host = CountingHost { allocations: 0 };
         rot_pool.begin_frame();
         let (r0, rw, rh) = rot_pool.acquire_bucketed(&mut rot_host, 200, 150, 4096).unwrap();
-        assert_eq!((rw, rh), (256, 192));
-        let rot_ptr = Rc::as_ptr(&r0);
+        assert_eq!((rw, rh), (200, 150));
         drop(r0);
-        for step in 1..=25u32 {
+
+        rot_pool.begin_frame();
+        let (r1, rw1, rh1) = rot_pool.acquire_bucketed(&mut rot_host, 202, 149, 4096).unwrap();
+        assert_eq!((rw1, rh1), (256, 192));
+        assert_eq!(rot_host.allocations, 2);
+        let rot_ptr = Rc::as_ptr(&r1);
+        drop(r1);
+
+        for step in 2..=25u32 {
             rot_pool.begin_frame();
             let req_w = 200 + step * 2;
             let req_h = 150 - step;
@@ -798,9 +835,42 @@ mod tests {
                 .unwrap();
             assert_eq!((aw, ah), (256, 192));
             assert_eq!(Rc::as_ptr(&c), rot_ptr);
-            assert_eq!(rot_host.allocations, 1);
+            assert_eq!(rot_host.allocations, 2);
             drop(c);
         }
+        // Rotating back in the opposing direction (width shrinks, height grows to 156):
+        // STILL hits the 256x192 bucket with ZERO new allocations!
+        rot_pool.begin_frame();
+        let (rb, aw, ah) = rot_pool.acquire_bucketed(&mut rot_host, 196, 156, 4096).unwrap();
+        assert_eq!((aw, ah), (256, 192));
+        assert_eq!(Rc::as_ptr(&rb), rot_ptr);
+        assert_eq!(rot_host.allocations, 2);
+        drop(rb);
+    }
+
+    #[test]
+    fn cold_frame_sibling_captures_near_64mib_limit_are_never_starved() {
+        // Codex P1 regression: three 2364x2364 captures require 67,061,952 bytes exact
+        // (<= 64 MiB = 67,108,864 bytes), whereas bucketing the first two to 2368x2368
+        // would push total to 67,213,376 bytes and drop the third effect on a cold frame.
+        let mut pool = OffscreenTargetPool::new();
+        let mut host = CountingHost { allocations: 0 };
+
+        for frame in 0..3 {
+            pool.begin_frame();
+            let mut active = Vec::new();
+            for idx in 0..3 {
+                let (c, w, h) = pool
+                    .acquire_bucketed(&mut host, 2364, 2364, 4096)
+                    .unwrap_or_else(|| {
+                        panic!("frame {frame} sibling #{idx} (2364x2364) must not be starved")
+                    });
+                assert_eq!((w, h), (2364, 2364));
+                active.push(c);
+            }
+            drop(active);
+        }
+        assert_eq!(host.allocations, 3, "steady-state frames must reuse all 3 exact targets");
     }
 
     #[test]
@@ -808,13 +878,13 @@ mod tests {
         let mut pool = OffscreenTargetPool::new();
         let mut host = CountingHost { allocations: 0 };
 
-        // 1. Burst of 20 same-bucket targets on Frame 1 -> trimmed to hard cap (16) on Frame 2.
+        // 1. Burst of 20 same-size targets on Frame 1 -> trimmed to hard cap (16) on Frame 2.
         pool.begin_frame();
         let mut weaks = Vec::new();
         let mut burst = Vec::new();
         for _ in 0..20 {
             let (c, bw, bh) = pool.acquire_bucketed(&mut host, 140, 90, 4096).unwrap();
-            assert_eq!((bw, bh), (192, 128));
+            assert_eq!((bw, bh), (140, 90));
             weaks.push(Rc::downgrade(&c));
             burst.push(c);
         }
@@ -848,13 +918,16 @@ mod tests {
         );
         assert_eq!(
             pool.total_bytes(),
-            (MAX_IDLE_ENTRIES_PER_BUCKET as u64) * 192 * 128 * 4
+            (MAX_IDLE_ENTRIES_PER_BUCKET as u64) * 140 * 90 * 4
         );
 
-        // 2. `release_unused` unwinds both exact and slack byte accounting accurately.
+        // 2. `release_unused` unwinds both exact and slack byte accounting accurately
+        //    (including bucketed slack from a resize).
         pool.begin_frame();
-        let (unused, _, _) = pool.acquire_bucketed(&mut host, 140, 90, 4096).unwrap();
+        let (unused, uw, uh) = pool.acquire_bucketed(&mut host, 145, 95, 4096).unwrap();
+        assert_eq!((uw, uh), (192, 128));
         assert_eq!(pool.in_use_count(), 1);
+        assert!(pool.curr_frame_slack_bytes > 0);
         pool.release_unused(&unused);
         drop(unused);
         assert_eq!(pool.in_use_count(), 0);

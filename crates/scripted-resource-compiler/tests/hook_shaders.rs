@@ -2037,12 +2037,113 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
         assert!(validate_wgsl_shader_rstb(&fb.rstb).is_ok());
     }
 
-    // 5. Invalid LayerEffect WGSL retains exact authored line number in diagnostics.
-    let bad_wgsl = "@fragment\nfn fs_main(in: NuxVert) -> @location(0) vec4<f32> {\n    let c = textureSample(nux_layer, nux_sampler, in.uv);\n    return c + unknown_ident;\n}\n";
+    // 5. Invalid LayerEffect WGSL retains exact authored line number in diagnostics,
+    //    including when multi-byte UTF-8 emojis follow a rewritten `nux_layer` sample
+    //    (Codex P2 regression: must not slice inside a UTF-8 char boundary).
+    let bad_wgsl = "@fragment\nfn fs_main(in: NuxVert) -> @location(0) vec4<f32> {\n    let a = textureSample(nux_layer, nux_sampler, in.uv);\n    return bad + a; // 🌎🌎🌎🌎\n}\n";
     let err = reflect_hook_wgsl(bad_wgsl, ShaderHookKind::LayerEffect, ShaderGeometryKind::Quad)
-        .expect_err("unknown_ident must fail validation");
+        .expect_err("bad identifier must fail validation without panicking");
     assert!(
         err.to_string().contains("wgsl:4:"),
         "expected authored line 4 in error, got: {err}"
     );
+
+    // 6. Codex P2 regression: an authored spoofed `_nux_layer_uv` that ignores the
+    //    sub-rect scale/clamp must NEVER publish with `supports_layer_subrect = true`.
+    let spoofed_uv = r#"
+fn _nux_layer_uv(uv: vec2<f32>) -> vec2<f32> {
+    let _s = nux.time;
+    return uv;
+}
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return textureSample(nux_layer, nux_sampler, _nux_layer_uv(in.uv));
+}
+"#;
+    let spoofed_pub = assemble_hook_wgsl_publish_artifact(
+        spoofed_uv,
+        ShaderHookKind::LayerEffect,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("authored _nux_layer_uv still compiles unrewritten");
+    assert!(spoofed_pub.interface.reads.uses_layer);
+    assert!(
+        !spoofed_pub.interface.reads.supports_layer_subrect,
+        "spoofed _nux_layer_uv must NEVER get supports_layer_subrect = true"
+    );
+    assert!(validate_wgsl_shader_rstb(&spoofed_pub.rstb).is_ok());
+
+    // 7. Codex P2 regression: an unnamed `@group(0) @binding(1)` texture binding in a
+    //    LayerEffect must NOT be marked `supports_layer_subrect = true`.
+    let unnamed_layer_binding = r#"
+@group(0) @binding(1) var source: texture_2d<f32>;
+@group(0) @binding(2) var source_sampler: sampler;
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return textureSample(source, source_sampler, in.uv);
+}
+"#;
+    let unnamed_pub = assemble_hook_wgsl_publish_artifact(
+        unnamed_layer_binding,
+        ShaderHookKind::LayerEffect,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("unnamed @group(0) @binding(1) LayerEffect compiles");
+    assert!(
+        !unnamed_pub.interface.reads.supports_layer_subrect,
+        "unnamed @group(0) @binding(1) binding must keep supports_layer_subrect = false"
+    );
+    assert!(validate_wgsl_shader_rstb(&unnamed_pub.rstb).is_ok());
+
+    // 8. LayerEffect that provably ignores `@group(0) @binding(1)` sets
+    //    `supports_layer_subrect = true`.
+    let no_layer = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.uv, 0.0, 1.0);
+}
+"#;
+    let no_layer_pub = assemble_hook_wgsl_publish_artifact(
+        no_layer,
+        ShaderHookKind::LayerEffect,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("no-layer LayerEffect compiles");
+    assert!(!no_layer_pub.interface.reads.uses_layer);
+    assert!(no_layer_pub.interface.reads.supports_layer_subrect);
+    assert!(validate_wgsl_shader_rstb(&no_layer_pub.rstb).is_ok());
+
+    // 9. Codex P3 regression: existing 8-arg `NuxFrame(...)` positional constructors
+    //    remain valid on both Surface and LayerEffect (falling back cleanly to the
+    //    unexpanded 8-field NuxFrame struct).
+    let ctor_surface = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let f = NuxFrame(0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0);
+    return vec4<f32>(in.uv, f.width, 1.0);
+}
+"#;
+    let surf_pub = assemble_hook_wgsl_publish_artifact(
+        ctor_surface,
+        ShaderHookKind::Surface,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("8-arg NuxFrame constructor must remain valid on Surface");
+    assert!(validate_wgsl_shader_rstb(&surf_pub.rstb).is_ok());
+
+    let ctor_layer = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let f = NuxFrame(0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0);
+    return textureSample(nux_layer, nux_sampler, in.uv) * f.width;
+}
+"#;
+    let layer_ctor_pub = assemble_hook_wgsl_publish_artifact(
+        ctor_layer,
+        ShaderHookKind::LayerEffect,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("8-arg NuxFrame constructor must fall back cleanly on LayerEffect");
+    assert!(!layer_ctor_pub.interface.reads.supports_layer_subrect);
+    assert!(validate_wgsl_shader_rstb(&layer_ctor_pub.rstb).is_ok());
 }
