@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
@@ -464,12 +464,32 @@ pub(crate) trait DeadCanvasCacheSweeper {
     fn sweep_dead_canvases(&self);
 }
 
+static POOLED_CANVAS_EVICTION_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic counter incremented whenever an `OffscreenTargetPool` evicts or
+/// drops pooled offscreen canvases, allowing scenes and tables to skip
+/// dead-canvas BindGroup sweeps in O(1) on steady-state frames with zero
+/// evictions.
+#[inline]
+pub fn pooled_canvas_eviction_epoch() -> u64 {
+    POOLED_CANVAS_EVICTION_EPOCH.load(Ordering::Relaxed)
+}
+
+/// Records that one or more pooled offscreen canvases were evicted/dropped so
+/// the next eviction-gated sweep on each `OreContext` immediately releases
+/// any dead-canvas BindGroups and wrapped sample views held by culled surfaces.
+#[inline]
+pub fn notify_pooled_canvas_evicted() {
+    POOLED_CANVAS_EVICTION_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
 #[derive(Default)]
-struct SharedCanvasBindGroupRegistry {
+pub(crate) struct SharedCanvasBindGroupRegistry {
     sweepers: Vec<(usize, Weak<dyn DeadCanvasCacheSweeper>)>,
     index_by_id: HashMap<usize, usize>,
     last_sweep_token: Option<std::sync::Weak<AtomicBool>>,
     last_sweep_frame_id: Option<u64>,
+    last_eviction_sweep_epoch: u64,
     immediate_cursor: usize,
 }
 
@@ -529,12 +549,13 @@ impl SharedCanvasBindGroupRegistry {
 pub(crate) fn register_canvas_bg_sweeper(
     ore: &OreContextHandle,
     sweeper: Weak<dyn DeadCanvasCacheSweeper>,
-) {
+) -> Weak<RefCell<SharedCanvasBindGroupRegistry>> {
     let registry = ore
         .borrow()
         .contextBase()
         .sharedCache::<SharedCanvasBindGroupRegistry>();
     registry.borrow_mut().register(sweeper);
+    Rc::downgrade(&registry)
 }
 
 /// Immediately sweeps all `FilterSurfaceState` and `ShaderHookSurfaceState`
@@ -542,12 +563,39 @@ pub(crate) fn register_canvas_bg_sweeper(
 /// releasing native GPU texture backings for any evicted/dropped pooled canvas
 /// even when the caching surface is culled or idle.
 pub fn sweep_dead_canvas_bind_groups(ore: &OreContextHandle) {
+    let epoch = pooled_canvas_eviction_epoch();
     let registry = ore
         .borrow()
         .contextBase()
         .sharedCache::<SharedCanvasBindGroupRegistry>();
     let live = {
         let mut reg = registry.borrow_mut();
+        reg.last_eviction_sweep_epoch = epoch;
+        if reg.sweepers.is_empty() {
+            return;
+        }
+        reg.collect_all_live()
+    };
+    for sweeper in live {
+        sweeper.sweep_dead_canvases();
+    }
+}
+
+/// Sweeps dead-canvas BindGroup caches on `ore` ONLY if one or more pooled
+/// canvases have been evicted since `ore`'s last sweep (O(1) no-op on steady-state
+/// frames and across N sibling scenes sharing `ore`).
+pub fn sweep_dead_canvas_bind_groups_if_evicted(ore: &OreContextHandle) {
+    let epoch = pooled_canvas_eviction_epoch();
+    let registry = ore
+        .borrow()
+        .contextBase()
+        .sharedCache::<SharedCanvasBindGroupRegistry>();
+    let live = {
+        let mut reg = registry.borrow_mut();
+        if reg.last_eviction_sweep_epoch == epoch {
+            return;
+        }
+        reg.last_eviction_sweep_epoch = epoch;
         if reg.sweepers.is_empty() {
             return;
         }
@@ -563,6 +611,7 @@ pub(crate) fn maybe_sweep_dead_canvas_bind_groups_for_frame(
     current_token: Option<&Arc<AtomicBool>>,
     render_frame_id: Option<u64>,
 ) {
+    let epoch = pooled_canvas_eviction_epoch();
     let registry = ore
         .borrow()
         .contextBase()
@@ -570,29 +619,33 @@ pub(crate) fn maybe_sweep_dead_canvas_bind_groups_for_frame(
     let live = {
         let mut reg = registry.borrow_mut();
         if reg.sweepers.is_empty() {
+            reg.last_eviction_sweep_epoch = epoch;
             return;
         }
         if let Some(tok) = current_token {
             let same_frame = reg.last_sweep_token.as_ref().is_some_and(|prev| {
                 prev.strong_count() > 0 && std::ptr::eq(prev.as_ptr(), Arc::as_ptr(tok))
             });
-            if same_frame {
+            if same_frame && reg.last_eviction_sweep_epoch == epoch {
                 return;
             }
             reg.last_sweep_token = Some(Arc::downgrade(tok));
+            reg.last_eviction_sweep_epoch = epoch;
             reg.collect_all_live()
         } else if let Some(fid) = render_frame_id {
-            if reg.last_sweep_frame_id == Some(fid) {
+            if reg.last_sweep_frame_id == Some(fid) && reg.last_eviction_sweep_epoch == epoch {
                 return;
             }
             reg.last_sweep_frame_id = Some(fid);
+            reg.last_eviction_sweep_epoch = epoch;
             reg.collect_all_live()
-        } else if reg.sweepers.len() > 32 {
+        } else if reg.sweepers.len() > 32 && reg.last_eviction_sweep_epoch == epoch {
             // Amortized O(1) window sweep for large stateless/mock immediate
             // callers without a per-context frame clock or commit token.
             const WINDOW: usize = 8;
             reg.collect_window_live(WINDOW)
         } else {
+            reg.last_eviction_sweep_epoch = epoch;
             reg.collect_all_live()
         }
     };
@@ -801,7 +854,7 @@ pub struct ShaderHookSurfaceState {
     ore: Option<WeakOreContextHandle>,
     ore_format: Option<TextureFormat>,
     resources_commit_token: Option<Arc<AtomicBool>>,
-    bg_sweeper_registered: bool,
+    bg_sweeper_registry: Option<Weak<RefCell<SharedCanvasBindGroupRegistry>>>,
     // Consumer-before-producer drop order:
     // 1. Group 0 bind groups + wrapped canvas sample views (weakly registered on OreContext)
     group0_cache: Rc<RefCell<HookGroup0CanvasCache>>,
@@ -834,7 +887,7 @@ impl Default for ShaderHookSurfaceState {
             ore: None,
             ore_format: None,
             resources_commit_token: None,
-            bg_sweeper_registered: false,
+            bg_sweeper_registry: None,
             group0_cache: Rc::new(RefCell::new(HookGroup0CanvasCache::default())),
             cached_group1: Vec::new(),
             front: None,
@@ -897,11 +950,15 @@ impl ShaderHookSurfaceState {
     }
 
     fn ensure_sweeper_registered(&mut self, ore: &OreContextHandle) {
-        if !self.bg_sweeper_registered {
-            let weak: Weak<dyn DeadCanvasCacheSweeper> = Rc::downgrade(&self.group0_cache) as _;
-            register_canvas_bg_sweeper(ore, weak);
-            self.bg_sweeper_registered = true;
+        if self
+            .bg_sweeper_registry
+            .as_ref()
+            .is_some_and(|w| w.strong_count() > 0)
+        {
+            return;
         }
+        let weak: Weak<dyn DeadCanvasCacheSweeper> = Rc::downgrade(&self.group0_cache) as _;
+        self.bg_sweeper_registry = Some(register_canvas_bg_sweeper(ore, weak));
     }
 
     /// Drops cached Group 1 bind groups that retain user `RenderImage`s and
@@ -1338,6 +1395,14 @@ impl ShaderHookGpuCache {
     pub fn sweep_dead_canvas_caches(&self) {
         if let Some(ore) = self.ore.as_ref().and_then(Weak::upgrade) {
             sweep_dead_canvas_bind_groups(&ore);
+        }
+    }
+
+    /// Eviction-gated variant of [`Self::sweep_dead_canvas_caches`]: O(1) no-op
+    /// unless a pooled canvas was evicted since the active `OreContext`'s last sweep.
+    pub fn sweep_dead_canvas_caches_if_evicted(&self) {
+        if let Some(ore) = self.ore.as_ref().and_then(Weak::upgrade) {
+            sweep_dead_canvas_bind_groups_if_evicted(&ore);
         }
     }
 
@@ -1798,7 +1863,7 @@ impl ShaderHookGpuCache {
             state.clear_gpu_resources();
             state.ore = Some(stable_ore_weak(&ore));
             state.ore_format = Some(target_format);
-            state.bg_sweeper_registered = false;
+            state.bg_sweeper_registry = None;
         } else if is_recording
             && state
                 .resources_commit_token
@@ -2437,18 +2502,28 @@ impl ShaderHookGpuCache {
 
                     if !tex_bindings.is_empty() {
                         if step.name.is_none() {
-                            // Legacy single-pass contract: binding 1 gets `nux_layer` or `nux_prev`.
-                            let canvas_opt = params.layer_canvas.or_else(|| {
-                                (params.interface.reads.uses_prev && state.prev_valid)
-                                    .then(|| state.prev.as_ref().map(|t| &t.canvas))
-                                    .flatten()
-                            });
-                            read_views_owned.push(resolve_read_canvas(
-                                canvas_opt,
+                            // Legacy single-pass contract: binding 1 gets `nux_layer`,
+                            // falling back to `nux_prev` if `nux_layer` is absent OR
+                            // fails to wrap while valid feedback history exists.
+                            let mut resolved = resolve_read_canvas(
+                                params.layer_canvas,
                                 &mut *ctx,
                                 &mut g0_cache.cached_canvas_views,
                                 &mut newly_wrapped_canvases,
-                            ));
+                            );
+                            if resolved.is_none()
+                                && params.interface.reads.uses_prev
+                                && state.prev_valid
+                                && let Some(prev_canvas) = state.prev.as_ref().map(|t| &t.canvas)
+                            {
+                                resolved = resolve_read_canvas(
+                                    Some(prev_canvas),
+                                    &mut *ctx,
+                                    &mut g0_cache.cached_canvas_views,
+                                    &mut newly_wrapped_canvases,
+                                );
+                            }
+                            read_views_owned.push(resolved);
                         } else {
                             for read_name in step.reads.iter().take(tex_bindings.len()) {
                                 let canvas_opt = if read_name == NUX_PASS_INPUT_LAYER {
@@ -2671,6 +2746,13 @@ impl ShaderHookGpuCache {
                                     _retained_images: retained_images,
                                     commit_token: entry_token.clone(),
                                 });
+                            } else {
+                                // Drop any superseded Group 1 entry retaining stale user
+                                // images for this layout while leaving the fallback uncached
+                                // so subsequent frames retry wrapping the replacement image.
+                                state.cached_group1.retain(|e| {
+                                    e.key.layout != layout1_key || e._retained_images.is_empty()
+                                });
                             }
                             Some(bg)
                         }
@@ -2830,14 +2912,7 @@ impl ShaderHookGpuCache {
                 }
                 pass.finish();
                 if !skip_draw {
-                    let caches_canvas = !newly_wrapped_canvases.is_empty()
-                        || pending_group0_entry
-                            .as_ref()
-                            .is_some_and(|e| !e.canvas_weaks.is_empty());
-                    if caches_canvas {
-                        state.ensure_sweeper_registered(&ore);
-                    }
-                    {
+                    let has_cached_canvases = {
                         let mut g0_cache = state.group0_cache.borrow_mut();
                         for (canvas, view) in newly_wrapped_canvases {
                             insert_cached_canvas_view(
@@ -2855,6 +2930,14 @@ impl ShaderHookGpuCache {
                                 entry,
                             );
                         }
+                        !g0_cache.cached_canvas_views.is_empty()
+                            || g0_cache
+                                .cached_group0
+                                .iter()
+                                .any(|e| !e.canvas_weaks.is_empty())
+                    };
+                    if has_cached_canvases {
+                        state.ensure_sweeper_registered(&ore);
                     }
                     if let Some(entry) = pending_group1_entry {
                         upsert_cached_group1(
@@ -6010,6 +6093,9 @@ mod tests {
             last_canvas_tex_id: u32,
             last_canvas_view_id: u32,
             last_bg0_id: u32,
+            last_bg0_tex0_id: u32,
+            fail_canvas_wrap_width: Option<u32>,
+            fail_image_wrap_id: Option<u32>,
         }
 
         struct RegisteredStream {
@@ -6178,6 +6264,11 @@ mod tests {
                     } else {
                         s.bg0_allocs += 1;
                         s.last_bg0_id = id;
+                        s.last_bg0_tex0_id = desc
+                            .textures
+                            .first()
+                            .and_then(|t| t.view)
+                            .map_or(0, |v| ore_resource_key(v).deferred_handle);
                     }
                 }
                 Some(
@@ -6201,15 +6292,21 @@ mod tests {
             fn endFrame(&mut self) {}
             fn waitForGPU(&mut self) {}
             fn recordWrapCanvasImage(&mut self, info: CanvasTextureInfo) -> Option<AnyResourceHandle> {
+                if self.stats.borrow().fail_canvas_wrap_width == Some(info.width) {
+                    return None;
+                }
                 self.stats.borrow_mut().wrap_canvas += 1;
                 self.make_dummy_view(info.width, info.height, true)
             }
             fn recordWrapImageView(
                 &mut self,
-                _: u32,
+                id: u32,
                 width: u32,
                 height: u32,
             ) -> Option<AnyResourceHandle> {
+                if self.stats.borrow().fail_image_wrap_id == Some(id) {
+                    return None;
+                }
                 self.stats.borrow_mut().wrap_image += 1;
                 self.make_dummy_view(width, height, false)
             }
@@ -7267,6 +7364,159 @@ mod tests {
                 && swept_explicit.contains(&imm_view_b)
                 && swept_explicit.contains(&imm_tex_b),
             "ShaderHookGpuCache::sweep_dead_canvas_caches must upgrade stable underlying OreContext after ephemeral wrappers drop"
+        );
+
+        // 10. Round 3 regression checks:
+        // (a) Single-pass `uses_layer && uses_prev`: if `layer_canvas` fails to wrap while
+        //     `prev_valid` is true, Group 0 MUST fall back to wrapping `state.prev` (not
+        //     the transparent fallback)!
+        let layer_and_prev_iface = ShaderInterface {
+            hook_kind: ShaderHookKind::LayerEffect,
+            geometry: ShaderGeometryKind::Quad,
+            reads: crate::ShaderReadFlags {
+                uses_layer: true,
+                uses_prev: true,
+                ..crate::ShaderReadFlags::default()
+            },
+            ubo_size: 0,
+            fields: Vec::new(),
+            textures: Vec::new(),
+            passes: Vec::new(),
+            material_flags: crate::Material3dFlags::default(),
+        };
+        let layer_and_prev_rstb = build_rstb(
+            &[(0, "vs_main"), (1, "fs_main")],
+            fb_bmap,
+            &layer_and_prev_iface,
+        );
+        let mut lp_state = ShaderHookSurfaceState::default();
+        let good_layer = make_canvas(64, 64, 9201);
+        let bad_layer = make_canvas(77, 64, 9202);
+        let tok_lp0 = Arc::new(AtomicBool::new(false));
+        *token_slot.borrow_mut() = Some(Arc::clone(&tok_lp0));
+        let lp_params0 = ShaderHookPassParams {
+            asset_id: 21,
+            artifact_bytes: &layer_and_prev_rstb,
+            provenance: None,
+            interface: &layer_and_prev_iface,
+            frame: NuxFrameUniforms::default(),
+            inputs_ubo: &[],
+            geometry: ShaderHookDrawGeometry::Quad,
+            paint_vertices: None,
+            width: 64,
+            height: 64,
+            has_feedback: true,
+            depth: false,
+            layer_canvas: Some(&good_layer),
+            user_textures: &[],
+            scissor_rect: None,
+            allow_capacity_reuse: false,
+            allow_user_texture_cache: true,
+        };
+        let _ = cache
+            .execute_pass(&mut factory, &mut lp_state, &lp_params0)
+            .expect("lp f0");
+        tok_lp0.store(true, Ordering::Release);
+        assert!(lp_state.prev_valid);
+
+        stats.borrow_mut().fail_canvas_wrap_width = Some(77);
+        let wraps_before_fallback = stats.borrow().wrap_canvas;
+        let tok_lp1 = Arc::new(AtomicBool::new(false));
+        *token_slot.borrow_mut() = Some(Arc::clone(&tok_lp1));
+        let lp_params1 = ShaderHookPassParams {
+            layer_canvas: Some(&bad_layer),
+            ..lp_params0
+        };
+        let _ = cache
+            .execute_pass(&mut factory, &mut lp_state, &lp_params1)
+            .expect("lp f1 fallback to prev");
+        tok_lp1.store(true, Ordering::Release);
+        stats.borrow_mut().fail_canvas_wrap_width = None;
+        assert_eq!(
+            stats.borrow().wrap_canvas,
+            wraps_before_fallback + 1,
+            "failed layer_canvas wrap with valid feedback must wrap state.prev as fallback"
+        );
+        assert_eq!(
+            stats.borrow().last_bg0_tex0_id,
+            stats.borrow().last_canvas_view_id,
+            "Group 0 bind group must bind state.prev's view rather than transparent fallback"
+        );
+
+        // (b) Replacing a cached Group 1 user image with one whose wrap fails MUST evict
+        //     the superseded cached entry (dropping the old image & view) instead of pinning it!
+        let mut g1_evict_state = ShaderHookSurfaceState::default();
+        let tok_g1a = Arc::new(AtomicBool::new(false));
+        *token_slot.borrow_mut() = Some(Arc::clone(&tok_g1a));
+        let _ = run_layer(&mut cache, &mut factory, &mut g1_evict_state, &good_layer, &imm_img);
+        tok_g1a.store(true, Ordering::Release);
+        assert!(
+            g1_evict_state
+                .cached_group1
+                .iter()
+                .any(|e| !e._retained_images.is_empty()),
+            "initial immutable image should populate Group 1 cache"
+        );
+        let broken_img = StubUserImage {
+            identity: 0xCC99,
+            deferred_id: Some(999),
+            deferred_gen: Some(1),
+            immutable: true,
+            w: 64,
+            h: 64,
+            size_state: crate::RenderImageSizeState::default(),
+        };
+        stats.borrow_mut().fail_image_wrap_id = Some(999);
+        let tok_g1b = Arc::new(AtomicBool::new(false));
+        *token_slot.borrow_mut() = Some(Arc::clone(&tok_g1b));
+        let _ = run_layer(
+            &mut cache,
+            &mut factory,
+            &mut g1_evict_state,
+            &good_layer,
+            &broken_img,
+        );
+        tok_g1b.store(true, Ordering::Release);
+        stats.borrow_mut().fail_image_wrap_id = None;
+        assert!(
+            g1_evict_state
+                .cached_group1
+                .iter()
+                .all(|e| e._retained_images.is_empty()),
+            "failed replacement wrap must evict superseded Group 1 entry instead of retaining stale image"
+        );
+
+        // (c) Context::clearSharedCaches() resets the sweeper registry; a surviving surface
+        //     re-registers automatically even on a warm cache hit, and eviction-gated sweep
+        //     releases dead canvases only once `notify_pooled_canvas_evicted()` advances epoch!
+        let mut reset_state = ShaderHookSurfaceState::default();
+        let reset_layer = make_canvas(64, 64, 9301);
+        let tok_r0 = Arc::new(AtomicBool::new(false));
+        *token_slot.borrow_mut() = Some(Arc::clone(&tok_r0));
+        let _ = run_layer(&mut cache, &mut factory, &mut reset_state, &reset_layer, &imm_img);
+        tok_r0.store(true, Ordering::Release);
+        let (r_bg0, r_view, r_tex) = {
+            let s = stats.borrow();
+            (s.last_bg0_id, s.last_canvas_view_id, s.last_canvas_tex_id)
+        };
+        // Reset shared caches on `ore` (dropping the old SharedCanvasBindGroupRegistry).
+        ore.borrow().contextBase().clearSharedCaches();
+        // Next warm frame hits cached Group 0 AND re-registers in the replacement registry!
+        let tok_r1 = Arc::new(AtomicBool::new(false));
+        *token_slot.borrow_mut() = Some(Arc::clone(&tok_r1));
+        let _ = run_layer(&mut cache, &mut factory, &mut reset_state, &reset_layer, &imm_img);
+        tok_r1.store(true, Ordering::Release);
+        let _ = drop_stream.take_destroyed_handles();
+        drop(reset_layer);
+        // Eviction-gated sweep triggers immediately once pool notifies eviction!
+        notify_pooled_canvas_evicted();
+        sweep_dead_canvas_bind_groups_if_evicted(&ore);
+        let swept_after_reset = drop_stream.take_destroyed_handles();
+        assert!(
+            swept_after_reset.contains(&r_bg0)
+                && swept_after_reset.contains(&r_view)
+                && swept_after_reset.contains(&r_tex),
+            "surface must re-register after Context::clearSharedCaches() and sweep on eviction notification"
         );
     }
 }

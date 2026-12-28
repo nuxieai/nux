@@ -873,6 +873,8 @@ pub struct Scene {
     /// for haptic commands forwarded from nested `Input<Component>` sub-scenes.
     nested_script_haptic_owners:
         CompactFastU64HashMap<ScriptId, CompactFastU64HashMap<u64, CompactFastU64HashMap<u64, u64>>>,
+    /// Last `nux_render_api::pooled_canvas_eviction_epoch()` swept by this scene.
+    last_canvas_eviction_epoch: u64,
 }
 
 /// Expected schema field kind for a host driver property write.
@@ -1007,6 +1009,21 @@ impl Scene {
             declined_script_overlays: CompactFastU64HashMap::new(),
             lazy_model3d_sync: None,
             nested_script_haptic_owners: CompactFastU64HashMap::new(),
+            last_canvas_eviction_epoch: nux_render_api::pooled_canvas_eviction_epoch(),
+        }
+    }
+
+    #[inline]
+    fn sweep_evicted_canvas_caches(&mut self, factory: &mut dyn Factory) {
+        let epoch = nux_render_api::pooled_canvas_eviction_epoch();
+        if self.last_canvas_eviction_epoch != epoch {
+            self.last_canvas_eviction_epoch = epoch;
+            if let Some(ore) = factory.ore() {
+                nux_render_api::sweep_dead_canvas_bind_groups_if_evicted(&ore);
+            } else {
+                self.filters.sweep_dead_canvas_caches_if_evicted();
+                self.shaders.sweep_dead_canvas_caches_if_evicted();
+            }
         }
     }
 
@@ -2710,8 +2727,8 @@ impl Scene {
             self.shaders.release_asleep_targets(&self.tree);
             self.filters.release_asleep_targets(&self.tree);
             self.draw_order.clear_target_pool();
-            self.filters.sweep_dead_canvas_caches();
-            self.shaders.sweep_dead_canvas_caches();
+            self.filters.sweep_dead_canvas_caches_if_evicted();
+            self.shaders.sweep_dead_canvas_caches_if_evicted();
             if self.scene3d.release_sleeping_targets(&self.tree) {
                 self.drain_scene3d_events_ordered();
                 self.revision = self.revision.saturating_add(1);
@@ -6740,9 +6757,7 @@ impl Scene {
             renderer,
             factory,
         );
-        if let Some(ore) = factory.ore() {
-            nux_render_api::sweep_dead_canvas_bind_groups(&ore);
-        }
+        self.sweep_evicted_canvas_caches(factory);
         FrameDrawStats {
             shapes,
             texts,
@@ -6785,9 +6800,7 @@ impl Scene {
             &self.flights,
             factory,
         );
-        if let Some(ore) = factory.ore() {
-            nux_render_api::sweep_dead_canvas_bind_groups(&ore);
-        }
+        self.sweep_evicted_canvas_caches(factory);
         let draw = result?;
         Ok(FrameDrawStats {
             shapes,
@@ -6896,9 +6909,7 @@ impl Scene {
             &self.filters,
             marker_nodes,
         );
-        if let Some(ore) = factory.ore() {
-            nux_render_api::sweep_dead_canvas_bind_groups(&ore);
-        }
+        self.sweep_evicted_canvas_caches(factory);
         ops
     }
 
@@ -6928,6 +6939,7 @@ impl Scene {
             renderer,
             factory,
         );
+        self.sweep_evicted_canvas_caches(factory);
     }
 
     /// Temporarily override `node`'s local opacity, immediately recomputing
@@ -9321,8 +9333,8 @@ impl Scene {
                         self.shaders.release_asleep_targets(&self.tree);
                         self.filters.release_asleep_targets(&self.tree);
                         self.draw_order.clear_target_pool();
-                        self.filters.sweep_dead_canvas_caches();
-                        self.shaders.sweep_dead_canvas_caches();
+                        self.filters.sweep_dead_canvas_caches_if_evicted();
+                        self.shaders.sweep_dead_canvas_caches_if_evicted();
                         if self.scene3d.release_sleeping_targets(&self.tree) {
                             self.drain_scene3d_events_ordered();
                             self.revision = self.revision.saturating_add(1);
