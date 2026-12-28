@@ -5365,7 +5365,19 @@ fn test_step_read(line: &Line) -> Read<TestStep> {
         }
         Some(StepWord::Press) => {
             cursor.expect_word(words::PRESS)?;
-            Does::Press(cursor.quoted_name("an element's `id` in quotes")?)
+            if cursor.eat_word(words::KEY) {
+                Does::PressKey(cursor.text("a key name in quotes, such as `\"Escape\"`")?)
+            } else {
+                Does::Press(cursor.quoted_name("an element's `id` in quotes")?)
+            }
+        }
+        Some(StepWord::Focus) => {
+            cursor.expect_word(words::FOCUS)?;
+            Does::Focus(cursor.quoted_name("a focusable control's `id` in quotes")?)
+        }
+        Some(StepWord::Blur) => {
+            cursor.expect_word(words::BLUR)?;
+            Does::Blur(cursor.quoted_name("a focusable control's `id` in quotes")?)
         }
         Some(StepWord::Type) => {
             cursor.expect_word(words::TYPE)?;
@@ -5806,6 +5818,12 @@ fn expectation(cursor: &mut Cursor) -> Read<Does> {
     }
     if cursor.eat_word(words::MISSING) {
         return Ok(Does::ExpectMissing(cursor.quoted_name("an element's `id` in quotes")?));
+    }
+    if cursor.eat_word(words::FOCUSED) {
+        if cursor.eat_word(words::NONE) {
+            return Ok(Does::ExpectFocused(None));
+        }
+        return Ok(Does::ExpectFocused(Some(cursor.quoted_name("a focusable control's `id` in quotes")?)));
     }
     if cursor.eat_word(words::SENT) {
         let send = made_name(cursor, Made::Sent, false)?;

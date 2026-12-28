@@ -4638,6 +4638,8 @@ fn table_words(table: Table) -> &'static str {
         Table::StackProps => "what its stack's routes give",
         Table::SwipeControls | Table::SwipeSides => "the controls its swipes press",
         Table::Islands => "the fields a phone draws as its own",
+        Table::Anchors => "its overlay anchors",
+        Table::Overlays => "its anchored overlays",
         Table::Handlers => "what its views run when pressed",
         Table::Arguments => "what it hands its actions",
         Table::Entries | Table::EntryWaitReads => "its entries",
@@ -4769,6 +4771,10 @@ fn covered_tests(tests: &[TestDecl]) {
                 | TestDoes::Tap(_) // the component rows, objects and regions (`test::element`)
                 | TestDoes::TapTwice(_)
                 | TestDoes::Press(_)
+            | TestDoes::PressKey(_)
+            | TestDoes::Focus(_)
+            | TestDoes::Blur(_)
+            | TestDoes::ExpectFocused(_)
                 | TestDoes::Type(_, Typed::Text(_) | Typed::Enter) // as a tap, and the text it types
                 | TestDoes::Slide(_, _)
                 | TestDoes::Select(_, _)
@@ -4928,6 +4934,10 @@ fn covered_element(element: &ElementDecl) {
         transitionend,
         scroll_timeline: _, // resolved onto each followed animation and linked to this scroll's constraint (`scene::Emit::follow_records`)
         drag_timeline: _,   // resolved onto each followed animation and linked to this element's drag source (`scene::Emit::follow_records`)
+        anchor: _,          // emitted as an `AnchorRow` (`view::view`)
+        overlay: _,         // emitted as an `OverlayRow` + `PROP_OVERLAY_*` (`view::view`, `scene::Emit::element`)
+        focus: _,           // emitted as `FOCUS_KEY` binding targeting `PROP_CONTROL_FOCUS`
+        blur: _,            // emitted as `BLUR_EVENT` handler (`view::view`)
         part: _, // the scene's own records, a node for the part (`scene::Emit::part_records`), its object (`view::element`) and its timelines (`scene::motion::parts_animated`)
         roles: _,   // the record under its box (`semantics::ElementDecl::record_roles`), its `role=` attribute bound
         run: _,     // drawn as a run of its paragraph's one text (`scene::Emit::drawn_run`)
@@ -5418,6 +5428,10 @@ fn view_uses_device_supports_haptics(nodes: &[ViewNode], device_shape: ShapeId, 
                 transitionend,
                 scroll_timeline: _,
                 drag_timeline: _,
+                anchor: _,
+                overlay,
+                focus,
+                blur,
                 roles: _,
                 run: _,
                 joins: _,
@@ -5440,6 +5454,9 @@ fn view_uses_device_supports_haptics(nodes: &[ViewNode], device_shape: ShapeId, 
                 || animationend.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
                 || animationcue.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
                 || transitionend.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
+                || focus.as_ref().is_some_and(|c| content_uses_device_supports_haptics(c, device_shape, meter))
+                || blur.as_ref().is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
+                || overlay.as_ref().and_then(|o| o.dismiss.as_ref()).is_some_and(|p| press_uses_device_supports_haptics(p, device_shape, meter))
                 || picture_choices.as_ref().is_some_and(|p| expr_uses_device_supports_haptics(&p.expr, device_shape, meter))
                 || runtime_picture.as_ref().is_some_and(|p| expr_uses_device_supports_haptics(&p.expr, device_shape, meter))
             {

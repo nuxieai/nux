@@ -363,7 +363,7 @@ impl Found {
     fn attributes(&mut self, attributes: &[syn::Attribute]) {
         for attribute in attributes {
             self.at(EQUALS, Place::Mark);
-            if [ID, SHARED_ELEMENT, PRESS, SWIPERIGHT, SWIPELEFT, SWIPEUP, SWIPEDOWN, SWIPE_MODE, SWIPE_THRESHOLD, DRAG_CROSS_AXIS, DRAG_TIMELINE, SCROLL_AXIS, SCROLL_SNAP, SCROLL_SNAP_ALIGN, SCROLL_INDEX, SCROLL_TO, CLASS, DISABLED, LABEL, ROLE, CHECKED, APPEARANCE, MIN, MAX, STEP, COLOR_SCHEME, STATUS_BAR, HOME_BAR, ANIMATION, ENTER_ANIMATION, EXIT_ANIMATION, ANIMATIONEND, ANIMATIONCUE, TRANSITIONEND, PRESENTATIONEND, PRESENTATION_TIMING, SCROLL_TIMELINE, ANIMATION_TIMELINE, ANIMATION_RANGE, FIT, POSTER, AUTOPLAY, MUTED, LOOP, VALUE, CHANGE, SUBMIT, PLACEHOLDER, MAXLENGTH, TYPE, AUTOFOCUS, AUTOCOMPLETE, RETURN_KEY, PRESENTATION, DETENT, SWIPE].contains(&attribute.name.text.as_str()) {
+            if [ID, SHARED_ELEMENT, ANCHOR, PLACEMENT, OFFSET, FLIP, DISMISS_ATTR, TRAP_FOCUS, FOCUS, BLUR, PRESS, SWIPERIGHT, SWIPELEFT, SWIPEUP, SWIPEDOWN, SWIPE_MODE, SWIPE_THRESHOLD, DRAG_CROSS_AXIS, DRAG_TIMELINE, SCROLL_AXIS, SCROLL_SNAP, SCROLL_SNAP_ALIGN, SCROLL_INDEX, SCROLL_TO, CLASS, DISABLED, LABEL, ROLE, CHECKED, APPEARANCE, MIN, MAX, STEP, COLOR_SCHEME, STATUS_BAR, HOME_BAR, ANIMATION, ENTER_ANIMATION, EXIT_ANIMATION, ANIMATIONEND, ANIMATIONCUE, TRANSITIONEND, PRESENTATIONEND, PRESENTATION_TIMING, SCROLL_TIMELINE, ANIMATION_TIMELINE, ANIMATION_RANGE, FIT, POSTER, AUTOPLAY, MUTED, LOOP, VALUE, CHANGE, SUBMIT, PLACEHOLDER, MAXLENGTH, TYPE, AUTOFOCUS, AUTOCOMPLETE, RETURN_KEY, PRESENTATION, DETENT, SWIPE].contains(&attribute.name.text.as_str()) {
                 self.at(&attribute.name.text, Place::Attribute);
             }
             self.value(&attribute.value);
@@ -732,6 +732,9 @@ impl Found {
                 }
             }
             syn::Does::Press(_) => step_words(self, &[PRESS]),
+            syn::Does::PressKey(_) => step_words(self, &[PRESS, KEY]),
+            syn::Does::Focus(_) => step_words(self, &[FOCUS]),
+            syn::Does::Blur(_) => step_words(self, &[BLUR]),
             syn::Does::Type { typed: syn::Typed::Text(_), .. } => step_words(self, &[TYPE]),
             syn::Does::Type { typed: syn::Typed::Key(_), .. } => step_words(self, &[TYPE, KEY]),
             syn::Does::Slide { .. } => step_words(self, &[SLIDE]),
@@ -788,6 +791,8 @@ impl Found {
             }
             syn::Does::ExpectHas(_) => step_words(self, &[EXPECT, HAS]),
             syn::Does::ExpectMissing(_) => step_words(self, &[EXPECT, MISSING]),
+            syn::Does::ExpectFocused(Some(_)) => step_words(self, &[EXPECT, FOCUSED]),
+            syn::Does::ExpectFocused(None) => step_words(self, &[EXPECT, FOCUSED, NONE]),
             syn::Does::Offline => step_words(self, &[OFFLINE]),
             syn::Does::Online => step_words(self, &[ONLINE]),
             syn::Does::Answers { value, fields, .. } => {

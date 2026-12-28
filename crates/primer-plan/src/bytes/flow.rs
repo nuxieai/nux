@@ -3,8 +3,8 @@
 
 use super::{BytesError, R, ReadResult, TagTable, W, codes, read_code, read_id, read_opt_id, read_rows, write_code, write_id, write_rows};
 use crate::flow::{
-    Answers, ArgumentRow, ArmPropFill, ArmPropRow, ArmRow, BindingRow, ComponentActionRow, ComponentRow, ComponentSystemBars, Detent, DetentRow,
-    Does, EngineEventRow, EntryRow, EntryWaitReadRow, EventArgumentRow, ExitAnimationRow, ExitObjectRow, ExitRow, ExitTargetRow, Fill, Frequency, HandedRow, HandlerRow, InputRow, On,
+    AnchorRow, Answers, ArgumentRow, ArmPropFill, ArmPropRow, ArmRow, BindingRow, ComponentActionRow, ComponentRow, ComponentSystemBars, Detent, DetentRow,
+    Does, EngineEventRow, EntryRow, EntryWaitReadRow, EventArgumentRow, ExitAnimationRow, ExitObjectRow, ExitRow, ExitTargetRow, Fill, Frequency, HandedRow, HandlerRow, InputRow, On, OverlayRow,
     OwnSlotRow, PathParamRow, PlanGoal, PropRow, PropType, RegionRow, RoutePropRow, RouteRow, Router, Shows, SlotFill, StackPropRow,
     StackRouteRow, Swipe, SwipeControlRow, SwipeDisabled, SwipeSideRow, IslandRow, ObjectArmRow,
     BindingTargetRow, ConstantRow, ElementAt, ElementObjectRow, ElementRow, EngineValue, FaceRow, FaceSlotRow, Seat, SiteConstantRow, SiteTargetRow, FollowPartRow, FollowRef, FollowRow, FollowTargetRow,
@@ -1368,6 +1368,72 @@ pub(super) fn read_island(r: &mut R<'_>) -> ReadResult<IslandRow> {
     let autocomplete = r.u8()?;
     let return_key = r.u8()?;
     Ok(IslandRow { component, object, control_kind, appearance, input_kind, maxlength, autofocus, autocomplete, return_key })
+}
+
+pub(super) fn write_anchor(w: &mut W, row: &AnchorRow) -> Result<(), BytesError> {
+    // A new field? Write it here and in the reader below, then see README.md in this folder.
+    let AnchorRow { component, object, name } = row;
+    write_id(w, *component);
+    write_id(w, *object);
+    write_id(w, *name);
+    Ok(())
+}
+
+pub(super) fn read_anchor(r: &mut R<'_>) -> ReadResult<AnchorRow> {
+    let component = read_id(r)?;
+    let object = read_id(r)?;
+    let name = read_id(r)?;
+    Ok(AnchorRow { component, object, name })
+}
+
+pub(super) fn write_overlay(w: &mut W, row: &OverlayRow) -> Result<(), BytesError> {
+    // A new field? Write it here and in the reader below, then see README.md in this folder.
+    let OverlayRow {
+        component,
+        object,
+        anchor,
+        anchor_name,
+        placement,
+        offset,
+        flip,
+        trap_focus,
+        dismiss,
+    } = row;
+    write_id(w, *component);
+    write_id(w, *object);
+    write_id(w, *anchor);
+    write_id(w, *anchor_name);
+    w.u8(codes::overlay_placement(*placement));
+    w.u32(offset.to_bits());
+    w.flag(*flip);
+    w.flag(*trap_focus);
+    if let Some(handler) = w.mark(dismiss.as_ref()) {
+        write_id(w, *handler);
+    }
+    Ok(())
+}
+
+pub(super) fn read_overlay(r: &mut R<'_>) -> ReadResult<OverlayRow> {
+    let component = read_id(r)?;
+    let object = read_id(r)?;
+    let anchor = read_id(r)?;
+    let anchor_name = read_id(r)?;
+    let placement = r.tag(TagTable::OverlayPlacement, codes::overlay_placement_of)?;
+    let offset = f32::from_bits(r.u32()?);
+    let flip = r.flag()?;
+    let trap_focus = r.flag()?;
+    let dismiss = read_opt_id(r)?;
+    Ok(OverlayRow {
+        component,
+        object,
+        anchor,
+        anchor_name,
+        placement,
+        offset,
+        flip,
+        trap_focus,
+        dismiss,
+    })
 }
 
 pub(super) fn write_handler(w: &mut W, row: &HandlerRow) -> Result<(), BytesError> {

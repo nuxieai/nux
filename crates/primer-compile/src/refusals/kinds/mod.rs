@@ -87,6 +87,7 @@ mod component_reads_root;
 mod control_appearance;
 mod control_children;
 mod control_no_label;
+mod control_not_focusable;
 mod control_value;
 mod count_after_track;
 mod count_not_asked;
@@ -274,6 +275,9 @@ mod optional_coalesce_subject;
 mod optional_unguarded;
 mod overflow_own;
 mod overflow_scroll;
+mod overlay_anchor_duplicate;
+mod overlay_anchor_value;
+mod overlay_unknown_anchor;
 mod paragraph_holds;
 mod parameter_rest;
 mod parameter_type_missing;
@@ -638,6 +642,7 @@ pub mod public {
     pub use super::control_appearance::CONTROL_APPEARANCE;
     pub use super::control_children::CONTROL_CHILDREN;
     pub use super::control_no_label::CONTROL_NO_LABEL;
+    pub use super::control_not_focusable::CONTROL_NOT_FOCUSABLE;
     pub use super::control_value::CONTROL_VALUE;
     pub use super::count_after_track::COUNT_AFTER_TRACK;
     pub use super::count_not_asked::COUNT_NOT_ASKED;
@@ -825,6 +830,9 @@ pub mod public {
     pub use super::optional_unguarded::OPTIONAL_UNGUARDED;
     pub use super::overflow_own::OVERFLOW_OWN;
     pub use super::overflow_scroll::OVERFLOW_SCROLL;
+    pub use super::overlay_anchor_duplicate::OVERLAY_ANCHOR_DUPLICATE;
+    pub use super::overlay_anchor_value::OVERLAY_ANCHOR_VALUE;
+    pub use super::overlay_unknown_anchor::OVERLAY_UNKNOWN_ANCHOR;
     pub use super::paragraph_holds::PARAGRAPH_HOLDS;
     pub use super::parameter_rest::PARAMETER_REST;
     pub use super::parameter_type_missing::PARAMETER_TYPE_MISSING;
@@ -1190,6 +1198,7 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(control_appearance::ORDER), control_appearance::CONTROL_APPEARANCE),
     (Some(control_children::ORDER), control_children::CONTROL_CHILDREN),
     (Some(control_no_label::ORDER), control_no_label::CONTROL_NO_LABEL),
+    (Some(control_not_focusable::ORDER), control_not_focusable::CONTROL_NOT_FOCUSABLE),
     (Some(control_value::ORDER), control_value::CONTROL_VALUE),
     (Some(count_after_track::ORDER), count_after_track::COUNT_AFTER_TRACK),
     (Some(count_not_asked::ORDER), count_not_asked::COUNT_NOT_ASKED),
@@ -1377,6 +1386,9 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(optional_unguarded::ORDER), optional_unguarded::OPTIONAL_UNGUARDED),
     (Some(overflow_own::ORDER), overflow_own::OVERFLOW_OWN),
     (Some(overflow_scroll::ORDER), overflow_scroll::OVERFLOW_SCROLL),
+    (Some(overlay_anchor_duplicate::ORDER), overlay_anchor_duplicate::OVERLAY_ANCHOR_DUPLICATE),
+    (Some(overlay_anchor_value::ORDER), overlay_anchor_value::OVERLAY_ANCHOR_VALUE),
+    (Some(overlay_unknown_anchor::ORDER), overlay_unknown_anchor::OVERLAY_UNKNOWN_ANCHOR),
     (Some(paragraph_holds::ORDER), paragraph_holds::PARAGRAPH_HOLDS),
     (Some(parameter_rest::ORDER), parameter_rest::PARAMETER_REST),
     (Some(parameter_type_missing::ORDER), parameter_type_missing::PARAMETER_TYPE_MISSING),
@@ -1827,6 +1839,7 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/control_appearance.rs", control_appearance::CONTROL_APPEARANCE),
     ("src/refusals/kinds/control_children.rs", control_children::CONTROL_CHILDREN),
     ("src/refusals/kinds/control_no_label.rs", control_no_label::CONTROL_NO_LABEL),
+    ("src/refusals/kinds/control_not_focusable.rs", control_not_focusable::CONTROL_NOT_FOCUSABLE),
     ("src/refusals/kinds/control_value.rs", control_value::CONTROL_VALUE),
     ("src/refusals/kinds/count_after_track.rs", count_after_track::COUNT_AFTER_TRACK),
     ("src/refusals/kinds/count_not_asked.rs", count_not_asked::COUNT_NOT_ASKED),
@@ -2014,6 +2027,9 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/optional_unguarded.rs", optional_unguarded::OPTIONAL_UNGUARDED),
     ("src/refusals/kinds/overflow_own.rs", overflow_own::OVERFLOW_OWN),
     ("src/refusals/kinds/overflow_scroll.rs", overflow_scroll::OVERFLOW_SCROLL),
+    ("src/refusals/kinds/overlay_anchor_duplicate.rs", overlay_anchor_duplicate::OVERLAY_ANCHOR_DUPLICATE),
+    ("src/refusals/kinds/overlay_anchor_value.rs", overlay_anchor_value::OVERLAY_ANCHOR_VALUE),
+    ("src/refusals/kinds/overlay_unknown_anchor.rs", overlay_unknown_anchor::OVERLAY_UNKNOWN_ANCHOR),
     ("src/refusals/kinds/paragraph_holds.rs", paragraph_holds::PARAGRAPH_HOLDS),
     ("src/refusals/kinds/parameter_rest.rs", parameter_rest::PARAMETER_REST),
     ("src/refusals/kinds/parameter_type_missing.rs", parameter_type_missing::PARAMETER_TYPE_MISSING),
@@ -2789,6 +2805,7 @@ const _: () = {
     let _: &[&str] = control_appearance::WRITTEN;
     let _: u32 = control_children::ORDER;
     let _: u32 = control_no_label::ORDER;
+    let _: u32 = control_not_focusable::ORDER;
     let _: u32 = control_value::ORDER;
     let _: u32 = count_after_track::ORDER;
     let _: u32 = count_not_asked::ORDER;
@@ -3044,6 +3061,9 @@ const _: () = {
     let _: &[&str] = optional_unguarded::WRITTEN;
     let _: u32 = overflow_own::ORDER;
     let _: u32 = overflow_scroll::ORDER;
+    let _: u32 = overlay_anchor_duplicate::ORDER;
+    let _: u32 = overlay_anchor_value::ORDER;
+    let _: u32 = overlay_unknown_anchor::ORDER;
     let _: u32 = paragraph_holds::ORDER;
     let _: u32 = parameter_rest::ORDER;
     let _: bool = parameter_rest::READER;

@@ -1555,3 +1555,83 @@ component App
     assert!(diff_programs(&lc, &lc).is_empty());
 }
 
+#[test]
+fn overlay_dismiss_and_control_blur_surface_in_semantic_diff() {
+    let before = r#"
+send log_event(tag: string)  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state open = false
+  state note = ""
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("home"))
+
+  action toggle
+    open = not open
+
+  action close
+    open = false
+
+  action set_note(v: string)
+    note = v
+
+  action on_blur
+    note = note
+
+  view
+    for e in stack(nav) key=e.id
+      Screen(open=open, note=note, toggle=toggle, close=close, set_note=set_note, on_blur=on_blur)
+
+component Screen
+  props
+    open: boolean
+    note: string
+    toggle: action
+    close: action
+    set_note: action(string)
+    on_blur: action
+
+  view
+    column
+      input id="note" label="Note" value=note change=set_note blur=on_blur
+      button id="info" anchor="--info" press=toggle
+        text "Info"
+      if open
+        overlay id="tip" anchor="--info" dismiss=close
+          text "Tip"
+"#;
+    let after = before
+        .replace("  action close\n    open = false", "  action close\n    open = false\n    log_event(tag=\"dismissed\")")
+        .replace("  action on_blur\n    note = note", "  action on_blur\n    log_event(tag=\"blurred\")");
+
+    let b = check_ok(&[("main.pr", before)]);
+    let a = check_ok(&[("main.pr", &after)]);
+    let diff = diff_programs(&b, &a);
+
+    assert!(
+        diff.entries.iter().any(|e| {
+            e.binding_name.as_deref() == Some("dismiss")
+                && e.added_calls.iter().any(|c| c.target == "log_event")
+        }),
+        "overlay dismiss effect addition must surface in diff:\n{}",
+        diff.text()
+    );
+    assert!(
+        diff.entries.iter().any(|e| {
+            e.binding_name.as_deref() == Some("blur")
+                && e.added_calls.iter().any(|c| c.target == "log_event")
+        }),
+        "control blur effect addition must surface in diff:\n{}",
+        diff.text()
+    );
+}
+

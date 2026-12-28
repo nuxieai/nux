@@ -194,6 +194,8 @@ pub enum EnginePressKind {
     Change,
     Submit,
     Slide,
+    Blur,
+    Dismiss,
 }
 
 /// Press, slider, or text-field change/submit event emitted during a player step.
@@ -654,6 +656,41 @@ pub(crate) fn validate_property_value(
                 Err(BatchProblem::ValueDoesNotFit { property })
             };
         }
+        if matches!(
+            property,
+            crate::layout::PROP_CONTROL_FOCUS
+                | crate::layout::PROP_OVERLAY_FLIP
+                | crate::layout::PROP_OVERLAY_TRAP_FOCUS
+                | crate::layout::PROP_OVERLAY_HAS_DISMISS
+                | crate::layout::PROP_CONTROL_FOCUSABLE
+        ) {
+            return if matches!(value, BorrowedValue::Bool(_)) {
+                Ok(())
+            } else {
+                Err(BatchProblem::ValueDoesNotFit { property })
+            };
+        }
+        if property == crate::layout::PROP_OVERLAY_PLACEMENT {
+            return if matches!(value, BorrowedValue::Unsigned(_)) {
+                Ok(())
+            } else {
+                Err(BatchProblem::ValueDoesNotFit { property })
+            };
+        }
+        if property == crate::layout::PROP_OVERLAY_OFFSET {
+            return if matches!(value, BorrowedValue::Number(_)) {
+                Ok(())
+            } else {
+                Err(BatchProblem::ValueDoesNotFit { property })
+            };
+        }
+        if property == crate::layout::PROP_OVERLAY_ANCHOR {
+            return if matches!(value, BorrowedValue::Id(_) | BorrowedValue::Unsigned(_)) {
+                Ok(())
+            } else {
+                Err(BatchProblem::ValueDoesNotFit { property })
+            };
+        }
     }
     if tk == TYPE_NODE {
         if matches!(
@@ -719,6 +756,22 @@ pub struct EngineIslandFrame {
     pub opacity: f32,
     pub clips: Vec<EngineClipLayer>,
     pub placeable: bool,
+    pub covered_by_overlay: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OverlayEntry {
+    node: NodeIdx,
+    anchor: Option<NodeIdx>,
+    anchor_was_bound: bool,
+    placement: u32,
+    offset: f32,
+    flip: bool,
+    trap_focus: bool,
+    has_dismiss: bool,
+    hidden_by_unmounted_anchor: bool,
+    unmount_dismissed: bool,
+    trigger_focus: Option<NodeIdx>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -841,6 +894,15 @@ pub struct Scene {
     svg_viewbox_fits_dirty: bool,
     /// Sparse component names (`Component.name`, key 4) keyed by `NodeIdx`.
     node_names: CompactFastU64HashMap<NodeIdx, String>,
+    /// Active/mounted anchored `overlay` descriptors in top-layer mount order.
+    overlays: Vec<OverlayEntry>,
+    /// Control boxes marked focusable (`PROP_CONTROL_FOCUSABLE = true`).
+    control_focusable: CompactU64HashSet<NodeIdx>,
+    /// Declarative focus state `(desired, last_applied)` keyed by control box `NodeIdx`.
+    control_desired_focus: CompactFastU64HashMap<NodeIdx, (bool, Option<bool>)>,
+    /// Suppresses `EnginePressKind::Blur` emission during programmatic `focus=` transitions.
+    suppress_blur_emission: bool,
+    overlay_prop_stack: Vec<NodeIdx>,
     walk_scratch: Vec<(NodeIdx, bool, bool)>,
     retire_scratch: Vec<(NodeIdx, Option<CommandId>)>,
     motion_writes_scratch: Vec<PropertyWrite>,
@@ -983,6 +1045,11 @@ impl Scene {
             responsive_svg_fits: CompactU64HashSet::new(),
             svg_viewbox_fits_dirty: false,
             node_names: CompactFastU64HashMap::new(),
+            overlays: Vec::new(),
+            control_focusable: CompactU64HashSet::new(),
+            control_desired_focus: CompactFastU64HashMap::new(),
+            suppress_blur_emission: false,
+            overlay_prop_stack: Vec::new(),
             walk_scratch: Vec::new(),
             retire_scratch: Vec::new(),
             motion_writes_scratch: Vec::new(),
@@ -3899,6 +3966,52 @@ impl Scene {
         self.scripts.note_pointer_down(pointer_id);
         let prev_focus = self.input.focused_node();
 
+        // Top-layer overlay outside pointer-down intercept: when one or more
+        // active overlays are open, a pointer down outside the topmost active
+        // overlay consumes the pointer (preventing lower-layer taps/scrolls)
+        // and emits `EnginePressKind::Dismiss` on that overlay.
+        if let Some(top_ov) = self.topmost_active_overlay() {
+            let hit_inside_overlay = self.draw_order.active_overlays().iter().rev().any(|&ov| {
+                InputTable::hit_test_node(
+                    &self.tree,
+                    &self.transforms,
+                    &self.layout,
+                    &self.texts,
+                    &self.draw_order,
+                    &self.shaders,
+                    ov,
+                    x,
+                    y,
+                )
+                .is_some()
+            });
+            if !hit_inside_overlay {
+                self.pending_presses.push(PressReport {
+                    node: top_ov.node,
+                    object: self.object_ref_for_node(top_ov.node),
+                    kind: EnginePressKind::Dismiss,
+                    text: None,
+                    value: 0.0,
+                });
+                self.revision = self.revision.saturating_add(1);
+                return PointerOutcome {
+                    hit: Some(top_ov.node),
+                    pressed_node: None,
+                    clicked_node: None,
+                    focused_node: prev_focus,
+                    tapped_text_input: None,
+                    scroll_active: None,
+                    scroll_just_started: false,
+                    drag_active: None,
+                    swipe: None,
+                    presentation_drag: None,
+                    slide: None,
+                    orbit_active: None,
+                    script_captured: None,
+                };
+            }
+        }
+
         // Offer `pointerDown` to front-most interactive `<canvas>` overlays that
         // do not sit inside an enabled pressable; if a canvas declines (does not
         // consume), pass hit-testing through to underlying siblings.
@@ -4052,6 +4165,7 @@ impl Scene {
             }
         }
         if outcome.focused_node != prev_focus {
+            self.emit_blur_if_needed(prev_focus, outcome.focused_node);
             self.pending_focus_changed = true;
             self.keyboard_avoidance_dirty = true;
             self.revision = self.revision.saturating_add(1);
@@ -4727,10 +4841,15 @@ impl Scene {
 
     /// Focus a target node (or clear focus with `None`).
     pub fn set_focus(&mut self, target: Option<ObjectRef>) -> Option<NodeIdx> {
-        let prev = self.input.focused_node();
         let idx = target.and_then(|r| self.resolve_ref(r));
+        self.set_focus_node(idx)
+    }
+
+    fn set_focus_node(&mut self, idx: Option<NodeIdx>) -> Option<NodeIdx> {
+        let prev = self.input.focused_node();
         let next = self.input.set_focus(&self.tree, idx);
         if next != prev {
+            self.emit_blur_if_needed(prev, next);
             self.pending_focus_changed = true;
             self.keyboard_avoidance_dirty = true;
             self.revision = self.revision.saturating_add(1);
@@ -4739,13 +4858,148 @@ impl Scene {
         next
     }
 
+    fn emit_blur_if_needed(&mut self, prev: Option<NodeIdx>, next: Option<NodeIdx>) {
+        if self.suppress_blur_emission || prev == next {
+            return;
+        }
+        let Some(prev_node) = prev else {
+            return;
+        };
+        if !self.tree.is_idx_alive(prev_node) {
+            return;
+        }
+        let report_node = if self.control_focusable.contains(&prev_node) {
+            Some(prev_node)
+        } else if self.tree.kind(prev_node) == NodeKind::TextInput {
+            let parent = self.tree.parent(prev_node);
+            if parent.is_some() && self.control_focusable.contains(&parent) {
+                Some(parent)
+            } else {
+                Some(prev_node)
+            }
+        } else {
+            None
+        };
+        if let Some(node) = report_node
+            && let Some(object) = self.object_ref_for_node(node)
+        {
+            self.pending_presses.push(PressReport {
+                node,
+                object: Some(object),
+                kind: EnginePressKind::Blur,
+                text: None,
+                value: 0.0,
+            });
+        }
+    }
+
+    fn focus_target_for_control(&self, control_box: NodeIdx) -> NodeIdx {
+        let mut child = self.tree.first_child(control_box);
+        while child.is_some() {
+            if self.tree.kind(child) == NodeKind::TextInput {
+                return child;
+            }
+            child = self.tree.next_sibling(child);
+        }
+        control_box
+    }
+
+    fn is_overlay_entry_active(&self, ov: &OverlayEntry) -> bool {
+        if !self.tree.is_idx_alive(ov.node)
+            || ov.hidden_by_unmounted_anchor
+            || self.tree.kind(ov.node) != NodeKind::Box
+        {
+            return false;
+        }
+        let hide_mask =
+            NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0);
+        if self.tree.any_in_ancestry_has_flag(ov.node, hide_mask) {
+            return false;
+        }
+        !self.layout.is_css_hidden(BoxId(self.tree.payload(ov.node)))
+    }
+
+    fn topmost_active_overlay(&self) -> Option<OverlayEntry> {
+        self.overlays
+            .iter()
+            .rev()
+            .copied()
+            .find(|ov| self.is_overlay_entry_active(ov))
+    }
+
+    fn node_is_within_subtree(&self, node: NodeIdx, ancestor: NodeIdx) -> bool {
+        let mut cur = node;
+        while cur.is_some() {
+            if cur == ancestor {
+                return true;
+            }
+            cur = self.tree.parent(cur);
+        }
+        false
+    }
+
+    /// Whether any active top-layer overlay is currently open in the scene.
+    pub fn has_active_overlay(&self) -> bool {
+        self.topmost_active_overlay().is_some()
+    }
+
+    /// Whether `node` lies beneath an active top-layer overlay (and is not
+    /// inside the topmost active overlay itself).
+    pub fn is_node_covered_by_overlay(&self, node: NodeIdx) -> bool {
+        let Some(top_ov) = self.topmost_active_overlay() else {
+            return false;
+        };
+        !self.node_is_within_subtree(node, top_ov.node)
+    }
+
+    /// Handle Escape key press: dismiss the topmost active overlay (emitting
+    /// `EnginePressKind::Dismiss`) and restore keyboard focus to its trigger
+    /// or anchor when still mounted and enabled.
+    pub fn handle_escape(&mut self) -> bool {
+        let Some(top_ov) = self.topmost_active_overlay() else {
+            return false;
+        };
+        self.pending_presses.push(PressReport {
+            node: top_ov.node,
+            object: self.object_ref_for_node(top_ov.node),
+            kind: EnginePressKind::Dismiss,
+            text: None,
+            value: 0.0,
+        });
+        let restore_candidate = top_ov.trigger_focus.or(top_ov.anchor);
+        if let Some(raw_restore) = restore_candidate
+            && self.tree.is_idx_alive(raw_restore)
+            && !self.tree.any_in_ancestry_has_flag(
+                raw_restore,
+                NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0),
+            )
+            && !self.semantics.nearest_disabled(&self.tree, raw_restore)
+        {
+            let target = self.focus_target_for_control(raw_restore);
+            if self.control_focusable.contains(&raw_restore)
+                || self.tree.kind(target) == NodeKind::TextInput
+            {
+                let _ = self.set_focus_node(Some(target));
+            }
+        }
+        self.revision = self.revision.saturating_add(1);
+        true
+    }
+
     /// Move keyboard focus to the next (or previous) focusable node.
+    /// When the topmost active overlay has `trap_focus = true`, cycling is
+    /// constrained to focusable descendants inside that overlay.
     pub fn advance_focus(&mut self, reverse: bool) -> Option<NodeIdx> {
         let prev = self.input.focused_node();
-        let next = self
-            .input
-            .advance_focus(&self.tree, &self.semantics, reverse);
+        let next = if let Some(top_ov) = self.topmost_active_overlay().filter(|ov| ov.trap_focus) {
+            self.input
+                .advance_focus_in_scope(&self.tree, &self.semantics, top_ov.node, reverse)
+        } else {
+            self.input
+                .advance_focus(&self.tree, &self.semantics, reverse)
+        };
         if next != prev {
+            self.emit_blur_if_needed(prev, next);
             self.pending_focus_changed = true;
             self.keyboard_avoidance_dirty = true;
             self.revision = self.revision.saturating_add(1);
@@ -6558,6 +6812,7 @@ impl Scene {
             && rect.height > 0.0
             && opacity > 0.0;
 
+        let covered_by_overlay = self.is_node_covered_by_overlay(idx);
         Ok(EngineIslandFrame {
             world,
             frame,
@@ -6566,6 +6821,7 @@ impl Scene {
             opacity,
             clips,
             placeable,
+            covered_by_overlay,
         })
     }
 
@@ -7658,6 +7914,10 @@ impl Scene {
             self.drain_flight_reports_ordered(bound_pending_reports);
         }
         self.flights.clear_recently_moved();
+        self.sync_declarative_focus();
+        if self.solve_anchored_overlays() {
+            transforms_updated = transforms_updated.saturating_add(1);
+        }
         let mut rig = if self.rigs.is_empty() {
             RigSolveStats::default()
         } else {
@@ -7706,6 +7966,246 @@ impl Scene {
                 || caret_owes_time
                 || self.flights.owes_time(),
         }
+    }
+
+    fn sync_declarative_focus(&mut self) {
+        if self.control_desired_focus.is_empty() {
+            return;
+        }
+        let hide_mask =
+            NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0);
+        let entries: Vec<(NodeIdx, bool, Option<bool>)> = self
+            .control_desired_focus
+            .iter()
+            .map(|(n, &(d, a))| (n, d, a))
+            .collect();
+        for (node, desired, last_applied) in entries {
+            if !self.tree.is_idx_alive(node) {
+                self.control_desired_focus.remove(&node);
+                continue;
+            }
+            if self.tree.any_in_ancestry_has_flag(node, hide_mask) {
+                if let Some(slot) = self.control_desired_focus.get_mut(&node) {
+                    slot.1 = None;
+                }
+                continue;
+            }
+            if last_applied == Some(desired) {
+                continue;
+            }
+            let target = self.focus_target_for_control(node);
+            if desired && (last_applied.is_none() || last_applied == Some(false)) {
+                if !self.semantics.nearest_disabled(&self.tree, target) {
+                    self.suppress_blur_emission = true;
+                    let _ = self.set_focus_node(Some(target));
+                    self.suppress_blur_emission = false;
+                }
+            } else if !desired
+                && last_applied == Some(true)
+                && self.input.focused_node() == Some(target)
+            {
+                self.suppress_blur_emission = true;
+                let _ = self.set_focus_node(None);
+                self.suppress_blur_emission = false;
+            }
+            if let Some(slot) = self.control_desired_focus.get_mut(&node) {
+                slot.1 = Some(desired);
+            }
+        }
+    }
+
+    fn solve_anchored_overlays(&mut self) -> bool {
+        if self.overlays.is_empty() {
+            self.draw_order.set_active_overlays(&[]);
+            return false;
+        }
+        self.overlays.retain(|ov| self.tree.is_idx_alive(ov.node));
+        if self.overlays.is_empty() {
+            self.draw_order.set_active_overlays(&[]);
+            return false;
+        }
+        let hide_mask =
+            NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0);
+        let root_w = self
+            .transforms
+            .width
+            .get(NodeIdx::ROOT.as_usize())
+            .copied()
+            .unwrap_or(0.0)
+            .max(0.0);
+        let root_h = self
+            .transforms
+            .height
+            .get(NodeIdx::ROOT.as_usize())
+            .copied()
+            .unwrap_or(0.0)
+            .max(0.0);
+        let safe_w = root_w;
+        let safe_h = (root_h - self.keyboard_inset_height).max(0.0);
+
+        let mut active_nodes: Vec<NodeIdx> = Vec::with_capacity(self.overlays.len());
+        let mut pending_dismisses: Vec<NodeIdx> = Vec::new();
+        let mut any_updated = false;
+        let mut stack = std::mem::take(&mut self.overlay_prop_stack);
+
+        for ov in &mut self.overlays {
+            if self.tree.kind(ov.node) != NodeKind::Box {
+                continue;
+            }
+            let ov_box = BoxId(self.tree.payload(ov.node));
+            let ov_visible = !self.tree.any_in_ancestry_has_flag(ov.node, hide_mask)
+                && !self.layout.is_css_hidden(ov_box);
+            if !ov_visible {
+                ov.hidden_by_unmounted_anchor = false;
+                continue;
+            }
+
+            let anchor_live = ov.anchor.filter(|&anc| {
+                self.tree.is_idx_alive(anc)
+                    && !self.tree.any_in_ancestry_has_flag(anc, hide_mask)
+                    && (!self.tree.kind(anc).is_layout_box()
+                        || !self.layout.is_css_hidden(BoxId(self.tree.payload(anc))))
+            });
+
+            let Some(anc) = anchor_live else {
+                ov.hidden_by_unmounted_anchor = true;
+                if ov.anchor_was_bound && !ov.unmount_dismissed {
+                    ov.unmount_dismissed = true;
+                    pending_dismisses.push(ov.node);
+                }
+                continue;
+            };
+
+            ov.hidden_by_unmounted_anchor = false;
+            ov.unmount_dismissed = false;
+
+            let (aw, ah) = if self.tree.kind(anc).is_layout_box() {
+                let r = self.layout.solved_rect(BoxId(self.tree.payload(anc)));
+                (r.width, r.height)
+            } else {
+                let r = self.layout.leaf_solved_rect(anc);
+                (r.width, r.height)
+            };
+            let aworld = self.transforms.world(anc);
+            let corners = [
+                aworld * Vec2D::new(0.0, 0.0),
+                aworld * Vec2D::new(aw, 0.0),
+                aworld * Vec2D::new(0.0, ah),
+                aworld * Vec2D::new(aw, ah),
+            ];
+            let ax = corners.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+            let ay = corners.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+            let ax2 = corners.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+            let ay2 = corners.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+            let aw_screen = (ax2 - ax).max(0.0);
+            let ah_screen = (ay2 - ay).max(0.0);
+
+            let ov_rect = self.layout.solved_rect(ov_box);
+            let ow = ov_rect.width.max(0.0);
+            let oh = ov_rect.height.max(0.0);
+            let gap = if ov.offset.is_finite() { ov.offset } else { 8.0 };
+
+            let (mut x, mut y) = match ov.placement {
+                1 => (ax + (aw_screen - ow) * 0.5, ay - gap - oh),
+                2 => (ax, ay - gap - oh),
+                3 => (ax + aw_screen - ow, ay - gap - oh),
+                5 => (ax, ay + ah_screen + gap),
+                6 => (ax + aw_screen - ow, ay + ah_screen + gap),
+                7 => (ax - gap - ow, ay + (ah_screen - oh) * 0.5),
+                8 => (ax - gap - ow, ay),
+                9 => (ax - gap - ow, ay + ah_screen - oh),
+                10 => (ax + aw_screen + gap, ay + (ah_screen - oh) * 0.5),
+                11 => (ax + aw_screen + gap, ay),
+                12 => (ax + aw_screen + gap, ay + ah_screen - oh),
+                // Default 4 = Bottom
+                _ => (ax + (aw_screen - ow) * 0.5, ay + ah_screen + gap),
+            };
+
+            if ov.flip && safe_w > 0.0 && safe_h > 0.0 {
+                let overflow_y = |py: f32| (-py).max(0.0) + (py + oh - safe_h).max(0.0);
+                let overflow_x = |px: f32| (-px).max(0.0) + (px + ow - safe_w).max(0.0);
+                match ov.placement {
+                    1..=3 if y < 0.0 => {
+                        let flipped = ay + ah_screen + gap;
+                        if overflow_y(flipped) < overflow_y(y) {
+                            y = flipped;
+                        }
+                    }
+                    4..=6 | 0 if y + oh > safe_h => {
+                        let flipped = ay - gap - oh;
+                        if overflow_y(flipped) < overflow_y(y) {
+                            y = flipped;
+                        }
+                    }
+                    7..=9 if x < 0.0 => {
+                        let flipped = ax + aw_screen + gap;
+                        if overflow_x(flipped) < overflow_x(x) {
+                            x = flipped;
+                        }
+                    }
+                    10..=12 if x + ow > safe_w => {
+                        let flipped = ax - gap - ow;
+                        if overflow_x(flipped) < overflow_x(x) {
+                            x = flipped;
+                        }
+                    }
+                    _ => {}
+                }
+                x = x.clamp(0.0, (safe_w - ow).max(0.0));
+                y = y.clamp(0.0, (safe_h - oh).max(0.0));
+            }
+
+            let mut world = self.transforms.local(ov.node);
+            world[4] += x;
+            world[5] += y;
+            let prev_world = self.transforms.world(ov.node);
+            if prev_world != world {
+                any_updated = true;
+            }
+            self.transforms
+                .override_world_and_propagate(&self.tree, ov.node, world, &mut stack);
+            active_nodes.push(ov.node);
+        }
+
+        self.overlay_prop_stack = stack;
+        for ov_node in pending_dismisses {
+            self.pending_presses.push(PressReport {
+                node: ov_node,
+                object: self.object_ref_for_node(ov_node),
+                kind: EnginePressKind::Dismiss,
+                text: None,
+                value: 0.0,
+            });
+        }
+        self.draw_order.set_active_overlays(&active_nodes);
+        any_updated
+    }
+
+    fn ensure_overlay_entry(&mut self, idx: NodeIdx) -> usize {
+        if let Some(pos) = self.overlays.iter().position(|ov| ov.node == idx) {
+            return pos;
+        }
+        if self.tree.kind(idx) == NodeKind::Box {
+            let box_id = BoxId(self.tree.payload(idx));
+            if self.layout.set_box_is_overlay(box_id, true) {
+                self.dirty_node_and_parent_ctx(idx);
+            }
+        }
+        let trigger_focus = self.input.focused_node();
+        self.overlays.push(OverlayEntry {
+            node: idx,
+            anchor: None,
+            anchor_was_bound: false,
+            placement: 4,
+            offset: 8.0,
+            flip: true,
+            trap_focus: false,
+            has_dismiss: false,
+            hidden_by_unmounted_anchor: false,
+            unmount_dismissed: false,
+            trigger_focus,
+        });
+        self.overlays.len() - 1
     }
 
     fn scene3d_node_size(&self, node: NodeIdx) -> (f32, f32) {
@@ -9434,6 +9934,17 @@ impl Scene {
                 }
             }
             self.node_names.remove(&r_idx);
+            self.control_focusable.remove(&r_idx);
+            self.control_desired_focus.remove(&r_idx);
+            self.overlays.retain(|ov| ov.node != r_idx);
+            for ov in &mut self.overlays {
+                if ov.anchor == Some(r_idx) {
+                    ov.anchor = None;
+                }
+                if ov.trigger_focus == Some(r_idx) {
+                    ov.trigger_focus = None;
+                }
+            }
             self.input.on_node_retired(r_idx);
             self.motions.cancel_transitions_for_node(r_idx);
             self.motions
@@ -9897,6 +10408,97 @@ impl Scene {
                 && let BorrowedValue::Number(travel) = value
             {
                 return self.input.set_transition_drag_travel(idx, travel);
+            }
+            if property == crate::layout::PROP_CONTROL_FOCUSABLE
+                && let BorrowedValue::Bool(focusable) = value
+            {
+                self.tree.set_flag(idx, NodeFlags::HAS_FOCUS, focusable);
+                return if focusable {
+                    self.control_focusable.insert(idx)
+                } else {
+                    self.control_focusable.remove(&idx)
+                };
+            }
+            if property == crate::layout::PROP_CONTROL_FOCUS
+                && let BorrowedValue::Bool(desired) = value
+            {
+                let prev = self.control_desired_focus.get(&idx).copied();
+                let last_applied = prev.and_then(|(_, a)| a);
+                self.control_desired_focus.insert(idx, (desired, last_applied));
+                return prev.is_none_or(|(d, _)| d != desired);
+            }
+            if property == crate::layout::PROP_OVERLAY_ANCHOR {
+                let pos = self.ensure_overlay_entry(idx);
+                let resolved = match value {
+                    BorrowedValue::Id(obj_ref) => self.resolve_ref(obj_ref),
+                    BorrowedValue::Unsigned(0) => None,
+                    _ => return false,
+                };
+                let ov = &mut self.overlays[pos];
+                let changed = ov.anchor != resolved || !ov.anchor_was_bound;
+                ov.anchor = resolved;
+                ov.anchor_was_bound = true;
+                if resolved.is_some() {
+                    ov.hidden_by_unmounted_anchor = false;
+                    ov.unmount_dismissed = false;
+                }
+                return changed;
+            }
+            if property == crate::layout::PROP_OVERLAY_PLACEMENT
+                && let BorrowedValue::Unsigned(p) = value
+            {
+                let pos = self.ensure_overlay_entry(idx);
+                let ov = &mut self.overlays[pos];
+                if ov.placement == p {
+                    return false;
+                }
+                ov.placement = p;
+                return true;
+            }
+            if property == crate::layout::PROP_OVERLAY_OFFSET
+                && let BorrowedValue::Number(off) = value
+            {
+                let pos = self.ensure_overlay_entry(idx);
+                let ov = &mut self.overlays[pos];
+                let next = if off.is_finite() { off } else { 8.0 };
+                if ov.offset.to_bits() == next.to_bits() {
+                    return false;
+                }
+                ov.offset = next;
+                return true;
+            }
+            if property == crate::layout::PROP_OVERLAY_FLIP
+                && let BorrowedValue::Bool(flip) = value
+            {
+                let pos = self.ensure_overlay_entry(idx);
+                let ov = &mut self.overlays[pos];
+                if ov.flip == flip {
+                    return false;
+                }
+                ov.flip = flip;
+                return true;
+            }
+            if property == crate::layout::PROP_OVERLAY_TRAP_FOCUS
+                && let BorrowedValue::Bool(trap) = value
+            {
+                let pos = self.ensure_overlay_entry(idx);
+                let ov = &mut self.overlays[pos];
+                if ov.trap_focus == trap {
+                    return false;
+                }
+                ov.trap_focus = trap;
+                return true;
+            }
+            if property == crate::layout::PROP_OVERLAY_HAS_DISMISS
+                && let BorrowedValue::Bool(has_d) = value
+            {
+                let pos = self.ensure_overlay_entry(idx);
+                let ov = &mut self.overlays[pos];
+                if ov.has_dismiss == has_d {
+                    return false;
+                }
+                ov.has_dismiss = has_d;
+                return true;
             }
         }
         match self.tree.kind(idx) {
@@ -39862,6 +40464,189 @@ mod tests {
         assert!(
             weaks.borrow().iter().all(|w| w.upgrade().is_none()),
             "dropping Scene must release every pooled RenderCanvasHandle with zero leak"
+        );
+    }
+
+    #[test]
+    fn anchored_overlays_placement_flip_intercept_escape_unmount_and_focus() {
+        use crate::layout::{
+            PROP_CONTROL_FOCUS, PROP_CONTROL_FOCUSABLE, PROP_OVERLAY_ANCHOR, PROP_OVERLAY_FLIP,
+            PROP_OVERLAY_HAS_DISMISS, PROP_OVERLAY_OFFSET, PROP_OVERLAY_PLACEMENT,
+            PROP_OVERLAY_TRAP_FOCUS,
+        };
+
+        // 1. Placement, non-interference with sibling flow, auto-flip + keyboard-inset clamp,
+        //    outside-click intercept, inside-click pass-through, Escape dismiss + focus restore,
+        //    covered_by_overlay island flags, and anchor-unmount auto-dismiss.
+        let mut scene = Scene::with_size(300.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        // Root column (id 1): width=300, height=200, flex-direction=column
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            // Anchor button (id 10): 100x40, focusable, pressable
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 40.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::PRESSABLE, 1)
+            .set_bool(ObjectRef::Id(10), PROP_CONTROL_FOCUSABLE, true)
+            // Lower sibling button (id 20): 100x40 (must sit at y=40 regardless of overlay!)
+            .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), Some(ObjectRef::Id(10)))
+            .create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(21), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 40.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::PRESSABLE, 1)
+            .set_bool(ObjectRef::Id(20), PROP_CONTROL_FOCUSABLE, true);
+        scene.apply_command_buffer(&b.finish()).expect("mount base");
+        scene.advance(0.0);
+
+        // Focus trigger button via declarative PROP_CONTROL_FOCUS = true (zero Blur emitted).
+        let mut bf = NxcbBuilder::new();
+        bf.set_bool(ObjectRef::Id(10), PROP_CONTROL_FOCUS, true);
+        scene.apply_command_buffer(&bf.finish()).expect("focus anchor");
+        let rep = scene.step(0.0);
+        assert_eq!(scene.input.focused_node(), scene.resolve_ref(ObjectRef::Id(10)));
+        assert!(
+            !rep.presses.iter().any(|p| p.kind == EnginePressKind::Blur),
+            "declarative focus=true must not emit spurious Blur"
+        );
+
+        // Mount overlay (id 30): 120x50, anchored to id 10, BottomStart (5), offset=8, flip=true
+        // with an inner pressable box (id 32): 120x50.
+        let mut bo = NxcbBuilder::new();
+        bo.create(30, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), Some(ObjectRef::Id(20)))
+            .create(31, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(30)), None)
+            .set_unsigned(ObjectRef::Id(31), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(31), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::WIDTH_KIND + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(31), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::HEIGHT_KIND + 1, 50.0)
+            .set_id(ObjectRef::Id(30), PROP_OVERLAY_ANCHOR, ObjectRef::Id(10))
+            .set_unsigned(ObjectRef::Id(30), PROP_OVERLAY_PLACEMENT, 5) // BottomStart
+            .set_number(ObjectRef::Id(30), PROP_OVERLAY_OFFSET, 8.0)
+            .set_bool(ObjectRef::Id(30), PROP_OVERLAY_FLIP, true)
+            .set_bool(ObjectRef::Id(30), PROP_OVERLAY_TRAP_FOCUS, true)
+            .set_bool(ObjectRef::Id(30), PROP_OVERLAY_HAS_DISMISS, true)
+            .create(32, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(30)), None)
+            .create(33, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(32)), None)
+            .set_unsigned(ObjectRef::Id(33), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(33), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(33), css_keys::WIDTH_KIND + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(33), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(33), css_keys::HEIGHT_KIND + 1, 50.0)
+            .set_unsigned(ObjectRef::Id(33), css_keys::PRESSABLE, 1);
+        scene.apply_command_buffer(&bo.finish()).expect("mount overlay");
+        scene.advance(0.0);
+
+        // Sibling button 20 stays at y=40 (overlay is out-of-flow).
+        let sib_world = scene.transforms.world(scene.resolve_ref(ObjectRef::Id(20)).unwrap());
+        assert!((sib_world[5] - 40.0).abs() < 0.01, "sibling flow must not shift: {sib_world:?}");
+
+        // Overlay 30 sits at x=0, y=40+8=48 (BottomStart below 100x40 anchor).
+        let ov_idx = scene.resolve_ref(ObjectRef::Id(30)).unwrap();
+        let ov_world = scene.transforms.world(ov_idx);
+        assert!((ov_world[4] - 0.0).abs() < 0.01, "overlay x={}", ov_world[4]);
+        assert!((ov_world[5] - 48.0).abs() < 0.01, "overlay y={}", ov_world[5]);
+
+        // Island frame beneath overlay is covered; island inside overlay is NOT covered.
+        let lower_frame = scene.island_frame(ObjectRef::Id(20)).unwrap();
+        assert!(lower_frame.covered_by_overlay, "lower island must yield hit-testing");
+        let inner_frame = scene.island_frame(ObjectRef::Id(32)).unwrap();
+        assert!(!inner_frame.covered_by_overlay, "island inside overlay stays interactive");
+
+        // Clicking inside overlay (50, 70) hits inner button 32 (NOT lower sibling 20).
+        let hit_in = scene.hit_test(50.0, 70.0);
+        assert_eq!(hit_in, scene.resolve_ref(ObjectRef::Id(32)));
+
+        // Clicking outside overlay (250, 150) intercepts pointer and emits Dismiss without pressing lower layer.
+        let down_out = scene.pointer_down(250.0, 150.0);
+        assert_eq!(down_out.pressed_node, None);
+        let step_after_outside = scene.step(0.0);
+        assert!(
+            step_after_outside
+                .presses
+                .iter()
+                .any(|p| p.kind == EnginePressKind::Dismiss && p.object == Some(ObjectRef::Id(30))),
+            "outside pointer_down must emit Dismiss on topmost overlay: {:?}",
+            step_after_outside.presses
+        );
+
+        // Move focus away to button 20 via user set_focus -> emits Blur on button 10.
+        scene.set_focus(Some(ObjectRef::Id(20)));
+        let step_blur = scene.step(0.0);
+        assert!(
+            step_blur
+                .presses
+                .iter()
+                .any(|p| p.kind == EnginePressKind::Blur && p.object == Some(ObjectRef::Id(10))),
+            "user focus move must emit Blur on previous focusable control: {:?}",
+            step_blur.presses
+        );
+
+        // Escape dismisses topmost overlay and restores focus to trigger (button 10).
+        assert!(scene.handle_escape());
+        assert_eq!(scene.input.focused_node(), scene.resolve_ref(ObjectRef::Id(10)));
+        let step_esc = scene.step(0.0);
+        assert!(
+            step_esc
+                .presses
+                .iter()
+                .any(|p| p.kind == EnginePressKind::Dismiss && p.object == Some(ObjectRef::Id(30))),
+            "Escape must emit Dismiss"
+        );
+
+        // Flip near bottom edge when keyboard inset shrinks safe viewport to 90px
+        // (anchor at y=50..90 -> Bottom 98..148 overflows 90 -> flips to Top 50-8-50 = -8 -> clamped to 0).
+        let mut bm = NxcbBuilder::new();
+        bm.set_number(ObjectRef::Id(10), PROP_NODE_Y, 50.0);
+        scene.apply_command_buffer(&bm.finish()).expect("move anchor");
+        scene.set_keyboard_inset_height(110.0); // safe_h = 90
+        scene.advance(0.0);
+        let ov_flipped = scene.transforms.world(ov_idx);
+        assert!(
+            ov_flipped[5] <= 40.0,
+            "overlay overflowing keyboard safe area must flip/clamp above anchor, got y={}",
+            ov_flipped[5]
+        );
+
+        // Unmounting/clearing anchor hides overlay and emits Dismiss once.
+        let mut bu = NxcbBuilder::new();
+        bu.set_unsigned(ObjectRef::Id(30), PROP_OVERLAY_ANCHOR, 0);
+        scene.apply_command_buffer(&bu.finish()).expect("clear anchor");
+        let step_unmount = scene.step(0.0);
+        assert!(!scene.has_active_overlay(), "overlay must hide when anchor unmounts");
+        assert!(
+            step_unmount
+                .presses
+                .iter()
+                .any(|p| p.kind == EnginePressKind::Dismiss && p.object == Some(ObjectRef::Id(30))),
+            "anchor unmount must emit Dismiss"
+        );
+
+        // Programmatic PROP_CONTROL_FOCUS = false blurs without emitting Blur.
+        let mut bclear = NxcbBuilder::new();
+        bclear.set_bool(ObjectRef::Id(10), PROP_CONTROL_FOCUS, false);
+        scene.apply_command_buffer(&bclear.finish()).expect("clear focus");
+        let step_prog_blur = scene.step(0.0);
+        assert_eq!(scene.input.focused_node(), None);
+        assert!(
+            !step_prog_blur
+                .presses
+                .iter()
+                .any(|p| p.kind == EnginePressKind::Blur),
+            "programmatic focus=false must not emit Blur"
         );
     }
 }

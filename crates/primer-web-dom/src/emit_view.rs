@@ -175,8 +175,13 @@ pub(crate) fn validate_supported_view_handlers(
                 is_host_module_event(ev_name)
                     || is_app_desktop_event(ev_name)
                     || ev_name == primer_plan::TAP_EVENT
+            } else if comp_idx.overlay_for_element(el_id).is_some() {
+                ev_name == primer_plan::DISMISS_EVENT
+                    || ev_name == primer_plan::TAP_EVENT
+                    || is_app_desktop_event(ev_name)
             } else if let Some(island) = comp_idx.island_for_element(el_id) {
                 is_app_desktop_event(ev_name)
+                    || ev_name == primer_plan::BLUR_EVENT
                     || match island.control_kind {
                         IslandRow::CONTROL_INPUT => matches!(
                             ev_name,
@@ -211,7 +216,9 @@ pub(crate) fn validate_supported_view_handlers(
                     || ev_name == words::CHANGE
                     || is_app_desktop_event(ev_name)
             } else {
-                ev_name == primer_plan::TAP_EVENT || is_app_desktop_event(ev_name)
+                ev_name == primer_plan::TAP_EVENT
+                    || ev_name == primer_plan::BLUR_EVENT
+                    || is_app_desktop_event(ev_name)
             };
             if !supported {
                 return Err(WebDomError::Unsupported(format!(
@@ -539,6 +546,13 @@ struct ComponentIndex<'a> {
     /// `command="close"` (either locally or from another component in the plan),
     /// emitted as native `<dialog>` elements.
     modal_target_ids: BTreeSet<&'a str>,
+    /// Unique dashed anchor names declared inside this component (each gets a
+    /// per-instance runtime CSS anchor token via `rt.anchorId("--name")`).
+    component_anchors: Vec<&'a str>,
+    /// Anchor element -> index into `component_anchors`.
+    el_anchor: BTreeMap<ElementId, usize>,
+    /// Overlay element -> `(OverlayRow, anchor index into component_anchors)`.
+    el_overlay: BTreeMap<ElementId, (&'a primer_plan::OverlayRow, usize)>,
 }
 
 impl<'a> ComponentIndex<'a> {
@@ -570,6 +584,9 @@ impl<'a> ComponentIndex<'a> {
             pres_follows: BTreeMap::new(),
             scoped_overlay_ids: BTreeSet::new(),
             modal_target_ids: BTreeSet::new(),
+            component_anchors: Vec::new(),
+            el_anchor: BTreeMap::new(),
+            el_overlay: BTreeMap::new(),
         };
 
         let mut local_ids: BTreeSet<&'a str> = BTreeSet::new();
@@ -772,7 +789,48 @@ impl<'a> ComponentIndex<'a> {
             }
         }
 
+        let mut anchor_obj_to_idx: BTreeMap<ObjectId, usize> = BTreeMap::new();
+        for anc in &tables.anchors {
+            if anc.component != comp_id {
+                continue;
+            }
+            let Some(name) = tables.string(anc.name) else {
+                continue;
+            };
+            let k = if let Some(pos) = idx.component_anchors.iter().position(|&n| n == name) {
+                pos
+            } else {
+                let pos = idx.component_anchors.len();
+                idx.component_anchors.push(name);
+                pos
+            };
+            anchor_obj_to_idx.insert(anc.object, k);
+            if let Some(&el_id) = idx.obj_to_el.get(&anc.object) {
+                idx.el_anchor.insert(el_id, k);
+            }
+        }
+        for ov in &tables.overlays {
+            if ov.component != comp_id {
+                continue;
+            }
+            if let Some(&el_id) = idx.obj_to_el.get(&ov.object)
+                && let Some(&anc_k) = anchor_obj_to_idx.get(&ov.anchor)
+            {
+                idx.el_overlay.insert(el_id, (ov, anc_k));
+            }
+        }
+
         idx
+    }
+
+    fn anchor_var_for_element(&self, el_id: ElementId) -> Option<String> {
+        self.el_anchor.get(&el_id).map(|k| format!("_anc_{k}"))
+    }
+
+    fn overlay_for_element(&self, el_id: ElementId) -> Option<(&'a primer_plan::OverlayRow, String)> {
+        self.el_overlay
+            .get(&el_id)
+            .map(|(ov, k)| (*ov, format!("_anc_{k}")))
     }
 
     fn bindings_for_element(&self, el_id: ElementId) -> Vec<BindingId> {
@@ -843,6 +901,10 @@ fn emit_component(
             out,
             "  const _ovSfx = \"-c{c_num}-\" + (++_ovSeq_{c_num});"
         );
+    }
+    for (k, anchor_name) in idx.component_anchors.iter().enumerate() {
+        let anc_sym = ctx.use_rt("anchorId");
+        let _ = writeln!(out, "  const _anc_{k} = {anc_sym}({});", js_string(anchor_name));
     }
 
     // Component own slots (`OwnSlotRow`)
@@ -1126,6 +1188,7 @@ fn emit_element(
     let is_specialized = detect_canvas_island_object(objects).is_some()
         || detect_host_module_tag(tables, objects).is_some()
         || idx.island_for_element(el_id).is_some()
+        || idx.overlay_for_element(el_id).is_some()
         || has_binding_key(tables, &bindings, words::CONTROL_OPTION_VALUE)
         || has_binding_key(tables, &bindings, words::CONTROL_OPTION_LABEL)
         || has_binding_key(tables, &bindings, words::CONTROL_PROGRESS_FILL)
@@ -1175,6 +1238,26 @@ fn emit_element(
             ctx,
         );
         return maybe_wrap_app_wrappers(tables, idx, el_id, objects, mod_js, ctx);
+    }
+
+    // 1c. Anchored top-layer `overlay` element (`OverlayRow`)
+    if let Some((ov, anc_var)) = idx.overlay_for_element(el_id) {
+        let ov_js = emit_overlay_element(
+            tables,
+            idx,
+            el_id,
+            objects,
+            ov,
+            &anc_var,
+            el_name,
+            css_class.as_deref(),
+            &bindings,
+            &handlers,
+            css,
+            collector,
+            ctx,
+        );
+        return maybe_wrap_app_wrappers(tables, idx, el_id, objects, ov_js, ctx);
     }
 
     // 2. Native HTML form controls (`IslandRow`)
@@ -2323,6 +2406,7 @@ fn emit_input_control(
     if !app_styles.is_empty() {
         props.push(format!("style: {{ {} }}", app_styles.join(", ")));
     }
+    push_focus_and_blur_props(tables, bindings, handlers, &mut props, ctx);
     push_app_element_props_inner(tables, idx, el_id, objects, handlers, true, &mut props, ctx);
 
     let h_sym = ctx.use_rt("h");
@@ -2366,6 +2450,7 @@ fn emit_toggle_control(
     if !app_styles.is_empty() {
         props.push(format!("style: {{ {} }}", app_styles.join(", ")));
     }
+    push_focus_and_blur_props(tables, bindings, handlers, &mut props, ctx);
     push_app_element_props(tables, idx, el_id, objects, handlers, &mut props, ctx);
     let h_sym = ctx.use_rt("h");
     format!("{h_sym}(\"input\", {{ {} }})", props.join(", "))
@@ -2416,6 +2501,7 @@ fn emit_slider_control(
     if !app_styles.is_empty() {
         props.push(format!("style: {{ {} }}", app_styles.join(", ")));
     }
+    push_focus_and_blur_props(tables, bindings, handlers, &mut props, ctx);
     push_app_element_props(tables, idx, el_id, objects, handlers, &mut props, ctx);
     let h_sym = ctx.use_rt("h");
     format!("{h_sym}(\"input\", {{ {} }})", props.join(", "))
@@ -2513,6 +2599,7 @@ fn emit_select_control(
     if !app_styles.is_empty() {
         props.push(format!("style: {{ {} }}", app_styles.join(", ")));
     }
+    push_focus_and_blur_props(tables, bindings, handlers, &mut props, ctx);
     push_app_element_props(tables, idx, el_id, objects, handlers, &mut props, ctx);
 
     let options = collect_child_elements_and_regions(tables, idx, el_id, css, collector, ctx);
@@ -3031,11 +3118,73 @@ fn build_common_props_vec(
         props.push(format!("onClick: (e) => ({tap_cb})(e)"));
     }
 
+    push_focus_and_blur_props(tables, bindings, handlers, &mut props, ctx);
+
     // App-profile overlays, `data-*` attributes, hatch marker, desktop events,
     // haptic tracks, and presentation/exit motion attributes.
     push_app_element_props(tables, idx, el_id, objects, handlers, &mut props, ctx);
 
     props
+}
+
+fn push_focus_and_blur_props(
+    tables: &Tables,
+    bindings: &[BindingId],
+    handlers: &[HandlerId],
+    props: &mut Vec<String>,
+    ctx: &mut EmitCtx,
+) {
+    if let Some(focus_expr) = find_binding_expr(tables, bindings, &[primer_plan::FOCUS_KEY], ctx) {
+        props.push(format!("focus: () => Boolean({focus_expr})"));
+    }
+    if let Some(blur_cb) = emit_handler_callback(tables, handlers, primer_plan::BLUR_EVENT, "[]", ctx) {
+        props.push(format!("onBlur: (e) => ({blur_cb})(e)"));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_overlay_element(
+    tables: &Tables,
+    idx: &ComponentIndex<'_>,
+    el_id: ElementId,
+    objects: &[ElementObjectRow],
+    ov: &primer_plan::OverlayRow,
+    anc_var: &str,
+    el_name: Option<&str>,
+    css_class: Option<&str>,
+    bindings: &[BindingId],
+    handlers: &[HandlerId],
+    css: &mut CssEmitter,
+    collector: &mut ViewManifestCollector,
+    ctx: &mut EmitCtx,
+) -> String {
+    let mut props: Vec<String> = Vec::new();
+    props.push(format!("class: {}", js_string(&join_classes("pr-overlay", css_class))));
+    if let Some(name) = el_name {
+        props.push(format!("id: {}", emit_id_expr(idx, name)));
+        props.push(format!("\"data-pr-id\": {}", js_string(name)));
+    }
+    props.push(format!("anchor: {anc_var}"));
+    props.push(format!("placement: {}", js_string(ov.placement.as_str())));
+    props.push(format!("offset: {}", js_number(f64::from(ov.offset))));
+    props.push(format!("flip: {}", ov.flip));
+    props.push(format!("trapFocus: {}", ov.trap_focus));
+    if let Some(dismiss_cb) = emit_handler_callback(tables, handlers, primer_plan::DISMISS_EVENT, "[]", ctx) {
+        props.push(format!("onDismiss: (e) => ({dismiss_cb})(e)"));
+    }
+    let style_entries = collect_dynamic_style_entries(tables, idx, objects, bindings, ctx);
+    if !style_entries.is_empty() {
+        props.push(format!("style: {{ {} }}", style_entries.join(", ")));
+    }
+    push_app_element_props(tables, idx, el_id, objects, handlers, &mut props, ctx);
+
+    let children = collect_element_children(tables, idx, el_id, objects, css, collector, ctx);
+    let overlay_sym = ctx.use_rt("overlay");
+    if children.is_empty() {
+        format!("{overlay_sym}({{ {} }})", props.join(", "))
+    } else {
+        format!("{overlay_sym}({{ {} }}, {})", props.join(", "), children.join(", "))
+    }
 }
 
 fn push_presentation_motion_props(
@@ -4031,6 +4180,9 @@ fn push_app_element_props_inner(
 
         push_element_source_attrs(idx, el_id, props);
         push_app_desktop_event_props(tables, handlers, skip_keydown, props, ctx);
+    }
+    if let Some(anc_var) = idx.anchor_var_for_element(el_id) {
+        props.push(format!("anchorName: {anc_var}"));
     }
     push_presentation_motion_props(tables, idx, el_id, props, ctx);
 }

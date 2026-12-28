@@ -1486,4 +1486,114 @@ component Home
     )]);
 }
 
+#[test]
+fn anchored_overlays_and_control_focus_refusals_and_precedence() {
+    // 1. `overlay.anchor_value`: non-dashed or malformed anchor names refused on both `anchor=` and `overlay anchor=`.
+    refused(
+        &with_view("button anchor=\"info\" press=expand\n  text \"Info\""),
+        "overlay.anchor_value",
+        "\"info\"",
+    );
+    refused(
+        &with_view("overlay anchor=\"info\"\n  text \"Tip\""),
+        "overlay.anchor_value",
+        "\"info\"",
+    );
+    refused(
+        &with_view("overlay anchor=\"--bad name\"\n  text \"Tip\""),
+        "overlay.anchor_value",
+        "\"--bad name\"",
+    );
+
+    // 2. `overlay.anchor_duplicate`: two anchors with the same name in the same component scope.
+    refused_nth(
+        &with_view(
+            "column\n  button anchor=\"--info\" press=expand\n    text \"A\"\n  button anchor=\"--info\" press=expand\n    text \"B\"",
+        ),
+        "overlay.anchor_duplicate",
+        "\"--info\"",
+        1,
+    );
+
+    // 3. `overlay.unknown_anchor`: missing anchor or anchor in another component.
+    refused(
+        &with_view("overlay anchor=\"--missing\"\n  text \"Tip\""),
+        "overlay.unknown_anchor",
+        "\"--missing\"",
+    );
+
+    // 4. `control.not_focusable`: `focus=` and `blur=` refused on built-in non-focusable view tags.
+    refused(
+        &with_view("box focus=expanded\n  text \"Hi\""),
+        "control.not_focusable",
+        "focus",
+    );
+    refused(
+        &with_view("text \"Hi\" blur=expand"),
+        "control.not_focusable",
+        "blur",
+    );
+    refused(
+        &with_view(
+            "column\n  button anchor=\"--a\" press=expand\n    text \"Open\"\n  overlay anchor=\"--a\" focus=expanded\n    text \"Tip\"",
+        ),
+        "control.not_focusable",
+        "focus",
+    );
+
+    // 5. Valid overlay + focus/blur on focusable controls compiles cleanly.
+    clean(&[(
+        "main.pr",
+        &with_view(
+            "column\n  button id=\"a\" anchor=\"--a\" press=expand focus=expanded blur=expand\n    text \"Open\"\n  if expanded\n    overlay anchor=\"--a\" placement=\"bottom-start\" offset=8 flip=true trap-focus=false dismiss=expand\n      box\n        text \"Tip\"",
+        ),
+    )]);
+}
+
+#[test]
+fn scene3d_custom_focus_input_takes_precedence_over_control_focus() {
+    // Regression for `examples/showcases/wayfarer/earth.pr:32` (`scene3d ... focus=focus` where `focus` is `Input<number>`).
+    let luau = r#"
+type Inputs = {
+    focus: Input<number>,
+}
+type Events = {
+    blur: Event,
+}
+return function(scene: Scene3D<Inputs, Events>)
+    scene:emit("blur")
+    return {}
+end
+"#;
+    let main = r#"use scene3d from "nux/graphics"
+
+routes nav
+  earth "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("earth"))
+
+  view
+    for e in stack(nav) key=e.id
+      Earth
+
+component Earth
+  state focus: number = 0.5
+  state blurred = false
+
+  action on_blur
+    blurred = true
+
+  view
+    scene3d "scripts/globe.luau" focus=focus blur=on_blur width=320 height=320
+"#;
+    clean(&[("main.pr", main), ("scripts/globe.luau", luau)]);
+}
+
 

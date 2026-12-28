@@ -891,3 +891,76 @@ component App
         "expected comparison `result < 3 and count > needs` to preserve expression spacing:\n{fmt_cmp}"
     );
 }
+
+#[test]
+fn formats_anchored_overlays_focus_blur_and_new_test_steps_idempotently() {
+    let src = "\
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    open
+
+  action open
+    nav = push(nav, path(\"home\"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home()
+
+component Home
+  state show_tip = false
+  state email = \"\"
+  state active: option<string> = some(\"email\")
+
+  action toggle
+    show_tip = not show_tip
+
+  action close
+    show_tip = false
+
+  action set_email(v: string)
+    email = v
+
+  action clear
+    active = none
+
+  view
+    column
+      input  id=\"email\"  label=\"Email\"  value=email  change=set_email  focus=(active == some(\"a\"))  blur=clear
+      button  id=\"info\"  anchor=\"--info\"  press=toggle
+        text \"Info\"
+      if show_tip
+        overlay  anchor=\"--info\"  placement=\"bottom-start\"  offset=8  flip=true  trap-focus=false  dismiss=close
+          box
+            text \"Tip\"
+";
+    let formatted = assert_idempotent_and_compile_equivalent(src);
+    assert!(formatted.contains("overlay anchor=\"--info\" placement=\"bottom-start\" offset=8 flip=true trap-focus=false dismiss=close\n"));
+    assert!(
+        formatted.contains("focus=(active == some(\"a\")) blur=clear\n")
+            || formatted.contains("focus=(\n        active == some(\"a\")\n      ) blur=clear\n"),
+        "formatted:\n{formatted}"
+    );
+
+    let test_src = "\
+test \"focus and escape\"
+  event opened
+  focus  \"email\"
+  expect  focused  \"email\"
+  blur  \"email\"
+  expect  focused  none
+  tap  \"info\"
+  press  key  \"Escape\"
+";
+    let fmt_test = format_source(test_src);
+    assert_eq!(fmt_test, format_source(&fmt_test));
+    assert!(fmt_test.contains("  focus \"email\"\n"));
+    assert!(fmt_test.contains("  expect focused \"email\"\n"));
+    assert!(fmt_test.contains("  blur \"email\"\n"));
+    assert!(fmt_test.contains("  expect focused none\n"));
+    assert!(fmt_test.contains("  press key \"Escape\"\n"));
+}

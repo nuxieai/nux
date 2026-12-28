@@ -2058,6 +2058,7 @@ pub enum Control<'a> {
     Toggle(bool),
     Slide(f64),
     Select(&'a str),
+    Blur,
 }
 
 /// What one report came to ([`Session::heard_report`]).
@@ -7020,6 +7021,8 @@ impl Session {
                     self.heard_press(instance.0, PressTarget::Created(created_id), &report.path, self.now)?
                 } else if let Some(direction) = SwipeDirection::from_event(event) {
                     self.heard_swipe(instance.0, SwipeTarget::Created(created_id), direction, &report.path, self.now)?
+                } else if event == primer_plan::BLUR_EVENT || event == primer_plan::DISMISS_EVENT {
+                    self.heard_created_event(instance.0, created_id, event, &report.path, self.now)?
                 } else {
                     self.heard_field(instance.0, SceneTarget::Created(created_id), event, &report.path, report.text, self.now)?
                 };
@@ -8701,6 +8704,43 @@ impl Session {
     /// `now`. A report with no matching handler or a dropped created field is
     /// passed over; a path or payload the records cannot carry faults the
     /// session.
+    fn heard_created_event(
+        &mut self,
+        instance: u64,
+        created_id: u64,
+        event: &str,
+        path: &[Segment],
+        now: Moment,
+    ) -> Result<Came, Status> {
+        let machine_id = self.to_machine_id(instance, created_id);
+        let presented = on_stack(self.device.alive.copy.as_ref());
+        let Some(comp) = presented
+            .iter()
+            .find(|one| one.instance() == Instance(instance))
+            .and_then(|one| one.component(self.plan.tables()))
+        else {
+            return Ok(Came::Gone);
+        };
+        let kind = match nux_scene_driver::surface_created_event_heard(
+            &self.plan,
+            &self.device.alive.view,
+            comp,
+            Instance(instance),
+            machine_id,
+            event,
+            path,
+        ) {
+            Ok(kind) => kind,
+            Err(Uncarried::NoHandler { .. }) => return Ok(Came::Unheard),
+            Err(_) => {
+                self.fail(FaultCode::EngineFailed);
+                return Err(Status::Faulted);
+            }
+        };
+        self.scene_report(kind, None, now)?;
+        Ok(Came::Stepped)
+    }
+
     fn heard_field(&mut self, instance: u64, field: SceneTarget, event: &str, path: &[Segment], text: Option<&str>, now: Moment) -> Result<Came, Status> {
         let field = match field {
             SceneTarget::Loaded(local_id) => SceneTarget::Loaded(local_id),
@@ -10056,6 +10096,20 @@ impl Delivery<'_> {
                     let kind = EventKind::Scene { instance, path: machine_path, heard: Heard::Handler(handler), values: vec![Value::text(val.to_owned())] };
                     s.scene_report(kind, None, Moment(now))
                 }
+                (
+                    primer_plan::IslandRow::CONTROL_INPUT
+                    | primer_plan::IslandRow::CONTROL_BUTTON
+                    | primer_plan::IslandRow::CONTROL_TOGGLE
+                    | primer_plan::IslandRow::CONTROL_SLIDER
+                    | primer_plan::IslandRow::CONTROL_SELECT,
+                    Control::Blur,
+                ) => {
+                    let Some(handler) = find_handler(s.plan.tables(), comp, object, primer_plan::BLUR_EVENT) else {
+                        return Ok(());
+                    };
+                    let kind = EventKind::Scene { instance, path: machine_path, heard: Heard::Handler(handler), values: Vec::new() };
+                    s.scene_report(kind, None, Moment(now))
+                }
                 _ => Err(Status::ControlDoesNotFit),
             }
         })
@@ -10364,10 +10418,19 @@ impl Delivery<'_> {
             let (event, text) = match control {
                 Control::Change(text) => (words::CHANGE, Some(text)),
                 Control::Submit => (words::SUBMIT, None),
+                Control::Blur => (primer_plan::BLUR_EVENT, None),
                 _ => return Err(Status::ControlDoesNotFit),
             };
             for instance in s.surface_active_rows(page.instance) {
-                if matches!(s.heard_field(instance.0, field, event, path, text, Moment(now))?, Came::Stepped) {
+                let came = if event == primer_plan::BLUR_EVENT {
+                    match field {
+                        SceneTarget::Created(id) => s.heard_created_event(instance.0, id, event, path, Moment(now))?,
+                        SceneTarget::Loaded(_) => Came::Unheard,
+                    }
+                } else {
+                    s.heard_field(instance.0, field, event, path, text, Moment(now))?
+                };
+                if matches!(came, Came::Stepped) {
                     break;
                 }
             }

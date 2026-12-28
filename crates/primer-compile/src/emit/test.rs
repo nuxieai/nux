@@ -217,6 +217,12 @@ pub enum Act {
     /// The person presses and holds the element on the instance on top,
     /// when it is there.
     Press(Element),
+    /// The person presses a keyboard key (e.g. `"Escape"` to dismiss the topmost overlay).
+    PressKey(String),
+    /// The person focuses a focusable control on the instance on top.
+    Focus(Element),
+    /// The person blurs the currently focused control on the instance on top.
+    Blur(Element),
     /// The person types into the `input` on the instance on top, when it
     /// is there: text that replaces what is in it, or Return.
     Type { element: Element, typed: Typed },
@@ -326,6 +332,8 @@ pub enum Act {
     ExpectHas(Element),
     /// The element is not there.
     ExpectMissing(Element),
+    /// The focusable control (or `none`) currently holds focus on the instance on top.
+    ExpectFocused(Option<Element>),
     /// Since the last step that named this send, or the test's start, the
     /// Experience made exactly one send of it whose fields named hold
     /// these values; the fields not compared may hold anything. `send` is
@@ -860,6 +868,12 @@ impl<'p> Emit<'p> {
             TestDoes::Tap(element) => Act::Tap(self.test_element(element)?),
             TestDoes::TapTwice(element) => Act::TapTwice(self.test_element(element)?),
             TestDoes::Press(element) => Act::Press(self.test_element(element)?),
+            TestDoes::PressKey(key) => {
+                self.meter.charge(key.len());
+                Act::PressKey(key.clone())
+            }
+            TestDoes::Focus(element) => Act::Focus(self.test_element(element)?),
+            TestDoes::Blur(element) => Act::Blur(self.test_element(element)?),
             TestDoes::Type(element, typed) => {
                 if let Typed::Text(text) = typed {
                     self.meter.charge(text.len());
@@ -877,6 +891,8 @@ impl<'p> Emit<'p> {
             }
             TestDoes::ExpectHas(element) => Act::ExpectHas(self.test_element(element)?),
             TestDoes::ExpectMissing(element) => Act::ExpectMissing(self.test_element(element)?),
+            TestDoes::ExpectFocused(None) => Act::ExpectFocused(None),
+            TestDoes::ExpectFocused(Some(element)) => Act::ExpectFocused(Some(self.test_element(element)?)),
             TestDoes::Provide(caps) => {
                 for cap in self.m().each(caps) {
                     self.meter.charge(cap.len());
@@ -1954,6 +1970,9 @@ impl<'p> Emit<'p> {
             | Act::Tap { .. }
             | Act::TapTwice(_)
             | Act::Press(_)
+            | Act::PressKey(_)
+            | Act::Focus(_)
+            | Act::Blur(_)
             | Act::ClockTo(_)
             | Act::ClockBy(_)
             | Act::AppCloses
@@ -1999,6 +2018,7 @@ impl<'p> Emit<'p> {
             | Act::ExpectText { .. }
             | Act::ExpectHas(_)
             | Act::ExpectMissing(_)
+            | Act::ExpectFocused(_)
             | Act::ExpectSent { .. }
             | Act::ExpectNotSent { .. }
             | Act::ExpectCalled { .. }

@@ -515,6 +515,80 @@ impl TransformTable {
 
         updated
     }
+
+    /// Override `root`'s world transform (used by post-layout top-layer overlays)
+    /// and propagate the updated world matrix to all awake, non-collapsed
+    /// descendants in `root`'s subtree.
+    pub fn override_world_and_propagate(
+        &mut self,
+        tree: &TreeTable,
+        root: NodeIdx,
+        world: Mat2D,
+        stack: &mut Vec<NodeIdx>,
+    ) {
+        let ri = root.as_usize();
+        if ri >= self.world.len() {
+            return;
+        }
+        self.world[ri] = world;
+        stack.clear();
+        let mut child = tree.last_child(root);
+        while child.is_some() {
+            let prev = tree.prev_sibling(child);
+            if tree.kind(child).participates_in_transform_tree() {
+                stack.push(child);
+            }
+            child = prev;
+        }
+        while let Some(idx) = stack.pop() {
+            let flags = tree.flags(idx);
+            if flags.intersects(NodeFlags::ASLEEP)
+                || flags.intersects(NodeFlags::COLLAPSED)
+                || !tree.kind(idx).participates_in_transform_tree()
+            {
+                continue;
+            }
+            let i = idx.as_usize();
+            if i >= self.world.len() {
+                continue;
+            }
+            let mut placed = self.local[i];
+            placed[4] += self.layout_x[i];
+            placed[5] += self.layout_y[i];
+            let parent = tree.parent(idx);
+            let next_world = if parent.is_some() {
+                let pi = parent.as_usize();
+                let mut pw = if pi < self.world.len() {
+                    self.world[pi]
+                } else {
+                    Mat2D::default()
+                };
+                if !self.child_transforms.is_empty()
+                    && let Some(&ct) = self.child_transforms.get(&parent)
+                {
+                    pw = pw * ct;
+                }
+                if pw[0] == 1.0 && pw[1] == 0.0 && pw[2] == 0.0 && pw[3] == 1.0 {
+                    placed[4] += pw[4];
+                    placed[5] += pw[5];
+                    placed
+                } else {
+                    pw * placed
+                }
+            } else {
+                placed
+            };
+            self.world[i] = next_world;
+            let mut c = tree.last_child(idx);
+            while c.is_some() {
+                let prev = tree.prev_sibling(c);
+                if tree.kind(c).participates_in_transform_tree() {
+                    stack.push(c);
+                }
+                c = prev;
+            }
+        }
+    }
 }
 
 impl Default for TransformTable {

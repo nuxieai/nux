@@ -88,7 +88,11 @@
 
 #define NUX_PLAYER_PRESENTATION_DRAG_SCRUB 1
 
+#define NUX_PLAYER_PRESS_BLUR 5
+
 #define NUX_PLAYER_PRESS_CHANGE 1
+
+#define NUX_PLAYER_PRESS_DISMISS 6
 
 #define NUX_PLAYER_PRESS_SLIDE 4
 
@@ -1138,6 +1142,12 @@ typedef struct NuxIslandFrame {
   uint32_t clip_first;
   uint32_t clip_count;
   uint32_t placeable;
+  /**
+   * Non-zero when an active top-layer `overlay` covers this island (and the
+   * island is not inside that overlay), telling the host to yield platform
+   * view hit-testing to the engine overlay layer.
+   */
+  uint32_t covered_by_overlay;
 } NuxIslandFrame;
 
 /**

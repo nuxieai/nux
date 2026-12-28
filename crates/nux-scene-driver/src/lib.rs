@@ -4129,6 +4129,40 @@ fn created_handler_lookup(
     Ok(EventKind::Scene { instance, path, heard: Heard::Handler(handler), values: Vec::new() })
 }
 
+/// Route a 0-arg control or overlay event (such as `blur` or `dismiss`) on a
+/// command-created element directly on an empty command-built surface.
+pub fn surface_created_event_heard(
+    plan: &Plan,
+    view: &View,
+    root_component: ComponentId,
+    instance: Instance,
+    created_id: u64,
+    event: &str,
+    path: &[Segment],
+) -> Result<EventKind, Uncarried> {
+    if !path.is_empty() {
+        return Err(Uncarried::Path);
+    }
+    match created_handler_lookup(plan, view, root_component, instance, &[], created_id, event) {
+        Ok(kind) => Ok(kind),
+        Err(Uncarried::NoHandler { .. }) => {
+            if let Some((machine_path, component, object, _)) =
+                find_created_field_in(plan, view, root_component, instance, &[], created_id)
+                && let Some(handler) = find_handler(plan.tables(), component, object, event)
+            {
+                return Ok(EventKind::Scene {
+                    instance,
+                    path: machine_path,
+                    heard: Heard::Handler(handler),
+                    values: Vec::new(),
+                });
+            }
+            Err(Uncarried::NoHandler { listener_target: 0, event: event.to_owned() })
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Finds a handler row on `(component, object)` for `event`.
 pub fn find_handler(t: &Tables, component: ComponentId, object: ObjectId, event: &str) -> Option<HandlerId> {
     t.handlers.iter().enumerate().find_map(|(at, row)| {
@@ -5363,6 +5397,8 @@ pub struct IslandState {
     pub placeholder: String,
     pub select_value: String,
     pub options: Vec<IslandOption>,
+    /// Declarative desired focus state (`focus=<boolean>`), or `None` when unbound.
+    pub focus_desired: Option<bool>,
 }
 
 /// A live platform island paired with its component/machine coordinates and
@@ -5498,6 +5534,10 @@ pub fn live_control_state(
     } else {
         Vec::new()
     };
+    let focus_desired = match written_binding(t, component, state, object, primer_plan::FOCUS_KEY) {
+        Some(Value::Bool(b)) => Some(*b),
+        _ => None,
+    };
     Some(IslandState {
         control_kind: row.control_kind,
         disabled,
@@ -5510,6 +5550,7 @@ pub fn live_control_state(
         placeholder,
         select_value,
         options,
+        focus_desired,
     })
 }
 
@@ -6694,6 +6735,7 @@ impl Fields {
                     placeholder: String::new(),
                     select_value: String::new(),
                     options: Vec::new(),
+                    focus_desired: None,
                 });
             islands.push(LocatedIsland {
                 island: Island {

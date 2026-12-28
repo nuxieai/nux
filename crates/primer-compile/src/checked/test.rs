@@ -186,6 +186,12 @@ pub enum TestDoes {
     TapTwice(TestElement),
     /// `press "id"`: long press on the element.
     Press(TestElement),
+    /// `press key "Escape"`: keyboard key press (dismisses topmost overlay on `"Escape"`).
+    PressKey(String),
+    /// `focus "id"`: moves keyboard focus to a focusable control.
+    Focus(TestElement),
+    /// `blur "id"`: moves keyboard focus away from a currently focused control.
+    Blur(TestElement),
     /// `type "id" "text"`, `type "id" key "Enter"`: an `input`, typed into
     /// on the component on top when it is there.
     Type(TestElement, Typed),
@@ -279,6 +285,8 @@ pub enum TestDoes {
     ExpectHas(TestElement),
     /// `expect missing "id"`.
     ExpectMissing(TestElement),
+    /// `expect focused "id"` or `expect focused none`.
+    ExpectFocused(Option<TestElement>),
     /// `expect sent exposed name="headline"`: a send in reach of the root,
     /// and each field written, in the order written: the parameter by its
     /// position in the send's, and the value written out, typed as it.
@@ -440,6 +448,8 @@ pub struct ElementOn {
     /// On a `scroll`, its scroll axis and snap mode.
     pub scroll_axis: super::ScrollAxis,
     pub scroll_snap: super::ScrollSnap,
+    /// Whether this element is a built-in focusable control (`input`, `button`, `toggle`, `slider`, `select`).
+    pub focusable: bool,
 }
 
 /// One side of a view's `if`, or one case of a view's `match`, an element

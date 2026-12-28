@@ -760,6 +760,27 @@ fn check_placed(t: &Tables, made: &Made, has_site: &[bool], has_targets: &[bool]
             return meter.fail(Table::Islands, row, "object", Problem::WrongKind);
         }
     }
+    for (row, anchor) in t.anchors.iter().enumerate() {
+        if !is_placed(anchor.component) {
+            continue;
+        }
+        meter.charge(steps, Table::Anchors, row)?;
+        if anchor.object != ObjectId(0) && made.element_of(anchor.component, anchor.object).is_none() {
+            return meter.fail(Table::Anchors, row, "object", Problem::WrongKind);
+        }
+    }
+    for (row, overlay) in t.overlays.iter().enumerate() {
+        if !is_placed(overlay.component) {
+            continue;
+        }
+        meter.charge(steps, Table::Overlays, row)?;
+        if overlay.object != ObjectId(0) && made.element_of(overlay.component, overlay.object).is_none() {
+            return meter.fail(Table::Overlays, row, "object", Problem::WrongKind);
+        }
+        if overlay.anchor != ObjectId(0) && made.element_of(overlay.component, overlay.anchor).is_none() {
+            return meter.fail(Table::Overlays, row, "anchor", Problem::WrongKind);
+        }
+    }
     for (row, control) in t.swipe_controls.iter().enumerate() {
         if !is_placed(control.component) {
             continue;

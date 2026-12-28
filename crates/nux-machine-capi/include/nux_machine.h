@@ -2292,6 +2292,8 @@ enum {
   NUX_MACHINE_CONTROL_SLIDE = 5,
   // `select`: option chosen; `text` is the chosen option's UTF-8 `value`.
   NUX_MACHINE_CONTROL_SELECT = 6,
+  // User or OS moved keyboard focus away from a focusable platform control.
+  NUX_MACHINE_CONTROL_BLUR = 7,
 };
 
 // One control a phone host draws as the platform's own view (`appearance="platform"`).
@@ -2359,6 +2361,9 @@ typedef struct NuxMachineIslandState {
   const uint8_t *select_value;
   size_t select_value_len;
   size_t option_count;
+  // Declarative desired focus state (`focus=<boolean>`):
+  // 0 = unbound, 1 = false (blur), 2 = true (focus).
+  uint8_t focus_desired;
 } NuxMachineIslandState;
 
 // One live `option` of a platform `select` island

@@ -113,6 +113,7 @@ pub const NUX_MACHINE_CONTROL_PRESS: u32 = 3;
 pub const NUX_MACHINE_CONTROL_TOGGLE: u32 = 4;
 pub const NUX_MACHINE_CONTROL_SLIDE: u32 = 5;
 pub const NUX_MACHINE_CONTROL_SELECT: u32 = 6;
+pub const NUX_MACHINE_CONTROL_BLUR: u32 = 7;
 
 // A committed swipe direction from the engine's `nux_player_step_result_swipe`
 // (`nux_machine_scene_swipe`), matching `NUX_PLAYER_SWIPE_DIRECTION_*`.
@@ -4557,7 +4558,15 @@ pub struct NuxMachineIslandState {
     pub select_value: *const u8,
     pub select_value_len: usize,
     pub option_count: usize,
+    /// Declarative desired focus state (`focus=<boolean>`):
+    /// `0` = unbound, `1` = `false` (blur), `2` = `true` (focus).
+    pub focus_desired: u8,
 }
+
+/// First published size of `NuxMachineIslandState` (through `option_count`),
+/// kept so callers compiled before `focus_desired` remain ABI-compatible.
+const NUX_MACHINE_ISLAND_STATE_MIN_SIZE: usize =
+    core::mem::offset_of!(NuxMachineIslandState, option_count) + size_of::<usize>();
 
 /// One live `option` of a platform `select` island (`nux_machine_scene_island_option`).
 #[repr(C)]
@@ -4726,9 +4735,10 @@ pub unsafe extern "C" fn nux_machine_scene_island_state(
             // SAFETY: checked non-NULL; leading `u32` is `struct_size`.
             let size = unsafe { out_state.cast::<u32>().read() };
             let caller_size = usize::try_from(size).unwrap_or(0);
-            if caller_size < size_of::<NuxMachineIslandState>() {
+            if caller_size < NUX_MACHINE_ISLAND_STATE_MIN_SIZE {
                 return NUX_MACHINE_ISLAND_DOES_NOT_FIT;
             }
+            let write_size = caller_size.min(size_of::<NuxMachineIslandState>());
             let island = match s.islands(session::Presentation { journey, instance }) {
                 Ok(mut islands) => islands.nth(index),
                 Err(found) => return status(found),
@@ -4737,8 +4747,13 @@ pub unsafe extern "C" fn nux_machine_scene_island_state(
                 return NUX_MACHINE_OUT_OF_RANGE;
             };
             let st = &island.state;
+            let focus_desired = match st.focus_desired {
+                None => 0u8,
+                Some(false) => 1u8,
+                Some(true) => 2u8,
+            };
             let read = NuxMachineIslandState {
-                struct_size: u32::try_from(size_of::<NuxMachineIslandState>()).unwrap_or(u32::MAX),
+                struct_size: u32::try_from(write_size).unwrap_or(u32::MAX),
                 control_kind: st.control_kind,
                 disabled: st.disabled,
                 checked: st.checked,
@@ -4754,9 +4769,12 @@ pub unsafe extern "C" fn nux_machine_scene_island_state(
                 select_value: if st.select_value.is_empty() { core::ptr::null() } else { st.select_value.as_ptr() },
                 select_value_len: st.select_value.len(),
                 option_count: st.options.len(),
+                focus_desired,
             };
-            // SAFETY: checked non-NULL and at least `size_of::<NuxMachineIslandState>()`.
-            unsafe { put(out_state, read) };
+            // SAFETY: checked non-NULL and at least `NUX_MACHINE_ISLAND_STATE_MIN_SIZE`.
+            unsafe {
+                core::ptr::copy_nonoverlapping((&raw const read).cast::<u8>(), out_state.cast::<u8>(), write_size);
+            }
             NUX_MACHINE_OK
         })
     })
@@ -4962,6 +4980,7 @@ pub unsafe extern "C" fn nux_machine_control(
                     Ok(text) => Control::Select(text),
                     Err(_) => return NUX_MACHINE_NOT_UTF8,
                 },
+                NUX_MACHINE_CONTROL_BLUR if bytes.is_empty() => Control::Blur,
                 _ => return NUX_MACHINE_CONTROL_DOES_NOT_FIT,
             };
             code(delivery.control(session::Presentation { journey, instance }, &path, target, control, now))

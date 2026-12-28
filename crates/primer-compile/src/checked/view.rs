@@ -322,6 +322,14 @@ pub struct ElementDecl {
     /// `-primer-drag-timeline="--swipe x"`: on an element with `swiperight=` or
     /// `swipeleft=`, the timeline name and axis its drag drives.
     pub drag_timeline: Option<DragTimeline>,
+    /// `anchor="--info"`: declares a component-/row-scoped anchor name on this element.
+    pub anchor: Option<AnchorDecl>,
+    /// On an `overlay`, its target anchor, placement, offset, flip, focus-trap, and optional `dismiss=` handler.
+    pub overlay: Option<OverlayDecl>,
+    /// `focus=<bool>`: declarative desired focus boolean on a focusable control (`input`, `button`, `toggle`, `slider`, `select`).
+    pub focus: Option<Content>,
+    /// `blur=<action>`: 0-arg action run when focus moves away from a focusable control.
+    pub blur: Option<Press>,
     /// The roles its `role=` may take, each read by its word, as a set of
     /// their places in the language's list of roles: the one written, each
     /// a choice may give, and every role for one read or worked out. None
@@ -356,6 +364,33 @@ pub struct ElementDecl {
     /// host module registration, escape hatch, native popover/invoker
     /// attributes, `data-*`/module props, and desktop/host-module events.
     pub app: Option<Box<AppElementDecl>>,
+}
+
+/// Extended element metadata attached to this element:
+/// host module registration, escape hatch, native popover/invoker
+/// attributes, `data-*`/module props, and desktop/host-module events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchorDecl {
+    /// Span of the `anchor="..."` attribute value.
+    pub span: Span,
+    /// Validated dashed anchor name (`"--..."`).
+    pub name: String,
+}
+
+/// Anchored `overlay` metadata resolved against its in-scope anchor element.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayDecl {
+    /// Span of the `anchor="..."` attribute value on the `overlay`.
+    pub anchor_span_attr: Span,
+    /// Validated dashed anchor name (`"--..."`).
+    pub anchor_name: String,
+    /// Span of the resolved anchor `ElementDecl` in the same component or `for` row.
+    pub anchor_element_span: Span,
+    pub placement: primer_plan::OverlayPlacement,
+    pub offset: f32,
+    pub flip: bool,
+    pub trap_focus: bool,
+    pub dismiss: Option<Press>,
 }
 
 /// One desktop or host-module event handler on an element.

@@ -10,7 +10,7 @@ pub const VIEW_UNKNOWN_TAG: Kind = Kind {
     id: "view.unknown_tag",
     unit: Unit::Place,
     rule: "A view is built from the language's tags, such as `column`, `row`, `box`, `text` and `button`; a name that starts with a capital is a component.",
-    fix: "Use one of the language's tags, `column`, `row`, `box`, `stack`, `scroll`, `spacer`, `text`, `image`, `symbol`, `svg`, `video`, `button`, `input`, `toggle`, `slider`, `select` or `option`, or the name of a component in reach. A component's name starts with a capital.",
+    fix: "Use one of the language's tags, `column`, `row`, `box`, `stack`, `scroll`, `spacer`, `text`, `image`, `symbol`, `svg`, `video`, `button`, `input`, `toggle`, `slider`, `select`, `option`, `progress` or `overlay`, or the name of a component in reach. A component's name starts with a capital.",
     wrong: wrong(main!("\
 routes nav
   home \"/\"

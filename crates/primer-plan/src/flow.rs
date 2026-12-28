@@ -1276,9 +1276,19 @@ impl Swipe {
 /// hears.
 pub const TAP_EVENT: &str = "tap";
 
+/// The engine event a control's `blur=` handler hears.
+pub const BLUR_EVENT: &str = "blur";
+
+/// The engine event an anchored `overlay`'s `dismiss=` handler hears.
+pub const DISMISS_EVENT: &str = "dismiss";
+
 /// The key of the binding the machine writes a control's `disabled=` to,
 /// where it is worked out as the view runs.
 pub const DISABLED_KEY: &str = "disabled";
+
+/// The key of the binding the machine writes a control's `focus=` to,
+/// where it is worked out as the view runs.
+pub const FOCUS_KEY: &str = "focus";
 
 /// A row of `swipe_controls`: one control a swipe may press, in a plan with
 /// a router. There is one for each pair of a component some row of the
@@ -1352,6 +1362,140 @@ impl IslandRow {
     pub const fn is_drawn_field(&self) -> bool {
         self.control_kind == Self::CONTROL_INPUT && self.appearance == Self::APPEARANCE_CUSTOM
     }
+}
+
+/// Preferred placement of an anchored `overlay` relative to its anchor element.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum OverlayPlacement {
+    Top = 0,
+    TopStart = 1,
+    TopEnd = 2,
+    #[default]
+    Bottom = 3,
+    BottomStart = 4,
+    BottomEnd = 5,
+    Left = 6,
+    LeftStart = 7,
+    LeftEnd = 8,
+    Right = 9,
+    RightStart = 10,
+    RightEnd = 11,
+}
+
+impl OverlayPlacement {
+    pub const ALL: [OverlayPlacement; 12] = [
+        OverlayPlacement::Top,
+        OverlayPlacement::TopStart,
+        OverlayPlacement::TopEnd,
+        OverlayPlacement::Bottom,
+        OverlayPlacement::BottomStart,
+        OverlayPlacement::BottomEnd,
+        OverlayPlacement::Left,
+        OverlayPlacement::LeftStart,
+        OverlayPlacement::LeftEnd,
+        OverlayPlacement::Right,
+        OverlayPlacement::RightStart,
+        OverlayPlacement::RightEnd,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            OverlayPlacement::Top => "top",
+            OverlayPlacement::TopStart => "top-start",
+            OverlayPlacement::TopEnd => "top-end",
+            OverlayPlacement::Bottom => "bottom",
+            OverlayPlacement::BottomStart => "bottom-start",
+            OverlayPlacement::BottomEnd => "bottom-end",
+            OverlayPlacement::Left => "left",
+            OverlayPlacement::LeftStart => "left-start",
+            OverlayPlacement::LeftEnd => "left-end",
+            OverlayPlacement::Right => "right",
+            OverlayPlacement::RightStart => "right-start",
+            OverlayPlacement::RightEnd => "right-end",
+        }
+    }
+
+    pub fn from_keyword(word: &str) -> Option<Self> {
+        match word {
+            "top" => Some(OverlayPlacement::Top),
+            "top-start" => Some(OverlayPlacement::TopStart),
+            "top-end" => Some(OverlayPlacement::TopEnd),
+            "bottom" => Some(OverlayPlacement::Bottom),
+            "bottom-start" => Some(OverlayPlacement::BottomStart),
+            "bottom-end" => Some(OverlayPlacement::BottomEnd),
+            "left" => Some(OverlayPlacement::Left),
+            "left-start" => Some(OverlayPlacement::LeftStart),
+            "left-end" => Some(OverlayPlacement::LeftEnd),
+            "right" => Some(OverlayPlacement::Right),
+            "right-start" => Some(OverlayPlacement::RightStart),
+            "right-end" => Some(OverlayPlacement::RightEnd),
+            _ => None,
+        }
+    }
+
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(OverlayPlacement::Top),
+            1 => Some(OverlayPlacement::TopStart),
+            2 => Some(OverlayPlacement::TopEnd),
+            3 => Some(OverlayPlacement::Bottom),
+            4 => Some(OverlayPlacement::BottomStart),
+            5 => Some(OverlayPlacement::BottomEnd),
+            6 => Some(OverlayPlacement::Left),
+            7 => Some(OverlayPlacement::LeftStart),
+            8 => Some(OverlayPlacement::LeftEnd),
+            9 => Some(OverlayPlacement::Right),
+            10 => Some(OverlayPlacement::RightStart),
+            11 => Some(OverlayPlacement::RightEnd),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `name` is a valid dashed anchor identifier (`--` followed by one or
+/// more ASCII alphanumeric, `-`, or `_` characters).
+pub fn is_valid_anchor_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("--") else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// A row of `anchors`: one view element in a component declaring `anchor="--name"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnchorRow {
+    pub component: ComponentId,
+    /// The anchor element's box object in `component`.
+    pub object: ObjectId,
+    /// The declared dashed anchor name (e.g. `"--info"`).
+    pub name: StrId,
+}
+
+/// A row of `overlays`: one anchored `overlay` element in a component's view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlayRow {
+    pub component: ComponentId,
+    /// The `overlay` element's box object in `component`.
+    pub object: ObjectId,
+    /// The target anchor element's box object in the same `component`.
+    pub anchor: ObjectId,
+    /// The declared dashed anchor name (matching the component's `AnchorRow`).
+    pub anchor_name: StrId,
+    /// Preferred side & alignment relative to the anchor.
+    pub placement: OverlayPlacement,
+    /// Gap in points between anchor edge and overlay edge.
+    pub offset: f32,
+    /// Whether to flip to the opposite side and clamp inside safe viewport bounds.
+    pub flip: bool,
+    /// Whether keyboard focus stays trapped inside the overlay while open.
+    pub trap_focus: bool,
+    /// Optional 0-arg `dismiss=` handler (`DISMISS_EVENT`) on `object`.
+    pub dismiss: Option<HandlerId>,
 }
 
 /// When a swipe's control takes no press: never, always (a fixed

@@ -268,6 +268,8 @@ pub(crate) fn check_view(t: &Tables, meter: &mut Meter, limits: PlanLimits) -> L
         }
     }
     check_islands(t, meter)?;
+    check_anchors(t, meter)?;
+    check_overlays(t, meter)?;
     check_nesting(t, meter, limits)
 }
 
@@ -320,6 +322,121 @@ fn check_islands(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
     if let Some(pair) = pairs.windows(2).find(|pair| matches!(pair, [one, two] if one.0 == two.0 && one.1 == two.1)) {
         let row = pair.iter().map(|(_, _, row)| *row).max().unwrap_or(0);
         return meter.fail(Table::Islands, row, "object", Problem::Duplicate);
+    }
+    Ok(())
+}
+
+/// Each anchor names a component, an object of it, and a valid `--name` dashed
+/// string; within one component, no two anchors share an object or a name.
+fn check_anchors(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
+    for (row, anchor) in t.anchors.iter().enumerate() {
+        meter.charge(1, Table::Anchors, row)?;
+        let Some(component) = t.components.get(anchor.component.index()) else {
+            return meter.fail(Table::Anchors, row, "component", Problem::OutOfRange);
+        };
+        meter.need(anchor.object.0 < component.objects, Table::Anchors, row, "object")?;
+        let Some(name) = t.string(anchor.name) else {
+            return meter.fail(Table::Anchors, row, "name", Problem::OutOfRange);
+        };
+        if !crate::flow::is_valid_anchor_name(name) {
+            return meter.fail(Table::Anchors, row, "name", Problem::WrongKind);
+        }
+    }
+    if t.anchors.is_empty() {
+        return Ok(());
+    }
+    meter.charge(t.anchors.len().saturating_mul(2), Table::Anchors, 0)?;
+    let mut by_obj: Vec<(u32, u32, usize)> = t
+        .anchors
+        .iter()
+        .enumerate()
+        .map(|(row, anchor)| (anchor.component.0, anchor.object.0, row))
+        .collect();
+    crate::compact_sort::sort_unstable(&mut by_obj);
+    if let Some(pair) = by_obj.windows(2).find(|pair| matches!(pair, [one, two] if one.0 == two.0 && one.1 == two.1)) {
+        let row = pair.iter().map(|(_, _, row)| *row).max().unwrap_or(0);
+        return meter.fail(Table::Anchors, row, "object", Problem::Duplicate);
+    }
+    let mut by_name: Vec<(u32, &str, usize)> = t
+        .anchors
+        .iter()
+        .enumerate()
+        .filter_map(|(row, anchor)| Some((anchor.component.0, t.string(anchor.name)?, row)))
+        .collect();
+    crate::compact_sort::sort_unstable(&mut by_name);
+    if let Some(pair) = by_name.windows(2).find(|pair| matches!(pair, [one, two] if one.0 == two.0 && one.1 == two.1)) {
+        let row = pair.iter().map(|(_, _, row)| *row).max().unwrap_or(0);
+        return meter.fail(Table::Anchors, row, "name", Problem::Duplicate);
+    }
+    Ok(())
+}
+
+/// Each overlay names a component, distinct overlay and anchor objects of it,
+/// an anchor name matching an `AnchorRow` of that component/anchor object, a
+/// finite offset, and an optional 0-arg `dismiss` handler on the overlay object.
+fn check_overlays(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
+    if t.overlays.is_empty() {
+        return Ok(());
+    }
+    // Pre-index valid anchors by `(component, object)` for O(log N) lookup.
+    let mut anchor_index: Vec<(u32, u32, &str)> = t
+        .anchors
+        .iter()
+        .filter_map(|a| Some((a.component.0, a.object.0, t.string(a.name)?)))
+        .collect();
+    crate::compact_sort::sort_unstable(&mut anchor_index);
+    let lookup_steps = anchor_index.len().checked_ilog2().map_or(1, |b| (b as usize).saturating_add(1));
+
+    for (row, overlay) in t.overlays.iter().enumerate() {
+        meter.charge(lookup_steps.saturating_add(1), Table::Overlays, row)?;
+        let Some(component) = t.components.get(overlay.component.index()) else {
+            return meter.fail(Table::Overlays, row, "component", Problem::OutOfRange);
+        };
+        meter.need(overlay.object.0 < component.objects, Table::Overlays, row, "object")?;
+        meter.need(overlay.anchor.0 < component.objects, Table::Overlays, row, "anchor")?;
+        if overlay.object == overlay.anchor {
+            return meter.fail(Table::Overlays, row, "anchor", Problem::WrongKind);
+        }
+        let Some(anchor_name) = t.string(overlay.anchor_name) else {
+            return meter.fail(Table::Overlays, row, "anchor_name", Problem::OutOfRange);
+        };
+        if !crate::flow::is_valid_anchor_name(anchor_name) {
+            return meter.fail(Table::Overlays, row, "anchor_name", Problem::WrongKind);
+        }
+        let matched_anchor = anchor_index
+            .binary_search_by(|(c, o, _)| (c, o).cmp(&(&overlay.component.0, &overlay.anchor.0)))
+            .ok()
+            .and_then(|idx| anchor_index.get(idx))
+            .is_some_and(|(_, _, name)| *name == anchor_name);
+        if !matched_anchor {
+            return meter.fail(Table::Overlays, row, "anchor", Problem::NotOwned);
+        }
+        if !overlay.offset.is_finite() {
+            return meter.fail(Table::Overlays, row, "offset", Problem::NotFinite);
+        }
+        if let Some(handler_id) = overlay.dismiss {
+            let Some(handler) = t.handlers.get(handler_id.index()) else {
+                return meter.fail(Table::Overlays, row, "dismiss", Problem::OutOfRange);
+            };
+            if handler.component != overlay.component || handler.object != overlay.object {
+                return meter.fail(Table::Overlays, row, "dismiss", Problem::NotOwned);
+            }
+            if t.string(handler.event) != Some(crate::flow::DISMISS_EVENT) || handler.arguments.len != 0 {
+                return meter.fail(Table::Overlays, row, "dismiss", Problem::WrongKind);
+            }
+        }
+    }
+    meter.charge(t.overlays.len(), Table::Overlays, 0)?;
+    let mut pairs: Vec<(u32, u32, usize)> = t
+        .overlays
+        .iter()
+        .enumerate()
+        .map(|(row, overlay)| (overlay.component.0, overlay.object.0, row))
+        .collect();
+    crate::compact_sort::sort_unstable(&mut pairs);
+    if let Some(pair) = pairs.windows(2).find(|pair| matches!(pair, [one, two] if one.0 == two.0 && one.1 == two.1)) {
+        let row = pair.iter().map(|(_, _, row)| *row).max().unwrap_or(0);
+        return meter.fail(Table::Overlays, row, "object", Problem::Duplicate);
     }
     Ok(())
 }

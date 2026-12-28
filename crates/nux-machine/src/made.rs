@@ -2262,6 +2262,51 @@ pub(crate) fn reconcile_follows(
     Ok(writes)
 }
 
+/// Reconcile live anchored `overlay` anchor references for `owner` once every
+/// command-made element in the component/row instance is created: writes
+/// `PROP_OVERLAY_ANCHOR` to each mounted overlay with its anchor's live engine
+/// command ID (or `Unsigned(0)` when the anchor is currently unmounted).
+pub(crate) fn reconcile_overlays(
+    plan: &Plan,
+    tree: &Tree,
+    owner: Option<u32>,
+    budget: &mut Budget,
+) -> RunResult<Vec<Write>> {
+    let t = plan.tables();
+    if t.overlays.is_empty() {
+        return Ok(Vec::new());
+    }
+    let component = tree.component(owner).ok_or_else(|| budget.fail_mismatch())?;
+    let state = tree.state(owner).ok_or_else(|| budget.fail_mismatch())?;
+    let mut writes = Vec::new();
+    let mut cached_at: Option<(Vec<Step>, u32)> = None;
+    for ov in &t.overlays {
+        if ov.component != component {
+            continue;
+        }
+        budget.spend_view(1)?;
+        let Some(ov_id) = made_object_id(plan, state, component, ov.object) else {
+            continue;
+        };
+        let anc_id = made_object_id(plan, state, component, ov.anchor);
+        let (at, path_cost) = cached_at.get_or_insert_with(|| {
+            let (path, cost) = tree.engine_path(owner);
+            (path.to_vec(), cost)
+        });
+        budget.spend_view(path_cost.saturating_add(1))?;
+        writes.push(Write::SetId {
+            at: at.clone(),
+            id: ov_id,
+            property: primer_plan::property::app_keys::PROP_OVERLAY_ANCHOR,
+            value: match anc_id {
+                Some(aid) => CommandValue::Id(aid),
+                None => CommandValue::Unsigned(0),
+            },
+        });
+    }
+    Ok(writes)
+}
+
 /// Move a carried placed component's already-made top-level root elements
 /// (including descendants of rootless wrappers like `Wrap -> Leaf`, top-level
 /// inline created arms, `Children` fills, and placed `For` rows) into its new

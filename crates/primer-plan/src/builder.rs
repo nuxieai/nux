@@ -8,9 +8,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::flow::{
-    Answers, ArgumentRow, ArmPropFill, ArmPropRow, ArmRow, BindingRow, ComponentActionRow, ComponentRow, Does,
+    AnchorRow, Answers, ArgumentRow, ArmPropFill, ArmPropRow, ArmRow, BindingRow, ComponentActionRow, ComponentRow, Does,
     EngineEventRow,
-    EntryRow, EntrySurface, EntryWaitReadRow, EventArgumentRow, ExitAnimationRow, ExitObjectRow, ExitRow, ExitTargetRow, Fill, Frequency, HandedRow, HandlerRow, InputRow, On, OwnSlotRow, PlanGoal,
+    EntryRow, EntrySurface, EntryWaitReadRow, EventArgumentRow, ExitAnimationRow, ExitObjectRow, ExitRow, ExitTargetRow, Fill, Frequency, HandedRow, HandlerRow, InputRow, On, OverlayPlacement, OverlayRow, OwnSlotRow, PlanGoal,
     Detent, DetentRow, PathParamRow, Presentation, PropRow, PropType, RegionKind, RegionRow, RoutePropRow, RouteRow, RouteSurface, Router,
     IslandRow, ObjectArmRow, Shows, SlotFill, StackPropRow, StackRouteRow, Swipe, SwipeControlRow, SwipeDisabled, SwipeSideRow, When, DISABLED_KEY,
     ArmRoute, BindingTargetRow, ConstantRow, ElementAt, ElementObjectRow, ElementRow, EngineValue, FaceRow, FaceSlotRow, Seat, SiteConstantRow, SiteTargetRow, FollowPartRow, FollowRef, FollowRow, FollowTargetRow,
@@ -357,6 +357,8 @@ impl Builder {
                 swipe_controls: Vec::new(),
                 swipe_sides: Vec::new(),
                 islands: Vec::new(),
+                anchors: Vec::new(),
+                overlays: Vec::new(),
                 handlers: Vec::new(),
                 arguments: Vec::new(),
                 entries: Vec::new(),
@@ -1895,6 +1897,46 @@ impl Builder {
             autofocus,
             autocomplete,
             return_key,
+        });
+        self
+    }
+
+    /// Declares an anchor element (`anchor="--name"`) on `object` of `component`.
+    pub fn anchor(&mut self, component: ComponentId, object: ObjectId, name: &str) -> &mut Builder {
+        let name_id = self.string(name);
+        self.t.anchors.push(AnchorRow {
+            component,
+            object,
+            name: name_id,
+        });
+        self
+    }
+
+    /// Declares an anchored `overlay` element on `object` of `component`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn overlay(
+        &mut self,
+        component: ComponentId,
+        object: ObjectId,
+        anchor: ObjectId,
+        anchor_name: &str,
+        placement: OverlayPlacement,
+        offset: f32,
+        flip: bool,
+        trap_focus: bool,
+        dismiss: Option<HandlerId>,
+    ) -> &mut Builder {
+        let anchor_name_id = self.string(anchor_name);
+        self.t.overlays.push(OverlayRow {
+            component,
+            object,
+            anchor,
+            anchor_name: anchor_name_id,
+            placement,
+            offset,
+            flip,
+            trap_focus,
+            dismiss,
         });
         self
     }

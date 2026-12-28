@@ -1941,6 +1941,9 @@ fn explore_story(
             &written.act,
             Act::Tap(_)
                 | Act::Press(_)
+                | Act::PressKey(_)
+                | Act::Focus(_)
+                | Act::Blur(_)
                 | Act::TapTwice(_)
                 | Act::Type { .. }
                 | Act::Slide { .. }

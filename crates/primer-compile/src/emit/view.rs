@@ -537,6 +537,9 @@ fn worked<'e>(meter: &Meter, tokens: &[TokenDecl], element: &'e ElementDecl, inh
             worked.push((primer_plan::property::words::SCROLL_TO, Worked::Content(scroll_to.expr())));
         }
     }
+    if let Some(focus) = &element.focus {
+        worked.push((primer_plan::FOCUS_KEY, Worked::Content(focus.expr())));
+    }
     if let Some(toggle) = &element.toggle {
         worked.push((primer_plan::property::words::CONTROL_CHECKED, Worked::Content(toggle.checked.expr())));
         worked.push((primer_plan::property::words::CONTROL_TOGGLE_JUSTIFY, Worked::ToggleJustify(toggle.checked.expr())));
@@ -1584,6 +1587,8 @@ impl<'p> Emit<'p> {
                 .or_else(|| scroll.and_then(|scroll| scroll.change.as_ref()));
             let heard = [
                 (words::TAP_EVENT, one.element.press.as_ref()),
+                (primer_plan::BLUR_EVENT, one.element.blur.as_ref()),
+                (primer_plan::DISMISS_EVENT, one.element.overlay.as_ref().and_then(|ov| ov.dismiss.as_ref())),
                 (words::SWIPERIGHT, one.element.swiperight.as_ref()),
                 (words::SWIPELEFT, one.element.swipeleft.as_ref()),
                 (words::SWIPEUP, one.element.swipeup.as_ref()),
@@ -1678,6 +1683,39 @@ impl<'p> Emit<'p> {
                 let event = super::scene::motion::transition_ended_event(object);
                 self.meter.charge(event.len());
                 self.ended(id, object, component, ends, &event, cx);
+            }
+        }
+        // Component-/row-scoped `anchor="--name"` declarations and anchored
+        // `overlay` descriptors (PRMP v41).
+        for one in self.m().each(&placed) {
+            let Some(object) = one.object else { continue };
+            if let Some(anchor) = one.element.anchor.as_ref() {
+                self.meter.charge(anchor.name.len().saturating_add(1));
+                self.b.anchor(id, object, &anchor.name);
+            }
+        }
+        for one in self.m().each(&placed) {
+            let Some(object) = one.object else { continue };
+            if let Some(ov) = one.element.overlay.as_ref()
+                && let Some(&anchor_object) = self.view_objects.get(&(id, ov.anchor_element_span))
+            {
+                let dismiss_h = self
+                    .m()
+                    .each(&handlers)
+                    .find(|&&(h_obj, _, h_ev)| h_obj == object && h_ev == primer_plan::DISMISS_EVENT)
+                    .map(|&(_, h_id, _)| h_id);
+                self.meter.charge(ov.anchor_name.len().saturating_add(1));
+                self.b.overlay(
+                    id,
+                    object,
+                    anchor_object,
+                    &ov.anchor_name,
+                    ov.placement,
+                    ov.offset,
+                    ov.flip,
+                    ov.trap_focus,
+                    dismiss_h,
+                );
             }
         }
         if let Some(animator) = component.animator.as_ref() {
@@ -2617,6 +2655,10 @@ impl<'p> Emit<'p> {
             || element.select.is_some()
             || element.option.is_some()
             || element.scroll.as_ref().is_some_and(|s| s.change.is_some() || s.index.is_some() || s.scroll_to.is_some())
+            || element.anchor.is_some()
+            || element.overlay.is_some()
+            || element.focus.is_some()
+            || element.blur.is_some()
             || element.is_platform_island()
             || element.video.as_ref().is_some_and(crate::checked::Video::has_handlers)
             || element.canvas.as_ref().is_some_and(crate::checked::Canvas::has_handlers)

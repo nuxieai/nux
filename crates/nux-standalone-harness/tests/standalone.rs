@@ -1778,3 +1778,256 @@ component Leaf
     let deep_failures: Vec<String> = deep_tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
     assert!(passed(&deep_tested), "20-entry nested open failures:\n{}", deep_failures.join("\n\n"));
 }
+
+#[test]
+fn anchored_overlays_and_declarative_focus_work_standalone() {
+    let main = r#"routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state dismissed = 0
+  state blur_count = 0
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("home"))
+
+  action record_dismiss
+    dismissed = dismissed + 1
+
+  action record_blur
+    blur_count = blur_count + 1
+
+  view
+    for e in stack(nav) key=e.id
+      Screen(on_dismiss=record_dismiss, on_blur=record_blur)
+
+component Screen
+  props
+    on_dismiss: action
+    on_blur: action
+
+  state show_anchor = true
+  state show_tip = false
+  state active: option<enum<"email", "code">> = some("email")
+  state email = ""
+  state code = ""
+  state lock_code = false
+
+  action toggle_tip
+    show_tip = not show_tip
+
+  action close_tip
+    show_tip = false
+    on_dismiss
+
+  action hide_anchor
+    show_anchor = false
+
+  action set_email(v: string)
+    email = v
+
+  action set_code(v: string)
+    code = v
+
+  action go_code
+    active = some("code")
+
+  action clear_active
+    active = none
+
+  action lock
+    lock_code = true
+
+  view
+    column
+      input id="email" label="Email" value=email change=set_email focus=(active == some("email")) blur=on_blur
+      input id="code" label="Code" value=code change=set_code focus=(active == some("code")) blur=on_blur disabled=lock_code
+      button id="go_code" press=go_code
+        text "Next"
+      button id="clear_active" press=clear_active
+        text "Clear"
+      button id="lock" press=lock
+        text "Lock"
+      button id="hide_anchor" press=hide_anchor
+        text "Hide Anchor"
+      if show_anchor
+        button id="info" anchor="--info" press=toggle_tip
+          text "Info"
+      if show_tip
+        overlay anchor="--info" placement="bottom-start" offset=8 flip=true dismiss=close_tip
+          box id="tip_box"
+            text "Billed annually" id="tip_text"
+"#;
+
+    let test_pr = r#"test "declarative focus transitions, manual focus/blur, and Escape dismiss with focus restore"
+  event opened
+  expect route home
+  expect focused "email"
+  expect state blur_count == 0
+
+  // Programmatic true -> false transition moves focus without spurious blur=
+  tap "go_code"
+  expect focused "code"
+  expect state blur_count == 0
+
+  // Programmatic clear removes focus without firing blur=
+  tap "clear_active"
+  expect focused none
+  expect state blur_count == 0
+
+  // Explicit user focus and blur fires blur=
+  focus "email"
+  expect focused "email"
+  blur "email"
+  expect focused none
+  expect state blur_count == 1
+
+  // Moving focus between controls via user action blurs the previous control
+  focus "email"
+  focus "info"
+  expect focused "info"
+  expect state blur_count == 2
+
+  // Open overlay while trigger is focused, press Escape -> dismisses and restores focus to trigger
+  tap "info"
+  expect has "tip_text"
+  expect text "tip_text" == "Billed annually"
+  press key "Escape"
+  expect missing "tip_text"
+  expect state dismissed == 1
+  expect focused "info"
+
+test "anchor unmount auto-dismisses mounted overlay"
+  event opened
+  expect route home
+  tap "info"
+  expect has "tip_text"
+  tap "hide_anchor"
+  expect missing "tip_text"
+  expect state dismissed == 1
+"#;
+
+    let files = [("main.pr", main), ("main.test.pr", test_pr)];
+    let built = match compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(b) => b,
+        Compiled::Refused(r) => panic!("overlay/focus fixture refused:\n{}", r.text(&files)),
+    };
+    let tested = test_folder(&built, &files, "overlay-focus");
+    let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&tested), "overlay/focus failures:\n{}", failures.join("\n\n"));
+    assert_eq!(tested.len(), 2);
+
+    // Focusing a disabled control fails cleanly.
+    let disabled_test = r#"test "disabled control cannot take focus"
+  event opened
+  tap "lock"
+  focus "code"
+"#;
+    let disabled_files = [("main.pr", main), ("main.test.pr", disabled_test)];
+    let Compiled::Built(disabled_built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &disabled_files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("disabled focus fixture compiles");
+    };
+    let disabled_tested = test_folder(&disabled_built, &disabled_files, "overlay-focus-disabled");
+    assert!(!passed(&disabled_tested), "focusing disabled control must fail");
+    let msg = disabled_tested[0].failure.as_ref().unwrap().to_string();
+    assert!(msg.contains("disabled"), "expected disabled focus failure, got:\n{msg}");
+}
+
+#[test]
+fn for_row_scoped_anchors_work_across_multiple_rows() {
+    let main = r#"routes nav
+  list "/"
+
+event client opened()
+
+shape RowItem
+  id: string
+  label: string
+
+component App
+  state open_id: option<string> = none
+  state dismissed = 0
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("list"))
+
+  action open_row(id: string)
+    open_id = some(id)
+
+  action close_row
+    open_id = none
+    dismissed = dismissed + 1
+
+  view
+    for e in stack(nav) key=e.id
+      ListScreen(open_id=open_id, open_row=open_row, close_row=close_row)
+
+component ListScreen
+  props
+    open_id: option<string>
+    open_row: action(string)
+    close_row: action
+
+  state rows = [RowItem(id="a", label="Alpha"), RowItem(id="b", label="Beta")]
+
+  action open_b
+    open_row("b")
+
+  view
+    column
+      button id="open_b" press=open_b
+        text "Open B"
+      for row in rows key=row.id
+        column
+          button anchor="--menu" press=open_row(row.id)
+            text row.label
+          if open_id == some(row.id)
+            overlay anchor="--menu" placement="bottom-end" dismiss=close_row
+              text row.label
+"#;
+
+    let test_pr = r#"test "sibling for-rows each scope their own --menu anchor cleanly and Escape dismisses"
+  event opened
+  expect route list
+  tap "open_b"
+  expect state open_id == some("b")
+  press key "Escape"
+  expect state open_id == none
+  expect state dismissed == 1
+"#;
+
+    let files = [("main.pr", main), ("main.test.pr", test_pr)];
+    let built = match compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(b) => b,
+        Compiled::Refused(r) => panic!("for-row anchor fixture refused:\n{}", r.text(&files)),
+    };
+    let tested = test_folder(&built, &files, "for-row-anchors");
+    let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&tested), "for-row anchor failures:\n{}", failures.join("\n\n"));
+}

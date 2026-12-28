@@ -1170,8 +1170,18 @@ impl InputTable {
         semantics: &SemanticsTable,
         reverse: bool,
     ) -> Option<NodeIdx> {
+        self.advance_focus_in_scope(tree, semantics, NodeIdx::ROOT, reverse)
+    }
+
+    pub fn advance_focus_in_scope(
+        &mut self,
+        tree: &TreeTable,
+        semantics: &SemanticsTable,
+        scope_root: NodeIdx,
+        reverse: bool,
+    ) -> Option<NodeIdx> {
         let mut focusables = Vec::new();
-        collect_focusables(tree, semantics, NodeIdx::ROOT, &mut focusables);
+        collect_focusables(tree, semantics, scope_root, &mut focusables);
         if focusables.is_empty() {
             return self.set_focus(tree, None);
         }
@@ -1204,7 +1214,8 @@ impl InputTable {
     /// Reverse paint-order hit-test at artboard point `(x, y)`.
     ///
     /// Respects CSS elliptical rounded clips and skips sleeping, collapsed,
-    /// hidden-in-place, and leaving subtrees.
+    /// hidden-in-place, and leaving subtrees. Tests active top-layer overlays
+    /// ahead of the normal document tree.
     #[allow(clippy::too_many_arguments)]
     pub fn hit_test(
         tree: &TreeTable,
@@ -1216,6 +1227,14 @@ impl InputTable {
         x: f32,
         y: f32,
     ) -> Option<NodeIdx> {
+        let pt = Vec2D::new(x, y);
+        for &ov in draw_order.active_overlays().iter().rev() {
+            if let Some(hit) =
+                hit_test_subtree(tree, transforms, layout, texts, draw_order, shaders, ov, pt, true)
+            {
+                return Some(hit);
+            }
+        }
         hit_test_subtree(
             tree,
             transforms,
@@ -1224,6 +1243,32 @@ impl InputTable {
             draw_order,
             shaders,
             NodeIdx::ROOT,
+            pt,
+            true,
+        )
+    }
+
+    /// Hit-test restricted to a single subtree root (used for top-layer overlay containment).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hit_test_node(
+        tree: &TreeTable,
+        transforms: &TransformTable,
+        layout: &LayoutTable,
+        texts: &TextTable,
+        draw_order: &DrawOrder,
+        shaders: &ShaderTable,
+        root: NodeIdx,
+        x: f32,
+        y: f32,
+    ) -> Option<NodeIdx> {
+        hit_test_subtree(
+            tree,
+            transforms,
+            layout,
+            texts,
+            draw_order,
+            shaders,
+            root,
             Vec2D::new(x, y),
             true,
         )
@@ -1243,6 +1288,21 @@ impl InputTable {
         y: f32,
     ) -> Vec<(NodeIdx, Aabb)> {
         let mut out = Vec::new();
+        let pt = Vec2D::new(x, y);
+        for &ov in draw_order.active_overlays().iter().rev() {
+            collect_hits_subtree(
+                tree,
+                transforms,
+                layout,
+                texts,
+                draw_order,
+                shaders,
+                ov,
+                pt,
+                true,
+                &mut out,
+            );
+        }
         collect_hits_subtree(
             tree,
             transforms,
@@ -1251,7 +1311,7 @@ impl InputTable {
             draw_order,
             shaders,
             NodeIdx::ROOT,
-            Vec2D::new(x, y),
+            pt,
             true,
             &mut out,
         );
@@ -2807,9 +2867,13 @@ fn collect_hoisted_layers(
     let mut child = tree.first_child(parent);
     while child.is_some() {
         let flags = tree.flags(child);
-        let visible_for_pass = !flags.intersects(NodeFlags(
-            NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0,
-        )) && (!skip_zero_opacity || transforms.effective_opacity(child) > 0.0);
+        let is_overlay =
+            tree.kind(child) == NodeKind::Box && layout.is_box_overlay(BoxId(tree.payload(child)));
+        let visible_for_pass = !is_overlay
+            && !flags.intersects(NodeFlags(
+                NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0,
+            ))
+            && (!skip_zero_opacity || transforms.effective_opacity(child) > 0.0);
         if visible_for_pass {
             if let Some(layer) = child_stacking_layer(tree, layout, child) {
                 match layer {
@@ -2978,6 +3042,9 @@ fn hit_test_in_flow(
     node: NodeIdx,
     point: Vec2D,
 ) -> Option<NodeIdx> {
+    if tree.kind(node) == NodeKind::Box && layout.is_box_overlay(BoxId(tree.payload(node))) {
+        return None;
+    }
     let flags = tree.flags(node);
     if flags.intersects(NodeFlags(
         NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0,

@@ -1087,6 +1087,34 @@ fn write_dump(out: &mut dyn Write, t: &Tables) -> fmt::Result {
         }
         w.nl()?;
     }
+    for (i, anchor) in t.anchors.iter().enumerate() {
+        w.row("anchor", i);
+        w.su(" component=c", anchor.component.0);
+        w.su(" object=o", anchor.object.0);
+        w.su(" name=s", anchor.name.0);
+        w.nl()?;
+    }
+    for (i, overlay) in t.overlays.iter().enumerate() {
+        w.row("overlay", i);
+        w.su(" component=c", overlay.component.0);
+        w.su(" object=o", overlay.object.0);
+        w.su(" anchor=o", overlay.anchor.0);
+        w.su(" anchor_name=s", overlay.anchor_name.0);
+        w.s(" placement=");
+        w.s(overlay.placement.as_str());
+        w.s(" offset=");
+        w.num(f64::from(overlay.offset));
+        if !overlay.flip {
+            w.s(" flip=false");
+        }
+        if overlay.trap_focus {
+            w.s(" trap_focus=true");
+        }
+        if let Some(h) = overlay.dismiss {
+            w.su(" dismiss=h", h.0);
+        }
+        w.nl()?;
+    }
     for (i, c) in t.swipe_controls.iter().enumerate() {
         w.row("swipe_control", i);
         w.su(" component=c", c.component.0);

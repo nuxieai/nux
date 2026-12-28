@@ -10,8 +10,8 @@ use crate::ids::{
     BindingId, ElementId, FollowId, FollowPartId, MotionId, MotionPartId,
 };
 use crate::flow::{
-    ArgumentRow, ArmPropFill, ArmPropRow, ArmRow, BindingRow, ComponentActionRow, ComponentRow, Does, EngineEventRow, EntryRow, EntryWaitReadRow,
-    EventArgumentRow, ExitAnimationRow, ExitObjectRow, ExitRow, ExitTargetRow, Fill, HandedRow, HandlerRow, InputRow, On, OwnSlotRow, PlanGoal, PropRow, PropType, RegionRow,
+    AnchorRow, ArgumentRow, ArmPropFill, ArmPropRow, ArmRow, BindingRow, ComponentActionRow, ComponentRow, Does, EngineEventRow, EntryRow, EntryWaitReadRow,
+    EventArgumentRow, ExitAnimationRow, ExitObjectRow, ExitRow, ExitTargetRow, Fill, HandedRow, HandlerRow, InputRow, On, OverlayRow, OwnSlotRow, PlanGoal, PropRow, PropType, RegionRow,
     DetentRow, PathParamRow, RoutePropRow, RouteRow, Router, Shows, StackPropRow, StackRouteRow, SwipeControlRow, SwipeSideRow, IslandRow,
     ObjectArmRow, BindingTargetRow, ConstantRow, ElementAt, ElementObjectRow, ElementRow, FaceRow, FaceSlotRow, SiteConstantRow, SiteTargetRow, FollowPartRow, FollowRow, FollowTargetRow,
     MotionInputRow, MotionPartRow, MotionRow, MotionTargetRow, MotionTriggerRow,
@@ -663,6 +663,10 @@ pub struct Tables {
     pub swipe_sides: Vec<SwipeSideRow>,
     /// Each `input` a phone host draws as the platform's own field.
     pub islands: Vec<IslandRow>,
+    /// Elements declaring `anchor="--name"` within a component.
+    pub anchors: Vec<AnchorRow>,
+    /// Anchored `overlay` elements within a component.
+    pub overlays: Vec<OverlayRow>,
     pub handlers: Vec<HandlerRow>,
     pub arguments: Vec<ArgumentRow>,
     pub entries: Vec<EntryRow>,
@@ -770,6 +774,8 @@ impl Tables {
             swipe_controls: Vec::new(),
             swipe_sides: Vec::new(),
             islands: Vec::new(),
+            anchors: Vec::new(),
+            overlays: Vec::new(),
             handlers: Vec::new(),
             arguments: Vec::new(),
             entries: Vec::new(),

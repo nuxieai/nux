@@ -142,6 +142,9 @@ pub(crate) const PACING_WORDS: &[&str] = &[HOLD, DURATION, AT, FROM];
 /// `slide "vol" 75`: sets a `slider` to a numeric value in a test.
 pub(crate) const SLIDE: &str = "slide";
 
+/// `expect focused "email"` / `expect focused none`: asserts which control holds focus.
+pub(crate) const FOCUSED: &str = "focused";
+
 /// A word a step of a test begins with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StepWord {
@@ -153,6 +156,8 @@ pub(crate) enum StepWord {
     Type,
     Slide,
     Select,
+    Focus,
+    Blur,
     App,
     Offline,
     Online,
@@ -187,6 +192,8 @@ pub(crate) const STEP_WORDS: &[(&str, StepWord)] = &[
     (TYPE, StepWord::Type),
     (SLIDE, StepWord::Slide),
     (SELECT, StepWord::Select),
+    (FOCUS, StepWord::Focus),
+    (BLUR, StepWord::Blur),
     (APP, StepWord::App),
     (OFFLINE, StepWord::Offline),
     (ONLINE, StepWord::Online),
@@ -228,6 +235,9 @@ pub(crate) const WORDS: &[Word] = &[
     word(TYPE, Place::Step, "The person types into the `input` with this quoted `id`: the quoted text after it replaces what was there, or `key \"Enter\"` presses Return.", FIELD),
     word(SLIDE, Place::Step, "Moves the `slider` with this quoted `id` to the number after it (clamped and snapped to `step`).", CONTROLS),
     word(SELECT, Place::Step, "Chooses the option with the quoted `value` in the `select` with this quoted `id`.", CONTROLS),
+    word(FOCUS, Place::Step, "Moves keyboard focus to the focusable control with this quoted `id`.", OVERLAY_AND_FOCUS),
+    word(BLUR, Place::Step, "Moves keyboard focus away from the currently focused control with this quoted `id`, running its `blur=` action.", OVERLAY_AND_FOCUS),
+    word(FOCUSED, Place::Step, "After `expect`, asserts that the quoted `id` (or `none`) currently holds focus.", OVERLAY_AND_FOCUS),
     word(
         SWIPE,
         Place::Step,
@@ -284,7 +294,8 @@ pub(crate) const WORDS: &[Word] = &[
     word(PREFER, Place::Step, "What the person's device prefers: `prefer prefers-color-scheme dark` or `prefer prefers-reduced-motion reduce`.", SETTINGS),
     word(TEXT_SIZE, Place::Step, "The person's body text size in points, which is one `rem`: `text-size 23`.", SETTINGS),
     word(WAIT, Place::Step, "In a `take`, pauses the take's own clock for the length of time written after it: `wait 1s`.", TAKE_PACING),
-    word(PRESS, Place::Step, "The person presses and holds the element with this quoted `id`.", TAKE_PACING),
+    word(PRESS, Place::Step, "The person presses and holds the element with this quoted `id`, or with `key \"<name>\"` presses a keyboard key.", OVERLAY_AND_FOCUS),
+    word(KEY, Place::Step, "After `press` or `type \"<id>\"`, names a keyboard key in quotes such as `press key \"Escape\"` or `type \"name\" key \"Enter\"`.", OVERLAY_AND_FOCUS),
     word(TWICE, Place::Step, "After `tap \"<id>\"`, taps the element twice.", TAKE_PACING),
     word(UP, Place::Step, "Direction after `swipe \"<id>\"` or `flick \"<id>\"`.", TAKE_PACING),
     word(DOWN, Place::Step, "Direction after `swipe \"<id>\"` or `flick \"<id>\"`.", TAKE_PACING),

@@ -62,6 +62,22 @@ pub const PROP_APP_HOVER_COLOR: u16 = 64032;
 pub const PROP_APP_HOVER_BORDER_COLOR: u16 = 64033;
 /// Reserved extended `:focus-visible` ring color (ARGB) on `LayoutCssStyle`.
 pub const PROP_APP_FOCUS_RING_COLOR: u16 = 64035;
+/// Declarative desired keyboard focus (`Bool`) on a focusable control's `LayoutComponent`.
+pub const PROP_CONTROL_FOCUS: u16 = 64070;
+/// Live anchor `LayoutComponent` reference (`Id`) on an `overlay` `LayoutComponent`.
+pub const PROP_OVERLAY_ANCHOR: u16 = 64071;
+/// Overlay placement enum (`Unsigned`, `1..=12`) on an `overlay` `LayoutComponent`.
+pub const PROP_OVERLAY_PLACEMENT: u16 = 64072;
+/// Overlay gap offset in points (`Number`) on an `overlay` `LayoutComponent`.
+pub const PROP_OVERLAY_OFFSET: u16 = 64073;
+/// Overlay viewport flip/clamp toggle (`Bool`) on an `overlay` `LayoutComponent`.
+pub const PROP_OVERLAY_FLIP: u16 = 64074;
+/// Overlay focus-trap toggle (`Bool`) on an `overlay` `LayoutComponent`.
+pub const PROP_OVERLAY_TRAP_FOCUS: u16 = 64075;
+/// Whether an `overlay` declares a `dismiss=` handler (`Bool`).
+pub const PROP_OVERLAY_HAS_DISMISS: u16 = 64076;
+/// Whether a built-in control box is focusable (`Bool`).
+pub const PROP_CONTROL_FOCUSABLE: u16 = 64077;
 
 /// Pointer cursor keyword matching Primer's `cursor` property vocabulary.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -240,6 +256,7 @@ pub struct LayoutTable {
     hover_border_color: Vec<Option<u32>>,
     focus_ring_color: Vec<Option<u32>>,
     hovered: Vec<bool>,
+    is_overlay: Vec<bool>,
     hovered_boxes: Vec<BoxId>,
     hovered_scratch: Vec<BoxId>,
     solved_rect: Vec<LayoutRect>,
@@ -325,6 +342,7 @@ impl LayoutTable {
             hover_border_color: vec![None],
             focus_ring_color: vec![None],
             hovered: vec![false],
+            is_overlay: vec![false],
             hovered_boxes: Vec::new(),
             hovered_scratch: Vec::new(),
             solved_rect: vec![LayoutRect::default()],
@@ -392,6 +410,7 @@ impl LayoutTable {
             self.hover_border_color.reserve(needed);
             self.focus_ring_color.reserve(needed);
             self.hovered.reserve(needed);
+            self.is_overlay.reserve(needed);
             self.solved_rect.reserve(needed);
             self.solved_content_rect.reserve(needed);
             self.clip_content_box.reserve(needed);
@@ -618,6 +637,26 @@ impl LayoutTable {
     #[inline]
     pub fn focus_ring_color(&self, id: BoxId) -> Option<u32> {
         self.focus_ring_color.get(id.as_usize()).copied().flatten()
+    }
+
+    #[inline]
+    pub fn is_box_overlay(&self, id: BoxId) -> bool {
+        self.is_overlay.get(id.as_usize()).copied().unwrap_or(false)
+    }
+
+    pub fn set_box_is_overlay(&mut self, id: BoxId, overlay: bool) -> bool {
+        if !self.is_alive(id) {
+            return false;
+        }
+        let Some(slot) = self.is_overlay.get_mut(id.as_usize()) else {
+            return false;
+        };
+        if *slot == overlay {
+            return false;
+        }
+        *slot = overlay;
+        self.mark_style_dirty(id);
+        true
     }
 
     #[inline]
@@ -1005,6 +1044,9 @@ impl LayoutTable {
             if let Some(v) = self.hovered.get_mut(i) {
                 *v = false;
             }
+            if let Some(v) = self.is_overlay.get_mut(i) {
+                *v = false;
+            }
             if let Some(v) = self.solved_rect.get_mut(i) {
                 *v = LayoutRect::default();
             }
@@ -1051,6 +1093,7 @@ impl LayoutTable {
             self.hover_border_color.push(None);
             self.focus_ring_color.push(None);
             self.hovered.push(false);
+            self.is_overlay.push(false);
             self.solved_rect.push(LayoutRect::default());
             self.solved_content_rect.push(LayoutRect::default());
             self.clip_content_box.push(false);
@@ -1828,6 +1871,9 @@ impl LayoutTable {
         if let Some(v) = self.hovered.get_mut(i) {
             *v = false;
         }
+        if let Some(v) = self.is_overlay.get_mut(i) {
+            *v = false;
+        }
         self.hovered_boxes.retain(|&bid| bid != id);
         self.leaving_boxes.retain(|l| l.box_id != id);
         self.flight_size_overrides.retain(|(bid, _, _)| *bid != id);
@@ -2556,6 +2602,10 @@ impl LayoutTable {
                     }
                 }
             }
+        }
+        if self.is_overlay.get(bi).copied().unwrap_or(false) {
+            style.position = taffy::Position::Absolute;
+            style.inset = taffy::Rect::auto();
         }
         // Hold frozen size on non-keyed axes for standalone leaving roots.
         if !self.leaving_boxes.is_empty()
