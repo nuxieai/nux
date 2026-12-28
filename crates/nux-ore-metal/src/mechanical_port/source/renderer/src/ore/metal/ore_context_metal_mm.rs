@@ -976,6 +976,7 @@ fn evict_ready_library_if_full(
                             k.vertex_library_ptr != ptr && k.fragment_library_ptr != ptr
                         });
                     }
+                    inner.eviction_generation.fetch_add(1, AtomicOrdering::Release);
                     evicted = true;
                     break 'pass_loop;
                 }
@@ -1028,6 +1029,7 @@ fn evict_ready_pipeline_if_full(
                             && matches!(entry.state, MetalPrewarmPipelineState::Ready(_)) =>
                     {
                         inner.pipelines.remove(&candidate);
+                        inner.eviction_generation.fetch_add(1, AtomicOrdering::Release);
                         evicted = true;
                         break 'pass_loop;
                     }
@@ -1487,6 +1489,7 @@ impl MetalShaderPrewarmer {
         if let Some(ref state) = self.state {
             return Arc::clone(state);
         }
+        let eviction_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let state = Arc::new(MetalShaderPrewarmerState {
             device: SendSyncMetalDevice(device),
             inner: Mutex::new(MetalShaderPrewarmerInner {
@@ -1497,10 +1500,12 @@ impl MetalShaderPrewarmer {
                 pipeline_lru: VecDeque::new(),
                 queue: VecDeque::new(),
                 next_submit_seq: 0,
+                eviction_generation: Arc::clone(&eviction_generation),
                 shutdown: false,
             }),
             cv: Condvar::new(),
             pso_compile_count: AtomicUsize::new(0),
+            eviction_generation,
         });
         self.state = Some(Arc::clone(&state));
         self.active.store(true, AtomicOrdering::Release);
@@ -1531,6 +1536,12 @@ impl MetalShaderPrewarmer {
         self.state
             .as_ref()
             .map_or(0, |s| s.pso_compile_count.load(AtomicOrdering::Acquire))
+    }
+
+    fn eviction_generation(&self) -> u64 {
+        self.state
+            .as_ref()
+            .map_or(0, |s| s.eviction_generation.load(AtomicOrdering::Acquire))
     }
 
     fn wait_idle(&self) {
@@ -3771,6 +3782,10 @@ impl ContextApi for ContextMetal {
 
     fn hasSpeculativeShaderPrewarmCapacity(&self) -> bool {
         self.m_mtlDevice.is_some() && self.m_shaderPrewarmer.has_speculative_capacity()
+    }
+
+    fn shaderPrewarmEvictionGeneration(&self) -> u64 {
+        self.m_shaderPrewarmer.eviction_generation()
     }
 
     fn prewarmShaderSource(
@@ -6499,6 +6514,21 @@ fragment float4 fs_main(VOut in [[stage_in]]) { return float4(0.3, 0.5, 0.7, 1.0
             );
             assert_eq!(inner.pipelines.len(), MAX_PREWARMED_METAL_PIPELINES);
         }
+
+        // Admitting an Active PSO when full evicts an older Ready entry and advances
+        // `shaderPrewarmEvictionGeneration()` so scene-level prewarm caches re-admit cleanly.
+        let gen_before = context.shaderPrewarmEvictionGeneration();
+        let mut active_hint = blend_hint.clone();
+        active_hint.color_targets[0].blendEnabled = false;
+        active_hint.speculative = false;
+        assert!(
+            context.prewarmShaderSource(src0.as_bytes(), Some(&active_hint)),
+            "Active hint must evict an older Ready entry when pipeline cache is full"
+        );
+        assert!(
+            context.shaderPrewarmEvictionGeneration() > gen_before,
+            "Active PSO eviction must advance shaderPrewarmEvictionGeneration()"
+        );
     }
 
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]

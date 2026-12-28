@@ -225,6 +225,9 @@ impl ContextApi for OwnedContext {
     fn hasSpeculativeShaderPrewarmCapacity(&self) -> bool {
         self.context.borrow().hasSpeculativeShaderPrewarmCapacity()
     }
+    fn shaderPrewarmEvictionGeneration(&self) -> u64 {
+        self.context.borrow().shaderPrewarmEvictionGeneration()
+    }
     fn prewarmShaderSource(
         &mut self,
         code: &[u8],

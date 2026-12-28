@@ -3272,7 +3272,7 @@ fn pick_shader_entry(
     )))
 }
 
-fn instance_vertex_attributes() -> [VertexAttribute; 5] {
+pub(crate) fn instance_vertex_attributes() -> [VertexAttribute; 5] {
     [
         VertexAttribute {
             offset: 0,
