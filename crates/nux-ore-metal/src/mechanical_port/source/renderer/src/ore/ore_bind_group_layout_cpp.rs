@@ -96,6 +96,155 @@ mod script_guard_tests {
             assert_eq!(scriptGuardGeneral(value), expected);
         }
     }
+
+    #[test]
+    fn dynamic_ubo_bindings_salt_and_intern_bind_group_layouts() {
+        use crate::binding_map::GroupLayout;
+        use crate::context::{Context, FrameDescriptor, ShaderTarget};
+        use crate::gpu_resource::ResourceHandle;
+        use crate::ore_cmd::ore_deferred_resource::DeferredBindGroupLayout;
+        use crate::render_pass::RenderPassApi;
+        use std::ffi::c_void;
+
+        struct InterningTestCtx {
+            base: Context,
+            made: usize,
+        }
+        impl ContextApi for InterningTestCtx {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn features(&self) -> Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, message: &str) {
+                self.base.setLastError(message);
+            }
+            fn makeBuffer(&mut self, _: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTexture(&mut self, _: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTextureViewImpl(&mut self, _: &TextureViewDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeShaderModule(&mut self, _: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                desc: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                self.made += 1;
+                let id = self.made as u32;
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredBindGroupLayout::new(id, 1, None, None, desc),
+                    )
+                    .erase(),
+                )
+            }
+            fn makePipeline(
+                &mut self,
+                _: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroup(&mut self, _: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                None
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                None
+            }
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                ShaderTarget::wgsl
+            }
+        }
+
+        let mut map = BindingMap::default();
+        map.m_entries.push(Entry {
+            group: 0,
+            binding: 0,
+            kind: ResourceKind::UniformBuffer,
+            stageMask: BindingMap::kStageVertex as u8 | BindingMap::kStageFragment as u8,
+            minBindingSize: 720,
+            ..Default::default()
+        });
+        map.m_entries.push(Entry {
+            group: 0,
+            binding: 1,
+            kind: ResourceKind::SampledTexture,
+            stageMask: BindingMap::kStageFragment as u8,
+            ..Default::default()
+        });
+        map.m_groupLayouts.push(GroupLayout {
+            group: 0,
+            layoutId: 0x1234_5678_9abc_def0,
+        });
+
+        let mut ctx = InterningTestCtx {
+            base: crate::new_context_backend_base(Features::default(), None),
+            made: 0,
+        };
+
+        let static_layout =
+            makeBindGroupLayoutFromBindingMap(&mut ctx, &map, 0, &[], None, None, None, None)
+                .expect("static layout");
+        assert!(!static_layout.bindGroupLayoutBase().unwrap().hasDynamicOffset(0));
+        assert_eq!(ctx.made, 1);
+
+        // Passing a non-UBO binding (1 is a texture) leaves dynamic set empty and hits static intern.
+        let non_ubo_req =
+            makeBindGroupLayoutFromBindingMap(&mut ctx, &map, 0, &[1], None, None, None, None)
+                .expect("non-ubo dynamic request");
+        assert!(non_ubo_req.ptr_eq(&static_layout));
+        assert_eq!(ctx.made, 1);
+
+        // Dynamic binding 0 gets a distinct layout with `hasDynamicOffset(0) == true`.
+        let dynamic_layout =
+            makeBindGroupLayoutFromBindingMap(&mut ctx, &map, 0, &[0], None, None, None, None)
+                .expect("dynamic layout");
+        assert!(!dynamic_layout.ptr_eq(&static_layout));
+        assert!(dynamic_layout.bindGroupLayoutBase().unwrap().hasDynamicOffset(0));
+        assert_eq!(ctx.made, 2);
+
+        // Repeated dynamic calls (including duplicate/irrelevant bindings) intern to the same layout.
+        let dynamic_again =
+            makeBindGroupLayoutFromBindingMap(&mut ctx, &map, 0, &[1, 0, 0], None, None, None, None)
+                .expect("interned dynamic layout");
+        assert!(dynamic_again.ptr_eq(&dynamic_layout));
+        assert_eq!(ctx.made, 2);
+    }
 }
 
 pub fn validateSampleCount(
@@ -788,6 +937,7 @@ pub fn populateBindGroupLayoutEntries(
 
 const kNonFilteringLayoutIdSalt: u64 = 0x9e3779b97f4a7c15;
 const kUnfilterableLayoutIdSalt: u64 = 0xc2b2ae3d27d4eb4f;
+const kDynamicUboLayoutIdSalt: u64 = 0x517cc1b727220a95;
 fn saltLayoutId(mut layoutId: u64, bindings: &[u32], salt: u64) -> u64 {
     for &binding in bindings {
         layoutId = (layoutId ^ salt.wrapping_add(u64::from(binding))).wrapping_mul(0x100000001b3);
@@ -795,8 +945,31 @@ fn saltLayoutId(mut layoutId: u64, bindings: &[u32], salt: u64) -> u64 {
     layoutId
 }
 
-/// Intern by baked identity plus depth-only sampler flags. Pair sources must
-/// include every module whose binding map was merged.
+fn activeDynamicUboBindings(
+    bindingMap: &BindingMap,
+    groupIndex: u32,
+    dynamicUBOBindings: &[u32],
+) -> Vec<u32> {
+    if dynamicUBOBindings.is_empty() {
+        return Vec::new();
+    }
+    let mut active = Vec::new();
+    for i in 0..bindingMap.size() {
+        let e = bindingMap.at(i);
+        if u32::from(e.group) == groupIndex && e.kind == ResourceKind::UniformBuffer {
+            let binding = u32::from(e.binding);
+            if dynamicUBOBindings.contains(&binding) && !active.contains(&binding) {
+                active.push(binding);
+            }
+        }
+    }
+    active.sort_unstable();
+    active
+}
+
+/// Intern by baked identity plus depth-only sampler, unfilterable texture, and
+/// dynamic UBO offset flags. Pair sources must include every module whose
+/// binding map was merged.
 pub fn makeBindGroupLayoutFromBindingMap(
     ctx: &mut dyn ContextApi,
     bindingMap: &BindingMap,
@@ -812,14 +985,15 @@ pub fn makeBindGroupLayoutFromBindingMap(
     let nonFiltering = depthOnlySamplerBindings(bindingMap, vertexPairs, fragmentPairs, groupIndex);
     let unfilterable =
         unsampledFloatTextureBindings(bindingMap, vertexPairs, fragmentPairs, groupIndex);
-    let mut layoutId = if dynamicUBOBindings.is_empty() {
-        bindingMap.layoutIdForGroup(groupIndex)
-    } else {
-        BindingMap::kNoLayoutId
-    };
+    let activeDynamic = activeDynamicUboBindings(bindingMap, groupIndex, dynamicUBOBindings);
+    let mut layoutId = bindingMap.layoutIdForGroup(groupIndex);
     if layoutId != BindingMap::kNoLayoutId {
         layoutId = saltLayoutId(layoutId, &nonFiltering, kNonFilteringLayoutIdSalt);
         layoutId = saltLayoutId(layoutId, &unfilterable, kUnfilterableLayoutIdSalt);
+        layoutId = saltLayoutId(layoutId, &activeDynamic, kDynamicUboLayoutIdSalt);
+        if layoutId == BindingMap::kNoLayoutId {
+            layoutId = 1;
+        }
     }
     if layoutId != BindingMap::kNoLayoutId {
         if let Some(hit) = ctx.findInternedBindGroupLayout(layoutId) {

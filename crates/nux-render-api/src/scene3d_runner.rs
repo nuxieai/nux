@@ -14,6 +14,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -27,10 +28,10 @@ use nux_ore_metal::context::{
 use nux_ore_metal::gpu_resource::AnyResourceHandle;
 use nux_ore_metal::ore_cmd::ore_deferred_render_pass::beginRecordedRenderPass;
 use nux_ore_metal::types::{
-    BindingKind, BlendFactor, BlendOp, BlendState, BufferUsage, ClearColor, ColorTargetState,
-    ColorWriteMask, CompareFunction, CullMode, DepthStencilState, FaceWinding, IndexFormat,
-    PipelineDesc, PrimitiveTopology, SampEntry, TexEntry, TextureAspect, TextureFormat, UBOEntry,
-    VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+    BindingKind, BlendFactor, BlendOp, BlendState, BufferDesc, BufferUsage, ClearColor,
+    ColorTargetState, ColorWriteMask, CompareFunction, CullMode, DepthStencilState, FaceWinding,
+    IndexFormat, PipelineDesc, PrimitiveTopology, SampEntry, TexEntry, TextureAspect,
+    TextureFormat, UBOEntry, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
 };
 
 use crate::authored_ore_shader::{ExactGpuCanvasShaderOccurrence, profile_for_target};
@@ -47,10 +48,10 @@ use crate::model3d_runner::{
 };
 use crate::nxif::ShaderInterface;
 use crate::shader_hook_runner::{
-    RetainedTarget, ShaderHookTextureBinding, bucketed_buffer_capacity, build_group1_bind_group,
-    decode_hook_artifact, ensure_retained_target, ensure_sized_ore_buffer_with_max_capacity,
-    ensure_ubo_pool, make_ore_bind_group, make_ore_buffer, make_ore_buffer_with_capacity,
-    make_render_target_texture_and_view, wrap_image_for_sampling,
+    RetainedTarget, ShaderHookTextureBinding, bucketed_buffer_capacity, decode_hook_artifact,
+    ensure_retained_target, ensure_sized_ore_buffer_with_max_capacity, make_ore_bind_group,
+    make_ore_buffer, make_ore_buffer_with_capacity, make_render_target_texture_and_view,
+    wrap_image_for_sampling,
 };
 use crate::{
     Factory, GpuCanvasShaderArtifact, GpuCanvasShaderEntrySelection, GpuCanvasShaderProfile,
@@ -67,6 +68,19 @@ const SCENE3D_SHADOW_SHADER_ASSET_ID: u32 = u32::MAX - 3;
 pub const SCENE3D_UBO_BYTE_SIZE: usize = 720;
 /// Locked shadow-pass `ShadowGlobals` UBO byte size (`2 * mat4x4 + 3 * vec4` = 176 bytes).
 pub const SCENE3D_SHADOW_UBO_BYTE_SIZE: usize = 176;
+/// Minimum dynamic uniform buffer offset alignment in bytes (WebGPU / Vulkan / Metal floor).
+pub const SCENE3D_MIN_DYNAMIC_UBO_ALIGNMENT: u32 = 256;
+/// Triple-buffered ring depth so frame `N+1` / `N+2` never overwrite a UBO slab
+/// that may still be in flight on the GPU for frame `N`.
+pub const SCENE3D_UBO_RING_SLOTS: usize = 3;
+/// Maximum byte capacity of a single dynamic UBO slab chunk (1 MiB).
+/// Scenes exceeding 1 MiB of packed per-draw UBOs spill cleanly across bounded
+/// chunks instead of reallocating one monolithic GPU buffer.
+const SCENE3D_UBO_SLAB_MAX_CHUNK_BYTES: u32 = 1024 * 1024;
+/// Minimum initial chunk capacity for a non-empty dynamic UBO slab (4 KiB).
+const SCENE3D_UBO_SLAB_MIN_CHUNK_BYTES: u32 = 4096;
+/// Dynamic UBO binding index opted in on Scene3D Group 0 and Group 1 layouts.
+const SCENE3D_DYNAMIC_UBO_BINDINGS: &[u32] = &[0];
 /// Locked Slot 0 interleaved `PbrVertex` stride (56 bytes).
 pub const SCENE3D_VERTEX_STRIDE: u32 = 56;
 /// Locked Slot 1 per-instance `InstanceData` stride (5 x `vec4<f32>` = 80 bytes).
@@ -549,12 +563,187 @@ struct RetainedShadowColorTarget {
 }
 
 const MAX_CACHED_BG_PER_SLOT: usize = 4;
+const MAX_CACHED_BG0_ENTRIES: usize = 512;
+const MAX_CACHED_SHADOW_BG_ENTRIES: usize = 256;
+const MAX_CACHED_BG1_ENTRIES: usize = 128;
+/// Retain idle image-bearing Group 1 entries for 3 full UBO ring cycles so
+/// brief 1–2 frame visibility toggles or texture swaps do not evict sibling
+/// ring slots, while unmounted materials still release images promptly.
+const SCENE3D_BG1_IDLE_IMAGE_FRAMES: u64 = (SCENE3D_UBO_RING_SLOTS as u64) * 3;
 const MAX_GROUP1_USER_TEXTURES: usize = 7;
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn scene3d_normalize_ubo_alignment(reported: u32) -> u32 {
+    let min_align = u64::from(SCENE3D_MIN_DYNAMIC_UBO_ALIGNMENT);
+    let r = u64::from(reported.max(1));
+    let g = gcd_u64(min_align, r);
+    let lcm = (min_align / g).saturating_mul(r);
+    u32::try_from(lcm).unwrap_or(u32::MAX)
+}
+
+fn scene3d_dynamic_ubo_alignment_for_context(ctx: &dyn ContextApi) -> u32 {
+    let reported = if ctx.featuresKnown() {
+        ctx.features().minUniformBufferOffsetAlignment
+    } else {
+        SCENE3D_MIN_DYNAMIC_UBO_ALIGNMENT
+    };
+    scene3d_normalize_ubo_alignment(reported)
+}
+
+/// Rounds a uniform block byte size up to the next multiple of `alignment`
+/// (returns `Some(0)` when `byte_size == 0`, `None` on overflow).
+#[inline]
+pub fn scene3d_aligned_ubo_stride(byte_size: usize, alignment: u32) -> Option<u64> {
+    if byte_size == 0 {
+        return Some(0);
+    }
+    let align = u64::from(alignment.max(1));
+    let size = byte_size as u64;
+    let rem = size % align;
+    if rem == 0 {
+        Some(size)
+    } else {
+        size.checked_add(align - rem)
+    }
+}
+
+#[inline]
+fn align_up_16(size: usize) -> Option<u32> {
+    let rem = size % 16;
+    let aligned = if rem == 0 {
+        size
+    } else {
+        size.checked_add(16 - rem)?
+    };
+    u32::try_from(aligned).ok()
+}
+
+struct UboSlabChunk {
+    buffer: AnyResourceHandle,
+    capacity: u32,
+}
+
+#[derive(Default)]
+struct UboSlabFrame {
+    chunks: Vec<UboSlabChunk>,
+}
+
+impl UboSlabFrame {
+    fn retained_bytes(&self) -> u64 {
+        self.chunks
+            .iter()
+            .fold(0u64, |acc, c| acc.saturating_add(u64::from(c.capacity)))
+    }
+}
+
+#[derive(Default)]
+struct Scene3dUboSlabRing {
+    frames: [UboSlabFrame; SCENE3D_UBO_RING_SLOTS],
+    next_frame_index: usize,
+    staging: Vec<Vec<u8>>,
+}
+
+impl Scene3dUboSlabRing {
+    fn clear(&mut self) {
+        for frame in &mut self.frames {
+            frame.chunks.clear();
+        }
+        self.next_frame_index = 0;
+        self.staging.clear();
+        self.staging.shrink_to_fit();
+    }
+
+    #[inline]
+    fn current_ring_index(&self) -> usize {
+        self.next_frame_index % SCENE3D_UBO_RING_SLOTS
+    }
+
+    #[inline]
+    fn advance_ring(&mut self) {
+        self.next_frame_index = (self.next_frame_index + 1) % SCENE3D_UBO_RING_SLOTS;
+    }
+
+    #[cfg(test)]
+    fn total_chunk_count(&self) -> usize {
+        self.frames.iter().map(|f| f.chunks.len()).sum()
+    }
+
+    #[cfg(test)]
+    fn retained_bytes(&self) -> u64 {
+        self.frames
+            .iter()
+            .fold(0u64, |acc, f| acc.saturating_add(f.retained_bytes()))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SlabSlice {
+    chunk_idx: usize,
+    offset: u32,
+    bound_size: u32,
+}
+
+struct ChunkPlanCursor {
+    alignment: u32,
+    chunk_sizes: Vec<u32>,
+}
+
+impl ChunkPlanCursor {
+    fn new(alignment: u32) -> Self {
+        Self {
+            alignment,
+            chunk_sizes: Vec::new(),
+        }
+    }
+
+    fn push_slice(&mut self, bound_size: u32) -> Result<SlabSlice, String> {
+        let stride_u64 = scene3d_aligned_ubo_stride(bound_size as usize, self.alignment)
+            .ok_or_else(|| "scene3d dynamic UBO stride overflow".to_owned())?;
+        let stride = u32::try_from(stride_u64)
+            .map_err(|_| "scene3d dynamic UBO stride exceeds u32".to_owned())?;
+        if self.chunk_sizes.is_empty() {
+            self.chunk_sizes.push(0);
+        }
+        let last_idx = self.chunk_sizes.len() - 1;
+        let cur = self.chunk_sizes[last_idx];
+        let (chunk_idx, offset) = if cur > 0
+            && cur.saturating_add(stride) > SCENE3D_UBO_SLAB_MAX_CHUNK_BYTES
+        {
+            self.chunk_sizes.push(stride);
+            (self.chunk_sizes.len() - 1, 0)
+        } else {
+            let next = cur
+                .checked_add(stride)
+                .ok_or_else(|| "scene3d dynamic UBO chunk size overflow".to_owned())?;
+            self.chunk_sizes[last_idx] = next;
+            (last_idx, cur)
+        };
+        Ok(SlabSlice {
+            chunk_idx,
+            offset,
+            bound_size,
+        })
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.chunk_sizes
+            .iter()
+            .fold(0u64, |acc, &s| acc.saturating_add(u64::from(s)))
+    }
+}
 
 /// Stable resource identity key combining the handle's pointer address with any
 /// deferred ORE `(client_handle, generation)` pair so recycled deferred slots
 /// can never collide (zero ABA / zero stale-handle risk).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct OreResourceKey {
     addr: usize,
     deferred_handle: u32,
@@ -573,18 +762,22 @@ fn ore_resource_key(handle: &AnyResourceHandle) -> OreResourceKey {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct CachedBg0Key {
     layout: OreResourceKey,
     ubo: OreResourceKey,
+    ubo_offset: u32,
+    ubo_size: u32,
     views: [OreResourceKey; 6],
     samplers: [OreResourceKey; 6],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct CachedShadowBgKey {
     layout: OreResourceKey,
     ubo: OreResourceKey,
+    ubo_offset: u32,
+    ubo_size: u32,
     base_view: OreResourceKey,
     base_sampler: OreResourceKey,
 }
@@ -602,7 +795,8 @@ struct CachedBg1TextureKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CachedBg1Key {
     layout: OreResourceKey,
-    mat_ubo: Option<OreResourceKey>,
+    /// `(slab_buffer_key, ubo_offset, ubo_bound_size)` when Group 1 binds a UBO.
+    mat_ubo: Option<(OreResourceKey, u32, u32)>,
     fallback_view: OreResourceKey,
     fallback_sampler: OreResourceKey,
     user_textures: [Option<CachedBg1TextureKey>; MAX_GROUP1_USER_TEXTURES],
@@ -623,6 +817,7 @@ struct CachedBg1Entry {
     /// evicted so unbacked replay textures, skipped frames, or abandoned
     /// frames re-record cleanly instead of pinning unresolved handles.
     deferred_commit_token: Option<Arc<AtomicBool>>,
+    last_used_frame: u64,
 }
 
 impl CachedBg1Entry {
@@ -633,6 +828,16 @@ impl CachedBg1Entry {
         };
         let same_frame = current_token.is_some_and(|cur| Arc::ptr_eq(prev, cur));
         !same_frame && !prev.load(AtomicOrdering::Acquire)
+    }
+}
+
+fn layout_binding0_ubo_info(layout: &AnyResourceHandle) -> Option<(bool, u32)> {
+    let base = layout.bindGroupLayoutBase()?;
+    let entry = base.findEntry(0)?;
+    if entry.kind == BindingKind::uniformBuffer {
+        Some((entry.hasDynamicOffset, entry.minBindingSize))
+    } else {
+        None
     }
 }
 
@@ -667,32 +872,64 @@ fn collect_layout_user_textures<'a>(
     (active, count)
 }
 
-fn lookup_cached_bg<K: PartialEq>(
-    entries: &mut [(K, AnyResourceHandle)],
+fn lookup_or_touch_bg_map<K: Eq + std::hash::Hash>(
+    map: &mut HashMap<K, (AnyResourceHandle, u64)>,
     key: &K,
+    frame_seq: u64,
 ) -> Option<AnyResourceHandle> {
-    let pos = entries.iter().position(|(k, _)| k == key)?;
-    if pos != 0 {
-        entries[..=pos].rotate_right(1);
-    }
-    Some(entries[0].1.clone())
+    let entry = map.get_mut(key)?;
+    entry.1 = frame_seq;
+    Some(entry.0.clone())
 }
 
-fn insert_cached_bg<K>(
-    entries: &mut Vec<(K, AnyResourceHandle)>,
+fn insert_bg_map<K: Eq + std::hash::Hash + Copy>(
+    map: &mut HashMap<K, (AnyResourceHandle, u64)>,
     key: K,
     bg: AnyResourceHandle,
+    frame_seq: u64,
+    max_entries: usize,
 ) {
-    if entries.len() >= MAX_CACHED_BG_PER_SLOT {
+    if map.len() >= max_entries
+        && !map.contains_key(&key)
+        && let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, (_, last_used))| *last_used)
+            .map(|(k, _)| *k)
+    {
+        map.remove(&oldest_key);
+    }
+    map.insert(key, (bg, frame_seq));
+}
+
+fn insert_cached_bg1(entries: &mut Vec<CachedBg1Entry>, entry: CachedBg1Entry) {
+    if let Some(pos) = entries.iter().position(|e| e.key == entry.key) {
+        entries[pos].last_used_frame = entry.last_used_frame;
+        if pos != 0 {
+            entries[..=pos].rotate_right(1);
+        }
+        return;
+    }
+    let bucket_count = entries
+        .iter()
+        .filter(|e| e.key.layout == entry.key.layout && e.key.mat_ubo == entry.key.mat_ubo)
+        .count();
+    if bucket_count >= MAX_CACHED_BG_PER_SLOT
+        && let Some(evict_pos) = entries
+            .iter()
+            .rposition(|e| e.key.layout == entry.key.layout && e.key.mat_ubo == entry.key.mat_ubo)
+    {
+        entries.remove(evict_pos);
+    }
+    while entries.len() >= MAX_CACHED_BG1_ENTRIES {
         entries.pop();
     }
-    entries.insert(0, (key, bg));
+    entries.insert(0, entry);
 }
 
 #[derive(Default)]
 struct SurfaceModelBindGroupCache {
-    cached_bg0: Vec<Vec<(CachedBg0Key, AnyResourceHandle)>>,
-    cached_shadow_bgs: Vec<Vec<(CachedShadowBgKey, AnyResourceHandle)>>,
+    cached_bg0: HashMap<CachedBg0Key, (AnyResourceHandle, u64)>,
+    cached_shadow_bgs: HashMap<CachedShadowBgKey, (AnyResourceHandle, u64)>,
 }
 
 #[derive(Default)]
@@ -716,9 +953,7 @@ pub struct Scene3dSurfaceState {
     shadow_color: Option<RetainedShadowColorTarget>,
     shadow_depth: Option<RetainedDepthTarget>,
     procedural_meshes: CompactU64HashMap<u64, UploadedProceduralMesh>,
-    draw_ubos: Vec<AnyResourceHandle>,
-    shadow_ubos: Vec<AnyResourceHandle>,
-    material_ubos: Vec<Option<(AnyResourceHandle, u32)>>,
+    ubo_slab_ring: Scene3dUboSlabRing,
     dynamic_vbs: Vec<Option<(AnyResourceHandle, u32)>>,
     instance_vbs: Vec<Option<(AnyResourceHandle, u32)>>,
     cached_instance_vbs: CompactU64HashMap<u64, (AnyResourceHandle, u32, u64)>,
@@ -727,7 +962,8 @@ pub struct Scene3dSurfaceState {
     bg_cache_assets_generation: u64,
     bg_cache_assets_ptr: usize,
     model_bg_cache: Rc<SurfaceModelBindGroupCacheCell>,
-    cached_bg1: Vec<Vec<CachedBg1Entry>>,
+    cached_bg1: Vec<CachedBg1Entry>,
+    frame_seq: u64,
     last_sample_count: Option<u32>,
     last_confirmed_max_samples: Option<u32>,
     last_memoryless_targets: Option<bool>,
@@ -741,6 +977,16 @@ impl Scene3dSurfaceState {
         drop(model_bgs);
         self.cached_bg1.clear();
     }
+
+    fn prune_bind_groups_for_ubo(&mut self, dead_ubo: OreResourceKey) {
+        let mut model_bgs = self.model_bg_cache.0.borrow_mut();
+        model_bgs.cached_bg0.retain(|k, _| k.ubo != dead_ubo);
+        model_bgs.cached_shadow_bgs.retain(|k, _| k.ubo != dead_ubo);
+        drop(model_bgs);
+        self.cached_bg1
+            .retain(|e| e.key.mat_ubo.map(|(k, _, _)| k) != Some(dead_ubo));
+    }
+
     pub fn current_canvas(&self) -> Option<&RenderCanvasHandle> {
         self.color.as_ref().map(|t| &t.canvas)
     }
@@ -786,28 +1032,27 @@ impl Scene3dSurfaceState {
     /// registry replaces or unregisters an image so superseded textures are
     /// never pinned across frames).
     pub fn clear_user_texture_bind_groups(&mut self) {
-        for entries in &mut self.cached_bg1 {
-            entries.retain(|e| e._retained_images.is_empty());
-        }
+        self.cached_bg1.retain(|e| e._retained_images.is_empty());
     }
 
     /// Releases all GPU render targets and dynamic scratch buffers (e.g. on `Sleep`).
     pub fn release_targets(&mut self) {
+        // Drop bind groups before UBO slabs and render targets so deferred
+        // DestroyResource commands release consumers before producers.
+        self.clear_bind_group_caches();
+        self.ubo_slab_ring.clear();
         self.color = None;
         self.msaa_color = None;
         self.depth = None;
         self.shadow_color = None;
         self.shadow_depth = None;
         self.procedural_meshes.clear();
-        self.draw_ubos.clear();
-        self.shadow_ubos.clear();
-        self.material_ubos.clear();
         self.dynamic_vbs.clear();
         self.instance_vbs.clear();
         self.cached_instance_vbs.clear();
-        self.clear_bind_group_caches();
         self.bg_cache_ore = None;
         self.bg_cache_assets_ptr = 0;
+        self.frame_seq = 0;
         self.last_sample_count = None;
         self.last_confirmed_max_samples = None;
         self.last_memoryless_targets = None;
@@ -938,6 +1183,15 @@ impl Scene3dGpuCache {
             return false;
         };
         ore_supports_memoryless_render_targets(&*ore.borrow())
+    }
+
+    /// Returns the required dynamic UBO byte offset alignment for the active ORE device
+    /// (always at least `256` bytes and a multiple of `minUniformBufferOffsetAlignment`).
+    pub fn dynamic_ubo_alignment(&self, factory: &mut dyn Factory) -> u32 {
+        let Some(ore) = factory.ore() else {
+            return SCENE3D_MIN_DYNAMIC_UBO_ALIGNMENT;
+        };
+        scene3d_dynamic_ubo_alignment_for_context(&*ore.borrow())
     }
 
     /// Selects the MSAA sample count (`4` or `1`) for `(width, height, directional_shadow)`
@@ -1339,26 +1593,35 @@ impl Scene3dGpuCache {
 
         let want_shadow =
             params.directional_shadow && params.draws.iter().any(draw_casts_directional_shadow);
-        if !want_shadow
-            && (state.shadow_color.is_some()
-                || state.shadow_depth.is_some()
-                || !state.shadow_ubos.is_empty())
-        {
+        if !want_shadow && (state.shadow_color.is_some() || state.shadow_depth.is_some()) {
             // Release previously allocated directional shadow targets when switching
             // to contact shadows or no shadows so they never remain unaccounted in GPU memory.
             state.shadow_color = None;
             state.shadow_depth = None;
-            state.shadow_ubos.clear();
             let mut model_bgs = state.model_bg_cache.0.borrow_mut();
             model_bgs.cached_shadow_bgs.clear();
             model_bgs.cached_bg0.clear();
         }
 
-        let (confirmed_max_samples, memoryless_targets) = {
+        // If the active ORE context changed (e.g. new deferred session), drop
+        // cached bind groups and UBO slab buffers belonging to the old context
+        // BEFORE projecting retained GPU memory or uploading new slices.
+        if state
+            .bg_cache_ore
+            .as_ref()
+            .is_some_and(|w| !weak_ore_matches(w, &ore))
+        {
+            state.clear_bind_group_caches();
+            state.ubo_slab_ring.clear();
+            state.bg_cache_ore = None;
+        }
+
+        let (confirmed_max_samples, memoryless_targets, ubo_alignment) = {
             let ctx = ore.borrow();
             (
                 ore_confirmed_max_samples(&*ctx),
                 ore_supports_memoryless_render_targets(&*ctx),
+                scene3d_dynamic_ubo_alignment_for_context(&*ctx),
             )
         };
         let sample_count = if params.sample_count >= SCENE3D_MSAA_SAMPLES
@@ -1419,19 +1682,20 @@ impl Scene3dGpuCache {
         } else {
             0
         };
-        let frame_ubo_bytes: u64 = (ordered_indices.len() as u64)
-            .saturating_mul(SCENE3D_UBO_BYTE_SIZE as u64)
-            .saturating_add(
-                (shadow_caster_count as u64).saturating_mul(SCENE3D_SHADOW_UBO_BYTE_SIZE as u64),
-            )
-            .saturating_add(ordered_indices.iter().fold(0u64, |acc, &idx| {
-                acc.saturating_add(
-                    params.draws[idx]
-                        .custom_material
-                        .as_ref()
-                        .map_or(0u64, |m| m.inputs_ubo.len() as u64),
-                )
-            }));
+        let mut preflight_plan = ChunkPlanCursor::new(ubo_alignment);
+        for _ in 0..shadow_caster_count {
+            preflight_plan.push_slice(SCENE3D_SHADOW_UBO_BYTE_SIZE as u32)?;
+        }
+        for &draw_idx in &ordered_indices {
+            preflight_plan.push_slice(SCENE3D_UBO_BYTE_SIZE as u32)?;
+            let mat_needed = mat_ubo_needed_bytes(&params.draws[draw_idx]);
+            if mat_needed > 0 {
+                let bound = align_up_16(mat_needed as usize)
+                    .ok_or_else(|| "scene3d material UBO size overflow".to_owned())?;
+                preflight_plan.push_slice(bound)?;
+            }
+        }
+        let frame_ubo_bytes = preflight_plan.total_bytes();
         let dynamic_and_instance_bytes: u64 = unique_dyn_streams
             .iter()
             .chain(unique_inst_streams.iter())
@@ -1493,22 +1757,30 @@ impl Scene3dGpuCache {
             ));
         }
 
-        // Retain warm dynamic/instance/UBO pools across frames (avoiding per-frame
+        let ring_idx = state.ubo_slab_ring.current_ring_index();
+
+        // Retain warm dynamic/instance/UBO slab pools across frames (avoiding per-frame
         // destroy+recreate thrash when draw or instance counts fluctuate) and only
         // trim idle pool tails or shrink oversized buffers when projected retained
         // GPU memory would exceed `MAX_SCENE3D_AGGREGATE_GPU_BYTES`.
         let mut bucket_headroom: u64 = {
-            let draw_ubo_retained = (state.draw_ubos.len().max(ordered_indices.len()) as u64)
-                .saturating_mul(SCENE3D_UBO_BYTE_SIZE as u64);
-            let shadow_ubo_retained = if want_shadow {
-                (state.shadow_ubos.len().max(shadow_caster_count) as u64)
-                    .saturating_mul(SCENE3D_SHADOW_UBO_BYTE_SIZE as u64)
-            } else {
-                0
-            };
-            let mut projected_retained = target_bytes
-                .saturating_add(draw_ubo_retained)
-                .saturating_add(shadow_ubo_retained);
+            let mut ubo_slab_retained = 0u64;
+            for (slot, frame) in state.ubo_slab_ring.frames.iter().enumerate() {
+                if slot == ring_idx {
+                    for (ci, &needed) in preflight_plan.chunk_sizes.iter().enumerate() {
+                        let cap = frame.chunks.get(ci).map_or(0u32, |c| c.capacity);
+                        ubo_slab_retained =
+                            ubo_slab_retained.saturating_add(u64::from(cap.max(needed)));
+                    }
+                    for idle in frame.chunks.iter().skip(preflight_plan.chunk_sizes.len()) {
+                        ubo_slab_retained =
+                            ubo_slab_retained.saturating_add(u64::from(idle.capacity));
+                    }
+                } else {
+                    ubo_slab_retained = ubo_slab_retained.saturating_add(frame.retained_bytes());
+                }
+            }
+            let mut projected_retained = target_bytes.saturating_add(ubo_slab_retained);
             for (mesh_id, m) in state.procedural_meshes.iter() {
                 if let Some(&(vlen, ilen)) = unique_proc_meshes.get(&mesh_id) {
                     let cap_v = u64::from(m.vertex_capacity);
@@ -1556,20 +1828,6 @@ impl Scene3dGpuCache {
                     projected_retained = projected_retained.saturating_add(bytes.len() as u64);
                 }
             }
-            for (i, &draw_idx) in ordered_indices.iter().enumerate() {
-                let needed = mat_ubo_needed_bytes(&params.draws[draw_idx]);
-                let cap = state
-                    .material_ubos
-                    .get(i)
-                    .and_then(|o| o.as_ref())
-                    .map_or(0u64, |(_, c)| u64::from(*c));
-                projected_retained = projected_retained.saturating_add(cap.max(needed));
-            }
-            for slot in state.material_ubos.iter().skip(ordered_indices.len()) {
-                if let Some((_, c)) = slot.as_ref() {
-                    projected_retained = projected_retained.saturating_add(u64::from(*c));
-                }
-            }
             if projected_retained > MAX_SCENE3D_AGGREGATE_GPU_BYTES {
                 let mut excess = projected_retained - MAX_SCENE3D_AGGREGATE_GPU_BYTES;
                 // First trim idle pool tail slots beyond this frame's active counts.
@@ -1579,40 +1837,18 @@ impl Scene3dGpuCache {
                     unique_inst_streams.len(),
                     &mut excess,
                 );
-                let prev_mat_len = state.material_ubos.len();
-                trim_sized_pool_tail(&mut state.material_ubos, ordered_indices.len(), &mut excess);
-                if state.material_ubos.len() < prev_mat_len {
-                    state.cached_bg1.truncate(state.material_ubos.len());
-                }
-                let prev_draw_len = state.draw_ubos.len();
-                trim_ubo_pool_tail(
-                    &mut state.draw_ubos,
-                    ordered_indices.len(),
-                    SCENE3D_UBO_BYTE_SIZE as u64,
-                    &mut excess,
-                );
-                if state.draw_ubos.len() < prev_draw_len {
-                    state
-                        .model_bg_cache
-                        .0
-                        .borrow_mut()
-                        .cached_bg0
-                        .truncate(state.draw_ubos.len());
-                }
-                let prev_shadow_len = state.shadow_ubos.len();
-                trim_ubo_pool_tail(
-                    &mut state.shadow_ubos,
-                    shadow_caster_count,
-                    SCENE3D_SHADOW_UBO_BYTE_SIZE as u64,
-                    &mut excess,
-                );
-                if state.shadow_ubos.len() < prev_shadow_len {
-                    state
-                        .model_bg_cache
-                        .0
-                        .borrow_mut()
-                        .cached_shadow_bgs
-                        .truncate(state.shadow_ubos.len());
+                // Trim idle UBO slab tail chunks in the active ring slot.
+                while state.ubo_slab_ring.frames[ring_idx].chunks.len()
+                    > preflight_plan.chunk_sizes.len()
+                    && excess > 0
+                {
+                    if let Some(chunk) = state.ubo_slab_ring.frames[ring_idx].chunks.pop() {
+                        let cap = u64::from(chunk.capacity);
+                        let dead_key = ore_resource_key(&chunk.buffer);
+                        state.prune_bind_groups_for_ubo(dead_key);
+                        drop(chunk);
+                        excess = excess.saturating_sub(cap);
+                    }
                 }
                 // Next drop unreferenced retained procedural meshes.
                 let unreferenced_ids: Vec<u64> = state
@@ -1698,25 +1934,52 @@ impl Scene3dGpuCache {
                 }
                 shrink_slice_pool(&mut state.dynamic_vbs, &unique_dyn_streams, &mut excess);
                 shrink_slice_pool(&mut state.instance_vbs, &unique_inst_streams, &mut excess);
-                for (slot_idx, (slot, &draw_idx)) in state
-                    .material_ubos
-                    .iter_mut()
-                    .zip(ordered_indices.iter())
-                    .enumerate()
-                {
+                // Reclaim non-current UBO ring slots (oldest first) under memory pressure.
+                for step in 1..SCENE3D_UBO_RING_SLOTS {
                     if excess == 0 {
                         break;
                     }
-                    let needed = mat_ubo_needed_bytes(&params.draws[draw_idx]);
-                    if let Some((_, cap)) = slot.as_ref() {
-                        let cap_u64 = u64::from(*cap);
-                        if cap_u64 > needed {
-                            *slot = None;
-                            if let Some(bg1_entries) = state.cached_bg1.get_mut(slot_idx) {
-                                bg1_entries.clear();
-                            }
-                            excess = excess.saturating_sub(cap_u64 - needed);
+                    let slot = (ring_idx + step) % SCENE3D_UBO_RING_SLOTS;
+                    while let Some(chunk) = state.ubo_slab_ring.frames[slot].chunks.pop() {
+                        let cap = u64::from(chunk.capacity);
+                        let dead_key = ore_resource_key(&chunk.buffer);
+                        state.prune_bind_groups_for_ubo(dead_key);
+                        drop(chunk);
+                        excess = excess.saturating_sub(cap);
+                        if excess == 0 {
+                            break;
                         }
+                    }
+                }
+                // Finally shrink oversized active chunks in the current ring slot down to exact need.
+                if excess > 0 {
+                    let active_chunks = &mut state.ubo_slab_ring.frames[ring_idx].chunks;
+                    let mut dropped_keys = Vec::new();
+                    let mut shrunk = false;
+                    for (ci, &needed) in preflight_plan.chunk_sizes.iter().enumerate() {
+                        if excess == 0 {
+                            break;
+                        }
+                        if let Some(chunk) = active_chunks.get(ci)
+                            && chunk.capacity > needed
+                        {
+                            let saved = u64::from(chunk.capacity - needed);
+                            dropped_keys.push(ore_resource_key(&chunk.buffer));
+                            excess = excess.saturating_sub(saved);
+                            shrunk = true;
+                        }
+                    }
+                    if shrunk {
+                        // Drop from the first shrunk chunk onward to keep chunk indices contiguous
+                        // and release consumer BindGroups before dropping slab buffers.
+                        let drained: Vec<UboSlabChunk> = active_chunks.drain(..).collect();
+                        for chunk in &drained {
+                            dropped_keys.push(ore_resource_key(&chunk.buffer));
+                        }
+                        for key in dropped_keys {
+                            state.prune_bind_groups_for_ubo(key);
+                        }
+                        drop(drained);
                     }
                 }
                 0
@@ -2158,15 +2421,19 @@ impl Scene3dGpuCache {
             let cache_gen = self.bind_group_cache_generation;
             let assets_gen = self.uploaded_assets.eviction_generation();
             let assets_ptr = Rc::as_ptr(&self.uploaded_assets.0) as usize;
-            if !state
+            let ore_matches = state
                 .bg_cache_ore
                 .as_ref()
-                .is_some_and(|w| weak_ore_matches(w, &ore))
+                .is_some_and(|w| weak_ore_matches(w, &ore));
+            if !ore_matches
                 || state.bg_cache_generation != cache_gen
                 || state.bg_cache_assets_generation != assets_gen
                 || state.bg_cache_assets_ptr != assets_ptr
             {
                 state.clear_bind_group_caches();
+                if !ore_matches {
+                    state.ubo_slab_ring.clear();
+                }
                 state.bg_cache_ore = Some(Rc::downgrade(&ore));
                 state.bg_cache_generation = cache_gen;
                 state.bg_cache_assets_generation = assets_gen;
@@ -2177,17 +2444,221 @@ impl Scene3dGpuCache {
             }
         }
 
+        let Some(pbr_pipes) = self.pbr_pipelines.get(&sample_count) else {
+            return Ok(None);
+        };
+
+        // Resolve surviving custom material pipelines for every draw ONCE, then pack
+        // ALL per-draw uniforms (shadow + main Group 0 + custom material Group 1) into
+        // the active ring slot's dynamic UBO slab chunks and issue a single upload per
+        // chunk BEFORE Pass 0 and Pass 1 begin (zero mid-frame buffer orphaning and
+        // O(1) steady-state GPU buffer count!).
+        let draw_resolved_pipes: Vec<(Option<u32>, bool)> = ordered_indices
+            .iter()
+            .map(|&draw_idx| {
+                let draw = &params.draws[draw_idx];
+                let wants_inst = effective_draw_instance_count(draw) > 0;
+                // If an instanced batch references a custom Material3D shader that lacks
+                // `vs_main_instanced`, fall back to the built-in instanced PBR pipeline
+                // rather than silently collapsing the batch to a single draw.
+                let custom_mat_id =
+                    draw.custom_material
+                        .as_ref()
+                        .map(|m| m.asset_id)
+                        .filter(|&aid| {
+                            self.custom_materials
+                                .get(&(aid, sample_count))
+                                .is_some_and(|p| !wants_inst || p.instanced.is_some())
+                        });
+                let pipes = custom_mat_id
+                    .and_then(|aid| self.custom_materials.get(&(aid, sample_count)))
+                    .unwrap_or(pbr_pipes);
+                let use_inst = wants_inst && pipes.instanced.is_some();
+                (custom_mat_id, use_inst)
+            })
+            .collect();
+
+        let mut actual_plan = ChunkPlanCursor::new(ubo_alignment);
+        let mut shadow_slices: Vec<SlabSlice> = Vec::with_capacity(shadow_casters.len());
+        if want_shadow
+            && self.shadow_pipelines.is_some()
+            && state.shadow_color.is_some()
+            && state.shadow_depth.is_some()
+        {
+            for _ in 0..shadow_casters.len() {
+                shadow_slices.push(actual_plan.push_slice(SCENE3D_SHADOW_UBO_BYTE_SIZE as u32)?);
+            }
+        }
+        let mut draw_slices: Vec<SlabSlice> = Vec::with_capacity(ordered_indices.len());
+        let mut mat_slices: Vec<Option<(SlabSlice, bool)>> =
+            Vec::with_capacity(ordered_indices.len());
+        for (slot_idx, &draw_idx) in ordered_indices.iter().enumerate() {
+            draw_slices.push(actual_plan.push_slice(SCENE3D_UBO_BYTE_SIZE as u32)?);
+            let draw = &params.draws[draw_idx];
+            let (custom_mat_id, use_inst) = draw_resolved_pipes[slot_idx];
+            let mat_slice = if let Some(aid) = custom_mat_id
+                && let Some(mat) = draw.custom_material.as_ref()
+                && let Some(pipes) = self.custom_materials.get(&(aid, sample_count))
+                && let Some(layout1) = pipes.variants(use_inst).group1_layout.as_ref()
+                && let Some((is_dynamic, min_binding_size)) = layout_binding0_ubo_info(layout1)
+            {
+                let req = mat
+                    .inputs_ubo
+                    .len()
+                    .max(mat.interface.ubo_size as usize)
+                    .max(min_binding_size as usize)
+                    .max(16);
+                let bound_size = align_up_16(req)
+                    .ok_or_else(|| "scene3d material UBO bound size overflow".to_owned())?;
+                Some((actual_plan.push_slice(bound_size)?, is_dynamic))
+            } else {
+                None
+            };
+            mat_slices.push(mat_slice);
+        }
+
+        let actual_ubo_bytes = actual_plan.total_bytes();
+        if actual_ubo_bytes > frame_ubo_bytes {
+            let delta = actual_ubo_bytes - frame_ubo_bytes;
+            let adjusted_aggregate = aggregate_bytes.saturating_add(delta);
+            if adjusted_aggregate > MAX_SCENE3D_AGGREGATE_GPU_BYTES {
+                return Err(format!(
+                    "scene3d aggregate GPU budget exceeded ({adjusted_aggregate} > {MAX_SCENE3D_AGGREGATE_GPU_BYTES} bytes)"
+                ));
+            }
+            if delta > bucket_headroom {
+                let mut extra_excess = delta - bucket_headroom;
+                bucket_headroom = 0;
+                for step in 1..SCENE3D_UBO_RING_SLOTS {
+                    if extra_excess == 0 {
+                        break;
+                    }
+                    let slot = (ring_idx + step) % SCENE3D_UBO_RING_SLOTS;
+                    while let Some(chunk) = state.ubo_slab_ring.frames[slot].chunks.pop() {
+                        let cap = u64::from(chunk.capacity);
+                        let dead_key = ore_resource_key(&chunk.buffer);
+                        state.prune_bind_groups_for_ubo(dead_key);
+                        drop(chunk);
+                        extra_excess = extra_excess.saturating_sub(cap);
+                        if extra_excess == 0 {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                bucket_headroom -= delta;
+            }
+        }
+
+        if !actual_plan.chunk_sizes.is_empty() {
+            if state.ubo_slab_ring.staging.len() < actual_plan.chunk_sizes.len() {
+                state
+                    .ubo_slab_ring
+                    .staging
+                    .resize_with(actual_plan.chunk_sizes.len(), Vec::new);
+            } else if state.ubo_slab_ring.staging.len() > actual_plan.chunk_sizes.len().max(1) {
+                state
+                    .ubo_slab_ring
+                    .staging
+                    .truncate(actual_plan.chunk_sizes.len().max(1));
+            }
+            for (ci, &chunk_used) in actual_plan.chunk_sizes.iter().enumerate() {
+                let buf = &mut state.ubo_slab_ring.staging[ci];
+                buf.clear();
+                buf.resize(chunk_used as usize, 0);
+            }
+            for (si, &(_, draw_idx)) in shadow_casters.iter().enumerate() {
+                if let Some(&slice) = shadow_slices.get(si) {
+                    let dst = &mut state.ubo_slab_ring.staging[slice.chunk_idx];
+                    let start = slice.offset as usize;
+                    dst[start..start + SCENE3D_SHADOW_UBO_BYTE_SIZE]
+                        .copy_from_slice(params.draws[draw_idx].shadow_ubo_bytes);
+                }
+            }
+            for (slot_idx, &draw_idx) in ordered_indices.iter().enumerate() {
+                let draw = &params.draws[draw_idx];
+                let slice = draw_slices[slot_idx];
+                let dst = &mut state.ubo_slab_ring.staging[slice.chunk_idx];
+                let start = slice.offset as usize;
+                dst[start..start + SCENE3D_UBO_BYTE_SIZE].copy_from_slice(draw.ubo_bytes);
+                if let Some((mslice, _)) = mat_slices[slot_idx]
+                    && let Some(mat) = draw.custom_material.as_ref()
+                    && !mat.inputs_ubo.is_empty()
+                {
+                    let mdst = &mut state.ubo_slab_ring.staging[mslice.chunk_idx];
+                    let mstart = mslice.offset as usize;
+                    let copy_len = mat.inputs_ubo.len().min(mslice.bound_size as usize);
+                    mdst[mstart..mstart + copy_len].copy_from_slice(&mat.inputs_ubo[..copy_len]);
+                }
+            }
+
+            // Ensure GPU slab chunks for `ring_idx` (dropping superseded buffers and
+            // pruning any BindGroups referencing them BEFORE allocating replacements so
+            // peak GPU memory stays strictly within `MAX_SCENE3D_AGGREGATE_GPU_BYTES`),
+            // then upload each chunk once for the entire frame.
+            let mut ctx = ore.borrow_mut();
+            for (ci, &chunk_used) in actual_plan.chunk_sizes.iter().enumerate() {
+                let needs_alloc = state.ubo_slab_ring.frames[ring_idx]
+                    .chunks
+                    .get(ci)
+                    .is_none_or(|c| c.capacity < chunk_used);
+                if needs_alloc {
+                    let old_chunk = if ci < state.ubo_slab_ring.frames[ring_idx].chunks.len() {
+                        Some(state.ubo_slab_ring.frames[ring_idx].chunks.remove(ci))
+                    } else {
+                        None
+                    };
+                    if let Some(old) = old_chunk {
+                        // Drop trailing chunks too only if we're replacing an interior slot?
+                        // No: we'll re-insert at `ci` immediately below; release old buffer
+                        // after pruning consumer BindGroups so old and new never coexist.
+                        let dead_key = ore_resource_key(&old.buffer);
+                        state.prune_bind_groups_for_ubo(dead_key);
+                        drop(old);
+                    }
+                    let cap = ubo_slab_chunk_capacity(chunk_used, &mut bucket_headroom);
+                    ctx.clearLastError();
+                    let buffer = ctx
+                        .makeBuffer(&BufferDesc {
+                            usage: BufferUsage::uniform,
+                            size: cap,
+                            data: None,
+                            immutable: false,
+                            label: Some("nux.scene3d.ubo_slab"),
+                        })
+                        .ok_or_else(|| {
+                            format!("scene3d UBO slab allocation failed: {}", ctx.lastError())
+                        })?;
+                    state.ubo_slab_ring.frames[ring_idx]
+                        .chunks
+                        .insert(ci, UboSlabChunk { buffer, capacity: cap });
+                }
+                let staging_bytes = &state.ubo_slab_ring.staging[ci][..chunk_used as usize];
+                state.ubo_slab_ring.frames[ring_idx].chunks[ci]
+                    .buffer
+                    .update(staging_bytes, chunk_used, 0)
+                    .map_err(|e| format!("scene3d UBO slab upload failed: {e:?}"))?;
+            }
+            // Rotate the ring so the next frame writes into a distinct slab slot while
+            // the GPU is still reading `frames[ring_idx]`.
+            state.ubo_slab_ring.advance_ring();
+        }
+
+        state.frame_seq = state.frame_seq.wrapping_add(1);
+        let frame_seq = state.frame_seq;
+
         let uploaded_assets = self.uploaded_assets.0.borrow();
 
         // ---- Pass 0: Optional 1024x1024 directional shadow map ----
         if want_shadow
+            && !shadow_slices.is_empty()
             && let Some(ref shadow_pipes) = self.shadow_pipelines
             && let (Some(shadow_color), Some(shadow_depth)) =
                 (state.shadow_color.as_ref(), state.shadow_depth.as_ref())
         {
             let shadow_pipes: &CompiledShadowPipelines = shadow_pipes;
 
-            let shadow_bgs: Vec<AnyResourceHandle> = {
+            let shadow_bgs: Vec<(AnyResourceHandle, Option<u32>)> = {
                 let mut ctx = ore.borrow_mut();
                 let Some((_, fallback_white_view)) = self.fallback_white_tex.as_ref() else {
                     return Ok(None);
@@ -2195,33 +2666,22 @@ impl Scene3dGpuCache {
                 let Some(fallback_sampler) = self.fallback_sampler.as_ref() else {
                     return Ok(None);
                 };
-                let zero = [0u8; SCENE3D_SHADOW_UBO_BYTE_SIZE];
-                ensure_ubo_pool(
-                    &mut *ctx,
-                    &mut state.shadow_ubos,
-                    shadow_casters.len(),
-                    &zero,
-                    "nux.scene3d.shadow_ubo",
-                    "scene3d shadow UBO",
-                )?;
                 let mut model_bgs = state.model_bg_cache.0.borrow_mut();
-                if model_bgs.cached_shadow_bgs.len() < shadow_casters.len() {
-                    model_bgs
-                        .cached_shadow_bgs
-                        .resize_with(shadow_casters.len(), Vec::new);
-                }
                 let mut bgs = Vec::with_capacity(shadow_casters.len());
                 for (si, &(_, draw_idx)) in shadow_casters.iter().enumerate() {
                     let draw = &params.draws[draw_idx];
                     let eff_inst = effective_draw_instance_count(draw);
                     let is_inst = eff_inst > 0 && shadow_pipes.instanced.is_some();
                     let variant_set = shadow_pipes.variants(is_inst);
-                    let ubo = &state.shadow_ubos[si];
-                    let _ = ubo.update(
-                        draw.shadow_ubo_bytes,
-                        SCENE3D_SHADOW_UBO_BYTE_SIZE as u32,
-                        0,
-                    );
+                    let slice = shadow_slices[si];
+                    let ubo = &state.ubo_slab_ring.frames[ring_idx].chunks[slice.chunk_idx].buffer;
+                    let is_dynamic = layout_binding0_ubo_info(&variant_set.group0_layout)
+                        .is_some_and(|(dyn_off, _)| dyn_off);
+                    let (ubo_bind_offset, dyn_offset) = if is_dynamic {
+                        (0u32, Some(slice.offset))
+                    } else {
+                        (slice.offset, None)
+                    };
                     let asset_opt = draw
                         .texture_asset_id
                         .and_then(|aid| uploaded_assets.get(&aid));
@@ -2234,19 +2694,23 @@ impl Scene3dGpuCache {
                     let shadow_bg_key = CachedShadowBgKey {
                         layout: ore_resource_key(&variant_set.group0_layout),
                         ubo: ore_resource_key(ubo),
+                        ubo_offset: ubo_bind_offset,
+                        ubo_size: slice.bound_size,
                         base_view: ore_resource_key(base_view),
                         base_sampler: ore_resource_key(base_samp),
                     };
-                    let bg = if let Some(cached) =
-                        lookup_cached_bg(&mut model_bgs.cached_shadow_bgs[si], &shadow_bg_key)
-                    {
+                    let bg = if let Some(cached) = lookup_or_touch_bg_map(
+                        &mut model_bgs.cached_shadow_bgs,
+                        &shadow_bg_key,
+                        frame_seq,
+                    ) {
                         cached
                     } else {
                         let ubos = [UBOEntry {
                             slot: 0,
                             buffer: Some(ubo),
-                            offset: 0,
-                            size: 0,
+                            offset: ubo_bind_offset,
+                            size: slice.bound_size,
                         }];
                         let textures = [TexEntry {
                             slot: 1,
@@ -2265,14 +2729,16 @@ impl Scene3dGpuCache {
                             "nux.scene3d.shadow_bg0",
                             "scene3d shadow bind group",
                         )?;
-                        insert_cached_bg(
-                            &mut model_bgs.cached_shadow_bgs[si],
+                        insert_bg_map(
+                            &mut model_bgs.cached_shadow_bgs,
                             shadow_bg_key,
                             bg.clone(),
+                            frame_seq,
+                            MAX_CACHED_SHADOW_BG_ENTRIES,
                         );
                         bg
                     };
-                    bgs.push(bg);
+                    bgs.push((bg, dyn_offset));
                 }
                 bgs
             };
@@ -2319,7 +2785,13 @@ impl Scene3dGpuCache {
                         continue;
                     };
                     pass.setPipeline(Some(pipeline));
-                    pass.setBindGroup(0, Some(&shadow_bgs[si]), None, 0);
+                    let (ref shadow_bg, shadow_dyn_off) = shadow_bgs[si];
+                    if let Some(off) = shadow_dyn_off {
+                        let offs = [off];
+                        pass.setBindGroup(0, Some(shadow_bg), Some(&offs), 1);
+                    } else {
+                        pass.setBindGroup(0, Some(shadow_bg), None, 0);
+                    }
                     pass.setVertexBuffer(0, Some(vb), 0);
                     if use_inst && let Some(ivb) = inst_vb {
                         pass.setVertexBuffer(1, Some(ivb), 0);
@@ -2333,17 +2805,17 @@ impl Scene3dGpuCache {
         }
 
         // ---- Pass 1: Main color + depth PBR / Material3D pass ----
-        let Some(pbr_pipes) = self.pbr_pipelines.get(&sample_count) else {
-            return Ok(None);
-        };
-
-        let mut pending_bg1_entries: Vec<(usize, Option<CachedBg1Entry>)> = Vec::new();
-        let draw_bind_groups: Vec<(
-            AnyResourceHandle,
-            Option<AnyResourceHandle>,
-            Option<u32>,
-            bool,
-        )> = {
+        let mut pending_bg1_entries: Vec<Option<CachedBg1Entry>> = Vec::new();
+        struct PreparedMainDrawBindGroups {
+            bg0: AnyResourceHandle,
+            bg0_dyn_offset: Option<u32>,
+            bg1: Option<AnyResourceHandle>,
+            bg1_dyn_offset: Option<u32>,
+            pending_bg1_idx: Option<usize>,
+            custom_mat_id: Option<u32>,
+            use_inst: bool,
+        }
+        let draw_bind_groups: Vec<PreparedMainDrawBindGroups> = {
             let mut ctx = ore.borrow_mut();
             let Some((_, fallback_white_view)) = self.fallback_white_tex.as_ref() else {
                 return Ok(None);
@@ -2363,65 +2835,36 @@ impl Scene3dGpuCache {
                 fallback_white_view
             };
 
-            let zero = [0u8; SCENE3D_UBO_BYTE_SIZE];
-            ensure_ubo_pool(
-                &mut *ctx,
-                &mut state.draw_ubos,
-                ordered_indices.len(),
-                &zero,
-                "nux.scene3d.globals",
-                "scene3d UBO",
-            )?;
-            if state.material_ubos.len() < ordered_indices.len() {
-                state
-                    .material_ubos
-                    .resize_with(ordered_indices.len(), || None);
-            }
             let mut model_bgs = state.model_bg_cache.0.borrow_mut();
-            if model_bgs.cached_bg0.len() < ordered_indices.len() {
-                model_bgs
-                    .cached_bg0
-                    .resize_with(ordered_indices.len(), Vec::new);
-            }
-            if state.cached_bg1.len() < ordered_indices.len() {
-                state.cached_bg1.resize_with(ordered_indices.len(), Vec::new);
-            }
             // Evict any deferred Group 1 entries whose creation frame never
             // committed (abandoned frame, skipped ORE replay, or unbacked user
             // texture at replay time) before lookup so unresolved handles are
             // dropped and rebuilt cleanly on this frame.
-            for entries in &mut state.cached_bg1 {
-                entries.retain(|entry| {
-                    !entry.is_deferred_uncommitted(deferred_commit_token.as_ref())
-                });
-            }
+            state
+                .cached_bg1
+                .retain(|entry| !entry.is_deferred_uncommitted(deferred_commit_token.as_ref()));
             let fallback_white_key = ore_resource_key(fallback_white_view);
             let fallback_sampler_key = ore_resource_key(fallback_sampler);
 
             let mut groups = Vec::with_capacity(ordered_indices.len());
             for (slot_idx, &draw_idx) in ordered_indices.iter().enumerate() {
                 let draw = &params.draws[draw_idx];
-                let wants_inst = effective_draw_instance_count(draw) > 0;
-                // If an instanced batch references a custom Material3D shader that lacks
-                // `vs_main_instanced`, fall back to the built-in instanced PBR pipeline
-                // rather than silently collapsing the batch to a single draw.
-                let custom_mat_id =
-                    draw.custom_material
-                        .as_ref()
-                        .map(|m| m.asset_id)
-                        .filter(|&aid| {
-                            self.custom_materials
-                                .get(&(aid, sample_count))
-                                .is_some_and(|p| !wants_inst || p.instanced.is_some())
-                        });
+                let (custom_mat_id, use_inst) = draw_resolved_pipes[slot_idx];
                 let pipes = custom_mat_id
                     .and_then(|aid| self.custom_materials.get(&(aid, sample_count)))
                     .unwrap_or(pbr_pipes);
-                let use_inst = wants_inst && pipes.instanced.is_some();
                 let variant_set = pipes.variants(use_inst);
 
-                let ubo = &state.draw_ubos[slot_idx];
-                let _ = ubo.update(draw.ubo_bytes, SCENE3D_UBO_BYTE_SIZE as u32, 0);
+                let draw_slice = draw_slices[slot_idx];
+                let ubo =
+                    &state.ubo_slab_ring.frames[ring_idx].chunks[draw_slice.chunk_idx].buffer;
+                let bg0_is_dynamic = layout_binding0_ubo_info(&variant_set.group0_layout)
+                    .is_some_and(|(dyn_off, _)| dyn_off);
+                let (bg0_ubo_offset, bg0_dyn_offset) = if bg0_is_dynamic {
+                    (0u32, Some(draw_slice.offset))
+                } else {
+                    (draw_slice.offset, None)
+                };
 
                 let asset_opt = draw
                     .texture_asset_id
@@ -2460,6 +2903,8 @@ impl Scene3dGpuCache {
                 let bg0_key = CachedBg0Key {
                     layout: ore_resource_key(&variant_set.group0_layout),
                     ubo: ore_resource_key(ubo),
+                    ubo_offset: bg0_ubo_offset,
+                    ubo_size: draw_slice.bound_size,
                     views: [
                         ore_resource_key(base_view),
                         ore_resource_key(mr_view),
@@ -2478,7 +2923,7 @@ impl Scene3dGpuCache {
                     ],
                 };
                 let bg0 = if let Some(cached) =
-                    lookup_cached_bg(&mut model_bgs.cached_bg0[slot_idx], &bg0_key)
+                    lookup_or_touch_bg_map(&mut model_bgs.cached_bg0, &bg0_key, frame_seq)
                 {
                     cached
                 } else {
@@ -2486,6 +2931,8 @@ impl Scene3dGpuCache {
                         &mut *ctx,
                         &variant_set.group0_layout,
                         ubo,
+                        bg0_ubo_offset,
+                        draw_slice.bound_size,
                         [
                             base_view,
                             mr_view,
@@ -2503,61 +2950,33 @@ impl Scene3dGpuCache {
                             shadow_nearest_sampler,
                         ],
                     )?;
-                    insert_cached_bg(&mut model_bgs.cached_bg0[slot_idx], bg0_key, bg0.clone());
+                    insert_bg_map(
+                        &mut model_bgs.cached_bg0,
+                        bg0_key,
+                        bg0.clone(),
+                        frame_seq,
+                        MAX_CACHED_BG0_ENTRIES,
+                    );
                     bg0
                 };
 
-                let (bg1, pending_bg1_entry) = if custom_mat_id.is_some()
+                let (bg1, bg1_dyn_offset, pending_bg1_idx) = if custom_mat_id.is_some()
                     && let (Some(layout1), Some(mat)) = (
                         variant_set.group1_layout.as_ref(),
                         draw.custom_material.as_ref(),
                     ) {
-                    let ubo_bytes = mat.inputs_ubo;
-                    let needs_ubo = layout1.bindGroupLayoutBase().is_some_and(|b| {
-                        b.entries()
-                            .iter()
-                            .any(|e| e.binding == 0 && e.kind == BindingKind::uniformBuffer)
-                    });
-                    if needs_ubo {
-                        let mut padded = [0u8; 16];
-                        let src: &[u8] = if ubo_bytes.len() >= 16 {
-                            ubo_bytes
+                    let (mat_ubo, bg1_dyn_offset) = if let Some((mslice, is_dynamic)) =
+                        mat_slices[slot_idx]
+                    {
+                        let mbuf =
+                            &state.ubo_slab_ring.frames[ring_idx].chunks[mslice.chunk_idx].buffer;
+                        if is_dynamic {
+                            (Some((mbuf, 0u32, mslice.bound_size)), Some(mslice.offset))
                         } else {
-                            padded[..ubo_bytes.len()].copy_from_slice(ubo_bytes);
-                            &padded
-                        };
-                        let src_len = src.len() as u32;
-                        let existing_cap =
-                            state.material_ubos[slot_idx].as_ref().map(|(_, cap)| *cap);
-                        let will_realloc = existing_cap.is_none_or(|cap| cap < src_len);
-                        let max_cap = if will_realloc {
-                            // Drop cached bg1 entries for this slot before replacing the
-                            // UBO so old buffer handles are released immediately.
-                            state.cached_bg1[slot_idx].clear();
-                            if existing_cap.is_some() {
-                                alloc_capacity_with_headroom(src_len, &mut bucket_headroom)
-                            } else {
-                                src_len
-                            }
-                        } else {
-                            src_len
-                        };
-                        ensure_sized_ore_buffer_with_max_capacity(
-                            &mut *ctx,
-                            &mut state.material_ubos[slot_idx],
-                            BufferUsage::uniform,
-                            src,
-                            max_cap,
-                            true,
-                            "nux.scene3d.material_ubo",
-                            "scene3d material UBO",
-                        )?;
-                    }
-
-                    let mat_ubo = if needs_ubo {
-                        state.material_ubos[slot_idx].as_ref().map(|(b, _)| b)
+                            (Some((mbuf, mslice.offset, mslice.bound_size)), None)
+                        }
                     } else {
-                        None
+                        (None, None)
                     };
                     let (active_user_textures, active_tex_count) =
                         collect_layout_user_textures(layout1, mat.user_textures);
@@ -2577,6 +2996,7 @@ impl Scene3dGpuCache {
                                     .iter()
                                     .flatten()
                                     .all(|tex| tex.image.has_immutable_content())));
+                    let layout1_key = ore_resource_key(layout1);
                     if can_cache_bg1 {
                         let mut user_tex_keys = [None; MAX_GROUP1_USER_TEXTURES];
                         for (idx, tex_opt) in active_user_textures.iter().enumerate() {
@@ -2592,20 +3012,36 @@ impl Scene3dGpuCache {
                             }
                         }
                         let bg1_key = CachedBg1Key {
-                            layout: ore_resource_key(layout1),
-                            mat_ubo: mat_ubo.map(ore_resource_key),
+                            layout: layout1_key,
+                            mat_ubo: mat_ubo.map(|(b, off, sz)| (ore_resource_key(b), off, sz)),
                             fallback_view: fallback_white_key,
                             fallback_sampler: fallback_sampler_key,
                             user_textures: user_tex_keys,
                         };
-                        if let Some(pos) = state.cached_bg1[slot_idx]
+                        if let Some(pos) = state
+                            .cached_bg1
                             .iter()
                             .position(|entry| entry.key == bg1_key)
                         {
+                            state.cached_bg1[pos].last_used_frame = frame_seq;
                             if pos != 0 {
-                                state.cached_bg1[slot_idx][..=pos].rotate_right(1);
+                                state.cached_bg1[..=pos].rotate_right(1);
                             }
-                            (Some(state.cached_bg1[slot_idx][0].bind_group.clone()), None)
+                            (
+                                Some(state.cached_bg1[0].bind_group.clone()),
+                                bg1_dyn_offset,
+                                None,
+                            )
+                        } else if let Some(pidx) = pending_bg1_entries
+                            .iter()
+                            .position(|opt| opt.as_ref().is_some_and(|e| e.key == bg1_key))
+                        {
+                            let bg = pending_bg1_entries[pidx]
+                                .as_ref()
+                                .expect("pending entry matched")
+                                .bind_group
+                                .clone();
+                            (Some(bg), bg1_dyn_offset, Some(pidx))
                         } else {
                             let mut wrapped_views: Vec<(u8, AnyResourceHandle)> =
                                 Vec::with_capacity(active_tex_count);
@@ -2620,7 +3056,7 @@ impl Scene3dGpuCache {
                                     all_wrapped = false;
                                 }
                             }
-                            let bg = build_group1_bind_group(
+                            let bg = build_scene3d_group1_bind_group(
                                 &mut *ctx,
                                 layout1,
                                 mat_ubo,
@@ -2633,24 +3069,33 @@ impl Scene3dGpuCache {
                             // Only cache when every requested user texture wrapped cleanly, and
                             // defer insertion until Pass 1 actually binds `bg` via `setBindGroup`
                             // so skipped draws or failed passes cannot pin an unverified handle.
-                            let pending = all_wrapped.then(|| CachedBg1Entry {
-                                key: bg1_key,
-                                _retained_images: retained_images,
-                                _wrapped_views: wrapped_views,
-                                bind_group: bg.clone(),
-                                deferred_commit_token: if is_recording {
-                                    deferred_commit_token.clone()
-                                } else {
-                                    None
-                                },
-                            });
-                            (Some(bg), pending)
+                            let pidx = if all_wrapped {
+                                let idx = pending_bg1_entries.len();
+                                pending_bg1_entries.push(Some(CachedBg1Entry {
+                                    key: bg1_key,
+                                    _retained_images: retained_images,
+                                    _wrapped_views: wrapped_views,
+                                    bind_group: bg.clone(),
+                                    deferred_commit_token: if is_recording {
+                                        deferred_commit_token.clone()
+                                    } else {
+                                        None
+                                    },
+                                    last_used_frame: frame_seq,
+                                }));
+                                Some(idx)
+                            } else {
+                                None
+                            };
+                            (Some(bg), bg1_dyn_offset, pidx)
                         }
                     } else {
                         // Live video, mutable deferred texture, or sessionless deferred
                         // user-texture material: never cache Group 1 bind groups or retain
-                        // stale image handles on this slot.
-                        state.cached_bg1[slot_idx].retain(|e| e._retained_images.is_empty());
+                        // stale image handles for this layout.
+                        state.cached_bg1.retain(|e| {
+                            e.key.layout != layout1_key || e._retained_images.is_empty()
+                        });
                         let mut wrapped_views: Vec<(u8, AnyResourceHandle)> =
                             Vec::with_capacity(active_tex_count);
                         for tex in active_user_textures.iter().flatten() {
@@ -2659,7 +3104,7 @@ impl Scene3dGpuCache {
                             }
                         }
                         (
-                            Some(build_group1_bind_group(
+                            Some(build_scene3d_group1_bind_group(
                                 &mut *ctx,
                                 layout1,
                                 mat_ubo,
@@ -2669,23 +3114,31 @@ impl Scene3dGpuCache {
                                 "nux.scene3d.bg1",
                                 "scene3d Group 1 bind group",
                             )?),
+                            bg1_dyn_offset,
                             None,
                         )
                     }
                 } else {
-                    state.cached_bg1[slot_idx].retain(|e| e._retained_images.is_empty());
-                    (None, None)
+                    (None, None, None)
                 };
 
-                if let Some(entry) = pending_bg1_entry {
-                    pending_bg1_entries.push((slot_idx, Some(entry)));
-                }
-                groups.push((bg0, bg1, custom_mat_id, use_inst));
+                groups.push(PreparedMainDrawBindGroups {
+                    bg0,
+                    bg0_dyn_offset,
+                    bg1,
+                    bg1_dyn_offset,
+                    pending_bg1_idx,
+                    custom_mat_id,
+                    use_inst,
+                });
             }
-            // Ensure idle tail slots never pin large user `RenderImage`s when draw count drops.
-            for entries in state.cached_bg1.iter_mut().skip(ordered_indices.len()) {
-                entries.retain(|e| e._retained_images.is_empty());
-            }
+            // Drop stale image-retaining Group 1 entries that have been idle across
+            // multiple UBO ring cycles so unmounted custom materials never pin large images.
+            state.cached_bg1.retain(|e| {
+                e._retained_images.is_empty()
+                    || frame_seq.saturating_sub(e.last_used_frame)
+                        <= SCENE3D_BG1_IDLE_IMAGE_FRAMES
+            });
             groups
         };
 
@@ -2718,13 +3171,7 @@ impl Scene3dGpuCache {
             return Err("scene3d main render pass creation failed".to_owned());
         };
         {
-            let mut pending_cursor = 0usize;
             for (slot_idx, &draw_idx) in ordered_indices.iter().enumerate() {
-                while pending_cursor < pending_bg1_entries.len()
-                    && pending_bg1_entries[pending_cursor].0 < slot_idx
-                {
-                    pending_cursor += 1;
-                }
                 let draw = &params.draws[draw_idx];
                 let Some((vb, ib, index_count)) = resolve_draw_buffers(
                     &uploaded_assets,
@@ -2735,35 +3182,40 @@ impl Scene3dGpuCache {
                 ) else {
                     continue;
                 };
-                let (ref bg0, ref bg1, custom_mat_id, use_inst) = draw_bind_groups[slot_idx];
-                let pipes = custom_mat_id
+                let prepared = &draw_bind_groups[slot_idx];
+                let pipes = prepared
+                    .custom_mat_id
                     .and_then(|aid| self.custom_materials.get(&(aid, sample_count)))
                     .unwrap_or(pbr_pipes);
-                let variant_set = pipes.variants(use_inst);
+                let variant_set = pipes.variants(prepared.use_inst);
                 let Some(pipeline) =
                     variant_set.pipeline_for(draw.blend_mode, draw.double_sided, draw.mirrored)
                 else {
                     continue;
                 };
                 pass.setPipeline(Some(pipeline));
-                pass.setBindGroup(0, Some(bg0), None, 0);
-                if let Some(bg1) = bg1 {
-                    pass.setBindGroup(1, Some(bg1), None, 0);
-                    if let Some((pending_slot, pending_entry)) =
-                        pending_bg1_entries.get_mut(pending_cursor)
-                        && *pending_slot == slot_idx
-                        && let Some(entry) = pending_entry.take()
+                if let Some(off) = prepared.bg0_dyn_offset {
+                    let offs = [off];
+                    pass.setBindGroup(0, Some(&prepared.bg0), Some(&offs), 1);
+                } else {
+                    pass.setBindGroup(0, Some(&prepared.bg0), None, 0);
+                }
+                if let Some(ref bg1) = prepared.bg1 {
+                    if let Some(off) = prepared.bg1_dyn_offset {
+                        let offs = [off];
+                        pass.setBindGroup(1, Some(bg1), Some(&offs), 1);
+                    } else {
+                        pass.setBindGroup(1, Some(bg1), None, 0);
+                    }
+                    if let Some(pidx) = prepared.pending_bg1_idx
+                        && let Some(entry) = pending_bg1_entries[pidx].take()
                     {
-                        let entries = &mut state.cached_bg1[slot_idx];
-                        if entries.len() >= MAX_CACHED_BG_PER_SLOT {
-                            entries.pop();
-                        }
-                        entries.insert(0, entry);
+                        insert_cached_bg1(&mut state.cached_bg1, entry);
                     }
                 }
                 pass.setVertexBuffer(0, Some(vb), 0);
                 let eff_inst = effective_draw_instance_count(draw);
-                let instances = if use_inst
+                let instances = if prepared.use_inst
                     && eff_inst > 0
                     && let Some(ivb) = resolve_instance_vb(
                         draw_inst_vb_slots.get(slot_idx).copied().flatten(),
@@ -2915,10 +3367,13 @@ fn sanitize_color_channel(v: f32) -> f32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_scene3d_group0_bind_group(
     ctx: &mut dyn ContextApi,
     layout0: &AnyResourceHandle,
     ubo: &AnyResourceHandle,
+    ubo_offset: u32,
+    ubo_size: u32,
     views: [&AnyResourceHandle; 6],
     samplers_in: [&AnyResourceHandle; 6],
 ) -> Result<AnyResourceHandle, String> {
@@ -2932,8 +3387,8 @@ fn build_scene3d_group0_bind_group(
                     ubos.push(UBOEntry {
                         slot: 0,
                         buffer: Some(ubo),
-                        offset: 0,
-                        size: 0,
+                        offset: ubo_offset,
+                        size: ubo_size,
                     });
                 }
                 (1..=6, BindingKind::sampledTexture) => {
@@ -2955,8 +3410,8 @@ fn build_scene3d_group0_bind_group(
         ubos.push(UBOEntry {
             slot: 0,
             buffer: Some(ubo),
-            offset: 0,
-            size: 0,
+            offset: ubo_offset,
+            size: ubo_size,
         });
         for (i, view) in views.iter().enumerate() {
             textures.push(TexEntry {
@@ -2982,15 +3437,93 @@ fn build_scene3d_group0_bind_group(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_scene3d_group1_bind_group(
+    ctx: &mut dyn ContextApi,
+    layout1: &AnyResourceHandle,
+    ubo: Option<(&AnyResourceHandle, u32, u32)>,
+    wrapped_user_views: &[(u8, AnyResourceHandle)],
+    fallback_view: &AnyResourceHandle,
+    sampler: &AnyResourceHandle,
+    label: &str,
+    err_ctx: &str,
+) -> Result<AnyResourceHandle, String> {
+    let mut ubos = Vec::new();
+    let mut textures = Vec::new();
+    let mut samplers = Vec::new();
+    if let Some(base) = layout1.bindGroupLayoutBase() {
+        for entry in base.entries() {
+            match entry.kind {
+                BindingKind::uniformBuffer if entry.binding == 0 => {
+                    if let Some((buf, offset, size)) = ubo {
+                        ubos.push(UBOEntry {
+                            slot: 0,
+                            buffer: Some(buf),
+                            offset,
+                            size,
+                        });
+                    }
+                }
+                BindingKind::sampledTexture if (1..=7).contains(&entry.binding) => {
+                    let b = entry.binding as u8;
+                    let view = wrapped_user_views
+                        .iter()
+                        .find(|(slot_b, _)| *slot_b == b)
+                        .map(|(_, v)| v)
+                        .unwrap_or(fallback_view);
+                    textures.push(TexEntry {
+                        slot: entry.binding,
+                        view: Some(view),
+                    });
+                }
+                BindingKind::sampler if (9..=15).contains(&entry.binding) => {
+                    samplers.push(SampEntry {
+                        slot: entry.binding,
+                        sampler: Some(sampler),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    make_ore_bind_group(ctx, layout1, &ubos, &textures, &samplers, label, err_ctx)
+}
+
 #[inline]
 fn mat_ubo_needed_bytes(draw: &Scene3dPassDraw<'_>) -> u64 {
     draw.custom_material.as_ref().map_or(0u64, |m| {
         if m.inputs_ubo.is_empty() && m.interface.ubo_size == 0 {
             0
         } else {
-            m.inputs_ubo.len().max(16) as u64
+            m.inputs_ubo
+                .len()
+                .max(m.interface.ubo_size as usize)
+                .max(16) as u64
         }
     })
+}
+
+fn ubo_slab_chunk_capacity(needed: u32, headroom: &mut u64) -> u32 {
+    if needed == 0 {
+        return 0;
+    }
+    let max_bucket = needed.max(SCENE3D_UBO_SLAB_MAX_CHUNK_BYTES);
+    let target = needed
+        .max(SCENE3D_UBO_SLAB_MIN_CHUNK_BYTES)
+        .checked_next_power_of_two()
+        .unwrap_or(max_bucket)
+        .min(max_bucket);
+    let max_allowed = u64::from(needed)
+        .saturating_add(*headroom)
+        .min(u64::from(target)) as u32;
+    let cap = if max_allowed >= target {
+        target
+    } else {
+        needed
+    };
+    let extra = u64::from(cap.saturating_sub(needed));
+    *headroom = headroom.saturating_sub(extra);
+    cap
 }
 
 fn slice_pool_retained_bytes(slots: &[Option<(AnyResourceHandle, u32)>], streams: &[&[u8]]) -> u64 {
@@ -3020,18 +3553,6 @@ fn trim_sized_pool_tail(
         if let Some(Some((_, cap))) = slots.pop() {
             *excess = excess.saturating_sub(u64::from(cap));
         }
-    }
-}
-
-fn trim_ubo_pool_tail(
-    pool: &mut Vec<AnyResourceHandle>,
-    active_len: usize,
-    slot_bytes: u64,
-    excess: &mut u64,
-) {
-    while pool.len() > active_len && *excess > 0 {
-        pool.pop();
-        *excess = excess.saturating_sub(slot_bytes);
     }
 }
 
@@ -3324,7 +3845,7 @@ fn build_color_variant_set(
         ctx,
         &binding_map,
         0,
-        &[],
+        SCENE3D_DYNAMIC_UBO_BINDINGS,
         vs_mod.shaderModuleBase(),
         fs_mod.shaderModuleBase(),
         Some(vs_entry),
@@ -3336,7 +3857,7 @@ fn build_color_variant_set(
         ctx,
         &binding_map,
         1,
-        &[],
+        SCENE3D_DYNAMIC_UBO_BINDINGS,
         vs_mod.shaderModuleBase(),
         fs_mod.shaderModuleBase(),
         Some(vs_entry),
@@ -3582,7 +4103,7 @@ fn build_shadow_variant_set(
         ctx,
         &binding_map,
         0,
-        &[],
+        SCENE3D_DYNAMIC_UBO_BINDINGS,
         vs_mod.shaderModuleBase(),
         fs_mod.shaderModuleBase(),
         Some(vs_entry),
@@ -6116,6 +6637,7 @@ mod tests {
                 visibility: StageVisibility {
                     mask: StageVisibility::kFragment,
                 },
+                hasDynamicOffset: true,
                 ..BindGroupLayoutEntry::default()
             },
             BindGroupLayoutEntry {
@@ -6323,8 +6845,8 @@ mod tests {
         };
 
         let mat_ubo_32 = [7u8; 32];
-        // Frame 0 (cold): allocates exact initial capacities so steady-size dynamic
-        // streams hit Metal's zero-copy full-buffer overwrite fast path.
+        // Frame 0 (cold): allocates exact initial capacities for dynamic/cached VBs
+        // and ONE 4 KiB dynamic UBO slab chunk covering shadow + main + material UBOs.
         spy.borrow_mut().reset_counters();
         run_frame(
             &mut cache, &mut factory, &mut state, 60, 60, 1, true, &mat_ubo_32, &img_a, true, true,
@@ -6343,34 +6865,54 @@ mod tests {
                 "60-instance cached stream initial alloc must be exact 4800 B: {:?}",
                 s.buffer_allocs
             );
-            assert!(
+            assert_eq!(
                 s.buffer_allocs
-                    .contains(&("nux.scene3d.material_ubo".to_owned(), 32)),
-                "32 B material UBO initial alloc must be exact 32 B: {:?}",
+                    .iter()
+                    .filter(|(label, _)| label == "nux.scene3d.ubo_slab")
+                    .count(),
+                1,
+                "frame 0 must allocate exactly 1 dynamic UBO slab buffer for all draws: {:?}",
                 s.buffer_allocs
             );
             assert_eq!(s.wrap_image_calls, 1);
             assert!(!s.bind_group_allocs.is_empty());
         }
 
-        // Frame 1 (warm steady): 0 buffer allocs, 0 bind group allocs, 0 image wraps!
-        spy.borrow_mut().reset_counters();
-        run_frame(
-            &mut cache, &mut factory, &mut state, 60, 60, 1, true, &mat_ubo_32, &img_a, true, true,
-        );
-        assert!(
-            spy.borrow().buffer_allocs.is_empty(),
-            "warm steady frame must perform 0 buffer allocs: {:?}",
-            spy.borrow().buffer_allocs
-        );
-        assert!(
-            spy.borrow().bind_group_allocs.is_empty(),
-            "warm steady frame must perform 0 bind group allocs: {:?}",
-            spy.borrow().bind_group_allocs
-        );
-        assert_eq!(spy.borrow().wrap_image_calls, 0);
+        // Complete the 3-frame ring warmup (`ring 1`, `ring 2`): each allocates 1 UBO slab.
+        for _ in 1..SCENE3D_UBO_RING_SLOTS {
+            spy.borrow_mut().reset_counters();
+            run_frame(
+                &mut cache, &mut factory, &mut state, 60, 60, 1, true, &mat_ubo_32, &img_a, true,
+                true,
+            );
+            assert_eq!(
+                spy.borrow().buffer_allocs,
+                vec![("nux.scene3d.ubo_slab".to_owned(), 4096)],
+                "ring warmup frame must allocate only its 1 dynamic UBO slab"
+            );
+        }
 
-        // Frame 2 (shrink: 4 -> 2 draws, 60 -> 45 instances): NO truncation, 0 buffer allocs!
+        // Warm steady frames across a full ring cycle: 0 buffer allocs, 0 bind group allocs, 0 image wraps!
+        for _ in 0..SCENE3D_UBO_RING_SLOTS {
+            spy.borrow_mut().reset_counters();
+            run_frame(
+                &mut cache, &mut factory, &mut state, 60, 60, 1, true, &mat_ubo_32, &img_a, true,
+                true,
+            );
+            assert!(
+                spy.borrow().buffer_allocs.is_empty(),
+                "warm steady frame must perform 0 buffer allocs: {:?}",
+                spy.borrow().buffer_allocs
+            );
+            assert!(
+                spy.borrow().bind_group_allocs.is_empty(),
+                "warm steady frame must perform 0 bind group allocs: {:?}",
+                spy.borrow().bind_group_allocs
+            );
+            assert_eq!(spy.borrow().wrap_image_calls, 0);
+        }
+
+        // Shrink (4 -> 2 draws, 60 -> 45 instances): NO truncation, 0 buffer allocs, 0 bg allocs!
         spy.borrow_mut().reset_counters();
         run_frame(
             &mut cache, &mut factory, &mut state, 45, 45, 2, false, &mat_ubo_32, &img_a, true, true,
@@ -6380,17 +6922,18 @@ mod tests {
             "shrinking draw/instance counts must retain warm buffers with 0 allocs: {:?}",
             spy.borrow().buffer_allocs
         );
-        // Slot 1 previously held the custom-material opaque draw at depth 2.0 and now
-        // holds the cached additive draw at depth 3.0 -> at most 1 bg0 miss on first
-        // permutation; subsequent shrink/grow cycles hit LRU with 0 allocs!
         assert!(
-            state.draw_ubos.len() >= 4 && state.instance_vbs.len() >= 1,
-            "warm UBO and instance VB pools must not be unconditionally truncated"
+            spy.borrow().bind_group_allocs.is_empty(),
+            "shrinking draws with surface-wide dynamic UBO bind groups must perform 0 bg allocs: {:?}",
+            spy.borrow().bind_group_allocs
+        );
+        assert!(
+            state.ubo_slab_ring.total_chunk_count() == SCENE3D_UBO_RING_SLOTS
+                && state.instance_vbs.len() >= 1,
+            "warm UBO slab ring and instance VB pools must not be unconditionally truncated"
         );
 
-        // Frame 3 (grow back: 2 -> 4 draws, 45 -> 60 instances): 0 buffer allocs!
-        // Note: custom material slot 1 was unused on frame 2, so its retained image entry
-        // was pruned to avoid pinning user images on idle slots -> at most 1 bg1 rebuild.
+        // Grow back (2 -> 4 draws, 45 -> 60 instances): 0 buffer allocs, 0 bg allocs!
         spy.borrow_mut().reset_counters();
         run_frame(
             &mut cache, &mut factory, &mut state, 60, 60, 3, true, &mat_ubo_32, &img_a, true, true,
@@ -6400,8 +6943,13 @@ mod tests {
             "growing back 45 -> 60 instances and 2 -> 4 draws must perform 0 buffer allocs: {:?}",
             spy.borrow().buffer_allocs
         );
+        assert!(
+            spy.borrow().bind_group_allocs.is_empty(),
+            "growing back draws must hit cached ring bind groups with 0 allocs: {:?}",
+            spy.borrow().bind_group_allocs
+        );
 
-        // Frame 4 (first growth past initial capacity: 60 -> 61 instances = 4880 B):
+        // First growth past initial capacity (60 -> 61 instances = 4880 B):
         // buckets up to 8192 B with 0 bind group allocs!
         spy.borrow_mut().reset_counters();
         run_frame(
@@ -6421,7 +6969,7 @@ mod tests {
             spy.borrow().bind_group_allocs
         );
 
-        // Frame 5 (further growth within 8192 B bucket: 61 -> 80 instances = 6400 B <= 8192 B):
+        // Further growth within 8192 B bucket (61 -> 80 instances = 6400 B <= 8192 B):
         // 0 buffer allocs, 0 bg allocs!
         spy.borrow_mut().reset_counters();
         run_frame(
@@ -6451,7 +6999,7 @@ mod tests {
         );
         assert_eq!(spy.borrow().wrap_image_calls, 1);
 
-        // Swapping back (img_b -> img_a) hits the per-slot LRU cache with 0 allocs!
+        // Swapping back (img_b -> img_a) hits the LRU cache with 0 allocs!
         spy.borrow_mut().reset_counters();
         run_frame(
             &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_32, &img_a, true, true,
@@ -6470,69 +7018,70 @@ mod tests {
         );
         assert_eq!(spy.borrow().wrap_image_calls, 1);
 
-        // Invalidation 3: growing material UBO past initial 32 B (32 -> 64 B) buckets to 256 B
-        // and invalidates bg1; subsequent growth within bucket (64 -> 200 B) allocates 0;
-        // growing past 256 B (200 -> 300 B) buckets to 512 B and the next warm frame allocates 0!
+        // Invalidation 3: growing material UBO (32 -> 64 -> 200 -> 300 B) stays inside the
+        // existing 4096 B dynamic UBO slab (0 buffer allocs!), rebuilding only bg1 when
+        // bound_size changes, and hits 0 allocs across a full ring cycle once warmed!
         let mat_ubo_64 = [8u8; 64];
         spy.borrow_mut().reset_counters();
         run_frame(
             &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_64, &img_a, true, true,
         );
-        assert_eq!(
-            spy.borrow().buffer_allocs,
-            vec![("nux.scene3d.material_ubo".to_owned(), 256)]
+        assert!(
+            spy.borrow().buffer_allocs.is_empty(),
+            "growing material UBO within dynamic slab capacity must perform 0 buffer allocs: {:?}",
+            spy.borrow().buffer_allocs
         );
         assert_eq!(
             spy.borrow().bind_group_allocs,
             vec!["nux.scene3d.bg1".to_owned()]
         );
-        let mat_ubo_200 = [8u8; 200];
-        spy.borrow_mut().reset_counters();
-        run_frame(
-            &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_200, &img_a, true, true,
-        );
-        assert!(spy.borrow().buffer_allocs.is_empty());
-        assert!(spy.borrow().bind_group_allocs.is_empty());
         let mat_ubo_300 = [9u8; 300];
-        spy.borrow_mut().reset_counters();
-        run_frame(
-            &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_300, &img_a, true, true,
-        );
-        assert_eq!(
-            spy.borrow().buffer_allocs,
-            vec![("nux.scene3d.material_ubo".to_owned(), 512)]
-        );
-        assert_eq!(
-            spy.borrow().bind_group_allocs,
-            vec!["nux.scene3d.bg1".to_owned()]
-        );
-        spy.borrow_mut().reset_counters();
-        run_frame(
-            &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_300, &img_a, true, true,
-        );
-        assert!(spy.borrow().buffer_allocs.is_empty());
-        assert!(spy.borrow().bind_group_allocs.is_empty());
+        for _ in 0..SCENE3D_UBO_RING_SLOTS {
+            spy.borrow_mut().reset_counters();
+            run_frame(
+                &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_300, &img_a, true,
+                true,
+            );
+            assert!(spy.borrow().buffer_allocs.is_empty());
+            assert_eq!(
+                spy.borrow().bind_group_allocs,
+                vec!["nux.scene3d.bg1".to_owned()]
+            );
+        }
+        for _ in 0..SCENE3D_UBO_RING_SLOTS {
+            spy.borrow_mut().reset_counters();
+            run_frame(
+                &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_300, &img_a, true,
+                true,
+            );
+            assert!(spy.borrow().buffer_allocs.is_empty());
+            assert!(spy.borrow().bind_group_allocs.is_empty());
+        }
 
         // Invalidation 4: disabling directional shadows clears shadow_color & invalidates bg0 cleanly.
-        spy.borrow_mut().reset_counters();
-        run_frame(
-            &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_300, &img_a, true, false,
-        );
-        assert_eq!(
-            spy.borrow()
-                .bind_group_allocs
-                .iter()
-                .filter(|l| l.as_str() == "nux.scene3d.bg0")
-                .count(),
-            4,
-            "dropping shadow map must invalidate all bg0 bind groups"
-        );
-        spy.borrow_mut().reset_counters();
-        run_frame(
-            &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_300, &img_a, true, false,
-        );
-        assert!(spy.borrow().buffer_allocs.is_empty());
-        assert!(spy.borrow().bind_group_allocs.is_empty());
+        for _ in 0..SCENE3D_UBO_RING_SLOTS {
+            spy.borrow_mut().reset_counters();
+            run_frame(
+                &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_300, &img_a, true,
+                false,
+            );
+            assert!(
+                spy.borrow()
+                    .bind_group_allocs
+                    .iter()
+                    .any(|l| l.as_str() == "nux.scene3d.bg0"),
+                "dropping shadow map must invalidate and rebuild bg0 bind groups"
+            );
+        }
+        for _ in 0..SCENE3D_UBO_RING_SLOTS {
+            spy.borrow_mut().reset_counters();
+            run_frame(
+                &mut cache, &mut factory, &mut state, 80, 80, 5, true, &mat_ubo_300, &img_a, true,
+                false,
+            );
+            assert!(spy.borrow().buffer_allocs.is_empty());
+            assert!(spy.borrow().bind_group_allocs.is_empty());
+        }
 
         // Invalidation 5: invalidating shader asset bumps cache generation and rebuilds bind groups.
         cache.invalidate_shader_asset(99);
@@ -7520,7 +8069,7 @@ mod tests {
         assert_eq!(spy.borrow().wrap_attempts, 1);
         assert_eq!(spy.borrow().bg1_allocs, 1);
         assert!(
-            idle_surface.cached_bg1.iter().all(Vec::is_empty),
+            idle_surface.cached_bg1.is_empty(),
             "fallback bind group after texture wrap failure must not be cached"
         );
         assert!(
@@ -7541,7 +8090,7 @@ mod tests {
             .expect("frame 1 recovers wrapped user texture");
         assert_eq!(spy.borrow().wrap_attempts, 2);
         assert_eq!(spy.borrow().bg1_allocs, 2);
-        assert_eq!(idle_surface.cached_bg1[0].len(), 1);
+        assert_eq!(idle_surface.cached_bg1.len(), 1);
 
         // Frame 2: steady warm hit -> 0 wraps, 0 bg1 allocs!
         cache
@@ -7555,7 +8104,7 @@ mod tests {
         // `RenderImage`s and wrapped GPU views even while the surface is idle!
         idle_surface.clear_user_texture_bind_groups();
         assert!(
-            idle_surface.cached_bg1.iter().all(Vec::is_empty),
+            idle_surface.cached_bg1.is_empty(),
             "clear_user_texture_bind_groups must drop image-retaining Group 1 entries synchronously"
         );
 
@@ -7602,7 +8151,7 @@ mod tests {
             "deferred recording must not cache user-texture Group 1 bind groups"
         );
         assert!(
-            idle_surface.cached_bg1.iter().all(Vec::is_empty),
+            idle_surface.cached_bg1.is_empty(),
             "deferred recording must leave cached_bg1 empty for user-texture materials"
         );
 
@@ -8314,7 +8863,7 @@ mod tests {
         tok_skip.store(true, AtomicOrdering::Release);
         assert_eq!(*binds.borrow(), 0);
         assert!(
-            surface.cached_bg1.iter().all(Vec::is_empty),
+            surface.cached_bg1.is_empty(),
             "unbound draw must never populate cached_bg1 on deferred contexts"
         );
 
@@ -8327,7 +8876,7 @@ mod tests {
         run_draw(&mut cache, &mut factory, &mut surface, &img_a, true);
         assert_eq!(spy.borrow().wrap_image_calls, 1);
         assert_eq!(spy.borrow().bg1_allocs, 1);
-        assert_eq!(surface.cached_bg1[0].len(), 1);
+        assert_eq!(surface.cached_bg1.len(), 1);
         // Same-frame second execution reuses the in-frame Group 1 entry cleanly.
         run_draw(&mut cache, &mut factory, &mut surface, &img_a, true);
         assert_eq!(spy.borrow().wrap_image_calls, 1);
@@ -8415,7 +8964,7 @@ mod tests {
             surface
                 .cached_bg1
                 .iter()
-                .all(|slot| slot.iter().all(|e| e._retained_images.is_empty())),
+                .all(|e| e._retained_images.is_empty()),
             "switching to mutable deferred texture must drop image-retaining cached_bg1 entries"
         );
 
@@ -8427,11 +8976,11 @@ mod tests {
             run_draw(&mut cache, &mut factory, &mut surface, &img, true);
             tok.store(true, AtomicOrdering::Release);
             assert!(
-                surface.cached_bg1[0].len() <= MAX_CACHED_BG_PER_SLOT,
+                surface.cached_bg1.len() <= MAX_CACHED_BG_PER_SLOT,
                 "cached_bg1 must remain bounded by MAX_CACHED_BG_PER_SLOT"
             );
         }
-        assert_eq!(surface.cached_bg1[0].len(), MAX_CACHED_BG_PER_SLOT);
+        assert_eq!(surface.cached_bg1.len(), MAX_CACHED_BG_PER_SLOT);
 
         // New ORE context (session switch) clears `cached_bg1` completely.
         let new_ore: OreContextHandle = Rc::new(RefCell::new(RecordingOreWithPass {
@@ -8447,9 +8996,1423 @@ mod tests {
         run_draw(&mut cache, &mut factory, &mut surface, &img_a, true);
         tok_new.store(true, AtomicOrdering::Release);
         assert_eq!(
-            surface.cached_bg1[0].len(),
+            surface.cached_bg1.len(),
             1,
             "new deferred ORE session must clear prior session cached_bg1 entries"
         );
+    }
+
+    #[test]
+    fn dynamic_ubo_slab_ring_handles_250_draws_zero_warm_allocs_no_aliasing_and_no_clobber() {
+        use crate::{
+            ColorInt, FillRule, ImageDecodeError, NullFactory, RawPath, RenderBuffer,
+            RenderBufferFlags, RenderBufferType, RenderCanvas, RenderCanvasError,
+            RenderCanvasFrame, RenderCanvasFrameMode, RenderImage, RenderImageSizeState,
+            RenderPaint, RenderPath, RenderShader,
+        };
+        use nux_ore_metal::bind_group::validateSetBindGroup;
+        use nux_ore_metal::bind_group_layout::validateBindGroupDesc;
+        use nux_ore_metal::buffer::{Buffer, BufferApi, BufferUpdateError};
+        use nux_ore_metal::context::{ActiveRenderPass, Context, ContextApi, FrameDescriptor, ShaderTarget};
+        use nux_ore_metal::gpu_resource::{GPUResource, GpuResourcePayload, ResourceHandle};
+        use nux_ore_metal::ore_cmd::ore_deferred_resource::{
+            DeferredBindGroup, DeferredBindGroupLayout, DeferredSampler, DeferredTexture,
+            DeferredTextureView,
+        };
+        use nux_ore_metal::render_pass::RenderPassApi;
+        use nux_ore_metal::types::{
+            BindGroupDesc, BindGroupLayoutDesc, BindGroupLayoutEntry, BufferDesc, Features,
+            PipelineDesc, RenderPassDesc, SamplerDesc, ShaderModuleDesc, StageVisibility,
+            TextureDesc, TextureViewDesc,
+        };
+        use std::any::Any;
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::ffi::c_void;
+
+        #[repr(C)]
+        struct BackingBuffer {
+            base: Buffer,
+            id: u32,
+            bytes: Rc<RefCell<Vec<u8>>>,
+        }
+        unsafe impl GpuResourcePayload for BackingBuffer {
+            fn gpu_resource(&self) -> &GPUResource {
+                self.base.gpu_resource()
+            }
+            fn gpu_resource_mut(&mut self) -> &mut GPUResource {
+                self.base.gpu_resource_mut()
+            }
+        }
+        impl BufferApi for BackingBuffer {
+            fn size(&self) -> u32 {
+                self.base.size()
+            }
+            fn usage(&self) -> BufferUsage {
+                self.base.usage()
+            }
+            fn update(
+                &self,
+                data: &[u8],
+                size: u32,
+                offset: u32,
+            ) -> Result<(), BufferUpdateError> {
+                let end = offset
+                    .checked_add(size)
+                    .ok_or(BufferUpdateError::RangeOverflow)?;
+                if end > self.base.size() {
+                    return Err(BufferUpdateError::RangeOutOfBounds);
+                }
+                let src = data
+                    .get(..size as usize)
+                    .ok_or(BufferUpdateError::SourceTooShort)?;
+                let mut dst = self.bytes.borrow_mut();
+                dst[offset as usize..end as usize].copy_from_slice(src);
+                Ok(())
+            }
+        }
+
+        #[derive(Clone)]
+        struct RecordedGroupUbo {
+            buf_id: u32,
+            bytes: Rc<RefCell<Vec<u8>>>,
+            base_offset: u32,
+            bound_size: u32,
+        }
+
+        #[derive(Clone)]
+        struct RecordedDrawUniform {
+            pass_label: String,
+            bg0_buf_id: u32,
+            bg0_dyn_offset: u32,
+            bg0_bytes: Vec<u8>,
+            bg1_buf_id: Option<u32>,
+            bg1_dyn_offset: Option<u32>,
+            bg1_bytes: Option<Vec<u8>>,
+        }
+
+        struct StubImg(RenderImageSizeState, Rc<()>, u32, u32);
+        impl RenderImage for StubImg {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.0
+            }
+            fn image_identity(&self) -> usize {
+                Rc::as_ptr(&self.1) as usize
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(Self(
+                    RenderImageSizeState::default(),
+                    Rc::clone(&self.1),
+                    self.2,
+                    self.3,
+                ))
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn width(&self) -> u32 {
+                self.2
+            }
+            fn height(&self) -> u32 {
+                self.3
+            }
+        }
+        struct StubCanvas(u32, u32, Rc<dyn RenderImage>);
+        impl RenderCanvas for StubCanvas {
+            fn width(&self) -> u32 {
+                self.0
+            }
+            fn height(&self) -> u32 {
+                self.1
+            }
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn render_image(&self) -> Rc<dyn RenderImage> {
+                Rc::clone(&self.2)
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _: ColorInt,
+                _: RenderCanvasFrameMode,
+            ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                Err(RenderCanvasError::unsupported())
+            }
+        }
+
+        struct DummyToken;
+        impl ActiveRenderPass for DummyToken {
+            fn isFinished(&self) -> bool {
+                false
+            }
+            fn finish(&self) {}
+        }
+
+        struct ValidatingPass {
+            pass_label: String,
+            alignment: u32,
+            bg_ubos: Rc<RefCell<HashMap<usize, RecordedGroupUbo>>>,
+            draws: Rc<RefCell<Vec<RecordedDrawUniform>>>,
+            cur_bg0: Option<(RecordedGroupUbo, u32)>,
+            cur_bg1: Option<(RecordedGroupUbo, u32)>,
+        }
+        impl RenderPassApi for ValidatingPass {
+            fn asAny(&self) -> &dyn Any {
+                self
+            }
+            fn asAnyMut(&mut self) -> &mut dyn Any {
+                self
+            }
+            fn intoAny(self: Box<Self>) -> Box<dyn Any> {
+                self
+            }
+            fn activeToken(&self) -> std::rc::Weak<dyn ActiveRenderPass> {
+                std::rc::Weak::<DummyToken>::new()
+            }
+            fn setPipeline(&mut self, _: Option<&AnyResourceHandle>) {}
+            fn setVertexBuffer(&mut self, _: u32, _: Option<&AnyResourceHandle>, _: u32) {}
+            fn setIndexBuffer(&mut self, _: Option<&AnyResourceHandle>, _: IndexFormat, _: u32) {}
+            fn setBindGroup(
+                &mut self,
+                group_index: u32,
+                bind_group: Option<&AnyResourceHandle>,
+                dynamic_offsets: Option<&[u32]>,
+                dynamic_offset_count: u32,
+            ) {
+                let bg = bind_group.expect("non-null bind group");
+                let mut err = String::new();
+                assert!(
+                    validateSetBindGroup(
+                        group_index,
+                        bg.bindGroupBase(),
+                        dynamic_offsets,
+                        dynamic_offset_count,
+                        self.alignment,
+                        Some(&mut err),
+                    ),
+                    "validateSetBindGroup failed for group {group_index}: {err}"
+                );
+                let dyn_off = if dynamic_offset_count > 0 {
+                    dynamic_offsets.expect("dynamic offsets")[0]
+                } else {
+                    0
+                };
+                if let Some(ubo) = self
+                    .bg_ubos
+                    .borrow()
+                    .get(&bg.allocation_identity())
+                    .cloned()
+                {
+                    if group_index == 0 {
+                        self.cur_bg0 = Some((ubo, dyn_off));
+                    } else if group_index == 1 {
+                        self.cur_bg1 = Some((ubo, dyn_off));
+                    }
+                }
+            }
+            fn setViewport(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+            fn setScissorRect(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+            fn setStencilReference(&mut self, _: u32) {}
+            fn setBlendColor(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+            fn draw(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+            fn drawIndexed(&mut self, _: u32, _: u32, _: u32, _: i32, _: u32) {
+                let (bg0, off0) = self.cur_bg0.as_ref().expect("group 0 must be bound");
+                let start0 = (bg0.base_offset + *off0) as usize;
+                let end0 = start0 + bg0.bound_size as usize;
+                let bg0_bytes = bg0.bytes.borrow()[start0..end0].to_vec();
+                let (bg1_buf_id, bg1_dyn_offset, bg1_bytes) =
+                    if let Some((bg1, off1)) = self.cur_bg1.as_ref() {
+                        let start1 = (bg1.base_offset + *off1) as usize;
+                        let end1 = start1 + bg1.bound_size as usize;
+                        (
+                            Some(bg1.buf_id),
+                            Some(*off1),
+                            Some(bg1.bytes.borrow()[start1..end1].to_vec()),
+                        )
+                    } else {
+                        (None, None, None)
+                    };
+                self.draws.borrow_mut().push(RecordedDrawUniform {
+                    pass_label: self.pass_label.clone(),
+                    bg0_buf_id: bg0.buf_id,
+                    bg0_dyn_offset: *off0,
+                    bg0_bytes,
+                    bg1_buf_id,
+                    bg1_dyn_offset,
+                    bg1_bytes,
+                });
+            }
+            fn finish(&mut self) {}
+            fn validate(&self) {}
+        }
+
+        struct ValidatingOre {
+            base: Context,
+            alignment: u32,
+            next_id: u32,
+            ubo_slab_allocs: Vec<(u32, u32)>,
+            bg_allocs: Vec<String>,
+            buffers_by_id: HashMap<u32, Rc<RefCell<Vec<u8>>>>,
+            bg_ubos: Rc<RefCell<HashMap<usize, RecordedGroupUbo>>>,
+            draws: Rc<RefCell<Vec<RecordedDrawUniform>>>,
+        }
+        impl ValidatingOre {
+            fn new(min_ubo_align: u32) -> Self {
+                let mut features = Features::default();
+                features.minUniformBufferOffsetAlignment = min_ubo_align;
+                Self {
+                    base: nux_ore_metal::new_context_backend_base(features, None),
+                    alignment: min_ubo_align,
+                    next_id: 1,
+                    ubo_slab_allocs: Vec::new(),
+                    bg_allocs: Vec::new(),
+                    buffers_by_id: HashMap::new(),
+                    bg_ubos: Rc::new(RefCell::new(HashMap::new())),
+                    draws: Rc::new(RefCell::new(Vec::new())),
+                }
+            }
+            fn alloc(&mut self) -> (u32, u32) {
+                let id = self.next_id;
+                self.next_id += 1;
+                (id, id)
+            }
+            fn reset_frame_counters(&mut self) {
+                self.ubo_slab_allocs.clear();
+                self.bg_allocs.clear();
+                self.draws.borrow_mut().clear();
+            }
+        }
+        impl ContextApi for ValidatingOre {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn isRecording(&self) -> bool {
+                true
+            }
+            fn featuresKnown(&self) -> bool {
+                true
+            }
+            fn features(&self) -> Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, m: &str) {
+                self.base.setLastError(m);
+            }
+            fn makeBuffer(&mut self, desc: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                let (id, _) = self.alloc();
+                if desc.label == Some("nux.scene3d.ubo_slab") {
+                    self.ubo_slab_allocs.push((id, desc.size));
+                }
+                let mut data = vec![0u8; desc.size as usize];
+                if let Some(src) = desc.data {
+                    let n = src.len().min(data.len());
+                    data[..n].copy_from_slice(&src[..n]);
+                }
+                let bytes = Rc::new(RefCell::new(data));
+                self.buffers_by_id.insert(id, Rc::clone(&bytes));
+                Some(
+                    ResourceHandle::new_buffer(
+                        None,
+                        BackingBuffer {
+                            base: nux_ore_metal::new_buffer_backend_base_without_manager(desc.size, desc.usage),
+                            id,
+                            bytes,
+                        },
+                    )
+                    .erase(),
+                )
+            }
+            fn makeTexture(&mut self, desc: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new_texture(None, DeferredTexture::new(h, g, None, None, desc))
+                        .erase(),
+                )
+            }
+            fn makeTextureViewImpl(
+                &mut self,
+                desc: &TextureViewDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(h, g, None, None, desc.texture.cloned(), desc),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(ResourceHandle::new(None, DeferredSampler::new(h, g, None, None)).erase())
+            }
+            fn makeShaderModule(
+                &mut self,
+                desc: &ShaderModuleDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let mut m = nux_ore_metal::new_shader_module_backend_base();
+                m.applyBindingMapFromDesc(desc);
+                Some(ResourceHandle::new(None, m).erase())
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                desc: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new(None, DeferredBindGroupLayout::new(h, g, None, None, desc))
+                        .erase(),
+                )
+            }
+            fn makePipeline(
+                &mut self,
+                desc: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                let base = nux_ore_metal::new_pipeline_backend_base_without_manager(desc)?;
+                Some(ResourceHandle::new(None, base).erase())
+            }
+            fn makeBindGroup(&mut self, desc: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                let mut err = String::new();
+                assert!(
+                    validateBindGroupDesc(desc, Some(&mut err)),
+                    "validateBindGroupDesc failed for {:?}: {err}",
+                    desc.label
+                );
+                let (h, g) = self.alloc();
+                self.bg_allocs
+                    .push(desc.label.unwrap_or("<unnamed>").to_owned());
+                let bg =
+                    ResourceHandle::new(None, DeferredBindGroup::new(h, g, None, None, desc))
+                        .erase();
+                if let Some(ubo) = desc.ubos.first().filter(|_| desc.uboCount > 0)
+                    && let Some(buf_handle) = ubo.buffer
+                    && let Some(backing) = buf_handle.downcast_ref::<BackingBuffer>()
+                {
+                    let bound_size = if ubo.size > 0 {
+                        ubo.size
+                    } else {
+                        backing.size() - ubo.offset
+                    };
+                    self.bg_ubos.borrow_mut().insert(
+                        bg.allocation_identity(),
+                        RecordedGroupUbo {
+                            buf_id: backing.id,
+                            bytes: Rc::clone(&backing.bytes),
+                            base_offset: ubo.offset,
+                            bound_size,
+                        },
+                    );
+                }
+                Some(bg)
+            }
+            fn beginRenderPass(
+                &mut self,
+                desc: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                Some(Box::new(ValidatingPass {
+                    pass_label: desc.label.unwrap_or("").to_owned(),
+                    alignment: self.alignment,
+                    bg_ubos: Rc::clone(&self.bg_ubos),
+                    draws: Rc::clone(&self.draws),
+                    cur_bg0: None,
+                    cur_bg1: None,
+                }))
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(
+                            h,
+                            g,
+                            None,
+                            None,
+                            None,
+                            &TextureViewDesc::default(),
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                ShaderTarget::wgsl
+            }
+        }
+
+        struct ValidatingFactory {
+            inner: NullFactory,
+            ore: OreContextHandle,
+        }
+        impl Factory for ValidatingFactory {
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                Some(Rc::clone(&self.ore))
+            }
+            fn make_render_canvas(
+                &mut self,
+                width: u32,
+                height: u32,
+            ) -> Result<Box<dyn RenderCanvas>, RenderCanvasError> {
+                let img: Rc<dyn RenderImage> = Rc::new(StubImg(
+                    RenderImageSizeState::default(),
+                    Rc::new(()),
+                    width,
+                    height,
+                ));
+                Ok(Box::new(StubCanvas(width, height, img)))
+            }
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[ColorInt],
+                s: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, c, s)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[ColorInt],
+                s: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, c, s)
+            }
+            fn make_render_path(&mut self, p: RawPath, f: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(p, f)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                bytes: &[u8],
+            ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(bytes)
+            }
+        }
+
+        // Test BOTH standard 256B alignment and stricter 512B hardware alignment!
+        for align in [256u32, 512u32] {
+            let spy = Rc::new(RefCell::new(ValidatingOre::new(align)));
+            let ore: OreContextHandle = spy.clone();
+            let mut factory = ValidatingFactory {
+                inner: NullFactory::new(),
+                ore: Rc::clone(&ore),
+            };
+            let mut cache = Scene3dGpuCache::new();
+            let mut state = Scene3dSurfaceState::default();
+
+            // Install custom material 77 with dynamic Group 1 binding 0 UBO (minBindingSize = 48).
+            let mut custom = compile_scene3d_pbr_pipelines(
+                &ore,
+                nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                GpuCanvasShaderProfile::WebGpu,
+                TextureFormat::rgba8unorm,
+                1,
+            )
+            .expect("compile custom material");
+            let g1_entries = [BindGroupLayoutEntry {
+                binding: 0,
+                kind: BindingKind::uniformBuffer,
+                visibility: StageVisibility {
+                    mask: StageVisibility::kFragment,
+                },
+                hasDynamicOffset: true,
+                minBindingSize: 48,
+                ..BindGroupLayoutEntry::default()
+            }];
+            custom.non_instanced.group1_layout = spy.borrow_mut().makeBindGroupLayout(
+                &BindGroupLayoutDesc {
+                    groupIndex: 1,
+                    entries: Some(&g1_entries),
+                    entryCount: 1,
+                    label: Some("test.dyn.group1"),
+                },
+            );
+            cache.custom_materials.insert((77, 1), custom);
+
+            let verts = [0u8; 3 * SCENE3D_VERTEX_STRIDE as usize];
+            let indices = [0u8; 12];
+            let iface = ShaderInterface {
+                hook_kind: crate::nxif::ShaderHookKind::Material3d,
+                geometry: crate::nxif::ShaderGeometryKind::Quad,
+                reads: crate::nxif::ShaderReadFlags::default(),
+                material_flags: crate::nxif::Material3dFlags::default(),
+                ubo_size: 48,
+                fields: Vec::new(),
+                textures: Vec::new(),
+                passes: Vec::new(),
+            };
+
+            const DRAW_COUNT: usize = 250;
+            let mut prev_frame_snapshots: Vec<(u32, Vec<u8>)> = Vec::new();
+            let mut total_slab_allocs = 0usize;
+
+            for frame in 0..12u32 {
+                let mut main_ubos = Vec::with_capacity(DRAW_COUNT);
+                let mut shadow_ubos = Vec::with_capacity(DRAW_COUNT);
+                let mut mat_ubos = Vec::with_capacity(DRAW_COUNT);
+                for i in 0..DRAW_COUNT {
+                    let mut u = [0u8; SCENE3D_UBO_BYTE_SIZE];
+                    u[0..4].copy_from_slice(&frame.to_le_bytes());
+                    u[4..8].copy_from_slice(&(i as u32).to_le_bytes());
+                    u[SCENE3D_UBO_BYTE_SIZE - 4..].copy_from_slice(&(0xA500_0000u32 | i as u32).to_le_bytes());
+                    main_ubos.push(u);
+
+                    let mut su = [0u8; SCENE3D_SHADOW_UBO_BYTE_SIZE];
+                    su[0..4].copy_from_slice(&frame.to_le_bytes());
+                    su[4..8].copy_from_slice(&(i as u32).to_le_bytes());
+                    su[SCENE3D_SHADOW_UBO_BYTE_SIZE - 4..]
+                        .copy_from_slice(&(0x5A00_0000u32 | i as u32).to_le_bytes());
+                    shadow_ubos.push(su);
+
+                    let mut mu = [0u8; 48];
+                    mu[0..4].copy_from_slice(&frame.to_le_bytes());
+                    mu[4..8].copy_from_slice(&(i as u32).to_le_bytes());
+                    mu[44..48].copy_from_slice(&(0xC300_0000u32 | i as u32).to_le_bytes());
+                    mat_ubos.push(mu);
+                }
+                let draws: Vec<Scene3dPassDraw<'_>> = (0..DRAW_COUNT)
+                    .map(|i| Scene3dPassDraw {
+                        geometry: Scene3dGeometryRef::ProceduralMesh {
+                            mesh_id: 1,
+                            revision: 1,
+                            vertex_bytes: &verts,
+                            index_bytes: &indices,
+                            index_count: 3,
+                        },
+                        ubo_bytes: &main_ubos[i],
+                        shadow_ubo_bytes: &shadow_ubos[i],
+                        blend_mode: Scene3dBlendMode::Opaque,
+                        double_sided: false,
+                        mirrored: false,
+                        cast_shadow: true,
+                        sort_depth: i as f32,
+                        instance_bytes: None,
+                        instance_cache_key: None,
+                        instance_count: 1,
+                        custom_material: (i % 2 == 0).then(|| Scene3dMaterialShader {
+                            asset_id: 77,
+                            artifact_bytes: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                            provenance: None,
+                            interface: &iface,
+                            inputs_ubo: &mat_ubos[i],
+                            user_textures: &[],
+                            allow_user_texture_cache: true,
+                        }),
+                        texture_asset_id: None,
+                        base_color_texture: None,
+                        metallic_roughness_texture: None,
+                        emissive_texture: None,
+                        normal_texture: None,
+                        occlusion_texture: None,
+                        use_contact_shadow_texture: false,
+                    })
+                    .collect();
+                let params = Scene3dPassParams {
+                    pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                    shadow_shader_rstb: nux_model3d::RAW_SCENE3D_SHADOW_RSTB,
+                    assets: &[],
+                    draws: &draws,
+                    width: 64,
+                    height: 64,
+                    clear_color: [0.0, 0.0, 0.0, 1.0],
+                    directional_shadow: true,
+                    contact_shadow_image: None,
+                    sample_count: 1,
+                };
+
+                spy.borrow_mut().reset_frame_counters();
+                cache
+                    .execute_pass(&mut factory, &mut state, &params)
+                    .expect("multi-draw execute_pass must succeed");
+
+                let s = spy.borrow();
+                total_slab_allocs += s.ubo_slab_allocs.len();
+                if (frame as usize) >= SCENE3D_UBO_RING_SLOTS {
+                    assert!(
+                        s.ubo_slab_allocs.is_empty(),
+                        "align={align} frame={frame}: warm frames after ring warmup must allocate 0 UBO slabs: {:?}",
+                        s.ubo_slab_allocs
+                    );
+                    assert!(
+                        s.bg_allocs.is_empty(),
+                        "align={align} frame={frame}: warm frames after ring warmup must allocate 0 BindGroups: {:?}",
+                        s.bg_allocs
+                    );
+                }
+
+                // Verify every single shadow draw and main draw read its exact own uniform bytes
+                // at distinct aligned dynamic offsets (zero cross-draw aliasing!).
+                let recorded = s.draws.borrow();
+                let shadow_draws: Vec<&RecordedDrawUniform> = recorded
+                    .iter()
+                    .filter(|d| d.pass_label == SCENE3D_SHADOW_LABEL)
+                    .collect();
+                let main_draws: Vec<&RecordedDrawUniform> = recorded
+                    .iter()
+                    .filter(|d| d.pass_label == SCENE3D_LABEL)
+                    .collect();
+                assert_eq!(shadow_draws.len(), DRAW_COUNT);
+                assert_eq!(main_draws.len(), DRAW_COUNT);
+
+                let mut seen_offsets = std::collections::HashSet::new();
+                for (i, d) in shadow_draws.iter().enumerate() {
+                    assert_eq!(d.bg0_dyn_offset % align, 0);
+                    assert!(seen_offsets.insert((d.bg0_buf_id, d.bg0_dyn_offset)));
+                    assert_eq!(d.bg0_bytes.as_slice(), &shadow_ubos[i]);
+                }
+                for (i, d) in main_draws.iter().enumerate() {
+                    assert_eq!(d.bg0_dyn_offset % align, 0);
+                    assert!(seen_offsets.insert((d.bg0_buf_id, d.bg0_dyn_offset)));
+                    assert_eq!(d.bg0_bytes.as_slice(), &main_ubos[i]);
+                    if i % 2 == 0 {
+                        let off1 = d.bg1_dyn_offset.expect("custom material dynamic offset");
+                        let buf1 = d.bg1_buf_id.expect("custom material slab buffer");
+                        assert_eq!(off1 % align, 0);
+                        assert!(seen_offsets.insert((buf1, off1)));
+                        assert_eq!(
+                            d.bg1_bytes.as_deref(),
+                            Some(mat_ubos[i].as_slice()),
+                            "draw {i} custom material UBO must match exact draw bytes"
+                        );
+                    }
+                }
+
+                // Verify frames `N-1` and `N-2` still in flight were NOT clobbered by frame `N`!
+                let cur_buf_id = main_draws[0].bg0_buf_id;
+                for &(prev_buf_id, ref prev_bytes) in
+                    prev_frame_snapshots.iter().rev().take(SCENE3D_UBO_RING_SLOTS - 1)
+                {
+                    assert_ne!(
+                        cur_buf_id, prev_buf_id,
+                        "frame {frame} must write to a different ring buffer than the prior {} frames",
+                        SCENE3D_UBO_RING_SLOTS - 1
+                    );
+                    let live = s
+                        .buffers_by_id
+                        .get(&prev_buf_id)
+                        .expect("prior ring buffer must still exist");
+                    assert_eq!(
+                        live.borrow().as_slice(),
+                        prev_bytes.as_slice(),
+                        "frame {frame} clobbered an in-flight prior frame's UBO slab buffer!"
+                    );
+                }
+                let snap = s
+                    .buffers_by_id
+                    .get(&cur_buf_id)
+                    .expect("current ring buffer")
+                    .borrow()
+                    .clone();
+                prev_frame_snapshots.push((cur_buf_id, snap));
+            }
+
+            // O(1) steady-state UBO slab allocation: exactly 1 chunk per ring slot = 3 total!
+            assert_eq!(
+                total_slab_allocs, SCENE3D_UBO_RING_SLOTS,
+                "align={align}: 250 draws x 12 frames must allocate only {SCENE3D_UBO_RING_SLOTS} UBO slab buffers total"
+            );
+
+            // Teardown releases every UBO slab buffer and cached bind group cleanly!
+            state.release_targets();
+            assert_eq!(state.ubo_slab_ring.total_chunk_count(), 0);
+            assert_eq!(state.ubo_slab_ring.retained_bytes(), 0);
+            assert!(state.ubo_slab_ring.staging.is_empty());
+            assert!(state.model_bg_cache.0.borrow().cached_bg0.is_empty());
+            assert!(state.model_bg_cache.0.borrow().cached_shadow_bgs.is_empty());
+            assert!(state.cached_bg1.is_empty());
+        }
+    }
+
+    #[test]
+    fn dynamic_ubo_slab_grows_across_chunk_boundary_reclaims_under_64mib_and_releases_cleanly() {
+        use crate::{
+            ColorInt, FillRule, ImageDecodeError, NullFactory, RawPath, RenderBuffer,
+            RenderBufferFlags, RenderBufferType, RenderCanvas, RenderCanvasError,
+            RenderCanvasFrame, RenderCanvasFrameMode, RenderImage, RenderImageSizeState,
+            RenderPaint, RenderPath, RenderShader,
+        };
+        use nux_ore_metal::bind_group::validateSetBindGroup;
+        use nux_ore_metal::bind_group_layout::validateBindGroupDesc;
+        use nux_ore_metal::buffer::{Buffer, BufferApi, BufferUpdateError};
+        use nux_ore_metal::context::{ActiveRenderPass, Context, ContextApi, FrameDescriptor, ShaderTarget};
+        use nux_ore_metal::gpu_resource::{GPUResource, GpuResourcePayload, ResourceHandle};
+        use nux_ore_metal::ore_cmd::ore_deferred_resource::{
+            DeferredBindGroup, DeferredBindGroupLayout, DeferredSampler, DeferredTexture,
+            DeferredTextureView,
+        };
+        use nux_ore_metal::render_pass::RenderPassApi;
+        use nux_ore_metal::types::{
+            BindGroupDesc, BindGroupLayoutDesc, BufferDesc, Features, PipelineDesc, RenderPassDesc,
+            SamplerDesc, ShaderModuleDesc, TextureDesc, TextureViewDesc,
+        };
+        use std::any::Any;
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::ffi::c_void;
+
+        #[repr(C)]
+        struct MemBuf {
+            base: Buffer,
+            id: u32,
+            bytes: Rc<RefCell<Vec<u8>>>,
+        }
+        unsafe impl GpuResourcePayload for MemBuf {
+            fn gpu_resource(&self) -> &GPUResource {
+                self.base.gpu_resource()
+            }
+            fn gpu_resource_mut(&mut self) -> &mut GPUResource {
+                self.base.gpu_resource_mut()
+            }
+        }
+        impl BufferApi for MemBuf {
+            fn size(&self) -> u32 {
+                self.base.size()
+            }
+            fn usage(&self) -> BufferUsage {
+                self.base.usage()
+            }
+            fn update(
+                &self,
+                data: &[u8],
+                size: u32,
+                offset: u32,
+            ) -> Result<(), BufferUpdateError> {
+                let end = offset
+                    .checked_add(size)
+                    .ok_or(BufferUpdateError::RangeOverflow)?;
+                if end > self.base.size() {
+                    return Err(BufferUpdateError::RangeOutOfBounds);
+                }
+                let src = data
+                    .get(..size as usize)
+                    .ok_or(BufferUpdateError::SourceTooShort)?;
+                self.bytes.borrow_mut()[offset as usize..end as usize].copy_from_slice(src);
+                Ok(())
+            }
+        }
+        struct StubImg(RenderImageSizeState, Rc<()>, u32, u32);
+        impl RenderImage for StubImg {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.0
+            }
+            fn image_identity(&self) -> usize {
+                Rc::as_ptr(&self.1) as usize
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(Self(
+                    RenderImageSizeState::default(),
+                    Rc::clone(&self.1),
+                    self.2,
+                    self.3,
+                ))
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn width(&self) -> u32 {
+                self.2
+            }
+            fn height(&self) -> u32 {
+                self.3
+            }
+        }
+        struct StubCvs(u32, u32, Rc<dyn RenderImage>);
+        impl RenderCanvas for StubCvs {
+            fn width(&self) -> u32 {
+                self.0
+            }
+            fn height(&self) -> u32 {
+                self.1
+            }
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn render_image(&self) -> Rc<dyn RenderImage> {
+                Rc::clone(&self.2)
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _: ColorInt,
+                _: RenderCanvasFrameMode,
+            ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                Err(RenderCanvasError::unsupported())
+            }
+        }
+        struct DummyTok;
+        impl ActiveRenderPass for DummyTok {
+            fn isFinished(&self) -> bool {
+                false
+            }
+            fn finish(&self) {}
+        }
+        type ChunkBgMap = Rc<RefCell<HashMap<usize, (u32, Rc<RefCell<Vec<u8>>>, u32)>>>;
+        struct ChunkPass {
+            bg_info: ChunkBgMap,
+            seen_chunks: Rc<RefCell<Vec<(u32, u32, u32)>>>,
+            cur: Option<(u32, Rc<RefCell<Vec<u8>>>, u32, u32)>,
+        }
+        impl RenderPassApi for ChunkPass {
+            fn asAny(&self) -> &dyn Any {
+                self
+            }
+            fn asAnyMut(&mut self) -> &mut dyn Any {
+                self
+            }
+            fn intoAny(self: Box<Self>) -> Box<dyn Any> {
+                self
+            }
+            fn activeToken(&self) -> std::rc::Weak<dyn ActiveRenderPass> {
+                std::rc::Weak::<DummyTok>::new()
+            }
+            fn setPipeline(&mut self, _: Option<&AnyResourceHandle>) {}
+            fn setVertexBuffer(&mut self, _: u32, _: Option<&AnyResourceHandle>, _: u32) {}
+            fn setIndexBuffer(&mut self, _: Option<&AnyResourceHandle>, _: IndexFormat, _: u32) {}
+            fn setBindGroup(
+                &mut self,
+                group_index: u32,
+                bg: Option<&AnyResourceHandle>,
+                offsets: Option<&[u32]>,
+                count: u32,
+            ) {
+                let bg = bg.expect("bg");
+                let mut err = String::new();
+                assert!(
+                    validateSetBindGroup(
+                        group_index,
+                        bg.bindGroupBase(),
+                        offsets,
+                        count,
+                        256,
+                        Some(&mut err),
+                    ),
+                    "validateSetBindGroup failed: {err}"
+                );
+                if group_index == 0
+                    && let Some((buf_id, bytes, bound)) =
+                        self.bg_info.borrow().get(&bg.allocation_identity()).cloned()
+                {
+                    let off = offsets.expect("dynamic offset")[0];
+                    self.cur = Some((buf_id, bytes, bound, off));
+                }
+            }
+            fn setViewport(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+            fn setScissorRect(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+            fn setStencilReference(&mut self, _: u32) {}
+            fn setBlendColor(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+            fn draw(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+            fn drawIndexed(&mut self, _: u32, _: u32, _: u32, _: i32, _: u32) {
+                let (buf_id, bytes, _bound, off) = self.cur.as_ref().expect("bound bg0");
+                let start = *off as usize;
+                let tag = u32::from_le_bytes(bytes.borrow()[start..start + 4].try_into().unwrap());
+                self.seen_chunks.borrow_mut().push((*buf_id, *off, tag));
+            }
+            fn finish(&mut self) {}
+            fn validate(&self) {}
+        }
+        struct ChunkOre {
+            base: Context,
+            next_id: u32,
+            slab_allocs: Vec<u32>,
+            bg_info: ChunkBgMap,
+            seen_chunks: Rc<RefCell<Vec<(u32, u32, u32)>>>,
+        }
+        impl ChunkOre {
+            fn alloc(&mut self) -> (u32, u32) {
+                let id = self.next_id;
+                self.next_id += 1;
+                (id, id)
+            }
+        }
+        impl ContextApi for ChunkOre {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn isRecording(&self) -> bool {
+                true
+            }
+            fn featuresKnown(&self) -> bool {
+                true
+            }
+            fn features(&self) -> Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, m: &str) {
+                self.base.setLastError(m);
+            }
+            fn makeBuffer(&mut self, desc: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                let (id, _) = self.alloc();
+                if desc.label == Some("nux.scene3d.ubo_slab") {
+                    assert!(
+                        desc.size <= SCENE3D_UBO_SLAB_MAX_CHUNK_BYTES,
+                        "single chunk must remain bounded by MAX_CHUNK_BYTES ({} <= {})",
+                        desc.size,
+                        SCENE3D_UBO_SLAB_MAX_CHUNK_BYTES
+                    );
+                    self.slab_allocs.push(desc.size);
+                }
+                Some(
+                    ResourceHandle::new_buffer(
+                        None,
+                        MemBuf {
+                            base: nux_ore_metal::new_buffer_backend_base_without_manager(desc.size, desc.usage),
+                            id,
+                            bytes: Rc::new(RefCell::new(vec![0u8; desc.size as usize])),
+                        },
+                    )
+                    .erase(),
+                )
+            }
+            fn makeTexture(&mut self, desc: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new_texture(None, DeferredTexture::new(h, g, None, None, desc))
+                        .erase(),
+                )
+            }
+            fn makeTextureViewImpl(
+                &mut self,
+                desc: &TextureViewDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(h, g, None, None, desc.texture.cloned(), desc),
+                    )
+                    .erase(),
+                )
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(ResourceHandle::new(None, DeferredSampler::new(h, g, None, None)).erase())
+            }
+            fn makeShaderModule(
+                &mut self,
+                desc: &ShaderModuleDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let mut m = nux_ore_metal::new_shader_module_backend_base();
+                m.applyBindingMapFromDesc(desc);
+                Some(ResourceHandle::new(None, m).erase())
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                desc: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new(None, DeferredBindGroupLayout::new(h, g, None, None, desc))
+                        .erase(),
+                )
+            }
+            fn makePipeline(
+                &mut self,
+                desc: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                let base = nux_ore_metal::new_pipeline_backend_base_without_manager(desc)?;
+                Some(ResourceHandle::new(None, base).erase())
+            }
+            fn makeBindGroup(&mut self, desc: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                let mut err = String::new();
+                assert!(validateBindGroupDesc(desc, Some(&mut err)), "{err}");
+                let (h, g) = self.alloc();
+                let bg =
+                    ResourceHandle::new(None, DeferredBindGroup::new(h, g, None, None, desc))
+                        .erase();
+                if let Some(ubo) = desc.ubos.first().filter(|_| desc.uboCount > 0)
+                    && let Some(buf) = ubo.buffer.and_then(|b| b.downcast_ref::<MemBuf>())
+                {
+                    self.bg_info
+                        .borrow_mut()
+                        .insert(bg.allocation_identity(), (buf.id, Rc::clone(&buf.bytes), ubo.size));
+                }
+                Some(bg)
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                Some(Box::new(ChunkPass {
+                    bg_info: Rc::clone(&self.bg_info),
+                    seen_chunks: Rc::clone(&self.seen_chunks),
+                    cur: None,
+                }))
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                let (h, g) = self.alloc();
+                Some(
+                    ResourceHandle::new(
+                        None,
+                        DeferredTextureView::new(
+                            h,
+                            g,
+                            None,
+                            None,
+                            None,
+                            &TextureViewDesc::default(),
+                        ),
+                    )
+                    .erase(),
+                )
+            }
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                ShaderTarget::wgsl
+            }
+        }
+        struct ChunkFactory {
+            inner: NullFactory,
+            ore: OreContextHandle,
+        }
+        impl Factory for ChunkFactory {
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                Some(Rc::clone(&self.ore))
+            }
+            fn make_render_canvas(
+                &mut self,
+                width: u32,
+                height: u32,
+            ) -> Result<Box<dyn RenderCanvas>, RenderCanvasError> {
+                let img: Rc<dyn RenderImage> = Rc::new(StubImg(
+                    RenderImageSizeState::default(),
+                    Rc::new(()),
+                    width,
+                    height,
+                ));
+                Ok(Box::new(StubCvs(width, height, img)))
+            }
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[ColorInt],
+                s: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, c, s)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[ColorInt],
+                s: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, c, s)
+            }
+            fn make_render_path(&mut self, p: RawPath, f: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(p, f)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                bytes: &[u8],
+            ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(bytes)
+            }
+        }
+
+        let spy = Rc::new(RefCell::new(ChunkOre {
+            base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+            next_id: 1,
+            slab_allocs: Vec::new(),
+            bg_info: Rc::new(RefCell::new(HashMap::new())),
+            seen_chunks: Rc::new(RefCell::new(Vec::new())),
+        }));
+        let ore: OreContextHandle = spy.clone();
+        let mut factory = ChunkFactory {
+            inner: NullFactory::new(),
+            ore: Rc::clone(&ore),
+        };
+        let mut cache = Scene3dGpuCache::new();
+        let mut state = Scene3dSurfaceState::default();
+
+        let verts = [0u8; 3 * SCENE3D_VERTEX_STRIDE as usize];
+        let indices = [0u8; 12];
+        let shadow_ubo = [0u8; SCENE3D_SHADOW_UBO_BYTE_SIZE];
+
+        // 1. Start small (8 draws -> 1 chunk of 8 KiB on ring 0).
+        let small_ubos: Vec<[u8; SCENE3D_UBO_BYTE_SIZE]> = (0..8u32)
+            .map(|i| {
+                let mut u = [0u8; SCENE3D_UBO_BYTE_SIZE];
+                u[0..4].copy_from_slice(&i.to_le_bytes());
+                u
+            })
+            .collect();
+        let small_draws: Vec<Scene3dPassDraw<'_>> = small_ubos
+            .iter()
+            .enumerate()
+            .map(|(i, u)| Scene3dPassDraw {
+                geometry: Scene3dGeometryRef::ProceduralMesh {
+                    mesh_id: 1,
+                    revision: 1,
+                    vertex_bytes: &verts,
+                    index_bytes: &indices,
+                    index_count: 3,
+                },
+                ubo_bytes: u,
+                shadow_ubo_bytes: &shadow_ubo,
+                blend_mode: Scene3dBlendMode::Opaque,
+                double_sided: false,
+                mirrored: false,
+                cast_shadow: false,
+                sort_depth: i as f32,
+                instance_bytes: None,
+                instance_cache_key: None,
+                instance_count: 1,
+                custom_material: None,
+                texture_asset_id: None,
+                base_color_texture: None,
+                metallic_roughness_texture: None,
+                emissive_texture: None,
+                normal_texture: None,
+                occlusion_texture: None,
+                use_contact_shadow_texture: false,
+            })
+            .collect();
+        cache
+            .execute_pass(
+                &mut factory,
+                &mut state,
+                &Scene3dPassParams {
+                    pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                    shadow_shader_rstb: &[],
+                    assets: &[],
+                    draws: &small_draws,
+                    width: 64,
+                    height: 64,
+                    clear_color: [0.0, 0.0, 0.0, 1.0],
+                    directional_shadow: false,
+                    contact_shadow_image: None,
+                    sample_count: 1,
+                },
+            )
+            .expect("small frame");
+        assert_eq!(state.ubo_slab_ring.total_chunk_count(), 1);
+
+        // 2. Grow past 1 MiB chunk boundary: 1500 draws x 768 B = 1,152,000 B -> 2 chunks per ring slot!
+        const LARGE_DRAWS: usize = 1500;
+        let large_ubos: Vec<[u8; SCENE3D_UBO_BYTE_SIZE]> = (0..LARGE_DRAWS as u32)
+            .map(|i| {
+                let mut u = [0u8; SCENE3D_UBO_BYTE_SIZE];
+                u[0..4].copy_from_slice(&(10_000 + i).to_le_bytes());
+                u
+            })
+            .collect();
+        let large_draws: Vec<Scene3dPassDraw<'_>> = large_ubos
+            .iter()
+            .enumerate()
+            .map(|(i, u)| Scene3dPassDraw {
+                geometry: Scene3dGeometryRef::ProceduralMesh {
+                    mesh_id: 1,
+                    revision: 1,
+                    vertex_bytes: &verts,
+                    index_bytes: &indices,
+                    index_count: 3,
+                },
+                ubo_bytes: u,
+                shadow_ubo_bytes: &shadow_ubo,
+                blend_mode: Scene3dBlendMode::Opaque,
+                double_sided: false,
+                mirrored: false,
+                cast_shadow: false,
+                sort_depth: i as f32,
+                instance_bytes: None,
+                instance_cache_key: None,
+                instance_count: 1,
+                custom_material: None,
+                texture_asset_id: None,
+                base_color_texture: None,
+                metallic_roughness_texture: None,
+                emissive_texture: None,
+                normal_texture: None,
+                occlusion_texture: None,
+                use_contact_shadow_texture: false,
+            })
+            .collect();
+        for f in 0..(SCENE3D_UBO_RING_SLOTS + 2) {
+            spy.borrow_mut().slab_allocs.clear();
+            spy.borrow_mut().seen_chunks.borrow_mut().clear();
+            cache
+                .execute_pass(
+                    &mut factory,
+                    &mut state,
+                    &Scene3dPassParams {
+                        pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                        shadow_shader_rstb: &[],
+                        assets: &[],
+                        draws: &large_draws,
+                        width: 64,
+                        height: 64,
+                        clear_color: [0.0, 0.0, 0.0, 1.0],
+                        directional_shadow: false,
+                        contact_shadow_image: None,
+                        sample_count: 1,
+                    },
+                )
+                .expect("large multi-chunk frame");
+            if f >= SCENE3D_UBO_RING_SLOTS {
+                assert!(
+                    spy.borrow().slab_allocs.is_empty(),
+                    "steady 1500-draw frame {f} must perform 0 slab allocations"
+                );
+            }
+            let seen = spy.borrow().seen_chunks.borrow().clone();
+            assert_eq!(seen.len(), LARGE_DRAWS);
+            let distinct_bufs: std::collections::HashSet<u32> =
+                seen.iter().map(|&(b, _, _)| b).collect();
+            assert_eq!(
+                distinct_bufs.len(),
+                2,
+                "1500 draws (1.15 MiB) must spill cleanly across exactly 2 bounded <=1 MiB chunks"
+            );
+            for (i, &(_, off, tag)) in seen.iter().enumerate() {
+                assert_eq!(off % 256, 0);
+                assert_eq!(tag, 10_000 + i as u32);
+            }
+        }
+        assert_eq!(state.ubo_slab_ring.total_chunk_count(), SCENE3D_UBO_RING_SLOTS * 2);
+        let peak_slab_bytes = state.ubo_slab_ring.retained_bytes();
+        assert!(peak_slab_bytes > 3 * 1024 * 1024);
+
+        // 3. Memory pressure: 1 draw + 63 MiB procedural mesh forces reclamation of idle
+        //    tail chunks & inactive UBO ring slots so total GPU memory stays <= 64 MiB!
+        let big_vb = vec![0u8; 63 * 1024 * 1024];
+        let pressure_draw = [Scene3dPassDraw {
+            geometry: Scene3dGeometryRef::ProceduralMesh {
+                mesh_id: 2,
+                revision: 1,
+                vertex_bytes: &big_vb,
+                index_bytes: &indices,
+                index_count: 3,
+            },
+            ubo_bytes: &small_ubos[0],
+            shadow_ubo_bytes: &shadow_ubo,
+            blend_mode: Scene3dBlendMode::Opaque,
+            double_sided: false,
+            mirrored: false,
+            cast_shadow: false,
+            sort_depth: 1.0,
+            instance_bytes: None,
+            instance_cache_key: None,
+            instance_count: 1,
+            custom_material: None,
+            texture_asset_id: None,
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            emissive_texture: None,
+            normal_texture: None,
+            occlusion_texture: None,
+            use_contact_shadow_texture: false,
+        }];
+        cache
+            .execute_pass(
+                &mut factory,
+                &mut state,
+                &Scene3dPassParams {
+                    pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                    shadow_shader_rstb: &[],
+                    assets: &[],
+                    draws: &pressure_draw,
+                    width: 64,
+                    height: 64,
+                    clear_color: [0.0, 0.0, 0.0, 1.0],
+                    directional_shadow: false,
+                    contact_shadow_image: None,
+                    sample_count: 1,
+                },
+            )
+            .expect("memory pressure frame must reclaim UBO ring slabs and stay within 64 MiB");
+        assert!(
+            state.ubo_slab_ring.retained_bytes() < peak_slab_bytes,
+            "64 MiB memory pressure must reclaim oversized/inactive UBO slab chunks"
+        );
+        let retained_total = estimate_scene3d_resident_target_bytes(64, 64, false, 1, false)
+            + state.ubo_slab_ring.retained_bytes()
+            + state
+                .procedural_meshes
+                .values()
+                .map(|m| u64::from(m.vertex_capacity) + u64::from(m.index_capacity))
+                .sum::<u64>();
+        assert!(
+            retained_total <= MAX_SCENE3D_AGGREGATE_GPU_BYTES,
+            "retained GPU bytes ({retained_total}) must stay within 64 MiB budget"
+        );
+
+        // 4. Clean teardown releases everything.
+        state.release_targets();
+        assert_eq!(state.ubo_slab_ring.total_chunk_count(), 0);
+        assert_eq!(state.ubo_slab_ring.retained_bytes(), 0);
+        assert!(state.ubo_slab_ring.staging.is_empty());
+        assert!(state.model_bg_cache.0.borrow().cached_bg0.is_empty());
     }
 }

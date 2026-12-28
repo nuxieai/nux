@@ -42,7 +42,7 @@ use nux_render_api::{
     Scene3dSurfaceState, ShaderHookKind, ShaderHookTextureBinding, ShaderUniformValue,
     SharedModel3dAssetCache, WeakOreContextHandle, estimate_scene3d_resident_target_bytes,
     material3d_artifact_supports_instancing, prewarm_builtin_scene3d_shaders_for_samples,
-    resolve_prewarm_ore,
+    resolve_prewarm_ore, scene3d_aligned_ubo_stride,
 };
 
 use crate::haptic::{ScriptHapticRequest, push_coalesced_script_haptic};
@@ -8826,20 +8826,25 @@ impl Scene3dTable {
                     }
                 }
             }
+            let ubo_alignment = self.gpu.dynamic_ubo_alignment(factory);
+            let main_ubo_stride = scene3d_aligned_ubo_stride(SCENE3D_UBO_BYTE_SIZE, ubo_alignment)
+                .unwrap_or(u64::MAX);
+            let shadow_ubo_stride =
+                scene3d_aligned_ubo_stride(SCENE3D_SHADOW_UBO_BYTE_SIZE, ubo_alignment)
+                    .unwrap_or(u64::MAX);
             let sample_count = if msaa_feasible {
                 let max_mat_ubo: u64 = w
                     .materials
                     .iter()
                     .filter(|m| m.alive)
-                    .map(|m| m.ubo_bytes.len() as u64)
+                    .map(|m| {
+                        scene3d_aligned_ubo_stride(m.ubo_bytes.len(), ubo_alignment)
+                            .unwrap_or(u64::MAX)
+                    })
                     .max()
                     .unwrap_or(0);
-                let per_draw_ubo_upper = (SCENE3D_UBO_BYTE_SIZE as u64)
-                    .saturating_add(if use_dir {
-                        SCENE3D_SHADOW_UBO_BYTE_SIZE as u64
-                    } else {
-                        0
-                    })
+                let per_draw_ubo_upper = main_ubo_stride
+                    .saturating_add(if use_dir { shadow_ubo_stride } else { 0 })
                     .saturating_add(max_mat_ubo);
                 let estimated_ubo_bytes = estimated_draws
                     .min(MAX_SCENE3D_DRAWS_PER_FRAME as u64)
@@ -9133,6 +9138,12 @@ impl Scene3dTable {
         let mut custom_instance_streams: Vec<Vec<u8>> = Vec::new();
         let mut owned_draws: Vec<OwnedDraw> = Vec::new();
 
+        let ubo_alignment = self.gpu.dynamic_ubo_alignment(factory);
+        let main_ubo_stride =
+            scene3d_aligned_ubo_stride(SCENE3D_UBO_BYTE_SIZE, ubo_alignment).unwrap_or(u64::MAX);
+        let shadow_ubo_stride =
+            scene3d_aligned_ubo_stride(SCENE3D_SHADOW_UBO_BYTE_SIZE, ubo_alignment)
+                .unwrap_or(u64::MAX);
         let reserve_draw_ubo = |mat_slot: Option<usize>,
                                 cast_shadow: bool,
                                 alpha_blend: bool,
@@ -9143,15 +9154,15 @@ impl Scene3dTable {
             if owned_len >= MAX_SCENE3D_DRAWS_PER_FRAME {
                 return false;
             }
-            let base = SCENE3D_UBO_BYTE_SIZE as u64;
+            let base = main_ubo_stride;
             let shadow = if use_directional_shadow && cast_shadow && !alpha_blend {
-                SCENE3D_SHADOW_UBO_BYTE_SIZE as u64
+                shadow_ubo_stride
             } else {
                 0
             };
-            let custom = mat_slot
-                .and_then(|ms| w.materials.get(ms))
-                .map_or(0u64, |m| m.ubo_bytes.len() as u64);
+            let custom = mat_slot.and_then(|ms| w.materials.get(ms)).map_or(0u64, |m| {
+                scene3d_aligned_ubo_stride(m.ubo_bytes.len(), ubo_alignment).unwrap_or(u64::MAX)
+            });
             let cost = base.saturating_add(shadow).saturating_add(custom);
             if cost > *remaining_extra {
                 return false;
@@ -9634,8 +9645,7 @@ impl Scene3dTable {
             if use_contact_shadow
                 && cast_shadow
                 && entity_has_live_geometry
-                && (SCENE3D_UBO_BYTE_SIZE as u64).saturating_add(contact_quad_extra)
-                    <= remaining_extra_bytes
+                && main_ubo_stride.saturating_add(contact_quad_extra) <= remaining_extra_bytes
                 && reserve_draw_ubo(
                     None,
                     false,
@@ -10535,7 +10545,7 @@ impl Scene3dTable {
             };
             let cs_needed_bytes = (b.active_count as u64)
                 .saturating_mul(u64::from(SCENE3D_INSTANCE_STRIDE))
-                .saturating_add(SCENE3D_UBO_BYTE_SIZE as u64)
+                .saturating_add(main_ubo_stride)
                 .saturating_add(batch_contact_quad_extra);
             if use_contact_shadow
                 && b.cast_shadow
@@ -10566,7 +10576,7 @@ impl Scene3dTable {
                 if count_valid > 0 {
                     remaining_extra_bytes = remaining_extra_bytes
                         .saturating_sub(cs_inst_bytes.len() as u64)
-                        .saturating_sub(SCENE3D_UBO_BYTE_SIZE as u64)
+                        .saturating_sub(main_ubo_stride)
                         .saturating_sub(batch_contact_quad_extra);
                     remaining_dynamic_vertices =
                         (remaining_extra_bytes / (PbrVertex::STRIDE_BYTES as u64)) as usize;
@@ -23794,18 +23804,34 @@ end
             );
         }
 
-        // Warm re-render after camera move: static opaque polarity cache stays valid, 0 buffer/BG allocs!
-        {
-            let mut w = tbl.entry(sid).unwrap().world.borrow_mut();
-            w.camera.position = [0.5, 0.0, 0.0];
-            w.dirty_render = true;
-        }
+        // Complete ring warmup (`SCENE3D_UBO_RING_SLOTS` frames) so all triple-buffered
+        // UBO slabs & Group 0 bind groups are warm, then verify warm camera-move frame
+        // performs 0 buffer allocs and 0 bind group allocs!
         assert!(
             tbl.entries[sid.as_usize()]
                 .batch_polarity_cache
                 .contains_key(&tbl.entry(sid).unwrap().world.borrow().batches[0].gpu_batch_id),
             "static opaque batch must populate batch_polarity_cache on frame 0"
         );
+        for step in 1..nux_render_api::SCENE3D_UBO_RING_SLOTS {
+            {
+                let mut w = tbl.entry(sid).unwrap().world.borrow_mut();
+                w.camera.position = [0.1 * step as f32, 0.0, 0.0];
+                w.dirty_render = true;
+            }
+            spy.borrow_mut().reset();
+            tbl.render_scene3d_to_canvas(sid, 64.0, 64.0, &models, &shaders, &videos, &mut factory);
+            assert_eq!(
+                spy.borrow().buffer_allocs,
+                vec!["nux.scene3d.ubo_slab".to_owned()],
+                "ring warmup frame must allocate only its 1 dynamic UBO slab"
+            );
+        }
+        {
+            let mut w = tbl.entry(sid).unwrap().world.borrow_mut();
+            w.camera.position = [0.5, 0.0, 0.0];
+            w.dirty_render = true;
+        }
         spy.borrow_mut().reset();
         tbl.render_scene3d_to_canvas(sid, 64.0, 64.0, &models, &shaders, &videos, &mut factory);
         assert!(
