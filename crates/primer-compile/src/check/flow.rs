@@ -681,7 +681,14 @@ impl<'a> Checker<'a> {
         self.meter.charge(read.arguments.len().saturating_mul(2));
         let given = |parameter: Option<usize>| {
             // unmetered: charged above, once for each look.
-            read.arguments.iter().find(|argument| matches!(argument.to, out::To::Parameter(at) if Some(at) == parameter)).map(|argument| &argument.value.kind)
+            let mut cur = read.arguments.iter().find(|argument| matches!(argument.to, out::To::Parameter(at) if Some(at) == parameter)).map(|argument| &argument.value)?;
+            while let out::ExprKind::As(inner) = &cur.kind {
+                if !self.meter.charge(1) {
+                    break;
+                }
+                cur = inner;
+            }
+            Some(&cur.kind)
         };
         let Some(out::ExprKind::Text(event)) = given(event) else { return None };
         let within = match given(within) {
@@ -703,7 +710,14 @@ impl<'a> Checker<'a> {
         self.meter.charge(arguments.len());
         // unmetered: charged above.
         let argument = arguments.iter().find(|argument| matches!(argument.to, out::To::Parameter(at) if Some(at) == parameter))?;
-        match &argument.value.kind {
+        let mut cur = &argument.value;
+        while let out::ExprKind::As(inner) = &cur.kind {
+            if !self.meter.charge(1) {
+                break;
+            }
+            cur = inner;
+        }
+        match &cur.kind {
             out::ExprKind::Text(text) => Some(text.as_str()),
             _ => None,
         }
@@ -2380,10 +2394,10 @@ impl<'a> Checker<'a> {
                     .components
                     .get(component)
                     .and_then(|info| info.prop_defaults.get(index))
-                    .and_then(|d| d.as_ref())
+                    .and_then(Option::as_ref)
                     .cloned();
                 if let Some(default_expr) = default_expr {
-                    let instantiated = self.instantiate_default_expr(&default_expr, use_span);
+                    let instantiated = self.instantiate_default_expr(file, &default_expr, use_span);
                     if let Some(slot) = fills.get_mut(index) {
                         *slot = Some(Fill::Value(instantiated));
                     }

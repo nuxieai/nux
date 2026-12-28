@@ -1387,7 +1387,14 @@ impl<'a> Checker<'a> {
                         ));
                         return;
                     };
-                    match &arg.value.kind {
+                    let mut value = &arg.value;
+                    while let ExprKind::As(inner) = &value.kind {
+                        if !self.meter.charge(1) {
+                            return;
+                        }
+                        value = inner;
+                    }
+                    match &value.kind {
                         ExprKind::Text(val) if is_valid_capability_segment(val) => {
                             resolved.push_str(val);
                         }
@@ -1471,7 +1478,17 @@ impl<'a> Checker<'a> {
                             .meter
                             .each(arguments)
                             .find(|arg| arg.to == To::Parameter(param_pos));
-                        match arg.map(|a| &a.value.kind) {
+                        let value_kind = arg.map(|a| {
+                            let mut value = &a.value;
+                            while let ExprKind::As(inner) = &value.kind {
+                                if !self.meter.charge(1) {
+                                    break;
+                                }
+                                value = inner;
+                            }
+                            &value.kind
+                        });
+                        match value_kind {
                             Some(ExprKind::Text(val)) if is_valid_capability_segment(val) => {
                                 resolved.push_str(val);
                             }
