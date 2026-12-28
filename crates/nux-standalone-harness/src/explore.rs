@@ -47,7 +47,9 @@ use primer_plan::{
 };
 
 use crate::Engine;
-use crate::runner::{StandaloneSession, StepDriver, WaitingTy, run_one, waiting_type};
+use crate::runner::{
+    ReadScreenState, StandaloneSession, StepDriver, WaitingTy, run_one, waiting_type,
+};
 
 /// Default exploration budgets matching Spec §1.4.
 pub const DEFAULT_MAX_DEPTH: usize = 2;
@@ -1901,7 +1903,7 @@ impl<'a> StoryExplorer<'a> {
             &'static str,
             String,
             ExploreCategory,
-            Option<&'static str>,
+            ReadScreenState,
         )> = Vec::new();
         let mut budget_exhausted = false;
         for (code_idx, code_name) in [(0usize, "offline"), (1usize, "timeout")] {
@@ -1937,20 +1939,21 @@ impl<'a> StoryExplorer<'a> {
                             code_name,
                             fail_step.clone(),
                             ExploreCategory::SilentMutationFailure,
-                            None,
+                            ReadScreenState::FallbackVisible,
                         ));
                     }
                 }
                 PendingTarget::Read(_) => {
-                    let blocking_reason = branch.blocking_read_reason();
-                    let is_blocking = blocking_reason.is_some() || direct_user_refresh;
+                    let screen_state = branch.read_screen_state();
+                    let is_blocking =
+                        matches!(screen_state, ReadScreenState::Blocking(_)) || direct_user_refresh;
                     if is_blocking {
                         if is_silent_transport_failure(dispatched, &branch, call.target) {
                             silent_candidates.push((
                                 code_name,
                                 fail_step.clone(),
                                 ExploreCategory::BlockingReadFailure,
-                                blocking_reason,
+                                screen_state,
                             ));
                         }
                     } else if read_advisory_eligible
@@ -1960,7 +1963,7 @@ impl<'a> StoryExplorer<'a> {
                             code_name,
                             fail_step.clone(),
                             ExploreCategory::QuietBackgroundRead,
-                            None,
+                            screen_state,
                         ));
                     }
                 }
@@ -1977,8 +1980,8 @@ impl<'a> StoryExplorer<'a> {
             }
         }
         for category in grouped_categories {
-            let mut verified: Vec<(&'static str, String, Option<&'static str>)> = Vec::new();
-            for &(code_name, ref fail_step, cat, blocking_reason) in &silent_candidates {
+            let mut verified: Vec<(&'static str, String, ReadScreenState)> = Vec::new();
+            for &(code_name, ref fail_step, cat, screen_state) in &silent_candidates {
                 if cat != category {
                     continue;
                 }
@@ -1989,10 +1992,10 @@ impl<'a> StoryExplorer<'a> {
                     &[fail_step.clone()],
                 );
                 if verify_silent_failure_repro(self.built, &repro, call.target, self.compile_repro) {
-                    verified.push((code_name, repro, blocking_reason));
+                    verified.push((code_name, repro, screen_state));
                 }
             }
-            let Some((primary_code, primary_repro, blocking_reason)) = verified.first().cloned()
+            let Some((primary_code, primary_repro, screen_state)) = verified.first().cloned()
             else {
                 continue;
             };
@@ -2016,21 +2019,25 @@ impl<'a> StoryExplorer<'a> {
                 ExploreCategory::SilentMutationFailure => format!(
                     "`{ext_name}` ({target_kind} `{target_name}`) fails {codes_str} with no `else` effect, visible UI change, or reactive failure UI"
                 ),
-                ExploreCategory::BlockingReadFailure => match (blocking_reason, direct_user_refresh)
-                {
-                    (Some(reason), true) => format!(
+                ExploreCategory::BlockingReadFailure => match (screen_state, direct_user_refresh) {
+                    (ReadScreenState::Blocking(reason), true) => format!(
                         "`{ext_name}` ({target_kind} `{target_name}`) fails {codes_str} on direct user refresh and leaves {reason}"
                     ),
-                    (Some(reason), false) => format!(
+                    (ReadScreenState::Blocking(reason), false) => format!(
                         "`{ext_name}` ({target_kind} `{target_name}`) fails {codes_str} silently and leaves {reason}"
                     ),
-                    (None, _) => format!(
+                    (_, _) => format!(
                         "`{ext_name}` ({target_kind} `{target_name}`) fails {codes_str} silently on direct user refresh"
                     ),
                 },
-                ExploreCategory::QuietBackgroundRead => format!(
-                    "`{ext_name}` ({target_kind} `{target_name}`) fails {codes_str} quietly while the active screen retains fallback content and usable controls"
-                ),
+                ExploreCategory::QuietBackgroundRead => match screen_state {
+                    ReadScreenState::TransientStartupWait => format!(
+                        "`{ext_name}` ({target_kind} `{target_name}`) fails {codes_str} quietly while startup is waiting on another pending call"
+                    ),
+                    _ => format!(
+                        "`{ext_name}` ({target_kind} `{target_name}`) fails {codes_str} quietly while the active screen retains fallback content and usable controls"
+                    ),
+                },
                 _ => format!(
                     "`{ext_name}` ({target_kind} `{target_name}`) fails {codes_str} silently"
                 ),
