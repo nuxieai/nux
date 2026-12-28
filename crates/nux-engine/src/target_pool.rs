@@ -12,10 +12,9 @@
 //! same-frame aliasing hazards.
 
 use std::rc::Rc;
-use std::sync::{Arc, Weak as SyncWeak};
 
 use nux_render_api::{
-    CanvasDomainTag, DeferredCanvasHost, DeferredFrameCommitToken, Factory, RenderCanvasHandle,
+    CanvasDomainTag, DeferredCanvasHost, DeferredFrameLeases, Factory, RenderCanvasHandle,
     RenderCanvasPool,
 };
 
@@ -79,13 +78,13 @@ struct PooledCanvas {
     /// [`OffscreenTargetPool::release_unused`] to unwind exact/slack accounting.
     last_exact_bytes: u64,
     last_used_frame: u64,
-    /// Non-owning handle to the deferred frame commit token active when this
-    /// canvas was leased or sampled. While the deferred frame is still open /
-    /// awaiting replay (`upgrade().is_some_and(|t| t.is_in_flight())`),
-    /// `begin_frame()` and `recycle_retained_for_domain()` keep this canvas
-    /// leased in `in_use` so multi-draw deferred frames, warm static cache hits,
-    /// or cached ORE color views can never alias an in-flight target.
-    commit_token: Option<SyncWeak<DeferredFrameCommitToken>>,
+    /// Non-owning handles to every open deferred frame that wrote or sampled
+    /// this canvas. While ANY recorded deferred frame is still open / awaiting
+    /// replay (`commit_leases.is_in_flight()`), `begin_frame()` and
+    /// `recycle_retained_for_domain()` keep this canvas leased in `in_use` so
+    /// multi-draw deferred frames, overlapping pipelined frames, warm static
+    /// cache hits, or cached ORE color views can never alias an in-flight target.
+    commit_leases: DeferredFrameLeases,
     /// Tracks consecutive steady frames where this larger canvas served the
     /// exact same smaller `(width, height)` so settled elements reclaim excess
     /// VRAM and return to the exact-size `draw_image` fast path.
@@ -96,10 +95,7 @@ struct PooledCanvas {
 impl PooledCanvas {
     #[inline]
     fn is_deferred_in_flight(&self) -> bool {
-        self.commit_token
-            .as_ref()
-            .and_then(SyncWeak::upgrade)
-            .is_some_and(|tok| tok.is_in_flight())
+        self.commit_leases.is_in_flight()
     }
 
     #[inline]
@@ -213,11 +209,12 @@ impl OffscreenTargetPool {
         let now = self.frame_counter;
         let mut still_in_use = Vec::new();
         for mut entry in self.in_use.drain(..) {
+            entry.commit_leases.prune_finished();
             if Rc::strong_count(&entry.canvas) > 1 || entry.is_deferred_in_flight() {
                 entry.last_used_frame = now;
                 still_in_use.push(entry);
             } else {
-                entry.commit_token = None;
+                entry.commit_leases.clear();
                 self.available.push(entry);
             }
         }
@@ -369,7 +366,7 @@ impl OffscreenTargetPool {
                 .curr_frame_exact_bytes
                 .saturating_sub(entry.last_exact_bytes);
             self.curr_frame_slack_bytes = self.curr_frame_slack_bytes.saturating_sub(slack);
-            entry.commit_token = None;
+            entry.commit_leases.clear();
             self.available.push(entry);
         }
     }
@@ -393,10 +390,8 @@ impl OffscreenTargetPool {
             return None;
         }
 
-        let lease_token = host
-            .deferred_frame_commit_token()
-            .as_ref()
-            .map(Arc::downgrade);
+        let lease_tokens =
+            DeferredFrameLeases::from_arc(host.deferred_frame_commit_token().as_ref());
 
         // Fast path: reuse an unreferenced available canvas with exact matching dimensions.
         // Order-preserving `remove(pos)` keeps pooled canvas assignment deterministic across
@@ -407,7 +402,7 @@ impl OffscreenTargetPool {
             let mut entry = self.available.remove(pos);
             entry.last_used_frame = self.frame_counter;
             entry.last_exact_bytes = exact_bytes;
-            entry.commit_token = lease_token;
+            entry.commit_leases = lease_tokens;
             entry.oversized_req_dims = None;
             entry.oversized_streak = 0;
             let handle = Rc::clone(&entry.canvas);
@@ -480,7 +475,7 @@ impl OffscreenTargetPool {
             bytes: needed_bytes,
             last_exact_bytes: exact_bytes,
             last_used_frame: self.frame_counter,
-            commit_token: lease_token,
+            commit_leases: lease_tokens,
             oversized_req_dims: None,
             oversized_streak: 0,
         });
@@ -568,10 +563,8 @@ impl OffscreenTargetPool {
 
         let bucket_w = round_up_bucket_dim(width, max_dim);
         let bucket_h = round_up_bucket_dim(height, max_dim);
-        let lease_token = host
-            .deferred_frame_commit_token()
-            .as_ref()
-            .map(Arc::downgrade);
+        let lease_tokens =
+            DeferredFrameLeases::from_arc(host.deferred_frame_commit_token().as_ref());
 
         // 1. Exact dimension hit (zero slack, always allowed even under pressure).
         if let Some(pos) = self.available.iter().position(|e| {
@@ -580,7 +573,7 @@ impl OffscreenTargetPool {
             let mut entry = self.available.remove(pos);
             entry.last_used_frame = self.frame_counter;
             entry.last_exact_bytes = exact_bytes;
-            entry.commit_token = lease_token;
+            entry.commit_leases = lease_tokens;
             entry.oversized_req_dims = None;
             entry.oversized_streak = 0;
             let handle = Rc::clone(&entry.canvas);
@@ -607,7 +600,7 @@ impl OffscreenTargetPool {
             let mut entry = self.available.remove(pos);
             entry.last_used_frame = self.frame_counter;
             entry.last_exact_bytes = exact_bytes;
-            entry.commit_token = lease_token;
+            entry.commit_leases = lease_tokens;
             entry.record_oversized_use(width, height);
             let slack = entry.bytes.saturating_sub(exact_bytes);
             let handle = Rc::clone(&entry.canvas);
@@ -648,7 +641,7 @@ impl OffscreenTargetPool {
             let mut entry = self.available.remove(pos);
             entry.last_used_frame = self.frame_counter;
             entry.last_exact_bytes = exact_bytes;
-            entry.commit_token = lease_token;
+            entry.commit_leases = lease_tokens;
             entry.record_oversized_use(width, height);
             let slack = entry.bytes.saturating_sub(exact_bytes);
             let handle = Rc::clone(&entry.canvas);
@@ -866,20 +859,20 @@ impl OffscreenTargetPool {
     /// it cleanly with an eviction notification if the pool is already full or
     /// belongs to a different rendering domain.
     pub fn recycle_retained(&mut self, canvas: RenderCanvasHandle) {
-        self.recycle_retained_for_domain(canvas, None, None);
+        self.recycle_retained_for_domain(canvas, None, DeferredFrameLeases::new());
     }
 
     /// Like [`Self::recycle_retained`], verifying that `domain` matches this
     /// pool's bound rendering domain before admitting `canvas` (rejecting and
     /// dropping canvases from stale or destroyed devices/renderers) and
-    /// preserving any active deferred frame lease (`commit_token`) so canvases
-    /// written or sampled earlier in an open deferred frame stay pinned in
-    /// `in_use` until that frame commits or is abandoned.
+    /// preserving all active deferred frame leases (`deferred_leases`) so
+    /// canvases written or sampled earlier in one or more open deferred frames
+    /// stay pinned in `in_use` until every such frame commits or is abandoned.
     pub fn recycle_retained_for_domain(
         &mut self,
         canvas: RenderCanvasHandle,
         domain: Option<&CanvasDomainTag>,
-        commit_token: Option<SyncWeak<DeferredFrameCommitToken>>,
+        mut deferred_leases: DeferredFrameLeases,
     ) {
         if let Some(d) = domain
             && d.is_dead()
@@ -917,22 +910,20 @@ impl OffscreenTargetPool {
             nux_render_api::notify_pooled_canvas_evicted();
             return;
         }
-        let incoming_in_flight = commit_token
-            .as_ref()
-            .and_then(SyncWeak::upgrade)
-            .is_some_and(|tok| tok.is_in_flight());
+        deferred_leases.prune_finished();
+        let incoming_in_flight = deferred_leases.is_in_flight();
         if let Some(pos) = self.available.iter().position(|e| Rc::ptr_eq(&e.canvas, &canvas)) {
             if incoming_in_flight {
                 let mut entry = self.available.swap_remove(pos);
                 entry.last_used_frame = self.frame_counter;
-                entry.commit_token = commit_token;
+                entry.commit_leases.merge_from(deferred_leases);
                 self.in_use.push(entry);
             }
             return;
         }
         if let Some(entry) = self.in_use.iter_mut().find(|e| Rc::ptr_eq(&e.canvas, &canvas)) {
-            if incoming_in_flight && !entry.is_deferred_in_flight() {
-                entry.commit_token = commit_token;
+            if incoming_in_flight {
+                entry.commit_leases.merge_from(deferred_leases);
             }
             return;
         }
@@ -966,7 +957,7 @@ impl OffscreenTargetPool {
             bytes,
             last_exact_bytes: bytes,
             last_used_frame: self.frame_counter,
-            commit_token: incoming_in_flight.then_some(commit_token).flatten(),
+            commit_leases: deferred_leases,
             oversized_req_dims: None,
             oversized_streak: 0,
         };
@@ -1055,9 +1046,9 @@ impl RenderCanvasPool for OffscreenTargetPool {
         &mut self,
         canvas: RenderCanvasHandle,
         domain: Option<&CanvasDomainTag>,
-        commit_token: Option<SyncWeak<DeferredFrameCommitToken>>,
+        deferred_leases: DeferredFrameLeases,
     ) {
-        self.recycle_retained_for_domain(canvas, domain, commit_token);
+        self.recycle_retained_for_domain(canvas, domain, deferred_leases);
     }
 }
 
@@ -2199,7 +2190,12 @@ mod tests {
         dom_pool.sync_render_domain(&mut fac_b_direct);
         let stale_a_canvas = host.make_content_canvas(64, 64).unwrap();
         let stale_a_weak = Rc::downgrade(&stale_a_canvas);
-        RenderCanvasPool::recycle_retained_canvas(&mut dom_pool, stale_a_canvas, Some(&tag_a), None);
+        RenderCanvasPool::recycle_retained_canvas(
+            &mut dom_pool,
+            stale_a_canvas,
+            Some(&tag_a),
+            DeferredFrameLeases::new(),
+        );
         assert_eq!(
             dom_pool.retained_count(),
             0,
@@ -2212,7 +2208,12 @@ mod tests {
         // Untagged canvas is also rejected when pool is bound to a concrete render domain.
         let untagged_canvas = host.make_content_canvas(64, 64).unwrap();
         let untagged_weak = Rc::downgrade(&untagged_canvas);
-        RenderCanvasPool::recycle_retained_canvas(&mut dom_pool, untagged_canvas, None, None);
+        RenderCanvasPool::recycle_retained_canvas(
+            &mut dom_pool,
+            untagged_canvas,
+            None,
+            DeferredFrameLeases::new(),
+        );
         assert_eq!(dom_pool.retained_count(), 0);
         assert!(untagged_weak.upgrade().is_none());
         // Dead-domain canvas is rejected even on an unbound pool.
@@ -2227,7 +2228,12 @@ mod tests {
         assert!(dead_tag.is_dead());
         let dead_canvas = host.make_content_canvas(64, 64).unwrap();
         let dead_weak = Rc::downgrade(&dead_canvas);
-        RenderCanvasPool::recycle_retained_canvas(&mut fresh_pool, dead_canvas, Some(&dead_tag), None);
+        RenderCanvasPool::recycle_retained_canvas(
+            &mut fresh_pool,
+            dead_canvas,
+            Some(&dead_tag),
+            DeferredFrameLeases::new(),
+        );
         assert_eq!(fresh_pool.retained_count(), 0);
         assert!(dead_weak.upgrade().is_none());
     }
@@ -2283,7 +2289,8 @@ mod tests {
 
     #[test]
     fn deferred_frame_commit_token_pins_leases_across_multi_draw_and_unpins_on_commit_or_abandon() {
-        use nux_render_api::DeferredFrameProducerGuard;
+        use nux_render_api::{DeferredFrameCommitToken, DeferredFrameProducerGuard};
+        use std::sync::Arc;
 
         struct TokenHost {
             allocations: usize,
@@ -2385,7 +2392,7 @@ mod tests {
             &mut pool,
             retained_canvas,
             None,
-            Some(Arc::downgrade(&tok2)),
+            DeferredFrameLeases::from_arc(Some(&tok2)),
         );
         assert_eq!(
             pool.in_use_count(),
@@ -2414,6 +2421,39 @@ mod tests {
             "committed recycled canvas must return cleanly to available pool on next frame"
         );
         drop((reused_a, reused_b));
+
+        // Overlapping deferred frames A and B: BOTH sample a retained canvas, then
+        // newer frame B is abandoned BEFORE older frame A replays! Recycling the
+        // canvas MUST still pin it in `in_use` until A finishes!
+        let guard_a = DeferredFrameProducerGuard::new();
+        let tok_a = guard_a.token();
+        let guard_b = DeferredFrameProducerGuard::new();
+        let tok_b = guard_b.token();
+        let mut overlap_leases = DeferredFrameLeases::new();
+        overlap_leases.record(&tok_a);
+        overlap_leases.record(&tok_b);
+        drop(guard_b); // Newer frame B abandoned BEFORE older frame A replays!
+        assert!(tok_b.is_abandoned() && tok_a.is_in_flight());
+        pool.begin_frame();
+        let overlap_canvas = host.make_content_canvas(112, 112).unwrap();
+        let overlap_ptr = Rc::as_ptr(&overlap_canvas);
+        RenderCanvasPool::recycle_retained_canvas(&mut pool, overlap_canvas, None, overlap_leases);
+        assert_eq!(
+            pool.in_use_count(),
+            1,
+            "abandoning newer frame B must not release canvas while older frame A is still in flight"
+        );
+        // Even across a subsequent `begin_frame()`, A still pins `overlap_canvas`.
+        pool.begin_frame();
+        assert_eq!(pool.in_use_count(), 1);
+        let distinct = RenderCanvasPool::acquire_exact_canvas(&mut pool, &mut host, 112, 112).unwrap();
+        assert_ne!(Rc::as_ptr(&distinct), overlap_ptr);
+        drop(distinct);
+        // Once A commits, next `begin_frame()` releases `overlap_canvas` cleanly!
+        tok_a.mark_committed();
+        drop(guard_a);
+        pool.begin_frame();
+        assert_eq!(pool.in_use_count(), 0);
     }
 
     #[test]

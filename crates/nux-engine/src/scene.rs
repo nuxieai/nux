@@ -41120,6 +41120,80 @@ mod tests {
             );
             tokb.mark_committed();
             drop(gb);
+
+            // Overlapping deferred frames A and B on a warm static filter cache hit:
+            // Frame A (pending) hits warm cache -> Frame B (pending) ALSO hits warm
+            // cache -> newer Frame B is ABANDONED BEFORE Frame A replays -> sleeping
+            // branch 10 recycles its canvas into `output_pool`, and a subsequent
+            // same-sized output while Frame A is STILL pending MUST NOT alias Frame A!
+            let mut wake_for_overlap = NxcbBuilder::new();
+            wake_for_overlap
+                .sleep(false, &[ObjectRef::Id(10)])
+                .sleep(true, &[ObjectRef::Id(20)]);
+            alias_scene
+                .apply_command_buffer(&wake_for_overlap.finish())
+                .expect("wake for overlap");
+            alias_scene.advance(0.0);
+            let g_warm = nux_render_api::DeferredFrameProducerGuard::new();
+            let tok_warm = g_warm.token();
+            *d_fac.commit_token.borrow_mut() = Some(Arc::clone(&tok_warm));
+            let _ = alias_scene.draw(&mut renderer, &mut d_fac);
+            tok_warm.mark_committed();
+            drop(g_warm);
+
+            // Frame A (pending): warm static filter cache hit.
+            let g_ov_a = nux_render_api::DeferredFrameProducerGuard::new();
+            let tok_ov_a = g_ov_a.token();
+            *d_fac.commit_token.borrow_mut() = Some(Arc::clone(&tok_ov_a));
+            d_fac.drawn_canvas_ptrs.borrow_mut().clear();
+            let st_ov_a = alias_scene.draw(&mut renderer, &mut d_fac);
+            assert_eq!(st_ov_a.draw.static_filter_cache_hits, 1);
+            let ov_a_ptr = *d_fac
+                .drawn_canvas_ptrs
+                .borrow()
+                .last()
+                .expect("Frame A warm hit must record drawn canvas");
+
+            // Frame B (pending, overlapping with A!): warm static filter cache hit.
+            let g_ov_b = nux_render_api::DeferredFrameProducerGuard::new();
+            let tok_ov_b = g_ov_b.token();
+            *d_fac.commit_token.borrow_mut() = Some(Arc::clone(&tok_ov_b));
+            let st_ov_b = alias_scene.draw(&mut renderer, &mut d_fac);
+            assert_eq!(st_ov_b.draw.static_filter_cache_hits, 1);
+
+            // Abandon newer Frame B FIRST while older Frame A is STILL awaiting replay!
+            drop(g_ov_b);
+            assert!(tok_ov_b.is_abandoned() && tok_ov_a.is_in_flight());
+
+            // Sleep branch 10 & wake same-sized branch 20, then draw Frame C while
+            // Frame A is STILL pending -> Frame C MUST NOT alias Frame A's canvas!
+            let mut ov_swap = NxcbBuilder::new();
+            ov_swap
+                .sleep(false, &[ObjectRef::Id(20)])
+                .sleep(true, &[ObjectRef::Id(10)]);
+            alias_scene
+                .apply_command_buffer(&ov_swap.finish())
+                .expect("overlap swap");
+            alias_scene.advance(0.0);
+            let g_ov_c = nux_render_api::DeferredFrameProducerGuard::new();
+            let tok_ov_c = g_ov_c.token();
+            *d_fac.commit_token.borrow_mut() = Some(Arc::clone(&tok_ov_c));
+            d_fac.drawn_canvas_ptrs.borrow_mut().clear();
+            let st_ov_c = alias_scene.draw(&mut renderer, &mut d_fac);
+            assert_eq!(st_ov_c.draw.filters_applied, 1);
+            let ov_c_ptr = *d_fac
+                .drawn_canvas_ptrs
+                .borrow()
+                .last()
+                .expect("Frame C filter must record drawn canvas");
+            assert_ne!(
+                ov_c_ptr, ov_a_ptr,
+                "abandoning newer overlapping Frame B must NOT allow Frame C to overwrite older in-flight Frame A's backing"
+            );
+            tok_ov_a.mark_committed();
+            drop(g_ov_a);
+            tok_ov_c.mark_committed();
+            drop(g_ov_c);
         }
 
         // --- 20. Regression (Bug #1 P1 — static shader): Deferred warm static shader

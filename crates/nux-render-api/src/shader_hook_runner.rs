@@ -43,11 +43,11 @@ use crate::shader_asset::{
     decode_binding_map, decode_per_entry_glsl, decode_whole_module_wgsl,
 };
 use crate::{
-    DeferredFrameCommitToken, Factory, GpuCanvasAppleMetalShader, GpuCanvasShaderArtifact,
-    GpuCanvasShaderEntrySelection, GpuCanvasShaderProfile, GpuCanvasShaderProvenance,
-    GpuCanvasShaderStage, GpuCanvasVulkanSpirVShader, GpuCanvasWebGl2Shader, OreContextHandle,
-    RenderCanvasHandle, RenderCanvasPool, RenderImage, WeakOreContextHandle, canvas_texture_info,
-    stable_ore_weak, weak_ore_matches,
+    DeferredFrameCommitToken, DeferredFrameLeases, Factory, GpuCanvasAppleMetalShader,
+    GpuCanvasShaderArtifact, GpuCanvasShaderEntrySelection, GpuCanvasShaderProfile,
+    GpuCanvasShaderProvenance, GpuCanvasShaderStage, GpuCanvasVulkanSpirVShader,
+    GpuCanvasWebGl2Shader, OreContextHandle, RenderCanvasHandle, RenderCanvasPool, RenderImage,
+    WeakOreContextHandle, canvas_texture_info, stable_ore_weak, weak_ore_matches,
 };
 
 const HOOK_LABEL: &str = "nuxie.shader.hook";
@@ -845,12 +845,12 @@ pub(crate) fn recycle_retained_target<'p>(
         view,
         canvas,
         domain,
-        last_deferred_token,
+        last_deferred_leases,
         ..
     } = target;
     drop(view);
     if let Some(p) = pool {
-        p.recycle_retained_canvas(canvas, Some(&domain), last_deferred_token);
+        p.recycle_retained_canvas(canvas, Some(&domain), last_deferred_leases);
     }
 }
 
@@ -871,11 +871,12 @@ pub(crate) struct RetainedTarget {
     pub(crate) view: AnyResourceHandle,
     pub(crate) canvas: RenderCanvasHandle,
     pub(crate) domain: crate::CanvasDomainTag,
-    /// Non-owning handle to the most recent deferred frame that wrote or
-    /// sampled this retained canvas, preserved across `recycle_retained_canvas`
-    /// so an eviction/sleep/retire mid-frame never hands an in-flight canvas
-    /// back to `available` before screen replay completes.
-    pub(crate) last_deferred_token: Option<SyncWeak<DeferredFrameCommitToken>>,
+    /// Non-owning handles to every open deferred frame that wrote or sampled
+    /// this retained canvas, preserved across `recycle_retained_canvas` so
+    /// mid-frame eviction/sleep/retire (including when overlapping frames A and
+    /// B both read the canvas and B is abandoned first) never returns an
+    /// in-flight canvas to `available` before all outstanding frames finish.
+    pub(crate) last_deferred_leases: DeferredFrameLeases,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) active_width: u32,
@@ -886,7 +887,7 @@ pub(crate) struct RetainedTarget {
 impl RetainedTarget {
     #[inline]
     pub(crate) fn record_deferred_use(&mut self, token: &Arc<DeferredFrameCommitToken>) {
-        self.last_deferred_token = Some(Arc::downgrade(token));
+        self.last_deferred_leases.record(token);
     }
 }
 
@@ -4117,7 +4118,7 @@ pub(crate) fn apply_retained_target_decision_with_pool<'p>(
             let info = canvas_texture_info(&canvas);
             let Some(view) = (unsafe { ore.borrow_mut().wrapCanvasTextureInfo(info) }) else {
                 if let Some(p) = pool.as_deref_mut() {
-                    p.recycle_retained_canvas(canvas, Some(&domain), None);
+                    p.recycle_retained_canvas(canvas, Some(&domain), DeferredFrameLeases::new());
                 }
                 return Err("shader hook render canvas could not be wrapped".to_owned());
             };
@@ -4125,7 +4126,7 @@ pub(crate) fn apply_retained_target_decision_with_pool<'p>(
                 canvas,
                 view,
                 domain,
-                last_deferred_token: current_token.as_ref().map(Arc::downgrade),
+                last_deferred_leases: DeferredFrameLeases::from_arc(current_token.as_ref()),
                 width: final_bw,
                 height: final_bh,
                 active_width: width,
@@ -8197,13 +8198,9 @@ mod tests {
                 &mut self,
                 canvas: RenderCanvasHandle,
                 _domain: Option<&crate::CanvasDomainTag>,
-                commit_token: Option<SyncWeak<DeferredFrameCommitToken>>,
+                deferred_leases: DeferredFrameLeases,
             ) {
-                let in_flight = commit_token
-                    .as_ref()
-                    .and_then(SyncWeak::upgrade)
-                    .is_some_and(|t| t.is_in_flight());
-                if Rc::strong_count(&canvas) == 1 && !in_flight {
+                if Rc::strong_count(&canvas) == 1 && !deferred_leases.is_in_flight() {
                     self.available.push(canvas);
                 } else {
                     self.in_use.push(canvas);
