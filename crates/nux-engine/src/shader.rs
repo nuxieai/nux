@@ -282,6 +282,13 @@ const MAX_SHADER_PASSES: usize = 8;
 /// deferred-route prewarming of an oversized scene can never wrap the backend
 /// LRU and evict live mounted shaders.
 const MAX_DEFERRED_SHADER_PREWARM_WORKING_SET: usize = 64;
+/// Maximum combined mounted + deferred 2D shader PSOs prewarmed by a single
+/// `ShaderTable` on an async prewarm backend. Because multi-pass `@pass`
+/// shaders can enqueue up to `MAX_SHADER_PASSES` (8) PSOs per variant, capping
+/// PSOs at 192 (half of `MAX_PREWARMED_METAL_PIPELINES = 384`) ensures deferred
+/// multi-pass shaders can never wrap Metal's pipeline LRU and evict mounted
+/// shaders, built-in Scene3D PSOs, or CSS filter PSOs.
+const MAX_DEFERRED_SHADER_PREWARM_PSOS: usize = 192;
 pub(crate) const MAX_SHADER_AGGREGATE_TARGET_BYTES: u64 = RENDER_MAX_SHADER_AGGREGATE_TARGET_BYTES;
 
 /// Statistics returned by [`ShaderTable::advance`].
@@ -358,6 +365,18 @@ impl ShaderTable {
     #[inline]
     fn prewarm_key(asset_id: u32, geom_tag: u8, depth: bool) -> u64 {
         (u64::from(asset_id) << 4) | (u64::from(geom_tag & 0x7) << 1) | u64::from(depth)
+    }
+
+    #[inline]
+    fn estimated_prewarm_pso_count(interface: &ShaderInterface) -> usize {
+        if interface.passes.is_empty() {
+            1
+        } else {
+            interface
+                .plan_passes()
+                .map(|p| p.execution_order.len().max(1))
+                .unwrap_or(1)
+        }
     }
 
     #[inline]
@@ -595,14 +614,24 @@ impl ShaderTable {
         if self.deferred_prewarm_done {
             return;
         }
-        let async_budget = if supports_async {
-            let rem = MAX_DEFERRED_SHADER_PREWARM_WORKING_SET
+        let async_budgets = if supports_async {
+            let rem_variants = MAX_DEFERRED_SHADER_PREWARM_WORKING_SET
                 .saturating_sub(self.prewarmed_assets.len());
-            if rem == 0 {
+            let mut used_psos = 0usize;
+            for key in self.prewarmed_assets.iter() {
+                let aid = (key >> 4) as u32;
+                let pso_cost = self
+                    .assets
+                    .get(&aid)
+                    .map_or(1, |a| Self::estimated_prewarm_pso_count(&a.interface));
+                used_psos = used_psos.saturating_add(pso_cost);
+            }
+            let rem_psos = MAX_DEFERRED_SHADER_PREWARM_PSOS.saturating_sub(used_psos);
+            if rem_variants == 0 || rem_psos == 0 {
                 self.deferred_prewarm_done = true;
                 return;
             }
-            Some(rem)
+            Some((rem_variants, rem_psos))
         } else {
             None
         };
@@ -641,8 +670,24 @@ impl ShaderTable {
             deferred.push((aid, None, geom_tag, false));
         }
         deferred.sort_unstable_by_key(|&(aid, _, _, _)| aid);
-        if let Some(budget) = async_budget {
-            deferred.truncate(budget);
+        if let Some((mut rem_variants, mut rem_psos)) = async_budgets {
+            let mut budgeted = Vec::with_capacity(deferred.len().min(rem_variants));
+            for item in deferred {
+                if rem_variants == 0 || rem_psos == 0 {
+                    break;
+                }
+                let pso_cost = self
+                    .assets
+                    .get(&item.0)
+                    .map_or(1, |a| Self::estimated_prewarm_pso_count(&a.interface));
+                if pso_cost > rem_psos {
+                    continue;
+                }
+                rem_variants = rem_variants.saturating_sub(1);
+                rem_psos = rem_psos.saturating_sub(pso_cost);
+                budgeted.push(item);
+            }
+            deferred = budgeted;
         }
         let (all_admitted, any_eviction) = self.run_prewarm_candidates(
             factory,
@@ -4105,7 +4150,8 @@ mod tests {
             RenderPassDesc, SamplerDesc, ShaderModuleDesc, TextureDesc, TextureViewDesc,
         };
         use nux_render_api::shader_asset::{
-            RSTB_VERSION, WGSL_BINDING_MAP_TARGET, WGSL_SOURCE_TARGET,
+            APPLE_METAL_BINDING_MAP_TARGET, APPLE_METAL_SOURCE_TARGET, RSTB_VERSION,
+            WGSL_BINDING_MAP_TARGET, WGSL_SOURCE_TARGET,
         };
         use nux_render_api::{
             ColorInt, FillRule, Material3dFlags, NUX_INTERFACE_SECTION, NullFactory, RenderBuffer,
@@ -4281,7 +4327,26 @@ mod tests {
             }
         }
 
-        let build_wgsl_hook = |tag: &str| -> Vec<u8> {
+        let target_profile = if cfg!(target_os = "ios")
+            && !cfg!(any(
+                feature = "builtin-shaders-all",
+                feature = "builtin-shaders-wgsl"
+            ))
+        {
+            ShaderTarget::msl
+        } else if cfg!(target_os = "android")
+            && !cfg!(any(
+                feature = "builtin-shaders-all",
+                feature = "builtin-shaders-wgsl"
+            ))
+        {
+            // Android-only sliced builds retain SPIR-V built-ins without WGSL/MSL.
+            return;
+        } else {
+            ShaderTarget::wgsl
+        };
+
+        let build_hook = |tag: &str| -> (Vec<u8>, Option<nux_render_api::GpuCanvasShaderProvenance>) {
             let iface = ShaderInterface {
                 hook_kind: ShaderHookKind::Surface,
                 geometry: ShaderGeometryKind::Quad,
@@ -4294,21 +4359,23 @@ mod tests {
             };
             let nxif = encode_shader_interface(&iface).unwrap();
             let src = format!("// {tag}\n@vertex fn vs_main() {{}} @fragment fn fs_main() {{}}");
-            let mut wgsl_container = Vec::new();
-            wgsl_container.push(2u8);
+            let mut container = Vec::new();
+            container.push(2u8);
             for (stage, name) in [(0u8, b"vs_main" as &[u8]), (1u8, b"fs_main" as &[u8])] {
-                wgsl_container.push(stage);
-                wgsl_container.extend_from_slice(&(name.len() as u16).to_le_bytes());
-                wgsl_container.extend_from_slice(name);
-                wgsl_container.extend_from_slice(&(name.len() as u16).to_le_bytes());
-                wgsl_container.extend_from_slice(name);
+                container.push(stage);
+                container.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                container.extend_from_slice(name);
+                container.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                container.extend_from_slice(name);
             }
-            wgsl_container.extend_from_slice(&(src.len() as u32).to_le_bytes());
-            wgsl_container.extend_from_slice(src.as_bytes());
+            container.extend_from_slice(&(src.len() as u32).to_le_bytes());
+            container.extend_from_slice(src.as_bytes());
             let binding_map: [u8; 12] = [3, 2, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0];
             let variants: &[(u8, &[u8])] = &[
-                (WGSL_SOURCE_TARGET, wgsl_container.as_slice()),
+                (WGSL_SOURCE_TARGET, container.as_slice()),
                 (WGSL_BINDING_MAP_TARGET, binding_map.as_slice()),
+                (APPLE_METAL_SOURCE_TARGET, container.as_slice()),
+                (APPLE_METAL_BINDING_MAP_TARGET, binding_map.as_slice()),
             ];
             let sections: &[(u8, &[u8])] = &[(NUX_INTERFACE_SECTION, nxif.as_slice())];
             let mut out = vec![0u8];
@@ -4331,18 +4398,26 @@ mod tests {
             for &(_, blob) in variants {
                 out.extend_from_slice(blob);
             }
-            out
+            #[allow(unsafe_code)]
+            let prov = unsafe {
+                nux_render_api::GpuCanvasShaderProvenance::for_verified_artifact_bytes_unchecked(
+                    &out,
+                )
+            };
+            (out, prov)
         };
 
         let mut scene = Scene::new();
         // Deferred 2D asset has lower ID (1) than mounted 2D asset (10).
+        let (def_bytes, def_prov) = build_hook("deferred_2d");
+        let (mnt_bytes, mnt_prov) = build_hook("mounted_2d");
         scene
             .shaders
-            .register_shader_asset(1, "deferred_2d.wgsl", build_wgsl_hook("deferred_2d"))
+            .register_shader_asset_with_provenance(1, "deferred_2d.wgsl", def_bytes, def_prov)
             .unwrap();
         scene
             .shaders
-            .register_shader_asset(10, "mounted_2d.wgsl", build_wgsl_hook("mounted_2d"))
+            .register_shader_asset_with_provenance(10, "mounted_2d.wgsl", mnt_bytes, mnt_prov)
             .unwrap();
         let s10 = scene
             .shaders
@@ -4380,7 +4455,7 @@ mod tests {
         let events = Rc::new(RefCell::new(Vec::new()));
         let ore: OreContextHandle = Rc::new(RefCell::new(OrderSpyOre {
             base: nux_ore_metal::new_context_backend_base(Features::default(), None),
-            target: ShaderTarget::wgsl,
+            target: target_profile,
             events: Rc::clone(&events),
         }));
         let mut fac = OreFactory {
@@ -4974,5 +5049,104 @@ mod tests {
         // Next frame is O(1) zero-work no-op (zero thrash!).
         big_table.prewarm_registered_assets(&mut fac);
         assert_eq!(admitted.borrow().len(), MAX_DEFERRED_SHADER_PREWARM_WORKING_SET);
+
+        // 4. Multi-pass `@pass` deferred shaders are ALSO bounded by total PSO count
+        //    (`MAX_DEFERRED_SHADER_PREWARM_PSOS = 192`), so 40 eight-pass deferred shaders
+        //    (320 potential PSOs) stop cleanly at 24 * 8 = 192 PSOs instead of overflowing Metal's
+        //    384-PSO cap and thrashing!
+        let build_eight_pass_envelope = |tag: &str| -> Vec<u8> {
+            use nux_render_api::ShaderPassSpec;
+            let mut passes = Vec::new();
+            let mut wgsl_container = Vec::new();
+            wgsl_container.push(9u8); // vs_main + 8 fragment passes
+            wgsl_container.push(0u8);
+            let vs_b = b"vs_main";
+            wgsl_container.extend_from_slice(&(vs_b.len() as u16).to_le_bytes());
+            wgsl_container.extend_from_slice(vs_b);
+            wgsl_container.extend_from_slice(&(vs_b.len() as u16).to_le_bytes());
+            wgsl_container.extend_from_slice(vs_b);
+            let mut src = format!("// {tag}\n@vertex fn vs_main() {{}}\n");
+            for i in 0..8usize {
+                let name = format!("p{i}");
+                let entry = format!("fs_p{i}");
+                let reads = if i == 0 {
+                    Vec::new()
+                } else {
+                    vec![format!("p{}", i - 1)]
+                };
+                passes.push(ShaderPassSpec {
+                    name,
+                    entry_point: entry.clone(),
+                    scale: 1.0,
+                    reads,
+                });
+                src.push_str(&format!("@fragment fn {entry}() {{}}\n"));
+                wgsl_container.push(1u8);
+                wgsl_container.extend_from_slice(&(entry.len() as u16).to_le_bytes());
+                wgsl_container.extend_from_slice(entry.as_bytes());
+                wgsl_container.extend_from_slice(&(entry.len() as u16).to_le_bytes());
+                wgsl_container.extend_from_slice(entry.as_bytes());
+            }
+            wgsl_container.extend_from_slice(&(src.len() as u32).to_le_bytes());
+            wgsl_container.extend_from_slice(src.as_bytes());
+            let iface = ShaderInterface {
+                hook_kind: ShaderHookKind::Surface,
+                geometry: ShaderGeometryKind::Quad,
+                reads: ShaderReadFlags::default(),
+                ubo_size: 0,
+                fields: Vec::new(),
+                textures: Vec::new(),
+                passes,
+                material_flags: Material3dFlags::default(),
+            };
+            let nxif = encode_shader_interface(&iface).unwrap();
+            let binding_map: [u8; 12] = [3, 2, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let variants: &[(u8, &[u8])] = &[
+                (WGSL_SOURCE_TARGET, wgsl_container.as_slice()),
+                (WGSL_BINDING_MAP_TARGET, binding_map.as_slice()),
+            ];
+            let sections: &[(u8, &[u8])] = &[(NUX_INTERFACE_SECTION, nxif.as_slice())];
+            let mut out = vec![0u8];
+            out.extend_from_slice(&RSTB_MAGIC.to_le_bytes());
+            out.extend_from_slice(&RSTB_VERSION.to_le_bytes());
+            out.push(variants.len() as u8);
+            out.push(sections.len() as u8);
+            let mut offset = 0u32;
+            for &(target, blob) in variants {
+                out.push(target);
+                out.extend_from_slice(&offset.to_le_bytes());
+                out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+                offset = offset.saturating_add(blob.len() as u32);
+            }
+            for &(sect_tag, payload) in sections {
+                out.push(sect_tag);
+                out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+                out.extend_from_slice(payload);
+            }
+            for &(_, blob) in variants {
+                out.extend_from_slice(blob);
+            }
+            out
+        };
+        let mut multipass_table = ShaderTable::new();
+        for id in 1u32..=40u32 {
+            multipass_table
+                .register_shader_asset(
+                    id,
+                    format!("mp{id}.wgsl"),
+                    build_eight_pass_envelope(&format!("mp{id}")),
+                )
+                .unwrap();
+        }
+        admitted.borrow_mut().clear();
+        multipass_table.prewarm_registered_assets(&mut fac);
+        assert_eq!(
+            admitted.borrow().len(),
+            MAX_DEFERRED_SHADER_PREWARM_PSOS,
+            "40 eight-pass deferred shaders must cap at MAX_DEFERRED_SHADER_PREWARM_PSOS (192 PSOs = 24 shaders)"
+        );
+        assert!(multipass_table.deferred_prewarm_done);
+        multipass_table.prewarm_registered_assets(&mut fac);
+        assert_eq!(admitted.borrow().len(), MAX_DEFERRED_SHADER_PREWARM_PSOS);
     }
 }
