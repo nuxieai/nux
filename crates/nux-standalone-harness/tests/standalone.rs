@@ -1783,6 +1783,8 @@ component Leaf
 fn anchored_overlays_and_declarative_focus_work_standalone() {
     let main = r#"routes nav
   home "/"
+  step2 "/step2"
+  plain "/plain"
 
 event client opened()
 
@@ -1796,6 +1798,12 @@ component App
   action start
     nav = push(nav, path("home"))
 
+  action go_step2
+    nav = push(nav, path("step2"))
+
+  action go_plain
+    nav = push(nav, path("plain"))
+
   action record_dismiss
     dismissed = dismissed + 1
 
@@ -1804,12 +1812,34 @@ component App
 
   view
     for e in stack(nav) key=e.id
-      Screen(on_dismiss=record_dismiss, on_blur=record_blur)
+      if e.name == "home"
+        Screen(on_dismiss=record_dismiss, on_blur=record_blur, on_next=go_step2, on_plain=go_plain)
+      if e.name == "step2"
+        Step2()
+      if e.name == "plain"
+        Plain()
+
+component Step2
+  state note = ""
+
+  action set_note(v: string)
+    note = v
+
+  view
+    column
+      input id="auto_note" label="Note" value=note change=set_note autofocus=true
+
+component Plain
+  view
+    column
+      text "No autofocus here" id="plain_title"
 
 component Screen
   props
     on_dismiss: action
     on_blur: action
+    on_next: action
+    on_plain: action
 
   state show_anchor = true
   state show_tip = false
@@ -1857,6 +1887,8 @@ component Screen
         text "Locked"
       button id="hide_anchor" press=hide_anchor
         text "Hide Anchor"
+      button id="to_step2" press=on_next
+        text "Step 2"
       if show_anchor
         button id="info" anchor="--info" press=toggle_tip
           text "Info"
@@ -1864,6 +1896,10 @@ component Screen
         overlay anchor="--info" placement="bottom-start" offset=8 flip=true dismiss=close_tip
           box id="tip_box"
             text "Billed annually" id="tip_text"
+            button id="close_inside" press=close_tip
+              text "Done"
+            button id="push_plain_inside" press=on_plain
+              text "Leave"
 "#;
 
     let test_pr = r#"test "declarative focus transitions, manual focus/blur, and Escape dismiss with focus restore"
@@ -1895,7 +1931,8 @@ component Screen
   expect focused "info"
   expect state blur_count == 2
 
-  // Open overlay while trigger is focused, press Escape -> dismisses and restores focus to trigger
+  // Open overlay while an unrelated control ("email") is focused, press Escape -> restores live anchor "info"
+  focus "email"
   tap "info"
   expect has "tip_text"
   expect text "tip_text" == "Billed annually"
@@ -1903,6 +1940,29 @@ component Screen
   expect missing "tip_text"
   expect state dismissed == 1
   expect focused "info"
+
+  // Focus inside overlay and close via action -> restores live anchor "info"
+  tap "info"
+  focus "close_inside"
+  expect focused "close_inside"
+  tap "close_inside"
+  expect missing "tip_text"
+  expect focused "info"
+
+  // Navigating to a screen with autofocus=true clears stale focus first so autofocus claims focus
+  tap "to_step2"
+  expect route step2
+  expect focused "auto_note"
+
+test "pushing a route without autofocus from inside a focused overlay does not restore covered anchor focus"
+  event opened
+  expect route home
+  tap "info"
+  focus "push_plain_inside"
+  expect focused "push_plain_inside"
+  tap "push_plain_inside"
+  expect route plain
+  expect focused none
 
 test "anchor unmount auto-dismisses mounted overlay"
   event opened
@@ -1928,7 +1988,7 @@ test "anchor unmount auto-dismisses mounted overlay"
     let tested = test_folder(&built, &files, "overlay-focus");
     let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
     assert!(passed(&tested), "overlay/focus failures:\n{}", failures.join("\n\n"));
-    assert_eq!(tested.len(), 2);
+    assert_eq!(tested.len(), 3);
 
     // Focusing a disabled control fails cleanly.
     let disabled_test = r#"test "disabled control cannot take focus"

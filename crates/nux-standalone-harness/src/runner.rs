@@ -1377,14 +1377,21 @@ impl<'a> StandaloneSession<'a> {
                         .then_some((primer_plan::ArmId(arm_raw), arm_row))
                 })
             });
-            let arm_hit = direct_arm.or_else(|| {
-                let oa = t
-                    .object_arms
-                    .iter()
-                    .find(|oa| oa.component == component && oa.object == object)?;
-                let arm_row = t.arms.get(oa.arm.index())?;
-                Some((oa.arm, arm_row))
-            });
+            let arm_hit = direct_arm
+                .or_else(|| {
+                    let oa = t
+                        .object_arms
+                        .iter()
+                        .find(|oa| oa.component == component && oa.object == object)?;
+                    let arm_row = t.arms.get(oa.arm.index())?;
+                    Some((oa.arm, arm_row))
+                })
+                .or_else(|| {
+                    let (el_id, _) = self.plan.made_object(component, object)?;
+                    let (arm_id, _) = self.plan.element_place(el_id)?;
+                    let arm_row = t.arms.get(arm_id.index())?;
+                    Some((arm_id, arm_row))
+                });
             let Some((arm_id, arm_row)) = arm_hit else {
                 return true;
             };
@@ -1523,6 +1530,22 @@ impl<'a> StandaloneSession<'a> {
         res
     }
 
+    fn overlay_restore_target(
+        &self,
+        ov: &MountedOverlay,
+    ) -> Option<(Instance, Vec<Step>, ComponentId, ObjectId)> {
+        if self.control_is_focusable(ov.component, ov.anchor)
+            && self.object_live_in(ov.instance, &ov.path, ov.component, ov.anchor)
+            && !self.control_is_disabled(ov.instance, &ov.path, ov.component, ov.anchor)
+        {
+            return Some((ov.instance, ov.path.clone(), ov.component, ov.anchor));
+        }
+        ov.trigger_focus.clone().filter(|(ri, rp, rc, ro)| {
+            self.object_live_in(*ri, rp, *rc, *ro)
+                && !self.control_is_disabled(*ri, rp, *rc, *ro)
+        })
+    }
+
     fn sync_focus_and_overlays_inner(&mut self, effects: &mut Vec<Effect>) -> Result<(), Vec<String>> {
         const MAX_OVERLAY_SETTLE_ITERS: usize = 8;
         for _ in 0..MAX_OVERLAY_SETTLE_ITERS {
@@ -1543,7 +1566,7 @@ impl<'a> StandaloneSession<'a> {
                         continue;
                     }
                     let key = (instance, path.clone(), *comp, ov.object);
-                    active_overlay_keys.push(key.clone());
+                    active_overlay_keys.push(key);
                     let anchor_live = self.object_live_in(instance, path, *comp, ov.anchor);
                     if let Some(existing) = self.mounted_overlays.iter_mut().find(|m| {
                         m.instance == instance && m.path == *path && m.component == *comp && m.object == ov.object
@@ -1558,10 +1581,7 @@ impl<'a> StandaloneSession<'a> {
                             }
                         }
                     } else {
-                        let anchor_focus = self
-                            .control_is_focusable(*comp, ov.anchor)
-                            .then_some((instance, path.clone(), *comp, ov.anchor));
-                        let trigger_focus = self.focused.clone().or(anchor_focus);
+                        let trigger_focus = self.focused.clone();
                         let unmount_dismissed = !anchor_live;
                         if !anchor_live && let Some(h) = ov.dismiss {
                             pending_unmount_dismiss.push((instance, path.clone(), h));
@@ -1580,11 +1600,40 @@ impl<'a> StandaloneSession<'a> {
                     }
                 }
             }
+            let mut departing_overlays: Vec<MountedOverlay> = Vec::new();
             self.mounted_overlays.retain(|m| {
-                active_overlay_keys
+                let keep = active_overlay_keys
                     .iter()
-                    .any(|(i, p, c, o)| *i == m.instance && *p == m.path && *c == m.component && *o == m.object)
+                    .any(|(i, p, c, o)| *i == m.instance && *p == m.path && *c == m.component && *o == m.object);
+                if !keep {
+                    departing_overlays.push(m.clone());
+                }
+                keep
             });
+
+            // Validate existing focus before applying mount-only `autofocus=true`
+            // so a newly mounted screen's autofocus field can claim focus cleanly,
+            // and capture trigger restoration if focus disappeared with a closing overlay
+            // on the active top screen.
+            let mut pending_overlay_restore: Option<(Instance, Vec<Step>, ComponentId, ObjectId)> = None;
+            if let Some((fi, fp, fc, fo)) = self.focused.clone() {
+                let still_live = fi == instance
+                    && live_comps.iter().any(|(p, c)| *p == fp && *c == fc)
+                    && self.object_live_in(fi, &fp, fc, fo)
+                    && !self.control_is_disabled(fi, &fp, fc, fo);
+                if !still_live {
+                    self.focused = None;
+                    if let Some(ov) = departing_overlays
+                        .iter()
+                        .rev()
+                        .find(|ov| ov.instance == instance && ov.instance == fi && fp.starts_with(&ov.path))
+                    {
+                        pending_overlay_restore = self.overlay_restore_target(ov).filter(|(ri, rp, rc, _)| {
+                            *ri == instance && live_comps.iter().any(|(p, c)| p == rp && c == rc)
+                        });
+                    }
+                }
+            }
 
             let mut live_focus_bindings: Vec<((Instance, Vec<Step>, ComponentId, ObjectId), bool)> = Vec::new();
             for (path, comp) in &live_comps {
@@ -1648,14 +1697,10 @@ impl<'a> StandaloneSession<'a> {
                 }
             }
 
-            if let Some((fi, fp, fc, fo)) = self.focused.clone() {
-                let still_live = fi == instance
-                    && live_comps.iter().any(|(p, c)| *p == fp && *c == fc)
-                    && self.object_live_in(fi, &fp, fc, fo)
-                    && !self.control_is_disabled(fi, &fp, fc, fo);
-                if !still_live {
-                    self.focused = None;
-                }
+            if self.focused.is_none()
+                && let Some(restore) = pending_overlay_restore
+            {
+                self.focused = Some(restore);
             }
 
             if pending_unmount_dismiss.is_empty() {
@@ -4241,11 +4286,7 @@ impl<'a> StepDriver<'a> {
             Act::PressKey(key) => {
                 if key == "Escape" {
                     if let Some(ov) = session.mounted_overlays.iter().rev().find(|m| m.anchor_live).cloned() {
-                        let restore = ov.trigger_focus.clone().or_else(|| {
-                            session
-                                .control_is_focusable(ov.component, ov.anchor)
-                                .then_some((ov.instance, ov.path.clone(), ov.component, ov.anchor))
-                        });
+                        let focus_before = session.focused.clone();
                         let delivered = if let Some(h) = ov.dismiss
                             && let Some(event) = session.event_envelope(EventKind::Scene {
                                 instance: ov.instance,
@@ -4259,11 +4300,13 @@ impl<'a> StepDriver<'a> {
                             Ok(())
                         };
                         if delivered.is_ok()
-                            && let Some((ri, rp, rc, ro)) = restore
-                            && session.object_live_in(ri, &rp, rc, ro)
-                            && !session.control_is_disabled(ri, &rp, rc, ro)
+                            && (session.focused.is_none() || session.focused == focus_before)
+                            && let Some((top_instance, live_comps)) = session.live_top_components()
+                            && let Some(restore) = session.overlay_restore_target(&ov).filter(|(ri, rp, rc, _)| {
+                                *ri == top_instance && live_comps.iter().any(|(p, c)| p == rp && c == rc)
+                            })
                         {
-                            session.focused = Some((ri, rp, rc, ro));
+                            session.focused = Some(restore);
                         }
                         delivered
                     } else if let Some((fi, fp, fc, fo)) = session.focused.clone() {
