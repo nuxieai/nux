@@ -121,17 +121,18 @@ enum AnswerAgainst {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum RawStep {
     UseComponent { span: Span },
-    UseSlot { span: Span, receiver_for_spans: Vec<Span>, receiver_use_spans: Vec<Span> },
-    ForRow { span: Span, into_slot: bool, receiver_for_spans: Vec<Span>, receiver_use_spans: Vec<Span> },
+    UseSlot { span: Span, receiver_for_spans: Vec<(FileId, Span)>, receiver_use_spans: Vec<(FileId, Span)> },
+    ForRow { span: Span, into_slot: bool, receiver_for_spans: Vec<(FileId, Span)>, receiver_use_spans: Vec<(FileId, Span)> },
 }
 
 /// One distinct `children` placement path inside a slotted receiver component:
-/// every enclosing `for` loop `(span, key_ty)`, every enclosing `id`-bearing
-/// component `Use` span, and every enclosing component `id` scope string.
+/// every enclosing `for` loop `((file, span), key_ty)`, every enclosing
+/// `id`-bearing component `Use` `(file, span)`, and every enclosing component
+/// `id` scope string.
 #[derive(Clone)]
 struct ReceiverSlotPlacement {
-    for_loops: Vec<(Span, Ty)>,
-    pinned_uses: Vec<Span>,
+    for_loops: Vec<((FileId, Span), Ty)>,
+    pinned_uses: Vec<(FileId, Span)>,
     scopes: Vec<String>,
 }
 
@@ -169,7 +170,7 @@ enum KeyMismatch {
     OutsideFor,
     WrongCount { expected: usize, got: usize, span: Span },
     MomentUnsupported { span: Span },
-    BadEnumMember { span: Span, value: String, members: Vec<String> },
+    BadEnumMember { span: Span, key_index: usize, enum_id: EnumId },
     TypeMismatch { span: Span, expected: String, got: String },
 }
 
@@ -2258,8 +2259,20 @@ impl<'a> Checker<'a> {
                     ),
                     "Key the `for` loop by a `string`, `enum`, `number`, `boolean`, or `duration` field to target a row with `key=`.".to_owned(),
                 )),
-                Some(KeyMismatch::BadEnumMember { span, value, members }) => {
-                    let quoted: Vec<String> = self.meter.each(&members).map(|m| format!("`\"{m}\"`")).collect();
+                Some(KeyMismatch::BadEnumMember { span, key_index, enum_id }) => {
+                    let value = match target.keys.get(key_index).map(|k| &k.kind) {
+                        Some(syn::PlainKeyKind::Text(s)) => s.as_str(),
+                        _ => "",
+                    };
+                    let members = self.written_members(enum_id);
+                    let quoted: Vec<String> = self
+                        .meter
+                        .each(members)
+                        .map(|m| {
+                            self.meter.charge(m.len());
+                            format!("`\"{m}\"`")
+                        })
+                        .collect();
                     self.meter.charge(quoted.len().saturating_add(1));
                     let choices = quoted.join(", ");
                     Some((
@@ -2471,7 +2484,7 @@ impl<'a> Checker<'a> {
         }
         self.meter.charge(want_keys.len());
         let mut out = Vec::with_capacity(want_keys.len());
-        for (ty, plain) in self.meter.each(for_keys.iter().zip(want_keys.iter())) {
+        for (key_index, (ty, plain)) in self.meter.each(for_keys.iter().zip(want_keys.iter()).enumerate()) {
             match (ty, &plain.kind) {
                 (Ty::Moment, _) => {
                     return Err(KeyMismatch::MomentUnsupported { span: plain.span });
@@ -2485,12 +2498,10 @@ impl<'a> Checker<'a> {
                         self.meter.charge(s.len().saturating_add(1));
                         out.push(RowKeyLiteral::Text(s.clone()));
                     } else {
-                        let written = self.written_members(*enum_id);
-                        self.meter.charge(written.len());
                         return Err(KeyMismatch::BadEnumMember {
                             span: plain.span,
-                            value: s.clone(),
-                            members: written.to_vec(), // unmetered: charged above
+                            key_index,
+                            enum_id: *enum_id,
                         });
                     }
                 }
@@ -2882,9 +2893,9 @@ impl<'a> Checker<'a> {
     /// `comp` declares `slot` without rendering `children`.
     fn receiver_slot_placements(&self, comp: usize) -> Vec<ReceiverSlotPlacement> {
         let mut out: Vec<ReceiverSlotPlacement> = Vec::new();
-        let mut seen: std::collections::HashSet<(Vec<Span>, Vec<Span>, Vec<String>)> = std::collections::HashSet::new();
-        let mut cur_for_loops: Vec<(Span, Ty)> = Vec::new();
-        let mut cur_uses: Vec<Span> = Vec::new();
+        let mut seen: std::collections::HashSet<(Vec<(FileId, Span)>, Vec<(FileId, Span)>, Vec<String>)> = std::collections::HashSet::new();
+        let mut cur_for_loops: Vec<((FileId, Span), Ty)> = Vec::new();
+        let mut cur_uses: Vec<(FileId, Span)> = Vec::new();
         let mut cur_scopes: Vec<String> = Vec::new();
         let mut visited: Vec<usize> = Vec::new();
         self.collect_receiver_slot_placements(
@@ -2910,11 +2921,11 @@ impl<'a> Checker<'a> {
     fn collect_receiver_slot_placements(
         &self,
         comp: usize,
-        cur_for_loops: &mut Vec<(Span, Ty)>,
-        cur_uses: &mut Vec<Span>,
+        cur_for_loops: &mut Vec<((FileId, Span), Ty)>,
+        cur_uses: &mut Vec<(FileId, Span)>,
         cur_scopes: &mut Vec<String>,
         visited: &mut Vec<usize>,
-        seen: &mut std::collections::HashSet<(Vec<Span>, Vec<Span>, Vec<String>)>,
+        seen: &mut std::collections::HashSet<(Vec<(FileId, Span)>, Vec<(FileId, Span)>, Vec<String>)>,
         out: &mut Vec<ReceiverSlotPlacement>,
     ) {
         self.meter.charge(visited.len().saturating_add(1));
@@ -2922,26 +2933,28 @@ impl<'a> Checker<'a> {
             return;
         }
         let Some(info) = self.components.get(comp) else { return };
+        let file = FileId(info.file);
         visited.push(comp);
-        self.scan_receiver_slot_placements(&info.view, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+        self.scan_receiver_slot_placements(file, &info.view, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
         visited.pop();
     }
 
     #[allow(clippy::too_many_arguments)]
     fn scan_receiver_slot_placements(
         &self,
+        file: FileId,
         nodes: &[ViewNode],
-        cur_for_loops: &mut Vec<(Span, Ty)>,
-        cur_uses: &mut Vec<Span>,
+        cur_for_loops: &mut Vec<((FileId, Span), Ty)>,
+        cur_uses: &mut Vec<(FileId, Span)>,
         cur_scopes: &mut Vec<String>,
         visited: &mut Vec<usize>,
-        seen: &mut std::collections::HashSet<(Vec<Span>, Vec<Span>, Vec<String>)>,
+        seen: &mut std::collections::HashSet<(Vec<(FileId, Span)>, Vec<(FileId, Span)>, Vec<String>)>,
         out: &mut Vec<ReceiverSlotPlacement>,
     ) {
         for node in self.meter.each(nodes) {
             match node {
                 ViewNode::Children { .. } => {
-                    let for_spans: Vec<Span> = self.meter.each(cur_for_loops.iter()).map(|(sp, _)| *sp).collect();
+                    let for_spans: Vec<(FileId, Span)> = self.meter.each(cur_for_loops.iter()).map(|(site, _)| *site).collect();
                     let scope_bytes: usize = self.meter.each(cur_scopes.iter()).map(String::len).sum();
                     self.meter.charge(for_spans.len().saturating_add(cur_uses.len()).saturating_add(scope_bytes).saturating_add(1));
                     let dedup_key = (for_spans, cur_uses.clone(), cur_scopes.clone());
@@ -2954,24 +2967,24 @@ impl<'a> Checker<'a> {
                     }
                 }
                 ViewNode::Element(el) => {
-                    self.scan_receiver_slot_placements(&el.children, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                    self.scan_receiver_slot_placements(file, &el.children, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                 }
                 ViewNode::If { then, otherwise, .. } => {
-                    self.scan_receiver_slot_placements(core::slice::from_ref(then.as_ref()), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                    self.scan_receiver_slot_placements(file, core::slice::from_ref(then.as_ref()), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                     if let Some(otherwise) = otherwise {
-                        self.scan_receiver_slot_placements(core::slice::from_ref(otherwise.as_ref()), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                        self.scan_receiver_slot_placements(file, core::slice::from_ref(otherwise.as_ref()), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                     }
                 }
                 ViewNode::Match { cases, .. } => {
                     for case in self.meter.each(cases) {
-                        self.scan_receiver_slot_placements(core::slice::from_ref(&case.shows), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                        self.scan_receiver_slot_placements(file, core::slice::from_ref(&case.shows), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                     }
                 }
                 ViewNode::Use(used) => {
                     if self.nodes_contain_children(&used.children) {
                         let pushed_id = if let Some(named) = &used.id {
                             self.meter.charge(named.text.len().saturating_add(1));
-                            cur_uses.push(used.span);
+                            cur_uses.push((file, used.span));
                             cur_scopes.push(named.text.clone());
                             true
                         } else {
@@ -2999,7 +3012,7 @@ impl<'a> Checker<'a> {
                             cur_for_loops.extend(outer.for_loops);
                             cur_uses.extend(outer.pinned_uses); // unmetered: charged above
                             cur_scopes.extend(outer.scopes); // unmetered: charged above
-                            self.scan_receiver_slot_placements(&used.children, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                            self.scan_receiver_slot_placements(file, &used.children, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                             cur_for_loops.truncate(saved_fors);
                             cur_uses.truncate(saved_uses);
                             cur_scopes.truncate(saved_scopes);
@@ -3011,9 +3024,9 @@ impl<'a> Checker<'a> {
                     }
                 }
                 ViewNode::For(row) => {
-                    cur_for_loops.push((row.span, row.key.ty.clone()));
+                    cur_for_loops.push(((file, row.span), row.key.ty.clone()));
                     if row.inline {
-                        self.scan_receiver_slot_placements(&row.body, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                        self.scan_receiver_slot_placements(file, &row.body, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                     } else if self.nodes_contain_children(&row.row.children) {
                         let pushed_scope = if let Some(named) = &row.row.id {
                             self.meter.charge(named.text.len().saturating_add(1));
@@ -3044,7 +3057,7 @@ impl<'a> Checker<'a> {
                             cur_for_loops.extend(outer.for_loops);
                             cur_uses.extend(outer.pinned_uses); // unmetered: charged above
                             cur_scopes.extend(outer.scopes); // unmetered: charged above
-                            self.scan_receiver_slot_placements(&row.row.children, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                            self.scan_receiver_slot_placements(file, &row.row.children, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                             cur_for_loops.truncate(saved_fors);
                             cur_uses.truncate(saved_uses);
                             cur_scopes.truncate(saved_scopes);
