@@ -3345,6 +3345,35 @@ component App
         "shared then handler must not trigger mutation.dead_none: {shared_warnings:?}"
     );
 
+    // 4b. Clearing a mutation (`m = none`) inside an exclusive `then` handler
+    //     queues a post-action clear while the action still reads the pre-action
+    //     snapshot, so a subsequent `match m` with a non-empty `case none` is
+    //     still dead and MUST emit `mutation.dead_none`.
+    let cleared_before_match = r#"shape Res
+  ok: boolean
+send ping(): Res  needs client
+component App
+  state ok = false
+  state err = false
+  mutation m: Res  then handle  else on_fail
+  action handle
+    m = none
+    match m
+      case some(r)
+        ok = r.ok
+      case none
+        err = true
+  action on_fail
+    err = true
+"#;
+    let cleared_checked = primer_compile::check(&[("main.pr", cleared_before_match)], "main").expect("cleared checks");
+    let (_, cleared_warnings) =
+        primer_compile::emit_with_warnings(&cleared_checked, &[("main.pr", cleared_before_match)], &HEADER);
+    assert!(
+        cleared_warnings.warnings.iter().any(|w| w.id == "mutation.dead_none"),
+        "m = none before match m in exclusive then handler must still warn mutation.dead_none: {cleared_warnings:?}"
+    );
+
     // 5. Global `parse_digits`, `parse_int`, `parse_number` runtime evaluation + shadowing.
     let parse_src = r#"component App
   derive a = parse_digits("04", 2) ?? -1

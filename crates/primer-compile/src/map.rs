@@ -3098,13 +3098,21 @@ mod flow {
         }
     }
 
+    /// Whether a queued mutation continuation runs on an answer (`then`) or a
+    /// transport failure (`else`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum ContinuationKind {
+        Then { takes_value: bool },
+        Else,
+    }
+
     /// Pending writes accumulated within a single root action transaction
     /// (relative to its read-only pre-action `snapshot`).
     #[derive(Debug, Clone)]
     struct DeltaBranch {
         pending: StateMap,
         spans: Vec<Extent>,
-        sends: Vec<(usize, usize, ExternId, Extent)>,
+        sends: Vec<(usize, usize, ExternId, ContinuationKind, Extent)>,
         exited: bool,
         co_pairs: Option<Rc<CoPairs>>,
         active_mutation: Option<usize>,
@@ -3235,6 +3243,15 @@ mod flow {
                 active_mutation: Some(mutation),
                 active_send_ext: Some(send_ext),
                 outcome_label: OutcomeLabel::Unset,
+            }
+        }
+
+        fn async_else(mutation: usize, send_ext: ExternId, label_id: u32) -> Self {
+            Self {
+                from_async: true,
+                active_mutation: Some(mutation),
+                active_send_ext: Some(send_ext),
+                outcome_label: OutcomeLabel::Exact(label_id),
             }
         }
     }
@@ -4674,7 +4691,7 @@ mod flow {
             let mut derive_cache = HashMap::new();
             let val = self.eval_expr(expr, &env, &mut derive_cache).set;
             let nav = self.eval_nav_expr(expr, Some(self.root), Some(lets), params);
-            let mutation_alias = self.mutation_alias_of(expr, lets);
+            let mutation_alias = self.mutation_alias_of(expr, lets, params);
             ArgVal {
                 val,
                 routes: nav.routes,
@@ -4684,7 +4701,12 @@ mod flow {
             }
         }
 
-        fn mutation_alias_of(&self, expr: &'p Expr, lets: &HashMap<usize, ArgVal>) -> Option<usize> {
+        fn mutation_alias_of(
+            &self,
+            expr: &'p Expr,
+            lets: &HashMap<usize, ArgVal>,
+            params: &[ArgVal],
+        ) -> Option<usize> {
             let inner = match &expr.kind {
                 ExprKind::Unwrap(inner) => inner.as_ref(),
                 _ => expr,
@@ -4692,6 +4714,7 @@ mod flow {
             match &inner.kind {
                 ExprKind::Read(Read::Mutation(m)) => Some(*m),
                 ExprKind::Read(Read::Let(local)) => lets.get(local).and_then(|arg| arg.mutation_alias),
+                ExprKind::Read(Read::Parameter(idx)) => params.get(*idx).and_then(|arg| arg.mutation_alias),
                 ExprKind::Read(Read::Matched(id)) => self.program.matched_subject(*id).and_then(|subj| match &subj.kind {
                     ExprKind::Read(Read::Mutation(m)) => Some(*m),
                     _ => None,
@@ -5130,8 +5153,8 @@ mod flow {
                 capture_guard,
                 ..ActionOutcome::default()
             };
-            let mut visited_then_actions: HashSet<(usize, usize, ExternId)> = HashSet::new();
-            let mut pending_then_queue: Vec<(usize, usize, ExternId, Vec<Extent>)> = Vec::new();
+            let mut visited_then_actions: HashSet<(usize, usize, ExternId, ContinuationKind)> = HashSet::new();
+            let mut pending_then_queue: Vec<(usize, usize, ExternId, ContinuationKind, Vec<Extent>)> = Vec::new();
             let empty_snapshot: StateMap = HashMap::new();
 
             for target in self.meter.each(targets) {
@@ -5178,24 +5201,41 @@ mod flow {
                 }
             }
 
-            // Expand async mutation `then` continuations (each `(mutation, then, send_ext)` visited once).
+            // Expand async mutation `then` / `else` continuations (each `(mutation, action, send_ext, kind)` visited once).
             let mut cursor = 0usize;
             while cursor < pending_then_queue.len() {
                 if !self.meter.charge(1) {
                     break;
                 }
-                let Some((mutation_idx, then_action, send_ext, then_spans)) = pending_then_queue.get(cursor).cloned() else {
+                let Some((mutation_idx, next_action, send_ext, kind, then_spans)) = pending_then_queue.get(cursor).cloned() else {
                     break;
                 };
                 cursor = cursor.saturating_add(1);
+                let bound_param = [ArgVal {
+                    val: ValSet::unknown(),
+                    routes: Vec::new(),
+                    router_changes: Vec::new(),
+                    direct_nav_alias: false,
+                    mutation_alias: Some(mutation_idx),
+                }];
+                let (params_slice, walk_ctx): (&[ArgVal], WalkCtx) = match kind {
+                    ContinuationKind::Then { takes_value } => (
+                        if takes_value { &bound_param[..] } else { &[] },
+                        WalkCtx::async_for(mutation_idx, send_ext),
+                    ),
+                    ContinuationKind::Else => (
+                        &[],
+                        WalkCtx::async_else(mutation_idx, send_ext, self.intern_outcome_label("failed")),
+                    ),
+                };
                 let committed = self.run_root_transaction(
-                    then_action,
+                    next_action,
                     &empty_snapshot,
                     None,
-                    &[],
+                    params_slice,
                     &then_spans,
                     &HashSet::new(),
-                    &WalkCtx::async_for(mutation_idx, send_ext),
+                    &walk_ctx,
                     &mut outcome,
                     &mut visited_then_actions,
                     &mut pending_then_queue,
@@ -5237,8 +5277,8 @@ mod flow {
             fired_tasks: &HashSet<usize>,
             ctx: &WalkCtx,
             outcome: &mut ActionOutcome,
-            visited_then_actions: &mut HashSet<(usize, usize, ExternId)>,
-            pending_then_queue: &mut Vec<(usize, usize, ExternId, Vec<Extent>)>,
+            visited_then_actions: &mut HashSet<(usize, usize, ExternId, ContinuationKind)>,
+            pending_then_queue: &mut Vec<(usize, usize, ExternId, ContinuationKind, Vec<Extent>)>,
         ) -> Vec<CommittedBranch> {
             let mut seen_actions: HashSet<usize> = HashSet::new();
             let mut action_cache: HashMap<ActionCacheKey, ActionSummary> = HashMap::new();
@@ -5263,11 +5303,11 @@ mod flow {
                 {
                     outcome.ambiguous_mutations.insert(m);
                 }
-                for (mutation_idx, then_action, send_ext, send_at) in self.meter.each(delta.sends) {
-                    if visited_then_actions.insert((mutation_idx, then_action, send_ext)) {
+                for (mutation_idx, next_action, send_ext, kind, send_at) in self.meter.each(delta.sends) {
+                    if visited_then_actions.insert((mutation_idx, next_action, send_ext, kind)) {
                         let mut then_spans = delta.spans.clone();
                         self.push_unique_span(&mut then_spans, send_at);
-                        pending_then_queue.push((mutation_idx, then_action, send_ext, then_spans));
+                        pending_then_queue.push((mutation_idx, next_action, send_ext, kind, then_spans));
                     } else {
                         outcome.duplicate_then = true;
                     }
@@ -5301,8 +5341,8 @@ mod flow {
             from_async: bool,
             outcome: &mut ActionOutcome,
             triggered_change_tasks: &mut HashSet<usize>,
-            visited_then_actions: &mut HashSet<(usize, usize, ExternId)>,
-            pending_then_queue: &mut Vec<(usize, usize, ExternId, Vec<Extent>)>,
+            visited_then_actions: &mut HashSet<(usize, usize, ExternId, ContinuationKind)>,
+            pending_then_queue: &mut Vec<(usize, usize, ExternId, ContinuationKind, Vec<Extent>)>,
         ) {
             let root_file = self.root.file.0;
             let mut frontier = self.compact_committed_branches(initial);
@@ -5395,11 +5435,11 @@ mod flow {
                             }
                             continue;
                         }
-                        for (mutation_idx, then_action, send_ext, send_at) in self.meter.each(delta.sends) {
-                            if visited_then_actions.insert((mutation_idx, then_action, send_ext)) {
+                        for (mutation_idx, next_action, send_ext, kind, send_at) in self.meter.each(delta.sends) {
+                            if visited_then_actions.insert((mutation_idx, next_action, send_ext, kind)) {
                                 let mut then_spans = delta.spans.clone();
                                 self.push_unique_span(&mut then_spans, send_at);
-                                pending_then_queue.push((mutation_idx, then_action, send_ext, then_spans));
+                                pending_then_queue.push((mutation_idx, next_action, send_ext, kind, then_spans));
                             } else {
                                 outcome.duplicate_then = true;
                             }
@@ -6117,16 +6157,19 @@ mod flow {
                         if let Some(decl) = self.root.mutations.get(*mutation) {
                             let send_at = at(root_file, *span);
                             if let Some(then_action) = decl.then {
+                                let kind = ContinuationKind::Then {
+                                    takes_value: decl.then_takes_value,
+                                };
                                 for branch in self.meter.each(&mut branches) {
                                     if !branch.exited {
-                                        branch.sends.push((*mutation, then_action, *ext, send_at));
+                                        branch.sends.push((*mutation, then_action, *ext, kind, send_at));
                                     }
                                 }
                             }
                             if let Some(else_action) = decl.else_action {
                                 for branch in self.meter.each(&mut branches) {
                                     if !branch.exited {
-                                        branch.sends.push((*mutation, else_action, *ext, send_at));
+                                        branch.sends.push((*mutation, else_action, *ext, ContinuationKind::Else, send_at));
                                     }
                                 }
                             }
@@ -6135,7 +6178,7 @@ mod flow {
                     Step::If { span, condition, then, otherwise } => {
                         let outcome_check = ctx
                             .active_mutation
-                            .and_then(|m| self.mutation_outcome_check(m, ctx.active_send_ext, condition, lets));
+                            .and_then(|m| self.mutation_outcome_check(m, ctx.active_send_ext, condition, lets, params));
                         let then_ctx = match outcome_check {
                             Some(check) => WalkCtx {
                                 from_async: ctx.from_async,
@@ -6393,13 +6436,14 @@ mod flow {
             send_ext: Option<ExternId>,
             condition: &'p Expr,
             lets: &HashMap<usize, ArgVal>,
+            params: &[ArgVal],
         ) -> Option<OutcomeCheck> {
             let ExprKind::Binary { operator: Operator::Equal, left, right } = &condition.kind else {
                 return None;
             };
-            let (field_index, word) = if let Some(idx) = self.expr_mutation_field_index(left, lets, mutation_idx) {
+            let (field_index, word) = if let Some(idx) = self.expr_mutation_field_index(left, lets, params, mutation_idx) {
                 (idx, self.expr_status_word(right)?)
-            } else if let Some(idx) = self.expr_mutation_field_index(right, lets, mutation_idx) {
+            } else if let Some(idx) = self.expr_mutation_field_index(right, lets, params, mutation_idx) {
                 (idx, self.expr_status_word(left)?)
             } else {
                 return None;
@@ -6423,12 +6467,13 @@ mod flow {
             &self,
             expr: &'p Expr,
             lets: &HashMap<usize, ArgVal>,
+            params: &[ArgVal],
             mutation_idx: usize,
         ) -> Option<usize> {
             let ExprKind::Field { of, field: Field::Shape { index, .. } } = &expr.kind else {
                 return None;
             };
-            (self.mutation_alias_of(of, lets) == Some(mutation_idx)).then_some(*index)
+            (self.mutation_alias_of(of, lets, params) == Some(mutation_idx)).then_some(*index)
         }
 
         fn expr_status_word(&self, expr: &'p Expr) -> Option<&'p str> {
@@ -14816,5 +14861,97 @@ preview "WrappedAndOmitted"
         let json = host.map.json();
         assert!(json.contains(r#""omitted":true"#), "{json}");
         assert!(json.contains(r#""defaultedFields":["label"]"#), "{json}");
+    }
+
+    #[test]
+    fn wave3_flow_words_for_parameterized_then_and_else_handlers() {
+        let source = r#"
+use product, purchase, restore, Purchase from "nux/store"
+
+routes nav
+  paywall "/"
+  done "/done"
+  offline "/offline"
+
+component App
+  resource annual_product = product(ios="pro.yearly", android="pro:yearly")
+  mutation bought: Purchase  then settled  else on_offline
+
+  action buy
+    send bought = purchase(annual_product)
+
+  action do_restore
+    send bought = restore()
+
+  action settled(r: Purchase)
+    if r.status == "completed"
+      nav = replace(nav, path("done"))
+
+  action on_offline(err: Failure)
+    if err.code == "offline"
+      nav = replace(nav, path("offline"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "paywall"
+        Paywall(buy=buy, do_restore=do_restore)
+      if e.name == "done"
+        Done
+      if e.name == "offline"
+        Offline
+
+component Paywall
+  props
+    buy: action
+    do_restore: action
+  view
+    column
+      button id="buy" press=buy
+        text "Buy"
+      button id="restore" press=do_restore
+        text "Restore"
+
+component Done
+  view
+    text "Done"
+
+component Offline
+  view
+    text "Offline"
+"#;
+        let files = [("main.pr", source)];
+        let program = check(&files, "main").unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
+        let header = Header { app: "app", experience: "wave3-flow-words", version: 1 };
+        let host = emit_for_host(&program, &files, &header).unwrap_or_else(|refused| panic!("{}", refused.text(&files)));
+        let flow = &host.map.flow;
+
+        let done_id = host.map.components.iter().find(|c| c.name == "Done").expect("Done").component;
+        let offline_id = host.map.components.iter().find(|c| c.name == "Offline").expect("Offline").component;
+
+        let done_outcomes: Vec<Option<&str>> = flow
+            .lines
+            .iter()
+            .filter(|line| line.to == done_id)
+            .map(|line| line.outcome.as_deref())
+            .collect();
+        assert_eq!(
+            done_outcomes,
+            vec![Some("Bought"), Some("Restored")],
+            "1-arg `then` handler must preserve Bought/Restored outcome labels: {:#?}",
+            flow.lines
+        );
+
+        let offline_outcomes: Vec<Option<&str>> = flow
+            .lines
+            .iter()
+            .filter(|line| line.to == offline_id)
+            .map(|line| line.outcome.as_deref())
+            .collect();
+        assert_eq!(
+            offline_outcomes,
+            vec![Some("Failed"), Some("Failed")],
+            "`else` handler navigations must be labeled Failed: {:#?}",
+            flow.lines
+        );
     }
 }
