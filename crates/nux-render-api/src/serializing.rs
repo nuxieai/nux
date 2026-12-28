@@ -412,6 +412,7 @@ impl Factory for SerializingFactory {
             additiveness: 0.0,
             blend_mode: BlendMode::SrcOver,
             shader_id: None,
+            shader_known: true,
             shader_transform: Mat2D::IDENTITY,
         })
     }
@@ -532,6 +533,7 @@ struct SerializingRenderPaint {
     additiveness: f32,
     blend_mode: BlendMode,
     shader_id: Option<u64>,
+    shader_known: bool,
     shader_transform: Mat2D,
 }
 
@@ -573,6 +575,11 @@ impl RenderPaint for SerializingRenderPaint {
         if self.color != value || !self.color_known {
             self.color = value;
             self.color_known = true;
+            // `RiveRenderPaint::color` clears its active gradient on replay, so
+            // stop trusting a previously installed shader after emitting COLOR.
+            if self.shader_id.is_some() {
+                self.shader_known = false;
+            }
             self.write_uint(COLOR, u64::from(value));
         }
     }
@@ -636,8 +643,9 @@ impl RenderPaint for SerializingRenderPaint {
                 .expect("SerializingFactory requires SerializingRenderShader")
                 .id
         });
-        if self.shader_id != id {
+        if self.shader_id != id || !self.shader_known {
             self.shader_id = id;
+            self.shader_known = true;
             // Backends are free to disturb the solid color when the shader
             // moves (RiveRenderPaint switches paint type / resets simple color),
             // so stop trusting the cached color after any shader transition.
@@ -1246,13 +1254,20 @@ mod tests {
         let g1 = ser.make_linear_gradient(0.0, 0.0, 10.0, 0.0, &[0xffff_0000, 0xff00_00ff], &[0.0, 1.0]);
         let g2 = ser.make_linear_gradient(0.0, 0.0, 10.0, 0.0, &[0xff00_ff00, 0xff00_00ff], &[0.0, 1.0]);
         let mut paint = ser.make_render_paint();
-        // 1. Default opaque black color override after installing a shader must emit COLOR.
+        // 0. Solid-only paint calling shader(None) must keep eliding SHADER.
+        paint.color(0xff22_3344);
+        paint.shader(None);
+        // 1. Default opaque black color override after installing a shader must emit COLOR,
+        //    and rebinding the SAME shader afterward must re-emit SHADER.
         paint.shader(Some(g1.as_ref()));
         paint.color(0xff00_0000);
-        // 2. Non-default color followed by shader rebind and the SAME color must emit COLOR again.
+        paint.shader(Some(g1.as_ref()));
+        // 2. Non-default color followed by shader rebind, the SAME color, and same-shader rebind
+        //    must emit COLOR and SHADER in exact order.
         paint.color(0xff11_2233);
         paint.shader(Some(g2.as_ref()));
         paint.color(0xff11_2233);
+        paint.shader(Some(g2.as_ref()));
 
         let bytes = ser.bytes().to_vec();
         let ops = Rc::new(RefCell::new(Vec::new()));
@@ -1272,11 +1287,14 @@ mod tests {
         assert_eq!(
             *ops.borrow(),
             vec![
+                ReplayOp::Color(0xff22_3344),
                 ReplayOp::Shader(Some(0)),
                 ReplayOp::Color(0xff00_0000),
+                ReplayOp::Shader(Some(0)),
                 ReplayOp::Color(0xff11_2233),
                 ReplayOp::Shader(Some(1)),
                 ReplayOp::Color(0xff11_2233),
+                ReplayOp::Shader(Some(1)),
             ]
         );
     }
