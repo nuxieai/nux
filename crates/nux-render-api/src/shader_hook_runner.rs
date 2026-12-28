@@ -2400,6 +2400,7 @@ impl ShaderHookGpuCache {
 
         if transient_front.is_none() {
             let old_front_ptr = state.front.as_ref().map(|t| Rc::as_ptr(&t.canvas));
+            let old_front_dims = state.front.as_ref().map(|t| (t.width, t.height));
             let front_reallocated = ensure_retained_target_with_policy_and_budget_and_pool(
                 factory,
                 &ore,
@@ -2418,7 +2419,10 @@ impl ShaderHookGpuCache {
             }
             if uses_final_feedback {
                 let old_prev_ptr = state.prev.as_ref().map(|t| Rc::as_ptr(&t.canvas));
-                let prev_reallocated = ensure_retained_target_with_policy_and_budget_and_pool(
+                // `state.prev` is read-only (`nux_prev`) during this pass, so
+                // keep it intact when its dimensions match even while another
+                // deferred frame is in flight (only detaching written `front`).
+                let prev_reallocated = ensure_retained_target_with_policy_and_budget_and_pool_ex(
                     factory,
                     &ore,
                     &mut state.prev,
@@ -2427,6 +2431,7 @@ impl ShaderHookGpuCache {
                     None,
                     MAX_SHADER_AGGREGATE_TARGET_BYTES,
                     output_pool.as_deref_mut(),
+                    true,
                 )?;
                 if prev_reallocated {
                     allocated_surface_resource = true;
@@ -2434,7 +2439,9 @@ impl ShaderHookGpuCache {
                         state.evict_canvas_ptr(ptr);
                     }
                 }
-                if front_reallocated || prev_reallocated {
+                if prev_reallocated
+                    || (front_reallocated && old_front_dims != Some((final_w, final_h)))
+                {
                     state.prev_valid = false;
                 }
             } else {
@@ -2504,6 +2511,10 @@ impl ShaderHookGpuCache {
                         .named_pass_targets
                         .get(pass_name)
                         .map(|t| Rc::as_ptr(&t.canvas));
+                    let old_named_dims = state
+                        .named_pass_targets
+                        .get(pass_name)
+                        .map(|t| (t.width, t.height));
                     let front_reallocated = ensure_named_pass_target_with_pool(
                         factory,
                         &ore,
@@ -2512,6 +2523,7 @@ impl ShaderHookGpuCache {
                         step.width,
                         step.height,
                         output_pool.as_deref_mut(),
+                        false,
                     )?;
                     if front_reallocated {
                         allocated_surface_resource = true;
@@ -2532,6 +2544,7 @@ impl ShaderHookGpuCache {
                             step.width,
                             step.height,
                             output_pool.as_deref_mut(),
+                            true,
                         )?;
                         if prev_reallocated {
                             allocated_surface_resource = true;
@@ -2539,7 +2552,10 @@ impl ShaderHookGpuCache {
                                 state.evict_canvas_ptr(ptr);
                             }
                         }
-                        if front_reallocated || prev_reallocated {
+                        if prev_reallocated
+                            || (front_reallocated
+                                && old_named_dims != Some((step.width, step.height)))
+                        {
                             state.named_pass_prev_valid.remove(pass_name);
                         }
                     }
@@ -3676,6 +3692,7 @@ pub(crate) fn make_render_target_texture_and_view(
     Ok((tex, view))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ensure_named_pass_target_with_pool<'p>(
     factory: &mut dyn Factory,
     ore: &OreContextHandle,
@@ -3684,9 +3701,10 @@ fn ensure_named_pass_target_with_pool<'p>(
     width: u32,
     height: u32,
     pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+    allow_reuse_while_in_flight: bool,
 ) -> Result<bool, String> {
     let mut existing = map.remove(pass_name);
-    let reallocated = ensure_retained_target_with_policy_and_budget_and_pool(
+    let reallocated = ensure_retained_target_with_policy_and_budget_and_pool_ex(
         factory,
         ore,
         &mut existing,
@@ -3695,6 +3713,7 @@ fn ensure_named_pass_target_with_pool<'p>(
         None,
         MAX_SHADER_AGGREGATE_TARGET_BYTES,
         pool,
+        allow_reuse_while_in_flight,
     )?;
     if let Some(target) = existing {
         map.insert(pass_name.to_owned(), target);
@@ -4030,6 +4049,23 @@ pub(crate) fn ensure_retained_target_with_policy_and_budget_and_pool<'p>(
     max_bytes: u64,
     pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
 ) -> Result<bool, String> {
+    ensure_retained_target_with_policy_and_budget_and_pool_ex(
+        factory, ore, slot, width, height, policy, max_bytes, pool, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_retained_target_with_policy_and_budget_and_pool_ex<'p>(
+    factory: &mut dyn Factory,
+    ore: &OreContextHandle,
+    slot: &mut Option<RetainedTarget>,
+    width: u32,
+    height: u32,
+    policy: Option<CapacityReusePolicy>,
+    max_bytes: u64,
+    pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+    allow_reuse_while_in_flight: bool,
+) -> Result<bool, String> {
     let max_dim = factory
         .canvas_content_host()
         .map_or(4096, |h| h.borrow().max_canvas_dim())
@@ -4038,7 +4074,16 @@ pub(crate) fn ensure_retained_target_with_policy_and_budget_and_pool<'p>(
         .as_ref()
         .map(|t| (t.width, t.height, t.active_width, t.active_height, t.shrink_streak));
     let decision = plan_bucketed_target(prev, width, height, max_dim, max_bytes, policy);
-    apply_retained_target_decision_with_pool(factory, ore, slot, width, height, decision, pool)
+    apply_retained_target_decision_with_pool_ex(
+        factory,
+        ore,
+        slot,
+        width,
+        height,
+        decision,
+        pool,
+        allow_reuse_while_in_flight,
+    )
 }
 
 /// Applies a previously planned [`BucketedTargetDecision`] to `slot`.
@@ -4057,6 +4102,10 @@ pub(crate) fn apply_retained_target_decision(
 /// Applies a previously planned [`BucketedTargetDecision`] to `slot`, adopting
 /// matching idle canvases from `pool` when available and recycling replaced
 /// canvases back into `pool` (after dropping their ORE target views).
+///
+/// Whenever `slot` still has an outstanding in-flight deferred frame lease, a
+/// `Reuse` decision is promoted to a fresh allocation/adoption so the caller
+/// never overwrites pixels still referenced by an un-replayed screen draw.
 pub(crate) fn apply_retained_target_decision_with_pool<'p>(
     factory: &mut dyn Factory,
     ore: &OreContextHandle,
@@ -4064,12 +4113,42 @@ pub(crate) fn apply_retained_target_decision_with_pool<'p>(
     width: u32,
     height: u32,
     decision: BucketedTargetDecision,
+    pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+) -> Result<bool, String> {
+    apply_retained_target_decision_with_pool_ex(
+        factory, ore, slot, width, height, decision, pool, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_retained_target_decision_with_pool_ex<'p>(
+    factory: &mut dyn Factory,
+    ore: &OreContextHandle,
+    slot: &mut Option<RetainedTarget>,
+    width: u32,
+    height: u32,
+    decision: BucketedTargetDecision,
     mut pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+    allow_reuse_while_in_flight: bool,
 ) -> Result<bool, String> {
     let current_token = factory
         .canvas_content_host()
         .and_then(|h| h.borrow().deferred_frame_commit_token());
-    match decision {
+    let effective_decision = match decision {
+        BucketedTargetDecision::Reuse { .. }
+            if !allow_reuse_while_in_flight
+                && slot
+                    .as_ref()
+                    .is_some_and(|t| t.last_deferred_leases.is_in_flight()) =>
+        {
+            BucketedTargetDecision::Allocate {
+                backing_w: width,
+                backing_h: height,
+            }
+        }
+        other => other,
+    };
+    match effective_decision {
         BucketedTargetDecision::Reuse { new_shrink_streak } => {
             if let Some(t) = slot.as_mut() {
                 t.active_width = width;

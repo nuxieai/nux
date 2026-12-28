@@ -3333,6 +3333,83 @@ fn deferred_frame_commit_token_tracks_ore_replay_success_and_failure() {
         "reset_frame without snapshot_frame must mark the prior frame token abandoned"
     );
 
+    // 5b. Multiple snapshots from an unreset session keep the token in-flight
+    //     until EVERY snapshot finishes (a failed first replay must NOT release
+    //     canvases still needed by a second snapshot awaiting replay!).
+    {
+        use nux_renderer::deferred::cmd::deferred_replayer::snapshot_frame;
+        let mut r = session.make_screen_renderer(0);
+        r.save();
+        r.restore();
+        drop(r);
+        let ore = session.ore().expect("recording ore");
+        let _ = ore
+            .borrow_mut()
+            .makeSampler(&nux_ore_metal::types::SamplerDesc::default());
+        session.flush_interleaved_ore();
+        let snap1 = snapshot_frame(&mut session);
+        let snap2 = snapshot_frame(&mut session);
+        session.reset_frame();
+        assert!(snap1.frame_commit_token.is_in_flight());
+        // Replay snap1 with a failing sink: snap2 is STILL awaiting replay, so
+        // the shared token MUST remain `is_in_flight() == true`!
+        replayer.replay_frame(&snap1, &mut bad_sink);
+        assert!(
+            !snap1.frame_commit_token.is_committed(),
+            "failed first snapshot must not commit token"
+        );
+        assert!(
+            snap1.frame_commit_token.is_in_flight(),
+            "failed first snapshot must NOT clear in-flight lease while snap2 still awaits replay"
+        );
+        // Once snap2 replays cleanly, the token commits AND leaves in-flight!
+        replayer.replay_frame(&snap2, &mut ok_sink);
+        assert!(
+            snap2.frame_commit_token.is_committed() && !snap2.frame_commit_token.is_in_flight(),
+            "completing the final snapshot must commit and clear in-flight status"
+        );
+    }
+
+    // 5c. Dropping the last `DeferredSession` while a caller still retains
+    //     `make_screen_renderer` / `screen_renderer` (which hold `SessionRouting`)
+    //     MUST immediately retire the recording guard (unpinning canvases) while
+    //     preserving any actual `DeferredFrame` snapshot guard!
+    {
+        use nux_renderer::deferred::cmd::deferred_replayer::snapshot_frame;
+        // Case A: retained renderers, NO snapshot -> dropping session marks abandoned!
+        let ephem_a = DeferredSession::with_caps(caps);
+        let kept_box_r = ephem_a.make_screen_renderer(0);
+        let kept_shared_r = ephem_a.screen_renderer(1);
+        let tok_a = ephem_a
+            .deferred_frame_commit_token()
+            .expect("ephem_a token");
+        assert!(tok_a.is_in_flight());
+        drop(ephem_a);
+        assert!(
+            tok_a.is_abandoned() && !tok_a.is_in_flight(),
+            "dropping last DeferredSession must mark token abandoned even while retained screen renderers stay alive"
+        );
+        drop((kept_box_r, kept_shared_r));
+
+        // Case B: retained renderers + live snapshot -> dropping session keeps token
+        //         in-flight until the snapshot itself replays or drops!
+        let mut ephem_b = DeferredSession::with_caps(caps);
+        let kept_r_b = ephem_b.make_screen_renderer(0);
+        let snap_b = snapshot_frame(&mut ephem_b);
+        let tok_b = std::sync::Arc::clone(&snap_b.frame_commit_token);
+        drop(ephem_b);
+        assert!(
+            tok_b.is_in_flight(),
+            "live snapshot must remain in-flight after session drops"
+        );
+        drop(snap_b);
+        assert!(
+            tok_b.is_abandoned() && !tok_b.is_in_flight(),
+            "dropping final snapshot must immediately mark token abandoned even while renderer stays alive"
+        );
+        drop(kept_r_b);
+    }
+
     // 6. Real FilterGpuCache + DeferredSession + DeferredReplayer:
     //    - Abandoning cold Frame 0 leaves `frame_commit_token == false`.
     //    - Replaying Frame 1 WITHOUT clearing `FilterGpuCache` hits missing

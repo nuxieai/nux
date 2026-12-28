@@ -8,7 +8,7 @@ use std::{
     rc::{Rc, Weak},
     sync::{
         Arc, Weak as SyncWeak,
-        atomic::{AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
 };
 
@@ -37,6 +37,7 @@ use crate::{
 pub struct DeferredFrameCommitToken {
     state: AtomicU8,
     active_producers: AtomicUsize,
+    has_producer_guards: bool,
 }
 
 impl DeferredFrameCommitToken {
@@ -44,21 +45,23 @@ impl DeferredFrameCommitToken {
     const STATE_COMMITTED: u8 = 1;
     const STATE_ABANDONED: u8 = 2;
 
-    /// Creates a new pending (in-flight, uncommitted) deferred frame token.
+    /// Creates a new pending (in-flight, uncommitted) standalone deferred frame token.
     #[inline]
     pub fn new_pending() -> Self {
         Self {
             state: AtomicU8::new(Self::STATE_PENDING),
             active_producers: AtomicUsize::new(0),
+            has_producer_guards: false,
         }
     }
 
-    /// Creates an already-committed deferred frame token (primarily for tests).
+    /// Creates an already-committed standalone deferred frame token (primarily for tests).
     #[inline]
     pub fn new_committed() -> Self {
         Self {
             state: AtomicU8::new(Self::STATE_COMMITTED),
             active_producers: AtomicUsize::new(0),
+            has_producer_guards: false,
         }
     }
 
@@ -68,11 +71,16 @@ impl DeferredFrameCommitToken {
         self.state.load(Ordering::Acquire) == Self::STATE_COMMITTED
     }
 
-    /// Returns `true` while the deferred frame is still open for recording or
-    /// awaiting replay (neither committed nor abandoned).
+    /// Returns `true` while any recording or snapshot producer for this deferred
+    /// frame is still open/awaiting replay (or, for standalone tokens without
+    /// producer guards, while the state is `PENDING`).
     #[inline]
     pub fn is_in_flight(&self) -> bool {
-        self.state.load(Ordering::Acquire) == Self::STATE_PENDING
+        if self.has_producer_guards {
+            self.active_producers.load(Ordering::Acquire) > 0
+        } else {
+            self.state.load(Ordering::Acquire) == Self::STATE_PENDING
+        }
     }
 
     /// Returns `true` when the deferred frame was abandoned or failed replay/submission.
@@ -81,22 +89,20 @@ impl DeferredFrameCommitToken {
         self.state.load(Ordering::Acquire) == Self::STATE_ABANDONED
     }
 
-    /// Marks the deferred frame as cleanly committed (`is_committed() == true`,
-    /// `is_in_flight() == false`).
+    /// Marks the deferred frame as cleanly committed (`is_committed() == true`).
     #[inline]
     pub fn mark_committed(&self) {
         self.state.store(Self::STATE_COMMITTED, Ordering::Release);
     }
 
     /// Marks the deferred frame as abandoned/failed (`is_committed() == false`,
-    /// `is_in_flight() == false`), immediately unpinning any pooled canvases
-    /// regardless of external strong references held by caches.
+    /// `is_abandoned() == true`).
     #[inline]
     pub fn mark_abandoned(&self) {
         self.state.store(Self::STATE_ABANDONED, Ordering::Release);
     }
 
-    /// Completes replay of the deferred frame, marking it committed on `true`
+    /// Completes replay of a standalone token, marking it committed on `true`
     /// and abandoned on `false`.
     #[inline]
     pub fn finish(&self, committed: bool) {
@@ -114,16 +120,19 @@ impl Default for DeferredFrameCommitToken {
     }
 }
 
-/// RAII producer guard owning the in-flight lifetime of a
+/// RAII producer guard owning one outstanding recording or snapshot lease on a
 /// [`DeferredFrameCommitToken`].
 ///
-/// Held by the active recording `DeferredSession` and cloned into any
-/// snapshotted `DeferredFrame`. When the last producer guard for a frame drops
-/// while the token is still `PENDING`, it transitions the token to `ABANDONED`
-/// (without ever overwriting `COMMITTED`) so pooled canvases release on the
-/// next frame even when culled caches retain strong token references.
+/// Held by the active `DeferredSession` (tied to the session handle lifetime,
+/// not retained screen renderers) and cloned into each snapshotted
+/// `DeferredFrame`. Every guard retires at most once via [`Self::finish`],
+/// [`Self::retire`], or `Drop`; the token stays `is_in_flight() == true` until
+/// ALL outstanding recording and snapshot guards have retired, and transitions
+/// `PENDING -> ABANDONED` (never overwriting `COMMITTED`) when the last guard
+/// retires without committing.
 pub struct DeferredFrameProducerGuard {
     token: Arc<DeferredFrameCommitToken>,
+    retired: AtomicBool,
 }
 
 impl DeferredFrameProducerGuard {
@@ -131,13 +140,45 @@ impl DeferredFrameProducerGuard {
         let token = Arc::new(DeferredFrameCommitToken {
             state: AtomicU8::new(DeferredFrameCommitToken::STATE_PENDING),
             active_producers: AtomicUsize::new(1),
+            has_producer_guards: true,
         });
-        Self { token }
+        Self {
+            token,
+            retired: AtomicBool::new(false),
+        }
     }
 
     #[inline]
     pub fn token(&self) -> Arc<DeferredFrameCommitToken> {
         Arc::clone(&self.token)
+    }
+
+    /// Records the replay outcome for this specific producer (`committed`) and
+    /// retires its in-flight lease without prematurely releasing other
+    /// outstanding snapshots sharing the same token.
+    #[inline]
+    pub fn finish(&self, committed: bool) {
+        if committed {
+            self.token.mark_committed();
+        }
+        self.retire();
+    }
+
+    /// Retires this producer's in-flight lease idempotently; if this was the
+    /// final live producer and the token is still `PENDING`, transitions it to
+    /// `ABANDONED`.
+    #[inline]
+    pub fn retire(&self) {
+        if !self.retired.swap(true, Ordering::AcqRel)
+            && self.token.active_producers.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            let _ = self.token.state.compare_exchange(
+                DeferredFrameCommitToken::STATE_PENDING,
+                DeferredFrameCommitToken::STATE_ABANDONED,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
     }
 }
 
@@ -152,20 +193,14 @@ impl Clone for DeferredFrameProducerGuard {
         self.token.active_producers.fetch_add(1, Ordering::Relaxed);
         Self {
             token: Arc::clone(&self.token),
+            retired: AtomicBool::new(false),
         }
     }
 }
 
 impl Drop for DeferredFrameProducerGuard {
     fn drop(&mut self) {
-        if self.token.active_producers.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let _ = self.token.state.compare_exchange(
-                DeferredFrameCommitToken::STATE_PENDING,
-                DeferredFrameCommitToken::STATE_ABANDONED,
-                Ordering::Release,
-                Ordering::Relaxed,
-            );
-        }
+        self.retire();
     }
 }
 
