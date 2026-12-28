@@ -1053,9 +1053,16 @@ fn default_value_for_type(
 /// `(...)`, `[...]`, `{...}` delimiters.
 fn parse_answer_field_literals(source_span_text: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
-    let Some((_, rest)) = source_span_text.split_once("answers") else {
+    let trimmed = source_span_text.trim_start();
+    let Some((_, after_ext)) = trimmed.split_once(char::is_whitespace) else {
         return map;
     };
+    let Some(rest) = after_ext.trim_start().strip_prefix("answers") else {
+        return map;
+    };
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return map;
+    }
     let bytes = rest.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -1474,55 +1481,81 @@ fn verify_failing_repro(
     last_line.is_some_and(|line| failure.at.line == line)
 }
 
-fn canonical_causal_prefix(prefix_lines: &[String]) -> String {
-    let mut normalized: Vec<String> = Vec::new();
-    let mut idx = 0usize;
-    while let Some(raw) = prefix_lines.get(idx) {
-        let trimmed = raw.trim();
-        idx = idx.saturating_add(1);
-        if trimmed.is_empty() || trimmed.starts_with("expect ") {
-            continue;
+#[derive(Debug, Clone, PartialEq)]
+enum CausalStep {
+    StoryStep(usize),
+    ReplyFields(String, Vec<Value>),
+    ReplyOne(String, Value),
+    Fail(String, usize),
+}
+
+fn is_expect_act(act: &Act) -> bool {
+    matches!(
+        act,
+        Act::ExpectRoute(_)
+            | Act::ExpectEntry(_)
+            | Act::ExpectOwed(_)
+            | Act::ExpectHeld(_)
+            | Act::ExpectEnded
+            | Act::ExpectState { .. }
+            | Act::ExpectSaved { .. }
+            | Act::ExpectAsked { .. }
+            | Act::ExpectRead { .. }
+            | Act::ExpectConstant { .. }
+            | Act::ExpectConstantRead { .. }
+            | Act::ExpectText { .. }
+            | Act::ExpectHas(_)
+            | Act::ExpectMissing(_)
+            | Act::ExpectFocused(_)
+            | Act::ExpectSent { .. }
+            | Act::ExpectNotSent { .. }
+            | Act::ExpectCalled { .. }
+            | Act::ExpectNotCalled { .. }
+            | Act::ExpectHaptic { .. }
+            | Act::ExpectNotHaptic { .. }
+            | Act::ExpectStatusBar(_)
+            | Act::ExpectHomeBar(_)
+    )
+}
+
+fn causal_step_of(plan: &Plan, step_idx: usize, act: &Act) -> Option<CausalStep> {
+    if is_expect_act(act) {
+        return None;
+    }
+    Some(match act {
+        Act::Reply { ext, reply: ReplyParts::Fields(values) } => {
+            CausalStep::ReplyFields(extern_name(plan, *ext), values.clone())
         }
-        if let Some((head, _)) = trimmed.split_once(" answers") {
-            let mut combined = trimmed.to_owned();
-            // Fold multiline `field=value` continuations of an `answers` step.
-            while let Some(next_raw) = prefix_lines.get(idx) {
-                let next = next_raw.trim();
-                let is_continuation = !next.is_empty()
-                    && !next.starts_with("expect ")
-                    && !next.starts_with("given ")
-                    && !next.contains(" answers")
-                    && !next.contains(" fails ")
-                    && next
-                        .split_whitespace()
-                        .next()
-                        .is_some_and(|tok| tok.contains('=') || next.starts_with(|c: char| c.is_ascii_alphanumeric()) && next.contains('='));
-                // Only treat lines as continuations when the first token is `<ident>=...`
-                // or `<ident> = ...` (not a step verb like `event`, `tap`, `type`, etc.).
-                let first_word = next.split_whitespace().next().unwrap_or("");
-                let looks_like_field_assign = is_continuation
-                    && (first_word.contains('=')
-                        || next
-                            .strip_prefix(first_word)
-                            .is_some_and(|rest| rest.trim_start().starts_with('=')));
-                if !looks_like_field_assign {
-                    break;
-                }
-                combined.push(' ');
-                combined.push_str(next);
-                idx = idx.saturating_add(1);
+        Act::Reply { ext, reply: ReplyParts::One(value) } => {
+            CausalStep::ReplyOne(extern_name(plan, *ext), value.clone())
+        }
+        Act::Fail { ext, code, .. } => CausalStep::Fail(extern_name(plan, *ext), *code),
+        _ => CausalStep::StoryStep(step_idx),
+    })
+}
+
+fn causal_key(steps: &[CausalStep]) -> String {
+    let mut out = String::new();
+    for (idx, step) in steps.iter().enumerate() {
+        if idx > 0 {
+            out.push(';');
+        }
+        match step {
+            CausalStep::StoryStep(i) => {
+                let _ = write!(out, "S:{i}");
             }
-            let fields = parse_answer_field_literals(&combined);
-            let canonical_args: Vec<String> = fields
-                .into_iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect();
-            normalized.push(format!("{} answers {}", head.trim(), canonical_args.join(" ")));
-        } else {
-            normalized.push(trimmed.to_owned());
+            CausalStep::ReplyFields(ext, vals) => {
+                let _ = write!(out, "RF:{ext}:{vals:?}");
+            }
+            CausalStep::ReplyOne(ext, val) => {
+                let _ = write!(out, "RO:{ext}:{val:?}");
+            }
+            CausalStep::Fail(ext, code) => {
+                let _ = write!(out, "F:{ext}:{code}");
+            }
         }
     }
-    normalized.join("\n")
+    out
 }
 
 struct StoryExplorer<'a> {
@@ -1575,6 +1608,7 @@ impl<'a> StoryExplorer<'a> {
         trigger: ExploreTrigger,
         codes: Vec<String>,
         prefix_lines: &[String],
+        causal_steps: &[CausalStep],
         trigger_step: String,
         fault_code: FaultCode,
     ) {
@@ -1585,7 +1619,7 @@ impl<'a> StoryExplorer<'a> {
                 Self::target_dedup_tag(call.target),
                 ext_name,
                 outcome_label,
-                canonical_causal_prefix(prefix_lines)
+                causal_key(causal_steps)
             ),
         );
         if !self.seen_keys.insert(dedup) {
@@ -1689,7 +1723,7 @@ impl<'a> StoryExplorer<'a> {
         depth: usize,
         step_line: u32,
         failing_ext: &str,
-        prefix_lines: &[String],
+        causal_steps: &[CausalStep],
         el: &Element,
         dedup_group: &str,
         verified: Vec<(String, String)>,
@@ -1705,7 +1739,7 @@ impl<'a> StoryExplorer<'a> {
                 Self::target_dedup_tag(call.target),
                 failing_ext,
                 target_text,
-                canonical_causal_prefix(prefix_lines)
+                causal_key(causal_steps)
             ),
         );
         if !self.seen_keys.insert(dedup) {
@@ -1746,7 +1780,9 @@ impl<'a> StoryExplorer<'a> {
         step_line: u32,
         prefix_lines: &[String],
         call_checked_prefix: &[String],
+        causal_steps: &[CausalStep],
         extra_step: &str,
+        extra_causal: CausalStep,
         recovery_element: Option<&Element>,
         recovery_expect_extern: Option<&str>,
     ) {
@@ -1772,6 +1808,8 @@ impl<'a> StoryExplorer<'a> {
         next_prefix.push(extra_step.to_owned());
         let mut next_checked = call_checked_prefix.to_vec();
         next_checked.push(extra_step.to_owned());
+        let mut next_causal = causal_steps.to_vec();
+        next_causal.push(extra_causal);
         for next_call in new_calls {
             self.explore_pending_call(
                 branch,
@@ -1780,6 +1818,7 @@ impl<'a> StoryExplorer<'a> {
                 step_line,
                 &next_prefix,
                 &next_checked,
+                &next_causal,
                 recovery_element,
                 recovery_expect_extern,
                 true,
@@ -1797,6 +1836,7 @@ impl<'a> StoryExplorer<'a> {
         step_line: u32,
         prefix_lines: &[String],
         call_checked_prefix: &[String],
+        causal_steps: &[CausalStep],
         trigger_element: Option<&Element>,
         retry_expect_extern: Option<&str>,
         triggered_by_user: bool,
@@ -1850,7 +1890,8 @@ impl<'a> StoryExplorer<'a> {
         //    `fails "timeout"` (code 1) first so identical findings within
         //    this single dispatched call collapse into one finding carrying
         //    `codes: ["offline", "timeout"]`.
-        let mut settled_failures: Vec<(&'static str, String, StandaloneSession<'_>)> = Vec::new();
+        let mut settled_failures: Vec<(usize, &'static str, String, StandaloneSession<'_>)> =
+            Vec::new();
         let mut silent_candidates: Vec<(
             &'static str,
             String,
@@ -1878,6 +1919,7 @@ impl<'a> StoryExplorer<'a> {
                     call_trigger,
                     vec![code_name.to_owned()],
                     prefix_lines,
+                    causal_steps,
                     fail_step,
                     fault_code,
                 );
@@ -1918,7 +1960,7 @@ impl<'a> StoryExplorer<'a> {
                     }
                 }
             }
-            settled_failures.push((code_name, fail_step, branch));
+            settled_failures.push((code_idx, code_name, fail_step, branch));
         }
 
         // Collapse verified silent transport failures by category within this
@@ -1955,7 +1997,7 @@ impl<'a> StoryExplorer<'a> {
                     "{}:{}:{}",
                     Self::target_dedup_tag(call.target),
                     ext_name,
-                    canonical_causal_prefix(prefix_lines)
+                    causal_key(causal_steps)
                 ),
             );
             if !self.seen_keys.insert(dedup) {
@@ -2016,7 +2058,7 @@ impl<'a> StoryExplorer<'a> {
         // Explore follow-up calls dispatched by `else` handlers up to `max_depth`,
         // preserving the initiating control so deferred stuck-control probes run
         // once the fallback/recovery call settles.
-        for (_, fail_step, branch) in &settled_failures {
+        for (code_idx, _, fail_step, branch) in &settled_failures {
             self.explore_followup_calls(
                 branch,
                 &before_ids,
@@ -2024,7 +2066,9 @@ impl<'a> StoryExplorer<'a> {
                 step_line,
                 prefix_lines,
                 call_checked_prefix,
+                causal_steps,
                 fail_step,
+                CausalStep::Fail(ext_name.clone(), *code_idx),
                 trigger_element,
                 Some(retry_expect_extern.unwrap_or(ext_name.as_str())),
             );
@@ -2066,7 +2110,7 @@ impl<'a> StoryExplorer<'a> {
                             Self::target_dedup_tag(call.target),
                             ext_name,
                             target_text,
-                            canonical_causal_prefix(prefix_lines)
+                            causal_key(causal_steps)
                         ),
                     );
                     if self.seen_keys.insert(dedup) {
@@ -2126,7 +2170,7 @@ impl<'a> StoryExplorer<'a> {
         let expect_ext = retry_expect_extern.unwrap_or(ext_name.as_str());
         if let (PendingTarget::Mutation(_), Some(el)) = (call.target, trigger_element) {
             let mut stuck_verified: Vec<(String, String)> = Vec::new();
-            for (code_name, fail_step, settled) in &settled_failures {
+            for (_, code_name, fail_step, settled) in &settled_failures {
                 if let Some(hit) = self.probe_retry_stuck_candidate(
                     dispatched,
                     settled,
@@ -2147,7 +2191,7 @@ impl<'a> StoryExplorer<'a> {
                     depth,
                     step_line,
                     &ext_name,
-                    prefix_lines,
+                    causal_steps,
                     el,
                     "transport",
                     stuck_verified,
@@ -2183,7 +2227,7 @@ impl<'a> StoryExplorer<'a> {
                 }
                 let mut enum_branch = dispatched.clone();
                 if enum_branch
-                    .reply_raw(call.id, Reply::Value(outcome.fields))
+                    .reply_raw(call.id, Reply::Value(outcome.fields.clone()))
                     .is_err()
                 {
                     continue;
@@ -2199,6 +2243,7 @@ impl<'a> StoryExplorer<'a> {
                         call_trigger,
                         Vec::new(),
                         prefix_lines,
+                        causal_steps,
                         answer_step,
                         fault_code,
                     );
@@ -2225,7 +2270,7 @@ impl<'a> StoryExplorer<'a> {
                         depth,
                         step_line,
                         &ext_name,
-                        prefix_lines,
+                        causal_steps,
                         el,
                         &format!("canceled:{}", outcome.summary),
                         vec![hit],
@@ -2240,7 +2285,9 @@ impl<'a> StoryExplorer<'a> {
                     step_line,
                     prefix_lines,
                     call_checked_prefix,
+                    causal_steps,
                     &answer_step,
+                    CausalStep::ReplyFields(ext_name.clone(), outcome.fields),
                     trigger_element,
                     Some(expect_ext),
                 );
@@ -2330,12 +2377,16 @@ fn explore_story(
     // subsequent `expect [not] called <ext>` assertion, so generated repros
     // can advance the call cursor cleanly before probing repeat/retry taps.
     let mut unasserted_call_lines: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    let mut causal_steps: Vec<CausalStep> = Vec::new();
 
     for (step_idx, written) in test.steps.iter().enumerate() {
         let before_calls_len = driver.session.calls_made.len();
         if driver.run_step(test, step_idx).is_err() {
             // Only passing stories are explored (callers normally run tests first).
             return None;
+        }
+        if let Some(step) = causal_step_of(plan, step_idx, &written.act) {
+            causal_steps.push(step);
         }
         match &written.act {
             Act::ExpectCalled { ext, .. } | Act::ExpectNotCalled { ext, .. } => {
@@ -2413,6 +2464,7 @@ fn explore_story(
                 written.span.start.line,
                 &prefix_lines,
                 &call_checked_prefix,
+                &causal_steps,
                 trigger_element,
                 None,
                 triggered_by_user,
