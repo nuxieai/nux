@@ -902,6 +902,8 @@ pub struct Scene {
     control_desired_focus: CompactFastU64HashMap<NodeIdx, (bool, Option<bool>)>,
     /// Suppresses `EnginePressKind::Blur` emission during programmatic `focus=` transitions.
     suppress_blur_emission: bool,
+    /// Temporarily allows focus restoration outside a dismissing `trap_focus` overlay.
+    bypass_focus_trap: bool,
     overlay_prop_stack: Vec<NodeIdx>,
     walk_scratch: Vec<(NodeIdx, bool, bool)>,
     retire_scratch: Vec<(NodeIdx, Option<CommandId>)>,
@@ -1051,6 +1053,7 @@ impl Scene {
             control_focusable: CompactU64HashSet::new(),
             control_desired_focus: CompactFastU64HashMap::new(),
             suppress_blur_emission: false,
+            bypass_focus_trap: false,
             overlay_prop_stack: Vec::new(),
             walk_scratch: Vec::new(),
             retire_scratch: Vec::new(),
@@ -3990,20 +3993,18 @@ impl Scene {
         // overlay consumes the pointer (preventing lower-layer taps/scrolls)
         // and emits `EnginePressKind::Dismiss` on that overlay.
         if let Some(top_ov) = self.topmost_active_overlay() {
-            let hit_inside_overlay = self.draw_order.active_overlays().iter().rev().any(|&ov| {
-                InputTable::hit_test_node(
-                    &self.tree,
-                    &self.transforms,
-                    &self.layout,
-                    &self.texts,
-                    &self.draw_order,
-                    &self.shaders,
-                    ov,
-                    x,
-                    y,
-                )
-                .is_some()
-            });
+            let hit_inside_overlay = InputTable::hit_test_node(
+                &self.tree,
+                &self.transforms,
+                &self.layout,
+                &self.texts,
+                &self.draw_order,
+                &self.shaders,
+                top_ov.node,
+                x,
+                y,
+            )
+            .is_some();
             if !hit_inside_overlay {
                 self.pending_presses.push(PressReport {
                     node: top_ov.node,
@@ -4866,7 +4867,19 @@ impl Scene {
 
     fn set_focus_node(&mut self, idx: Option<NodeIdx>) -> Option<NodeIdx> {
         let prev = self.input.focused_node();
-        let next = self.input.set_focus(&self.tree, idx);
+        let resolved_idx = idx.map(|n| self.focus_target_for_control(n));
+        if let Some(target) = resolved_idx {
+            if self.is_under_hidden_overlay(target) {
+                return prev;
+            }
+            if !self.bypass_focus_trap
+                && let Some(top_ov) = self.topmost_active_overlay().filter(|ov| ov.trap_focus)
+                && !self.node_is_within_subtree(target, top_ov.node)
+            {
+                return prev;
+            }
+        }
+        let next = self.input.set_focus(&self.tree, resolved_idx);
         if next != prev {
             self.emit_blur_if_needed(prev, next);
             self.pending_focus_changed = true;
@@ -4877,6 +4890,26 @@ impl Scene {
         next
     }
 
+    fn logical_focus_control(&self, node: NodeIdx) -> Option<NodeIdx> {
+        if !self.tree.is_idx_alive(node) {
+            return None;
+        }
+        if self.control_focusable.contains(&node) {
+            return Some(node);
+        }
+        if self.tree.kind(node) == NodeKind::TextInput {
+            let mut cur = self.tree.parent(node);
+            while cur.is_some() {
+                if self.control_focusable.contains(&cur) {
+                    return Some(cur);
+                }
+                cur = self.tree.parent(cur);
+            }
+            return Some(node);
+        }
+        None
+    }
+
     fn emit_blur_if_needed(&mut self, prev: Option<NodeIdx>, next: Option<NodeIdx>) {
         if self.suppress_blur_emission || prev == next {
             return;
@@ -4884,26 +4917,15 @@ impl Scene {
         let Some(prev_node) = prev else {
             return;
         };
-        if !self.tree.is_idx_alive(prev_node) {
+        let Some(prev_control) = self.logical_focus_control(prev_node) else {
+            return;
+        };
+        if next.and_then(|n| self.logical_focus_control(n)) == Some(prev_control) {
             return;
         }
-        let report_node = if self.control_focusable.contains(&prev_node) {
-            Some(prev_node)
-        } else if self.tree.kind(prev_node) == NodeKind::TextInput {
-            let parent = self.tree.parent(prev_node);
-            if parent.is_some() && self.control_focusable.contains(&parent) {
-                Some(parent)
-            } else {
-                Some(prev_node)
-            }
-        } else {
-            None
-        };
-        if let Some(node) = report_node
-            && let Some(object) = self.object_ref_for_node(node)
-        {
+        if let Some(object) = self.object_ref_for_node(prev_control) {
             self.pending_presses.push(PressReport {
-                node,
+                node: prev_control,
                 object: Some(object),
                 kind: EnginePressKind::Blur,
                 text: None,
@@ -4913,14 +4935,27 @@ impl Scene {
     }
 
     fn focus_target_for_control(&self, control_box: NodeIdx) -> NodeIdx {
-        let mut child = self.tree.first_child(control_box);
-        while child.is_some() {
-            if self.tree.kind(child) == NodeKind::TextInput {
-                return child;
-            }
-            child = self.tree.next_sibling(child);
+        if self.tree.kind(control_box) == NodeKind::Box
+            && let Some(ti) = crate::input::find_input_box_text_input(&self.tree, control_box)
+            && self.tree.flags(ti).contains(NodeFlags::HAS_FOCUS)
+        {
+            return ti;
         }
         control_box
+    }
+
+    fn is_under_hidden_overlay(&self, node: NodeIdx) -> bool {
+        self.overlays
+            .iter()
+            .any(|ov| ov.hidden_by_unmounted_anchor && self.node_is_within_subtree(node, ov.node))
+    }
+
+    fn hidden_overlay_roots(&self) -> Vec<NodeIdx> {
+        self.overlays
+            .iter()
+            .filter(|ov| ov.hidden_by_unmounted_anchor)
+            .map(|ov| ov.node)
+            .collect()
     }
 
     fn is_overlay_entry_active(&self, ov: &OverlayEntry) -> bool {
@@ -4995,10 +5030,13 @@ impl Scene {
             && !self.semantics.nearest_disabled(&self.tree, raw_restore)
         {
             let target = self.focus_target_for_control(raw_restore);
-            if self.control_focusable.contains(&raw_restore)
-                || self.tree.kind(target) == NodeKind::TextInput
+            if (self.control_focusable.contains(&raw_restore)
+                || self.tree.kind(target) == NodeKind::TextInput)
+                && self.tree.flags(target).contains(NodeFlags::HAS_FOCUS)
             {
+                self.bypass_focus_trap = true;
                 let _ = self.set_focus_node(Some(target));
+                self.bypass_focus_trap = false;
             }
         }
         self.revision = self.revision.saturating_add(1);
@@ -5010,12 +5048,13 @@ impl Scene {
     /// constrained to focusable descendants inside that overlay.
     pub fn advance_focus(&mut self, reverse: bool) -> Option<NodeIdx> {
         let prev = self.input.focused_node();
+        let hidden = self.hidden_overlay_roots();
         let next = if let Some(top_ov) = self.topmost_active_overlay().filter(|ov| ov.trap_focus) {
             self.input
-                .advance_focus_in_scope(&self.tree, &self.semantics, top_ov.node, reverse)
+                .advance_focus_in_scope(&self.tree, &self.semantics, top_ov.node, reverse, &hidden)
         } else {
             self.input
-                .advance_focus(&self.tree, &self.semantics, reverse)
+                .advance_focus(&self.tree, &self.semantics, reverse, &hidden)
         };
         if next != prev {
             self.emit_blur_if_needed(prev, next);
@@ -6701,8 +6740,17 @@ impl Scene {
         // An active surface flight that is NOT currently lifted (unsolvable lift) hides the box.
         let mut lifted_root: Option<NodeIdx> = None;
         let mut unsolvable_flight = false;
+        let mut hidden_by_overlay = false;
         let mut flight_cursor = idx;
         while flight_cursor.is_some() {
+            if let Some(ov) = self.overlays.iter().find(|ov| ov.node == flight_cursor) {
+                if ov.hidden_by_unmounted_anchor {
+                    hidden_by_overlay = true;
+                } else if self.is_overlay_entry_active(ov) {
+                    lifted_root = Some(flight_cursor);
+                }
+                break;
+            }
             if let Some(is_lifted) = self.flights.surface_flight_state(flight_cursor) {
                 if is_lifted {
                     lifted_root = Some(flight_cursor);
@@ -6824,6 +6872,7 @@ impl Scene {
         };
         let css_hidden = self.layout.is_css_hidden(box_id);
         let visible = !unsolvable_flight
+            && !hidden_by_overlay
             && !hidden_flag
             && !css_hidden
             && !clipped_away
@@ -7939,10 +7988,11 @@ impl Scene {
             self.drain_flight_reports_ordered(bound_pending_reports);
         }
         self.flights.clear_recently_moved();
-        self.sync_declarative_focus();
         if self.solve_anchored_overlays() {
             transforms_updated = transforms_updated.saturating_add(1);
         }
+        self.sync_declarative_focus();
+        self.enforce_overlay_focus_invariants();
         let mut rig = if self.rigs.is_empty() {
             RigSolveStats::default()
         } else {
@@ -8009,7 +8059,9 @@ impl Scene {
                 self.control_desired_focus.remove(&node);
                 continue;
             }
-            if self.tree.any_in_ancestry_has_flag(node, hide_mask) {
+            if self.tree.any_in_ancestry_has_flag(node, hide_mask)
+                || self.is_under_hidden_overlay(node)
+            {
                 if let Some(slot) = self.control_desired_focus.get_mut(&node) {
                     slot.1 = None;
                 }
@@ -8020,7 +8072,9 @@ impl Scene {
             }
             let target = self.focus_target_for_control(node);
             if desired && (last_applied.is_none() || last_applied == Some(false)) {
-                if !self.semantics.nearest_disabled(&self.tree, target) {
+                if self.tree.flags(target).contains(NodeFlags::HAS_FOCUS)
+                    && !self.semantics.nearest_disabled(&self.tree, target)
+                {
                     self.suppress_blur_emission = true;
                     let _ = self.set_focus_node(Some(target));
                     self.suppress_blur_emission = false;
@@ -8035,6 +8089,55 @@ impl Scene {
             }
             if let Some(slot) = self.control_desired_focus.get_mut(&node) {
                 slot.1 = Some(desired);
+            }
+        }
+    }
+
+    fn enforce_overlay_focus_invariants(&mut self) {
+        if self.overlays.is_empty() {
+            return;
+        }
+        if let Some(focused) = self.input.focused_node()
+            && self.is_under_hidden_overlay(focused)
+        {
+            self.suppress_blur_emission = true;
+            let _ = self.set_focus_node(None);
+            self.suppress_blur_emission = false;
+        }
+        let Some(top_idx) = self
+            .overlays
+            .iter()
+            .rposition(|ov| self.is_overlay_entry_active(ov))
+        else {
+            return;
+        };
+        let top_ov = self.overlays[top_idx];
+        if !top_ov.trap_focus {
+            return;
+        }
+        let cur_focus = self.input.focused_node();
+        let inside_trap =
+            cur_focus.is_some_and(|f| self.node_is_within_subtree(f, top_ov.node));
+        if !inside_trap {
+            if self.overlays[top_idx].trigger_focus.is_none() && cur_focus.is_some() {
+                self.overlays[top_idx].trigger_focus = cur_focus;
+            }
+            let hidden = self.hidden_overlay_roots();
+            self.suppress_blur_emission = true;
+            let prev = self.input.focused_node();
+            let next = self.input.advance_focus_in_scope(
+                &self.tree,
+                &self.semantics,
+                top_ov.node,
+                false,
+                &hidden,
+            );
+            self.suppress_blur_emission = false;
+            if next != prev {
+                self.pending_focus_changed = true;
+                self.keyboard_avoidance_dirty = true;
+                self.revision = self.revision.saturating_add(1);
+                self.flush_blur_committed_text_inputs();
             }
         }
     }
@@ -8130,19 +8233,22 @@ impl Scene {
             let oh = ov_rect.height.max(0.0);
             let gap = if ov.offset.is_finite() { ov.offset } else { 8.0 };
 
+            // Placement discriminants match `primer_plan::OverlayPlacement::as_u32()` (0..=11):
+            // 0=Top, 1=TopStart, 2=TopEnd, 3=Bottom, 4=BottomStart, 5=BottomEnd,
+            // 6=Left, 7=LeftStart, 8=LeftEnd, 9=Right, 10=RightStart, 11=RightEnd.
             let (mut x, mut y) = match ov.placement {
-                1 => (ax + (aw_screen - ow) * 0.5, ay - gap - oh),
-                2 => (ax, ay - gap - oh),
-                3 => (ax + aw_screen - ow, ay - gap - oh),
-                5 => (ax, ay + ah_screen + gap),
-                6 => (ax + aw_screen - ow, ay + ah_screen + gap),
-                7 => (ax - gap - ow, ay + (ah_screen - oh) * 0.5),
-                8 => (ax - gap - ow, ay),
-                9 => (ax - gap - ow, ay + ah_screen - oh),
-                10 => (ax + aw_screen + gap, ay + (ah_screen - oh) * 0.5),
-                11 => (ax + aw_screen + gap, ay),
-                12 => (ax + aw_screen + gap, ay + ah_screen - oh),
-                // Default 4 = Bottom
+                0 => (ax + (aw_screen - ow) * 0.5, ay - gap - oh),
+                1 => (ax, ay - gap - oh),
+                2 => (ax + aw_screen - ow, ay - gap - oh),
+                4 => (ax, ay + ah_screen + gap),
+                5 => (ax + aw_screen - ow, ay + ah_screen + gap),
+                6 => (ax - gap - ow, ay + (ah_screen - oh) * 0.5),
+                7 => (ax - gap - ow, ay),
+                8 => (ax - gap - ow, ay + ah_screen - oh),
+                9 => (ax + aw_screen + gap, ay + (ah_screen - oh) * 0.5),
+                10 => (ax + aw_screen + gap, ay),
+                11 => (ax + aw_screen + gap, ay + ah_screen - oh),
+                // Default 3 = Bottom
                 _ => (ax + (aw_screen - ow) * 0.5, ay + ah_screen + gap),
             };
 
@@ -8150,25 +8256,25 @@ impl Scene {
                 let overflow_y = |py: f32| (-py).max(0.0) + (py + oh - safe_h).max(0.0);
                 let overflow_x = |px: f32| (-px).max(0.0) + (px + ow - safe_w).max(0.0);
                 match ov.placement {
-                    1..=3 if y < 0.0 => {
+                    0..=2 if y < 0.0 => {
                         let flipped = ay + ah_screen + gap;
                         if overflow_y(flipped) < overflow_y(y) {
                             y = flipped;
                         }
                     }
-                    4..=6 | 0 if y + oh > safe_h => {
+                    3..=5 if y + oh > safe_h => {
                         let flipped = ay - gap - oh;
                         if overflow_y(flipped) < overflow_y(y) {
                             y = flipped;
                         }
                     }
-                    7..=9 if x < 0.0 => {
+                    6..=8 if x < 0.0 => {
                         let flipped = ax + aw_screen + gap;
                         if overflow_x(flipped) < overflow_x(x) {
                             x = flipped;
                         }
                     }
-                    10..=12 if x + ow > safe_w => {
+                    9..=11 if x + ow > safe_w => {
                         let flipped = ax - gap - ow;
                         if overflow_x(flipped) < overflow_x(x) {
                             x = flipped;
@@ -8221,7 +8327,7 @@ impl Scene {
             node: idx,
             anchor: None,
             anchor_was_bound: false,
-            placement: 4,
+            placement: 3, // Bottom (OverlayPlacement::Bottom.as_u32())
             offset: 8.0,
             flip: true,
             trap_focus: false,
@@ -40573,10 +40679,10 @@ mod tests {
             .set_unsigned(ObjectRef::Id(31), css_keys::HEIGHT_KIND, 1)
             .set_number(ObjectRef::Id(31), css_keys::HEIGHT_KIND + 1, 50.0)
             .set_id(ObjectRef::Id(30), PROP_OVERLAY_ANCHOR, ObjectRef::Id(10))
-            .set_unsigned(ObjectRef::Id(30), PROP_OVERLAY_PLACEMENT, 5) // BottomStart
+            .set_unsigned(ObjectRef::Id(30), PROP_OVERLAY_PLACEMENT, 4) // BottomStart (0-based PRMP discriminant)
             .set_number(ObjectRef::Id(30), PROP_OVERLAY_OFFSET, 8.0)
             .set_bool(ObjectRef::Id(30), PROP_OVERLAY_FLIP, true)
-            .set_bool(ObjectRef::Id(30), PROP_OVERLAY_TRAP_FOCUS, true)
+            .set_bool(ObjectRef::Id(30), PROP_OVERLAY_TRAP_FOCUS, false)
             .set_bool(ObjectRef::Id(30), PROP_OVERLAY_HAS_DISMISS, true)
             .create(32, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(30)), None)
             .create(33, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(32)), None)
@@ -40687,5 +40793,151 @@ mod tests {
                 .any(|p| p.kind == EnginePressKind::Blur),
             "programmatic focus=false must not emit Blur"
         );
+    }
+
+    #[test]
+    fn overlay_trap_focus_stacked_intercept_clipped_island_and_nested_input_focus() {
+        use crate::layout::{
+            PROP_CONTROL_FOCUS, PROP_CONTROL_FOCUSABLE, PROP_OVERLAY_ANCHOR, PROP_OVERLAY_FLIP,
+            PROP_OVERLAY_OFFSET, PROP_OVERLAY_PLACEMENT, PROP_OVERLAY_TRAP_FOCUS,
+        };
+
+        let mut scene = Scene::with_size(300.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        // Root column (id 1)
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            // Clipped container (id 10): 100x40 with overflow hidden!
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 40.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::OVERFLOW_X, 1)
+            .set_unsigned(ObjectRef::Id(11), css_keys::OVERFLOW_Y, 1)
+            // Compiled-style nested input inside clipped container: input_box (20) -> content_box (22) -> words_box (24) -> TextInput (26)
+            .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(21), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 40.0)
+            .set_bool(ObjectRef::Id(20), PROP_CONTROL_FOCUSABLE, true)
+            .create(22, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(20)), None)
+            .create(23, crate::scroll::TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(22)), None)
+            .create(24, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(22)), None)
+            .create(26, crate::input::TYPE_TEXT_INPUT, Some(ObjectRef::Id(24)), None);
+        scene.apply_command_buffer(&b.finish()).expect("mount clipped input");
+        scene.advance(0.0);
+
+        // 1. Declarative PROP_CONTROL_FOCUS on outer input_box (20) resolves deep to TextInput (26)
+        //    so insert_text works, and Tab traversal yields only ONE stop for the input.
+        let mut bf = NxcbBuilder::new();
+        bf.set_bool(ObjectRef::Id(20), PROP_CONTROL_FOCUS, true);
+        scene.apply_command_buffer(&bf.finish()).expect("focus nested input");
+        scene.advance(0.0);
+        let ti_idx = scene.resolve_ref(ObjectRef::Id(26)).unwrap();
+        assert_eq!(scene.input.focused_node(), Some(ti_idx));
+        assert!(scene.insert_text("hi"), "nested TextInput must accept typing");
+        assert_eq!(
+            scene.advance_focus(false),
+            Some(ti_idx),
+            "Tab must see exactly one focus stop for compiled input"
+        );
+
+        // 2. Mount lower overlay A (30) inside the clipped container (10) anchored to (20)
+        //    with an inner island box (32) and inner focusable button (34),
+        //    and upper trapping overlay B (40) anchored to (32) with inner button (42).
+        let mut bo = NxcbBuilder::new();
+        bo.create(30, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), Some(ObjectRef::Id(20)))
+            .create(31, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(30)), None)
+            .set_unsigned(ObjectRef::Id(31), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(31), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::WIDTH_KIND + 1, 140.0)
+            .set_unsigned(ObjectRef::Id(31), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::HEIGHT_KIND + 1, 60.0)
+            .set_id(ObjectRef::Id(30), PROP_OVERLAY_ANCHOR, ObjectRef::Id(20))
+            .set_unsigned(ObjectRef::Id(30), PROP_OVERLAY_PLACEMENT, 4) // BottomStart -> y=48 (outside 40px clip!)
+            .set_number(ObjectRef::Id(30), PROP_OVERLAY_OFFSET, 8.0)
+            .set_bool(ObjectRef::Id(30), PROP_OVERLAY_FLIP, false)
+            .create(32, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(30)), None)
+            .create(33, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(32)), None)
+            .set_unsigned(ObjectRef::Id(33), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(33), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(33), css_keys::WIDTH_KIND + 1, 140.0)
+            .set_unsigned(ObjectRef::Id(33), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(33), css_keys::HEIGHT_KIND + 1, 60.0)
+            .set_unsigned(ObjectRef::Id(33), css_keys::PRESSABLE, 1);
+        scene.apply_command_buffer(&bo.finish()).expect("mount overlay A");
+        scene.advance(0.0);
+
+        // Island (32) inside overlay A escapes parent container (10)'s 40px clip!
+        let ov_a_island = scene.island_frame(ObjectRef::Id(32)).unwrap();
+        assert!(ov_a_island.visible, "island inside lifted overlay must stay visible outside parent clip");
+        assert!(ov_a_island.clips.is_empty(), "island inside lifted overlay must not inherit parent clip");
+
+        // Now mount upper trapping overlay B (40) positioned to the right (x=150..230, y=48..88).
+        let mut bo2 = NxcbBuilder::new();
+        bo2.create(40, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), Some(ObjectRef::Id(10)))
+            .create(41, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(40)), None)
+            .set_unsigned(ObjectRef::Id(41), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(41), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(41), css_keys::WIDTH_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(41), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(41), css_keys::HEIGHT_KIND + 1, 40.0)
+            .set_id(ObjectRef::Id(40), PROP_OVERLAY_ANCHOR, ObjectRef::Id(32))
+            .set_unsigned(ObjectRef::Id(40), PROP_OVERLAY_PLACEMENT, 10) // RightStart -> x=148, y=48
+            .set_number(ObjectRef::Id(40), PROP_OVERLAY_OFFSET, 8.0)
+            .set_bool(ObjectRef::Id(40), PROP_OVERLAY_FLIP, false)
+            .set_bool(ObjectRef::Id(40), PROP_OVERLAY_TRAP_FOCUS, true)
+            .create(42, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(40)), None)
+            .create(43, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(42)), None)
+            .set_unsigned(ObjectRef::Id(43), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(43), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(43), css_keys::WIDTH_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(43), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(43), css_keys::HEIGHT_KIND + 1, 40.0)
+            .set_bool(ObjectRef::Id(42), PROP_CONTROL_FOCUSABLE, true);
+        scene.apply_command_buffer(&bo2.finish()).expect("mount trapping overlay B");
+        scene.advance(0.0);
+
+        // 3. Trapping overlay B captured focus immediately into (42) and refuses external focus!
+        let btn42_idx = scene.resolve_ref(ObjectRef::Id(42)).unwrap();
+        assert_eq!(scene.input.focused_node(), Some(btn42_idx), "trap_focus must pull focus inside overlay on mount");
+        scene.set_focus(Some(ObjectRef::Id(20)));
+        assert_eq!(scene.input.focused_node(), Some(btn42_idx), "trap_focus must reject external focus moves");
+
+        // 4. Clicking inside lower overlay A (x=50, y=70) is OUTSIDE upper overlay B -> dismisses B!
+        let down = scene.pointer_down(50.0, 70.0);
+        assert_eq!(down.pressed_node, None, "click on lower overlay must be intercepted by upper overlay B");
+        let rep_stack = scene.step(0.0);
+        assert!(
+            rep_stack.presses.iter().any(|p| p.kind == EnginePressKind::Dismiss && p.object == Some(ObjectRef::Id(40))),
+            "clicking lower overlay must emit Dismiss on upper overlay B: {:?}",
+            rep_stack.presses
+        );
+
+        // 5. Escape on overlay B restores focus to the saved trigger (nested TextInput 26)!
+        assert!(scene.handle_escape());
+        assert_eq!(scene.input.focused_node(), Some(ti_idx), "Escape must restore focus to nested TextInput trigger");
+
+        // 6. Clearing overlay B's anchor hides it: island (42) reports visible=false and all-hits excludes it.
+        let mut bu = NxcbBuilder::new();
+        bu.set_unsigned(ObjectRef::Id(40), PROP_OVERLAY_ANCHOR, 0);
+        scene.apply_command_buffer(&bu.finish()).expect("clear overlay B anchor");
+        scene.advance(0.0);
+        assert!(!scene.island_frame(ObjectRef::Id(42)).unwrap().visible, "anchorless overlay descendant island must be invisible");
+        let hits = scene.hit_test_nodes_with_bounds(170.0, 60.0);
+        let ov40_u32 = scene.resolve_ref(ObjectRef::Id(40)).unwrap().0;
+        assert!(!hits.iter().any(|(n, _)| *n == ov40_u32), "anchorless overlay must be excluded from hit_test_nodes_with_bounds");
     }
 }

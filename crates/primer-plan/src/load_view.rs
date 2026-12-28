@@ -421,7 +421,11 @@ fn check_overlays(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
             if handler.component != overlay.component || handler.object != overlay.object {
                 return meter.fail(Table::Overlays, row, "dismiss", Problem::NotOwned);
             }
-            if t.string(handler.event) != Some(crate::flow::DISMISS_EVENT) || handler.arguments.len != 0 {
+            let empty_payload = matches!(
+                t.type_kind(handler.values),
+                Some(crate::TypeKind::Shape { fields, .. }) if fields.len == 0
+            );
+            if t.string(handler.event) != Some(crate::flow::DISMISS_EVENT) || !empty_payload {
                 return meter.fail(Table::Overlays, row, "dismiss", Problem::WrongKind);
             }
         }
