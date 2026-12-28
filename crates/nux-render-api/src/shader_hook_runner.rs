@@ -46,7 +46,7 @@ use crate::{
     Factory, GpuCanvasAppleMetalShader, GpuCanvasShaderArtifact, GpuCanvasShaderEntrySelection,
     GpuCanvasShaderProfile, GpuCanvasShaderProvenance, GpuCanvasShaderStage,
     GpuCanvasVulkanSpirVShader, GpuCanvasWebGl2Shader, OreContextHandle, RenderCanvasHandle,
-    RenderImage, WeakOreContextHandle, canvas_texture_info, weak_ore_matches,
+    RenderImage, WeakOreContextHandle, canvas_texture_info, stable_ore_weak, weak_ore_matches,
 };
 
 const HOOK_LABEL: &str = "nuxie.shader.hook";
@@ -466,10 +466,64 @@ pub(crate) trait DeadCanvasCacheSweeper {
 
 #[derive(Default)]
 struct SharedCanvasBindGroupRegistry {
-    sweepers: Vec<Weak<dyn DeadCanvasCacheSweeper>>,
+    sweepers: Vec<(usize, Weak<dyn DeadCanvasCacheSweeper>)>,
+    index_by_id: HashMap<usize, usize>,
     last_sweep_token: Option<std::sync::Weak<AtomicBool>>,
     last_sweep_frame_id: Option<u64>,
     immediate_cursor: usize,
+}
+
+impl SharedCanvasBindGroupRegistry {
+    fn register(&mut self, sweeper: Weak<dyn DeadCanvasCacheSweeper>) {
+        let id = sweeper.as_ptr() as *const () as usize;
+        if let Some(&idx) = self.index_by_id.get(&id) {
+            self.sweepers[idx].1 = sweeper;
+        } else {
+            let idx = self.sweepers.len();
+            self.sweepers.push((id, sweeper));
+            self.index_by_id.insert(id, idx);
+        }
+    }
+
+    fn swap_remove_at(&mut self, idx: usize) {
+        let (removed_id, _) = self.sweepers.swap_remove(idx);
+        self.index_by_id.remove(&removed_id);
+        if let Some(&(moved_id, _)) = self.sweepers.get(idx) {
+            self.index_by_id.insert(moved_id, idx);
+        }
+    }
+
+    fn collect_all_live(&mut self) -> Vec<Rc<dyn DeadCanvasCacheSweeper>> {
+        let mut out = Vec::with_capacity(self.sweepers.len());
+        let mut idx = 0usize;
+        while idx < self.sweepers.len() {
+            if let Some(rc) = self.sweepers[idx].1.upgrade() {
+                out.push(rc);
+                idx += 1;
+            } else {
+                self.swap_remove_at(idx);
+            }
+        }
+        out
+    }
+
+    fn collect_window_live(&mut self, window: usize) -> Vec<Rc<dyn DeadCanvasCacheSweeper>> {
+        let mut out = Vec::with_capacity(window);
+        let mut visited = 0usize;
+        while visited < window && !self.sweepers.is_empty() {
+            let idx = self.immediate_cursor % self.sweepers.len();
+            visited += 1;
+            if let Some(rc) = self.sweepers[idx].1.upgrade() {
+                out.push(rc);
+                self.immediate_cursor = idx.wrapping_add(1);
+            } else {
+                self.swap_remove_at(idx);
+                // Keep `immediate_cursor` at `idx` so the swapped-in tail is visited next.
+                self.immediate_cursor = idx;
+            }
+        }
+        out
+    }
 }
 
 pub(crate) fn register_canvas_bg_sweeper(
@@ -480,16 +534,7 @@ pub(crate) fn register_canvas_bg_sweeper(
         .borrow()
         .contextBase()
         .sharedCache::<SharedCanvasBindGroupRegistry>();
-    let mut reg = registry.borrow_mut();
-    let target_ptr = sweeper.as_ptr() as *const ();
-    reg.sweepers.retain(|w| w.strong_count() > 0);
-    if !reg
-        .sweepers
-        .iter()
-        .any(|w| std::ptr::eq(w.as_ptr() as *const (), target_ptr))
-    {
-        reg.sweepers.push(sweeper);
-    }
+    registry.borrow_mut().register(sweeper);
 }
 
 /// Immediately sweeps all `FilterSurfaceState` and `ShaderHookSurfaceState`
@@ -501,21 +546,12 @@ pub fn sweep_dead_canvas_bind_groups(ore: &OreContextHandle) {
         .borrow()
         .contextBase()
         .sharedCache::<SharedCanvasBindGroupRegistry>();
-    let live: Vec<Rc<dyn DeadCanvasCacheSweeper>> = {
+    let live = {
         let mut reg = registry.borrow_mut();
         if reg.sweepers.is_empty() {
             return;
         }
-        let mut out = Vec::with_capacity(reg.sweepers.len());
-        reg.sweepers.retain(|w| {
-            if let Some(rc) = w.upgrade() {
-                out.push(rc);
-                true
-            } else {
-                false
-            }
-        });
-        out
+        reg.collect_all_live()
     };
     for sweeper in live {
         sweeper.sweep_dead_canvases();
@@ -525,12 +561,13 @@ pub fn sweep_dead_canvas_bind_groups(ore: &OreContextHandle) {
 pub(crate) fn maybe_sweep_dead_canvas_bind_groups_for_frame(
     ore: &OreContextHandle,
     current_token: Option<&Arc<AtomicBool>>,
+    render_frame_id: Option<u64>,
 ) {
     let registry = ore
         .borrow()
         .contextBase()
         .sharedCache::<SharedCanvasBindGroupRegistry>();
-    let live: Vec<Rc<dyn DeadCanvasCacheSweeper>> = {
+    let live = {
         let mut reg = registry.borrow_mut();
         if reg.sweepers.is_empty() {
             return;
@@ -543,50 +580,21 @@ pub(crate) fn maybe_sweep_dead_canvas_bind_groups_for_frame(
                 return;
             }
             reg.last_sweep_token = Some(Arc::downgrade(tok));
-        } else {
-            let fid = crate::artboard_draw_frame_id();
-            if fid != 0 {
-                if reg.last_sweep_frame_id == Some(fid) {
-                    return;
-                }
-                reg.last_sweep_frame_id = Some(fid);
-            } else if reg.sweepers.len() > 32 {
-                // Amortized O(1) window sweep for large immediate-mode callers
-                // without an artboard frame counter or per-frame commit token.
-                const WINDOW: usize = 8;
-                let len = reg.sweepers.len();
-                let start = reg.immediate_cursor % len;
-                reg.immediate_cursor = (start + WINDOW) % len;
-                let mut out = Vec::with_capacity(WINDOW);
-                let mut any_dead = false;
-                for offset in 0..WINDOW.min(len) {
-                    let idx = (start + offset) % len;
-                    if let Some(rc) = reg.sweepers[idx].upgrade() {
-                        out.push(rc);
-                    } else {
-                        any_dead = true;
-                    }
-                }
-                if any_dead {
-                    reg.sweepers.retain(|w| w.strong_count() > 0);
-                }
-                drop(reg);
-                for sweeper in out {
-                    sweeper.sweep_dead_canvases();
-                }
+            reg.collect_all_live()
+        } else if let Some(fid) = render_frame_id {
+            if reg.last_sweep_frame_id == Some(fid) {
                 return;
             }
+            reg.last_sweep_frame_id = Some(fid);
+            reg.collect_all_live()
+        } else if reg.sweepers.len() > 32 {
+            // Amortized O(1) window sweep for large stateless/mock immediate
+            // callers without a per-context frame clock or commit token.
+            const WINDOW: usize = 8;
+            reg.collect_window_live(WINDOW)
+        } else {
+            reg.collect_all_live()
         }
-        let mut out = Vec::with_capacity(reg.sweepers.len());
-        reg.sweepers.retain(|w| {
-            if let Some(rc) = w.upgrade() {
-                out.push(rc);
-                true
-            } else {
-                false
-            }
-        });
-        out
     };
     for sweeper in live {
         sweeper.sweep_dead_canvases();
@@ -1269,7 +1277,7 @@ impl ShaderHookGpuCache {
             .is_some_and(|w| weak_ore_matches(w, ore));
         if !same {
             self.clear();
-            self.ore = Some(Rc::downgrade(ore));
+            self.ore = Some(stable_ore_weak(ore));
         }
     }
 
@@ -1757,7 +1765,11 @@ impl ShaderHookGpuCache {
         let current_token = factory
             .canvas_content_host()
             .and_then(|h| h.borrow().deferred_frame_commit_token());
-        maybe_sweep_dead_canvas_bind_groups_for_frame(&ore, current_token.as_ref());
+        maybe_sweep_dead_canvas_bind_groups_for_frame(
+            &ore,
+            current_token.as_ref(),
+            factory.render_frame_id(),
+        );
         let (profile, target_format, is_recording, can_cache_canvas_views) = {
             let ctx = ore.borrow();
             (
@@ -1784,7 +1796,7 @@ impl ShaderHookGpuCache {
             && state.ore_format == Some(target_format);
         if !same_surface_ore {
             state.clear_gpu_resources();
-            state.ore = Some(Rc::downgrade(&ore));
+            state.ore = Some(stable_ore_weak(&ore));
             state.ore_format = Some(target_format);
             state.bg_sweeper_registered = false;
         } else if is_recording
@@ -6209,6 +6221,14 @@ mod tests {
                 self.make_dummy_view(info.width, info.height, false)
             }
             #[allow(unsafe_code)]
+            unsafe fn wrapCanvasSampleView(
+                &mut self,
+                info: CanvasTextureInfo,
+            ) -> Option<AnyResourceHandle> {
+                self.stats.borrow_mut().wrap_canvas += 1;
+                self.make_dummy_view(info.width, info.height, true)
+            }
+            #[allow(unsafe_code)]
             unsafe fn wrapCanvasTextureInfo(
                 &mut self,
                 info: CanvasTextureInfo,
@@ -6339,13 +6359,144 @@ mod tests {
             }
         }
 
+        struct EphemeralOreWrapper {
+            base: Context,
+            inner: OreContextHandle,
+        }
+        #[allow(non_snake_case)]
+        impl ContextApi for EphemeralOreWrapper {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn inlineReplayContext(&self) -> Option<WeakOreContextHandle> {
+                Some(Rc::downgrade(&self.inner))
+            }
+            fn features(&self) -> Features {
+                self.inner.borrow().features()
+            }
+            fn lastError(&self) -> String {
+                self.inner.borrow().lastError()
+            }
+            fn clearLastError(&self) {
+                self.inner.borrow().clearLastError();
+            }
+            fn setLastError(&self, msg: &str) {
+                self.inner.borrow().setLastError(msg);
+            }
+            fn isRecording(&self) -> bool {
+                self.inner.borrow().isRecording()
+            }
+            fn makeBuffer(&mut self, desc: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                self.inner.borrow_mut().makeBuffer(desc)
+            }
+            fn makeTexture(&mut self, desc: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                self.inner.borrow_mut().makeTexture(desc)
+            }
+            fn makeTextureViewImpl(
+                &mut self,
+                desc: &TextureViewDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                self.inner.borrow_mut().makeTextureViewImpl(desc)
+            }
+            fn makeSampler(&mut self, desc: &SamplerDesc) -> Option<AnyResourceHandle> {
+                self.inner.borrow_mut().makeSampler(desc)
+            }
+            fn makeShaderModule(&mut self, desc: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+                self.inner.borrow_mut().makeShaderModule(desc)
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                desc: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                self.inner.borrow_mut().makeBindGroupLayout(desc)
+            }
+            fn makePipeline(
+                &mut self,
+                desc: &PipelineDesc<'_>,
+                err: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                self.inner.borrow_mut().makePipeline(desc, err)
+            }
+            fn makeBindGroup(&mut self, desc: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                self.inner.borrow_mut().makeBindGroup(desc)
+            }
+            fn beginRenderPass(
+                &mut self,
+                desc: &RenderPassDesc<'_>,
+                err: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                self.inner.borrow_mut().beginRenderPass(desc, err)
+            }
+            fn beginFrame(&mut self, desc: &FrameDescriptor) {
+                self.inner.borrow_mut().beginFrame(desc);
+            }
+            fn endFrame(&mut self) {
+                self.inner.borrow_mut().endFrame();
+            }
+            fn waitForGPU(&mut self) {
+                self.inner.borrow_mut().waitForGPU();
+            }
+            fn recordWrapCanvasImage(&mut self, info: CanvasTextureInfo) -> Option<AnyResourceHandle> {
+                self.inner.borrow_mut().recordWrapCanvasImage(info)
+            }
+            fn recordWrapImageView(
+                &mut self,
+                id: u32,
+                width: u32,
+                height: u32,
+            ) -> Option<AnyResourceHandle> {
+                self.inner.borrow_mut().recordWrapImageView(id, width, height)
+            }
+            fn recordWrapForeignImageView(
+                &mut self,
+                info: CanvasImageInfo,
+            ) -> Option<AnyResourceHandle> {
+                self.inner.borrow_mut().recordWrapForeignImageView(info)
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapCanvasSampleView(
+                &mut self,
+                info: CanvasTextureInfo,
+            ) -> Option<AnyResourceHandle> {
+                unsafe { self.inner.borrow_mut().wrapCanvasSampleView(info) }
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapCanvasTextureInfo(
+                &mut self,
+                info: CanvasTextureInfo,
+            ) -> Option<AnyResourceHandle> {
+                unsafe { self.inner.borrow_mut().wrapCanvasTextureInfo(info) }
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapCanvasTexture(&mut self, ptr: *mut c_void) -> Option<AnyResourceHandle> {
+                unsafe { self.inner.borrow_mut().wrapCanvasTexture(ptr) }
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                ptr: *mut c_void,
+                w: u32,
+                h: u32,
+            ) -> Option<AnyResourceHandle> {
+                unsafe { self.inner.borrow_mut().wrapRiveTexture(ptr, w, h) }
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                self.inner.borrow().shaderTarget()
+            }
+        }
+
         struct TestFactory {
             inner: crate::NullFactory,
             ore: OreContextHandle,
             host: crate::DeferredCanvasHostHandle,
             next_canvas_id: usize,
+            ephemeral_ore: bool,
+            frame_id: Option<u64>,
         }
         impl Factory for TestFactory {
+            fn render_frame_id(&self) -> Option<u64> {
+                self.frame_id
+            }
             fn make_render_buffer(
                 &mut self,
                 t: crate::RenderBufferType,
@@ -6418,7 +6569,17 @@ mod tests {
                 }))
             }
             fn ore(&mut self) -> Option<OreContextHandle> {
-                Some(Rc::clone(&self.ore))
+                if self.ephemeral_ore {
+                    let base = nux_ore_metal::share_context_backend_base(
+                        self.ore.borrow().contextBase(),
+                    );
+                    Some(Rc::new(RefCell::new(EphemeralOreWrapper {
+                        base,
+                        inner: Rc::clone(&self.ore),
+                    })))
+                } else {
+                    Some(Rc::clone(&self.ore))
+                }
             }
             fn canvas_content_host(&mut self) -> Option<crate::DeferredCanvasHostHandle> {
                 Some(Rc::clone(&self.host))
@@ -6548,6 +6709,8 @@ mod tests {
             ore: Rc::clone(&ore),
             host,
             next_canvas_id: 100,
+            ephemeral_ore: false,
+            frame_id: None,
         };
         let mut cache = ShaderHookGpuCache::new();
         let mut state = ShaderHookSurfaceState::default();
@@ -6986,5 +7149,124 @@ mod tests {
         assert!(state.cached_group1.is_empty());
         assert!(state.group0_cache.borrow().cached_canvas_views.is_empty());
         assert!(!state.has_retained_targets());
+
+        // 9. Immediate backend with ephemeral ORE wrappers (`OwnedContext` pattern returning a
+        //    fresh wrapper Rc per `factory.ore()` call with stable `inlineReplayContext()`) AND
+        //    per-factory `render_frame_id()` clock (independent of frozen global artboard frame id):
+        //    - Feedback history (`prev_valid`) and Group 0 BindGroups MUST survive across wrappers!
+        //    - Advancing `factory.render_frame_id()` auto-sweeps culled surfaces even when global
+        //      `artboard_draw_frame_id()` is nonzero and unchanged!
+        //    - `cache.sweep_dead_canvas_caches()` works after all ephemeral wrappers drop!
+        crate::increment_artboard_draw_frame_id();
+        let imm_stream = RegisteredStream::new();
+        let imm_stats = Rc::new(RefCell::new(HookSpyStats::default()));
+        let imm_ore: OreContextHandle = Rc::new(RefCell::new(HookSpyOre {
+            base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+            recording: false,
+            stats: Rc::clone(&imm_stats),
+            stream: Rc::clone(&imm_stream.stream),
+        }));
+        let imm_token_slot: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::new(RefCell::new(None));
+        let imm_host: crate::DeferredCanvasHostHandle = Rc::new(RefCell::new(TokenHost {
+            token: Rc::clone(&imm_token_slot),
+        }));
+        let mut imm_factory = TestFactory {
+            inner: crate::NullFactory,
+            ore: Rc::clone(&imm_ore),
+            host: imm_host,
+            next_canvas_id: 900,
+            ephemeral_ore: true,
+            frame_id: Some(1),
+        };
+        let mut imm_cache = ShaderHookGpuCache::new();
+        let mut imm_fb_state = ShaderHookSurfaceState::default();
+        for frame_idx in 0..5u64 {
+            imm_factory.frame_id = Some(frame_idx + 1);
+            let params = ShaderHookPassParams {
+                asset_id: 20,
+                artifact_bytes: &fb_rstb,
+                provenance: None,
+                interface: &fb_iface,
+                frame: NuxFrameUniforms::default(),
+                inputs_ubo: &[],
+                geometry: ShaderHookDrawGeometry::Quad,
+                paint_vertices: None,
+                width: 64,
+                height: 64,
+                has_feedback: true,
+                depth: false,
+                layer_canvas: None,
+                user_textures: &[],
+                scissor_rect: None,
+                allow_capacity_reuse: false,
+                allow_user_texture_cache: true,
+            };
+            let _ = imm_cache
+                .execute_pass(&mut imm_factory, &mut imm_fb_state, &params)
+                .expect("ephemeral feedback")
+                .expect("out");
+            assert!(
+                imm_fb_state.prev_valid,
+                "feedback prev_valid must be preserved across ephemeral ORE wrappers"
+            );
+            if frame_idx == 2 {
+                assert_eq!(
+                    imm_stats.borrow().bg0_allocs,
+                    3,
+                    "ephemeral wrapper feedback warmup uses 3 Group 0 BGs"
+                );
+            }
+        }
+        assert_eq!(
+            imm_stats.borrow().bg0_allocs,
+            3,
+            "ephemeral ORE wrappers must NOT discard feedback targets or Group 0 BindGroups"
+        );
+
+        // Culled LayerEffect surface on frame 10 -> drop pooled canvas -> frame 11 sibling
+        // auto-sweeps using `factory.render_frame_id()` (despite frozen global artboard counter)!
+        let mut imm_culled = ShaderHookSurfaceState::default();
+        let imm_layer_a = make_canvas(64, 64, 9101);
+        imm_factory.frame_id = Some(10);
+        let _ = run_layer(&mut imm_cache, &mut imm_factory, &mut imm_culled, &imm_layer_a, &imm_img);
+        let (imm_bg0_a, imm_view_a, imm_tex_a) = {
+            let s = imm_stats.borrow();
+            (s.last_bg0_id, s.last_canvas_view_id, s.last_canvas_tex_id)
+        };
+        let _ = imm_stream.take_destroyed_handles();
+        drop(imm_layer_a);
+        // Same frame_id=10 sibling run does NOT spuriously re-sweep; advancing to frame_id=11 DOES!
+        let imm_sibling_layer = make_canvas(64, 64, 9102);
+        let mut imm_sibling = ShaderHookSurfaceState::default();
+        let _ = run_layer(&mut imm_cache, &mut imm_factory, &mut imm_sibling, &imm_sibling_layer, &imm_img);
+        assert!(
+            !imm_stream.take_destroyed_handles().contains(&imm_tex_a),
+            "same render_frame_id must deduplicate per-frame auto-sweep"
+        );
+        imm_factory.frame_id = Some(11);
+        let _ = run_layer(&mut imm_cache, &mut imm_factory, &mut imm_sibling, &imm_sibling_layer, &imm_img);
+        let swept_imm = imm_stream.take_destroyed_handles();
+        assert!(
+            swept_imm.contains(&imm_bg0_a)
+                && swept_imm.contains(&imm_view_a)
+                && swept_imm.contains(&imm_tex_a),
+            "advancing factory.render_frame_id() must auto-sweep culled surface even when global artboard_draw_frame_id is frozen"
+        );
+
+        // Explicit `imm_cache.sweep_dead_canvas_caches()` works with ZERO live ephemeral wrappers!
+        drop(imm_sibling_layer);
+        let (imm_bg0_b, imm_view_b, imm_tex_b) = {
+            let s = imm_stats.borrow();
+            (s.last_bg0_id, s.last_canvas_view_id, s.last_canvas_tex_id)
+        };
+        let _ = imm_stream.take_destroyed_handles();
+        imm_cache.sweep_dead_canvas_caches();
+        let swept_explicit = imm_stream.take_destroyed_handles();
+        assert!(
+            swept_explicit.contains(&imm_bg0_b)
+                && swept_explicit.contains(&imm_view_b)
+                && swept_explicit.contains(&imm_tex_b),
+            "ShaderHookGpuCache::sweep_dead_canvas_caches must upgrade stable underlying OreContext after ephemeral wrappers drop"
+        );
     }
 }

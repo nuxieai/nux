@@ -6887,7 +6887,7 @@ impl Scene {
             .shapes
             .rebuild_dirty(&self.tree, &self.transforms, &self.rigs, factory);
         let _ = self.texts.rebuild_dirty(factory);
-        self.draw_order.collect_interleaved_ops(
+        let ops = self.draw_order.collect_interleaved_ops(
             &self.tree,
             &self.transforms,
             &self.layout,
@@ -6895,7 +6895,11 @@ impl Scene {
             &self.shaders,
             &self.filters,
             marker_nodes,
-        )
+        );
+        if let Some(ore) = factory.ore() {
+            nux_render_api::sweep_dead_canvas_bind_groups(&ore);
+        }
+        ops
     }
 
     /// Execute one [`DrawOp`] into `renderer` (used with [`Self::prepare_interleaved_draw_ops`]).
