@@ -1284,6 +1284,53 @@ impl ScriptedPath {
                 self.path_cache = Some(Rc::clone(path_cache));
             }
 
+            let allocate_fresh_cached = |this: &mut Self,
+                                         factory: &mut dyn RenderFactory,
+                                         should_admit: bool,
+                                         hash: u64|
+             -> Result<Rc<SharedRenderPath>> {
+                let rp_charge = match charge_new_render_path(uploaded_bytes, budget, path_cache) {
+                    Ok(charge) => charge,
+                    Err(err) => {
+                        let _ = this.charge.set(prev_self_charge);
+                        return Err(err);
+                    }
+                };
+                let mut path = factory.make_empty_render_path();
+                path.fill_rule(FillRule::Clockwise);
+                upload_raw_path(&mut *path, &this.raw_path);
+                let shared = Rc::new(SharedRenderPath::new(
+                    path,
+                    render_frame_id,
+                    uploaded_verb_bytes,
+                    uploaded_point_bytes,
+                    rp_charge,
+                ));
+                let admitted = if should_admit {
+                    let (admitted, evicted) = path_cache
+                        .try_borrow_mut()
+                        .map(|mut cache| {
+                            cache.insert(
+                                factory_epoch,
+                                hash,
+                                &this.raw_path,
+                                Rc::clone(&shared),
+                                budget,
+                            )
+                        })
+                        .unwrap_or((false, Vec::new()));
+                    drop(evicted);
+                    admitted
+                } else {
+                    false
+                };
+                this.render_path = Some(Rc::clone(&shared));
+                this.shared_cached = admitted;
+                this.factory_epoch = factory_epoch;
+                this.dirty = false;
+                Ok(shared)
+            };
+
             let old = self.render_path.take();
             let old_reusable_in_place = !factory_changed
                 && old.as_ref().is_some_and(|rp| {
@@ -1323,44 +1370,51 @@ impl ScriptedPath {
                 }
 
                 if let Some(reused) = old {
-                    if let Err(err) = reused.reserve_peak_bytes(
-                        uploaded_verb_bytes,
-                        uploaded_point_bytes,
-                        budget,
-                        path_cache,
-                    ) {
-                        self.render_path = Some(reused);
-                        return Err(err);
-                    }
+                    if reused
+                        .reserve_peak_bytes(
+                            uploaded_verb_bytes,
+                            uploaded_point_bytes,
+                            budget,
+                            path_cache,
+                        )
+                        .is_ok()
                     {
-                        let mut rp = crate::SafeRefCell::safe_borrow_mut(&reused.path)?;
-                        rp.rewind();
-                        upload_raw_path(&mut **rp, &self.raw_path);
+                        {
+                            let mut rp = crate::SafeRefCell::safe_borrow_mut(&reused.path)?;
+                            rp.rewind();
+                            upload_raw_path(&mut **rp, &self.raw_path);
+                        }
+                        reused.mark_used(render_frame_id);
+                        let admitted = if should_admit {
+                            let (admitted, evicted) = path_cache
+                                .try_borrow_mut()
+                                .map(|mut cache| {
+                                    cache.insert(
+                                        factory_epoch,
+                                        hash,
+                                        &self.raw_path,
+                                        Rc::clone(&reused),
+                                        budget,
+                                    )
+                                })
+                                .unwrap_or((false, Vec::new()));
+                            drop(evicted);
+                            admitted
+                        } else {
+                            false
+                        };
+                        self.render_path = Some(Rc::clone(&reused));
+                        self.shared_cached = admitted;
+                        self.factory_epoch = factory_epoch;
+                        self.dirty = false;
+                        return Ok(reused);
                     }
-                    reused.mark_used(render_frame_id);
-                    let admitted = if should_admit {
-                        let (admitted, evicted) = path_cache
-                            .try_borrow_mut()
-                            .map(|mut cache| {
-                                cache.insert(
-                                    factory_epoch,
-                                    hash,
-                                    &self.raw_path,
-                                    Rc::clone(&reused),
-                                    budget,
-                                )
-                            })
-                            .unwrap_or((false, Vec::new()));
-                        drop(evicted);
-                        admitted
-                    } else {
-                        false
-                    };
-                    self.render_path = Some(Rc::clone(&reused));
-                    self.shared_cached = admitted;
-                    self.factory_epoch = factory_epoch;
-                    self.dirty = false;
-                    return Ok(reused);
+                    // Combined verb/point peaks on `reused` exceeded the VM
+                    // budget; drop the exclusively owned handle to refund its
+                    // charge and retry with a fresh RenderPath sized strictly
+                    // for this upload.
+                    drop(reused);
+                    return allocate_fresh_cached(self, factory, should_admit, hash);
                 }
             } else if let Some(old_rp) = old {
                 if !factory_changed
@@ -1408,88 +1462,53 @@ impl ScriptedPath {
                     should_admit,
                     hash,
                 } => {
-                    if let Err(err) = recycled.reserve_peak_bytes(
-                        uploaded_verb_bytes,
-                        uploaded_point_bytes,
-                        budget,
-                        path_cache,
-                    ) {
-                        drop(recycled);
-                        let _ = self.charge.set(prev_self_charge);
-                        return Err(err);
-                    }
+                    if recycled
+                        .reserve_peak_bytes(
+                            uploaded_verb_bytes,
+                            uploaded_point_bytes,
+                            budget,
+                            path_cache,
+                        )
+                        .is_ok()
                     {
-                        let mut rp = crate::SafeRefCell::safe_borrow_mut(&recycled.path)?;
-                        rp.rewind();
-                        upload_raw_path(&mut **rp, &self.raw_path);
+                        {
+                            let mut rp = crate::SafeRefCell::safe_borrow_mut(&recycled.path)?;
+                            rp.rewind();
+                            upload_raw_path(&mut **rp, &self.raw_path);
+                        }
+                        recycled.mark_used(render_frame_id);
+                        let admitted = if should_admit {
+                            let (admitted, evicted) = path_cache
+                                .try_borrow_mut()
+                                .map(|mut cache| {
+                                    cache.insert(
+                                        factory_epoch,
+                                        hash,
+                                        &self.raw_path,
+                                        Rc::clone(&recycled),
+                                        budget,
+                                    )
+                                })
+                                .unwrap_or((false, Vec::new()));
+                            drop(evicted);
+                            admitted
+                        } else {
+                            false
+                        };
+                        self.render_path = Some(Rc::clone(&recycled));
+                        self.shared_cached = admitted;
+                        self.factory_epoch = factory_epoch;
+                        self.dirty = false;
+                        return Ok(recycled);
                     }
-                    recycled.mark_used(render_frame_id);
-                    let admitted = if should_admit {
-                        let (admitted, evicted) = path_cache
-                            .try_borrow_mut()
-                            .map(|mut cache| {
-                                cache.insert(
-                                    factory_epoch,
-                                    hash,
-                                    &self.raw_path,
-                                    Rc::clone(&recycled),
-                                    budget,
-                                )
-                            })
-                            .unwrap_or((false, Vec::new()));
-                        drop(evicted);
-                        admitted
-                    } else {
-                        false
-                    };
-                    self.render_path = Some(Rc::clone(&recycled));
-                    self.shared_cached = admitted;
-                    self.factory_epoch = factory_epoch;
-                    self.dirty = false;
-                    return Ok(recycled);
+                    // Drop the incompatible pooled handle (refunding its charge)
+                    // and fall back to a fresh RenderPath sized strictly for
+                    // the current upload.
+                    drop(recycled);
+                    return allocate_fresh_cached(self, factory, should_admit, hash);
                 }
                 PathCacheLookup::Miss { should_admit, hash } => {
-                    let rp_charge = match charge_new_render_path(uploaded_bytes, budget, path_cache)
-                    {
-                        Ok(charge) => charge,
-                        Err(err) => {
-                            let _ = self.charge.set(prev_self_charge);
-                            return Err(err);
-                        }
-                    };
-                    let mut path = factory.make_empty_render_path();
-                    path.fill_rule(FillRule::Clockwise);
-                    upload_raw_path(&mut *path, &self.raw_path);
-                    let shared = Rc::new(SharedRenderPath::new(
-                        path,
-                        render_frame_id,
-                        uploaded_verb_bytes,
-                        uploaded_point_bytes,
-                        rp_charge,
-                    ));
-                    let admitted = if should_admit {
-                        let (admitted, evicted) = path_cache
-                            .try_borrow_mut()
-                            .map(|mut cache| {
-                                cache.insert(
-                                    factory_epoch,
-                                    hash,
-                                    &self.raw_path,
-                                    Rc::clone(&shared),
-                                    budget,
-                                )
-                            })
-                            .unwrap_or((false, Vec::new()));
-                        drop(evicted);
-                        admitted
-                    } else {
-                        false
-                    };
-                    self.render_path = Some(Rc::clone(&shared));
-                    self.shared_cached = admitted;
-                    self.factory_epoch = factory_epoch;
-                    self.dirty = false;
-                    return Ok(shared);
+                    return allocate_fresh_cached(self, factory, should_admit, hash);
                 }
             }
         }
@@ -3661,5 +3680,186 @@ mod budget_tests {
         vm.lua().gc_collect().unwrap();
         assert_eq!(bindings.path_cache().borrow().pooled_count(), 0);
         assert_eq!(budget.used(), 0);
+
+        // 5. Tight-budget fallback: when combined verb+point peaks on reuse
+        //    would exceed the VM budget (37,000 B: 20,480 B retained RawPath +
+        //    17,608 B combined peak = 38,088 B > 37,000 B) while a fresh copy
+        //    fits (20,480 + 15,009 = 35,489 B <= 37,000 B), dropping the old
+        //    backend path and allocating a fresh one must succeed cleanly!
+        let tight = ScriptVm::new_with_execution_limits(
+            ScriptExecutionLimits::new()
+                .with_max_host_memory_bytes(37_000)
+                .with_max_interrupts_per_callback(1_000_000),
+        )
+        .unwrap();
+        let tight_created = Rc::new(Cell::new(0));
+        let mut tight_factory = PersistentFactory::new(CountingFactory {
+            inner: RecordingFactory::new(),
+            empty_paths_created: Rc::clone(&tight_created),
+        });
+        tight.install_render_factory(&mut tight_factory).unwrap();
+        tight.install_rive_globals().unwrap();
+        let tight_budget = HostMemoryBudget::for_lua(tight.lua()).unwrap();
+        let tight_chunk = tight
+            .load(
+                "tight-budget-peak-fallback",
+                r#"
+                local paint = Paint.with({ color = 0xff112233 })
+                local p = Path.new()
+                kept_tight = p
+                local frame = 0
+                return function(_)
+                    return {
+                        draw = function(self, renderer)
+                            frame += 1
+                            p:reset()
+                            if frame == 1 then
+                                for i = 1, 1600 do
+                                    p:moveTo(Vector.xy(i, 0))
+                                    p:close()
+                                end
+                            else
+                                p:moveTo(Vector.xy(0, 0))
+                                for i = 1, 600 do
+                                    p:cubicTo(Vector.xy(i, 1), Vector.xy(i, 2), Vector.xy(i + 1, 0))
+                                end
+                            end
+                            renderer:drawPath(p, paint)
+                        end,
+                    }
+                end
+                "#,
+            )
+            .unwrap();
+        let tight_gen: crate::luau::Function = tight_chunk.call(()).unwrap();
+        let tight_tbl: crate::luau::Table = tight_gen.call(crate::luau::Value::Nil).unwrap();
+        let mut tight_inst = tight.script_instance_from_table(tight_tbl);
+
+        tight.advance_render_frame();
+        {
+            let mut r = tight_factory.borrow().inner.make_renderer();
+            tight_inst
+                .call_draw(&mut tight_factory, &mut r, &mut host)
+                .unwrap();
+        }
+        assert_eq!(tight_created.get(), 1);
+
+        // Frame 2 must fall back from mandatory reuse to a fresh 15,009 B RenderPath.
+        tight.advance_render_frame();
+        {
+            let mut r = tight_factory.borrow().inner.make_renderer();
+            tight_inst
+                .call_draw(&mut tight_factory, &mut r, &mut host)
+                .unwrap();
+        }
+        assert_eq!(
+            tight_created.get(),
+            2,
+            "tight budget must drop the over-peak old RenderPath and allocate a fresh one"
+        );
+        {
+            let p_ud: AnyUserData = tight.lua().globals().get("kept_tight").unwrap();
+            let p = p_ud.borrow::<ScriptedPath>().unwrap();
+            let rp = p.render_path.as_ref().expect("fresh fallback render path");
+            assert_eq!(rp.peak_bytes(), point_heavy_total);
+            assert!(tight_budget.used() <= 37_000);
+        }
+
+        // 6. Pool-recycle fallback under tight budget: a pooled verb-heavy path
+        //    (16,000 B) cannot stretch to 17,608 B when only 16,500 B remain for
+        //    the backend copy, so recycling drops it and allocates a fresh
+        //    15,009 B RenderPath.
+        let pool_tight = ScriptVm::new_with_execution_limits(
+            ScriptExecutionLimits::new()
+                .with_max_host_memory_bytes(52_000)
+                .with_max_interrupts_per_callback(1_000_000),
+        )
+        .unwrap();
+        let pool_created = Rc::new(Cell::new(0));
+        let mut pool_factory = PersistentFactory::new(CountingFactory {
+            inner: RecordingFactory::new(),
+            empty_paths_created: Rc::clone(&pool_created),
+        });
+        pool_tight.install_render_factory(&mut pool_factory).unwrap();
+        pool_tight.install_rive_globals().unwrap();
+        let pool_budget = HostMemoryBudget::for_lua(pool_tight.lua()).unwrap();
+        let pool_bindings = RendererBindings::for_lua(pool_tight.lua()).unwrap();
+        let pool_chunk = pool_tight
+            .load(
+                "tight-budget-pool-recycle-fallback",
+                r#"
+                local paint = Paint.with({ color = 0xff112233 })
+                local frame = 0
+                local p2 = nil
+                return function(_)
+                    return {
+                        draw = function(self, renderer)
+                            frame += 1
+                            if frame == 1 then
+                                local p1 = Path.new()
+                                for i = 1, 1600 do
+                                    p1:moveTo(Vector.xy(i, 0))
+                                    p1:close()
+                                end
+                                renderer:drawPath(p1, paint)
+                            else
+                                renderer:drawPath(p2, paint)
+                            end
+                        end,
+                        prepare_p2 = function(self)
+                            p2 = Path.new()
+                            p2:moveTo(Vector.xy(0, 0))
+                            for i = 1, 600 do
+                                p2:cubicTo(Vector.xy(i, 1), Vector.xy(i, 2), Vector.xy(i + 1, 0))
+                            end
+                        end,
+                    }
+                end
+                "#,
+            )
+            .unwrap();
+        let pool_gen: crate::luau::Function = pool_chunk.call(()).unwrap();
+        let pool_tbl: crate::luau::Table = pool_gen.call(crate::luau::Value::Nil).unwrap();
+        let prepare_p2: crate::luau::Function = pool_tbl.get("prepare_p2").unwrap();
+        let mut pool_inst = pool_tight.script_instance_from_table(pool_tbl.clone());
+
+        pool_tight.advance_render_frame();
+        {
+            let mut r = pool_factory.borrow().inner.make_renderer();
+            pool_inst
+                .call_draw(&mut pool_factory, &mut r, &mut host)
+                .unwrap();
+        }
+        pool_tight.lua().gc_collect().unwrap();
+        assert_eq!(pool_created.get(), 1);
+        assert_eq!(pool_bindings.path_cache().borrow().pooled_count(), 1);
+
+        prepare_p2.call::<()>(pool_tbl).unwrap();
+        assert_eq!(
+            pool_bindings.path_cache().borrow().pooled_count(),
+            1,
+            "pooled verb-heavy path must still be present before frame 2 draw"
+        );
+        // Currently budget.used() == 16,000 (pooled) + raw_cap(p2) + 15,009 (anticipated).
+        // On draw, p2 releases its 15,009 anticipated render-copy charge first,
+        // leaving `after_transfer = 16,000 + raw_cap(p2)`. Tightening the limit
+        // to `after_transfer + 1,000` gives 17,000 B total for the backend path
+        // (< 17,608 B combined peak on reuse, >= 15,009 B for a fresh allocation).
+        let after_transfer = pool_budget.used() - point_heavy_total;
+        HostMemoryBudget::install(pool_tight.lua(), after_transfer + 1_000).unwrap();
+
+        pool_tight.advance_render_frame();
+        {
+            let mut r = pool_factory.borrow().inner.make_renderer();
+            pool_inst
+                .call_draw(&mut pool_factory, &mut r, &mut host)
+                .unwrap();
+        }
+        assert_eq!(
+            pool_created.get(),
+            2,
+            "tight budget must drop the over-peak pooled RenderPath and allocate a fresh one"
+        );
+        assert!(pool_budget.used() <= after_transfer + 1_000);
     }
 }
