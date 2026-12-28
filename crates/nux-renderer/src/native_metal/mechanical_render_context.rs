@@ -3650,6 +3650,16 @@ impl MechanicalRenderContext {
         context.decodeImageHandle(bytes)
     }
 
+    pub(super) fn upload_decoded_rgba8_image_handle(
+        &mut self,
+        width: u32,
+        height: u32,
+        premul_rgba8: &[u8],
+    ) -> Option<RiveRenderImageHandle> {
+        let context = unsafe { Pin::get_unchecked_mut(self.render_context.as_mut()) };
+        context.makeDecodedImageHandle(width, height, premul_rgba8)
+    }
+
     /// Routes host-decoded premultiplied RGBA8 through the pinned Metal
     /// `makeImageTexture` owner with the source default upload arguments.
     pub(super) fn upload_rgba8_image_handle(

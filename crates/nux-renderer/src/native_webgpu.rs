@@ -265,6 +265,20 @@ impl Factory for NativeWebGpuFactory {
         self.core.decode_image(data)
     }
 
+    fn supports_decoded_rgba8_upload(&self) -> bool {
+        self.core.supports_decoded_rgba8_upload()
+    }
+
+    fn upload_decoded_rgba8_image(
+        &mut self,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+        self.core
+            .upload_decoded_rgba8_image(width, height, pixels)
+    }
+
     fn make_render_canvas(
         &mut self,
         width: u32,

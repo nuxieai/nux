@@ -11,6 +11,7 @@ pub mod foreign_image_registry;
 pub mod gpu_census;
 pub mod handle_flags;
 pub mod id_allocator;
+pub mod image_decode_pool;
 pub mod live_recorder_registry;
 pub mod recording_thread;
 pub mod render_command_buffer;

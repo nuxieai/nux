@@ -5378,6 +5378,47 @@ impl RenderContext {
         unsafe { RiveRenderImageHandle::from_source(source) }
     }
 
+    /// Upload pre-decoded premultiplied RGBA8 pixels through the exact same
+    /// `makeImageTexture` mipmap/format path as [`Self::decodeImageExecutable`].
+    pub fn makeDecodedImageHandle(
+        &mut self,
+        width: u32,
+        height: u32,
+        premul_rgba8: &[u8],
+    ) -> Option<RiveRenderImageHandle> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let expected_len = usize::try_from(width)
+            .ok()?
+            .checked_mul(usize::try_from(height).ok()?)?
+            .checked_mul(4)?;
+        if premul_rgba8.len() != expected_len {
+            return None;
+        }
+        let dimensions = width | height;
+        let mip_count = u32::BITS.saturating_sub(dimensions.leading_zeros());
+        let texture = self.m_impl.contract_mut().makeImageTexture(
+            width,
+            height,
+            mip_count,
+            crate::mechanical_port::source::include::rive::gpu_texture_format_hpp::GPUTextureFormat::rgba32,
+            premul_rgba8,
+            1,
+            1,
+            false,
+            true,
+        );
+        if texture.get().is_null() {
+            return None;
+        }
+        let image =
+            crate::mechanical_port::source::include::rive::refcnt_hpp::make_rcp(|| unsafe {
+                RiveRenderImage::new(texture)
+            });
+        RiveRenderImageHandle::from_exact(image).map(|h| h.with_immutable_content(true))
+    }
+
     #[cfg(feature = "rive-ktx2")]
     pub fn installKtx2Decoder(&mut self, decoder: Box<dyn Ktx2DecoderContract>) {
         self.m_ktx2_decoder = Some(decoder);

@@ -3329,8 +3329,12 @@ pub mod source_execution {
                 let blocks_y = (ht + block_height as u32 - 1) / block_height as u32;
                 let row = blocks_x * bytes_per_block;
                 let level_bytes = (row * blocks_y) as usize;
-                let source_end = source_offset + level_bytes as usize;
-                let source = &image_data[source_offset..source_end];
+                let source_end = source_offset + level_bytes;
+                let level_bytes_arc = if source_offset == 0 && source_end == image_data.len() {
+                    Arc::clone(&image_data)
+                } else {
+                    Arc::from(image_data.get(source_offset..source_end).unwrap_or(&[]))
+                };
                 set(
                     metal,
                     "texture",
@@ -3344,7 +3348,7 @@ pub mod source_execution {
                             depth: 1,
                         }),
                         u(level),
-                        Value::Bytes(Arc::from(source)),
+                        Value::Bytes(level_bytes_arc),
                         u(row),
                     ],
                 );

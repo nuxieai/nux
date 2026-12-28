@@ -105,6 +105,8 @@ mod modulate_color_test;
 ))]
 mod modulate_opacity_test;
 mod ore_deferred_target_test;
+#[cfg(any(target_vendor = "apple", feature = "software-decoders"))]
+mod parallel_image_decode_test;
 #[cfg(all(
     feature = "rive-decoders",
     any(

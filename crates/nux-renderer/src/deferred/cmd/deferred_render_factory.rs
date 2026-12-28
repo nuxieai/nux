@@ -5,6 +5,7 @@ use super::{
     deferred_render_resource::*,
     foreign_image_registry::ForeignImageRegistry,
     id_allocator::IdAllocator,
+    image_decode_pool::PredecodeBatch,
     render_command_buffer::{RenderCommandBuffer, SharedIdAllocator},
     render_commands::*,
     render_handle::INVALID_RENDER_HANDLE,
@@ -46,6 +47,8 @@ pub struct DeferredFactory {
     buffer_ids: SharedIdAllocator,
     instances_ids: SharedIdAllocator,
     images: HashMap<ImageDigestKey, LiveImage>,
+    predecode_enabled: bool,
+    predecoded_images: Option<Arc<PredecodeBatch>>,
     pub(super) canvas_registry: Option<Rc<RefCell<ForeignImageRegistry>>>,
 }
 
@@ -71,6 +74,8 @@ impl DeferredFactory {
             buffer_ids: Arc::new(Mutex::new(IdAllocator::default())),
             instances_ids: Arc::new(Mutex::new(IdAllocator::default())),
             images: HashMap::new(),
+            predecode_enabled: false,
+            predecoded_images: None,
             canvas_registry: None,
         }
     }
@@ -90,7 +95,22 @@ impl DeferredFactory {
     pub fn live_image_cache_len(&self) -> usize {
         self.images.len()
     }
+    pub fn set_predecode_enabled(&mut self, enabled: bool) {
+        self.predecode_enabled = enabled;
+        if !enabled {
+            self.predecoded_images = None;
+        }
+    }
+    pub fn clone_predecoded_images(&self) -> Option<Arc<PredecodeBatch>> {
+        self.predecoded_images.as_ref().map(Arc::clone)
+    }
+    pub fn pending_predecode_len(&self) -> usize {
+        self.predecoded_images
+            .as_ref()
+            .map_or(0, |batch| batch.len())
+    }
     pub fn reset_frame(&mut self) {
+        self.predecoded_images = None;
         self.prune_dead_images();
         let mut buffer = self.buffer.lock().unwrap();
         buffer.reset();
@@ -124,6 +144,7 @@ impl DeferredFactory {
 }
 impl Drop for DeferredFactory {
     fn drop(&mut self) {
+        self.predecoded_images = None;
         let mut buffer = self.buffer.lock().unwrap();
         buffer.unregister_recorder();
         buffer.drain_destroys();
@@ -365,6 +386,12 @@ impl Factory for DeferredFactory {
             },
         );
         drop(buffer);
+        if self.predecode_enabled {
+            let batch = self
+                .predecoded_images
+                .get_or_insert_with(|| Arc::new(PredecodeBatch::new()));
+            let _ = batch.enqueue(base.id, base.generation(), width, height, data);
+        }
         let base = Rc::new(base);
         let size_state = RenderImageSizeState::default();
         self.images.insert(

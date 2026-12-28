@@ -4,7 +4,8 @@
 use super::render_replay::RendererOwner;
 use super::{
     deferred_render_factory::*, deferred_render_resource::SharedRenderCommandBuffer,
-    foreign_image_registry::ForeignImageRegistry, render_commands::*, render_handle::*,
+    foreign_image_registry::ForeignImageRegistry, image_decode_pool::PredecodeBatch,
+    render_commands::*, render_handle::*,
 };
 use crate::authored_ore_shader::{ExactGpuCanvasShaderOccurrence, profile_for_target};
 use crate::deferred::ore::ore_deferred_context::DeferredOreContext;
@@ -903,7 +904,19 @@ impl DeferredSession {
         self.ore_context.borrow_mut().bindCaps(caps);
     }
     pub fn bind_render_context(&mut self, real: Option<PersistentFactoryContext>) {
+        let predecode_enabled = real
+            .as_ref()
+            .is_some_and(|context| context.supports_decoded_rgba8_upload());
+        self.factory
+            .borrow_mut()
+            .set_predecode_enabled(predecode_enabled);
         *self.render_context.borrow_mut() = real;
+    }
+    pub fn clone_predecoded_images(&self) -> Option<Arc<PredecodeBatch>> {
+        self.factory.borrow().clone_predecoded_images()
+    }
+    pub fn pending_predecode_len(&self) -> usize {
+        self.factory.borrow().pending_predecode_len()
     }
     pub fn command_buffer(&self) -> SharedRenderCommandBuffer {
         self.factory.borrow().buffer.clone()
