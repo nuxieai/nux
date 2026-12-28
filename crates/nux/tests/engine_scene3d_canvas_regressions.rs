@@ -3382,6 +3382,17 @@ fn scene3d_deferred_replay_multi_draw_dynamic_ubo_slab_zero_warm_allocs_and_dist
             let mut renderer = session2.make_screen_renderer(0);
             let _ = scene2.draw(renderer.as_mut(), &mut factory2);
         }
+        if frame == 1 {
+            // Second draw inside abandoned Frame 1 detaches the in-flight Scene3D
+            // color target (emitting a fresh WrapCanvasView that never replays).
+            // Frame 2 MUST detect the uncommitted view token and re-wrap it so
+            // replay does not drop the render pass or fail to commit!
+            let _ = scene2.step(0.016);
+            {
+                let mut renderer = session2.make_screen_renderer(0);
+                let _ = scene2.draw(renderer.as_mut(), &mut factory2);
+            }
+        }
         let out_frame = take_frame(&mut session2);
         if frame == 1 {
             // Abandon Frame 1 during ring warmup: never replay it (commit token stays `false`).

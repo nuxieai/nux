@@ -41471,7 +41471,41 @@ mod tests {
                 sh_ptr_2, sh_ptr_1,
                 "redrawing a warm static shader in the same open deferred frame MUST detach the in-flight front canvas instead of rewriting it in place"
             );
-            g_sh1.finish(true);
+            // Abandon `g_sh1` (the producing frame of the detached replacement canvas!)
+            // instead of committing it: the next unchanged draw in `g_sh2` MUST NOT
+            // hit `last_cached_render` and sample the unrendered replacement!
+            drop(g_sh1);
+
+            let g_sh2 = nux_render_api::DeferredFrameProducerGuard::new();
+            *sh_fac.commit_token.borrow_mut() = Some(g_sh2.token());
+            sh_fac.reset_counters();
+            let _ = sh_scene.draw(&mut renderer, &mut sh_fac);
+            assert!(
+                sh_fac.ore_passes.get() > 0,
+                "abandoned producing frame MUST invalidate static shader cache hit so the replacement canvas is actually rendered"
+            );
+            g_sh2.finish(true);
+
+            // Now that `g_sh2` committed, `g_sh3` hits static shader cache (0 ORE passes);
+            // even if reader frame `g_sh3` is then abandoned, `g_sh4` STILL hits cache
+            // because the producing frame `g_sh2` committed!
+            let g_sh3 = nux_render_api::DeferredFrameProducerGuard::new();
+            *sh_fac.commit_token.borrow_mut() = Some(g_sh3.token());
+            sh_fac.reset_counters();
+            let _ = sh_scene.draw(&mut renderer, &mut sh_fac);
+            assert_eq!(sh_fac.ore_passes.get(), 0, "committed static shader must hit cache");
+            drop(g_sh3); // Reader frame abandoned — producing frame `g_sh2` is still committed!
+
+            let g_sh4 = nux_render_api::DeferredFrameProducerGuard::new();
+            *sh_fac.commit_token.borrow_mut() = Some(g_sh4.token());
+            sh_fac.reset_counters();
+            let _ = sh_scene.draw(&mut renderer, &mut sh_fac);
+            assert_eq!(
+                sh_fac.ore_passes.get(),
+                0,
+                "abandoning a warm reader frame must preserve the committed producing token for subsequent hits"
+            );
+            g_sh4.finish(true);
         }
 
         // --- 21. Regression (Bug #3 P2): Abandoned deferred frame MUST NOT indefinitely

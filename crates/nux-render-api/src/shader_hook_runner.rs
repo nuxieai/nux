@@ -871,6 +871,12 @@ pub(crate) struct RetainedTarget {
     pub(crate) view: AnyResourceHandle,
     pub(crate) canvas: RenderCanvasHandle,
     pub(crate) domain: crate::CanvasDomainTag,
+    /// Deferred frame commit token of the recording frame that emitted
+    /// `WrapCanvasView` for `view` (`None` on immediate contexts or sessionless
+    /// recorders). Kept separate from read/write `last_deferred_leases` so a
+    /// detached target whose creating frame was abandoned re-wraps its color
+    /// view before reuse on `Scene3d`, `Model3d`, `Filter`, and `ShaderHook`.
+    pub(crate) view_commit_token: Option<Arc<DeferredFrameCommitToken>>,
     /// Non-owning handles to every open deferred frame that wrote or sampled
     /// this retained canvas, preserved across `recycle_retained_canvas` so
     /// mid-frame eviction/sleep/retire (including when overlapping frames A and
@@ -4148,6 +4154,7 @@ fn apply_retained_target_decision_with_pool_ex<'p>(
         }
         other => other,
     };
+    let is_recording = ore.borrow().isRecording();
     match effective_decision {
         BucketedTargetDecision::Reuse { new_shrink_streak } => {
             if let Some(t) = slot.as_mut() {
@@ -4158,6 +4165,18 @@ fn apply_retained_target_decision_with_pool_ex<'p>(
                     t.record_deferred_use(tok);
                 }
                 factory.ensure_canvas_backing(&t.canvas);
+                if is_recording
+                    && t.view_commit_token
+                        .as_ref()
+                        .is_some_and(|tok| !deferred_token_live(Some(tok), current_token.as_ref()))
+                {
+                    let info = canvas_texture_info(&t.canvas);
+                    let new_view = unsafe { ore.borrow_mut().wrapCanvasTextureInfo(info) }
+                        .ok_or_else(|| "shader hook render canvas could not be wrapped".to_owned())?;
+                    t.view = new_view;
+                    t.view_commit_token = current_token.clone();
+                    return Ok(true);
+                }
                 return Ok(false);
             }
         }
@@ -4205,6 +4224,11 @@ fn apply_retained_target_decision_with_pool_ex<'p>(
                 canvas,
                 view,
                 domain,
+                view_commit_token: if is_recording {
+                    current_token.clone()
+                } else {
+                    None
+                },
                 last_deferred_leases: DeferredFrameLeases::from_arc(current_token.as_ref()),
                 width: final_bw,
                 height: final_bh,

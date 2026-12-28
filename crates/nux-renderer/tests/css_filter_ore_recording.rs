@@ -3368,6 +3368,45 @@ fn deferred_frame_commit_token_tracks_ore_replay_success_and_failure() {
             snap2.frame_commit_token.is_committed() && !snap2.frame_commit_token.is_in_flight(),
             "completing the final snapshot must commit and clear in-flight status"
         );
+
+        // Reverse order: shorter snapA succeeds first, then longer snapB (with
+        // additional commands recorded before reset) FAILS -> shared token MUST
+        // be invalidated (`!is_committed()`) while still keeping in-flight leases
+        // active for any remaining snapC until snapC retires!
+        let mut r2 = session.make_screen_renderer(0);
+        r2.save();
+        r2.restore();
+        drop(r2);
+        let ore2 = session.ore().expect("recording ore");
+        let _ = ore2
+            .borrow_mut()
+            .makeSampler(&nux_ore_metal::types::SamplerDesc::default());
+        session.flush_interleaved_ore();
+        let snap_a = snapshot_frame(&mut session);
+        let _ = ore2
+            .borrow_mut()
+            .makeSampler(&nux_ore_metal::types::SamplerDesc::default());
+        session.flush_interleaved_ore();
+        let snap_b = snapshot_frame(&mut session);
+        let snap_c = snapshot_frame(&mut session);
+        session.reset_frame();
+        replayer.replay_frame(&snap_a, &mut ok_sink);
+        assert!(snap_a.frame_commit_token.is_committed());
+        assert!(snap_a.frame_commit_token.is_in_flight());
+        replayer.replay_frame(&snap_b, &mut bad_sink);
+        assert!(
+            !snap_b.frame_commit_token.is_committed() && snap_b.frame_commit_token.is_abandoned(),
+            "a later failed replay on a shared token must invalidate earlier commitment"
+        );
+        assert!(
+            snap_b.frame_commit_token.is_in_flight(),
+            "failing snap_b must still keep leases in-flight while snap_c awaits replay"
+        );
+        drop(snap_c);
+        assert!(
+            !snap_b.frame_commit_token.is_committed() && !snap_b.frame_commit_token.is_in_flight(),
+            "dropping final snap_c must clear in-flight status without reviving commitment"
+        );
     }
 
     // 5c. Dropping the last `DeferredSession` while a caller still retains

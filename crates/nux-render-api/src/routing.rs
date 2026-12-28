@@ -155,11 +155,15 @@ impl DeferredFrameProducerGuard {
 
     /// Records the replay outcome for this specific producer (`committed`) and
     /// retires its in-flight lease without prematurely releasing other
-    /// outstanding snapshots sharing the same token.
+    /// outstanding snapshots sharing the same token. A failed replay invalidates
+    /// any earlier commitment on the shared token so resources created after an
+    /// earlier snapshot are never treated as committed.
     #[inline]
     pub fn finish(&self, committed: bool) {
         if committed {
             self.token.mark_committed();
+        } else {
+            self.token.mark_abandoned();
         }
         self.retire();
     }
