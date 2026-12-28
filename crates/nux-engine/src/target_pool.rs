@@ -140,12 +140,15 @@ impl OffscreenTargetPool {
             }
         }
         self.in_use = still_in_use;
+        let mut evicted_any = false;
         let mut retained = Vec::with_capacity(self.available.len());
         for entry in self.available.drain(..) {
             if Rc::strong_count(&entry.canvas) == 1
                 && now.saturating_sub(entry.last_used_frame) >= IDLE_EVICT_FRAMES
             {
                 self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+                drop(entry);
+                evicted_any = true;
             } else {
                 retained.push(entry);
             }
@@ -175,6 +178,8 @@ impl OffscreenTargetPool {
                 bucket_kept >= MAX_IDLE_ENTRIES_PER_BUCKET && age >= BURST_TRIM_IDLE_FRAMES;
             if evictable && (over_hard_cap || over_idle_cap) {
                 self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+                drop(entry);
+                evicted_any = true;
             } else {
                 bucket_kept = bucket_kept.saturating_add(1);
                 bounded.push(entry);
@@ -202,6 +207,11 @@ impl OffscreenTargetPool {
             };
             let evicted = self.available.swap_remove(pos);
             self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+            drop(evicted);
+            evicted_any = true;
+        }
+        if evicted_any {
+            nux_render_api::notify_pooled_canvas_evicted();
         }
     }
 
@@ -295,6 +305,7 @@ impl OffscreenTargetPool {
         }
 
         // Evict least-recently-used available canvases until `needed_bytes` fits.
+        let mut evicted_any = false;
         while self.total_bytes.saturating_add(needed_bytes) > self.max_bytes {
             let oldest_pos = self
                 .available
@@ -319,10 +330,18 @@ impl OffscreenTargetPool {
                         break;
                     }
                 }
+                if evicted_any {
+                    nux_render_api::notify_pooled_canvas_evicted();
+                }
                 return None;
             };
             let evicted = self.available.swap_remove(pos);
             self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+            drop(evicted);
+            evicted_any = true;
+        }
+        if evicted_any {
+            nux_render_api::notify_pooled_canvas_evicted();
         }
 
         let canvas = host.make_content_canvas(width, height)?;
@@ -597,6 +616,7 @@ impl OffscreenTargetPool {
 
     /// Releases all pooled canvases (called on `Sleep` or scene reset).
     pub fn clear(&mut self) {
+        let had_entries = !self.available.is_empty() || !self.in_use.is_empty();
         self.available.clear();
         self.in_use.clear();
         self.total_bytes = 0;
@@ -604,6 +624,9 @@ impl OffscreenTargetPool {
         self.curr_frame_exact_bytes = 0;
         self.curr_frame_slack_bytes = 0;
         self.pressure_exact_only_frames = 0;
+        if had_entries {
+            nux_render_api::notify_pooled_canvas_evicted();
+        }
     }
 
     /// Total number of currently retained canvases (`available + in_use`).

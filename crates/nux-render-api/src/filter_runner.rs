@@ -42,12 +42,13 @@ use crate::model3d_runner::decode_builtin_verified_artifact;
 use crate::scene3d_runner::resolve_prewarm_ore;
 use crate::shader_hook_runner::{
     BucketedTargetDecision, CachedCanvasSampleView, CapacityReusePolicy, DeadCanvasCacheSweeper,
-    OreResourceKey, RetainedTarget, WeakRenderCanvas, apply_retained_target_decision,
-    can_cache_canvas_sample_views, can_cache_deferred_bg, deferred_token_live, ensure_ubo_pool,
-    insert_cached_canvas_view, lookup_cached_canvas_view, make_ore_bind_group,
-    make_render_target_texture_and_view, maybe_sweep_dead_canvas_bind_groups_for_frame,
-    ore_resource_key, plan_bucketed_target, prune_cached_canvas_views, register_canvas_bg_sweeper,
-    sweep_dead_canvas_bind_groups, wrap_canvas_for_sampling,
+    OreResourceKey, RetainedTarget, SharedCanvasBindGroupRegistry, WeakRenderCanvas,
+    apply_retained_target_decision, can_cache_canvas_sample_views, can_cache_deferred_bg,
+    deferred_token_live, ensure_ubo_pool, insert_cached_canvas_view, lookup_cached_canvas_view,
+    make_ore_bind_group, make_render_target_texture_and_view,
+    maybe_sweep_dead_canvas_bind_groups_for_frame, ore_resource_key, plan_bucketed_target,
+    prune_cached_canvas_views, register_canvas_bg_sweeper, sweep_dead_canvas_bind_groups,
+    sweep_dead_canvas_bind_groups_if_evicted, wrap_canvas_for_sampling,
 };
 use crate::{
     ColorInt, Factory, GpuCanvasShaderArtifact, GpuCanvasShaderEntrySelection,
@@ -740,7 +741,7 @@ pub struct FilterSurfaceState {
     ore: Option<WeakOreContextHandle>,
     ore_format: Option<TextureFormat>,
     resources_commit_token: Option<Arc<AtomicBool>>,
-    bg_sweeper_registered: bool,
+    bg_sweeper_registry: Option<Weak<RefCell<SharedCanvasBindGroupRegistry>>>,
     // Consumer-before-producer drop order:
     // 1. Cached bind groups + wrapped canvas sample views (weakly registered on OreContext)
     bg_cache: Rc<RefCell<FilterCanvasBgCache>>,
@@ -769,15 +770,19 @@ impl FilterSurfaceState {
         self.ore = None;
         self.ore_format = None;
         self.resources_commit_token = None;
-        self.bg_sweeper_registered = false;
+        self.bg_sweeper_registry = None;
     }
 
     fn ensure_sweeper_registered(&mut self, ore: &OreContextHandle) {
-        if !self.bg_sweeper_registered {
-            let weak: Weak<dyn DeadCanvasCacheSweeper> = Rc::downgrade(&self.bg_cache) as _;
-            register_canvas_bg_sweeper(ore, weak);
-            self.bg_sweeper_registered = true;
+        if self
+            .bg_sweeper_registry
+            .as_ref()
+            .is_some_and(|w| w.strong_count() > 0)
+        {
+            return;
         }
+        let weak: Weak<dyn DeadCanvasCacheSweeper> = Rc::downgrade(&self.bg_cache) as _;
+        self.bg_sweeper_registry = Some(register_canvas_bg_sweeper(ore, weak));
     }
 
     fn ensure_ore(&mut self, ore: &OreContextHandle, format: TextureFormat) {
@@ -1046,6 +1051,14 @@ impl FilterGpuCache {
     pub fn sweep_dead_canvas_caches(&self) {
         if let Some(ore) = self.ore.as_ref().and_then(Weak::upgrade) {
             sweep_dead_canvas_bind_groups(&ore);
+        }
+    }
+
+    /// Eviction-gated variant of [`Self::sweep_dead_canvas_caches`]: O(1) no-op
+    /// unless a pooled canvas was evicted since the active `OreContext`'s last sweep.
+    pub fn sweep_dead_canvas_caches_if_evicted(&self) {
+        if let Some(ore) = self.ore.as_ref().and_then(Weak::upgrade) {
+            sweep_dead_canvas_bind_groups_if_evicted(&ore);
         }
     }
 
@@ -1544,15 +1557,25 @@ impl FilterGpuCache {
             )?;
         }
 
-        if let Some(view) = pending_canvas_view {
+        let has_cached_canvases = {
+            let mut bg = state.bg_cache.borrow_mut();
+            if let Some(view) = pending_canvas_view {
+                insert_cached_canvas_view(
+                    &mut bg.cached_canvas_views,
+                    MAX_CACHED_FILTER_CANVAS_VIEWS,
+                    source_canvas,
+                    view,
+                    bg_ctx.commit_token.cloned(),
+                );
+            }
+            !bg.cached_canvas_views.is_empty()
+                || bg
+                    .cached_bind_groups
+                    .iter()
+                    .any(|e| e.canvas_weaks.iter().any(Option::is_some))
+        };
+        if has_cached_canvases {
             state.ensure_sweeper_registered(&ore);
-            insert_cached_canvas_view(
-                &mut state.bg_cache.borrow_mut().cached_canvas_views,
-                MAX_CACHED_FILTER_CANVAS_VIEWS,
-                source_canvas,
-                view,
-                bg_ctx.commit_token.cloned(),
-            );
         }
 
         factory.scrub_state_after_ore();
@@ -1745,15 +1768,25 @@ impl FilterGpuCache {
             )?;
         }
 
-        if let Some(view) = pending_canvas_view {
+        let has_cached_canvases = {
+            let mut bg = state.bg_cache.borrow_mut();
+            if let Some(view) = pending_canvas_view {
+                insert_cached_canvas_view(
+                    &mut bg.cached_canvas_views,
+                    MAX_CACHED_FILTER_CANVAS_VIEWS,
+                    scene_canvas,
+                    view,
+                    bg_ctx.commit_token.cloned(),
+                );
+            }
+            !bg.cached_canvas_views.is_empty()
+                || bg
+                    .cached_bind_groups
+                    .iter()
+                    .any(|e| e.canvas_weaks.iter().any(Option::is_some))
+        };
+        if has_cached_canvases {
             state.ensure_sweeper_registered(&ore);
-            insert_cached_canvas_view(
-                &mut state.bg_cache.borrow_mut().cached_canvas_views,
-                MAX_CACHED_FILTER_CANVAS_VIEWS,
-                scene_canvas,
-                view,
-                bg_ctx.commit_token.cloned(),
-            );
         }
 
         factory.scrub_state_after_ore();
@@ -4593,6 +4626,33 @@ mod tests {
                     && eph_destroyed.contains(&eph_view_id)
                     && eph_destroyed.contains(&eph_tex_id),
                 "FilterGpuCache::sweep_dead_canvas_caches must upgrade stable OreContext after ephemeral wrappers drop"
+            );
+
+            // 7c. Context::clearSharedCaches() re-registration on warm FilterSurfaceState hit:
+            let eph_src2 = make_canvas(128, 128, 4002);
+            eph_factory.frame_id = Some(5);
+            let _ = eph_cache
+                .execute_element_filter(&mut eph_factory, &mut eph_state, &eph_src2, None, &cm_only)
+                .expect("filter before clearSharedCaches");
+            let (eph_bg2, eph_view2, eph_tex2) = {
+                let s = eph_stats.borrow();
+                (s.last_bg_id, s.last_canvas_view_id, s.last_canvas_tex_id)
+            };
+            eph_ore.borrow().contextBase().clearSharedCaches();
+            eph_factory.frame_id = Some(6);
+            let _ = eph_cache
+                .execute_element_filter(&mut eph_factory, &mut eph_state, &eph_src2, None, &cm_only)
+                .expect("warm filter hit after clearSharedCaches");
+            let _ = eph_stream.take_destroyed_handles();
+            drop(eph_src2);
+            crate::notify_pooled_canvas_evicted();
+            eph_cache.sweep_dead_canvas_caches_if_evicted();
+            let eph_destroyed2 = eph_stream.take_destroyed_handles();
+            assert!(
+                eph_destroyed2.contains(&eph_bg2)
+                    && eph_destroyed2.contains(&eph_view2)
+                    && eph_destroyed2.contains(&eph_tex2),
+                "FilterSurfaceState must re-register sweeper after Context::clearSharedCaches()"
             );
         }
 
