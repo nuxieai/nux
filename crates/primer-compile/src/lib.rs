@@ -36,6 +36,7 @@
 pub mod capabilities;
 mod check;
 pub mod checked;
+pub mod diff;
 mod drawing;
 mod emit;
 mod expr;
