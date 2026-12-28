@@ -2249,4 +2249,40 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
         "shadowed fn textureSample must NOT emit _nux_layer_uv rewrite in published RSTB"
     );
     assert!(validate_wgsl_shader_rstb(&shadowed_pub.rstb).is_ok());
+
+    // 13. Codex Round-3 P2 regression: custom-geometry LayerEffect declaring its own
+    //     `@group(0) @binding(0) var<uniform> frame: NuxFrame;` must NOT get a duplicate
+    //     `nux` binding injected at (0, 0), and must publish cleanly across all 4 targets
+    //     (including GLSL/WebGL2).
+    let custom_frame_binding = r#"
+@group(0) @binding(0) var<uniform> frame: NuxFrame;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> NuxVert {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    let p = pos[vid];
+    var out: NuxVert;
+    out.pos = vec4<f32>(p + vec2<f32>(frame.time * 0.0, 0.0), 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return textureSample(nux_layer, nux_sampler, in.uv);
+}
+"#;
+    let custom_pub = assemble_hook_wgsl_publish_artifact(
+        custom_frame_binding,
+        ShaderHookKind::LayerEffect,
+        ShaderGeometryKind::Custom,
+    )
+    .expect("custom-geometry LayerEffect with authored @group(0) @binding(0) must publish");
+    assert!(custom_pub.interface.reads.uses_layer);
+    assert!(!custom_pub.interface.reads.supports_layer_subrect);
+    assert!(validate_wgsl_shader_rstb(&custom_pub.rstb).is_ok());
 }

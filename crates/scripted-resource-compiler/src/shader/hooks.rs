@@ -2770,9 +2770,15 @@ fn prepare_hook_wgsl_with_layer_subrect(
     }
 
     let (directives, authored_body) = split_leading_wgsl_directives(authored);
+    let compact_code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    let has_authored_g0_b0 = compact_code.contains("@group(0)@binding(0)")
+        || compact_code.contains("@binding(0)@group(0)")
+        || compact_code.contains("@group(0u)@binding(0u)")
+        || compact_code.contains("@binding(0u)@group(0u)");
     let rewritten_body = if enable_layer_subrect
         && hook == ShaderHookKind::LayerEffect
         && uses_layer_ident
+        && !has_authored_g0_b0
     {
         rewrite_layer_subrect_samples(authored_body)
     } else {

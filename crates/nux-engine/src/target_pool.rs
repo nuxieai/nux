@@ -226,6 +226,25 @@ impl OffscreenTargetPool {
         Some(handle)
     }
 
+    /// Live aggregate slack bytes (`backing_bytes - last_exact_bytes`) held across
+    /// every active lease in `self.in_use` (including in-flight handles retained
+    /// across `begin_frame()` by open deferred recordings).
+    #[inline]
+    fn active_in_use_slack_bytes(&self) -> u64 {
+        self.in_use.iter().fold(0u64, |acc, e| {
+            acc.saturating_add(e.bytes.saturating_sub(e.last_exact_bytes))
+        })
+    }
+
+    /// Live aggregate exact (unpadded) bytes held across every active lease in
+    /// `self.in_use` (including in-flight handles retained across `begin_frame()`).
+    #[inline]
+    fn active_in_use_exact_bytes(&self) -> u64 {
+        self.in_use
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.last_exact_bytes))
+    }
+
     /// Returns a freshly leased canvas back to the available pool within the
     /// same frame when a speculative reservation or `begin_canvas_content` is
     /// aborted before any content is recorded into it.
@@ -285,14 +304,15 @@ impl OffscreenTargetPool {
                 .min_by_key(|(_, e)| e.last_used_frame)
                 .map(|(i, _)| i);
             let Some(pos) = oldest_pos else {
-                // Active leases in the current frame already fill `self.max_bytes`.
-                // If earlier leases in this frame took voluntary bucket slack, arm
-                // exact-only recovery for upcoming frames AND rescue this exact
-                // request whenever active exact demand itself fits strictly within
+                // Active leases (including in-flight deferred frames) already fill
+                // `self.max_bytes`. If any live lease holds voluntary bucket slack,
+                // arm exact-only recovery for upcoming frames AND rescue this exact
+                // request whenever live exact demand itself fits strictly within
                 // `self.max_bytes` so bucket slack can NEVER displace an exact capture.
-                if self.curr_frame_slack_bytes > 0 {
+                let active_slack = self.active_in_use_slack_bytes();
+                if active_slack > 0 {
                     self.pressure_exact_only_frames = 2;
-                    let exact_in_use = self.total_bytes.saturating_sub(self.curr_frame_slack_bytes);
+                    let exact_in_use = self.total_bytes.saturating_sub(active_slack);
                     if allow_slack_rescue
                         && exact_in_use.saturating_add(needed_bytes) <= self.max_bytes
                     {
@@ -367,20 +387,23 @@ impl OffscreenTargetPool {
             .and_then(|px| px.checked_mul(4))?;
         let bucket_cap = max_bucket_bytes.min(self.max_bytes);
         // Reserve 1/8 of the pool budget (8 MiB of 64 MiB) as a simultaneous-growth
-        // safety margin and cap total per-frame voluntary slack to at most 1/8 of
-        // `self.max_bytes` so temporary exact-rescue headroom stays strictly bounded.
-        let max_frame_slack = self.max_bytes / 8;
-        let slack_ceiling = self.max_bytes.saturating_sub(max_frame_slack);
+        // safety margin and cap aggregate live voluntary slack (including in-flight
+        // deferred frames held across `begin_frame()`) to at most 1/8 of `self.max_bytes`
+        // so temporary exact-rescue headroom stays strictly bounded.
+        let max_live_slack = self.max_bytes / 8;
+        let slack_ceiling = self.max_bytes.saturating_sub(max_live_slack);
+        let active_exact = self.active_in_use_exact_bytes();
+        let active_slack = self.active_in_use_slack_bytes();
         let projected_exact = self
             .prev_frame_exact_bytes
-            .max(self.curr_frame_exact_bytes.saturating_add(exact_bytes));
+            .max(self.curr_frame_exact_bytes.max(active_exact).saturating_add(exact_bytes));
         let remaining_pool_slack = if self.pressure_exact_only_frames > 0 {
             0
         } else {
             slack_ceiling
                 .saturating_sub(projected_exact)
-                .min(max_frame_slack)
-                .saturating_sub(self.curr_frame_slack_bytes)
+                .min(max_live_slack)
+                .saturating_sub(active_slack)
         };
 
         let bucket_w = round_up_bucket_dim(width, max_dim);
@@ -937,6 +960,52 @@ mod tests {
             }
             drop(active);
         }
+
+        // Codex Round-3 P1 regression: overlapping in-flight deferred frames retaining
+        // bucketed handles across `begin_frame()` (two 2000->2048 targets retained while
+        // next frame requests two more 2048x2048 targets; exact sum = 4 * 16 MiB = 64 MiB)
+        // must account for live in-flight slack and NEVER drop the 4th capture.
+        let mut inflight_pool = OffscreenTargetPool::new();
+        let mut inflight_host = CountingHost { allocations: 0 };
+        inflight_pool.begin_frame();
+        let f0: Vec<_> = (0..2)
+            .map(|_| {
+                inflight_pool
+                    .acquire_bucketed(&mut inflight_host, 2000, 2000, 4096)
+                    .unwrap()
+                    .0
+            })
+            .collect();
+        drop(f0);
+
+        // Frame 1: grow both to 2048x2048 (bucketed to 2112x2112) and KEEP handles alive.
+        inflight_pool.begin_frame();
+        let mut retained_inflight = Vec::new();
+        for _ in 0..2 {
+            let (c, w, h) = inflight_pool
+                .acquire_bucketed(&mut inflight_host, 2048, 2048, 4096)
+                .expect("frame 1 2048x2048 must succeed");
+            assert!(w >= 2048 && h >= 2048);
+            retained_inflight.push(c);
+        }
+
+        // Frame 2 (while Frame 1 handles are STILL alive): request two more 2048x2048 targets.
+        inflight_pool.begin_frame();
+        for idx in 0..2 {
+            let (c, w, h) = inflight_pool
+                .acquire_bucketed(&mut inflight_host, 2048, 2048, 4096)
+                .unwrap_or_else(|| {
+                    panic!("frame 2 overlapping sibling #{idx} (2048x2048) must not be dropped")
+                });
+            assert!(w >= 2048 && h >= 2048);
+            retained_inflight.push(c);
+        }
+        drop(retained_inflight);
+        inflight_pool.begin_frame();
+        assert!(
+            inflight_pool.total_bytes() <= MAX_POOL_TARGET_BYTES,
+            "releasing overlapping frames must trim retained bytes back within 64 MiB"
+        );
     }
 
     #[test]
