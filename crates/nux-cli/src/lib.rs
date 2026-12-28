@@ -36,6 +36,7 @@ mod diff;
 mod explain;
 mod fix;
 mod fmt;
+mod glb_budget;
 mod init;
 mod manifest_config;
 mod migrate;

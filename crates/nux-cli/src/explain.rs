@@ -60,6 +60,7 @@ use primer_compile::words::{self, Program, Word};
 use primer_compile::{Asset, AssetKind, json_string, near_name, printed, read};
 use primer_folder::SOURCE;
 
+use crate::glb_budget::{self, BudgetAdvisoryKind};
 use crate::said::{self, Mistake, Said};
 use crate::{CLEAN, JSON, MISTAKES, asks_help, lossy, usage};
 
@@ -349,6 +350,7 @@ fn declared_name(declaration: &Declaration) -> &str {
 enum Answer {
     Refusal(Kind),
     Warning(warnings::Kind),
+    BudgetAdvisory(&'static BudgetAdvisoryKind),
     Command(&'static Mistake),
     /// Every row of the word's spelling, in the table's order.
     Words(Vec<&'static Word>),
@@ -375,6 +377,9 @@ fn answers(name: &str) -> Vec<Answer> {
     }
     if let Some(kind) = warnings::kind_of(name) {
         answers.push(Answer::Warning(kind));
+    }
+    if let Some(kind) = glb_budget::advisory_kind_of(name) {
+        answers.push(Answer::BudgetAdvisory(kind));
     }
     if let Some(mistake) = MISTAKES.iter().find(|mistake| mistake.id == name) {
         answers.push(Answer::Command(mistake));
@@ -406,7 +411,11 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
     let json = json == 1;
     let name = args.iter().filter(|arg| *arg != JSON).map(|arg| lossy(arg)).collect::<Vec<_>>().join(" ");
     let written = if name.is_empty() {
-        if json { lists_json() } else { format!("{}\n{}", words_reference(), refusals_reference()) }
+        if json {
+            lists_json()
+        } else {
+            format!("{}\n{}{}", words_reference(), refusals_reference(), cli_advisories_text())
+        }
     } else {
         let answers = answers(&name);
         if answers.is_empty() {
@@ -431,6 +440,7 @@ fn known_names() -> Vec<String> {
         .iter()
         .map(|kind| kind.id.to_string())
         .chain(warnings::ALL.iter().map(|kind| kind.id.to_string()))
+        .chain(glb_budget::ADVISORIES.iter().map(|kind| kind.id.to_string()))
         .chain(MISTAKES.iter().map(|mistake| mistake.id.to_string()))
         .chain(words::all().iter().map(|row| row.text.to_string()))
         .chain(declarations().into_iter().map(|declared| declared.name))
@@ -523,6 +533,10 @@ fn answers_text(name: &str, answers: &[Answer]) -> String {
         .map(|answer| match answer {
             Answer::Refusal(kind) => refusal_text(kind),
             Answer::Warning(kind) => warning_text(kind),
+            Answer::BudgetAdvisory(kind) => {
+                let word = warnings::WORD;
+                format!("{}: a {word} of `nux`\n  rule: {}\n  fix: {}\n", kind.id, kind.rule, kind.fix)
+            }
             Answer::Command(mistake) => {
                 format!("{}: a refusal of `nux` itself\n  rule: {}\n  fix: {}\n", mistake.id, mistake.rule(), mistake.fix)
             }
@@ -994,6 +1008,13 @@ fn answers_json(name: &str, answers: &[Answer]) -> String {
         .map(|answer| match answer {
             Answer::Refusal(kind) => refusal_json(kind),
             Answer::Warning(kind) => warning_json(kind),
+            Answer::BudgetAdvisory(kind) => format!(
+                "{{\"kind\":{},\"id\":{},\"rule\":{},\"fix\":{}}}",
+                json_string(warnings::WORD),
+                json_string(kind.id),
+                json_string(kind.rule),
+                json_string(kind.fix)
+            ),
             Answer::Command(mistake) => format!(
                 "{{\"kind\":\"command\",\"id\":{},\"rule\":{},\"fix\":{}}}",
                 json_string(mistake.id),
@@ -1190,8 +1211,15 @@ fn lists_json() -> String {
         .collect();
     let refusals: Vec<String> =
         refusals::ALL.iter().map(|kind| format!("{{\"id\":{},\"rule\":{}}}", json_string(kind.id), json_string(kind.rule))).collect();
-    let warned: Vec<String> =
-        warnings::ALL.iter().map(|kind| format!("{{\"id\":{},\"rule\":{}}}", json_string(kind.id), json_string(kind.rule))).collect();
+    let warned: Vec<String> = warnings::ALL
+        .iter()
+        .map(|kind| format!("{{\"id\":{},\"rule\":{}}}", json_string(kind.id), json_string(kind.rule)))
+        .chain(
+            glb_budget::ADVISORIES
+                .iter()
+                .map(|kind| format!("{{\"id\":{},\"rule\":{}}}", json_string(kind.id), json_string(kind.rule))),
+        )
+        .collect();
     let forms: Vec<String> = foreign::TABLE
         .iter()
         .map(|row| {
@@ -1359,6 +1387,20 @@ pub fn refusals_reference() -> String {
     for row in foreign::TABLE {
         let write = if row.nux.is_empty() { row.kind.fix.to_string() } else { format!("Write {}.", code(row.nux)) };
         let _ = writeln!(text, "- {} (`{}`): {write} {}", code(row.form), row.kind.id, row.kind.rule);
+    }
+    text
+}
+
+fn cli_advisories_text() -> String {
+    if glb_budget::ADVISORIES.is_empty() {
+        return String::new();
+    }
+    let many = warnings::PLURAL;
+    let mut text = format!(
+        "\n## CLI {many}\n\nChecked by `nux check` and `nux ask`; these fail nothing.\n\n"
+    );
+    for kind in glb_budget::ADVISORIES {
+        let _ = writeln!(text, "- `{}`: {}", kind.id, kind.rule);
     }
     text
 }
