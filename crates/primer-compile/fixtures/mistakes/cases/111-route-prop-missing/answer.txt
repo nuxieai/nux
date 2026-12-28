@@ -6,7 +6,7 @@ main.pr:151:9 route.prop_not_given
   `Thanks` needs `close`, and this row does not give it
   fix: Give `close` on this row: `close=…`, in the brackets after `Thanks`.
 
-route.prop_not_given: A row of the stack gives every prop of its component, by name, so each prop is supplied exactly once.
+route.prop_not_given: A row of the stack gives every required prop of its component (those without `= default` or `option<T>`), by `name=value` or shorthand `name`.
 
 1 refusal. Read and checked; the plan is written once this is fixed.
 `nux explain route.prop_not_given` shows a program refused with that id and the same program corrected.

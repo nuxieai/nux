@@ -1205,12 +1205,15 @@ pub struct Parameter {
     pub optional: bool,
 }
 
-/// `name: type`, and on a shape's field the rules after the type.
+/// `name: type`, optional `= default`, and on a shape's field the rules after the type.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Field {
     pub span: Span,
     pub name: Name,
     pub is: Type,
+    /// Optional compile-time fixed default expression (`= <expr>`), allowed on
+    /// component `props` lines and `shape` fields.
+    pub default: Option<Expr>,
     /// What follows the type on a shape's field, in the order written:
     /// `required`, `min=1`. Kept as written; the checker judges each.
     /// Empty everywhere else a field is written.

@@ -9,8 +9,8 @@ pub(crate) const WRITTEN: &[&str] = &["UseNeedsOne", "UseNeedsMany", "PreviewNee
 pub const PROPS_MISSING: Kind = Kind {
     id: "props.missing",
     unit: Unit::Place,
-    rule: "A use of a component in a view gives every prop of the component, by name: every prop is supplied exactly once and has no default.",
-    fix: "Supply it. Every prop is supplied exactly once and has no default.",
+    rule: "A use of a component gives every required prop (those without `= default` or `option<T>`), by `name=value` or shorthand `name`.",
+    fix: "Supply each required prop by `name=value` or shorthand `name`, or declare a default.",
     wrong: wrong(main!("\
 routes nav
   home \"/\"

@@ -301,6 +301,17 @@ struct ScanRowLocals<'a> {
     prod_sources: Vec<(&'a str, ScanRowPicSource<'a>)>,
 }
 
+/// Effective field/prop name of a named or shorthand bare-identifier argument.
+fn arg_named(arg: &syn::Argument) -> Option<&str> {
+    match &arg.name {
+        Some(name) => Some(name.text.as_str()),
+        None => match &arg.value.kind {
+            syn::ExprKind::Name(bare) => Some(bare.as_str()),
+            _ => None,
+        },
+    }
+}
+
 impl<'a> Checker<'a> {
     /// Whether `ext` is `nuxie/media`'s `picture` source.
     pub(in crate::check) fn is_media_picture(&self, ext: usize) -> bool {
@@ -3190,24 +3201,27 @@ impl<'a> Checker<'a> {
                 match self.find(&cx, name.text.as_str(), super::expr::Space::Value) {
                     super::expr::Found::Item(super::Item::Shape(shape_idx)) => {
                         if let Some(wanted) = field_proj.pop() {
-                            let target_arg = if let Some(decl) = self.shapes.get(shape_idx)
+                            let target_expr: Option<(Option<usize>, &'a syn::Expr)> = if let Some(decl) = self.shapes.get(shape_idx)
                                 && self.meter.charge(arguments.len().saturating_add(decl.fields.len()).max(1))
                             {
                                 arguments
                                     .iter()
-                                    .find(|arg| arg.name.as_ref().is_some_and(|n| n.text == wanted))
+                                    .find(|arg| arg_named(arg) == Some(wanted))
+                                    .map(|arg| (None, &arg.value))
                                     .or_else(|| {
                                         let pos = decl.fields.iter().position(|f| f.name.text == wanted)?;
-                                        arguments.get(pos).filter(|arg| arg.name.is_none())
+                                        let default = decl.syntax.fields.get(pos)?.default.as_ref()?;
+                                        Some((Some(decl.file), default))
                                     })
                             } else {
                                 None
                             };
-                            if let Some(arg) = target_arg {
+                            if let Some((default_file, expr)) = target_expr {
+                                let target_caller = default_file.map_or(caller, |_| caller);
                                 self.collect_syn_expr_folder_pictures(
-                                    caller,
-                                    &arg.value,
-                                    row_local_sources,
+                                    target_caller,
+                                    expr,
+                                    if default_file.is_some() { &[] } else { row_local_sources },
                                     field_proj,
                                     next_depth,
                                     out,
@@ -4593,15 +4607,27 @@ impl<'a> Checker<'a> {
             match node {
                 syn::Node::Element(element) => {
                     if self.component_in_reach(caller, element.tag.text.as_str()) == Some(target_comp) {
+                        let mut matched_arg = false;
                         for arg in element.arguments.as_deref().unwrap_or(&[]) {
-                            if arg.name.as_ref().is_some_and(|n| n.text.as_str() == prop_name) {
+                            if arg_named(arg) == Some(prop_name) {
+                                matched_arg = true;
                                 self.collect_syn_expr_video_posters(caller, &arg.value, found, visited_props, next_depth);
                             }
                         }
                         for attr in &element.attributes {
                             if attr.name.text.as_str() == prop_name {
+                                matched_arg = true;
                                 self.collect_syn_expr_video_posters(caller, &attr.value, found, visited_props, next_depth);
                             }
+                        }
+                        if !matched_arg
+                            && let Some(default_expr) = self
+                                .components
+                                .get(target_comp)
+                                .and_then(|info| info.prop_syntax.iter().find(|f| f.name.text.as_str() == prop_name))
+                                .and_then(|f| f.default.as_ref())
+                        {
+                            self.collect_syn_expr_video_posters(target_comp, default_expr, found, visited_props, next_depth);
                         }
                     }
                     self.scan_nodes_for_prop_video_posters(
@@ -5725,8 +5751,8 @@ impl<'a> Checker<'a> {
         }
         let mut by_name: BTreeMap<&'a str, &'a syn::Expr> = BTreeMap::new();
         for arg in arguments {
-            if let Some(name) = &arg.name {
-                by_name.entry(name.text.as_str()).or_insert(&arg.value);
+            if let Some(name) = arg_named(arg) {
+                by_name.entry(name).or_insert(&arg.value);
             }
         }
         for attr in attributes {
@@ -5737,15 +5763,22 @@ impl<'a> Checker<'a> {
                 return;
             }
             let prop_name = prop.name.text.as_str();
-            let given = by_name
-                .get(prop_name)
-                .copied()
-                .or_else(|| arguments.get(prop_idx).filter(|arg| arg.name.is_none()).map(|arg| &arg.value));
+            let given = by_name.get(prop_name).copied();
+            let default_expr = target_info.prop_syntax.get(prop_idx).and_then(|f| f.default.as_ref());
             let evaluated = match given {
                 Some(expr) => self.eval_syn_media_expr(scope, expr, &mut row_locals.all, false, 0).map(|vals| {
                     vals.into_iter()
                         .map(|v| self.coerce_syn_media_value(&prop.ty, v, 0))
                         .collect::<Vec<_>>()
+                }),
+                None if default_expr.is_some() => default_expr.and_then(|expr| {
+                    let mut empty_locals = Vec::new();
+                    self.eval_syn_media_expr(SynMediaScope::File(target_info.file), expr, &mut empty_locals, false, 0)
+                        .map(|vals| {
+                            vals.into_iter()
+                                .map(|v| self.coerce_syn_media_value(&prop.ty, v, 0))
+                                .collect::<Vec<_>>()
+                        })
                 }),
                 None if matches!(prop.ty, Ty::Optional(_)) => Some(vec![MediaValue::None]),
                 None => None,
@@ -5761,6 +5794,15 @@ impl<'a> Checker<'a> {
                                     .map(|v| self.coerce_syn_media_value(&prop.ty, v, 0))
                                     .collect::<Vec<_>>()
                             }),
+                        None if default_expr.is_some() => default_expr.and_then(|expr| {
+                            let mut empty_locals = Vec::new();
+                            self.eval_syn_media_expr(SynMediaScope::File(target_info.file), expr, &mut empty_locals, true, 0)
+                                .map(|vals| {
+                                    vals.into_iter()
+                                        .map(|v| self.coerce_syn_media_value(&prop.ty, v, 0))
+                                        .collect::<Vec<_>>()
+                                })
+                        }),
                         None if matches!(prop.ty, Ty::Optional(_)) => Some(vec![MediaValue::None]),
                         None => None,
                     }
@@ -6209,8 +6251,8 @@ impl<'a> Checker<'a> {
                     }
                     let mut named_args: BTreeMap<&'a str, &'a syn::Expr> = BTreeMap::new();
                     for arg in arguments {
-                        if let Some(arg_name) = &arg.name {
-                            named_args.entry(arg_name.text.as_str()).or_insert(&arg.value);
+                        if let Some(arg_name) = arg_named(arg) {
+                            named_args.entry(arg_name).or_insert(&arg.value);
                         }
                     }
                     let mut per_field: Vec<Vec<MediaValue>> = Vec::with_capacity(decl.fields.len());
@@ -6218,16 +6260,22 @@ impl<'a> Checker<'a> {
                         if !self.meter.charge(1) {
                             return None;
                         }
-                        let given = named_args
-                            .get(field.name.text.as_str())
-                            .copied()
-                            .or_else(|| arguments.get(field_idx).filter(|arg| arg.name.is_none()).map(|arg| &arg.value));
+                        let given = named_args.get(field.name.text.as_str()).copied();
+                        let default_expr = decl.syntax.fields.get(field_idx).and_then(|f| f.default.as_ref());
                         let vals = match given {
                             Some(arg_expr) => self
                                 .eval_syn_media_expr(scope, arg_expr, row_locals, prod_only, next_depth)?
                                 .into_iter()
                                 .map(|v| self.coerce_syn_media_value(&field.ty, v, 0))
                                 .collect(),
+                            None if default_expr.is_some() => {
+                                let default_expr = default_expr?;
+                                let mut empty_locals = Vec::new();
+                                self.eval_syn_media_expr(SynMediaScope::File(decl.file), default_expr, &mut empty_locals, prod_only, next_depth)?
+                                    .into_iter()
+                                    .map(|v| self.coerce_syn_media_value(&field.ty, v, 0))
+                                    .collect()
+                            }
                             None if matches!(field.ty, Ty::Optional(_)) => vec![MediaValue::None],
                             None => return None,
                         };

@@ -309,6 +309,10 @@ impl Found {
         for field in fields {
             self.at(COLON, Place::Mark);
             self.ty(&field.is);
+            if let Some(default) = &field.default {
+                self.at(EQUALS, Place::Mark);
+                self.value(default);
+            }
             self.rules(&field.rules);
         }
     }

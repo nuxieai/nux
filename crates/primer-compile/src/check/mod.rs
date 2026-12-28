@@ -2062,6 +2062,7 @@ struct ShapeInfo<'a> {
     syntax: &'a syn::Shape,
     label: Option<String>,
     fields: Vec<FieldDecl>,
+    defaults: Vec<Option<out::Expr>>,
     by_name: HashMap<&'a str, usize>,
 }
 
@@ -2378,6 +2379,7 @@ struct ComponentInfo<'a> {
     lost: bool,
     prop_syntax: Vec<&'a syn::Field>,
     props: Vec<FieldDecl>,
+    prop_defaults: Vec<Option<out::Expr>>,
     /// The word `props` that declares them, for a refusal that lists them.
     props_span: Option<Span>,
     /// Where it declares `slot`, when it accepts child elements from its use sites.
@@ -3580,7 +3582,7 @@ impl<'a> Checker<'a> {
                     }
                     syn::Declaration::Shape(shape) => {
                         let id = self.shapes.len();
-                        self.shapes.push(ShapeInfo { file, syntax: shape, label: None, fields: Vec::new(), by_name: HashMap::new() });
+                        self.shapes.push(ShapeInfo { file, syntax: shape, label: None, fields: Vec::new(), defaults: Vec::new(), by_name: HashMap::new() });
                         (&shape.name, Item::Shape(id))
                     }
                     syn::Declaration::TypeAlias(alias) => {
@@ -4093,6 +4095,7 @@ impl<'a> Checker<'a> {
             lost: false,
             prop_syntax: Vec::new(),
             props: Vec::new(),
+            prop_defaults: Vec::new(),
             props_span: None,
             slot: None,
             state_syntax: Vec::new(),
@@ -4928,6 +4931,328 @@ impl<'a> Checker<'a> {
         }
         for component in self.meter.each(0..self.components.len()) {
             self.resolve_component(component);
+        }
+        self.resolve_shape_defaults();
+        self.resolve_prop_defaults();
+    }
+
+    /// Resolves compile-time fixed default expressions (`= <expr>`) declared
+    /// on `shape` fields in topological shape-constructor dependency order.
+    #[inline(never)]
+    fn resolve_shape_defaults(&mut self) {
+        let count = self.shapes.len();
+        let has_any = self.meter.each(&self.shapes).any(|info| {
+            self.meter.each(&info.syntax.fields).any(|field| field.default.is_some())
+        });
+        if !has_any {
+            return;
+        }
+        self.meter.charge(count);
+        let mut edges: Vec<Vec<Edge>> = vec![Vec::new(); count]; // unmetered: charged above, a slot for each shape
+        for shape in self.meter.each(0..count) {
+            let Some((file, syntax)) = self.shapes.get(shape).map(|info| (info.file, info.syntax)) else {
+                continue;
+            };
+            let cx = self.cx(Site::File(file));
+            let mut out = Vec::new();
+            for field in self.meter.each(&syntax.fields) {
+                let Some(default_expr) = field.default.as_ref() else { continue };
+                let mut calls = Vec::new();
+                calls_in(self.meter, default_expr, &mut calls);
+                for (name, at) in self.meter.each(calls) {
+                    if let Found::Item(Item::Shape(to)) = self.find(&cx, name, Space::Value) {
+                        out.push(Edge { to, at });
+                    }
+                }
+            }
+            if let Some(slot) = edges.get_mut(shape) {
+                *slot = out;
+            }
+        }
+        let walked = graph::walk(&edges, self.meter);
+        let mut cyclic = vec![false; count]; // unmetered: charged above
+        for (from, edge) in self.meter.each(walked.loops) {
+            if cyclic.get(from) == Some(&true) {
+                continue;
+            }
+            if let Some(slot) = cyclic.get_mut(from) {
+                *slot = true;
+            }
+            let Some((file, name)) = self.shapes.get(from).map(|info| (info.file, info.syntax.name.text.clone())) else {
+                continue;
+            };
+            let message = format!("`{name}` default refers to itself through a default cycle");
+            self.refuse(file, edge.at, ids::TYPE_RECURSIVE_SHAPE, message, ids::TYPE_RECURSIVE_SHAPE.remedy());
+        }
+        for shape in self.meter.each(walked.order) {
+            if cyclic.get(shape) == Some(&true) {
+                continue;
+            }
+            let Some((file, syntax, field_tys)) = self.shapes.get(shape).map(|info| {
+                let tys: Vec<Ty> = self.meter.each(&info.fields).map(|f| f.ty.clone()).collect();
+                (info.file, info.syntax, tys)
+            }) else {
+                continue;
+            };
+            let mut defaults: Vec<Option<out::Expr>> = vec![None; field_tys.len()]; // unmetered: one per field, charged above
+            for (index, (field_syn, ty)) in self.meter.each(syntax.fields.iter().zip(field_tys.iter()).enumerate()) {
+                let Some(default_syn) = field_syn.default.as_ref() else { continue };
+                if is_poison(ty) {
+                    continue;
+                }
+                let mut cx = self.cx(Site::File(file));
+                let set = expected::Set::Field { shape: &syntax.name.text };
+                let value = self.value(&mut cx, default_syn, ty, expected::Expected::declared(set, file, &field_syn.name));
+                if let Some(at) = self.unfixed(&value, false) {
+                    let message = "a shape field default starts from what is fixed when the plan is made, and this reads something that changes".to_string();
+                    self.refuse(file, at, ids::STATE_START_NOT_FIXED, message, ids::STATE_START_NOT_FIXED.remedy());
+                    continue;
+                }
+                if let Some(slot) = defaults.get_mut(index) {
+                    *slot = Some(value);
+                }
+            }
+            if let Some(info) = self.shapes.get_mut(shape) {
+                info.defaults = defaults;
+            }
+        }
+    }
+
+    /// Resolves compile-time fixed default expressions (`= <expr>`) declared
+    /// on component `props` lines.
+    #[inline(never)]
+    fn resolve_prop_defaults(&mut self) {
+        let count = self.components.len();
+        let has_any = self.meter.each(&self.components).any(|info| {
+            self.meter.each(&info.prop_syntax).any(|field| field.default.is_some())
+        });
+        if !has_any {
+            return;
+        }
+        for component in self.meter.each(0..count) {
+            let Some((file, syntax, prop_syntax, prop_tys)) = self.components.get(component).map(|info| {
+                let tys: Vec<Ty> = self.meter.each(&info.props).map(|p| p.ty.clone()).collect();
+                (info.file, info.syntax, info.prop_syntax.clone(), tys)
+            }) else {
+                continue;
+            };
+            if !self.meter.each(&prop_syntax).any(|field| field.default.is_some()) {
+                continue;
+            }
+            let mut defaults: Vec<Option<out::Expr>> = vec![None; prop_tys.len()]; // unmetered: one per prop, charged above
+            for (index, (field_syn, ty)) in self.meter.each(prop_syntax.iter().zip(prop_tys.iter()).enumerate()) {
+                let Some(default_syn) = field_syn.default.as_ref() else { continue };
+                if is_poison(ty) {
+                    continue;
+                }
+                if matches!(types::bare(ty), Ty::Action(_)) {
+                    let message = format!("an `{}` prop cannot declare a default value", words::ACTION);
+                    self.refuse(file, default_syn.span, ids::ACTION_HELD, message, ids::ACTION_HELD.remedy());
+                    continue;
+                }
+                let mut cx = self.cx(Site::File(file));
+                let set = expected::Set::Prop { component: &syntax.name.text };
+                let value = self.value(&mut cx, default_syn, ty, expected::Expected::declared(set, file, &field_syn.name));
+                if let Some(at) = self.unfixed(&value, false) {
+                    let message = "a prop default starts from what is fixed when the plan is made, and this reads something that changes".to_string();
+                    self.refuse(file, at, ids::STATE_START_NOT_FIXED, message, ids::STATE_START_NOT_FIXED.remedy());
+                    continue;
+                }
+                if let Some(slot) = defaults.get_mut(index) {
+                    *slot = Some(value);
+                }
+            }
+            if let Some(info) = self.components.get_mut(component) {
+                info.prop_defaults = defaults;
+            }
+        }
+    }
+
+    /// Clones a checked compile-time default expression for a call/constructor
+    /// site at `span`, rewriting spans to the site and allocating fresh
+    /// internal `Read::Matched` / `item_id` binder IDs so repeated
+    /// instantiations never collide in the emitter.
+    pub(super) fn instantiate_default_expr(&mut self, expr: &out::Expr, span: Span) -> out::Expr {
+        let mut remap: HashMap<usize, usize> = HashMap::new();
+        self.instantiate_default_inner(expr, span, &mut remap)
+    }
+
+    fn instantiate_default_inner(&mut self, expr: &out::Expr, span: Span, remap: &mut HashMap<usize, usize>) -> out::Expr {
+        if !self.meter.charge(1) {
+            return poisoned(span);
+        }
+        let kind = match &expr.kind {
+            out::ExprKind::Number(n) => out::ExprKind::Number(*n),
+            out::ExprKind::Boolean(b) => out::ExprKind::Boolean(*b),
+            out::ExprKind::Text(s) => out::ExprKind::Text(s.clone()),
+            out::ExprKind::None => out::ExprKind::None,
+            out::ExprKind::Duration(d) => out::ExprKind::Duration(syn::Duration { span, count: d.count, unit: d.unit }),
+            out::ExprKind::Refused => out::ExprKind::Refused,
+            out::ExprKind::Template(parts) => {
+                let mut out_parts = Vec::new();
+                for part in self.meter.each(parts) {
+                    out_parts.push(match part {
+                        out::Part::Text(s) => out::Part::Text(s.clone()),
+                        out::Part::Value(v) => out::Part::Value(self.instantiate_default_inner(v, span, remap)),
+                    });
+                }
+                out::ExprKind::Template(out_parts)
+            }
+            out::ExprKind::List(items) => {
+                let mut out_items = Vec::new();
+                for item in self.meter.each(items) {
+                    out_items.push(self.instantiate_default_inner(item, span, remap));
+                }
+                out::ExprKind::List(out_items)
+            }
+            out::ExprKind::Read(read) => out::ExprKind::Read(match read {
+                out::Read::Matched(id) => out::Read::Matched(remap.get(id).copied().unwrap_or(*id)),
+                other => other.clone(),
+            }),
+            out::ExprKind::Field { of, field } => out::ExprKind::Field {
+                of: Box::new(self.instantiate_default_inner(of, span, remap)),
+                field: field.clone(),
+            },
+            out::ExprKind::Index { of, index } => out::ExprKind::Index {
+                of: Box::new(self.instantiate_default_inner(of, span, remap)),
+                index: Box::new(self.instantiate_default_inner(index, span, remap)),
+            },
+            out::ExprKind::Unwrap(of) => out::ExprKind::Unwrap(Box::new(self.instantiate_default_inner(of, span, remap))),
+            out::ExprKind::Not(of) => out::ExprKind::Not(Box::new(self.instantiate_default_inner(of, span, remap))),
+            out::ExprKind::Negative(of) => out::ExprKind::Negative(Box::new(self.instantiate_default_inner(of, span, remap))),
+            out::ExprKind::As(of) => out::ExprKind::As(Box::new(self.instantiate_default_inner(of, span, remap))),
+            out::ExprKind::Given { value, equal } => out::ExprKind::Given {
+                value: Box::new(self.instantiate_default_inner(value, span, remap)),
+                equal: *equal,
+            },
+            out::ExprKind::Binary { operator, left, right } => out::ExprKind::Binary {
+                operator: *operator,
+                left: Box::new(self.instantiate_default_inner(left, span, remap)),
+                right: Box::new(self.instantiate_default_inner(right, span, remap)),
+            },
+            out::ExprKind::If { condition, then, otherwise } => out::ExprKind::If {
+                condition: Box::new(self.instantiate_default_inner(condition, span, remap)),
+                then: Box::new(self.instantiate_default_inner(then, span, remap)),
+                otherwise: Box::new(self.instantiate_default_inner(otherwise, span, remap)),
+            },
+            out::ExprKind::Match { value, cases } => {
+                let value = Box::new(self.instantiate_default_inner(value, span, remap));
+                let mut out_cases = Vec::new();
+                for case in self.meter.each(cases) {
+                    let prev_and_new = case.declares.map(|old_id| {
+                        let new_id = self.matched.len();
+                        self.matched.push(None);
+                        (old_id, remap.insert(old_id, new_id), new_id)
+                    });
+                    let case_val = self.instantiate_default_inner(&case.value, span, remap);
+                    if let Some((old_id, prev, _)) = prev_and_new {
+                        match prev {
+                            Some(old_mapped) => {
+                                remap.insert(old_id, old_mapped);
+                            }
+                            None => {
+                                remap.remove(&old_id);
+                            }
+                        }
+                    }
+                    out_cases.push(out::Case {
+                        span,
+                        pattern: case.pattern.clone(),
+                        value: case_val,
+                        declares: prev_and_new.map(|(_, _, new_id)| new_id),
+                    });
+                }
+                out::ExprKind::Match { value, cases: out_cases }
+            }
+            out::ExprKind::Call(call) => out::ExprKind::Call(self.instantiate_default_call(call, span, remap)),
+        };
+        out::Expr { span, ty: expr.ty.clone(), kind }
+    }
+
+    fn instantiate_default_call(&mut self, call: &out::Call, span: Span, remap: &mut HashMap<usize, usize>) -> out::Call {
+        match call {
+            out::Call::Function { function, arguments } => {
+                let mut out_args = Vec::new();
+                for arg in self.meter.each(arguments) {
+                    out_args.push(out::Argument {
+                        span,
+                        to: arg.to.clone(),
+                        value: self.instantiate_default_inner(&arg.value, span, remap),
+                    });
+                }
+                out::Call::Function { function: *function, arguments: out_args }
+            }
+            out::Call::Shape { shape, fields } => {
+                let mut out_fields = Vec::new();
+                for field in self.meter.each(fields) {
+                    out_fields.push(self.instantiate_default_inner(field, span, remap));
+                }
+                out::Call::Shape { shape: *shape, fields: out_fields }
+            }
+            out::Call::Valid { shape, of } => out::Call::Valid {
+                shape: *shape,
+                of: Box::new(self.instantiate_default_inner(of, span, remap)),
+            },
+            out::Call::Problem { shape, field, of } => out::Call::Problem {
+                shape: *shape,
+                field: *field,
+                of: Box::new(self.instantiate_default_inner(of, span, remap)),
+            },
+            out::Call::BuiltinLength(of) => out::Call::BuiltinLength(Box::new(self.instantiate_default_inner(of, span, remap))),
+            out::Call::BuiltinAbs(of) => out::Call::BuiltinAbs(Box::new(self.instantiate_default_inner(of, span, remap))),
+            out::Call::BuiltinRound { value, digits } => out::Call::BuiltinRound {
+                value: Box::new(self.instantiate_default_inner(value, span, remap)),
+                digits: *digits,
+            },
+            out::Call::BuiltinSum { list, field } => out::Call::BuiltinSum {
+                list: Box::new(self.instantiate_default_inner(list, span, remap)),
+                field: field.clone(),
+            },
+            out::Call::BuiltinSortBy { list, field, desc } => out::Call::BuiltinSortBy {
+                list: Box::new(self.instantiate_default_inner(list, span, remap)),
+                field: field.clone(),
+                desc: *desc,
+            },
+            out::Call::BuiltinMap { list, item_id, body } => {
+                let list = Box::new(self.instantiate_default_inner(list, span, remap));
+                let new_id = self.matched.len();
+                self.matched.push(None);
+                let prev = remap.insert(*item_id, new_id);
+                let body = Box::new(self.instantiate_default_inner(body, span, remap));
+                match prev {
+                    Some(old_mapped) => {
+                        remap.insert(*item_id, old_mapped);
+                    }
+                    None => {
+                        remap.remove(item_id);
+                    }
+                }
+                out::Call::BuiltinMap { list, item_id: new_id, body }
+            }
+            out::Call::BuiltinFilter { list, item_id, body } => {
+                let list = Box::new(self.instantiate_default_inner(list, span, remap));
+                let new_id = self.matched.len();
+                self.matched.push(None);
+                let prev = remap.insert(*item_id, new_id);
+                let body = Box::new(self.instantiate_default_inner(body, span, remap));
+                match prev {
+                    Some(old_mapped) => {
+                        remap.insert(*item_id, old_mapped);
+                    }
+                    None => {
+                        remap.remove(item_id);
+                    }
+                }
+                out::Call::BuiltinFilter { list, item_id: new_id, body }
+            }
+            out::Call::Router(out::RouterCall::Path { route, values }) => {
+                let mut out_vals = Vec::new();
+                for val in self.meter.each(values) {
+                    out_vals.push(self.instantiate_default_inner(val, span, remap));
+                }
+                out::Call::Router(out::RouterCall::Path { route: *route, values: out_vals })
+            }
+            other => other.clone(),
         }
     }
 

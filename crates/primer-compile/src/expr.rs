@@ -807,7 +807,7 @@ impl Cursor {
         let name = self.name("a name")?;
         self.expect(words::COLON)?;
         let is = self.a_type()?;
-        Ok(Field { span: self.since(start), name, is, rules: Vec::new(), comments: Vec::new() })
+        Ok(Field { span: self.since(start), name, is, default: None, rules: Vec::new(), comments: Vec::new() })
     }
 
     /// `(name: type, ...)` of an action: the fields, and apart from them
@@ -827,7 +827,7 @@ impl Cursor {
             }
             self.expect(words::COLON)?;
             let is = self.a_type()?;
-            fields.push(Field { span: self.since(start), name, is, rules: Vec::new(), comments: Vec::new() });
+            fields.push(Field { span: self.since(start), name, is, default: None, rules: Vec::new(), comments: Vec::new() });
         }
         Ok((fields, untyped))
     }

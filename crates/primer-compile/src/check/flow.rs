@@ -2277,33 +2277,39 @@ impl<'a> Checker<'a> {
         let mut meant_props: Vec<usize> = Vec::new();
         let mut strays: Vec<Stray<'a>> = Vec::new();
         for (name, value, span) in self.meter.each(written) {
-            let Some(name) = name else {
-                let message = "name the prop this gives: `close=finish`".to_string();
-                let fix = Remedy::written(Written::RowUnnamedValue, format!("Name the prop each value gives, `prop=value`, with the props `{component_name}` declares."));
-                self.refuse(file, span, ids::CALL_ARGUMENTS, message, fix);
-                continue;
+            let (name_text, name_span) = match name {
+                Some(name) => (name.text.as_str(), name.span),
+                None => match &value.kind {
+                    syn::ExprKind::Name(bare) => (bare.as_str(), value.span),
+                    _ => {
+                        let message = "name the prop this gives: `close=finish`".to_string();
+                        let fix = Remedy::written(Written::RowUnnamedValue, format!("Name the prop each value gives, `prop=value`, with the props `{component_name}` declares."));
+                        self.refuse(file, span, ids::CALL_ARGUMENTS, message, fix);
+                        continue;
+                    }
+                },
             };
-            let prop = match self.components.get(component).and_then(|info| info.members.get(name.text.as_str())) {
+            let prop = match self.components.get(component).and_then(|info| info.members.get(name_text)) {
                 Some(Member::Prop(prop)) => *prop,
                 Some(Member::State(_)) if matches!(filler, Filler::Preview { .. }) => {
                     let message = format!(
                         "`{component_name}` has no prop `{0}`: `{0}` is a `{1}` of `{component_name}`, and a `{2}` sets props only",
-                        name.text,
+                        name_text,
                         words::STATE,
                         words::PREVIEW
                     );
                     let fix = Remedy::written_ways(
                         Written::PreviewState,
-                        format!("Remove `{0}` from this `{1}`, or make `{0}` a prop of `{component_name}`.", name.text, words::PREVIEW),
+                        format!("Remove `{0}` from this `{1}`, or make `{0}` a prop of `{component_name}`.", name_text, words::PREVIEW),
                         2,
                     );
-                    self.refuse(file, name.span, ids::PROPS_UNKNOWN, message, fix);
+                    self.refuse(file, name_span, ids::PROPS_UNKNOWN, message, fix);
                     continue;
                 }
                 _ if target_incomplete => continue,
                 _ => {
-                    let said = format!("`{component_name}` has no prop `{}`", name.text);
-                    let pick = self.pick(&name.text, |visit| self.props_of(component, visit));
+                    let said = format!("`{component_name}` has no prop `{name_text}`");
+                    let pick = self.pick(name_text, |visit| self.props_of(component, visit));
                     // The prop it was meant to be is not refused as
                     // left out too: the one mistake is the one refusal.
                     if let Pick::One(_, What::Member(_, Member::Prop(meant))) = pick {
@@ -2311,23 +2317,22 @@ impl<'a> Checker<'a> {
                     }
                     let listing = self.props_listed(component);
                     let fix = ids::PROPS_UNKNOWN.remedy();
-                    strays.push(Stray { at: name.span, word: &name.text, kind: ids::PROPS_UNKNOWN, said, pick, fix, listing });
+                    strays.push(Stray { at: name_span, word: name_text, kind: ids::PROPS_UNKNOWN, said, pick, fix, listing });
                     continue;
                 }
             };
             match given.get_mut(prop) {
                 Some(flag) if !*flag => *flag = true,
                 _ => {
-                    let message = format!("`{}` is given twice", name.text);
-                    self.refuse(file, name.span, ids::PROPS_TWICE, message, ids::PROPS_TWICE.remedy());
+                    let message = format!("`{name_text}` is given twice");
+                    self.refuse(file, name_span, ids::PROPS_TWICE, message, ids::PROPS_TWICE.remedy());
                     continue;
                 }
             }
             let ty = props.get(prop).map_or_else(poison, |field| field.ty.clone());
             if matches!(filler, Filler::Preview { .. }) && matches!(bare(&ty), Ty::Action(_)) {
                 let message = format!(
-                    "`{}` is an `{}` prop: actions do nothing in a `{}` and are left out",
-                    name.text,
+                    "`{name_text}` is an `{}` prop: actions do nothing in a `{}` and are left out",
                     words::ACTION,
                     words::PREVIEW
                 );
@@ -2347,8 +2352,7 @@ impl<'a> Checker<'a> {
                 && let Some((bad_span, what)) = self.preview_value_error(checked_expr)
             {
                 let message = format!(
-                    "`{}` in a `{}` cannot use {what}: write the value out as a literal, a shape, a list of these, or a top-level `{}`",
-                    name.text,
+                    "`{name_text}` in a `{}` cannot use {what}: write the value out as a literal, a shape, a list of these, or a top-level `{}`",
                     words::PREVIEW,
                     words::DERIVE
                 );
@@ -2361,6 +2365,9 @@ impl<'a> Checker<'a> {
         }
         // What the row or the use leaves out, which a prop it gives that
         // the component does not declare may say.
+        let use_span = match filler {
+            Filler::Row { name } | Filler::Use { name, .. } | Filler::Preview { name } => name,
+        };
         let mut needs = Needs::nothing();
         for (index, was_given) in self.meter.each(given.iter().enumerate()) {
             // A prop declared where the reader refused text, or left a
@@ -2369,8 +2376,29 @@ impl<'a> Checker<'a> {
             let optional_action = matches!(filler, Filler::Preview { .. })
                 && props.get(index).is_some_and(|field| matches!(bare(&field.ty), Ty::Action(_)));
             if !was_given && !unsure && !optional_action && !meant_props.contains(&index) { // unmetered: at most MAX_LOOKUPS
-                if let Some(field) = props.get(index) {
-                    needs.names.push(field.name.text.clone());
+                let default_expr = self
+                    .components
+                    .get(component)
+                    .and_then(|info| info.prop_defaults.get(index))
+                    .and_then(|d| d.as_ref())
+                    .cloned();
+                if let Some(default_expr) = default_expr {
+                    let instantiated = self.instantiate_default_expr(&default_expr, use_span);
+                    if let Some(slot) = fills.get_mut(index) {
+                        *slot = Some(Fill::Value(instantiated));
+                    }
+                } else if let Some(field) = props.get(index) {
+                    if matches!(field.ty, Ty::Optional(_)) && !matches!(bare(&field.ty), Ty::Action(_)) {
+                        if let Some(slot) = fills.get_mut(index) {
+                            *slot = Some(Fill::Value(out::Expr {
+                                span: use_span,
+                                ty: field.ty.clone(),
+                                kind: out::ExprKind::None,
+                            }));
+                        }
+                    } else {
+                        needs.names.push(field.name.text.clone());
+                    }
                 }
             }
         }

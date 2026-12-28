@@ -2863,28 +2863,34 @@ impl<'a> Checker<'a> {
         // The shape's name as written, read in place.
         let shape_name: &'a str = declared.map_or("", |(syntax, _)| syntax.name.text.as_str());
         for argument in self.meter.each(arguments) {
-            let Some(name) = &argument.name else {
-                let message = format!("name each field of `{shape_name}`: `id=…`");
-                let first = self.shapes.get(shape).and_then(|info| info.syntax.fields.first()).map_or("", |field| field.name.text.as_str());
-                let fix = Remedy::written(Written::ShapeUnnamedField, format!("Write each value as `field=value`, with the names `{shape_name}` declares, such as `{first}=…`."));
-                self.refuse(cx.file(), argument.span, ids::CALL_ARGUMENTS, message, fix);
-                continue;
+            let (name_text, name_span) = match &argument.name {
+                Some(name) => (name.text.as_str(), name.span),
+                None => match &argument.value.kind {
+                    syn::ExprKind::Name(bare) => (bare.as_str(), argument.value.span),
+                    _ => {
+                        let message = format!("name each field of `{shape_name}`: `id=…`");
+                        let first = self.shapes.get(shape).and_then(|info| info.syntax.fields.first()).map_or("", |field| field.name.text.as_str());
+                        let fix = Remedy::written(Written::ShapeUnnamedField, format!("Write each value as `field=value`, with the names `{shape_name}` declares, such as `{first}=…`."));
+                        self.refuse(cx.file(), argument.span, ids::CALL_ARGUMENTS, message, fix);
+                        continue;
+                    }
+                },
             };
-            let index = self.shapes.get(shape).and_then(|info| info.by_name.get(name.text.as_str())).copied();
+            let index = self.shapes.get(shape).and_then(|info| info.by_name.get(name_text)).copied();
             let Some(index) = index else {
                 if self.incomplete_shape(shape) {
                     continue;
                 }
-                let said = format!("`{shape_name}` has no field `{}`", name.text);
-                let pick = self.pick(&name.text, |visit| self.fields_of(shape, visit));
+                let said = format!("`{shape_name}` has no field `{name_text}`");
+                let pick = self.pick(name_text, |visit| self.fields_of(shape, visit));
                 // The field it was meant to be is not refused as left out
                 // too: the one mistake is the one refusal.
                 if let Pick::One(_, What::Field(_, meant)) = pick {
                     meant_fields.push(meant);
                 }
                 let listing = self.fields_listed(shape);
-                let fix = self.unknown_field_fix(out::ShapeId(shape), &name.text);
-                strays.push(Stray { at: name.span, word: &name.text, kind: ids::SHAPE_UNKNOWN_FIELD, said, pick, fix, listing });
+                let fix = self.unknown_field_fix(out::ShapeId(shape), name_text);
+                strays.push(Stray { at: name_span, word: name_text, kind: ids::SHAPE_UNKNOWN_FIELD, said, pick, fix, listing });
                 continue;
             };
             let ty = self.shapes.get(shape).and_then(|info| info.fields.get(index)).map_or_else(poison, |field| field.ty.clone());
@@ -2901,9 +2907,9 @@ impl<'a> Checker<'a> {
             match fields.get_mut(index) {
                 Some(slot @ None) => *slot = Some(value),
                 _ => {
-                    let message = format!("`{}` is given twice", name.text);
-                    let fix = Remedy::written(Written::ShapeFieldTwice, format!("Give `{}` once: a shape holds one value for each field.", name.text));
-                    self.refuse(cx.file(), name.span, ids::CALL_ARGUMENTS, message, fix);
+                    let message = format!("`{name_text}` is given twice");
+                    let fix = Remedy::written(Written::ShapeFieldTwice, format!("Give `{name_text}` once: a shape holds one value for each field."));
+                    self.refuse(cx.file(), name_span, ids::CALL_ARGUMENTS, message, fix);
                 }
             }
         }
@@ -2912,9 +2918,16 @@ impl<'a> Checker<'a> {
         let mut out = Vec::new();
         for (index, slot) in self.meter.each(fields.into_iter().enumerate()) {
             let Some(field) = self.shapes.get(shape).and_then(|info| info.fields.get(index)) else { continue };
+            let field_ty = field.ty.clone();
+            let default_expr = self.shapes.get(shape).and_then(|info| info.defaults.get(index)).and_then(|d| d.as_ref()).cloned();
             match slot {
                 Some(value) => out.push(value),
-                None if matches!(field.ty, Ty::Optional(_)) => out.push(Expr { span, ty: field.ty.clone(), kind: ExprKind::None }),
+                None if default_expr.is_some() => {
+                    if let Some(default_expr) = default_expr {
+                        out.push(self.instantiate_default_expr(&default_expr, span));
+                    }
+                }
+                None if matches!(field_ty, Ty::Optional(_)) => out.push(Expr { span, ty: field_ty, kind: ExprKind::None }),
                 None if meant_fields.contains(&index) => out.push(super::poisoned(span)), // unmetered: at most MAX_LOOKUPS
                 // A field the reader refused a line of the shape beside.
                 None if self.incomplete_shape(shape) => out.push(super::poisoned(span)),
@@ -5334,7 +5347,13 @@ fn unsome<'e>(written: &'e syn::Expr, typed: Expr) -> (&'e syn::Expr, Expr) {
 /// text is wanted, or where a wider enum is. The emitter writes the
 /// conversion ([`ExprKind::As`]).
 pub(super) fn turned(want: &Ty, got: Expr) -> Expr {
-    if is_poison(&got.ty) || is_poison(want) || matches!(fits(want, &got.ty), Fit::Yes) || !turns(want, &got.ty) {
+    if is_poison(&got.ty) || is_poison(want) {
+        return got;
+    }
+    if matches!(want, Ty::Optional(_)) && !matches!(got.ty, Ty::Optional(_)) {
+        return Expr { span: got.span, ty: want.clone(), kind: ExprKind::As(Box::new(got)) };
+    }
+    if matches!(fits(want, &got.ty), Fit::Yes) || !turns(want, &got.ty) {
         return got;
     }
     Expr { span: got.span, ty: want.clone(), kind: ExprKind::As(Box::new(got)) }

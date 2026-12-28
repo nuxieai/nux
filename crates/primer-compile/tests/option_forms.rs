@@ -1586,7 +1586,7 @@ fn every_edit_an_option_form_offers_holds() {
             "option.value_needed",
             Offered::Edit("some(b)"),
         ),
-        ("a plain value where an option is wanted", app("", &format!("{maybes}  action act\n    maybe = 2\n")), "option.value_needed", Offered::Edit("some(2)")),
+        ("a plain value beside `none` in untyped `? :`", app("", &format!("{maybes}  derive d = true ? 2 : none\n")), "option.value_needed", Offered::Edit("some(2)")),
         ("a type with a `?` after it", app("", "  state s: string? = none\n"), "option.question_mark", Offered::Edit("option<string>")),
         ("a type with a `?` after it, read as plain", app("", "  state s: string? = none\n  derive t = s + \"!\"\n"), "option.question_mark", Offered::Either),
         // Round 2 findings: `prop.optional_action`, parenthesized `??`
@@ -1632,25 +1632,25 @@ fn every_edit_an_option_form_offers_holds() {
             "a number where `option<string>` is wanted",
             app("", "  state note: option<string> = 42\n"),
             "type.mismatch",
-            Offered::Edit("some(`${42}`)"),
+            Offered::Edit("`${42}`"),
         ),
         (
             "a misspelled enum string where `option<enum<…>>` is wanted",
             app("", "  state plan: option<enum<\"free\", \"pro\">> = \"fro\"\n"),
             "enum.not_member",
-            Offered::Edit("some(\"pro\")"),
+            Offered::Edit("\"pro\""),
         ),
         (
             "a bare enum member where `option<enum<…>>` is wanted",
             app("", "  state plan: option<enum<\"free\", \"pro\">> = pro\n"),
             "value.unquoted",
-            Offered::Edit("some(\"pro\")"),
+            Offered::Edit("\"pro\""),
         ),
         (
             "a misspelled bare enum member where `option<enum<…>>` is wanted",
             app("", "  state plan: option<enum<\"free\", \"pro\">> = fro\n"),
             "enum.not_member",
-            Offered::Edit("some(\"pro\")"),
+            Offered::Edit("\"pro\""),
         ),
         (
             "an option of an enum compared with a misspelled plain member",
@@ -2405,16 +2405,6 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
             expected: vec![Value::Bool(false), Value::Bool(true), Value::Bool(false)],
         },
         MeaningRow {
-            what: "plain assigned into option<T>",
-            id: "option.value_needed",
-            rounds: 1,
-            old: action_prog("", "  state x = \"\"\n  state out: option<string> = none\n", "vx: string", "    x = vx\n", "    out = x\n"),
-            oracle: action_prog("", "  state x = \"\"\n  state out: option<string> = none\n", "vx: string", "    x = vx\n", "    out = some(x)\n"),
-            step: Some("run"),
-            inputs: vec![vec![txt("a")], vec![txt("b")]],
-            expected: vec![opt_txt(Some("a")), opt_txt(Some("b"))],
-        },
-        MeaningRow {
             what: "plain branch beside option branch in `? :`",
             id: "option.value_needed",
             rounds: 1,
@@ -2861,4 +2851,248 @@ component App
     run_action(&plan, &mut state, set_o, vec![Value::some(outer_val)]).expect("set_o");
     assert_eq!(state.derive(opt_nick), Some(&Value::text("zed")));
     assert_eq!(state.derive(plain_tag), Some(&Value::text("vip")));
+}
+
+#[test]
+fn wave2_shorthand_defaults_and_auto_wrapping_compile_and_execute() {
+    // 1. End-to-end execution: shape & prop shorthand, shape & prop compile-time defaults
+    //    (including chained shape defaults, `??` defaults instantiated twice, rules + defaults,
+    //    omitted `option<T>` props/fields/params orthogonal to `required`, auto-wrapping `T -> option<T>`
+    //    across all supply sites, and positional+named `fn` calls staying positional).
+    let src = r#"type Status = enum<"neutral", "warm", "alert">
+
+shape Inner
+  code: string = "ok"
+
+shape Config
+  limit: number = 50 min=1
+  tone: Status = "neutral"
+  inner: Inner = Inner()
+  note: option<string>
+
+shape Intake
+  email: option<string> required
+  tag: string = "" required
+
+fn pick_opt(x: option<number>): option<number> = x ?? 99
+fn positional_check(a: number, b: number): number = a * 10 + b
+fn helper_opt(): option<string> = none
+
+send save_note(title: string, note: option<string>)  needs server
+
+routes nav
+  home "/"
+
+component App
+  state limit = 25
+  state tone: Status = "warm"
+  state b = 7
+  state picked: option<string> = "initial"
+  state nums: option<number>[] = [1, none, 2]
+  state cfg: Config = Config()
+  state intake: Intake = Intake()
+  state clicks = 0
+
+  derive shorthand_cfg = Config(limit, tone)
+  derive explicit_cfg = Config(limit=limit, tone=tone)
+  derive cfg_equal = shorthand_cfg == explicit_cfg
+  derive cfg_valid = valid(cfg)
+  derive blank_valid = valid(intake)
+  derive blank_problem = problem(intake.email)
+  derive filled_intake = Intake(email="hi@example.com", tag="pro")
+  derive filled_valid = valid(filled_intake)
+  derive fn_wrapped = pick_opt(5)
+  derive fn_omitted = pick_opt()
+  derive pos_result = positional_check(b, b=3)
+
+  action bump
+    clicks = clicks + 1
+    picked = "updated"
+    save_note(title="Hello")
+    save_note(title="Hello", note="World")
+
+  action set_picked(v: option<string>)
+    picked = v
+
+  action invoke_auto
+    set_picked("from-action")
+
+  view
+    for e in stack(nav) key=e.id
+      Home(tone, bump)
+
+component Home
+  props
+    tone: Status = "neutral"
+    bump: action
+
+  view
+    column
+      Badge(tone, bump)
+      Badge(bump)
+      Badge(tone="alert", label="Custom", bump)
+
+component Badge
+  props
+    tone: Status = "neutral"
+    label: string = helper_opt() ?? "Default"
+    subtitle: option<string>
+    bump: action
+
+  view
+    button press=bump
+      text `${tone}:${label}:${subtitle ?? "none"}`
+"#;
+    let plan = compile(&[("main.pr", src)], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("Wave 2 program failed:\n{r:#?}"));
+
+    let cfg_equal = plan_derive(&plan, "cfg_equal");
+    let blank_valid = plan_derive(&plan, "blank_valid");
+    let blank_problem = plan_derive(&plan, "blank_problem");
+    let filled_valid = plan_derive(&plan, "filled_valid");
+    let fn_wrapped = plan_derive(&plan, "fn_wrapped");
+    let fn_omitted = plan_derive(&plan, "fn_omitted");
+    let pos_result = plan_derive(&plan, "pos_result");
+    let picked = plan_slot(&plan, "picked");
+    let cfg_slot = plan_slot(&plan, "cfg");
+    let nums_slot = plan_slot(&plan, "nums");
+    let bump = plan_action(&plan, "bump");
+    let invoke_auto = plan_action(&plan, "invoke_auto");
+
+    let mut state = State::new(&plan).expect("state init");
+    assert_eq!(state.derive(cfg_equal), Some(&Value::Bool(true)));
+    assert_eq!(state.derive(blank_valid), Some(&Value::Bool(false)));
+    assert_eq!(state.derive(blank_problem), Some(&Value::some(Value::text("required"))));
+    assert_eq!(state.derive(filled_valid), Some(&Value::Bool(true)));
+    assert_eq!(state.derive(fn_wrapped), Some(&Value::some(Value::number(5.0).unwrap())));
+    assert_eq!(state.derive(fn_omitted), Some(&Value::some(Value::number(99.0).unwrap())));
+    // `positional_check(b, b=3)` binds `b` (7) to parameter 0 (`a`) and `b=3` to parameter 1 (`b`) -> 73!
+    assert_eq!(state.derive(pos_result), Some(&Value::number(73.0).unwrap()));
+    assert_eq!(state.slot(picked), Some(&Value::some(Value::text("initial"))));
+    assert_eq!(
+        state.slot(cfg_slot),
+        Some(&Value::Record(vec![
+            Value::number(50.0).unwrap(),
+            Value::text("neutral"),
+            Value::Record(vec![Value::text("ok")]),
+            Value::None,
+        ]))
+    );
+    assert_eq!(
+        state.slot(nums_slot),
+        Some(&Value::List(vec![
+            Value::some(Value::number(1.0).unwrap()),
+            Value::None,
+            Value::some(Value::number(2.0).unwrap()),
+        ]))
+    );
+
+    run_action(&plan, &mut state, bump, vec![]).expect("bump");
+    assert_eq!(state.slot(picked), Some(&Value::some(Value::text("updated"))));
+    run_action(&plan, &mut state, invoke_auto, vec![]).expect("invoke_auto");
+    assert_eq!(state.slot(picked), Some(&Value::some(Value::text("from-action"))));
+
+    // 2. Bare component use with all props defaulted/optional compiles without parentheses,
+    //    and `export operation` supports shorthand, defaults, and optional auto-wrapping.
+    let op_and_bare = r#"shape Card
+  title: string = "Hello"
+  note: option<string>
+
+export operation make_card(note: string): Card
+  Card(note)
+
+routes nav
+  home "/"
+
+component App
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    column
+      Pill
+
+component Pill
+  props
+    label: string = "New"
+    tag: option<string>
+  view
+    text label
+"#;
+    compiles(op_and_bare);
+
+    // 3. Refusal edge cases:
+    //    - `option == T` stays strictly refused (`option.value_needed`)
+    //    - non-fixed prop/shape defaults refuse (`state.start_not_fixed`)
+    //    - action prop default refuses (`action.held`)
+    //    - cyclic shape defaults refuse (`type.recursive_shape`)
+    //    - non-name positional arg in shape/component refuses (`call.arguments`)
+    //    - duplicate shorthand + named arg refuses (`call.arguments` / `props.twice`)
+    //    - non-optional prop without default still refuses (`props.missing`)
+    let refusals = [
+        (
+            "strict option == plain",
+            "component App\n  state x: option<number> = 1\n  derive eq = x == 1\n",
+            "option.value_needed",
+        ),
+        (
+            "non-fixed shape default",
+            "resource client n: number\nshape Bad\n  x: number = n\ncomponent App\n",
+            "state.start_not_fixed",
+        ),
+        (
+            "non-fixed prop default",
+            "resource client n: number\nroutes nav\n  home \"/\"\ncomponent App\n  view\n    for e in stack(nav) key=e.id\n      Child\ncomponent Child\n  props\n    x: number = n\n  view\n    text `${x}`\n",
+            "state.start_not_fixed",
+        ),
+        (
+            "action prop default",
+            "routes nav\n  home \"/\"\ncomponent App\n  view\n    for e in stack(nav) key=e.id\n      Child\ncomponent Child\n  props\n    tap: action = 1\n  view\n    text \"hi\"\n",
+            "action.held",
+        ),
+        (
+            "cyclic shape default",
+            "shape A\n  x: number = B().y\nshape B\n  y: number = A().x\ncomponent App\n",
+            "type.recursive_shape",
+        ),
+        (
+            "positional literal in shape",
+            "shape Pair\n  a: number\ncomponent App\n  derive p = Pair(1)\n",
+            "call.arguments",
+        ),
+        (
+            "positional literal in component",
+            "routes nav\n  home \"/\"\ncomponent App\n  view\n    for e in stack(nav) key=e.id\n      Child(1)\ncomponent Child\n  props\n    a: number\n  view\n    text `${a}`\n",
+            "call.arguments",
+        ),
+        (
+            "duplicate shorthand in shape",
+            "shape Pair\n  a: number\ncomponent App\n  state a = 1\n  derive p = Pair(a, a=2)\n",
+            "call.arguments",
+        ),
+        (
+            "duplicate shorthand in component",
+            "routes nav\n  home \"/\"\ncomponent App\n  state a = 1\n  view\n    for e in stack(nav) key=e.id\n      Child(a, a=2)\ncomponent Child\n  props\n    a: number\n  view\n    text `${a}`\n",
+            "props.twice",
+        ),
+        (
+            "missing required non-optional prop",
+            "routes nav\n  home \"/\"\ncomponent App\n  view\n    for e in stack(nav) key=e.id\n      Child\ncomponent Child\n  props\n    a: number\n    b: option<number>\n  view\n    text `${a}`\n",
+            "route.prop_not_given",
+        ),
+        (
+            "missing required non-optional prop in child view",
+            "routes nav\n  home \"/\"\ncomponent App\n  view\n    for e in stack(nav) key=e.id\n      Home\ncomponent Home\n  view\n    Child\ncomponent Child\n  props\n    a: number\n    b: option<number>\n  view\n    text `${a}`\n",
+            "props.missing",
+        ),
+    ];
+    for (what, source, expected_id) in refusals {
+        let got = support::refused(&[("main.pr", source)], "main");
+        assert!(
+            got.iter().any(|r| r.id == expected_id),
+            "{what}: expected `{expected_id}`, got {got:#?}"
+        );
+    }
 }
