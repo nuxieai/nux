@@ -1782,9 +1782,9 @@ impl ShaderTable {
     /// from a 64px-bucketed offscreen capture canvas whose backing dimensions
     /// exceed its active `(exact_w, exact_h)` sub-rect.
     ///
-    /// True whenever the effect does not sample `nux_layer` at all, OR when
-    /// `naga` IR reflection proved every reachable `nux_layer` sample routes
-    /// through `_nux_layer_uv` (`reads.supports_layer_subrect`).
+    /// Requires explicit compiler proof (`reads.supports_layer_subrect`) so
+    /// legacy precompiled artifacts (bit 6 = 0) and unnamed `@group(0) @binding(1)`
+    /// layer bindings always remain on exact-size capture.
     pub(crate) fn effect_supports_bucketed_layer(&self, id: ShaderId) -> bool {
         let Some(entry) = self.shader(id) else {
             return false;
@@ -1805,11 +1805,10 @@ impl ShaderTable {
                 let Some(first_asset) = self.assets.get(&first_aid) else {
                     return false;
                 };
-                return !first_asset.interface.effective_uses_layer()
-                    || first_asset.interface.reads.supports_layer_subrect;
+                return first_asset.interface.reads.supports_layer_subrect;
             }
         }
-        !asset.interface.effective_uses_layer() || asset.interface.reads.supports_layer_subrect
+        asset.interface.reads.supports_layer_subrect
     }
 
     /// Predicts the exact active pixel dimensions `(pixel_w, pixel_h)` that
@@ -2754,6 +2753,7 @@ impl ShaderTable {
                 }
             } else {
                 let mut prev_pass_canvas: Option<RenderCanvasHandle> = layer_canvas.cloned();
+                let mut prev_is_layer_capture = layer_canvas.is_some();
                 let mut produced_any = false;
                 let (grid_cols, grid_rows, vert_cnt, inst_cnt) =
                     self.shader(id).map_or((16, 16, 3, 1), |e| {
@@ -2807,7 +2807,7 @@ impl ShaderTable {
                         let child_depth =
                             role == ShaderNodeRole::Surface && depth_enabled && pass_pos == 0;
                         let mut pass_frame = frame;
-                        if pass_pos > 0 {
+                        if !prev_is_layer_capture {
                             pass_frame.reset_layer_subrect();
                         }
                         let params = ShaderHookPassParams {
@@ -2849,6 +2849,7 @@ impl ShaderTable {
                             match self.gpu_cache.execute_pass(factory, pass_state, &params) {
                                 Ok(Some(canvas)) => {
                                     prev_pass_canvas = Some(canvas);
+                                    prev_is_layer_capture = false;
                                     produced_any = true;
                                 }
                                 Ok(None) => {

@@ -975,30 +975,53 @@ fn analyze_static_reads(
         collect_called_functions(&func.body, &mut worklist);
     }
 
-    if hook == ShaderHookKind::LayerEffect && reads.uses_layer {
-        reads.supports_layer_subrect = is_layer_subrect_safe(module, info, reachable_eps, &visited);
+    if hook == ShaderHookKind::LayerEffect {
+        // Detect layer consumption strictly by `@group(0) @binding(1)` rather
+        // than only by variable name so unnamed bindings like
+        // `@group(0) @binding(1) var source: texture_2d<f32>` cannot bypass
+        // sub-rect verification.
+        let used_group0_b1: Vec<naga::Handle<naga::GlobalVariable>> = module
+            .global_variables
+            .iter()
+            .filter_map(|(handle, gv)| {
+                let binding = gv.binding?;
+                if binding.group != 0 || binding.binding != 1 {
+                    return None;
+                }
+                let used = module.entry_points.iter().enumerate().any(|(ep_idx, _)| {
+                    ep_included(ep_idx) && !info.get_entry_point(ep_idx)[handle].is_empty()
+                });
+                used.then_some(handle)
+            })
+            .collect();
+        if used_group0_b1.is_empty() {
+            // Proved via naga entry-point usage: no reachable entry point touches
+            // `@group(0) @binding(1)` at all.
+            reads.supports_layer_subrect = true;
+        } else if used_group0_b1.len() == 1
+            && module.global_variables[used_group0_b1[0]].name.as_deref() == Some("nux_layer")
+        {
+            reads.supports_layer_subrect =
+                is_layer_subrect_safe(module, used_group0_b1[0], reachable_eps, &visited);
+        }
     }
 
     reads
 }
 
-/// Proves via validated `naga` IR that every reachable use of `nux_layer` in a
-/// `LayerEffect` shader is a coordinate-mapped `ImageSample` via `_nux_layer_uv`
+/// Proves via validated `naga` IR that `_nux_layer_uv` (and `_nux_layer_grad` when
+/// used) implement the exact canonical sub-rect scale+clamp math reading `NuxFrame`
+/// bytes 64..96 at `@group(0) @binding(0)`, and that every reachable use of
+/// `layer_gv` (`nux_layer`) is a coordinate-mapped `ImageSample` via `_nux_layer_uv`
 /// (with no texel `offset`, no `gather`, no `textureLoad`, no `textureDimensions`,
 /// and no pass-by-argument aliasing), so the runtime may back `nux_layer` with a
 /// 64px-bucketed pooled canvas.
 fn is_layer_subrect_safe(
     module: &naga::Module,
-    info: &naga::valid::ModuleInfo,
+    layer_gv: naga::Handle<naga::GlobalVariable>,
     reachable_eps: Option<&BTreeSet<usize>>,
     visited_fns: &BTreeSet<usize>,
 ) -> bool {
-    let Some((layer_gv, _)) = module.global_variables.iter().find(|(_, gv)| {
-        gv.binding.as_ref().is_some_and(|b| b.group == 0)
-            && gv.name.as_deref() == Some("nux_layer")
-    }) else {
-        return false;
-    };
     let Some((uv_fn, uv_func)) = module
         .functions
         .iter()
@@ -1006,42 +1029,319 @@ fn is_layer_subrect_safe(
     else {
         return false;
     };
+
+    // Locate the `@group(0) @binding(0)` uniform `NuxFrame` global and verify its
+    // exact byte offsets for `_nux_layer_uv_scale_min` (64, vec4<f32>) and
+    // `_nux_layer_uv_max` (80, vec4<f32>).
+    let is_vec_f32 = |ty: naga::Handle<naga::Type>, size: naga::VectorSize| {
+        matches!(
+            module.types[ty].inner,
+            naga::TypeInner::Vector {
+                size: s,
+                scalar: naga::Scalar::F32
+            } if s == size
+        )
+    };
+    let Some((nux_gv, nux_frame_ty)) = module.global_variables.iter().find_map(|(h, gv)| {
+        let b = gv.binding?;
+        (b.group == 0
+            && b.binding == 0
+            && gv.space == naga::AddressSpace::Uniform
+            && module.types[gv.ty].name.as_deref() == Some("NuxFrame"))
+        .then_some((h, gv.ty))
+    }) else {
+        return false;
+    };
+    let naga::TypeInner::Struct { members, span } = &module.types[nux_frame_ty].inner else {
+        return false;
+    };
+    if *span < 96 {
+        return false;
+    }
+    let Some(scale_min_idx) = members.iter().position(|m| {
+        m.name.as_deref() == Some("_nux_layer_uv_scale_min")
+            && m.offset == 64
+            && is_vec_f32(m.ty, naga::VectorSize::Quad)
+    }) else {
+        return false;
+    };
+    let Some(max_idx) = members.iter().position(|m| {
+        m.name.as_deref() == Some("_nux_layer_uv_max")
+            && m.offset == 80
+            && is_vec_f32(m.ty, naga::VectorSize::Quad)
+    }) else {
+        return false;
+    };
+    let (Ok(scale_min_idx), Ok(max_idx)) = (u32::try_from(scale_min_idx), u32::try_from(max_idx))
+    else {
+        return false;
+    };
+
+    fn pure_single_return(block: &naga::Block) -> Option<naga::Handle<naga::Expression>> {
+        let mut ret = None;
+        for stmt in block.iter() {
+            if ret.is_some() {
+                return None;
+            }
+            match stmt {
+                naga::Statement::Emit(_) => {}
+                naga::Statement::Return { value: Some(v) } => ret = Some(*v),
+                _ => return None,
+            }
+        }
+        ret
+    }
+
+    fn is_zero_scalar_f32(
+        module: &naga::Module,
+        arena: &naga::Arena<naga::Expression>,
+        expr: naga::Handle<naga::Expression>,
+    ) -> bool {
+        match arena[expr] {
+            naga::Expression::Literal(naga::Literal::F32(v)) => v == 0.0,
+            naga::Expression::ZeroValue(ty) => {
+                matches!(module.types[ty].inner, naga::TypeInner::Scalar(naga::Scalar::F32))
+            }
+            naga::Expression::Constant(ch) => {
+                is_zero_scalar_f32(module, &module.global_expressions, module.constants[ch].init)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_zero_vec2_f32(
+        module: &naga::Module,
+        arena: &naga::Arena<naga::Expression>,
+        expr: naga::Handle<naga::Expression>,
+    ) -> bool {
+        match &arena[expr] {
+            naga::Expression::ZeroValue(ty) => matches!(
+                module.types[*ty].inner,
+                naga::TypeInner::Vector {
+                    size: naga::VectorSize::Bi,
+                    scalar: naga::Scalar::F32
+                }
+            ),
+            naga::Expression::Splat {
+                size: naga::VectorSize::Bi,
+                value,
+            } => is_zero_scalar_f32(module, arena, *value),
+            naga::Expression::Compose { ty, components } => {
+                matches!(
+                    module.types[*ty].inner,
+                    naga::TypeInner::Vector {
+                        size: naga::VectorSize::Bi,
+                        scalar: naga::Scalar::F32
+                    }
+                ) && components.len() == 2
+                    && components
+                        .iter()
+                        .all(|&c| is_zero_scalar_f32(module, arena, c))
+            }
+            naga::Expression::Constant(ch) => {
+                is_zero_vec2_f32(module, &module.global_expressions, module.constants[*ch].init)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_frame_field_load(
+        func: &naga::Function,
+        expr: naga::Handle<naga::Expression>,
+        nux_gv: naga::Handle<naga::GlobalVariable>,
+        field_idx: u32,
+    ) -> bool {
+        match func.expressions[expr] {
+            naga::Expression::Load { pointer } => {
+                matches!(
+                    func.expressions[pointer],
+                    naga::Expression::AccessIndex { base, index }
+                        if index == field_idx
+                            && matches!(func.expressions[base], naga::Expression::GlobalVariable(gv) if gv == nux_gv)
+                )
+            }
+            naga::Expression::AccessIndex { base, index } if index == field_idx => {
+                matches!(
+                    func.expressions[base],
+                    naga::Expression::Load { pointer }
+                        if matches!(func.expressions[pointer], naga::Expression::GlobalVariable(gv) if gv == nux_gv)
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn is_frame_vec2_swizzle(
+        func: &naga::Function,
+        expr: naga::Handle<naga::Expression>,
+        nux_gv: naga::Handle<naga::GlobalVariable>,
+        field_idx: u32,
+        c0: naga::SwizzleComponent,
+        c1: naga::SwizzleComponent,
+    ) -> bool {
+        matches!(
+            func.expressions[expr],
+            naga::Expression::Swizzle {
+                size: naga::VectorSize::Bi,
+                vector,
+                pattern,
+            } if pattern[0] == c0
+                && pattern[1] == c1
+                && is_frame_field_load(func, vector, nux_gv, field_idx)
+        )
+    }
+
+    fn is_positive_scale_guard(
+        module: &naga::Module,
+        func: &naga::Function,
+        expr: naga::Handle<naga::Expression>,
+        nux_gv: naga::Handle<naga::GlobalVariable>,
+        scale_min_idx: u32,
+    ) -> bool {
+        let naga::Expression::Relational {
+            fun: naga::RelationalFunction::All,
+            argument,
+        } = func.expressions[expr]
+        else {
+            return false;
+        };
+        let naga::Expression::Binary {
+            op: naga::BinaryOperator::Greater,
+            left,
+            right,
+        } = func.expressions[argument]
+        else {
+            return false;
+        };
+        is_frame_vec2_swizzle(
+            func,
+            left,
+            nux_gv,
+            scale_min_idx,
+            naga::SwizzleComponent::X,
+            naga::SwizzleComponent::Y,
+        ) && is_zero_vec2_f32(module, &func.expressions, right)
+    }
+
+    fn is_arg0_times_scale(
+        func: &naga::Function,
+        expr: naga::Handle<naga::Expression>,
+        nux_gv: naga::Handle<naga::GlobalVariable>,
+        scale_min_idx: u32,
+    ) -> bool {
+        let naga::Expression::Binary {
+            op: naga::BinaryOperator::Multiply,
+            left,
+            right,
+        } = func.expressions[expr]
+        else {
+            return false;
+        };
+        let is_arg0 = |h| matches!(func.expressions[h], naga::Expression::FunctionArgument(0));
+        let is_scale = |h| {
+            is_frame_vec2_swizzle(
+                func,
+                h,
+                nux_gv,
+                scale_min_idx,
+                naga::SwizzleComponent::X,
+                naga::SwizzleComponent::Y,
+            )
+        };
+        (is_arg0(left) && is_scale(right)) || (is_scale(left) && is_arg0(right))
+    }
+
+    // Structurally prove `_nux_layer_uv(uv: vec2<f32>) -> vec2<f32>` computes:
+    // `select(uv, clamp(uv * nux._nux_layer_uv_scale_min.xy, nux._nux_layer_uv_scale_min.zw, nux._nux_layer_uv_max.xy), all(nux._nux_layer_uv_scale_min.xy > vec2<f32>(0.0)))`.
+    let uv_helper_valid = uv_func.arguments.len() == 1
+        && is_vec_f32(uv_func.arguments[0].ty, naga::VectorSize::Bi)
+        && uv_func
+            .result
+            .as_ref()
+            .is_some_and(|r| is_vec_f32(r.ty, naga::VectorSize::Bi))
+        && uv_func.local_variables.is_empty()
+        && pure_single_return(&uv_func.body).is_some_and(|ret| {
+            let naga::Expression::Select {
+                condition,
+                accept,
+                reject,
+            } = uv_func.expressions[ret]
+            else {
+                return false;
+            };
+            if !matches!(uv_func.expressions[reject], naga::Expression::FunctionArgument(0)) {
+                return false;
+            }
+            if !is_positive_scale_guard(module, uv_func, condition, nux_gv, scale_min_idx) {
+                return false;
+            }
+            let naga::Expression::Math {
+                fun: naga::MathFunction::Clamp,
+                arg,
+                arg1: Some(lo),
+                arg2: Some(hi),
+                arg3: None,
+            } = uv_func.expressions[accept]
+            else {
+                return false;
+            };
+            is_arg0_times_scale(uv_func, arg, nux_gv, scale_min_idx)
+                && is_frame_vec2_swizzle(
+                    uv_func,
+                    lo,
+                    nux_gv,
+                    scale_min_idx,
+                    naga::SwizzleComponent::Z,
+                    naga::SwizzleComponent::W,
+                )
+                && is_frame_vec2_swizzle(
+                    uv_func,
+                    hi,
+                    nux_gv,
+                    max_idx,
+                    naga::SwizzleComponent::X,
+                    naga::SwizzleComponent::Y,
+                )
+        });
+    if !uv_helper_valid {
+        return false;
+    }
+
+    // Structurally prove `_nux_layer_grad(d: vec2<f32>) -> vec2<f32>` (when present)
+    // computes `select(d, d * nux._nux_layer_uv_scale_min.xy, all(nux._nux_layer_uv_scale_min.xy > vec2<f32>(0.0)))`.
     let grad_fn = module
         .functions
         .iter()
         .find(|(_, f)| f.name.as_deref() == Some("_nux_layer_grad"))
-        .map(|(h, _)| h);
-
-    // Verify `_nux_layer_uv` actually reads the `NuxFrame` sub-rect fields (indices 11 & 12)
-    // and never touches `nux_layer` itself.
-    let Some(nux_frame_ty) = find_struct_type_by_name(module, "NuxFrame") else {
-        return false;
-    };
-    let scale_min_idx = find_struct_member_index(module, nux_frame_ty, "_nux_layer_uv_scale_min");
-    let max_idx = find_struct_member_index(module, nux_frame_ty, "_nux_layer_uv_max");
-    let (Some(scale_min_idx), Some(max_idx)) = (scale_min_idx, max_idx) else {
-        return false;
-    };
-    let uv_fn_info = &info[uv_fn];
-    let mut reads_scale_min = false;
-    let mut reads_max = false;
-    for (_, expr) in uv_func.expressions.iter() {
-        if matches!(*expr, naga::Expression::GlobalVariable(gv) if gv == layer_gv) {
-            return false;
-        }
-        if let naga::Expression::AccessIndex { base, index } = *expr
-            && expr_resolves_to_struct(module, uv_fn_info, base, nux_frame_ty)
-        {
-            if index == scale_min_idx {
-                reads_scale_min = true;
-            } else if index == max_idx {
-                reads_max = true;
-            }
-        }
-    }
-    if !reads_scale_min || !reads_max {
-        return false;
-    }
+        .and_then(|(h, grad_func)| {
+            let valid = grad_func.arguments.len() == 1
+                && is_vec_f32(grad_func.arguments[0].ty, naga::VectorSize::Bi)
+                && grad_func
+                    .result
+                    .as_ref()
+                    .is_some_and(|r| is_vec_f32(r.ty, naga::VectorSize::Bi))
+                && grad_func.local_variables.is_empty()
+                && pure_single_return(&grad_func.body).is_some_and(|ret| {
+                    let naga::Expression::Select {
+                        condition,
+                        accept,
+                        reject,
+                    } = grad_func.expressions[ret]
+                    else {
+                        return false;
+                    };
+                    matches!(grad_func.expressions[reject], naga::Expression::FunctionArgument(0))
+                        && is_positive_scale_guard(
+                            module,
+                            grad_func,
+                            condition,
+                            nux_gv,
+                            scale_min_idx,
+                        )
+                        && is_arg0_times_scale(grad_func, accept, nux_gv, scale_min_idx)
+                });
+            valid.then_some(h)
+        });
 
     fn expr_mentions_any(
         expr: &naga::Expression,

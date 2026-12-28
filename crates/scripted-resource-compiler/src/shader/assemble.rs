@@ -565,7 +565,10 @@ pub(crate) fn validate_hook_stage_interface(
 }
 
 fn byte_offset_to_line_col(source: &str, byte_offset: usize) -> (usize, usize) {
-    let clamped = byte_offset.min(source.len());
+    let mut clamped = byte_offset.min(source.len());
+    while clamped > 0 && !source.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
     let prefix = &source[..clamped];
     let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
     let line_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
@@ -613,7 +616,8 @@ fn parse_and_validate_prepared_hook(
     prepared: &crate::shader::hooks::PreparedHookWgsl,
 ) -> Result<(naga::Module, naga::valid::ModuleInfo), ShaderAssemblyError> {
     let module = naga::front::wgsl::parse_str(&prepared.wgsl).map_err(|error| {
-        if let Some((span, _)) = error.labels().next()
+        if !prepared.rewrote_layer_subrect
+            && let Some((span, _)) = error.labels().next()
             && let Some(formatted) =
                 format_authored_location_header(authored, prepared, span, error.message())
         {
@@ -623,7 +627,9 @@ fn parse_and_validate_prepared_hook(
     })?;
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
     let info = validator.validate(&module).map_err(|error| {
-        if let Some((span, label)) = error.spans().next() {
+        if !prepared.rewrote_layer_subrect
+            && let Some((span, label)) = error.spans().next()
+        {
             let msg = if label.is_empty() {
                 error.as_inner().to_string()
             } else {
@@ -1202,6 +1208,70 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
                 ("_nux_layer_uv_scale_min", 64),
                 ("_nux_layer_uv_max", 80),
             ]
+        );
+
+        // Codex P2 regression: a raw expanded module whose `_nux_layer_uv` reads both
+        // `_nux_layer_uv_scale_min` and `_nux_layer_uv_max` into unused locals and returns
+        // the unmodified `uv` must NOT validate as `supports_layer_subrect = true`.
+        let spoofed_expanded = r#"
+struct NuxFrame {
+    time: f32,
+    dt: f32,
+    width: f32,
+    height: f32,
+    pixel_ratio: f32,
+    pointer_x: f32,
+    pointer_y: f32,
+    pointer_down: f32,
+    _nux_scroll: vec2<f32>,
+    _nux_pad0: vec2<f32>,
+    _nux_safe_area: vec4<f32>,
+    _nux_layer_uv_scale_min: vec4<f32>,
+    _nux_layer_uv_max: vec4<f32>,
+};
+struct NuxVert {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+@group(0) @binding(0) var<uniform> nux: NuxFrame;
+@group(0) @binding(1) var nux_layer: texture_2d<f32>;
+@group(0) @binding(2) var nux_sampler: sampler;
+fn _nux_layer_uv(uv: vec2<f32>) -> vec2<f32> {
+    let _unused_a = nux._nux_layer_uv_scale_min;
+    let _unused_b = nux._nux_layer_uv_max;
+    return uv;
+}
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32) -> NuxVert {
+    var out: NuxVert;
+    out.pos = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    out.uv = vec2<f32>(0.0, 0.0);
+    return out;
+}
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return textureSample(nux_layer, nux_sampler, _nux_layer_uv(in.uv));
+}
+"#;
+        let spoof_mod = naga::front::wgsl::parse_str(spoofed_expanded).expect("parses");
+        let spoof_info = Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&spoof_mod)
+            .expect("validates");
+        let spoof_iface = reflect_shader_interface(
+            &spoof_mod,
+            &spoof_info,
+            ShaderHookKind::LayerEffect,
+            ShaderGeometryKind::Quad,
+            false,
+            &std::collections::BTreeMap::new(),
+            &[],
+            Default::default(),
+        )
+        .expect("reflects");
+        assert!(spoof_iface.reads.uses_layer);
+        assert!(
+            !spoof_iface.reads.supports_layer_subrect,
+            "spoofed _nux_layer_uv with unused field reads must NEVER set supports_layer_subrect"
         );
     }
 

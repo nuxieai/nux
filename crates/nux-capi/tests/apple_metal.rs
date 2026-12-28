@@ -3126,9 +3126,13 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
 
         // --- Case 8: `PushShaderEffect` with out-of-bounds UV offset (`in.uv + 0.06`) ---
         // Verifies 64px-bucketed `nux_layer` sub-rect sampling via `_nux_layer_uv` clamps
-        // strictly inside `[0.5 / backing, (active - 0.5) / backing]` after shrinking from
-        // bright magenta (180x120) -> green (130x90) inside the same 192x128 pooled canvas,
-        // with ZERO magenta/transparent bleed and 1:1 texel parity vs cold render!
+        // strictly inside `[0.5 / backing, (active - 0.5) / backing]` after growing
+        // 145x95 -> 180x120 bright magenta (allocating padded 256x192 bucket) and shrinking
+        // to 130x90 solid green (0xFF00_DC40) inside the SAME padded canvas:
+        // 1. Matches an independent unrewritten exact-size reference shader (`textureDimensions`
+        //    forces `supports_layer_subrect == false` -> guaranteed exact 130x90 capture).
+        // 2. Independently verifies right/bottom-edge BGRA pixels are solid green with ZERO
+        //    transparent or stale-magenta bleed.
         const OFFSET_EFFECT_WGSL: &str = r#"
 @fragment
 fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
@@ -3137,15 +3141,34 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
     return (a + b) * 0.5;
 }
 "#;
+        const EXACT_REF_OFFSET_WGSL: &str = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(nux_layer));
+    let a = textureSample(nux_layer, nux_sampler, in.uv + vec2<f32>(0.06, 0.06));
+    let b = textureSample(nux_layer, nux_sampler, in.uv - vec2<f32>(0.06, 0.06));
+    return (a + b) * 0.5 + vec4<f32>(0.0, 0.0, 0.0, dims.x * 0.0);
+}
+"#;
         let offset_rstb = compile_hook_shader_asset(
             OFFSET_EFFECT_WGSL,
             ShaderHookKind::LayerEffect,
             ShaderGeometryKind::Quad,
         )
         .expect("compile offset_effect.wgsl");
+        let exact_ref_rstb = compile_hook_shader_asset(
+            EXACT_REF_OFFSET_WGSL,
+            ShaderHookKind::LayerEffect,
+            ShaderGeometryKind::Quad,
+        )
+        .expect("compile exact_ref_offset.wgsl");
 
-        let make_offset_player = || {
-            let (r, file, _, _) = make_player(false);
+        let make_offset_player = |shader_bytes: &[u8]| {
+            let (r, file, orig_ab, orig_p) = make_player(false);
+            unsafe {
+                assert_eq!(nux_player_free(orig_p), NuxStatus::Ok);
+                assert_eq!(nux_artboard_instance_free(orig_ab), NuxStatus::Ok);
+            }
             let name = "shaders/offset.wgsl";
             let view = NuxStringView {
                 data: name.as_ptr().cast(),
@@ -3156,8 +3179,8 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
                     nux_file_register_shader_with_trusted_native_shaders(
                         file,
                         view,
-                        offset_rstb.as_ptr(),
-                        offset_rstb.len(),
+                        shader_bytes.as_ptr(),
+                        shader_bytes.len(),
                     )
                 },
                 NuxStatus::Ok
@@ -3214,14 +3237,23 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
                 );
             b.finish()
         };
-        let (r_off, f_off, ab_off, p_off) = make_offset_player();
-        // Frame 0: warm 192x128 bucket with bright magenta (180x120).
-        apply_nxcb_batch(p_off, build_offset_se(180.0, 120.0, 0xFFFF_00FF));
+        let (r_off, f_off, ab_off, p_off) = make_offset_player(&offset_rstb);
+        // Frame 0: cold exact 145x95 magenta.
+        apply_nxcb_batch(p_off, build_offset_se(145.0, 95.0, 0xFFFF_00FF));
         let _ = render_rect_layout_scale_readback(r_off, p_off, CANVAS_W, CANVAS_H, 1.0);
-        // Shrink & vary within 192x128 bucket with green fill: 145x95 -> 130x110 -> 130x90.
+        // Frame 1: grow to 180x120 bright magenta -> allocates padded 64px bucket (256x192).
+        {
+            let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+            b.set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, 180.0)
+                .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, 120.0)
+                .set_color(WireObjectRef::Id(13), SOLID_COLOR_VALUE, 0xFFFF_00FF);
+            apply_nxcb_batch(p_off, b.finish());
+            let _ = render_rect_layout_scale_readback(r_off, p_off, CANVAS_W, CANVAS_H, 1.0);
+        }
+        // Frames 2..4: shrink to 130x90 solid green (0xFF00_DC40) inside the SAME 256x192 bucket.
         let mut off_anim_px = Vec::new();
         let mut off_anim_stride = 0usize;
-        for (bw, bh) in [(145.0f32, 95.0f32), (130.0, 110.0), (130.0, 90.0)] {
+        for (bw, bh) in [(160.0f32, 110.0f32), (130.0, 110.0), (130.0, 90.0)] {
             let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
             b.set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, bw)
                 .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, bh)
@@ -3232,7 +3264,8 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
             off_anim_px = px;
             off_anim_stride = st;
         }
-        let (r_off_ref, f_off_ref, ab_off_ref, p_off_ref) = make_offset_player();
+        // Independent exact-size reference using unrewritten shader (`supports_layer_subrect == false`).
+        let (r_off_ref, f_off_ref, ab_off_ref, p_off_ref) = make_offset_player(&exact_ref_rstb);
         apply_nxcb_batch(p_off_ref, build_offset_se(130.0, 90.0, 0xFF00_DC40));
         let (off_ref_px, off_ref_stride) =
             render_rect_layout_scale_readback(r_off_ref, p_off_ref, CANVAS_W, CANVAS_H, 1.0);
@@ -3240,14 +3273,32 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
             max_pixel_diff(&off_anim_px, off_anim_stride, &off_ref_px, off_ref_stride);
         assert!(
             diff <= 2,
-            "UV-offset PushShaderEffect on bucketed nux_layer bled or diverged from cold exact render: max_diff={diff} at ({dx},{dy})"
+            "UV-offset PushShaderEffect on bucketed nux_layer bled or diverged from independent exact-size shader: max_diff={diff} at ({dx},{dy})"
         );
+        // Independently assert right/bottom-edge BGRA8Unorm pixels inside [20..150, 20..110]
+        // match solid green 0xFF00_DC40 = BGRA [0x40=64, 0xDC=220, 0x00=0, 0xFF=255] with ZERO
+        // transparent/magenta bleed where `in.uv + 0.06` exceeds 1.0.
+        for (px_x, px_y) in [(148usize, 108usize), (149, 109), (145, 65), (85, 108)] {
+            let off = px_y * off_anim_stride + px_x * 4;
+            let [b, g, r, a] = [
+                off_anim_px[off],
+                off_anim_px[off + 1],
+                off_anim_px[off + 2],
+                off_anim_px[off + 3],
+            ];
+            assert!(
+                r <= 3 && g >= 216 && (60..=68).contains(&b) && a == 255,
+                "PushShaderEffect edge pixel ({px_x},{px_y}) bled padding/stale pixels: BGRA=[{b},{g},{r},{a}]"
+            );
+        }
         free_player(r_off, f_off, ab_off, p_off);
         free_player(r_off_ref, f_off_ref, ab_off_ref, p_off_ref);
 
-        // --- Case 9: Nested `BackdropRoot` shrinking 180x120 bright magenta -> 130x90 green ---
+        // --- Case 9: Nested `BackdropRoot` growing 145x95 -> 180x120 bright magenta (padded
+        // 64px bucket) -> shrinking to 130x90 green ---
         // Exercises Site 5 (`PushBackdropRoot` non-root) through 64px-bucketed OffscreenTargetPool
-        // with a child `backdrop-filter: blur(8px)` sampling right up to the active right/bottom edge.
+        // with a child `backdrop-filter: blur(8px)` sampling right up to the active right/bottom edge,
+        // verified against BOTH a cold exact-size 130x90 render AND direct right/bottom-edge BGRA bounds.
         let build_nested_bd = |w: f32, h: f32, fill: u32| -> Vec<u8> {
             let mut b = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
             b.create(1, LAYOUT_COMPONENT, Some(WireObjectRef::Loaded(0)), None)
@@ -3287,8 +3338,8 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
                 .create(
                     20,
                     LAYOUT_COMPONENT,
-                    Some(WireObjectRef::Loaded(0)),
                     Some(WireObjectRef::Id(10)),
+                    None,
                 )
                 .create(21, LAYOUT_CSS_STYLE, Some(WireObjectRef::Id(20)), None)
                 .set_unsigned(WireObjectRef::Id(21), DISPLAY, 1)
@@ -3309,8 +3360,18 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
             b.finish()
         };
         let (r_nbd, f_nbd, ab_nbd, p_nbd) = make_player(false);
-        apply_nxcb_batch(p_nbd, build_nested_bd(180.0, 120.0, 0xFFFF_00FF));
+        // Frame 0: cold exact 145x95 magenta; Frame 1: grow to 180x120 magenta (allocates 256x192 bucket).
+        apply_nxcb_batch(p_nbd, build_nested_bd(145.0, 95.0, 0xFFFF_00FF));
         let _ = render_rect_layout_scale_readback(r_nbd, p_nbd, CANVAS_W, CANVAS_H, 1.0);
+        let mut b_nbd_grow = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
+        b_nbd_grow
+            .set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, 180.0)
+            .set_number(WireObjectRef::Id(11), HEIGHT_KIND + 1, 120.0)
+            .set_number(WireObjectRef::Id(21), INSET_LEFT_KIND + 1, 140.0)
+            .set_number(WireObjectRef::Id(21), INSET_TOP_KIND + 1, 80.0);
+        apply_nxcb_batch(p_nbd, b_nbd_grow.finish());
+        let _ = render_rect_layout_scale_readback(r_nbd, p_nbd, CANVAS_W, CANVAS_H, 1.0);
+        // Frame 2: shrink to 130x90 green (reuses 256x192 bucket).
         let mut b_nbd_shrink = WireCommandBuffer::new(NUX_SCENE_COMMAND_SCHEMA_DIGEST);
         b_nbd_shrink
             .set_number(WireObjectRef::Id(11), WIDTH_KIND + 1, 130.0)
@@ -3321,6 +3382,7 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
         apply_nxcb_batch(p_nbd, b_nbd_shrink.finish());
         let (nbd_anim_px, nbd_anim_stride) =
             render_rect_layout_scale_readback(r_nbd, p_nbd, CANVAS_W, CANVAS_H, 1.0);
+        // Cold exact-size 130x90 reference (no bucket padding on cold mount).
         let (r_nbd_ref, f_nbd_ref, ab_nbd_ref, p_nbd_ref) = make_player(false);
         apply_nxcb_batch(p_nbd_ref, build_nested_bd(130.0, 90.0, 0xFF00_CC44));
         let (nbd_ref_px, nbd_ref_stride) =
@@ -3331,6 +3393,21 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
             diff <= 2,
             "nested bucketed BackdropRoot bled or diverged from cold exact render: max_diff={diff} at ({dx},{dy})"
         );
+        // Independently assert right/bottom-edge glass pixels over green 0xFF00_CC44 + 0x30FFFFFF
+        // (~BGRA [103, 214, 48, 255]) show zero darkening from transparent padding and zero magenta bleed.
+        for (px_x, px_y) in [(148usize, 108usize), (135, 95), (148, 85), (125, 108)] {
+            let off = px_y * nbd_anim_stride + px_x * 4;
+            let [b, g, r, a] = [
+                nbd_anim_px[off],
+                nbd_anim_px[off + 1],
+                nbd_anim_px[off + 2],
+                nbd_anim_px[off + 3],
+            ];
+            assert!(
+                r <= 65 && g >= 195 && b >= 80 && a >= 250,
+                "nested BackdropRoot glass edge pixel ({px_x},{px_y}) bled padding/stale pixels: BGRA=[{b},{g},{r},{a}]"
+            );
+        }
         free_player(r_nbd, f_nbd, ab_nbd, p_nbd);
         free_player(r_nbd_ref, f_nbd_ref, ab_nbd_ref, p_nbd_ref);
     });
