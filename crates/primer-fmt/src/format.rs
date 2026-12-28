@@ -1392,39 +1392,87 @@ fn try_wrap_line_inner(
     out.push_str(&prefix_rendered);
     out.push('\n');
 
-    for (idx, item) in items.iter().enumerate() {
-        let is_last = idx.saturating_add(1) == items.len();
-        let single_item = render_tokens(item, EqualsMode::Attribute, ctx);
-        let comma_len = usize::from(!is_last);
-        if item_indent
-            .saturating_add(single_item.chars().count())
-            .saturating_add(comma_len)
-            <= options.max_width
-        {
-            push_spaces(&mut out, item_indent);
-            out.push_str(&single_item);
-            if !is_last {
-                out.push(',');
+    let rendered_items: Vec<String> = items
+        .iter()
+        .map(|item| render_tokens(item, EqualsMode::Attribute, ctx))
+        .collect();
+
+    if is_packable_group(&items, &rendered_items) {
+        let mut line_len = 0usize;
+        for (idx, single_item) in rendered_items.iter().enumerate() {
+            let is_last = idx.saturating_add(1) == rendered_items.len();
+            let item_chars = single_item.chars().count();
+            let trailing_comma = usize::from(!is_last);
+            if line_len == 0 {
+                push_spaces(&mut out, item_indent);
+                out.push_str(single_item);
+                if !is_last {
+                    out.push(',');
+                }
+                line_len = item_indent
+                    .saturating_add(item_chars)
+                    .saturating_add(trailing_comma);
+            } else {
+                let added = 1usize
+                    .saturating_add(item_chars)
+                    .saturating_add(trailing_comma);
+                if line_len.saturating_add(added) <= options.max_width {
+                    out.push(' ');
+                    out.push_str(single_item);
+                    if !is_last {
+                        out.push(',');
+                    }
+                    line_len = line_len.saturating_add(added);
+                } else {
+                    out.push('\n');
+                    push_spaces(&mut out, item_indent);
+                    out.push_str(single_item);
+                    if !is_last {
+                        out.push(',');
+                    }
+                    line_len = item_indent
+                        .saturating_add(item_chars)
+                        .saturating_add(trailing_comma);
+                }
             }
+        }
+        if line_len > 0 {
             out.push('\n');
-        } else if let Some(mut wrapped_item) =
-            try_wrap_line(item, item_indent, EqualsMode::Attribute, ctx, options)
-        {
-            while wrapped_item.ends_with('\n') {
-                wrapped_item.pop();
+        }
+    } else {
+        for (idx, (item, single_item)) in items.iter().zip(rendered_items.iter()).enumerate() {
+            let is_last = idx.saturating_add(1) == items.len();
+            let comma_len = usize::from(!is_last);
+            if item_indent
+                .saturating_add(single_item.chars().count())
+                .saturating_add(comma_len)
+                <= options.max_width
+            {
+                push_spaces(&mut out, item_indent);
+                out.push_str(single_item);
+                if !is_last {
+                    out.push(',');
+                }
+                out.push('\n');
+            } else if let Some(mut wrapped_item) =
+                try_wrap_line(item, item_indent, EqualsMode::Attribute, ctx, options)
+            {
+                while wrapped_item.ends_with('\n') {
+                    wrapped_item.pop();
+                }
+                out.push_str(&wrapped_item);
+                if !is_last {
+                    out.push(',');
+                }
+                out.push('\n');
+            } else {
+                push_spaces(&mut out, item_indent);
+                out.push_str(single_item);
+                if !is_last {
+                    out.push(',');
+                }
+                out.push('\n');
             }
-            out.push_str(&wrapped_item);
-            if !is_last {
-                out.push(',');
-            }
-            out.push('\n');
-        } else {
-            push_spaces(&mut out, item_indent);
-            out.push_str(&single_item);
-            if !is_last {
-                out.push(',');
-            }
-            out.push('\n');
         }
     }
 
@@ -1518,7 +1566,12 @@ fn find_wrappable_group(
                                         p.kind == TokKind::Name
                                             && !is_strict_keyword_before_paren(&p.text)
                                     })));
-                        (is_list_literal || is_call) && only_len < whole_len
+                        let is_short_simple_single_call_arg = is_call
+                            && !is_decl_param_open(tokens, i)
+                            && only_rendered.chars().count() <= 24
+                            && is_simple_packable_item(only, &only_rendered);
+                        (is_list_literal || (is_call && !is_short_simple_single_call_arg))
+                            && only_len < whole_len
                     }
                 } else {
                     false
@@ -1553,6 +1606,64 @@ fn find_wrappable_group(
     }
 
     fallback
+}
+
+/// Whether `tokens` is a single simple atom (bare identifier, primitive literal,
+/// or negated number/duration literal).
+fn is_simple_atom(tokens: &[RawToken]) -> bool {
+    match tokens {
+        [tok] => matches!(
+            tok.kind,
+            TokKind::Name | TokKind::String | TokKind::Number | TokKind::Color | TokKind::TimeOfDay
+        ),
+        [minus, num] => {
+            minus.kind == TokKind::Mark && minus.text == "-" && num.kind == TokKind::Number
+        }
+        _ => false,
+    }
+}
+
+/// Whether a single argument or list item is simple enough for compact
+/// multi-item bin-packing:
+/// - Bare identifier (`flock`, `true`, `none`), OR
+/// - Short primitive literal (`"foo"`, `42`, `-5`, `500ms`, `#fff`), OR
+/// - Flat `name=ident` / `name=literal` pair with no nested `()`, `[]`, `{}`,
+///   ternary `? :`, or `=>`, and rendered length `<= 28` chars.
+fn is_simple_packable_item(item: &[RawToken], rendered: &str) -> bool {
+    if rendered.chars().count() > 28 {
+        return false;
+    }
+    if item.iter().any(|t| {
+        t.kind == TokKind::Mark
+            && matches!(
+                t.text.as_str(),
+                "(" | ")" | "[" | "]" | "{" | "}" | "?" | ":" | "=>" | "??"
+            )
+    }) {
+        return false;
+    }
+    if is_simple_atom(item) {
+        return true;
+    }
+    if item.len() >= 3
+        && item[0].kind == TokKind::Name
+        && item[1].kind == TokKind::Mark
+        && item[1].text == "="
+        && is_simple_atom(&item[2..])
+    {
+        return true;
+    }
+    false
+}
+
+/// Whether a wrapped `(...)` or `[...]` group with `>= 2` items should be
+/// greedily bin-packed onto continuation lines up to `max_width`.
+fn is_packable_group(items: &[&[RawToken]], rendered_items: &[String]) -> bool {
+    items.len() >= 2
+        && items
+            .iter()
+            .zip(rendered_items.iter())
+            .all(|(item, rendered)| is_simple_packable_item(item, rendered))
 }
 
 fn find_matching_close(

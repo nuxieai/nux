@@ -250,7 +250,11 @@ component FeatureCard
             line.chars().count()
         );
     }
-    assert!(formatted.contains("  state labels = [\n    \"first-feature-label\",\n"));
+    // Simple string list literals bin-pack compactly within 100 columns.
+    assert!(formatted.contains(
+        "  state labels = [\n    \"first-feature-label\", \"second-feature-label\", \"third-feature-label\", \"fourth-feature-label\",\n    \"fifth-feature-label\"\n  ]\n"
+    ), "formatted:\n{formatted}");
+    // Complex/long named args (>28 chars or dotted expressions) keep 1-item-per-line layout.
     assert!(formatted.contains("  derive summary = CardProps(\n    title=\"Unlimited Access\",\n"));
     assert!(formatted.contains("        FeatureCard(\n          title=summary.title,\n"));
 }
@@ -987,4 +991,183 @@ test \"scoped and keyed selectors\"
         "{formatted}"
     );
     assert!(formatted.contains("  expect missing \"row\" key=500ms\n"), "{formatted}");
+}
+
+#[test]
+fn packs_simple_shorthand_and_literal_groups_and_keeps_short_one_arg_calls_intact() {
+    // 1. Finch-style 13-prop shorthand component call packs into 4 lines (<= 100 cols)
+    //    while mixed complex calls remain 1-item-per-line.
+    let src = "\
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  state flock = 1
+  state tone = 2
+  state phase = 3
+  state email = \"\"
+  state filled = false
+  state repeated = false
+  state returning = false
+  state count = 0
+  state notice_msg = \"\"
+  state items = [\"alpha\", \"beta\", \"gamma\"]
+  derive long_notice = count == 0 ? \"The purchase did not go through. Please try again.\" : count == 1 ? \"Unable to restore purchases. Please try again.\" : notice_msg
+  derive has_first = count > 0 ? true : match first(items) { case some(v) => v == \"alpha\", case none => false }
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  action toggle
+    filled = not filled
+  action sample
+    repeated = not repeated
+  action confirm
+    returning = true
+  action skip
+    count = count + 1
+  action advance
+    count = count + 2
+  action previous
+    count = 0
+  view
+    for e in stack(nav) key=e.id
+      if e.name == \"home\"
+        AccountPage(flock, tone, phase, email, filled, repeated, returning, toggle, sample, confirm, skip, advance, previous) presentation=\"push\"
+
+component AccountPage
+  props
+    flock: number
+    tone: number
+    phase: number
+    email: string
+    filled: boolean
+    repeated: boolean
+    returning: boolean
+    toggle: action
+    sample: action
+    confirm: action
+    skip: action
+    advance: action
+    previous: action
+  view
+    column
+      text email
+";
+    let formatted = assert_idempotent_and_compile_equivalent(src);
+    let expected_call = "\
+        AccountPage(
+          flock, tone, phase, email, filled, repeated, returning, toggle, sample, confirm, skip,
+          advance, previous
+        ) presentation=\"push\"
+";
+    assert!(
+        formatted.contains(expected_call),
+        "expected 13-prop shorthand call to pack into 4 lines:\n{formatted}"
+    );
+    // Short 1-arg call `first(items)` inside a long ternary must NOT be split across lines.
+    assert!(
+        formatted.contains("match first(items)"),
+        "expected `first(items)` to stay intact:\n{formatted}"
+    );
+    assert!(
+        !formatted.contains("first(\n"),
+        "must not split short 1-arg call `first(items)`:\n{formatted}"
+    );
+
+    // 2. NBA-style `failed(restored)` inside a long ternary stays intact without splitting.
+    let nba_like = "\
+shape Purchase
+  status: string
+
+send buy(): Purchase needs client
+send restore_cmd(): Purchase needs client
+
+event client opened()
+
+component App
+  mutation order: Purchase
+  mutation restored: Purchase
+  state message = \"\"
+  derive notice = failed(order) ? \"The purchase did not go through. Please try again.\" : failed(restored) ? \"Unable to restore purchases. Please try again.\" : message
+  on opened
+    go_buy
+  action go_buy
+    send order = buy()
+    send restored = restore_cmd()
+";
+    let fmt_nba = assert_idempotent_and_compile_equivalent(nba_like);
+    assert!(
+        fmt_nba.contains("failed(restored)"),
+        "expected `failed(restored)` to remain intact:\n{fmt_nba}"
+    );
+    assert!(
+        !fmt_nba.contains("failed(\n"),
+        "must not split `failed(restored)` across lines:\n{fmt_nba}"
+    );
+
+    // 3. Short flat `name=ident` / `name=literal` calls pack, while calls containing
+    //    a nested call or >28-char argument stay 1-item-per-line.
+    let mixed = "\
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  state a = 1
+  state b = 2
+  state c = 3
+  state d = 4
+  state e_val = 5
+  state f = 6
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == \"home\"
+        Home(a, b, c, d, e_val, f)
+
+component Home
+  props
+    a: number
+    b: number
+    c: number
+    d: number
+    e_val: number
+    f: number
+  view
+    column
+      Grid(a=a, b=b, c=c, d=d, e=e_val, f=f, label=\"Short\", flag=true, count=-1, delay=500ms, extra=\"ok\")
+      Grid(a=a, b=(b + 1), c=c, d=d, e=e_val, f=f, label=\"Short\", flag=true, count=-1, delay=500ms, extra=\"ok\")
+
+component Grid
+  props
+    a: number
+    b: number
+    c: number
+    d: number
+    e: number
+    f: number
+    label: string
+    flag: boolean
+    count: number
+    delay: duration
+    extra: string
+  view
+    text label
+";
+    let fmt_mixed = assert_idempotent_and_compile_equivalent(mixed);
+    assert!(
+        fmt_mixed.contains("        a=a, b=b, c=c, d=d, e=e_val, f=f,"),
+        "expected flat simple `name=ident|literal` call to bin-pack:\n{fmt_mixed}"
+    );
+    assert!(
+        fmt_mixed.contains("        a=a,\n        b=(b + 1),\n"),
+        "expected call with parenthesized expression arg to stay 1-per-line:\n{fmt_mixed}"
+    );
 }
