@@ -585,16 +585,26 @@ fn renderer_clip_path(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
         )?;
         return Ok(0);
     }
+    let budget = super::host_memory_budget::HostMemoryBudget::for_vm(vm);
     with_lent_vm_result(vm, || {
         let this = borrow_tagged(&cell, "Renderer")?;
         let mut path = borrow_tagged_mut(&path_cell, "Path")?;
         let factory_epoch = this.bindings.factory_epoch();
+        let path_cache = this.bindings.path_cache();
         this.bindings
             .with_factory(|factory| {
                 let render_frame_id = this.bindings.resolve_render_frame_id(factory);
-                let render_path = path.render_path(factory, render_frame_id, factory_epoch);
+                let shared_path = path.render_path(
+                    factory,
+                    render_frame_id,
+                    factory_epoch,
+                    path_cache,
+                    &budget,
+                )?;
+                drop(path);
                 this.with_renderer_mut(loan, |renderer| {
-                    renderer.clip_path(render_path);
+                    let render_path = crate::SafeRefCell::safe_borrow(&shared_path.path)?;
+                    renderer.clip_path(render_path.as_ref());
                     Ok(())
                 })
             })
@@ -614,19 +624,29 @@ fn renderer_draw_path(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostE
     if let Some(what) = non_finite {
         return skip_with_valid_renderer(vm, &cell, loan, "renderer:drawPath", &what);
     }
+    let budget = super::host_memory_budget::HostMemoryBudget::for_vm(vm);
     with_lent_vm_result(vm, || {
         let this = borrow_tagged(&cell, "Renderer")?;
         let mut path = borrow_tagged_mut(&path_cell, "Path")?;
         let paint = borrow_tagged(&paint_cell, "Paint")?;
         let factory_epoch = this.bindings.factory_epoch();
+        let path_cache = this.bindings.path_cache();
         this.bindings
             .with_factory(|factory| {
                 let render_frame_id = this.bindings.resolve_render_frame_id(factory);
-                let render_path = path.render_path(factory, render_frame_id, factory_epoch);
+                let shared_path = path.render_path(
+                    factory,
+                    render_frame_id,
+                    factory_epoch,
+                    path_cache,
+                    &budget,
+                )?;
+                drop(path);
                 this.with_renderer_mut(loan, |renderer| {
-                    paint.render_paint.mark_used(render_frame_id);
+                    paint.render_paint.mark_drawn(render_frame_id);
+                    let render_path = crate::SafeRefCell::safe_borrow(&shared_path.path)?;
                     let paint = crate::SafeRefCell::safe_borrow(&paint.render_paint.paint)?;
-                    renderer.draw_path(render_path, paint.as_ref());
+                    renderer.draw_path(render_path.as_ref(), paint.as_ref());
                     Ok(())
                 })
             })

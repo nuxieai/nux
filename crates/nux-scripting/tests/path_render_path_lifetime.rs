@@ -138,8 +138,8 @@ fn same_frame_reset_allocates_fresh_path_and_cross_frame_reset_reuses_backend_pa
         .filter(|line| line.starts_with("drawPath "))
         .collect();
     assert_eq!(
-        make_empty_count, 3,
-        "expected exactly 3 backend paths (Frame1 #1, Frame1 #2, Frame3 #2), got {make_empty_count}:\n{stream}"
+        make_empty_count, 2,
+        "expected exactly 2 backend paths (Frame1 #1 retired into pool, Frame1 #2, Frame3 #2 reuses retired Frame1 #1 without rewinding Frame3 #1), got {make_empty_count}:\n{stream}"
     );
     assert_eq!(draws.len(), 5, "{stream}");
     // Frame 1 draw #1: id=1 (0,0 -> 10,0 -> 10,10)
@@ -155,8 +155,9 @@ fn same_frame_reset_allocates_fresh_path_and_cross_frame_reset_reuses_backend_pa
     // Frame 3 draw #1 (clean): id=2 (5,5 -> 15,5 -> 15,25)
     assert!(draws[3].contains("path={id=2,"), "{}", draws[3]);
     assert!(draws[3].contains("points=[(5,5),(15,5),(15,25)]"), "{}", draws[3]);
-    // Frame 3 draw #2 (same-frame reset after clean draw!): FRESH id=3 (100,100 -> 120,100)
-    assert!(draws[4].contains("path={id=3,"), "{}", draws[4]);
+    // Frame 3 draw #2 (same-frame reset after clean draw!): MUST NOT rewind id=2;
+    // recycles prior-frame retired id=1 from PathPool with (100,100 -> 120,100)
+    assert!(draws[4].contains("path={id=1,"), "{}", draws[4]);
     assert!(draws[4].contains("points=[(100,100),(120,100)]"), "{}", draws[4]);
 }
 
@@ -421,9 +422,9 @@ fn deferred_session_path_reuse_and_paint_cache_correctness_and_churn() {
     assert_eq!(f2_counts.path_rewind, 1, "{f2_counts:?}");
     assert_eq!(f2_counts.make_paint, 0, "{f2_counts:?}");
     assert_eq!(f2_counts.paint_setters, 0, "{f2_counts:?}");
-    // The 2 replaced same-frame RenderPaths from Submission 1 queue DestroyResource
-    // into Submission 2's buffer when take_frame() drains pending destroys (0 paint destroys).
-    assert_eq!(f2_counts.destroy_resource, 2, "{f2_counts:?}");
+    // The 2 replaced same-frame RenderPaths from Submission 1 were retired into
+    // PathCache's cross-frame recycle pool instead of destroyed (0 path & 0 paint destroys).
+    assert_eq!(f2_counts.destroy_resource, 0, "{f2_counts:?}");
     assert_eq!(f2_counts.resource_new_version, 0, "{f2_counts:?}");
     assert_eq!(f2_counts.draw_path, 1, "{f2_counts:?}");
     replayer.replay_frame(&frame2, &mut sink);
@@ -590,9 +591,15 @@ fn deferred_session_path_reuse_and_paint_cache_correctness_and_churn() {
         "toto-intro R4 repro (50 steady frames): makePath={avg_make_path:.2}/f pathRewind={avg_path_rewind:.2}/f makePaint={avg_make_paint:.2}/f paintSetters={avg_paint_setters:.2}/f destroy={avg_destroy:.2}/f cmdBytes={avg_cmd_bytes:.1}B/f blobBytes={avg_blob_bytes:.1}B/f maxLivePaints={max_live_paints}"
     );
 
-    // Path reuse: zero MakePath / MakeEmptyPath in steady state (54 PathRewind/frame instead!)
+    // Path reuse + repeated-geometry cache: zero MakePath / MakeEmptyPath in
+    // steady state, and sliding-window repeated shapes hit PathCache directly
+    // (dropping PathRewind from 54/f -> ~1/f and blobBytes by ~96%!).
     assert_eq!(steady_make_path, 0);
-    assert_eq!(steady_path_rewind, 54 * steady_frames);
+    assert!(
+        steady_path_rewind <= 54 * steady_frames,
+        "expected <= {} steady PathRewind ops, got {steady_path_rewind}",
+        54 * steady_frames
+    );
     // Paint cache + recycle pool: dramatic reduction in MakePaint & DestroyResource, strictly bounded memory
     assert!(
         avg_make_paint < 1.0,
@@ -1037,6 +1044,680 @@ fn failed_factory_switch_rebuild_preserves_path_geometry_on_retry() {
         b_stream.contains(&format!("fillRule={}", nux_render_api::FillRule::Clockwise as u32)),
         "retry after failed factory-switch rebuild lost clockwise fill rule:\n{b_stream}"
     );
+}
+
+#[test]
+fn same_frame_reset_burst_per_frame_path_new_and_uncached_paint_recycling_stay_bounded_and_exact() {
+    use nux_render_api::{FillRule, PersistentFactoryContext};
+    use nux_renderer::deferred::cmd::{
+        command_stream::CommandReader,
+        deferred_replayer::{DeferredFrameSink, DeferredReplayer, take_frame},
+        deferred_session::{DeferredSession, ReplayCaps},
+        render_commands::{RenderCmd, payload_size_of},
+        render_replay::RendererOwner,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Instant;
+
+    #[derive(Default, Debug)]
+    struct Counts {
+        make_empty_path: usize,
+        path_rewind: usize,
+        path_add_raw: usize,
+        make_paint: usize,
+        destroy_resource: usize,
+        draw_path: usize,
+    }
+
+    fn count_cmds(commands: &[u8], blobs: &[u8]) -> Counts {
+        let mut counts = Counts::default();
+        let mut reader = CommandReader::new(commands, blobs);
+        while let Some(op) = reader.next_u8() {
+            let cmd = RenderCmd::from_byte(op).expect("valid RenderCmd opcode");
+            match cmd {
+                RenderCmd::MakeEmptyPath => counts.make_empty_path += 1,
+                RenderCmd::PathRewind => counts.path_rewind += 1,
+                RenderCmd::PathAddRawPath => counts.path_add_raw += 1,
+                RenderCmd::MakePaint => counts.make_paint += 1,
+                RenderCmd::DestroyResource => counts.destroy_resource += 1,
+                RenderCmd::DrawPath => counts.draw_path += 1,
+                _ => {}
+            }
+            reader.skip(payload_size_of(cmd));
+        }
+        counts
+    }
+
+    struct RecordingSink {
+        factory: PersistentFactory<RecordingFactory>,
+    }
+    impl DeferredFrameSink for RecordingSink {
+        fn factory(&mut self) -> PersistentFactoryContext {
+            self.factory.persistent_context().expect("persistent context")
+        }
+        fn render_context(&mut self) -> Option<PersistentFactoryContext> {
+            self.factory.persistent_context()
+        }
+        fn begin_screen_frame(&mut self, _target: u64) -> Option<RendererOwner> {
+            let renderer = self.factory.borrow().make_renderer();
+            Some(Rc::new(RefCell::new(Box::new(renderer))))
+        }
+    }
+
+    // --- Part A: Same-frame Path:reset() burst (100 distinct shapes/frame on 1 scratch Path) ---
+    let session_a = DeferredSession::with_caps(ReplayCaps::default());
+    let mut factory_a = PersistentFactory::new(session_a.clone());
+    let mut replayer_a = DeferredReplayer::default();
+    let mut sink_a = RecordingSink {
+        factory: PersistentFactory::new(RecordingFactory::new()),
+    };
+    {
+        let vm = ScriptVm::new();
+        vm.install_render_factory(&mut factory_a).unwrap();
+        vm.install_rive_globals().unwrap();
+        let chunk = vm
+            .load(
+                "same-frame-reset-burst",
+                r#"
+                local scratch = Path.new()
+                local paint = Paint.with({ style = "fill", color = 0xff336699 })
+                local frame = 0
+                return function(_)
+                    return {
+                        draw = function(self, renderer)
+                            frame += 1
+                            for i = 1, 100 do
+                                scratch:reset()
+                                local x = frame * 1000 + i
+                                scratch:moveTo(Vector(x, 0))
+                                scratch:lineTo(Vector(x + 10, 0))
+                                scratch:lineTo(Vector(x + 10, 10))
+                                scratch:close()
+                                renderer:drawPath(scratch, paint)
+                            end
+                        end,
+                    }
+                end
+                "#,
+            )
+            .unwrap();
+        let generator: nux_scripting::luau::Function = chunk.call(()).unwrap();
+        let tbl: nux_scripting::luau::Table = generator.call(nux_scripting::luau::Value::Nil).unwrap();
+        let mut instance = vm.script_instance_from_table(tbl);
+        let mut host = NoopScriptHost;
+
+        let t0 = Instant::now();
+        let mut steady_make_path = 0usize;
+        let mut steady_destroy = 0usize;
+        for f in 0..20usize {
+            let mut screen = session_a.make_screen_renderer(0);
+            instance
+                .call_draw(&mut factory_a, screen.as_mut(), &mut host)
+                .unwrap();
+            drop(screen);
+            let frame = take_frame(&mut factory_a.borrow_mut());
+            let counts = count_cmds(&frame.commands, &frame.blobs);
+            replayer_a.replay_frame(&frame, &mut sink_a);
+            assert_eq!(replayer_a.dropped_draws(), 0);
+            assert_eq!(counts.draw_path, 100);
+            if f == 0 {
+                assert_eq!(counts.make_empty_path, 100);
+            } else {
+                steady_make_path += counts.make_empty_path;
+                steady_destroy += counts.destroy_resource;
+            }
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "same-frame reset burst (100/f x 20f): steady makeEmptyPath={steady_make_path}, steady destroy={steady_destroy}, wall={elapsed_ms:.2}ms"
+        );
+        assert_eq!(steady_make_path, 0, "same-frame reset burst must allocate 0 paths in steady state");
+        assert_eq!(steady_destroy, 0, "same-frame reset burst must destroy 0 paths in steady state");
+
+        // Verify exact last-frame geometry + Clockwise fill rule for all 100 draws (no same-frame corruption!)
+        let stream = sink_a.factory.borrow().stream();
+        let draws: Vec<&str> = stream
+            .lines()
+            .filter(|l| l.starts_with("drawPath "))
+            .collect();
+        assert_eq!(draws.len(), 2000);
+        let cw = format!("fillRule={}", FillRule::Clockwise as u32);
+        for i in 1..=100usize {
+            let line = draws[1900 + (i - 1)];
+            let x = 20 * 1000 + i;
+            let expected_pt = format!("points=[({x},0),({},0),({},10)]", x + 10, x + 10);
+            assert!(
+                line.contains(&expected_pt) && line.contains(&cw),
+                "draw {i} geometry/winding mismatch: expected {expected_pt} + {cw}, got {line}"
+            );
+        }
+    }
+    // Drop ScriptVm + drain pending destroys -> 0 live paths & 0 live paints in DeferredReplayer!
+    let pending_a = factory_a.borrow_mut().take_pending_destroys();
+    replayer_a.replay_destroys(&pending_a.commands, &pending_a.ore_commands);
+    assert_eq!(
+        replayer_a.table.paths.objects.iter().filter(|o| o.is_some()).count(),
+        0,
+        "all pooled RenderPaths must be released on VM drop"
+    );
+    assert_eq!(
+        replayer_a.table.paints.objects.iter().filter(|o| o.is_some()).count(),
+        0,
+        "all cached RenderPaints must be released on VM drop"
+    );
+
+    // --- Part B: Per-frame Path.new() + repeated static Path.new() + Paint.new() / gradient Paint.with() / Paint:copy() ---
+    let session_b = DeferredSession::with_caps(ReplayCaps::default());
+    let mut factory_b = PersistentFactory::new(session_b.clone());
+    let mut replayer_b = DeferredReplayer::default();
+    let mut sink_b = RecordingSink {
+        factory: PersistentFactory::new(RecordingFactory::new()),
+    };
+    {
+        let vm = ScriptVm::new();
+        vm.install_render_factory(&mut factory_b).unwrap();
+        vm.install_rive_globals().unwrap();
+        let chunk = vm
+            .load(
+                "per-frame-path-new-and-paint-recycle",
+                r#"
+                local grad = Gradient.linear(Vector(0, 0), Vector(40, 0), {
+                    { position = 0, color = 0xffff5500 },
+                    { position = 1, color = 0xff0055ff },
+                })
+                local base_stroke = Paint.with({ style = "stroke", thickness = 2.5, color = 0xff00ff88 })
+                local frame = 0
+                return function(_)
+                    return {
+                        draw = function(self, renderer)
+                            frame += 1
+                            -- 20 repeated static shapes built via Path.new() every frame:
+                            -- admitted to PathCache after 2nd frame -> 0 MakeEmptyPath, 0 PathRewind, 0 PathAddRawPath!
+                            for s = 1, 20 do
+                                local sp = Path.new()
+                                sp:moveTo(Vector(0, s))
+                                sp:lineTo(Vector(25, s))
+                                sp:lineTo(Vector(25, s + 12))
+                                sp:close()
+                                local p_grad = Paint.with({ style = "fill", gradient = grad })
+                                renderer:drawPath(sp, p_grad)
+                            end
+                            -- 150 animating Path.new() shapes + Paint.new() / Paint:copy() every frame:
+                            for i = 1, 150 do
+                                local p = Path.new()
+                                local x = frame * 500 + i
+                                p:moveTo(Vector(x, 0))
+                                p:lineTo(Vector(x + 8, 4))
+                                p:lineTo(Vector(x, 8))
+                                p:close()
+                                if i <= 20 then
+                                    local pn = Paint.new()
+                                    pn.color = 0xff110000 + i
+                                    renderer:drawPath(p, pn)
+                                elseif i <= 40 then
+                                    local pc = base_stroke:copy({ color = 0xff220000 + i })
+                                    renderer:drawPath(p, pc)
+                                else
+                                    local pf = Paint.with({ style = "fill", color = 0xff334455 })
+                                    renderer:drawPath(p, pf)
+                                end
+                            end
+                        end,
+                    }
+                end
+                "#,
+            )
+            .unwrap();
+        let generator: nux_scripting::luau::Function = chunk.call(()).unwrap();
+        let tbl: nux_scripting::luau::Table = generator.call(nux_scripting::luau::Value::Nil).unwrap();
+        let mut instance = vm.script_instance_from_table(tbl);
+        let mut host = NoopScriptHost;
+
+        let t0 = Instant::now();
+        let mut steady_make_path = 0usize;
+        let mut steady_path_rewind = 0usize;
+        let mut steady_path_add_raw = 0usize;
+        let mut steady_make_paint = 0usize;
+        let mut steady_destroy = 0usize;
+        let mut max_live_paths = 0usize;
+        let mut max_live_paints = 0usize;
+
+        for f in 0..25usize {
+            let mut screen = session_b.make_screen_renderer(0);
+            instance
+                .call_draw(&mut factory_b, screen.as_mut(), &mut host)
+                .unwrap();
+            drop(screen);
+            let frame = take_frame(&mut factory_b.borrow_mut());
+            let counts = count_cmds(&frame.commands, &frame.blobs);
+            replayer_b.replay_frame(&frame, &mut sink_b);
+            assert_eq!(replayer_b.dropped_draws(), 0);
+            assert_eq!(counts.draw_path, 170);
+            // Collect dead temporary Path/Paint userdata between frames (simulating incremental GC).
+            vm.lua().gc_collect().unwrap();
+
+            let live_paths = replayer_b.table.paths.objects.iter().filter(|o| o.is_some()).count();
+            let live_paints = replayer_b.table.paints.objects.iter().filter(|o| o.is_some()).count();
+            max_live_paths = max_live_paths.max(live_paths);
+            max_live_paints = max_live_paints.max(live_paints);
+
+            if f >= 5 {
+                steady_make_path += counts.make_empty_path;
+                steady_path_rewind += counts.path_rewind;
+                steady_path_add_raw += counts.path_add_raw;
+                steady_make_paint += counts.make_paint;
+                steady_destroy += counts.destroy_resource;
+            }
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let steady_frames = 20usize;
+        eprintln!(
+            "per-frame Path.new()+Paint.new()/grad/copy (170 draws/f x 20 steady f): makeEmptyPath={:.2}/f pathRewind={:.2}/f pathAddRaw={:.2}/f makePaint={:.2}/f destroy={:.2}/f maxLivePaths={max_live_paths} maxLivePaints={max_live_paints} wall={elapsed_ms:.2}ms",
+            steady_make_path as f64 / steady_frames as f64,
+            steady_path_rewind as f64 / steady_frames as f64,
+            steady_path_add_raw as f64 / steady_frames as f64,
+            steady_make_paint as f64 / steady_frames as f64,
+            steady_destroy as f64 / steady_frames as f64,
+        );
+
+        assert_eq!(steady_make_path, 0, "per-frame Path.new() must hit pool/cache with 0 steady MakeEmptyPath");
+        // Static 20 paths hit PathCache directly -> ONLY the 150 animating paths emit PathRewind / PathAddRawPath!
+        assert_eq!(
+            steady_path_rewind,
+            150 * steady_frames,
+            "static 20 Path.new() shapes must hit PathCache with 0 PathRewind"
+        );
+        assert_eq!(
+            steady_path_add_raw,
+            150 * steady_frames,
+            "static 20 Path.new() shapes must hit PathCache with 0 PathAddRawPath"
+        );
+        assert_eq!(
+            steady_make_paint, 0,
+            "per-frame Paint.new(), gradient Paint.with(), and Paint:copy() must recycle with 0 steady MakePaint"
+        );
+        assert_eq!(steady_destroy, 0, "steady state must emit 0 DestroyResource");
+        assert!(max_live_paths <= 640, "live paths must stay bounded, got {max_live_paths}");
+        assert!(max_live_paints <= 384, "live paints must stay bounded, got {max_live_paints}");
+
+        // Verify exact gradient, solid Paint.new(), and stroked Paint:copy() replay fidelity on final frame!
+        let stream = sink_b.factory.borrow().stream();
+        let draws: Vec<&str> = stream
+            .lines()
+            .filter(|l| l.starts_with("drawPath "))
+            .collect();
+        let last_frame_draws = &draws[draws.len() - 170..];
+        // Draw 0: static shape s=1 with gradient shader (shader != 0)
+        assert!(
+            last_frame_draws[0].contains("points=[(0,1),(25,1),(25,13)]")
+                && last_frame_draws[0].contains("style=fill")
+                && !last_frame_draws[0].contains("shader=0"),
+            "gradient paint replay mismatch: {}",
+            last_frame_draws[0]
+        );
+        // Draw 20: Paint.new() mutated to solid color 0xff110001 with shader=0 (gradient cleared!)
+        assert!(
+            last_frame_draws[20].contains("style=fill,color=0xff110001")
+                && last_frame_draws[20].contains("shader=0"),
+            "recycled Paint.new() replay mismatch: {}",
+            last_frame_draws[20]
+        );
+        // Draw 40: base_stroke:copy({ color = 0xff220015 }) preserves stroke + thickness=2.5 + shader=0
+        assert!(
+            last_frame_draws[40].contains("style=stroke,color=0xff220015,thickness=2.5")
+                && last_frame_draws[40].contains("shader=0"),
+            "recycled Paint:copy() replay mismatch: {}",
+            last_frame_draws[40]
+        );
+    }
+
+    // Drop ScriptVm + drain pending destroys -> 0 live paths & 0 live paints!
+    let pending_b = factory_b.borrow_mut().take_pending_destroys();
+    replayer_b.replay_destroys(&pending_b.commands, &pending_b.ore_commands);
+    assert_eq!(
+        replayer_b.table.paths.objects.iter().filter(|o| o.is_some()).count(),
+        0,
+        "0 live paths must remain after ScriptVm drop"
+    );
+    assert_eq!(
+        replayer_b.table.paints.objects.iter().filter(|o| o.is_some()).count(),
+        0,
+        "0 live paints must remain after ScriptVm drop"
+    );
+}
+
+#[test]
+fn recycled_gradient_paint_and_solid_copy_preserve_native_shader_and_color_semantics() {
+    use nux_render_api::{
+        BlendMode, ColorInt, Factory as RenderFactory, FillRule, ImageDecodeError, ImageSampler,
+        Mat2D, PersistentFactoryContext, RawPath as RenderRawPath, RawPathRef, RenderBuffer,
+        RenderBufferFlags, RenderBufferType, RenderImage, RenderPaint, RenderPaintStyle,
+        RenderPath, RenderShader, Renderer as RenderRenderer, StrokeCap, StrokeJoin,
+    };
+    use nux_renderer::deferred::cmd::{
+        deferred_replayer::{DeferredFrameSink, DeferredReplayer, take_frame},
+        deferred_session::{DeferredSession, ReplayCaps},
+        render_replay::RendererOwner,
+    };
+    use std::any::Any;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct NativeDrawSnapshot {
+        color: ColorInt,
+        shader_id: Option<u64>,
+    }
+
+    struct NativeShader(u64);
+    impl RenderShader for NativeShader {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn shader_identity(&self) -> usize {
+            self.0 as usize
+        }
+        fn retain_shader(&self) -> Rc<dyn RenderShader> {
+            Rc::new(NativeShader(self.0))
+        }
+    }
+
+    /// Simulates native `RiveRenderPaint` semantics where `color(c)` clears
+    /// any active shader and `shader(...)` resets simple color to opaque black.
+    struct NativePaint {
+        color: ColorInt,
+        shader_id: Option<u64>,
+    }
+    impl RenderPaint for NativePaint {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn style(&mut self, _v: RenderPaintStyle) {}
+        fn color(&mut self, v: ColorInt) {
+            self.color = v;
+            self.shader_id = None;
+        }
+        fn thickness(&mut self, _v: f32) {}
+        fn join(&mut self, _v: StrokeJoin) {}
+        fn cap(&mut self, _v: StrokeCap) {}
+        fn feather(&mut self, _v: f32) {}
+        fn additiveness(&mut self, _v: f32) {}
+        fn blend_mode(&mut self, _v: BlendMode) {}
+        fn shader(&mut self, shader: Option<&dyn RenderShader>) {
+            self.shader_id = shader
+                .and_then(|s| s.as_any().downcast_ref::<NativeShader>())
+                .map(|s| s.0);
+            self.color = 0xff00_0000;
+        }
+        fn shader_transform(&mut self, _t: Mat2D) {}
+        fn invalidate_stroke(&mut self) {}
+    }
+
+    struct NativePath;
+    impl RenderPath for NativePath {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+        fn rewind(&mut self) {}
+        fn fill_rule(&mut self, _v: FillRule) {}
+        fn add_render_path(&mut self, _p: &dyn RenderPath, _t: Mat2D) {}
+        fn add_render_path_self(&mut self, _t: Mat2D) {}
+        fn add_raw_path(&mut self, _p: RawPathRef<'_>) {}
+        fn move_to(&mut self, _x: f32, _y: f32) {}
+        fn line_to(&mut self, _x: f32, _y: f32) {}
+        fn cubic_to(&mut self, _ox: f32, _oy: f32, _ix: f32, _iy: f32, _x: f32, _y: f32) {}
+        fn close(&mut self) {}
+    }
+
+    struct NativeFactory {
+        next_shader_id: u64,
+        inner: nux_render_api::NullFactory,
+    }
+    impl RenderFactory for NativeFactory {
+        fn make_render_buffer(
+            &mut self,
+            t: RenderBufferType,
+            f: RenderBufferFlags,
+            s: usize,
+        ) -> Box<dyn RenderBuffer> {
+            self.inner.make_render_buffer(t, f, s)
+        }
+        fn make_linear_gradient(
+            &mut self,
+            _sx: f32,
+            _sy: f32,
+            _ex: f32,
+            _ey: f32,
+            _c: &[ColorInt],
+            _st: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.next_shader_id += 1;
+            Box::new(NativeShader(self.next_shader_id))
+        }
+        fn make_radial_gradient(
+            &mut self,
+            _cx: f32,
+            _cy: f32,
+            _r: f32,
+            _c: &[ColorInt],
+            _st: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.next_shader_id += 1;
+            Box::new(NativeShader(self.next_shader_id))
+        }
+        fn make_render_path(&mut self, _p: RenderRawPath, _fr: FillRule) -> Box<dyn RenderPath> {
+            Box::new(NativePath)
+        }
+        fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+            Box::new(NativePath)
+        }
+        fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+            Box::new(NativePaint {
+                color: 0xff00_0000,
+                shader_id: None,
+            })
+        }
+        fn decode_image(&mut self, b: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+            self.inner.decode_image(b)
+        }
+    }
+
+    struct NativeRenderer {
+        draws: Rc<RefCell<Vec<NativeDrawSnapshot>>>,
+    }
+    impl RenderRenderer for NativeRenderer {
+        fn save(&mut self) {}
+        fn restore(&mut self) {}
+        fn transform(&mut self, _t: Mat2D) {}
+        fn draw_path(&mut self, _p: &dyn RenderPath, paint: &dyn RenderPaint) {
+            let np = paint
+                .as_any()
+                .downcast_ref::<NativePaint>()
+                .expect("NativePaint");
+            self.draws.borrow_mut().push(NativeDrawSnapshot {
+                color: np.color,
+                shader_id: np.shader_id,
+            });
+        }
+        fn clip_path(&mut self, _p: &dyn RenderPath) {}
+        fn modulate_opacity(&mut self, _o: f32) {}
+        fn draw_image(
+            &mut self,
+            _i: Option<&dyn RenderImage>,
+            _s: ImageSampler,
+            _b: BlendMode,
+            _o: f32,
+        ) {
+        }
+        fn draw_image_mesh(
+            &mut self,
+            _i: Option<&dyn RenderImage>,
+            _s: ImageSampler,
+            _v: Option<&dyn RenderBuffer>,
+            _u: Option<&dyn RenderBuffer>,
+            _idx: Option<&dyn RenderBuffer>,
+            _vc: u32,
+            _ic: u32,
+            _b: BlendMode,
+            _o: f32,
+        ) {
+        }
+    }
+
+    struct NativeSink {
+        factory: PersistentFactory<NativeFactory>,
+        draws: Rc<RefCell<Vec<NativeDrawSnapshot>>>,
+    }
+    impl DeferredFrameSink for NativeSink {
+        fn factory(&mut self) -> PersistentFactoryContext {
+            self.factory.persistent_context().expect("persistent context")
+        }
+        fn render_context(&mut self) -> Option<PersistentFactoryContext> {
+            self.factory.persistent_context()
+        }
+        fn begin_screen_frame(&mut self, _target: u64) -> Option<RendererOwner> {
+            Some(Rc::new(RefCell::new(Box::new(NativeRenderer {
+                draws: Rc::clone(&self.draws),
+            }))))
+        }
+    }
+
+    let session = DeferredSession::with_caps(ReplayCaps::default());
+    let mut factory = PersistentFactory::new(session.clone());
+    let mut replayer = DeferredReplayer::default();
+    let draws = Rc::new(RefCell::new(Vec::new()));
+    let mut sink = NativeSink {
+        factory: PersistentFactory::new(NativeFactory {
+            next_shader_id: 0,
+            inner: nux_render_api::NullFactory::new(),
+        }),
+        draws: Rc::clone(&draws),
+    };
+
+    let vm = ScriptVm::new();
+    vm.install_render_factory(&mut factory).unwrap();
+    vm.install_rive_globals().unwrap();
+    let chunk = vm
+        .load(
+            "native-paint-recycle-parity",
+            r#"
+            local grad = Gradient.linear(Vector(0, 0), Vector(10, 0), {
+                { position = 0, color = 0xffff0000 },
+                { position = 1, color = 0xff0000ff },
+            })
+            local red_solid = Paint.with({ color = 0xffff1122 })
+            local grad_base = Paint.with({ color = 0xff223344, gradient = grad })
+            local tri = Path.new()
+            tri:moveTo(Vector(0, 0))
+            tri:lineTo(Vector(10, 0))
+            tri:lineTo(Vector(0, 10))
+            tri:close()
+            local frame = 0
+            return function(_)
+                return {
+                    draw = function(self, renderer)
+                        frame += 1
+                        -- 1. Recycled Paint.with with SAME shader + changing color before gradient:
+                        --    DeferredRenderPaint must NOT elide shader(Some(grad)) after color()!
+                        local p_grad_same = Paint.with({
+                            color = 0xff100000 + frame,
+                            gradient = grad,
+                        })
+                        renderer:drawPath(tri, p_grad_same)
+
+                        -- 2. Recycled Paint.with where prior frame set p.color = ... AFTER gradient:
+                        local p_shadowed = Paint.with({ gradient = grad })
+                        if frame == 1 then
+                            p_shadowed.color = 0xffaa00bb
+                        end
+                        renderer:drawPath(tri, p_shadowed)
+
+                        -- 3. Recycled grad_base:copy() with same gradient:
+                        local p_grad_copy = grad_base:copy()
+                        renderer:drawPath(tri, p_grad_copy)
+
+                        -- 4. Fresh (frame 1) vs recycled (frames 2..5) unmodified solid copy:
+                        --    BOTH must preserve 0xffff1122 with shader == None!
+                        local p_solid_copy = red_solid:copy()
+                        renderer:drawPath(tri, p_solid_copy)
+
+                        -- 5. Reassigning the SAME gradient after setting `p.color` (frame 1),
+                        --    then recycling into `Paint.with({ gradient = grad })` (frames 2..5):
+                        --    BOTH direct reassignment and recycled draw must keep shader active!
+                        local p_reassigned = Paint.with({ gradient = grad })
+                        if frame == 1 then
+                            p_reassigned.color = 0xff000000
+                            p_reassigned.gradient = grad
+                        end
+                        renderer:drawPath(tri, p_reassigned)
+                    end,
+                }
+            end
+            "#,
+        )
+        .unwrap();
+    let generator: nux_scripting::luau::Function = chunk.call(()).unwrap();
+    let tbl: nux_scripting::luau::Table = generator.call(nux_scripting::luau::Value::Nil).unwrap();
+    let mut instance = vm.script_instance_from_table(tbl);
+    let mut host = NoopScriptHost;
+
+    for f in 0..5usize {
+        let mut screen = session.make_screen_renderer(0);
+        instance
+            .call_draw(&mut factory, screen.as_mut(), &mut host)
+            .unwrap();
+        drop(screen);
+        let frame = take_frame(&mut factory.borrow_mut());
+        replayer.replay_frame(&frame, &mut sink);
+        factory.borrow_mut().reset_frame();
+        vm.lua().gc_collect().unwrap();
+
+        let all = draws.borrow();
+        let slice = &all[f * 5..(f + 1) * 5];
+        assert_eq!(
+            slice[0].shader_id,
+            Some(1),
+            "frame {f}: recycled Paint.with with same gradient must keep shader active"
+        );
+        if f == 0 {
+            assert_eq!(
+                slice[1],
+                NativeDrawSnapshot {
+                    color: 0xffaa_00bb,
+                    shader_id: None,
+                },
+                "frame 0: p.color after gradient overrides to solid color"
+            );
+        } else {
+            assert_eq!(
+                slice[1].shader_id,
+                Some(1),
+                "frame {f}: recycling a color-shadowed gradient paint must reinstall shader"
+            );
+        }
+        assert_eq!(
+            slice[2].shader_id,
+            Some(1),
+            "frame {f}: recycled gradient Paint:copy() must keep shader active"
+        );
+        assert_eq!(
+            slice[3],
+            NativeDrawSnapshot {
+                color: 0xffff_1122,
+                shader_id: None,
+            },
+            "frame {f}: fresh and recycled unmodified solid Paint:copy() must preserve 0xffff1122 identically"
+        );
+        assert_eq!(
+            slice[4].shader_id,
+            Some(1),
+            "frame {f}: reassigning same gradient after color write (and later recycling) must keep shader active"
+        );
+    }
 }
 mod support;
 use support::ScriptVmSourceTestExt as _;

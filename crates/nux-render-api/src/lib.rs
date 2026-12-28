@@ -3270,9 +3270,33 @@ pub struct PersistentFactoryContext {
     identity: *const (),
 }
 
+/// Non-owning identity token for a [`PersistentFactoryContext`].
+///
+/// Matches a later context if and only if the original factory allocation is
+/// still alive and identical (`Weak::upgrade` + `Rc::ptr_eq`), preventing both
+/// pointer-address ABA reuse and unintended lifetime extension.
+#[derive(Clone)]
+pub struct PersistentFactoryWeak {
+    access: std::rc::Weak<dyn PersistentFactoryAccess>,
+}
+
+impl PersistentFactoryWeak {
+    pub fn matches(&self, ctx: &PersistentFactoryContext) -> bool {
+        self.access
+            .upgrade()
+            .is_some_and(|live| Rc::ptr_eq(&live, &ctx.access))
+    }
+}
+
 impl PersistentFactoryContext {
     pub fn identity(&self) -> *const () {
         self.identity
+    }
+
+    pub fn downgrade(&self) -> PersistentFactoryWeak {
+        PersistentFactoryWeak {
+            access: Rc::downgrade(&self.access),
+        }
     }
 
     pub fn with_factory<R>(&self, callback: impl FnOnce(&mut dyn Factory) -> R) -> R {

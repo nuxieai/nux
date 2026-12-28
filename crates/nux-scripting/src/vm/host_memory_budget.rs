@@ -17,8 +17,10 @@
 //! (a decoded font is an `Arc<dyn Font>`, which the runtime may hand to
 //! another thread), so it is refunded when that value is dropped, wherever.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::luau::{Error, Lua, Result};
 
@@ -27,6 +29,12 @@ use crate::luau::{Error, Lua, Result};
 pub const DEFAULT_SCRIPT_HOST_MEMORY_BYTES: usize = super::DEFAULT_SCRIPT_VM_MEMORY_BYTES;
 
 type Reconciler = Arc<dyn Fn() + Send + Sync>;
+type LocalReconciler = Rc<RefCell<dyn FnMut(usize) -> bool>>;
+
+thread_local! {
+    static LOCAL_RECONCILERS: RefCell<Vec<(Weak<BudgetState>, LocalReconciler)>> =
+        const { RefCell::new(Vec::new()) };
+}
 
 struct BudgetState {
     limit: AtomicUsize,
@@ -56,7 +64,23 @@ impl HostMemoryBudget {
         }
     }
 
-    fn reconcile(&self) {
+    /// Registers a VM-thread-local reconciler (e.g., for `!Send` `Rc<RefCell<...>>`
+    /// render caches) keyed by a `Weak` reference to this budget so every
+    /// host-memory consumer in the VM reclaims idle cached resources before
+    /// failing with `budget_exceeded`. Returning `false` from `hook` (or
+    /// dropping this budget) auto-prunes the entry.
+    pub(crate) fn add_local_reconciler(&self, hook: impl FnMut(usize) -> bool + 'static) {
+        let weak = Arc::downgrade(&self.0);
+        let entry: LocalReconciler = Rc::new(RefCell::new(hook));
+        let _ = LOCAL_RECONCILERS.try_with(|cell| {
+            if let Ok(mut list) = cell.try_borrow_mut() {
+                list.retain(|(b, _)| b.strong_count() > 0);
+                list.push((weak, entry));
+            }
+        });
+    }
+
+    fn reconcile(&self, needed_bytes: usize) {
         if self
             .0
             .reconciling
@@ -80,6 +104,43 @@ impl HostMemoryBudget {
             .unwrap_or_default();
         for hook in hooks {
             hook();
+        }
+        let local_hooks: Vec<LocalReconciler> = LOCAL_RECONCILERS
+            .try_with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|(weak, hook)| {
+                                weak.upgrade()
+                                    .is_some_and(|live| Arc::ptr_eq(&live, &self.0))
+                                    .then(|| Rc::clone(hook))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let mut any_dead = false;
+        for hook in &local_hooks {
+            if let Ok(mut f) = hook.try_borrow_mut()
+                && !f(needed_bytes)
+            {
+                any_dead = true;
+            }
+        }
+        if any_dead {
+            let _ = LOCAL_RECONCILERS.try_with(|cell| {
+                if let Ok(mut list) = cell.try_borrow_mut() {
+                    list.retain(|(weak, hook)| {
+                        weak.strong_count() > 0
+                            && !local_hooks.iter().any(|h| {
+                                Rc::ptr_eq(h, hook)
+                                    && h.try_borrow_mut().is_ok_and(|mut f| !f(0))
+                            })
+                    });
+                }
+            });
         }
     }
 
@@ -135,7 +196,7 @@ impl HostMemoryBudget {
         if self.try_charge_once(bytes, limit) {
             return Ok(());
         }
-        self.reconcile();
+        self.reconcile(bytes);
         let limit = self.limit();
         if self.try_charge_once(bytes, limit) {
             Ok(())
@@ -235,6 +296,18 @@ impl HostMemoryCharge {
         self.bytes
     }
 
+    /// Returns `true` when the attached VM budget still has at least 25%
+    /// headroom remaining, so opportunistic cache/pool retention does not crowd
+    /// tight-budget workloads.
+    pub(crate) fn budget_has_pool_headroom(&self) -> bool {
+        self.budget
+            .as_ref()
+            .is_none_or(|budget| {
+                let limit = budget.limit();
+                budget.used() <= limit.saturating_sub(limit / 4)
+            })
+    }
+
     /// Whether raising the charge to `bytes` would fit the budget.
     pub(crate) fn fits(&self, bytes: usize) -> bool {
         let growth = bytes.saturating_sub(self.bytes);
@@ -242,7 +315,7 @@ impl HostMemoryCharge {
             if growth <= budget.limit().saturating_sub(budget.used()) {
                 return true;
             }
-            budget.reconcile();
+            budget.reconcile(growth);
             growth <= budget.limit().saturating_sub(budget.used())
         })
     }

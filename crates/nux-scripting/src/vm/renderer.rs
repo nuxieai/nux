@@ -145,6 +145,18 @@ pub(super) struct ScriptedGradient {
     _charge: Rc<HostMemoryCharge>,
 }
 
+impl ScriptedGradient {
+    #[inline]
+    pub(super) fn charge_bytes(&self) -> usize {
+        self._charge.bytes()
+    }
+
+    #[inline]
+    pub(super) fn budget_has_pool_headroom(&self) -> bool {
+        self._charge.budget_has_pool_headroom()
+    }
+}
+
 /// The stops of the gradient that stands in for one made with a number
 /// that is not finite: a definition every factory accepts, which shows
 /// nothing wherever it is drawn.

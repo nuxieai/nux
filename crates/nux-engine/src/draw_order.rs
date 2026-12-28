@@ -6,6 +6,7 @@
 //! ordering, `ClippingShape`, `BoxShadow` spread, `Feather` offsets, and
 //! `TrimPath`/`DashPath` per-paint effect paths.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use nux_kernels::css_layout::paint::{
@@ -2391,6 +2392,476 @@ enum Z0Entry {
     PositionedAuto(NodeIdx),
 }
 
+/// Maximum resident `RenderPath` entries retained in [`DrawOrder`]'s bounded
+/// static clip/border/shadow-spread cache.
+const STATIC_PATH_CACHE_CAPACITY: usize = 256;
+const STATIC_PATH_NONE_SLOT: u16 = u16::MAX;
+
+#[inline]
+fn aabb_bits(rect: Aabb) -> [u32; 4] {
+    [
+        norm_f32_bits(rect.min_x),
+        norm_f32_bits(rect.min_y),
+        norm_f32_bits(rect.max_x),
+        norm_f32_bits(rect.max_y),
+    ]
+}
+
+#[inline]
+fn radii_bits(radii: Radii) -> [u32; 8] {
+    [
+        norm_f32_bits(radii[0].x),
+        norm_f32_bits(radii[0].y),
+        norm_f32_bits(radii[1].x),
+        norm_f32_bits(radii[1].y),
+        norm_f32_bits(radii[2].x),
+        norm_f32_bits(radii[2].y),
+        norm_f32_bits(radii[3].x),
+        norm_f32_bits(radii[3].y),
+    ]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum StaticPathKey {
+    OverflowClip {
+        clip_box: [u32; 4],
+        inner_radii: [u32; 8],
+        axes: (bool, bool),
+    },
+    OriginRect {
+        w_bits: u32,
+        h_bits: u32,
+    },
+    SubrectMeshClip {
+        w_bits: u32,
+        h_bits: u32,
+    },
+    BoxBorder {
+        border_box: [u32; 4],
+        radii: [u32; 8],
+        pad_box: [u32; 4],
+        inner: [u32; 8],
+        sides: u8,
+    },
+    BoxShadowSpread {
+        w_bits: u32,
+        h_bits: u32,
+        radii: [u32; 8],
+        spread_bits: u32,
+    },
+}
+
+struct CachedStaticPathSlot {
+    key: StaticPathKey,
+    path: Box<dyn RenderPath>,
+    /// Optional secondary clip outline emitted alongside [`StaticPathKey::BoxBorder`].
+    aux_clip: Option<Box<dyn RenderPath>>,
+    last_used_frame_id: Option<u64>,
+    prev: u16,
+    next: u16,
+}
+
+enum StaticPathCacheDomain {
+    None,
+    /// Allocation domain bound to a live `PersistentFactory` via a non-owning
+    /// `Weak` token: persists across frames while the exact same factory stays
+    /// alive, never extends factory lifetime, and cannot suffer pointer ABA.
+    Persistent(nux_render_api::PersistentFactoryWeak),
+    /// Single-pass domain for factories without a persistent allocation domain
+    /// (e.g. stack `RecordingFactory`, `SerializingFactory`, standalone
+    /// `DeferredSession`): deduplicates identical immutable paths within one
+    /// scoped draw pass and clears on pass exit so stale handles can never
+    /// leak across factories or command streams.
+    Ephemeral,
+}
+
+/// Bounded per-[`DrawOrder`] LRU cache for static non-zero `RenderPath`s
+/// (overflow box clips, viewport/bucket sub-rect clips, sub-rect mesh clips,
+/// solid/ring box borders, and spread-expanded shadow boxes).
+///
+/// Entries are immutable while resident so multiple draws/clips in the same
+/// frame can safely share one handle. When evicting at capacity, a prior-frame
+/// handle (`Some(prev) != Some(curr)`) is rewound in place to avoid
+/// `MakeEmptyPath` / `DestroyResource` churn even under animated box sizes;
+/// same-frame or uncertain (`None`) evictions are dropped without rewinding.
+struct StaticPathCache {
+    domain: StaticPathCacheDomain,
+    in_draw_pass: bool,
+    index: HashMap<StaticPathKey, u16>,
+    slots: Vec<Option<CachedStaticPathSlot>>,
+    free_slots: Vec<u16>,
+    head: u16,
+    tail: u16,
+    raw_scratch: RawPath,
+}
+
+impl Default for StaticPathCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StaticPathCache {
+    fn new() -> Self {
+        Self {
+            domain: StaticPathCacheDomain::None,
+            in_draw_pass: false,
+            index: HashMap::new(),
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            head: STATIC_PATH_NONE_SLOT,
+            tail: STATIC_PATH_NONE_SLOT,
+            raw_scratch: RawPath::default(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.domain = StaticPathCacheDomain::None;
+        self.index.clear();
+        self.slots.clear();
+        self.free_slots.clear();
+        self.head = STATIC_PATH_NONE_SLOT;
+        self.tail = STATIC_PATH_NONE_SLOT;
+    }
+
+    fn begin_draw_pass(&mut self, factory: &dyn Factory) {
+        self.in_draw_pass = true;
+        if let Some(ctx) = factory.persistent_context() {
+            let matches = matches!(
+                &self.domain,
+                StaticPathCacheDomain::Persistent(weak) if weak.matches(&ctx)
+            );
+            if !matches {
+                self.clear();
+                self.domain = StaticPathCacheDomain::Persistent(ctx.downgrade());
+            }
+        } else {
+            self.clear();
+            self.domain = StaticPathCacheDomain::Ephemeral;
+        }
+    }
+
+    fn end_draw_pass(&mut self) {
+        self.in_draw_pass = false;
+        if matches!(self.domain, StaticPathCacheDomain::Ephemeral) {
+            self.clear();
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[inline]
+    fn sync_factory(&mut self, factory: &dyn Factory) -> Option<u64> {
+        if let Some(ctx) = factory.persistent_context() {
+            let matches = matches!(
+                &self.domain,
+                StaticPathCacheDomain::Persistent(weak) if weak.matches(&ctx)
+            );
+            if !matches {
+                self.clear();
+                self.domain = StaticPathCacheDomain::Persistent(ctx.downgrade());
+            }
+        } else if self.in_draw_pass {
+            if !matches!(self.domain, StaticPathCacheDomain::Ephemeral) {
+                self.clear();
+                self.domain = StaticPathCacheDomain::Ephemeral;
+            }
+        } else {
+            // Outside a scoped draw pass, an ephemeral factory has no retained
+            // allocation-domain identity — never reuse entries across calls.
+            self.clear();
+            self.domain = StaticPathCacheDomain::Ephemeral;
+        }
+        factory.render_frame_id()
+    }
+
+    fn unlink(&mut self, idx: u16) {
+        let (prev, next) = match self.slots.get_mut(usize::from(idx)) {
+            Some(Some(slot)) => {
+                let prev = slot.prev;
+                let next = slot.next;
+                slot.prev = STATIC_PATH_NONE_SLOT;
+                slot.next = STATIC_PATH_NONE_SLOT;
+                (prev, next)
+            }
+            _ => return,
+        };
+        if prev != STATIC_PATH_NONE_SLOT {
+            if let Some(Some(prev_slot)) = self.slots.get_mut(usize::from(prev)) {
+                prev_slot.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if next != STATIC_PATH_NONE_SLOT {
+            if let Some(Some(next_slot)) = self.slots.get_mut(usize::from(next)) {
+                next_slot.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+    }
+
+    fn push_front(&mut self, idx: u16) {
+        let old_head = self.head;
+        if let Some(Some(slot)) = self.slots.get_mut(usize::from(idx)) {
+            slot.prev = STATIC_PATH_NONE_SLOT;
+            slot.next = old_head;
+        }
+        if old_head != STATIC_PATH_NONE_SLOT {
+            if let Some(Some(head_slot)) = self.slots.get_mut(usize::from(old_head)) {
+                head_slot.prev = idx;
+            }
+        } else {
+            self.tail = idx;
+        }
+        self.head = idx;
+    }
+
+    fn move_to_front(&mut self, idx: u16) {
+        if self.head == idx {
+            return;
+        }
+        self.unlink(idx);
+        self.push_front(idx);
+    }
+
+    fn evict_tail(&mut self) -> Option<CachedStaticPathSlot> {
+        let tail = self.tail;
+        if tail == STATIC_PATH_NONE_SLOT {
+            return None;
+        }
+        self.unlink(tail);
+        let slot = self.slots.get_mut(usize::from(tail))?.take()?;
+        self.index.remove(&slot.key);
+        self.free_slots.push(tail);
+        Some(slot)
+    }
+
+    fn alloc_or_recycle_path(
+        &mut self,
+        factory: &mut dyn Factory,
+        current_frame: Option<u64>,
+        raw: &RawPath,
+    ) -> (u16, Box<dyn RenderPath>, Option<Box<dyn RenderPath>>) {
+        let (idx, recycled) = if let Some(idx) = self.free_slots.pop() {
+            (idx, None)
+        } else if self.slots.len() < STATIC_PATH_CACHE_CAPACITY
+            && let Ok(next_idx) = u16::try_from(self.slots.len())
+        {
+            self.slots.push(None);
+            (next_idx, None)
+        } else {
+            let evicted = self.evict_tail();
+            let idx = self.free_slots.pop().unwrap_or(0);
+            (idx, evicted)
+        };
+
+        let mut reusable_aux: Option<Box<dyn RenderPath>> = None;
+        let path = if let Some(evicted) = recycled
+            && matches!(
+                (evicted.last_used_frame_id, current_frame),
+                (Some(prev), Some(curr)) if prev != curr
+            ) {
+            let mut rp = evicted.path;
+            rp.rewind();
+            rp.add_raw_path(raw.as_render_path_ref());
+            reusable_aux = evicted.aux_clip;
+            rp
+        } else {
+            make_nonzero_render_path(factory, raw)
+        };
+        (idx, path, reusable_aux)
+    }
+
+    fn insert_slot(
+        &mut self,
+        idx: u16,
+        key: StaticPathKey,
+        path: Box<dyn RenderPath>,
+        aux_clip: Option<Box<dyn RenderPath>>,
+        current_frame: Option<u64>,
+    ) -> Option<&CachedStaticPathSlot> {
+        if let Some(slot_ref) = self.slots.get_mut(usize::from(idx)) {
+            *slot_ref = Some(CachedStaticPathSlot {
+                key,
+                path,
+                aux_clip,
+                last_used_frame_id: current_frame,
+                prev: STATIC_PATH_NONE_SLOT,
+                next: STATIC_PATH_NONE_SLOT,
+            });
+            self.index.insert(key, idx);
+            self.push_front(idx);
+        }
+        self.slots.get(usize::from(idx)).and_then(Option::as_ref)
+    }
+
+    fn get_or_build_single(
+        &mut self,
+        factory: &mut dyn Factory,
+        key: StaticPathKey,
+        build: impl FnOnce(&mut RawPath) -> bool,
+    ) -> Option<&dyn RenderPath> {
+        let current_frame = self.sync_factory(factory);
+        let slot_idx = if let Some(&idx) = self.index.get(&key) {
+            self.move_to_front(idx);
+            if let Some(Some(slot)) = self.slots.get_mut(usize::from(idx)) {
+                slot.last_used_frame_id = current_frame;
+            }
+            idx
+        } else {
+            self.raw_scratch.rewind();
+            if !build(&mut self.raw_scratch) {
+                return None;
+            }
+            let mut raw = std::mem::take(&mut self.raw_scratch);
+            let (idx, path, _unused_aux) = self.alloc_or_recycle_path(factory, current_frame, &raw);
+            raw.rewind();
+            self.raw_scratch = raw;
+            self.insert_slot(idx, key, path, None, current_frame);
+            idx
+        };
+        self.slots
+            .get(usize::from(slot_idx))
+            .and_then(Option::as_ref)
+            .map(|slot| slot.path.as_ref())
+    }
+
+    fn get_or_build_overflow_clip(
+        &mut self,
+        factory: &mut dyn Factory,
+        clip_box: Aabb,
+        inner: Radii,
+        axes: (bool, bool),
+    ) -> Option<&dyn RenderPath> {
+        let key = StaticPathKey::OverflowClip {
+            clip_box: aabb_bits(clip_box),
+            inner_radii: radii_bits(inner),
+            axes,
+        };
+        self.get_or_build_single(factory, key, |raw| {
+            add_overflow_clip(raw, clip_box, inner, axes)
+        })
+    }
+
+    fn get_or_build_origin_rect(
+        &mut self,
+        factory: &mut dyn Factory,
+        w: f32,
+        h: f32,
+    ) -> Option<&dyn RenderPath> {
+        let key = StaticPathKey::OriginRect {
+            w_bits: norm_f32_bits(w),
+            h_bits: norm_f32_bits(h),
+        };
+        self.get_or_build_single(factory, key, |raw| {
+            raw.add_rect(
+                Aabb::new(0.0, 0.0, w, h),
+                nux_kernels::math::path_types::PathDirection::Clockwise,
+            );
+            true
+        })
+    }
+
+    fn get_or_build_subrect_mesh_clip(
+        &mut self,
+        factory: &mut dyn Factory,
+        logical_w: f32,
+        logical_h: f32,
+    ) -> Option<&dyn RenderPath> {
+        let key = StaticPathKey::SubrectMeshClip {
+            w_bits: norm_f32_bits(logical_w),
+            h_bits: norm_f32_bits(logical_h),
+        };
+        self.get_or_build_single(factory, key, |raw| {
+            raw.move_to(0.0, 0.0);
+            raw.line_to(logical_w * 0.5, 0.0);
+            raw.line_to(logical_w, 0.0);
+            raw.line_to(logical_w, logical_h);
+            raw.line_to(0.0, logical_h);
+            raw.close();
+            true
+        })
+    }
+
+    fn get_or_build_box_shadow_spread(
+        &mut self,
+        factory: &mut dyn Factory,
+        layout: &LayoutTable,
+        box_id: BoxId,
+        spread: f32,
+    ) -> Option<&dyn RenderPath> {
+        let rect = layout.solved_rect(box_id);
+        let radii = layout.box_radii(box_id);
+        let key = StaticPathKey::BoxShadowSpread {
+            w_bits: norm_f32_bits(rect.width),
+            h_bits: norm_f32_bits(rect.height),
+            radii: radii_bits(radii),
+            spread_bits: norm_f32_bits(spread),
+        };
+        self.get_or_build_single(factory, key, |raw| {
+            layout.build_box_path_with_spread(box_id, spread, raw);
+            true
+        })
+    }
+
+    fn get_or_build_box_border(
+        &mut self,
+        factory: &mut dyn Factory,
+        border_box: Aabb,
+        radii: Radii,
+        pad_box: Aabb,
+        inner: Radii,
+        sides: u8,
+    ) -> Option<(&dyn RenderPath, Option<&dyn RenderPath>)> {
+        let current_frame = self.sync_factory(factory);
+        let key = StaticPathKey::BoxBorder {
+            border_box: aabb_bits(border_box),
+            radii: radii_bits(radii),
+            pad_box: aabb_bits(pad_box),
+            inner: radii_bits(inner),
+            sides,
+        };
+        let slot_idx = if let Some(&idx) = self.index.get(&key) {
+            self.move_to_front(idx);
+            if let Some(Some(slot)) = self.slots.get_mut(usize::from(idx)) {
+                slot.last_used_frame_id = current_frame;
+            }
+            idx
+        } else {
+            let geom = box_border(border_box, radii, pad_box, inner, sides);
+            let mut ring_raw = geom.path.outline;
+            if !geom.path.holes.empty() {
+                // Wind holes counter-clockwise opposite the clockwise outline so
+                // NonZero and Clockwise fill rules both cut out the box interior.
+                ring_raw.add_path_backwards(&geom.path.holes, None);
+            }
+            let (idx, ring_rp, reusable_aux) =
+                self.alloc_or_recycle_path(factory, current_frame, &ring_raw);
+            let clip_rp = geom.clip.map(|clip| {
+                if let Some(mut recycled_clip) = reusable_aux {
+                    recycled_clip.rewind();
+                    recycled_clip.add_raw_path(clip.outline.as_render_path_ref());
+                    recycled_clip
+                } else {
+                    make_nonzero_render_path(factory, &clip.outline)
+                }
+            });
+            self.insert_slot(idx, key, ring_rp, clip_rp, current_frame);
+            idx
+        };
+        self.slots
+            .get(usize::from(slot_idx))
+            .and_then(Option::as_ref)
+            .map(|slot| (slot.path.as_ref(), slot.aux_clip.as_deref()))
+    }
+}
+
 /// Incremental per-stacking-context paint order table.
 pub struct DrawOrder {
     ctxs: Vec<StackingCtx>,
@@ -2409,7 +2880,7 @@ pub struct DrawOrder {
     pressed_overlay_paint: Option<Box<dyn RenderPaint>>,
     flight_shadow_paint: Option<Box<dyn RenderPaint>>,
     border_paint: Option<Box<dyn RenderPaint>>,
-    shadow_spread_raw: RawPath,
+    static_path_cache: StaticPathCache,
     interleaved_effect_stack: Vec<ActiveOffscreenCapture>,
     interleaved_clip_stack: Vec<ActiveClip>,
     interleaved_backdrop_splits: usize,
@@ -2820,7 +3291,7 @@ impl DrawOrder {
             pressed_overlay_paint: None,
             flight_shadow_paint: None,
             border_paint: None,
-            shadow_spread_raw: RawPath::default(),
+            static_path_cache: StaticPathCache::new(),
             interleaved_effect_stack: Vec::new(),
             interleaved_clip_stack: Vec::new(),
             interleaved_backdrop_splits: 0,
@@ -2846,9 +3317,18 @@ impl DrawOrder {
         true
     }
 
-    /// Releases all pooled offscreen render targets (called on `Sleep` / reset).
+    /// Releases all pooled offscreen render targets and cached static clip/border
+    /// paths (called on `Sleep` / reset).
     pub fn clear_target_pool(&mut self) {
         self.target_pool.clear();
+        self.static_path_cache.clear();
+    }
+
+    /// Number of resident entries currently held in the bounded static path cache.
+    #[cfg(test)]
+    #[inline]
+    pub fn static_path_cache_len(&self) -> usize {
+        self.static_path_cache.len()
     }
 
     /// Inspects the offscreen target pool.
@@ -3845,6 +4325,7 @@ impl DrawOrder {
         renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
     ) {
+        self.static_path_cache.in_draw_pass = false;
         let mut stats = DrawStats {
             backdrop_splits: self.interleaved_backdrop_splits,
             ..DrawStats::default()
@@ -3878,6 +4359,7 @@ impl DrawOrder {
         self.interleaved_backdrop_splits = stats.backdrop_splits;
         self.interleaved_effect_stack = effect_stack;
         self.interleaved_clip_stack = clip_stack;
+        self.static_path_cache.end_draw_pass();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4862,6 +5344,7 @@ impl DrawOrder {
         factory: &mut dyn Factory,
     ) -> DrawStats {
         self.target_pool.begin_frame();
+        self.static_path_cache.begin_draw_pass(factory);
         filters.begin_frame();
         shaders.prewarm_mounted_assets(factory);
         scene3d.prewarm_builtin_shaders(factory);
@@ -4964,14 +5447,13 @@ impl DrawOrder {
                 .get(NodeIdx::ROOT.as_usize())
                 .copied()
                 .unwrap_or(0.0);
-            let mut clip_raw = RawPath::default();
-            clip_raw.add_rect(
-                Aabb::new(0.0, 0.0, vw, vh),
-                nux_kernels::math::path_types::PathDirection::Clockwise,
-            );
-            let clip_rp = make_nonzero_render_path(factory, &clip_raw);
             renderer.save();
-            renderer.clip_path(clip_rp.as_ref());
+            if let Some(clip_rp) = self
+                .static_path_cache
+                .get_or_build_origin_rect(factory, vw, vh)
+            {
+                renderer.clip_path(clip_rp);
+            }
         }
         self.allow_occlusion_culling = !needs_scene_tex && factory.ore().is_some();
         self.draw_ctx(
@@ -5012,10 +5494,17 @@ impl DrawOrder {
             if !scene_capture.borrowed
                 && let Some(scene_canvas) = scene_capture.canvas.as_ref()
             {
-                composite_captured_canvas(&scene_capture, scene_canvas, renderer, factory);
+                composite_captured_canvas(
+                    &scene_capture,
+                    scene_canvas,
+                    renderer,
+                    factory,
+                    &mut self.static_path_cache,
+                );
             }
         }
         unwind_effect_stack(&mut effect_stack);
+        self.static_path_cache.end_draw_pass();
         stats
     }
 
@@ -5066,6 +5555,7 @@ impl DrawOrder {
         resumed.transform(RenderMat2D(*backdrop.capture_xform.values()));
 
         self.target_pool.begin_frame();
+        self.static_path_cache.begin_draw_pass(factory);
         filters.begin_frame();
         shaders.prewarm_mounted_assets(factory);
         scene3d.prewarm_builtin_shaders(factory);
@@ -5141,6 +5631,7 @@ impl DrawOrder {
             scene_capture.finish_content();
         }
         unwind_effect_stack(&mut effect_stack);
+        self.static_path_cache.end_draw_pass();
         if resume_failed {
             Err(BackdropRootDrawError::InterruptedMidFrame)
         } else {
@@ -5207,6 +5698,7 @@ impl DrawOrder {
                             effect_stack,
                             renderer,
                             factory,
+                            &mut self.static_path_cache,
                             stats,
                         );
                         op_idx = pop_idx.saturating_add(1);
@@ -5441,14 +5933,14 @@ impl DrawOrder {
                 .borrow_mut()
                 .resume_canvas_content(root_canvas.clone())
             {
-                if let Some((clip_w, clip_h)) = bucket_clip_px {
-                    let mut raw = RawPath::default();
-                    raw.add_rect(
-                        Aabb::new(0.0, 0.0, clip_w as f32, clip_h as f32),
-                        nux_kernels::math::path_types::PathDirection::Clockwise,
-                    );
-                    let clip_rp = make_nonzero_render_path(factory, &raw);
-                    resumed.clip_path(clip_rp.as_ref());
+                if let Some((clip_w, clip_h)) = bucket_clip_px
+                    && let Some(clip_rp) = self.static_path_cache.get_or_build_origin_rect(
+                        factory,
+                        clip_w as f32,
+                        clip_h as f32,
+                    )
+                {
+                    resumed.clip_path(clip_rp);
                 }
                 resumed.transform(RenderMat2D(*cap_xform.values()));
                 for clip in clip_stack.get(clip_base..).unwrap_or(&[]) {
@@ -5824,6 +6316,7 @@ impl DrawOrder {
                             effect_stack,
                             renderer,
                             factory,
+                            &mut self.static_path_cache,
                             stats,
                         );
                         i = pop_idx.saturating_add(1);
@@ -6022,14 +6515,14 @@ impl DrawOrder {
         };
         let bucket_clip_px = (target_w > plan.geom.exact_w || target_h > plan.geom.exact_h)
             .then_some((plan.geom.exact_w, plan.geom.exact_h));
-        if let Some((clip_w, clip_h)) = bucket_clip_px {
-            let mut raw = RawPath::default();
-            raw.add_rect(
-                Aabb::new(0.0, 0.0, clip_w as f32, clip_h as f32),
-                nux_kernels::math::path_types::PathDirection::Clockwise,
-            );
-            let clip_rp = make_nonzero_render_path(factory, &raw);
-            cap_renderer.clip_path(clip_rp.as_ref());
+        if let Some((clip_w, clip_h)) = bucket_clip_px
+            && let Some(clip_rp) = self.static_path_cache.get_or_build_origin_rect(
+                factory,
+                clip_w as f32,
+                clip_h as f32,
+            )
+        {
+            cap_renderer.clip_path(clip_rp);
         }
         #[allow(clippy::arithmetic_side_effects)]
         let base_local_xform = Mat2D::from_scale(plan.geom.sx, plan.geom.sy)
@@ -6040,14 +6533,17 @@ impl DrawOrder {
         for clip in plan.clips.iter().flatten() {
             cap_renderer.save();
             clip_depth = clip_depth.saturating_add(1);
-            let mut raw = RawPath::default();
-            if add_overflow_clip(&mut raw, clip.clip_box, clip.inner, clip.axes) {
-                let clip_rp = make_nonzero_render_path(factory, &raw);
+            if let Some(clip_rp) = self.static_path_cache.get_or_build_overflow_clip(
+                factory,
+                clip.clip_box,
+                clip.inner,
+                clip.axes,
+            ) {
                 let is_identity = clip.rel_xform.values() == &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
                 if !is_identity {
                     cap_renderer.transform(RenderMat2D(*clip.rel_xform.values()));
                 }
-                cap_renderer.clip_path(clip_rp.as_ref());
+                cap_renderer.clip_path(clip_rp);
                 if !is_identity {
                     cap_renderer.transform(RenderMat2D(*clip.inv_rel_xform.values()));
                 }
@@ -6098,7 +6594,7 @@ impl DrawOrder {
                 .borrow_mut()
                 .content_canvas_image(&filtered.canvas)
                 .unwrap_or_else(|| filtered.canvas.borrow().render_image());
-            draw_subrect_image(
+            draw_subrect_image_with_clip_cache(
                 factory,
                 renderer,
                 img.as_ref(),
@@ -6108,6 +6604,7 @@ impl DrawOrder {
                 plan.geom.h,
                 plan.geom.world,
                 plan.composite_opacity,
+                Some(&mut self.static_path_cache),
             );
             stats.images_drawn = stats.images_drawn.saturating_add(1);
             stats.filters_applied = stats.filters_applied.saturating_add(1);
@@ -6121,7 +6618,7 @@ impl DrawOrder {
                 .unwrap_or_else(|| canvas.borrow().render_image());
             let (aw, ah) =
                 bucket_clip_px.unwrap_or_else(|| (img.width().max(1), img.height().max(1)));
-            draw_subrect_image(
+            draw_subrect_image_with_clip_cache(
                 factory,
                 renderer,
                 img.as_ref(),
@@ -6131,6 +6628,7 @@ impl DrawOrder {
                 plan.geom.h,
                 plan.geom.world,
                 plan.composite_opacity,
+                Some(&mut self.static_path_cache),
             );
             stats.images_drawn = stats.images_drawn.saturating_add(1);
         }
@@ -6138,7 +6636,7 @@ impl DrawOrder {
     }
 
     fn apply_clip_box(
-        &self,
+        &mut self,
         node: NodeIdx,
         box_id: BoxId,
         transforms: &TransformTable,
@@ -6149,11 +6647,12 @@ impl DrawOrder {
         renderer.save();
         let world = transforms.world(node);
         let (clip_box, inner, axes) = compute_clip_box_geometry(layout, box_id);
-        let mut raw = RawPath::default();
-        if add_overflow_clip(&mut raw, clip_box, inner, axes) {
-            let clip_rp = make_nonzero_render_path(factory, &raw);
+        if let Some(clip_rp) = self
+            .static_path_cache
+            .get_or_build_overflow_clip(factory, clip_box, inner, axes)
+        {
             renderer.transform(RenderMat2D(*world.values()));
-            renderer.clip_path(clip_rp.as_ref());
+            renderer.clip_path(clip_rp);
             let mut inv = Mat2D::default();
             if world.invert(&mut inv) {
                 renderer.transform(RenderMat2D(*inv.values()));
@@ -6189,6 +6688,7 @@ impl DrawOrder {
         host: DeferredCanvasHostHandle,
         canvas: RenderCanvasHandle,
         factory: &mut dyn Factory,
+        static_path_cache: &mut StaticPathCache,
         w: f32,
         h: f32,
         world: Mat2D,
@@ -6199,14 +6699,11 @@ impl DrawOrder {
         let mut cap_renderer = host
             .borrow_mut()
             .begin_canvas_content(canvas.clone(), 0x0000_0000)?;
-        if let Some((clip_w, clip_h)) = bucket_clip_px {
-            let mut raw = RawPath::default();
-            raw.add_rect(
-                Aabb::new(0.0, 0.0, clip_w as f32, clip_h as f32),
-                nux_kernels::math::path_types::PathDirection::Clockwise,
-            );
-            let clip_rp = make_nonzero_render_path(factory, &raw);
-            cap_renderer.clip_path(clip_rp.as_ref());
+        if let Some((clip_w, clip_h)) = bucket_clip_px
+            && let Some(clip_rp) =
+                static_path_cache.get_or_build_origin_rect(factory, clip_w as f32, clip_h as f32)
+        {
+            cap_renderer.clip_path(clip_rp);
         }
         let sx = exact_w as f32 / w;
         let sy = exact_h as f32 / h;
@@ -6245,6 +6742,7 @@ impl DrawOrder {
             host,
             canvas.clone(),
             factory,
+            &mut self.static_path_cache,
             w,
             h,
             world,
@@ -6292,6 +6790,7 @@ impl DrawOrder {
             host,
             canvas.clone(),
             factory,
+            &mut self.static_path_cache,
             w,
             h,
             world,
@@ -6405,7 +6904,7 @@ impl DrawOrder {
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn draw_box_path_or_spread(
-        shadow_spread_raw: &mut RawPath,
+        static_path_cache: &mut StaticPathCache,
         layout: &LayoutTable,
         factory: &mut dyn Factory,
         renderer: &mut dyn Renderer,
@@ -6415,10 +6914,14 @@ impl DrawOrder {
         paint: &dyn RenderPaint,
     ) -> bool {
         if spread.abs() > 1e-4 {
-            layout.build_box_path_with_spread(box_id, spread, shadow_spread_raw);
-            let srp = make_nonzero_render_path(factory, shadow_spread_raw);
-            draw_path_at(renderer, paint_world, srp.as_ref(), paint);
-            true
+            if let Some(srp) =
+                static_path_cache.get_or_build_box_shadow_spread(factory, layout, box_id, spread)
+            {
+                draw_path_at(renderer, paint_world, srp, paint);
+                true
+            } else {
+                false
+            }
         } else if let Some(render_path) = layout.box_render_path(box_id) {
             draw_path_at(renderer, paint_world, render_path, paint);
             true
@@ -6559,6 +7062,7 @@ impl DrawOrder {
                                                 host.clone(),
                                                 canvas.clone(),
                                                 factory,
+                                                &mut self.static_path_cache,
                                                 w,
                                                 h,
                                                 world,
@@ -6703,7 +7207,13 @@ impl DrawOrder {
                             stats.shader_effects_applied.saturating_add(1);
                     } else {
                         // Graceful failure isolation: draw the captured subtree unshaded so UI stays visible.
-                        composite_captured_canvas(&capture, canvas, renderer, factory);
+                        composite_captured_canvas(
+                            &capture,
+                            canvas,
+                            renderer,
+                            factory,
+                            &mut self.static_path_cache,
+                        );
                         if at_root_effect_depth
                             && let Some(db) = direct_backdrop.as_deref_mut()
                         {
@@ -6849,7 +7359,13 @@ impl DrawOrder {
                         return;
                     };
                     let renderer = active_renderer(effect_stack, root_renderer);
-                    composite_captured_canvas(&capture, canvas, renderer, factory);
+                    composite_captured_canvas(
+                        &capture,
+                        canvas,
+                        renderer,
+                        factory,
+                        &mut self.static_path_cache,
+                    );
                     stats.isolations_applied = stats.isolations_applied.saturating_add(1);
                 }
                 return;
@@ -6996,12 +7512,19 @@ impl DrawOrder {
                             Some((filtered.active_width, filtered.active_height)),
                             renderer,
                             factory,
+                            &mut self.static_path_cache,
                         );
                         stats.filters_applied = stats.filters_applied.saturating_add(1);
                     } else {
                         // Graceful degradation when ORE is absent (headless/recording) or fails:
                         // composite captured source unfiltered so UI remains visible.
-                        composite_captured_canvas(&capture, source_canvas, renderer, factory);
+                        composite_captured_canvas(
+                            &capture,
+                            source_canvas,
+                            renderer,
+                            factory,
+                            &mut self.static_path_cache,
+                        );
                     }
                 }
                 return;
@@ -7147,7 +7670,13 @@ impl DrawOrder {
                         return;
                     };
                     let renderer = active_renderer(effect_stack, root_renderer);
-                    composite_captured_canvas(&capture, canvas, renderer, factory);
+                    composite_captured_canvas(
+                        &capture,
+                        canvas,
+                        renderer,
+                        factory,
+                        &mut self.static_path_cache,
+                    );
                 }
                 return;
             }
@@ -7586,7 +8115,7 @@ impl DrawOrder {
                         renderer.save();
                         renderer.transform(RenderMat2D(*world.values()));
                         renderer.clip_path(render_path);
-                        draw_subrect_image(
+                        draw_subrect_image_with_clip_cache(
                             factory,
                             renderer,
                             img.as_ref(),
@@ -7596,6 +8125,7 @@ impl DrawOrder {
                             py1 - py0,
                             img_origin_local,
                             opacity,
+                            Some(&mut self.static_path_cache),
                         );
                         renderer.restore();
                         stats.backdrop_filters_applied =
@@ -7688,7 +8218,6 @@ impl DrawOrder {
                         if sides != 0 && has_width {
                             let radii = layout.box_radii(box_id);
                             let inner = inner_radii(radii, border);
-                            let geom = box_border(border_box, radii, pad_box, inner, sides);
                             let base_border_color = if hovered {
                                 layout.hover_border_color(box_id).unwrap_or(paint.color)
                             } else {
@@ -7700,68 +8229,74 @@ impl DrawOrder {
                                 2 => BorderStyle::Dotted,
                                 _ => BorderStyle::Solid,
                             };
-                            let mut ring_raw = geom.path.outline;
-                            if !geom.path.holes.empty() {
-                                // Wind holes counter-clockwise opposite the clockwise outline so
-                                // NonZero and Clockwise fill rules both cut out the box interior.
-                                ring_raw.add_path_backwards(&geom.path.holes, None);
-                            }
-                            let ring_rp = make_nonzero_render_path(factory, &ring_raw);
-                            let marks =
-                                border_marks(border_box, radii, border, sides, border_style);
-                            let bp = self
-                                .border_paint
-                                .get_or_insert_with(|| factory.make_render_paint());
-                            bp.color(border_color);
-                            bp.blend_mode(paint.blend_mode);
-                            if !marks.is_empty() {
-                                renderer.save();
-                                renderer.transform(RenderMat2D(*world.values()));
-                                renderer.clip_path(ring_rp.as_ref());
-                                for group in marks {
+                            if let Some((ring_rp, clip_rp)) = self
+                                .static_path_cache
+                                .get_or_build_box_border(
+                                    factory, border_box, radii, pad_box, inner, sides,
+                                )
+                            {
+                                let marks = if border_style == BorderStyle::Solid {
+                                    Vec::new()
+                                } else {
+                                    border_marks(border_box, radii, border, sides, border_style)
+                                };
+                                let bp = self
+                                    .border_paint
+                                    .get_or_insert_with(|| factory.make_render_paint());
+                                bp.color(border_color);
+                                bp.blend_mode(paint.blend_mode);
+                                if !marks.is_empty() {
                                     renderer.save();
-                                    if group.sides & 15 != 15 {
-                                        let ggeom = box_border(
-                                            border_box,
-                                            radii,
-                                            pad_box,
-                                            inner,
-                                            group.sides,
-                                        );
-                                        if let Some(clip) = ggeom.clip {
-                                            let clip_rp =
-                                                make_nonzero_render_path(factory, &clip.outline);
-                                            renderer.clip_path(clip_rp.as_ref());
+                                    renderer.transform(RenderMat2D(*world.values()));
+                                    renderer.clip_path(ring_rp);
+                                    for group in marks {
+                                        renderer.save();
+                                        if group.sides & 15 != 15 {
+                                            let ggeom = box_border(
+                                                border_box,
+                                                radii,
+                                                pad_box,
+                                                inner,
+                                                group.sides,
+                                            );
+                                            if let Some(clip) = ggeom.clip {
+                                                let gclip_rp = make_nonzero_render_path(
+                                                    factory,
+                                                    &clip.outline,
+                                                );
+                                                renderer.clip_path(gclip_rp.as_ref());
+                                            }
                                         }
-                                    }
-                                    if !group.fills.empty() {
-                                        bp.style(RenderPaintStyle::Fill);
-                                        let frp = make_nonzero_render_path(factory, &group.fills);
-                                        renderer.draw_path(frp.as_ref(), bp.as_ref());
-                                    }
-                                    for (spath, thickness) in group.strokes {
-                                        if !spath.empty() {
-                                            bp.style(RenderPaintStyle::Stroke);
-                                            bp.thickness(thickness);
-                                            let srp = make_nonzero_render_path(factory, &spath);
-                                            renderer.draw_path(srp.as_ref(), bp.as_ref());
+                                        if !group.fills.empty() {
+                                            bp.style(RenderPaintStyle::Fill);
+                                            let frp =
+                                                make_nonzero_render_path(factory, &group.fills);
+                                            renderer.draw_path(frp.as_ref(), bp.as_ref());
                                         }
+                                        for (spath, thickness) in group.strokes {
+                                            if !spath.empty() {
+                                                bp.style(RenderPaintStyle::Stroke);
+                                                bp.thickness(thickness);
+                                                let srp =
+                                                    make_nonzero_render_path(factory, &spath);
+                                                renderer.draw_path(srp.as_ref(), bp.as_ref());
+                                            }
+                                        }
+                                        renderer.restore();
                                     }
                                     renderer.restore();
+                                } else {
+                                    bp.style(RenderPaintStyle::Fill);
+                                    renderer.save();
+                                    renderer.transform(RenderMat2D(*world.values()));
+                                    if let Some(clip_rp) = clip_rp {
+                                        renderer.clip_path(clip_rp);
+                                    }
+                                    renderer.draw_path(ring_rp, bp.as_ref());
+                                    renderer.restore();
                                 }
-                                renderer.restore();
-                            } else {
-                                bp.style(RenderPaintStyle::Fill);
-                                renderer.save();
-                                renderer.transform(RenderMat2D(*world.values()));
-                                if let Some(clip) = geom.clip {
-                                    let clip_rp = make_nonzero_render_path(factory, &clip.outline);
-                                    renderer.clip_path(clip_rp.as_ref());
-                                }
-                                renderer.draw_path(ring_rp.as_ref(), bp.as_ref());
-                                renderer.restore();
+                                drew_any = true;
                             }
-                            drew_any = true;
                         }
                         continue;
                     }
@@ -7808,7 +8343,7 @@ impl DrawOrder {
                             world
                         };
                         if Self::draw_box_path_or_spread(
-                            &mut self.shadow_spread_raw,
+                            &mut self.static_path_cache,
                             layout,
                             factory,
                             renderer,
@@ -7823,7 +8358,7 @@ impl DrawOrder {
                     }
                     let paint_world = apply_feather_offset(world, paint.feather);
                     if Self::draw_box_path_or_spread(
-                        &mut self.shadow_spread_raw,
+                        &mut self.static_path_cache,
                         layout,
                         factory,
                         renderer,
@@ -10288,6 +10823,24 @@ pub(crate) fn draw_subrect_image(
     world: Mat2D,
     opacity: f32,
 ) {
+    draw_subrect_image_with_clip_cache(
+        factory, renderer, img, active_w, active_h, logical_w, logical_h, world, opacity, None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_subrect_image_with_clip_cache(
+    factory: &mut dyn Factory,
+    renderer: &mut dyn Renderer,
+    img: &dyn RenderImage,
+    active_w: u32,
+    active_h: u32,
+    logical_w: f32,
+    logical_h: f32,
+    world: Mat2D,
+    opacity: f32,
+    static_path_cache: Option<&mut StaticPathCache>,
+) {
     let backing_w = img.width().max(1);
     let backing_h = img.height().max(1);
     let act_w = active_w.min(backing_w).max(1);
@@ -10430,18 +10983,26 @@ pub(crate) fn draw_subrect_image(
     // (`midpointFanPatches` winding coverage) rather than `clipRectImplSource`
     // (`min(edge_x, edge_y)` SDF), matching exact-size `draw_image()` corner
     // antialiasing on rotated, sheared, AND fractionally translated rectangles.
-    let mut clip_raw = RawPath::default();
-    clip_raw.move_to(0.0, 0.0);
-    clip_raw.line_to(logical_w * 0.5, 0.0);
-    clip_raw.line_to(logical_w, 0.0);
-    clip_raw.line_to(logical_w, logical_h);
-    clip_raw.line_to(0.0, logical_h);
-    clip_raw.close();
-    let clip_rp = make_nonzero_render_path(factory, &clip_raw);
+    let owned_clip;
+    let clip_rp: &dyn RenderPath = if let Some(cache) = static_path_cache
+        && let Some(cached) = cache.get_or_build_subrect_mesh_clip(factory, logical_w, logical_h)
+    {
+        cached
+    } else {
+        let mut clip_raw = RawPath::default();
+        clip_raw.move_to(0.0, 0.0);
+        clip_raw.line_to(logical_w * 0.5, 0.0);
+        clip_raw.line_to(logical_w, 0.0);
+        clip_raw.line_to(logical_w, logical_h);
+        clip_raw.line_to(0.0, logical_h);
+        clip_raw.close();
+        owned_clip = make_nonzero_render_path(factory, &clip_raw);
+        owned_clip.as_ref()
+    };
 
     renderer.save();
     renderer.transform(RenderMat2D(*world.values()));
-    renderer.clip_path(clip_rp.as_ref());
+    renderer.clip_path(clip_rp);
     renderer.draw_image_mesh(
         Some(img),
         ImageSampler::LINEAR_CLAMP,
@@ -10465,6 +11026,7 @@ fn composite_captured_canvas_subrect(
     active_px: Option<(u32, u32)>,
     renderer: &mut dyn Renderer,
     factory: &mut dyn Factory,
+    static_path_cache: &mut StaticPathCache,
 ) {
     let img = capture
         .host
@@ -10472,7 +11034,7 @@ fn composite_captured_canvas_subrect(
         .and_then(|h| h.borrow_mut().content_canvas_image(canvas))
         .unwrap_or_else(|| canvas.borrow().render_image());
     if let Some((active_w, active_h)) = active_px {
-        draw_subrect_image(
+        draw_subrect_image_with_clip_cache(
             factory,
             renderer,
             img.as_ref(),
@@ -10482,6 +11044,7 @@ fn composite_captured_canvas_subrect(
             capture.height,
             capture.world,
             capture.opacity,
+            Some(static_path_cache),
         );
         return;
     }
@@ -10508,8 +11071,16 @@ fn composite_captured_canvas(
     canvas: &RenderCanvasHandle,
     renderer: &mut dyn Renderer,
     factory: &mut dyn Factory,
+    static_path_cache: &mut StaticPathCache,
 ) {
-    composite_captured_canvas_subrect(capture, canvas, capture.bucket_clip_px, renderer, factory);
+    composite_captured_canvas_subrect(
+        capture,
+        canvas,
+        capture.bucket_clip_px,
+        renderer,
+        factory,
+        static_path_cache,
+    );
 }
 
 /// Resolves whether a `Shape` with an awake `ShaderPaint` draws as a stroke
@@ -11637,6 +12208,7 @@ fn composite_cached_static_image_filter(
     effect_stack: &mut [ActiveOffscreenCapture],
     root_renderer: &mut dyn Renderer,
     factory: &mut dyn Factory,
+    static_path_cache: &mut StaticPathCache,
     stats: &mut DrawStats,
 ) {
     let img = hit
@@ -11645,7 +12217,7 @@ fn composite_cached_static_image_filter(
         .content_canvas_image(&hit.output.canvas)
         .unwrap_or_else(|| hit.output.canvas.borrow().render_image());
     let renderer = active_renderer(effect_stack, root_renderer);
-    draw_subrect_image(
+    draw_subrect_image_with_clip_cache(
         factory,
         renderer,
         img.as_ref(),
@@ -11655,6 +12227,7 @@ fn composite_cached_static_image_filter(
         hit.h,
         hit.world,
         hit.composite_opacity,
+        Some(static_path_cache),
     );
     stats.images_drawn = stats.images_drawn.saturating_add(1);
     stats.filters_applied = stats.filters_applied.saturating_add(1);
@@ -16307,5 +16880,630 @@ mod perf_opt_tests {
             3.0,
             3.0,
         ));
+    }
+
+    #[test]
+    fn static_clip_border_and_spread_cache_reuses_invalidates_bounds_and_releases_on_drop() {
+        use nux_kernels::css_layout::{CssRole, keys};
+        use nux_render_api::{
+            ColorInt, ImageDecodeError, PersistentFactory, RecordingFactory, RenderBuffer,
+            RenderBufferFlags, RenderBufferType, RenderShader,
+        };
+        use std::any::Any;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct TrackedPath {
+            inner: Box<dyn RenderPath>,
+            live: Rc<Cell<usize>>,
+            rewinds: Rc<Cell<usize>>,
+        }
+        impl Drop for TrackedPath {
+            fn drop(&mut self) {
+                self.live.set(self.live.get().saturating_sub(1));
+            }
+        }
+        impl RenderPath for TrackedPath {
+            fn as_any(&self) -> &dyn Any {
+                self.inner.as_any()
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self.inner.as_any_mut()
+            }
+            fn rewind(&mut self) {
+                self.rewinds.set(self.rewinds.get().saturating_add(1));
+                self.inner.rewind();
+            }
+            fn fill_rule(&mut self, value: FillRule) {
+                self.inner.fill_rule(value);
+            }
+            fn add_render_path(&mut self, path: &dyn RenderPath, transform: RenderMat2D) {
+                self.inner.add_render_path(path, transform);
+            }
+            fn add_render_path_self(&mut self, transform: RenderMat2D) {
+                self.inner.add_render_path_self(transform);
+            }
+            fn add_raw_path(&mut self, path: nux_render_api::RawPathRef<'_>) {
+                self.inner.add_raw_path(path);
+            }
+            fn move_to(&mut self, x: f32, y: f32) {
+                self.inner.move_to(x, y);
+            }
+            fn line_to(&mut self, x: f32, y: f32) {
+                self.inner.line_to(x, y);
+            }
+            fn cubic_to(&mut self, ox: f32, oy: f32, ix: f32, iy: f32, x: f32, y: f32) {
+                self.inner.cubic_to(ox, oy, ix, iy, x, y);
+            }
+            fn close(&mut self) {
+                self.inner.close();
+            }
+        }
+
+        struct TrackingFactory {
+            inner: RecordingFactory,
+            frame_id: Rc<Cell<Option<u64>>>,
+            made_paths: Rc<Cell<usize>>,
+            live_paths: Rc<Cell<usize>>,
+            rewinds: Rc<Cell<usize>>,
+        }
+        impl Factory for TrackingFactory {
+            fn render_frame_id(&self) -> Option<u64> {
+                self.frame_id.get()
+            }
+            fn make_render_buffer(
+                &mut self,
+                kind: RenderBufferType,
+                flags: RenderBufferFlags,
+                size: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(kind, flags, size)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                radius: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_radial_gradient(cx, cy, radius, colors, stops)
+            }
+            fn make_render_path(
+                &mut self,
+                path: nux_render_api::RawPath,
+                fill: FillRule,
+            ) -> Box<dyn RenderPath> {
+                self.made_paths.set(self.made_paths.get().saturating_add(1));
+                self.live_paths.set(self.live_paths.get().saturating_add(1));
+                Box::new(TrackedPath {
+                    inner: self.inner.make_render_path(path, fill),
+                    live: Rc::clone(&self.live_paths),
+                    rewinds: Rc::clone(&self.rewinds),
+                })
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.made_paths.set(self.made_paths.get().saturating_add(1));
+                self.live_paths.set(self.live_paths.get().saturating_add(1));
+                Box::new(TrackedPath {
+                    inner: self.inner.make_empty_render_path(),
+                    live: Rc::clone(&self.live_paths),
+                    rewinds: Rc::clone(&self.rewinds),
+                })
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                bytes: &[u8],
+            ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(bytes)
+            }
+        }
+
+        let frame_id = Rc::new(Cell::new(Some(1u64)));
+        let made_paths = Rc::new(Cell::new(0usize));
+        let live_paths = Rc::new(Cell::new(0usize));
+        let rewinds = Rc::new(Cell::new(0usize));
+        let mut factory = PersistentFactory::new(TrackingFactory {
+            inner: RecordingFactory::new(),
+            frame_id: Rc::clone(&frame_id),
+            made_paths: Rc::clone(&made_paths),
+            live_paths: Rc::clone(&live_paths),
+            rewinds: Rc::clone(&rewinds),
+        });
+
+        {
+            let mut tree = TreeTable::new(1);
+            let mut transforms = TransformTable::new();
+            let mut layout = LayoutTable::new();
+            let mut shapes = ShapeTable::new();
+            let mut texts = TextTable::new();
+            let mut media = MediaTable::new();
+            let mut videos = VideoTable::new();
+            let mut scripts = ScriptTable::new();
+            let mut shaders = ShaderTable::new();
+            let mut filters = FilterTable::new();
+            let mut models = Model3dTable::new();
+            let mut scene3d = Scene3dTable::new();
+            let input = InputTable::new();
+            let flights = FlightTable::new();
+            let mut draw_order = DrawOrder::new();
+
+            if let Some(w) = transforms.width.get_mut(NodeIdx::ROOT.as_usize()) {
+                *w = 400.0;
+            }
+            if let Some(h) = transforms.height.get_mut(NodeIdx::ROOT.as_usize()) {
+                *h = 400.0;
+            }
+
+            // Create a clipping box with rounded corners, solid border, and spread shadow.
+            let card_node = tree
+                .create_node(
+                    NodeIdx::ROOT,
+                    None,
+                    NodeKind::Box,
+                    409,
+                    1,
+                    StackingCtxId::ROOT,
+                )
+                .idx;
+            let card_box = layout.alloc_box(card_node, CssRole::Box);
+            tree.set_payload(card_node, card_box.0);
+            tree.set_flag(card_node, NodeFlags::CLIPS, true);
+            tree.set_flag(card_node, NodeFlags::HAS_BOX_PAINT, true);
+            layout.mark_children_dirty(BoxId::ROOT);
+            transforms.ensure_and_reset_slot(card_node);
+
+            layout.set_css_property(card_box, keys::DISPLAY, BorrowedValue::Unsigned(1));
+            layout.set_css_property(card_box, keys::WIDTH_KIND, BorrowedValue::Unsigned(1));
+            layout.set_css_property(
+                card_box,
+                keys::WIDTH_KIND.saturating_add(1),
+                BorrowedValue::Number(200.0),
+            );
+            layout.set_css_property(card_box, keys::HEIGHT_KIND, BorrowedValue::Unsigned(1));
+            layout.set_css_property(
+                card_box,
+                keys::HEIGHT_KIND.saturating_add(1),
+                BorrowedValue::Number(120.0),
+            );
+            layout.set_css_property(card_box, keys::OVERFLOW_X, BorrowedValue::Unsigned(2));
+            layout.set_css_property(card_box, keys::OVERFLOW_Y, BorrowedValue::Unsigned(2));
+            layout.set_box_corner_radii_px(card_box, [16.0; 4]);
+            for side in 0..4u16 {
+                layout.set_css_property(
+                    card_box,
+                    keys::BORDER_TOP.saturating_add(side),
+                    BorrowedValue::Number(2.0),
+                );
+            }
+
+            // Attach a solid box border paint and a spread box-shadow paint.
+            let border_pid = shapes.alloc_paint(
+                crate::shape::PaintOwner::Box(card_box),
+                card_node,
+                card_node,
+                crate::shape::PaintKind::Fill {
+                    fill_rule: FillRule::NonZero,
+                },
+            );
+            if let Some(p) = shapes.paint_mut(border_pid) {
+                p.color = 0xff22_3344;
+                p.has_box_border = true;
+                p.box_border_sides = 15;
+                p.box_border_style = 0;
+            }
+            layout.attach_box_paint(card_box, border_pid);
+
+            let shadow_pid = shapes.alloc_paint(
+                crate::shape::PaintOwner::Box(card_box),
+                card_node,
+                card_node,
+                crate::shape::PaintKind::Fill {
+                    fill_rule: FillRule::NonZero,
+                },
+            );
+            if let Some(p) = shapes.paint_mut(shadow_pid) {
+                p.color = 0x5500_0000;
+                p.shadow_spread = 6.0;
+            }
+            layout.attach_box_paint(card_box, shadow_pid);
+
+            let _ = layout.solve(
+                &mut tree,
+                &mut transforms,
+                &mut texts,
+                &mut media,
+                &mut videos,
+                &mut scripts,
+                &input,
+            );
+            draw_order.mark_all_dirty();
+            draw_order.rebuild_dirty(&tree, &transforms, &layout, &flights, &shaders, &filters);
+
+            // 1. Static card drawn across 30 frames: allocates 1 clip + 1 border + 1 spread
+            //    (+ 1 box_render_path in LayoutTable if drawn) on frame 1, and ZERO on frames 2..30!
+            let mut renderer = factory.borrow().inner.make_renderer();
+            for f in 1..=30u64 {
+                frame_id.set(Some(f));
+                let stats = draw_order.draw(
+                    &tree,
+                    &transforms,
+                    &mut layout,
+                    &mut shapes,
+                    &mut texts,
+                    &media,
+                    &videos,
+                    &mut scripts,
+                    &mut shaders,
+                    &mut filters,
+                    &mut models,
+                    &mut scene3d,
+                    &input,
+                    &flights,
+                    &mut renderer,
+                    &mut factory,
+                );
+                assert_eq!(stats.clips_pushed, 1);
+                assert_eq!(stats.boxes_drawn, 1);
+                if f == 1 {
+                    assert_eq!(
+                        draw_order.static_path_cache_len(),
+                        3,
+                        "expected 3 static cached paths (clip + border + shadow spread)"
+                    );
+                }
+            }
+            let after_static = made_paths.get();
+            assert_eq!(
+                after_static, 4,
+                "30 unchanged frames must allocate only frame-1 paths (1 layout box + 1 clip + 1 border + 1 spread), got {after_static}"
+            );
+            assert_eq!(rewinds.get(), 1, "only LayoutTable's initial box_render_path rewind");
+
+            // 2. Transform change (translate card) hits static clip/border/spread cache with ZERO new allocs!
+            if let Some(m) = transforms.world.get_mut(card_node.as_usize()) {
+                *m = Mat2D::from_translate(35.0, 48.0);
+            }
+            frame_id.set(Some(31));
+            let _ = draw_order.draw(
+                &tree,
+                &transforms,
+                &mut layout,
+                &mut shapes,
+                &mut texts,
+                &media,
+                &videos,
+                &mut scripts,
+                &mut shaders,
+                &mut filters,
+                &mut models,
+                &mut scene3d,
+                &input,
+                &flights,
+                &mut renderer,
+                &mut factory,
+            );
+            assert_eq!(
+                made_paths.get(),
+                after_static,
+                "transform-only change must reuse cached local clip/border/spread paths"
+            );
+            let stream_after_xform = factory.borrow().inner.stream();
+            assert!(
+                stream_after_xform.contains("transform matrix=[1,0,0,1,35,48]"),
+                "transform must still be emitted for cached clip:\n{stream_after_xform}"
+            );
+
+            // 3. Size + corner-radius change invalidates cleanly and emits updated clip geometry!
+            layout.set_css_property(
+                card_box,
+                keys::WIDTH_KIND.saturating_add(1),
+                BorrowedValue::Number(260.0),
+            );
+            layout.set_box_corner_radii_px(card_box, [24.0, 16.0, 16.0, 16.0]);
+            let _ = layout.solve(
+                &mut tree,
+                &mut transforms,
+                &mut texts,
+                &mut media,
+                &mut videos,
+                &mut scripts,
+                &input,
+            );
+            frame_id.set(Some(32));
+            let _ = draw_order.draw(
+                &tree,
+                &transforms,
+                &mut layout,
+                &mut shapes,
+                &mut texts,
+                &media,
+                &videos,
+                &mut scripts,
+                &mut shaders,
+                &mut filters,
+                &mut models,
+                &mut scene3d,
+                &input,
+                &flights,
+                &mut renderer,
+                &mut factory,
+            );
+            let after_resize = made_paths.get();
+            assert_eq!(
+                after_resize,
+                after_static + 3,
+                "resize + radius change must rebuild clip + border + shadow spread cleanly"
+            );
+            let stream_after_resize = factory.borrow().inner.stream();
+            let last_clip = stream_after_resize
+                .lines()
+                .rev()
+                .find(|l| l.starts_with("clipPath "))
+                .expect("updated clipPath");
+            // Default CSS box-sizing is content-box: width=260 + border_left=2 -> padding box
+            // right edge = 262 (old was 200 + 2 = 202), and top-left corner x = 2 + (24 - 2) = 24.
+            assert!(
+                last_clip.contains("(262,")
+                    && last_clip.contains("(24,2)")
+                    && !last_clip.contains("(202,"),
+                "resized clip must reflect new 262px inner right edge & 24px TL radius with no stale 202px edge: {last_clip}"
+            );
+
+            // Subsequent frames at the new size hit cache again (0 allocs).
+            for f in 33..=40u64 {
+                frame_id.set(Some(f));
+                let _ = draw_order.draw(
+                    &tree,
+                    &transforms,
+                    &mut layout,
+                    &mut shapes,
+                    &mut texts,
+                    &media,
+                    &videos,
+                    &mut scripts,
+                    &mut shaders,
+                    &mut filters,
+                    &mut models,
+                    &mut scene3d,
+                    &input,
+                    &flights,
+                    &mut renderer,
+                    &mut factory,
+                );
+            }
+            assert_eq!(made_paths.get(), after_resize);
+
+            // 4. Bounded LRU cap + cross-frame eviction rewind (300 distinct sizes across frames):
+            let before_evict_allocs = made_paths.get();
+            let before_evict_rewinds = rewinds.get();
+            for step in 0..300u32 {
+                let w = 100.0 + step as f32;
+                frame_id.set(Some(50 + u64::from(step)));
+                let _ = draw_order
+                    .static_path_cache
+                    .get_or_build_origin_rect(&mut factory, w, 80.0);
+                assert!(
+                    draw_order.static_path_cache_len() <= STATIC_PATH_CACHE_CAPACITY,
+                    "cache exceeded capacity {}",
+                    STATIC_PATH_CACHE_CAPACITY
+                );
+            }
+            assert_eq!(draw_order.static_path_cache_len(), STATIC_PATH_CACHE_CAPACITY);
+            assert!(
+                made_paths.get() - before_evict_allocs <= STATIC_PATH_CACHE_CAPACITY,
+                "cross-frame eviction must recycle prior-frame paths via rewind instead of allocating all 300"
+            );
+            assert!(
+                rewinds.get() > before_evict_rewinds,
+                "expected cross-frame LRU eviction rewinds"
+            );
+
+            // 4b. Same-frame overflow MUST NOT rewind an in-flight handle used in the same frame!
+            frame_id.set(Some(400));
+            let before_same_frame_rewinds = rewinds.get();
+            for step in 0..(STATIC_PATH_CACHE_CAPACITY + 24) {
+                let w = 500.0 + step as f32;
+                let _ = draw_order
+                    .static_path_cache
+                    .get_or_build_origin_rect(&mut factory, w, 64.0);
+            }
+            assert_eq!(draw_order.static_path_cache_len(), STATIC_PATH_CACHE_CAPACITY);
+            // The first STATIC_PATH_CACHE_CAPACITY misses may recycle prior-frame (< 400) entries,
+            // so track rewinds strictly on the overflow 24 items AFTER all 256 slots belong to frame 400.
+            let rewinds_after_fill = rewinds.get();
+            for step in 0..24u32 {
+                let w = 900.0 + step as f32;
+                let _ = draw_order
+                    .static_path_cache
+                    .get_or_build_origin_rect(&mut factory, w, 64.0);
+            }
+            assert_eq!(
+                rewinds.get(),
+                rewinds_after_fill,
+                "same-frame eviction must never rewind a handle already used in frame 400 (prior rewinds={before_same_frame_rewinds})"
+            );
+
+            // 4c. Subrect mesh clip caches across frames (1 alloc for 10 frames).
+            let before_subrect = made_paths.get();
+            for f in 401..=410u64 {
+                frame_id.set(Some(f));
+                let _ = draw_order
+                    .static_path_cache
+                    .get_or_build_subrect_mesh_clip(&mut factory, 128.0, 96.0);
+            }
+            assert_eq!(
+                made_paths.get(),
+                before_subrect,
+                "subrect mesh clip miss on frame 401 recycles a prior-frame slot and hits on frames 402..410"
+            );
+
+            // 5. clear_target_pool releases all cached static clip/border paths cleanly.
+            draw_order.clear_target_pool();
+            assert_eq!(draw_order.static_path_cache_len(), 0);
+
+            // 5b. Factory resource-domain isolation:
+            //     (a) Switching to a second PersistentFactory invalidates the cache
+            //         and allocates fresh paths on factory2 instead of reusing factory1 handles.
+            frame_id.set(Some(500));
+            let _ = draw_order.draw(
+                &tree,
+                &transforms,
+                &mut layout,
+                &mut shapes,
+                &mut texts,
+                &media,
+                &videos,
+                &mut scripts,
+                &mut shaders,
+                &mut filters,
+                &mut models,
+                &mut scene3d,
+                &input,
+                &flights,
+                &mut renderer,
+                &mut factory,
+            );
+            assert_eq!(draw_order.static_path_cache_len(), 3);
+
+            let made_paths_2 = Rc::new(Cell::new(0usize));
+            let live_paths_2 = Rc::new(Cell::new(0usize));
+            let mut factory2 = PersistentFactory::new(TrackingFactory {
+                inner: RecordingFactory::new(),
+                frame_id: Rc::new(Cell::new(Some(1u64))),
+                made_paths: Rc::clone(&made_paths_2),
+                live_paths: Rc::clone(&live_paths_2),
+                rewinds: Rc::new(Cell::new(0usize)),
+            });
+            let mut renderer2 = factory2.borrow().inner.make_renderer();
+            let _ = draw_order.draw(
+                &tree,
+                &transforms,
+                &mut layout,
+                &mut shapes,
+                &mut texts,
+                &media,
+                &videos,
+                &mut scripts,
+                &mut shaders,
+                &mut filters,
+                &mut models,
+                &mut scene3d,
+                &input,
+                &flights,
+                &mut renderer2,
+                &mut factory2,
+            );
+            assert_eq!(
+                made_paths_2.get(),
+                3,
+                "switching PersistentFactory must invalidate cached paths and allocate 3 fresh paths in factory2"
+            );
+            assert_eq!(draw_order.static_path_cache_len(), 3);
+
+            //     (b) Drawing through an ephemeral (non-persistent) factory clears the
+            //         static path cache on exit so stale handles cannot cross draw passes.
+            let mut ephemeral_factory = RecordingFactory::new();
+            let mut ephemeral_renderer = ephemeral_factory.make_renderer();
+            let _ = draw_order.draw(
+                &tree,
+                &transforms,
+                &mut layout,
+                &mut shapes,
+                &mut texts,
+                &media,
+                &videos,
+                &mut scripts,
+                &mut shaders,
+                &mut filters,
+                &mut models,
+                &mut scene3d,
+                &input,
+                &flights,
+                &mut ephemeral_renderer,
+                &mut ephemeral_factory,
+            );
+            assert_eq!(
+                draw_order.static_path_cache_len(),
+                0,
+                "ephemeral non-persistent factory draw must clear StaticPathCache on pass exit"
+            );
+            //     (c) Interleaved `execute_single_op` with an ephemeral factory also clears
+            //         StaticPathCache on op exit so no path or writer is retained afterward.
+            draw_order.execute_single_op(
+                DrawOp::PushClipBox {
+                    node: card_node,
+                    box_id: card_box,
+                },
+                &tree,
+                &transforms,
+                &mut layout,
+                &mut shapes,
+                &mut texts,
+                &media,
+                &videos,
+                &mut scripts,
+                &mut shaders,
+                &mut filters,
+                &mut models,
+                &mut scene3d,
+                &input,
+                &flights,
+                &mut ephemeral_renderer,
+                &mut ephemeral_factory,
+            );
+            assert_eq!(
+                draw_order.static_path_cache_len(),
+                0,
+                "ephemeral execute_single_op must clear StaticPathCache on exit"
+            );
+            draw_order.execute_single_op(
+                DrawOp::PopClip,
+                &tree,
+                &transforms,
+                &mut layout,
+                &mut shapes,
+                &mut texts,
+                &media,
+                &videos,
+                &mut scripts,
+                &mut shaders,
+                &mut filters,
+                &mut models,
+                &mut scene3d,
+                &input,
+                &flights,
+                &mut ephemeral_renderer,
+                &mut ephemeral_factory,
+            );
+            assert_eq!(
+                live_paths_2.get(),
+                0,
+                "switching away from factory2 must release all factory2 cached handles"
+            );
+        }
+
+        // 6. Teardown: dropping DrawOrder + LayoutTable leaves ZERO retained RenderPath handles!
+        assert_eq!(
+            live_paths.get(),
+            0,
+            "all backend RenderPath handles must be released on scene teardown"
+        );
     }
 }
