@@ -1077,7 +1077,8 @@ component AccountPage
         "must not split short 1-arg call `first(items)`:\n{formatted}"
     );
 
-    // 2. NBA-style `failed(restored)` inside a long ternary stays intact without splitting.
+    // 2. NBA-style `failed(restored)` inside a long ternary stays intact without splitting,
+    //    while outer grouping parens enclosing a protected short call still wrap within 100 cols.
     let nba_like = "\
 shape Purchase
   status: string
@@ -1092,6 +1093,7 @@ component App
   mutation restored: Purchase
   state message = \"\"
   derive notice = failed(order) ? \"The purchase did not go through. Please try again.\" : failed(restored) ? \"Unable to restore purchases. Please try again.\" : message
+  derive restore_notice = (failed(restored) ? \"Unable to restore your previous purchases. Please try again.\" : message)
   on opened
     go_buy
   action go_buy
@@ -1106,6 +1108,12 @@ component App
     assert!(
         !fmt_nba.contains("failed(\n"),
         "must not split `failed(restored)` across lines:\n{fmt_nba}"
+    );
+    assert!(
+        fmt_nba.contains(
+            "  derive restore_notice = (\n    failed(restored) ? \"Unable to restore your previous purchases. Please try again.\" : message\n  )\n"
+        ),
+        "expected outer grouping parens around protected short call to still wrap:\n{fmt_nba}"
     );
 
     // 3. Short flat `name=ident` / `name=literal` calls pack, while calls containing
