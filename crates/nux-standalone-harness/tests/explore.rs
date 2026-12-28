@@ -1765,12 +1765,12 @@ fn separate_recovery_branches_do_not_conflate_followup_findings() {
 shape FirstOutcome
   status: enum<"a", "b">
   ok: boolean
-  note: option<string>
+  tags: string[]
 
 shape FallbackOutcome
   ok: boolean
 
-send first(): FirstOutcome  needs client
+send submit_answers(): FirstOutcome  needs client
 send fallback(): FallbackOutcome  needs client
 
 routes nav
@@ -1790,7 +1790,7 @@ component App
     nav = push(nav, path("home"))
 
   action go
-    send m1 = first()
+    send m1 = submit_answers()
 
   action on_first(res: FirstOutcome)
     if res.status == "a"
@@ -1822,14 +1822,15 @@ component Home
       button id="go" press=go
         text "Go"
 "#;
-    // Deliberately reverse field order (`ok = true note=none status="a"`)
-    // to verify replay deduplication normalizes answer field order and spacing
-    // against explorer-generated outcomes.
+    // Deliberately use an extern name containing `answers` (`submit_answers`),
+    // reversed field order, and compact compound literal spacing (`["one","two"]`)
+    // to verify structured causal dedup matches explorer-generated outcomes without
+    // string-parsing fragility.
     let test_pr = r#"
 test "first runs fallback"
   event opened
   tap "go"
-  first answers ok = true note=none status="a"
+  submit_answers answers ok = true tags=["one","two"] status="a"
   fallback answers ok=true
   expect state msg == "recovered"
 "#;
