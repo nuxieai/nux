@@ -21,6 +21,7 @@ enum BlockContext {
     TestOrTake,
     Routes,
     Animator,
+    Needs,
 }
 
 /// Formats a complete Primer document.
@@ -123,15 +124,24 @@ fn emit_code_line(
     options: FormatOptions,
     out: &mut String,
 ) {
-    // 1. Check for collapsible block value `match` beneath `derive x =` /
-    //    `let x =` / `x =` (short 2-arm option match -> compact inline form).
-    if !code.has_inner_comments()
-        && let Some(collapsed) = try_collapse_option_match(code, indent_spaces, ctx, options)
-    {
-        push_spaces(out, indent_spaces);
-        out.push_str(&collapsed);
-        out.push('\n');
-        return;
+    // 1. Check for collapsible block value `match` OR sole braced-match child
+    //    beneath a whole-value `<lhs> =` header.
+    if !code.has_inner_comments() {
+        if let Some(collapsed) = try_collapse_option_match(code, indent_spaces, ctx, options) {
+            push_spaces(out, indent_spaces);
+            out.push_str(&collapsed);
+            out.push('\n');
+            return;
+        }
+        if let Some(normalized_lines) =
+            try_normalize_child_braced_match(code, indent_spaces, ctx, options)
+        {
+            for line in normalized_lines {
+                out.push_str(&line);
+                out.push('\n');
+            }
+            return;
+        }
     }
 
     // 2. Preserve multi-line bracket continuations that contain inner comments
@@ -322,6 +332,7 @@ fn child_context_for(code: &CodeLine, parent_ctx: BlockContext) -> BlockContext 
             "component" => BlockContext::Component,
             "routes" => BlockContext::Routes,
             "keyframes" => BlockContext::Keyframes,
+            "needs" => BlockContext::Needs,
             "fn" | "operation" => BlockContext::CodeBlock,
             "test" | "take" | "preview" | "person" => BlockContext::TestOrTake,
             _ => BlockContext::Top,
@@ -330,6 +341,7 @@ fn child_context_for(code: &CodeLine, parent_ctx: BlockContext) -> BlockContext 
             "props" => BlockContext::PropsOrShape,
             "view" => BlockContext::View,
             "animator" => BlockContext::Animator,
+            "needs" => BlockContext::Needs,
             "action" | "on" | "task" | "derive" | "state" => BlockContext::CodeBlock,
             _ => BlockContext::CodeBlock,
         },
@@ -342,7 +354,14 @@ fn child_context_for(code: &CodeLine, parent_ctx: BlockContext) -> BlockContext 
         BlockContext::TestOrTake => BlockContext::TestOrTake,
         BlockContext::Routes => BlockContext::Routes,
         BlockContext::Animator => BlockContext::Animator,
-        BlockContext::CodeBlock => BlockContext::CodeBlock,
+        BlockContext::Needs => BlockContext::Needs,
+        BlockContext::CodeBlock => {
+            if word == "needs" {
+                BlockContext::Needs
+            } else {
+                BlockContext::CodeBlock
+            }
+        }
     }
 }
 
@@ -450,7 +469,11 @@ fn line_equals_mode(tokens: &[RawToken], ctx: BlockContext) -> EqualsMode {
     };
 
     match ctx {
-        BlockContext::Style | BlockContext::View | BlockContext::Keyframes | BlockContext::Routes => {
+        BlockContext::Style
+        | BlockContext::View
+        | BlockContext::Keyframes
+        | BlockContext::Routes
+        | BlockContext::Needs => {
             return EqualsMode::Attribute;
         }
         BlockContext::Theme | BlockContext::Font => {
@@ -506,7 +529,7 @@ fn render_tokens(tokens: &[RawToken], eq_mode: EqualsMode, ctx: BlockContext) ->
     let mut ternary_depth = 0usize;
     let mut seen_top_eq = false;
     let mut last_was_spaced_eq = false;
-    let mut in_needs_clause = false;
+    let mut in_needs_clause = ctx == BlockContext::Needs;
 
     for (i, tok) in tokens.iter().enumerate() {
         let prev = i.checked_sub(1).and_then(|idx| tokens.get(idx));
@@ -671,6 +694,9 @@ fn should_space_between(
         match prev.text.as_str() {
             "(" | "[" | "." | "?." | "!" => return false,
             "<" if angle_depth > 0 => return false,
+            ">" if in_needs_clause && curr.kind == TokKind::Name && !curr.had_space_before => {
+                return false;
+            }
             ":" | "::" if ctx == BlockContext::Style && curr_idx == 1 => return false,
             "=" => return last_was_spaced_eq,
             "-" => {
@@ -696,11 +722,13 @@ fn should_space_between(
         match curr.text.as_str() {
             ")" | "]" | "," | "." | "?." => return false,
             "<" if is_generic_open => {
-                // Inside a `needs` clause, `<placeholder>` after `,` or `needs`
-                // keeps a leading space (`needs <cap>`), while after `.` (`realtime.<tool>`)
-                // it was already kept tight by `prev == "."` above.
+                // Inside a `needs` clause, `<placeholder>` gets a leading space
+                // ONLY right after `needs` or `,` (preserving both
+                // `realtime.<tool>.<topic>` and embedded literal prefixes such
+                // as `realtime.tool_<tool>.<topic>`).
                 if in_needs_clause {
-                    return prev.kind != TokKind::Mark || prev.text == ",";
+                    return (prev.kind == TokKind::Name && prev.text == "needs")
+                        || (prev.kind == TokKind::Mark && prev.text == ",");
                 }
                 return false;
             }
@@ -820,10 +848,7 @@ fn is_decl_param_open(tokens: &[RawToken], open_idx: usize) -> bool {
 }
 
 fn is_strict_keyword_before_paren(word: &str) -> bool {
-    matches!(
-        word,
-        "if" | "match" | "return" | "and" | "or" | "not" | "in" | "while"
-    )
+    matches!(word, "if" | "match" | "and" | "or" | "not")
 }
 
 /// Whether `tokens[..eq_idx]` is a whole-value declaration or assignment LHS
@@ -976,12 +1001,12 @@ fn try_collapse_option_match(
     }
 }
 
-/// Expands a whole-value inline braced `match` on `derive`, `export derive`,
-/// `state` (without `persist`), `let`, `fn`, `export fn`, or plain assignment
-/// into canonical multi-line block form when it has >2 arms or exceeds
-/// `options.max_width`.
-fn try_expand_inline_match(
-    tokens: &[RawToken],
+/// Normalizes a whole-value declaration `<lhs> =` whose sole child is an inline
+/// braced `match <subj> { case ... }` (accepted by `primer-compile::whole_value`):
+/// expands >2 arms or overlong matches into canonical block form, and collapses
+/// short 2-arm option matches onto the declaration line when within `max_width`.
+fn try_normalize_child_braced_match(
+    code: &CodeLine,
     indent_spaces: usize,
     ctx: BlockContext,
     options: FormatOptions,
@@ -989,30 +1014,72 @@ fn try_expand_inline_match(
     if !matches!(ctx, BlockContext::Component | BlockContext::CodeBlock | BlockContext::Top) {
         return None;
     }
-    let eq_mode = line_equals_mode(tokens, ctx);
-    if eq_mode != EqualsMode::FirstTopLevelSpaced {
+    if code.children.len() != 1 {
         return None;
     }
-    let eq_idx = find_top_level_equals(tokens)?;
-    if !is_whole_value_match_lhs(tokens, eq_idx) {
+    let BlockItem::Code(match_line) = code.children.first()? else {
+        return None;
+    };
+    if match_line.has_inner_comments() || !match_line.children.is_empty() {
         return None;
     }
-    let rhs = tokens.get(eq_idx.saturating_add(1)..)?;
+    let lhs_toks = tokenize(&code.joined_code())?;
+    let eq_idx = find_top_level_equals(&lhs_toks)?;
+    if eq_idx != lhs_toks.len().saturating_sub(1) || !is_whole_value_match_lhs(&lhs_toks, eq_idx) {
+        return None;
+    }
+    let rhs_toks = tokenize(&match_line.joined_code())?;
+    let (subj_str, parsed_arms) = parse_braced_match_rhs(&rhs_toks)?;
+
+    let lhs_str = render_tokens(lhs_toks.get(..eq_idx)?, EqualsMode::Attribute, ctx);
+    let mut inline_arms = String::new();
+    for (idx, (pat, val)) in parsed_arms.iter().enumerate() {
+        if idx > 0 {
+            inline_arms.push_str(", ");
+        }
+        inline_arms.push_str("case ");
+        inline_arms.push_str(pat);
+        inline_arms.push_str(" => ");
+        inline_arms.push_str(val);
+    }
+    let compact_inline = format!("{lhs_str} = match {subj_str} {{ {inline_arms} }}");
+    let is_option_two_arm = parsed_arms.len() == 2
+        && parsed_arms
+            .iter()
+            .any(|(p, _)| p.starts_with("some(") && p.ends_with(')'))
+        && parsed_arms.iter().any(|(p, _)| p == "none");
+    let fits_inline = indent_spaces.saturating_add(compact_inline.chars().count()) <= options.max_width;
+
+    if is_option_two_arm && fits_inline {
+        return Some(vec![format!("{}{compact_inline}", " ".repeat(indent_spaces))]);
+    }
+
+    if parsed_arms.len() > 2 || !fits_inline {
+        return Some(render_expanded_block_match(
+            &lhs_str,
+            &subj_str,
+            parsed_arms,
+            indent_spaces,
+            ctx,
+            options,
+        ));
+    }
+    None
+}
+
+fn parse_braced_match_rhs(rhs: &[RawToken]) -> Option<(String, Vec<(String, String)>)> {
     if !rhs
         .first()
         .is_some_and(|t| t.kind == TokKind::Name && t.text == "match")
     {
         return None;
     }
-    // Must end with `}` (no trailing `persist` or extra tokens after the match).
     if !rhs
         .last()
         .is_some_and(|t| t.kind == TokKind::Mark && t.text == "}")
     {
         return None;
     }
-
-    // Find the `{` belonging to this top-level `match`.
     let mut depth = 0usize;
     let mut open_brace = None;
     for (idx, tok) in rhs.iter().enumerate() {
@@ -1029,28 +1096,19 @@ fn try_expand_inline_match(
         }
     }
     let open_idx = open_brace?;
-    // Verify this `{` matches the final `}` in `rhs`.
     let close_idx = find_matching_close(rhs, open_idx, "{", "}")?;
     if close_idx != rhs.len().saturating_sub(1) {
         return None;
     }
-
     let subj_toks = rhs.get(1..open_idx)?;
     let inner_toks = rhs.get(open_idx.saturating_add(1)..close_idx)?;
     if subj_toks.is_empty() || inner_toks.is_empty() {
         return None;
     }
-
-    // Split top-level comma-separated arms inside `{ ... }`.
     let raw_arms = split_top_level_commas(inner_toks);
-    if raw_arms.is_empty() {
-        return None;
-    }
-
     let mut parsed_arms: Vec<(String, String)> = Vec::with_capacity(raw_arms.len());
     for arm in raw_arms {
         if arm.is_empty() {
-            // Trailing comma before `}`.
             continue;
         }
         if !arm
@@ -1069,21 +1127,21 @@ fn try_expand_inline_match(
         let val_str = render_tokens(val_toks, EqualsMode::Attribute, BlockContext::CodeBlock);
         parsed_arms.push((pat_str, val_str));
     }
-
     if parsed_arms.is_empty() {
         return None;
     }
-
-    let single = render_tokens(tokens, eq_mode, ctx);
-    let exceeds_width = indent_spaces.saturating_add(single.chars().count()) > options.max_width;
-    let needs_expand = parsed_arms.len() > 2 || exceeds_width;
-    if !needs_expand {
-        return None;
-    }
-
-    let lhs_str = render_tokens(tokens.get(..eq_idx)?, EqualsMode::Attribute, ctx);
     let subj_str = render_tokens(subj_toks, EqualsMode::Attribute, BlockContext::CodeBlock);
+    Some((subj_str, parsed_arms))
+}
 
+fn render_expanded_block_match(
+    lhs_str: &str,
+    subj_str: &str,
+    parsed_arms: Vec<(String, String)>,
+    indent_spaces: usize,
+    ctx: BlockContext,
+    options: FormatOptions,
+) -> Vec<String> {
     let mut lines = Vec::with_capacity(parsed_arms.len().saturating_add(2));
     let header_line = format!("{lhs_str} =");
     if indent_spaces.saturating_add(header_line.chars().count()) > options.max_width
@@ -1140,7 +1198,49 @@ fn try_expand_inline_match(
             lines.push(format!("{}{case_line_text}", " ".repeat(case_indent)));
         }
     }
-    Some(lines)
+    lines
+}
+
+/// Expands a whole-value inline braced `match` on `derive`, `export derive`,
+/// `state` (without `persist`), `let`, `fn`, `export fn`, or plain assignment
+/// into canonical multi-line block form when it has >2 arms or exceeds
+/// `options.max_width`.
+fn try_expand_inline_match(
+    tokens: &[RawToken],
+    indent_spaces: usize,
+    ctx: BlockContext,
+    options: FormatOptions,
+) -> Option<Vec<String>> {
+    if !matches!(ctx, BlockContext::Component | BlockContext::CodeBlock | BlockContext::Top) {
+        return None;
+    }
+    let eq_mode = line_equals_mode(tokens, ctx);
+    if eq_mode != EqualsMode::FirstTopLevelSpaced {
+        return None;
+    }
+    let eq_idx = find_top_level_equals(tokens)?;
+    if !is_whole_value_match_lhs(tokens, eq_idx) {
+        return None;
+    }
+    let rhs = tokens.get(eq_idx.saturating_add(1)..)?;
+    let (subj_str, parsed_arms) = parse_braced_match_rhs(rhs)?;
+
+    let single = render_tokens(tokens, eq_mode, ctx);
+    let exceeds_width = indent_spaces.saturating_add(single.chars().count()) > options.max_width;
+    let needs_expand = parsed_arms.len() > 2 || exceeds_width;
+    if !needs_expand {
+        return None;
+    }
+
+    let lhs_str = render_tokens(tokens.get(..eq_idx)?, EqualsMode::Attribute, ctx);
+    Some(render_expanded_block_match(
+        &lhs_str,
+        &subj_str,
+        parsed_arms,
+        indent_spaces,
+        ctx,
+        options,
+    ))
 }
 
 /// Attempts deterministic multi-line wrapping of a long line by expanding its
@@ -1306,11 +1406,12 @@ fn find_wrappable_group(
                             });
                         let is_list_literal = open_m == "[" && !is_tight_index;
                         let is_call = open_m == "("
-                            && !tok.had_space_before
-                            && prev.is_some_and(|p| {
-                                p.kind == TokKind::Name
-                                    && !is_strict_keyword_before_paren(&p.text)
-                            });
+                            && (is_decl_param_open(tokens, i)
+                                || (!tok.had_space_before
+                                    && prev.is_some_and(|p| {
+                                        p.kind == TokKind::Name
+                                            && !is_strict_keyword_before_paren(&p.text)
+                                    })));
                         (is_list_literal || is_call) && only_len < whole_len
                     }
                 } else {
@@ -1318,10 +1419,21 @@ fn find_wrappable_group(
                 };
 
                 if eligible {
+                    let up_to_open = tokens.get(..=i).unwrap_or_default();
+                    let open_col = indent_spaces
+                        .saturating_add(render_tokens(up_to_open, eq_mode, ctx).chars().count());
                     let up_to_close = tokens.get(..=close_idx).unwrap_or_default();
                     let close_col = indent_spaces
                         .saturating_add(render_tokens(up_to_close, eq_mode, ctx).chars().count());
                     if close_col > options.max_width {
+                        // If even this group's opening delimiter is already past
+                        // `max_width` and an earlier eligible group exists on the
+                        // line (e.g. a long `fn` parameter list before `= some(...)`),
+                        // wrap the earlier group first and let suffix recursion
+                        // wrap this group if still needed.
+                        if open_col > options.max_width && fallback.is_some() {
+                            return fallback;
+                        }
                         return Some((i, close_idx, open_m, close_m));
                     }
                     fallback = Some((i, close_idx, open_m, close_m));

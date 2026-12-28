@@ -78,6 +78,7 @@ enum FlatItem {
 /// standalone `\r` inside literals and comments).
 pub(crate) fn parse_tree(source: &str) -> Vec<BlockItem> {
     let normalized = source.replace("\r\n", "\n");
+    let normalized = normalized.strip_suffix('\r').unwrap_or(&normalized);
     let raw: Vec<&str> = normalized.split('\n').collect();
 
     let mut flat: Vec<FlatItem> = Vec::new();
