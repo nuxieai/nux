@@ -35,9 +35,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use nux_machine::{
-    CallId, CommandValue, Ending, Key, QueryMask, Reply, Step, View, view_with_masked_queries,
+    CallId, CommandValue, Ending, FaultCode, Key, QueryMask, Reply, Step, View,
+    view_with_masked_queries,
 };
-use primer_compile::{Act, CompiledTest, Element, Header, TestKind, json_string};
+use primer_compile::{
+    Act, CompiledTest, Element, Header, ReplyParts, TestKind, TestSettings, json_string,
+};
 use primer_folder::{Built, Compiled, Folder, compile};
 use primer_plan::{
     ExternId, Mode, MutationId, Number, Plan, ReadId, RowId, TypeId, TypeKind, Value,
@@ -514,23 +517,50 @@ fn masked_ui_snapshot(session: &StandaloneSession<'_>, mask: QueryMask) -> UiSna
     )
 }
 
-fn view_own_slots(view: &View) -> Vec<(u64, Vec<Value>, Vec<Vec<Value>>)> {
-    view.instances
+/// Returns the synthetic `.test.pr` path placed beside `root` (e.g.
+/// `nested/__explore_repro.test.pr` for `root = "nested/main"`), satisfying
+/// Primer's requirement that test files sit in the same directory as the root.
+pub fn synthetic_repro_path(root: &str) -> String {
+    match root.rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() => format!("{dir}/__explore_repro.test.pr"),
+        _ => "__explore_repro.test.pr".to_owned(),
+    }
+}
+
+fn surviving_own_slots_changed(dispatched: &View, settled: &View) -> bool {
+    fn collect(view: &View) -> BTreeMap<(u64, String), &[Value]> {
+        let mut map = BTreeMap::new();
+        for inst in &view.instances {
+            if let Some(state) = &inst.state
+                && !state.slots.is_empty()
+            {
+                map.insert((inst.instance.0, String::new()), state.slots.as_slice());
+            }
+            let mut paths: Vec<Vec<Step>> = Vec::with_capacity(inst.nested.len());
+            for nested in &inst.nested {
+                let mut path = nested
+                    .parent
+                    .and_then(|p| paths.get(p as usize))
+                    .cloned()
+                    .unwrap_or_default();
+                path.push(nested.step.clone());
+                if !nested.state.slots.is_empty() {
+                    map.insert(
+                        (inst.instance.0, format_path(&path)),
+                        nested.state.slots.as_slice(),
+                    );
+                }
+                paths.push(path);
+            }
+        }
+        map
+    }
+
+    let before = collect(dispatched);
+    let after = collect(settled);
+    before
         .iter()
-        .map(|inst| {
-            let own = inst
-                .state
-                .as_ref()
-                .map(|s| s.slots.clone())
-                .unwrap_or_default();
-            let nested = inst
-                .nested
-                .iter()
-                .map(|n| n.state.slots.clone())
-                .collect();
-            (inst.instance.0, own, nested)
-        })
-        .collect()
+        .any(|(key, before_slots)| after.get(key).is_some_and(|after_slots| after_slots != before_slots))
 }
 
 fn has_imperative_settlement_effect(
@@ -557,7 +587,7 @@ fn has_imperative_settlement_effect(
     if slots_changed {
         return true;
     }
-    view_own_slots(dispatched.view()) != view_own_slots(settled.view())
+    surviving_own_slots_changed(dispatched.view(), settled.view())
 }
 
 /// Evaluates the tightened 3-part silent-failure rule for `target`:
@@ -652,9 +682,44 @@ fn extract_prefix_lines_with_checkpoints(
     out
 }
 
-fn format_repro_test(title: &str, prefix_lines: &[String], extra_lines: &[String]) -> String {
+fn format_settings_lines(settings: &TestSettings) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some((w, h)) = settings.size {
+        lines.push(format!("size {w}x{h}"));
+    }
+    if let Some(dark) = settings.dark {
+        lines.push(format!(
+            "prefer prefers-color-scheme {}",
+            if dark { "dark" } else { "light" }
+        ));
+    }
+    if let Some(reduce) = settings.reduce_motion {
+        lines.push(format!(
+            "prefer prefers-reduced-motion {}",
+            if reduce { "reduce" } else { "no-preference" }
+        ));
+    }
+    if let Some(size) = settings.text_size {
+        let num = Number::new(size)
+            .map(Number::text)
+            .unwrap_or_else(|| format!("{size}"));
+        lines.push(format!("text-size {num}"));
+    }
+    lines
+}
+
+fn format_repro_test(
+    title: &str,
+    settings: &TestSettings,
+    prefix_lines: &[String],
+    extra_lines: &[String],
+) -> String {
     let safe_title = title.replace('\\', "\\\\").replace('"', "'");
-    let mut out = format!("test \"{safe_title}\"\n");
+    let mut out = String::new();
+    for line in format_settings_lines(settings) {
+        let _ = writeln!(out, "{line}");
+    }
+    let _ = writeln!(out, "test \"{safe_title}\"");
     for line in prefix_lines {
         let _ = writeln!(out, "  {line}");
     }
@@ -672,6 +737,13 @@ fn primer_literal(plan: &Plan, ty: TypeId, value: &Value) -> Option<String> {
         (TypeKind::Text | TypeKind::Enum { .. }, Value::Text(s)) => {
             primer_compile::words::quoted(s)
         }
+        (TypeKind::Duration, Value::Duration(ms)) if *ms >= 0 => {
+            if *ms > 0 && ms.checked_rem(1000) == Some(0) {
+                Some(format!("{}s", ms.checked_div(1000).unwrap_or(0)))
+            } else {
+                Some(format!("{ms}ms"))
+            }
+        }
         (TypeKind::Optional(_), Value::None) => Some("none".to_owned()),
         (TypeKind::Optional(inner), Value::Some(v)) => {
             Some(format!("some({})", primer_literal(plan, *inner, v)?))
@@ -683,6 +755,19 @@ fn primer_literal(plan: &Plan, ty: TypeId, value: &Value) -> Option<String> {
                 parts.push(primer_literal(plan, *elem, item)?);
             }
             Some(format!("[{}]", parts.join(", ")))
+        }
+        (TypeKind::Map { key, value: val_ty }, Value::Record(vals)) => {
+            let keys = t.map_keys(*key)?;
+            if keys.len() != vals.len() {
+                return None;
+            }
+            let mut parts = Vec::with_capacity(keys.len());
+            for (k, v) in keys.iter().zip(vals.iter()) {
+                let k_str = primer_compile::words::quoted(k)?;
+                let v_str = primer_literal(plan, *val_ty, v)?;
+                parts.push(format!("{k_str}: {v_str}"));
+            }
+            Some(format!("{{{}}}", parts.join(", ")))
         }
         _ => None,
     }
@@ -711,7 +796,7 @@ fn default_value_for_type(plan: &Plan, ty: TypeId, depth: usize) -> Option<Value
         TypeKind::Boolean => Some(Value::Bool(false)),
         TypeKind::Number => Some(Value::Number(Number::ZERO)),
         TypeKind::Text => Some(Value::Text(String::new())),
-        TypeKind::Duration => Some(Value::Duration(0)),
+        TypeKind::Duration => Some(Value::Duration(1000)),
         TypeKind::Moment => Some(Value::Moment(0)),
         TypeKind::Optional(_) => Some(Value::None),
         TypeKind::List(_) => Some(Value::List(Vec::new())),
@@ -728,46 +813,149 @@ fn default_value_for_type(plan: &Plan, ty: TypeId, depth: usize) -> Option<Value
             }
             Some(Value::Record(vals))
         }
-        TypeKind::Map { .. } => Some(Value::Record(Vec::new())),
+        TypeKind::Map { key, value } => {
+            let keys = t.map_keys(*key)?;
+            let mut vals = Vec::with_capacity(keys.len());
+            for _ in keys {
+                vals.push(default_value_for_type(plan, *value, depth.saturating_add(1))?);
+            }
+            Some(Value::Record(vals))
+        }
     }
+}
+
+/// Parses `field=<expr>` assignments from a source `answers` line while
+/// respecting quoted strings and nested `(...)`, `[...]`, `{...}` delimiters.
+fn parse_answer_field_literals(source_line: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Some((_, rest)) = source_line.split_once("answers") else {
+        return map;
+    };
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i = i.saturating_add(1);
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && bytes
+                .get(i)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+        {
+            i = i.saturating_add(1);
+        }
+        if i >= bytes.len() || bytes.get(i) != Some(&b'=') || i == name_start {
+            break;
+        }
+        let name = rest.get(name_start..i).unwrap_or("").to_owned();
+        i = i.saturating_add(1); // skip '='
+        let val_start = i;
+        let mut depth: usize = 0;
+        let mut in_quote = false;
+        let mut escape = false;
+        while i < bytes.len() {
+            let b = bytes.get(i).copied().unwrap_or(0);
+            if in_quote {
+                if escape {
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == b'"' {
+                    in_quote = false;
+                }
+            } else {
+                match b {
+                    b'"' => in_quote = true,
+                    b'(' | b'[' | b'{' => depth = depth.saturating_add(1),
+                    b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                    _ if depth == 0 && b.is_ascii_whitespace() => break,
+                    _ => {}
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        if let Some(val_str) = rest.get(val_start..i)
+            && !val_str.is_empty()
+        {
+            map.insert(name, val_str.to_owned());
+        }
+    }
+    map
+}
+
+#[derive(Clone)]
+struct StoryAnswerSample {
+    values: Vec<Value>,
+    field_literals: BTreeMap<String, String>,
 }
 
 struct EnumOutcome {
     fields: Vec<Value>,
     answer_line_args: String,
     summary: String,
+    is_canceled: bool,
+}
+
+struct EnumBuildResult {
+    outcomes: Vec<EnumOutcome>,
+    enum_cap_truncated: bool,
+    unrepresentable: bool,
 }
 
 fn build_enum_outcomes(
     plan: &Plan,
     ret_ty: TypeId,
     max_outcomes: usize,
-) -> (Vec<EnumOutcome>, bool) {
+    materialize_cap: usize,
+    sample: Option<&StoryAnswerSample>,
+) -> EnumBuildResult {
+    let empty = EnumBuildResult {
+        outcomes: Vec::new(),
+        enum_cap_truncated: false,
+        unrepresentable: false,
+    };
     let t = plan.tables();
     let Some(TypeKind::Shape { fields, .. }) = t.types.get(ret_ty.index()) else {
-        return (Vec::new(), false);
+        return empty;
     };
 
     let mut field_specs: Vec<(String, TypeId)> = Vec::new();
     for fid in fields.iter() {
         let Some(field) = t.fields.get(fid.index()) else {
-            return (Vec::new(), false);
+            return empty;
         };
         let name = t.string(field.name).unwrap_or("?").to_owned();
         field_specs.push((name, field.ty));
     }
 
     let mut base_values = Vec::with_capacity(field_specs.len());
-    let mut enum_positions: Vec<(usize, Vec<Value>)> = Vec::new();
-    for (pos, (_, ty)) in field_specs.iter().enumerate() {
-        let Some(default_val) = default_value_for_type(plan, *ty, 0) else {
-            return (Vec::new(), false);
+    let mut base_literals: Vec<Option<String>> = Vec::with_capacity(field_specs.len());
+    let mut enum_positions: Vec<(String, usize, Vec<Value>)> = Vec::new();
+    for (pos, (name, ty)) in field_specs.iter().enumerate() {
+        let sample_val = sample
+            .and_then(|s| s.values.get(pos))
+            .filter(|v| t.fits(v, *ty))
+            .cloned();
+        let val = match sample_val {
+            Some(v) => v,
+            None => match default_value_for_type(plan, *ty, 0) {
+                Some(v) => v,
+                None => return empty,
+            },
         };
-        base_values.push(default_val);
+        let literal = primer_literal(plan, *ty, &val).or_else(|| {
+            sample
+                .and_then(|s| s.field_literals.get(name))
+                .cloned()
+        });
+        base_values.push(val);
+        base_literals.push(literal);
+
         match t.types.get(ty.index()) {
             Some(TypeKind::Enum { values }) if values.len > 1 => {
                 if let Some(variants) = enum_variant_values(plan, values.iter()) {
-                    enum_positions.push((pos, variants));
+                    enum_positions.push((name.clone(), pos, variants));
                 }
             }
             Some(TypeKind::Optional(inner)) => {
@@ -777,10 +965,10 @@ fn build_enum_outcomes(
                 {
                     let mut variants = Vec::with_capacity(inner_variants.len().saturating_add(1));
                     variants.push(Value::None);
-                    for val in inner_variants {
-                        variants.push(Value::Some(Box::new(val)));
+                    for v in inner_variants {
+                        variants.push(Value::Some(Box::new(v)));
                     }
-                    enum_positions.push((pos, variants));
+                    enum_positions.push((name.clone(), pos, variants));
                 }
             }
             _ => {}
@@ -788,12 +976,29 @@ fn build_enum_outcomes(
     }
 
     if enum_positions.is_empty() {
-        return (Vec::new(), false);
+        return empty;
+    }
+
+    // Sort enum dimensions by field name so both Cartesian order and capped
+    // single-field sweeps follow deterministic sorted field order.
+    enum_positions.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    // Verify all non-enum sibling fields have representable literals before
+    // constructing combinations; if not, report explicit truncation.
+    for (pos, lit) in base_literals.iter().enumerate() {
+        let is_enum_pos = enum_positions.iter().any(|(_, p, _)| *p == pos);
+        if !is_enum_pos && lit.is_none() {
+            return EnumBuildResult {
+                outcomes: Vec::new(),
+                enum_cap_truncated: false,
+                unrepresentable: true,
+            };
+        }
     }
 
     let mut total_combos: usize = 1;
     let mut overflow = false;
-    for (_, variants) in &enum_positions {
+    for (_, _, variants) in &enum_positions {
         match total_combos.checked_mul(variants.len()) {
             Some(next) if next <= max_outcomes => total_combos = next,
             _ => {
@@ -803,54 +1008,89 @@ fn build_enum_outcomes(
         }
     }
 
+    let effective_limit = max_outcomes.min(materialize_cap);
     let mut combos: Vec<Vec<Value>> = Vec::new();
     if !overflow {
-        combos.push(base_values);
-        for (pos, variants) in &enum_positions {
-            let mut next_combos = Vec::with_capacity(combos.len().saturating_mul(variants.len()));
-            for combo in &combos {
-                for variant in variants {
-                    let mut updated = combo.clone();
+        // Generate at most `effective_limit` combinations lazily via mixed-radix
+        // indexing so large `--max-enum-outcomes` with small `--max-branches`
+        // never allocates unbounded Cartesian vectors.
+        let count = total_combos.min(effective_limit);
+        combos.reserve(count);
+        for index in 0..count {
+            let mut combo = base_values.clone();
+            let mut rem = index;
+            for (_, pos, variants) in enum_positions.iter().rev() {
+                let radix = variants.len();
+                if radix == 0 {
+                    continue;
+                }
+                let digit = rem.checked_rem(radix).unwrap_or(0);
+                rem = rem.checked_div(radix).unwrap_or(0);
+                if let (Some(slot), Some(variant)) = (combo.get_mut(*pos), variants.get(digit)) {
+                    *slot = variant.clone();
+                }
+            }
+            combos.push(combo);
+        }
+    } else {
+        // Deterministic single-field sweep in sorted field-name order up to
+        // `effective_limit`.
+        if effective_limit > 0 {
+            let mut baseline = base_values.clone();
+            for (_, pos, variants) in &enum_positions {
+                if let (Some(slot), Some(first)) = (baseline.get_mut(*pos), variants.first()) {
+                    *slot = first.clone();
+                }
+            }
+            combos.push(baseline.clone());
+            'sweep: for (_, pos, variants) in &enum_positions {
+                for variant in variants.iter().skip(1) {
+                    if combos.len() >= effective_limit {
+                        break 'sweep;
+                    }
+                    let mut updated = baseline.clone();
                     if let Some(slot) = updated.get_mut(*pos) {
                         *slot = variant.clone();
                     }
-                    next_combos.push(updated);
+                    combos.push(updated);
                 }
-            }
-            combos = next_combos;
-        }
-    } else {
-        // Deterministic single-field sweep up to `max_outcomes`.
-        if max_outcomes > 0 {
-            combos.push(base_values.clone());
-        }
-        'sweep: for (pos, variants) in &enum_positions {
-            for variant in variants.iter().skip(1) {
-                if combos.len() >= max_outcomes {
-                    break 'sweep;
-                }
-                let mut updated = base_values.clone();
-                if let Some(slot) = updated.get_mut(*pos) {
-                    *slot = variant.clone();
-                }
-                combos.push(updated);
             }
         }
     }
 
     let mut outcomes = Vec::with_capacity(combos.len());
+    let mut unrepresentable = false;
     for combo in combos {
         let mut all_args = Vec::with_capacity(field_specs.len());
         let mut enum_summary = Vec::new();
+        let mut is_canceled = false;
         let mut ok = true;
         for (idx, ((name, ty), val)) in field_specs.iter().zip(&combo).enumerate() {
-            let Some(lit) = primer_literal(plan, *ty, val) else {
+            let is_enum = enum_positions.iter().any(|(_, p, _)| *p == idx);
+            let lit = if is_enum {
+                primer_literal(plan, *ty, val)
+            } else {
+                primer_literal(plan, *ty, val)
+                    .or_else(|| base_literals.get(idx).and_then(Option::clone))
+            };
+            let Some(lit) = lit else {
                 ok = false;
+                unrepresentable = true;
                 break;
             };
             all_args.push(format!("{name}={lit}"));
-            if enum_positions.iter().any(|(p, _)| *p == idx) {
+            if is_enum {
                 enum_summary.push(format!("{name}={lit}"));
+                let val_is_canceled = match val {
+                    Value::Text(s) => s == "canceled" || s == "cancelled",
+                    Value::Some(inner) => {
+                        matches!(inner.as_ref(), Value::Text(s) if s == "canceled" || s == "cancelled")
+                    }
+                    _ => false,
+                };
+                if val_is_canceled {
+                    is_canceled = true;
+                }
             }
         }
         if ok && t.fits(&Value::Record(combo.clone()), ret_ty) {
@@ -858,11 +1098,16 @@ fn build_enum_outcomes(
                 fields: combo,
                 answer_line_args: all_args.join(" "),
                 summary: enum_summary.join(", "),
+                is_canceled,
             });
         }
     }
 
-    (outcomes, overflow)
+    EnumBuildResult {
+        outcomes,
+        enum_cap_truncated: overflow,
+        unrepresentable,
+    }
 }
 
 fn verify_silent_failure_repro(
@@ -896,10 +1141,37 @@ fn verify_silent_failure_repro(
     false
 }
 
+fn verify_fault_repro(
+    built: &Built,
+    repro_test: &str,
+    expected_fault: FaultCode,
+    compile_repro: &dyn Fn(&str) -> Option<CompiledTest>,
+) -> bool {
+    let Some(compiled) = compile_repro(repro_test) else {
+        return false;
+    };
+    let plan = built.loaded_plan();
+    let Ok(mut driver) = StepDriver::start(plan, &built.names, &compiled) else {
+        return false;
+    };
+    let Some(last_idx) = compiled.steps.len().checked_sub(1) else {
+        return false;
+    };
+    for idx in 0..last_idx {
+        if driver.run_step(&compiled, idx).is_err() {
+            return false;
+        }
+        if matches!(driver.session.ended(), Some(Ending::Fault(_))) {
+            return false;
+        }
+    }
+    let _ = driver.run_step(&compiled, last_idx);
+    driver.session.ended() == Some(Ending::Fault(expected_fault))
+}
+
 fn verify_failing_repro(
     built: &Built,
     repro_test: &str,
-    expected_fail_on_last_step: bool,
     compile_repro: &dyn Fn(&str) -> Option<CompiledTest>,
 ) -> bool {
     let Some(compiled) = compile_repro(repro_test) else {
@@ -907,7 +1179,7 @@ fn verify_failing_repro(
     };
     let plan = built.loaded_plan();
     let last_line = compiled.steps.last().map(|s| s.span.start.line);
-    let synthetic_files = [("__explore_repro.test.pr", repro_test)];
+    let synthetic_files = [(compiled.file.as_str(), repro_test)];
     let tested = run_one(
         "explore",
         &synthetic_files,
@@ -919,11 +1191,7 @@ fn verify_failing_repro(
     let Some(failure) = tested.failure else {
         return false;
     };
-    if expected_fail_on_last_step {
-        last_line.is_some_and(|line| failure.at.line == line)
-    } else {
-        true
-    }
+    last_line.is_some_and(|line| failure.at.line == line)
 }
 
 struct StoryExplorer<'a> {
@@ -932,6 +1200,7 @@ struct StoryExplorer<'a> {
     options: ExploreOptions,
     compile_repro: &'a dyn Fn(&str) -> Option<CompiledTest>,
     story_answered_externs: BTreeSet<ExternId>,
+    story_answer_samples: BTreeMap<ExternId, StoryAnswerSample>,
     explored_branches: usize,
     skipped_non_oldest: usize,
     truncated: bool,
@@ -941,16 +1210,207 @@ struct StoryExplorer<'a> {
 }
 
 impl<'a> StoryExplorer<'a> {
+    fn mark_truncated(&mut self, reason: &str) {
+        self.truncated = true;
+        if self.truncation_reason.is_none() {
+            self.truncation_reason = Some(reason.to_owned());
+        }
+    }
+
     fn try_consume_branch(&mut self) -> bool {
         if self.explored_branches >= self.options.max_branches {
-            self.truncated = true;
-            if self.truncation_reason.is_none() {
-                self.truncation_reason = Some("max_branches".to_owned());
-            }
+            self.mark_truncated("max_branches");
             return false;
         }
         self.explored_branches = self.explored_branches.saturating_add(1);
         true
+    }
+
+    fn target_dedup_tag(target: PendingTarget) -> String {
+        match target {
+            PendingTarget::Mutation(id) => format!("m:{}", id.0),
+            PendingTarget::Read(id) => format!("r:{}", id.0),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_fault_finding(
+        &mut self,
+        call: PendingCall,
+        depth: usize,
+        step_line: u32,
+        ext_name: &str,
+        outcome_label: &str,
+        prefix_lines: &[String],
+        trigger_step: String,
+        fault_code: FaultCode,
+    ) {
+        let dedup = (
+            depth,
+            step_line,
+            "fault_on_outcome",
+            format!(
+                "{}:{}:{}",
+                Self::target_dedup_tag(call.target),
+                ext_name,
+                outcome_label
+            ),
+        );
+        if !self.seen_keys.insert(dedup) {
+            return;
+        }
+        let repro = format_repro_test(
+            &format!("explore: {} — {ext_name} {outcome_label}", self.test.name),
+            &self.test.settings,
+            prefix_lines,
+            &[trigger_step],
+        );
+        if verify_fault_repro(self.built, &repro, fault_code, self.compile_repro) {
+            self.findings.push(ExploreFinding {
+                test: self.test.name.clone(),
+                file: self.test.file.clone(),
+                line: step_line,
+                depth,
+                summary: format!(
+                    "`{ext_name}` ({outcome_label}) ended in runtime fault `{}`",
+                    fault_code.as_str()
+                ),
+                kind: ExploreFindingKind::FaultOnOutcome {
+                    extern_name: ext_name.to_owned(),
+                    outcome: outcome_label.to_owned(),
+                    fault_code: fault_code.as_str().to_owned(),
+                },
+                repro_test: repro,
+                repro_verified: true,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn probe_retry_after_outcome(
+        &mut self,
+        dispatched: &StandaloneSession<'_>,
+        settled: &StandaloneSession<'_>,
+        call: PendingCall,
+        depth: usize,
+        step_line: u32,
+        ext_name: &str,
+        call_checked_prefix: &[String],
+        el: &Element,
+        outcome_step: &str,
+        outcome_code: &str,
+    ) {
+        if settled.ended().is_some()
+            || settled.stack_routes() != dispatched.stack_routes()
+            || !settled.has_element(el)
+        {
+            return;
+        }
+        if !self.try_consume_branch() {
+            return;
+        }
+        let before_ui = live_ui_snapshot(settled);
+        let mut retry_branch = settled.clone();
+        if retry_branch.tap_element(el).is_err() {
+            return;
+        }
+        let reissued = retry_branch.calls_made.len() > settled.calls_made.len();
+        let changed_anything = reissued
+            || has_imperative_settlement_effect(settled, &retry_branch)
+            || live_ui_snapshot(&retry_branch) != before_ui;
+        if changed_anything {
+            return;
+        }
+        let dedup = (
+            depth,
+            step_line,
+            "stuck_after_failure",
+            format!(
+                "{}:{}:{}:{outcome_code}",
+                Self::target_dedup_tag(call.target),
+                ext_name,
+                el.id
+            ),
+        );
+        if !self.seen_keys.insert(dedup) {
+            return;
+        }
+        let tap_step = format!(
+            "tap {}",
+            primer_compile::words::quoted(&el.id).unwrap_or_else(|| format!("\"{}\"", el.id))
+        );
+        let expect_step = format!("expect called {ext_name}");
+        let repro = format_repro_test(
+            &format!(
+                "explore: {} — retry tap '{}' after {ext_name} {outcome_code}",
+                self.test.name, el.id
+            ),
+            &self.test.settings,
+            call_checked_prefix,
+            &[outcome_step.to_owned(), tap_step, expect_step],
+        );
+        if verify_failing_repro(self.built, &repro, self.compile_repro) {
+            self.findings.push(ExploreFinding {
+                test: self.test.name.clone(),
+                file: self.test.file.clone(),
+                line: step_line,
+                depth,
+                summary: format!(
+                    "control `{}` is stuck after `{ext_name}` settles `{outcome_code}` (retrying does nothing)",
+                    el.id
+                ),
+                kind: ExploreFindingKind::StuckAfterFailure {
+                    extern_name: ext_name.to_owned(),
+                    control_id: el.id.clone(),
+                    code: outcome_code.to_owned(),
+                },
+                repro_test: repro,
+                repro_verified: true,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn explore_followup_calls(
+        &mut self,
+        branch: &StandaloneSession<'_>,
+        before_ids: &BTreeSet<u64>,
+        depth: usize,
+        step_line: u32,
+        prefix_lines: &[String],
+        extra_step: &str,
+    ) {
+        let new_calls: Vec<PendingCall> = collect_pending_calls(branch)
+            .into_iter()
+            .filter(|c| !before_ids.contains(&c.id.counter))
+            .collect();
+        if new_calls.is_empty() {
+            return;
+        }
+        let next_depth = depth.saturating_add(1);
+        if next_depth >= self.options.max_depth {
+            let has_eligible = new_calls
+                .iter()
+                .any(|c| branch.oldest_out(c.ext) == Some(c.id));
+            if has_eligible {
+                self.mark_truncated("max_depth");
+            }
+            return;
+        }
+        let mut next_prefix = prefix_lines.to_vec();
+        next_prefix.push(extra_step.to_owned());
+        for next_call in new_calls {
+            self.explore_pending_call(
+                branch,
+                next_call,
+                next_depth,
+                step_line,
+                &next_prefix,
+                &next_prefix,
+                None,
+                true,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -975,6 +1435,11 @@ impl<'a> StoryExplorer<'a> {
             return;
         }
 
+        let before_ids: BTreeSet<u64> = collect_pending_calls(dispatched)
+            .into_iter()
+            .map(|c| c.id.counter)
+            .collect();
+
         // Determine whether a Read should be checked for silent transport failure:
         // Mutations are ALWAYS checked; Reads are checked when either user-triggered,
         // answered/failed later in the story, or visibly observed while pending.
@@ -989,7 +1454,7 @@ impl<'a> StoryExplorer<'a> {
         };
 
         // 1. Transport failures: `fails "offline"` (code 0) and `fails "timeout"` (code 1).
-        let mut offline_settled: Option<StandaloneSession<'_>> = None;
+        let mut settled_failures: Vec<(&'static str, String, StandaloneSession<'_>)> = Vec::new();
         for (code_idx, code_name) in [(0usize, "offline"), (1usize, "timeout")] {
             if !self.try_consume_branch() {
                 return;
@@ -998,9 +1463,21 @@ impl<'a> StoryExplorer<'a> {
             if branch.fail_call(call.ext, code_idx, "", "").is_err() {
                 continue;
             }
-            if code_idx == 0 {
-                offline_settled = Some(branch.clone());
+            let fail_step = format!("{ext_name} fails \"{code_name}\"");
+            if let Some(Ending::Fault(fault_code)) = branch.ended() {
+                self.record_fault_finding(
+                    call,
+                    depth,
+                    step_line,
+                    &ext_name,
+                    &format!("fails \"{code_name}\""),
+                    prefix_lines,
+                    fail_step,
+                    fault_code,
+                );
+                continue;
             }
+            settled_failures.push((code_name, fail_step.clone(), branch.clone()));
             if check_silent_failure
                 && is_silent_transport_failure(dispatched, &branch, call.target)
             {
@@ -1008,14 +1485,18 @@ impl<'a> StoryExplorer<'a> {
                     depth,
                     step_line,
                     "silent_transport_failure",
-                    format!("{ext_name}:{code_name}"),
+                    format!(
+                        "{}:{}:{code_name}",
+                        Self::target_dedup_tag(call.target),
+                        ext_name
+                    ),
                 );
                 if self.seen_keys.insert(dedup) {
-                    let fail_step = format!("{ext_name} fails \"{code_name}\"");
                     let repro = format_repro_test(
                         &format!("explore: {} — {ext_name} fails {code_name}", self.test.name),
+                        &self.test.settings,
                         prefix_lines,
-                        &[fail_step],
+                        &[fail_step.clone()],
                     );
                     if verify_silent_failure_repro(
                         self.built,
@@ -1045,6 +1526,15 @@ impl<'a> StoryExplorer<'a> {
                     }
                 }
             }
+            // Explore follow-up calls dispatched by `else` handlers up to `max_depth`.
+            self.explore_followup_calls(
+                &branch,
+                &before_ids,
+                depth,
+                step_line,
+                prefix_lines,
+                &fail_step,
+            );
         }
 
         // 2. Repeat-tap while pending (for non-parallel mutations triggered by a control tap).
@@ -1078,7 +1568,12 @@ impl<'a> StoryExplorer<'a> {
                         depth,
                         step_line,
                         "duplicate_call_while_pending",
-                        format!("{ext_name}:{}", el.id),
+                        format!(
+                            "{}:{}:{}",
+                            Self::target_dedup_tag(call.target),
+                            ext_name,
+                            el.id
+                        ),
                     );
                     if self.seen_keys.insert(dedup) {
                         let tap_step = format!(
@@ -1102,10 +1597,11 @@ impl<'a> StoryExplorer<'a> {
                                 "explore: {} — repeat tap '{}' while {ext_name} pending",
                                 self.test.name, el.id
                             ),
+                            &self.test.settings,
                             call_checked_prefix,
                             &extra,
                         );
-                        if verify_failing_repro(self.built, &repro, true, self.compile_repro) {
+                        if verify_failing_repro(self.built, &repro, self.compile_repro) {
                             self.findings.push(ExploreFinding {
                                 test: self.test.name.clone(),
                                 file: self.test.file.clone(),
@@ -1128,68 +1624,25 @@ impl<'a> StoryExplorer<'a> {
             }
         }
 
-        // 3. Retry-tap after offline failure (check for stuck controls).
-        if let (PendingTarget::Mutation(_), Some(el), Some(settled)) =
-            (call.target, trigger_element, offline_settled.as_ref())
-            && settled.ended().is_none()
-            && settled.stack_routes() == dispatched.stack_routes()
-            && settled.has_element(el)
-            && self.try_consume_branch()
-        {
-            let before_ui = live_ui_snapshot(settled);
-            let mut retry_branch = settled.clone();
-            if retry_branch.tap_element(el).is_ok() {
-                let reissued = retry_branch.calls_made.len() > settled.calls_made.len();
-                let changed_anything = reissued
-                    || has_imperative_settlement_effect(settled, &retry_branch)
-                    || live_ui_snapshot(&retry_branch) != before_ui;
-                if !changed_anything {
-                    let dedup = (
-                        depth,
-                        step_line,
-                        "stuck_after_failure",
-                        format!("{ext_name}:{}", el.id),
-                    );
-                    if self.seen_keys.insert(dedup) {
-                        let fail_step = format!("{ext_name} fails \"offline\"");
-                        let tap_step = format!(
-                            "tap {}",
-                            primer_compile::words::quoted(&el.id).unwrap_or_else(|| format!("\"{}\"", el.id))
-                        );
-                        let expect_step = format!("expect called {ext_name}");
-                        let repro = format_repro_test(
-                            &format!(
-                                "explore: {} — retry tap '{}' after {ext_name} fails offline",
-                                self.test.name, el.id
-                            ),
-                            call_checked_prefix,
-                            &[fail_step, tap_step, expect_step],
-                        );
-                        if verify_failing_repro(self.built, &repro, true, self.compile_repro) {
-                            self.findings.push(ExploreFinding {
-                                test: self.test.name.clone(),
-                                file: self.test.file.clone(),
-                                line: step_line,
-                                depth,
-                                summary: format!(
-                                    "control `{}` is stuck after `{ext_name}` fails \"offline\" (retrying does nothing)",
-                                    el.id
-                                ),
-                                kind: ExploreFindingKind::StuckAfterFailure {
-                                    extern_name: ext_name.clone(),
-                                    control_id: el.id.clone(),
-                                    code: "offline".to_owned(),
-                                },
-                                repro_test: repro,
-                                repro_verified: true,
-                            });
-                        }
-                    }
-                }
+        // 3. Retry-tap after transport failures (offline & timeout) to detect stuck controls.
+        if let (PendingTarget::Mutation(_), Some(el)) = (call.target, trigger_element) {
+            for (code_name, fail_step, settled) in &settled_failures {
+                self.probe_retry_after_outcome(
+                    dispatched,
+                    settled,
+                    call,
+                    depth,
+                    step_line,
+                    &ext_name,
+                    call_checked_prefix,
+                    el,
+                    fail_step,
+                    code_name,
+                );
             }
         }
 
-        // 4. Bounded enum outcomes (and bounded depth recursion on follow-up calls).
+        // 4. Bounded enum outcomes (and bounded depth recursion + canceled recovery probe).
         let ret_ty = dispatched
             .record()
             .and_then(|rec| waiting_type(plan.tables(), rec, call.id))
@@ -1197,22 +1650,24 @@ impl<'a> StoryExplorer<'a> {
                 WaitingTy::Send(ty) | WaitingTy::Read(ty) => ty,
             });
         if let Some(ty) = ret_ty {
-            let (outcomes, enum_truncated) =
-                build_enum_outcomes(plan, ty, self.options.max_enum_outcomes);
-            if enum_truncated {
-                self.truncated = true;
-                if self.truncation_reason.is_none() {
-                    self.truncation_reason = Some("max_enum_outcomes".to_owned());
-                }
+            let remaining = self.options.max_branches.saturating_sub(self.explored_branches);
+            let sample = self.story_answer_samples.get(&call.ext);
+            let built_enums = build_enum_outcomes(
+                plan,
+                ty,
+                self.options.max_enum_outcomes,
+                remaining.saturating_add(1),
+                sample,
+            );
+            if built_enums.enum_cap_truncated {
+                self.mark_truncated("max_enum_outcomes");
+            } else if built_enums.unrepresentable {
+                self.mark_truncated("unrepresentable_return_shape");
             }
-            for outcome in outcomes {
+            for outcome in built_enums.outcomes {
                 if !self.try_consume_branch() {
                     return;
                 }
-                let before_ids: BTreeSet<u64> = collect_pending_calls(dispatched)
-                    .into_iter()
-                    .map(|c| c.id.counter)
-                    .collect();
                 let mut enum_branch = dispatched.clone();
                 if enum_branch
                     .reply_raw(call.id, Reply::Value(outcome.fields))
@@ -1222,69 +1677,46 @@ impl<'a> StoryExplorer<'a> {
                 }
                 let answer_step = format!("{ext_name} answers {}", outcome.answer_line_args);
                 if let Some(Ending::Fault(fault_code)) = enum_branch.ended() {
-                    let dedup = (
+                    self.record_fault_finding(
+                        call,
                         depth,
                         step_line,
-                        "fault_on_outcome",
-                        format!("{ext_name}:{}", outcome.summary),
+                        &ext_name,
+                        &outcome.summary,
+                        prefix_lines,
+                        answer_step,
+                        fault_code,
                     );
-                    if self.seen_keys.insert(dedup) {
-                        let repro = format_repro_test(
-                            &format!(
-                                "explore: {} — {ext_name} answers {}",
-                                self.test.name, outcome.summary
-                            ),
-                            prefix_lines,
-                            &[answer_step.clone()],
-                        );
-                        if verify_failing_repro(self.built, &repro, false, self.compile_repro) {
-                            self.findings.push(ExploreFinding {
-                                test: self.test.name.clone(),
-                                file: self.test.file.clone(),
-                                line: step_line,
-                                depth,
-                                summary: format!(
-                                    "`{ext_name}` answering ({}) ended in runtime fault `{}`",
-                                    outcome.summary,
-                                    fault_code.as_str()
-                                ),
-                                kind: ExploreFindingKind::FaultOnOutcome {
-                                    extern_name: ext_name.clone(),
-                                    outcome: outcome.summary.clone(),
-                                    fault_code: fault_code.as_str().to_owned(),
-                                },
-                                repro_test: repro,
-                                repro_verified: true,
-                            });
-                        }
-                    }
                     continue;
                 }
 
-                // Depth recursion into any new pending calls triggered by this outcome.
-                let next_depth = depth.saturating_add(1);
-                if next_depth < self.options.max_depth {
-                    let new_calls: Vec<PendingCall> = collect_pending_calls(&enum_branch)
-                        .into_iter()
-                        .filter(|c| !before_ids.contains(&c.id.counter))
-                        .collect();
-                    if !new_calls.is_empty() {
-                        let mut next_prefix = prefix_lines.to_vec();
-                        next_prefix.push(answer_step);
-                        for next_call in new_calls {
-                            self.explore_pending_call(
-                                &enum_branch,
-                                next_call,
-                                next_depth,
-                                step_line,
-                                &next_prefix,
-                                &next_prefix,
-                                None,
-                                true,
-                            );
-                        }
-                    }
+                // Probe retry recovery after canceled enum outcomes (e.g. `status="canceled"`).
+                if outcome.is_canceled
+                    && let (PendingTarget::Mutation(_), Some(el)) = (call.target, trigger_element)
+                {
+                    self.probe_retry_after_outcome(
+                        dispatched,
+                        &enum_branch,
+                        call,
+                        depth,
+                        step_line,
+                        &ext_name,
+                        call_checked_prefix,
+                        el,
+                        &answer_step,
+                        "canceled",
+                    );
                 }
+
+                // Depth recursion into any new pending calls triggered by this outcome.
+                self.explore_followup_calls(
+                    &enum_branch,
+                    &before_ids,
+                    depth,
+                    step_line,
+                    prefix_lines,
+                    &answer_step,
+                );
             }
         }
     }
@@ -1305,12 +1737,31 @@ fn explore_story(
         .iter()
         .find(|(path, _)| *path == test.file)
         .map_or("", |(_, text)| *text);
+    let source_lines: Vec<&str> = source.lines().collect();
 
-    // Collect every extern explicitly answered or failed in this story.
+    // Collect every extern explicitly answered or failed in this story, plus
+    // representative sample field values and literals for mixed return shapes.
     let mut story_answered_externs = BTreeSet::new();
+    let mut story_answer_samples: BTreeMap<ExternId, StoryAnswerSample> = BTreeMap::new();
     for step in &test.steps {
         match &step.act {
-            Act::Reply { ext, .. } | Act::Fail { ext, .. } => {
+            Act::Reply { ext, reply } => {
+                story_answered_externs.insert(*ext);
+                if let ReplyParts::Fields(values) = reply
+                    && !story_answer_samples.contains_key(ext)
+                {
+                    let line_idx = step.span.start.line.saturating_sub(1) as usize;
+                    let raw_line = source_lines.get(line_idx).copied().unwrap_or("");
+                    story_answer_samples.insert(
+                        *ext,
+                        StoryAnswerSample {
+                            values: values.clone(),
+                            field_literals: parse_answer_field_literals(raw_line),
+                        },
+                    );
+                }
+            }
+            Act::Fail { ext, .. } => {
                 story_answered_externs.insert(*ext);
             }
             _ => {}
@@ -1324,6 +1775,7 @@ fn explore_story(
         options,
         compile_repro,
         story_answered_externs,
+        story_answer_samples,
         explored_branches: 0,
         skipped_non_oldest: 0,
         truncated: false,
@@ -1475,6 +1927,7 @@ pub fn explore_folder(
     filter: Option<&str>,
     options: ExploreOptions,
 ) -> ExploreReport {
+    let repro_path = synthetic_repro_path(root);
     let base_files: Vec<(&str, &str)> = files
         .iter()
         .copied()
@@ -1482,7 +1935,7 @@ pub fn explore_folder(
         .collect();
     explore_folder_with_replayer(built, files, filter, options, |repro_src| {
         let mut with_repro = base_files.clone();
-        with_repro.push(("__explore_repro.test.pr", repro_src));
+        with_repro.push((repro_path.as_str(), repro_src));
         let compiled = compile(&Folder {
             root,
             header: Header {
@@ -1498,7 +1951,7 @@ pub fn explore_folder(
             Compiled::Built(b) => b
                 .tests
                 .into_iter()
-                .find(|t| t.file == "__explore_repro.test.pr"),
+                .find(|t| t.file == repro_path),
             Compiled::Refused(_) => None,
         }
     })

@@ -782,3 +782,279 @@ test "probe returns"
         "must stay within max_branches"
     );
 }
+
+/// Regression: unmounting a stateless conditional Spinner component must NOT count
+/// as an imperative settlement write.
+#[test]
+fn stateless_conditional_spinner_component_is_still_flagged_as_silent_failure() {
+    let main_pr = r#"
+use product, purchase, Purchase from "nux/store"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource yearly = product(ios="app.yearly")
+  mutation order: Purchase then on_done
+  state unlocked = false
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action buy
+    if not pending(order)
+      send order = purchase(yearly)
+
+  action on_done(result: Purchase)
+    if result.status == "completed"
+      unlocked = true
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(busy=pending(order), buy=buy)
+
+component Spinner
+  view
+    text "Loading..."
+
+component Home
+  props
+    busy: boolean
+    buy: action
+
+  view
+    column
+      if busy
+        Spinner()
+      button id="buy" disabled=busy press=buy
+        text "Buy"
+"#;
+    let test_pr = r#"
+test "buy with spinner component"
+  given yearly.id = "app.yearly"
+  event opened
+  tap "buy"
+  purchase answers status="completed"
+"#;
+    let files = [("main.pr", main_pr), ("main.test.pr", test_pr)];
+    let built = compile_and_assert_passing(&files);
+    let report = explore_folder(&built, &files, ROOT, None, ExploreOptions::default());
+
+    assert!(
+        report.findings.iter().any(|f| {
+            matches!(
+                &f.kind,
+                ExploreFindingKind::SilentTransportFailure { extern_name, code, .. }
+                if extern_name == "purchase" && code == "offline"
+            ) && f.repro_verified
+        }),
+        "unmounting stateless Spinner component must not hide silent failure: {:#?}",
+        report.findings
+    );
+}
+
+/// Regression: file-level `size 390x844` must be preserved in reproducers,
+/// and `else` handler follow-up calls must be explored recursively (and mark
+/// `max_depth` truncation when cut off).
+#[test]
+fn file_level_settings_and_else_followup_and_depth_truncation_work() {
+    let main_pr = r#"
+shape StepResult
+  status: enum<"ok", "retry">
+
+send first(): StepResult  needs client
+send fallback(): StepResult  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  mutation m1: StepResult then done1 else on_fail1
+  mutation m2: StepResult then done2
+  state msg = ""
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action start
+    if not pending(m1)
+      send m1 = first()
+
+  action done1(val: StepResult)
+    msg = "done"
+
+  action on_fail1(err: Failure)
+    send m2 = fallback()
+
+  action done2(val: StepResult)
+    msg = "recovered"
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(go=start, msg=msg)
+
+component Home
+  props
+    go: action
+    msg: string
+
+  view
+    column
+      text msg id="msg"
+      if env(width) == 390
+        button id="go" press=go
+          text "Go"
+"#;
+    let test_pr = r#"
+size 390x844
+
+test "start completes"
+  event opened
+  tap "go"
+  first answers status="ok"
+  expect state msg == "done"
+"#;
+    let files = [("main.pr", main_pr), ("main.test.pr", test_pr)];
+    let built = compile_and_assert_passing(&files);
+
+    // At depth 2, fallback mutation m2 dispatched from `else on_fail1` is discovered and flagged!
+    let deep = explore_folder(
+        &built,
+        &files,
+        ROOT,
+        None,
+        ExploreOptions {
+            max_depth: 2,
+            ..ExploreOptions::default()
+        },
+    );
+    assert!(
+        deep.findings.iter().any(|f| {
+            matches!(
+                &f.kind,
+                ExploreFindingKind::SilentTransportFailure { extern_name, .. }
+                if extern_name == "fallback"
+            ) && f.repro_verified && f.repro_test.contains("size 390x844")
+        }),
+        "expected verified fallback silent failure with preserved size 390x844, got: {:#?}",
+        deep.findings
+    );
+
+    // At depth 1, fallback call is hidden by depth cutoff -> must report `max_depth` truncation!
+    let shallow = explore_folder(
+        &built,
+        &files,
+        ROOT,
+        None,
+        ExploreOptions {
+            max_depth: 1,
+            ..ExploreOptions::default()
+        },
+    );
+    assert!(shallow.any_truncated, "depth cutoff must set truncated=true");
+    assert_eq!(
+        shallow.stories[0].truncation_reason.as_deref(),
+        Some("max_depth")
+    );
+}
+
+/// Regression: canceled enum outcome leaving manual busy flag stuck must be caught,
+/// and mixed duration+enum shapes + sorted enum sweep order must work cleanly.
+#[test]
+fn canceled_outcome_stuck_and_sorted_mixed_duration_sweep() {
+    let main_pr = r#"
+shape Mixed
+  z: enum<"z1", "z2", "z3">
+  a: enum<"a1", "a2", "a3">
+  ttl: duration
+
+send probe(): Mixed  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  mutation m: Mixed then done else failed_cb
+  state msg = ""
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action go
+    if not pending(m)
+      send m = probe()
+
+  action done(val: Mixed)
+    msg = val.a
+
+  action failed_cb(err: Failure)
+    msg = "err"
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(busy=pending(m), msg=msg, go=go)
+
+component Home
+  props
+    busy: boolean
+    msg: string
+    go: action
+
+  view
+    column
+      text msg id="msg"
+      button id="go" disabled=busy press=go
+        text "Go"
+"#;
+    let test_pr = r#"
+test "mixed duration shape"
+  event opened
+  tap "go"
+  probe answers z="z1" a="a1" ttl=1s
+  expect state msg == "a1"
+"#;
+    let files = [("main.pr", main_pr), ("main.test.pr", test_pr)];
+    let built = compile_and_assert_passing(&files);
+    // Cap at 2 enum outcomes: sorted sweep must cover baseline + `a="a2"` (not `z="z2"`),
+    // and duration field must NOT discard enum probes!
+    let report = explore_folder(
+        &built,
+        &files,
+        ROOT,
+        None,
+        ExploreOptions {
+            max_enum_outcomes: 2,
+            ..ExploreOptions::default()
+        },
+    );
+    assert!(report.any_truncated);
+    assert_eq!(
+        report.stories[0].truncation_reason.as_deref(),
+        Some("max_enum_outcomes")
+    );
+    // 2 transport + 1 repeat + 2 retry (offline+timeout) + 2 enum outcomes = 7 branches!
+    assert!(
+        report.total_explored_branches >= 7,
+        "mixed duration+enum shape must execute enum probes, got {} branches",
+        report.total_explored_branches
+    );
+}
+

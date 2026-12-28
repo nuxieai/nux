@@ -1237,10 +1237,9 @@ pub(crate) fn compiled_with_libraries_and_runner(
                             primer_folder::test_with_runner(&built, &handed, &label(folder), runner)
                         };
                         let explore_report = match explore {
-                            Some(cfg)
-                                if !(filter.is_some() && tested.is_empty())
-                                    && primer_folder::passed(&tested) =>
-                            {
+                            Some(cfg) if !(filter.is_some() && tested.is_empty()) => {
+                                let repro_path =
+                                    nux_standalone_harness::synthetic_repro_path(root_name);
                                 let base_files: Vec<(&str, &str)> = handed
                                     .iter()
                                     .copied()
@@ -1253,7 +1252,7 @@ pub(crate) fn compiled_with_libraries_and_runner(
                                     cfg.options,
                                     |repro_src| {
                                         let mut with_repro = base_files.clone();
-                                        with_repro.push(("__explore_repro.test.pr", repro_src));
+                                        with_repro.push((repro_path.as_str(), repro_src));
                                         let repro_folder = Folder {
                                             root: root_name,
                                             header: HEADER,
@@ -1276,7 +1275,7 @@ pub(crate) fn compiled_with_libraries_and_runner(
                                             Compiled::Built(repro_built) => repro_built
                                                 .tests
                                                 .into_iter()
-                                                .find(|t| t.file == "__explore_repro.test.pr"),
+                                                .find(|t| t.file == repro_path),
                                             Compiled::Refused(_) => None,
                                         }
                                     },
