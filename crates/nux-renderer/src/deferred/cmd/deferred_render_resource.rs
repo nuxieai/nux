@@ -135,6 +135,7 @@ pub struct DeferredRenderPaint {
     blend_mode: u8,
     shader: Option<Rc<dyn RenderShader>>,
     shader_identity: Option<usize>,
+    shader_known: bool,
     transform: Mat2D,
     color_known: bool,
     stroke_invalidated: Cell<bool>,
@@ -173,6 +174,7 @@ impl DeferredRenderPaint {
             blend_mode: 3,
             shader: None,
             shader_identity: None,
+            shader_known: true,
             transform: Mat2D::IDENTITY,
             color_known: true,
             stroke_invalidated: Cell::new(false),
@@ -236,6 +238,13 @@ impl RenderPaint for DeferredRenderPaint {
             return;
         }
         self.color_known = true;
+        // Backends such as `RiveRenderPaint` clear their active gradient on
+        // `color()`, so stop trusting a previously installed shader once
+        // `PaintColor` is emitted. Keep `self.shader` alive until replaced or
+        // dropped so earlier draws in the same deferred frame keep it live.
+        if self.shader_identity.is_some() {
+            self.shader_known = false;
+        }
         self.resource.bump();
         self.resource.base.append(
             RenderCmd::PaintColor,
@@ -300,10 +309,11 @@ impl RenderPaint for DeferredRenderPaint {
     }
     fn shader(&mut self, value: Option<&dyn RenderShader>) {
         let identity = value.map(RenderShader::shader_identity);
-        if self.shader_identity == identity {
+        if self.shader_identity == identity && self.shader_known {
             return;
         }
         self.shader_identity = identity;
+        self.shader_known = true;
         self.shader = value.map(RenderShader::retain_shader);
         let shader = self
             .shader
