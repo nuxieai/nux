@@ -593,21 +593,45 @@ pub fn bake_primitive_deformed(
         (verts, idxs)
     };
 
-    let mut min = [f32::INFINITY; 3];
-    let mut max = [f32::NEG_INFINITY; 3];
-    for &idx in &indices {
-        if let Some(v) = vertices.get(idx as usize) {
-            for axis in 0..3 {
-                min[axis] = min[axis].min(v.position[axis]);
-                max[axis] = max[axis].max(v.position[axis]);
+    // Compute `local_center` as the unique referenced-vertex mean so rest pose,
+    // CPU fallback, and GPU vertex-shader deformation use one consistent
+    // transparent sorting convention even on asymmetrically tessellated meshes.
+    let mut sum = [0.0f64; 3];
+    let mut count: u64 = 0;
+    if indices.is_empty() {
+        for v in &vertices {
+            if v.position.iter().all(|c| c.is_finite()) {
+                sum[0] += f64::from(v.position[0]);
+                sum[1] += f64::from(v.position[1]);
+                sum[2] += f64::from(v.position[2]);
+                count = count.saturating_add(1);
+            }
+        }
+    } else {
+        let mut seen = vec![false; vertices.len()];
+        for &idx in &indices {
+            let vi = idx as usize;
+            if let Some(flag) = seen.get_mut(vi)
+                && !*flag
+            {
+                *flag = true;
+                if let Some(v) = vertices.get(vi)
+                    && v.position.iter().all(|c| c.is_finite())
+                {
+                    sum[0] += f64::from(v.position[0]);
+                    sum[1] += f64::from(v.position[1]);
+                    sum[2] += f64::from(v.position[2]);
+                    count = count.saturating_add(1);
+                }
             }
         }
     }
-    let local_center = if min[0].is_finite() {
+    let local_center = if count > 0 {
+        let inv = (count as f64).recip();
         [
-            0.5 * (min[0] + max[0]),
-            0.5 * (min[1] + max[1]),
-            0.5 * (min[2] + max[2]),
+            (sum[0] * inv) as f32,
+            (sum[1] * inv) as f32,
+            (sum[2] * inv) as f32,
         ]
     } else {
         [0.0, 0.0, 0.0]
@@ -650,6 +674,11 @@ pub struct GpuPrimitiveDeformData {
     pub morph_tex_rgba32f_bytes: Arc<[u8]>,
     /// Per-target texel base offsets indexed 1:1 with `prim.morph_targets`.
     pub morph_targets: Vec<GpuMorphTargetLayout>,
+    /// Lazily prepared per-joint conservative AABBs and exact linear centroid
+    /// accumulators (shared via `Arc` across rest-weight variants and accounted
+    /// inside `ModelGpuDeformCache`'s CPU byte caps so static models pay zero
+    /// registration memory or work).
+    pub joint_bounds: Option<Arc<PrimJointBounds>>,
 }
 
 /// Exact zero-allocation GPU/CPU byte estimate for a GPU-deform-eligible
@@ -702,6 +731,39 @@ pub struct PrimJointBounds {
     pub centroid_unskinned_count: u32,
     /// Total referenced finite vertex count contributing to `centroid_joints` + `centroid_unskinned_pos_sum`.
     pub centroid_vertex_count: u32,
+}
+
+impl PrimJointBounds {
+    /// Approximate retained heap byte footprint of this per-joint bound &
+    /// centroid table (accounted under GPU deformation CPU byte budgets).
+    pub fn heap_bytes(&self) -> usize {
+        let mut total = self
+            .joints
+            .len()
+            .saturating_mul(std::mem::size_of::<(u16, [f32; 3], [f32; 3])>());
+        total = total.saturating_add(
+            self.centroid_joints
+                .len()
+                .saturating_mul(std::mem::size_of::<(u16, [f32; 3], f32)>()),
+        );
+        total = total.saturating_add(
+            self.centroid_morph_joints
+                .len()
+                .saturating_mul(std::mem::size_of::<Vec<(u16, [f32; 3])>>()),
+        );
+        for v in &self.centroid_morph_joints {
+            total = total.saturating_add(
+                v.len()
+                    .saturating_mul(std::mem::size_of::<(u16, [f32; 3])>()),
+            );
+        }
+        total = total.saturating_add(
+            self.centroid_morph_unskinned
+                .len()
+                .saturating_mul(std::mem::size_of::<[f32; 3]>()),
+        );
+        total
+    }
 }
 
 /// Returns a per-vertex mask marking vertices referenced by `prim.indices`
@@ -1224,6 +1286,15 @@ pub fn build_gpu_primitive_deform_data(
         None
     };
 
+    let joint_bounds = if let Some(skin_idx) = bm.skin
+        && let Some(skin) = model.skins.get(skin_idx)
+    {
+        let joint_count = skin.joints.len().min(skin.inverse_bind_matrices.len());
+        Some(Arc::new(compute_prim_joint_bounds(prim, joint_count)))
+    } else {
+        None
+    };
+
     Some(GpuPrimitiveDeformData {
         vertex_count: est.vertex_count,
         undeformed_vertex_bytes,
@@ -1232,6 +1303,7 @@ pub fn build_gpu_primitive_deform_data(
         morph_tex_height,
         morph_tex_rgba32f_bytes,
         morph_targets,
+        joint_bounds,
     })
 }
 
