@@ -25,7 +25,10 @@ use crate::shader::glsl::{
     SECTION_TEXTURE_SAMPLER_PAIRS, TARGET_GLSL_BINDING_MAP, TARGET_GLSL_FRAGMENT_FIXUP,
     TARGET_GLSL_SOURCE, TARGET_GLSL_VERTEX_FIXUP, assemble_webgl2, encode_texture_sampler_pairs,
 };
-use crate::shader::hooks::{ShaderGeometryKind, ShaderHookKind, prepare_hook_wgsl};
+use crate::shader::hooks::{
+    ShaderGeometryKind, ShaderHookKind, prepare_hook_wgsl,
+    prepare_hook_wgsl_without_layer_subrect,
+};
 use crate::shader::metal::{
     SECTION_SUPPLEMENTAL_REFLECTION, TARGET_METAL_BINDING_MAP, TARGET_METAL_SOURCE,
     assemble_metal,
@@ -605,16 +608,14 @@ fn format_authored_location_header(
     ))
 }
 
-fn parse_and_reflect_hook(
+fn parse_and_validate_prepared_hook(
     authored: &str,
-    hook: ShaderHookKind,
-    geometry: ShaderGeometryKind,
-) -> Result<(String, naga::Module, naga::valid::ModuleInfo, ShaderInterface), ShaderAssemblyError> {
-    let prepared = prepare_hook_wgsl(authored, hook, geometry)?;
+    prepared: &crate::shader::hooks::PreparedHookWgsl,
+) -> Result<(naga::Module, naga::valid::ModuleInfo), ShaderAssemblyError> {
     let module = naga::front::wgsl::parse_str(&prepared.wgsl).map_err(|error| {
         if let Some((span, _)) = error.labels().next()
             && let Some(formatted) =
-                format_authored_location_header(authored, &prepared, span, error.message())
+                format_authored_location_header(authored, prepared, span, error.message())
         {
             return ShaderAssemblyError(formatted);
         }
@@ -629,13 +630,33 @@ fn parse_and_reflect_hook(
                 format!("{}: {label}", error.as_inner())
             };
             if let Some(formatted) =
-                format_authored_location_header(authored, &prepared, *span, &msg)
+                format_authored_location_header(authored, prepared, *span, &msg)
             {
                 return ShaderAssemblyError(formatted);
             }
         }
         ShaderAssemblyError(error.emit_to_string(&prepared.wgsl))
     })?;
+    Ok((module, info))
+}
+
+fn parse_and_reflect_hook(
+    authored: &str,
+    hook: ShaderHookKind,
+    geometry: ShaderGeometryKind,
+) -> Result<(String, naga::Module, naga::valid::ModuleInfo, ShaderInterface), ShaderAssemblyError> {
+    let mut prepared = prepare_hook_wgsl(authored, hook, geometry)?;
+    let (module, info) = match parse_and_validate_prepared_hook(authored, &prepared) {
+        Ok(ok) => ok,
+        Err(_) if prepared.rewrote_layer_subrect => {
+            // Re-run without `nux_layer` sub-rect rewriting so valid exotic shaders
+            // fall back cleanly to exact-size capture and invalid shaders retain
+            // byte-exact authored error locations.
+            prepared = prepare_hook_wgsl_without_layer_subrect(authored, hook, geometry)?;
+            parse_and_validate_prepared_hook(authored, &prepared)?
+        }
+        Err(err) => return Err(err),
+    };
     if module.entry_points.is_empty() {
         return Err(ShaderAssemblyError(
             "WGSL hook module does not declare an entry point".into(),
@@ -1128,6 +1149,60 @@ fn fs_main() -> @location(0) vec4<f32> {
         let first = assemble_browser_shader_artifacts(LOC_009_UBO_WGSL).expect("first assembly");
         let second = assemble_browser_shader_artifacts(LOC_009_UBO_WGSL).expect("second assembly");
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn nux_frame_ubo_layout_matches_96_byte_contract_including_layer_subrect() {
+        use naga::proc::Layouter;
+
+        let sample_fx = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return textureSample(nux_layer, nux_sampler, in.uv);
+}
+"#;
+        let prepared = prepare_hook_wgsl(
+            sample_fx,
+            ShaderHookKind::LayerEffect,
+            ShaderGeometryKind::Quad,
+        )
+        .expect("layer effect prepares");
+        assert!(prepared.rewrote_layer_subrect);
+        let module = naga::front::wgsl::parse_str(&prepared.wgsl).expect("parses");
+        let mut layouter = Layouter::default();
+        layouter.update(module.to_ctx()).expect("layout succeeds");
+
+        let (frame_handle, _) = module
+            .types
+            .iter()
+            .find(|(_, ty)| ty.name.as_deref() == Some("NuxFrame"))
+            .expect("NuxFrame struct present");
+        let naga::TypeInner::Struct { members, span } = &module.types[frame_handle].inner else {
+            panic!("NuxFrame must be a struct");
+        };
+        assert_eq!(*span, 96, "NuxFrame must be exactly 96 bytes (6 x vec4<f32>)");
+        let offsets: Vec<(&str, u32)> = members
+            .iter()
+            .map(|m| (m.name.as_deref().unwrap(), m.offset))
+            .collect();
+        assert_eq!(
+            offsets,
+            vec![
+                ("time", 0),
+                ("dt", 4),
+                ("width", 8),
+                ("height", 12),
+                ("pixel_ratio", 16),
+                ("pointer_x", 20),
+                ("pointer_y", 24),
+                ("pointer_down", 28),
+                ("_nux_scroll", 32),
+                ("_nux_pad0", 40),
+                ("_nux_safe_area", 48),
+                ("_nux_layer_uv_scale_min", 64),
+                ("_nux_layer_uv_max", 80),
+            ]
+        );
     }
 
     #[test]

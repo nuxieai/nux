@@ -31923,8 +31923,8 @@ mod tests {
         assert_eq!(allocs.get(), 1);
         assert_eq!(
             last_dims.get(),
-            (300, 150),
-            "isolation capture must scale by 3x DPR"
+            (320, 192),
+            "isolation capture must scale by 3x DPR (300x150) and round up to 64px bucket (320x192)"
         );
 
         let stats3 = scene.draw(&mut renderer, &mut factory);
@@ -32150,8 +32150,8 @@ mod tests {
         );
         assert_eq!(
             last_dims.get(),
-            (120, 90),
-            "capture bounds must expand to include unclipped Shape geometry"
+            (128, 128),
+            "capture bounds must expand to include unclipped Shape geometry (120x90 -> 64px bucket 128x128)"
         );
     }
 
@@ -32604,9 +32604,26 @@ mod tests {
         assert_eq!(allocs.get(), 1);
         assert_eq!(
             last_dims.get(),
-            (248, 208),
-            "PushFilter must expand capture bounds by 3*blur halo and scale by DPI"
+            (256, 256),
+            "PushFilter must expand capture bounds by 3*blur halo, scale by DPI (248x208), and round up to 64px bucket (256x256)"
         );
+        // Varying box bounds within the same 64px bucket (248x208 -> 254x216 -> 240x200)
+        // must reuse the same pooled canvas with zero new allocations.
+        for (bw, bh) in [(103.0f32, 84.0f32), (96.0, 76.0), (100.0, 80.0)] {
+            let mut b_var = NxcbBuilder::new();
+            b_var
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, bw)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, bh);
+            scene.apply_command_buffer(&b_var.finish()).expect("resize");
+            scene.advance(0.0);
+            let mut rv = factory.inner.make_renderer();
+            let _ = scene.draw(&mut rv, &mut factory);
+            assert_eq!(
+                allocs.get(),
+                1,
+                "varying filter bounds ({bw}x{bh}) within 64px bucket must incur 0 new canvas allocs"
+            );
+        }
 
         // Clamping > 64pt + drop-shadow color readback + backdropBlur stacking ctx check.
         let mut b3 = NxcbBuilder::new();
@@ -39579,5 +39596,246 @@ mod tests {
             "abandoning the first frame on a replacement ORE context must recreate pipelines on retry"
         );
         *factory.commit_token.borrow_mut() = None;
+    }
+
+    #[test]
+    fn bucketed_offscreen_capture_reuses_shader_effect_isolation_and_backdrop_root_and_releases_on_drop()
+    {
+        use crate::filter::{PROP_BACKDROP_BLUR, TYPE_BOX_FILTER};
+        use crate::shader::{
+            PROP_SHADER_EFFECT_ASSET_ID, PROP_SHADER_EFFECT_ENABLED, TYPE_SHADER_EFFECT,
+        };
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        use nux_render_api::{
+            DeferredCanvasHost, DeferredCanvasHostHandle, Factory, FillRule, ImageDecodeError,
+            Material3dFlags, NullFactory, NullRenderer, RawPath, RenderBuffer, RenderBufferFlags,
+            RenderBufferType, RenderCanvas, RenderCanvasError, RenderCanvasFrame,
+            RenderCanvasFrameMode, RenderCanvasHandle, RenderImage, RenderImageSizeState,
+            RenderPaint, RenderPath, RenderShader, Renderer, ShaderGeometryKind, ShaderHookKind,
+            ShaderInterface, ShaderReadFlags,
+        };
+        use std::cell::{Cell, RefCell};
+        use std::rc::{Rc, Weak};
+
+        struct DummyImg(u32, u32, RenderImageSizeState);
+        impl RenderImage for DummyImg {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.2
+            }
+            fn width(&self) -> u32 {
+                self.0
+            }
+            fn height(&self) -> u32 {
+                self.1
+            }
+            fn as_any(&self) -> &(dyn std::any::Any + 'static) {
+                self
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(DummyImg(self.0, self.1, RenderImageSizeState::default()))
+            }
+            fn image_identity(&self) -> usize {
+                std::ptr::from_ref(self) as usize
+            }
+        }
+        struct DummyCanvas(u32, u32);
+        impl RenderCanvas for DummyCanvas {
+            fn width(&self) -> u32 {
+                self.0
+            }
+            fn height(&self) -> u32 {
+                self.1
+            }
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _clear_color: u32,
+                _mode: RenderCanvasFrameMode,
+            ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                Err(RenderCanvasError::unsupported())
+            }
+            fn render_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(DummyImg(self.0, self.1, RenderImageSizeState::default()))
+            }
+        }
+        struct TrackingHost {
+            allocs: Rc<Cell<usize>>,
+            dims: Rc<RefCell<Vec<(u32, u32)>>>,
+            weaks: Rc<RefCell<Vec<Weak<RefCell<Box<dyn RenderCanvas>>>>>>,
+        }
+        impl DeferredCanvasHost for TrackingHost {
+            fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
+                self.allocs.set(self.allocs.get() + 1);
+                self.dims.borrow_mut().push((w, h));
+                let handle: RenderCanvasHandle = Rc::new(RefCell::new(Box::new(DummyCanvas(w, h))));
+                self.weaks.borrow_mut().push(Rc::downgrade(&handle));
+                Some(handle)
+            }
+            fn content_canvas_image(
+                &mut self,
+                canvas: &RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                Some(canvas.borrow().render_image())
+            }
+            fn begin_canvas_content(
+                &mut self,
+                _canvas: RenderCanvasHandle,
+                _clear_color: u32,
+            ) -> Option<Box<dyn Renderer>> {
+                Some(Box::new(NullRenderer::new()))
+            }
+            fn end_canvas_content(&mut self, _canvas: &RenderCanvasHandle) {}
+            fn supports_interleaved_ore(&self) -> bool {
+                true
+            }
+            fn resume_canvas_content(
+                &mut self,
+                _canvas: RenderCanvasHandle,
+            ) -> Option<Box<dyn Renderer>> {
+                Some(Box::new(NullRenderer::new()))
+            }
+        }
+        struct TrackingFactory {
+            inner: NullFactory,
+            host: DeferredCanvasHostHandle,
+        }
+        impl Factory for TrackingFactory {
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[u32],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                radius: f32,
+                colors: &[u32],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, radius, colors, stops)
+            }
+            fn make_render_path(
+                &mut self,
+                path: RawPath,
+                fill_rule: FillRule,
+            ) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(path, fill_rule)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(&mut self, data: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(data)
+            }
+            fn canvas_content_host(&mut self) -> Option<DeferredCanvasHostHandle> {
+                Some(Rc::clone(&self.host))
+            }
+        }
+
+        // Build a minimal valid RSTB envelope with `supports_layer_subrect = true`.
+        let iface = ShaderInterface {
+            hook_kind: ShaderHookKind::LayerEffect,
+            geometry: ShaderGeometryKind::Quad,
+            reads: ShaderReadFlags {
+                uses_layer: true,
+                supports_layer_subrect: true,
+                ..ShaderReadFlags::default()
+            },
+            material_flags: Material3dFlags::default(),
+            ubo_size: 0,
+            fields: Vec::new(),
+            textures: Vec::new(),
+            passes: Vec::new(),
+        };
+        let rstb = build_rstb_from_nxif_interface(&iface);
+
+        let allocs = Rc::new(Cell::new(0usize));
+        let dims = Rc::new(RefCell::new(Vec::<(u32, u32)>::new()));
+        let weaks = Rc::new(RefCell::new(Vec::<Weak<RefCell<Box<dyn RenderCanvas>>>>::new()));
+        let host: DeferredCanvasHostHandle = Rc::new(RefCell::new(TrackingHost {
+            allocs: Rc::clone(&allocs),
+            dims: Rc::clone(&dims),
+            weaks: Rc::clone(&weaks),
+        }));
+        let mut factory = TrackingFactory {
+            inner: NullFactory::new(),
+            host,
+        };
+
+        {
+            let mut scene = Scene::with_size(300.0, 200.0);
+            scene
+                .register_shader_asset(1, "shaders/fx.wgsl", rstb)
+                .expect("register subrect shader-effect");
+            let mut b = NxcbBuilder::new();
+            b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 145.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 95.0)
+                .create(3, TYPE_FILL, Some(ObjectRef::Id(1)), None)
+                .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+                .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFFFF_0000)
+                .create(5, TYPE_SHADER_EFFECT, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(5), PROP_SHADER_EFFECT_ASSET_ID, 1)
+                .set_bool(ObjectRef::Id(5), PROP_SHADER_EFFECT_ENABLED, true)
+                .create(6, TYPE_BOX_FILTER, Some(ObjectRef::Id(1)), None)
+                .set_number(ObjectRef::Id(6), PROP_BACKDROP_BLUR, 0.0);
+            scene.apply_command_buffer(&b.finish()).expect("apply");
+            scene.advance(0.0);
+            let mut r = NullRenderer::new();
+            let _ = scene.draw(&mut r, &mut factory);
+            assert_eq!(allocs.get(), 1);
+            assert_eq!(
+                dims.borrow().as_slice(),
+                &[(192, 128)],
+                "PushShaderEffect with supports_layer_subrect must allocate 64px-bucketed 192x128"
+            );
+
+            // Vary dimensions inside 192x128 bucket and slack (130x110 -> 120x80 -> 188x122):
+            // ZERO new offscreen target allocations!
+            for (bw, bh) in [(130.0f32, 110.0f32), (120.0, 80.0), (188.0, 122.0), (145.0, 95.0)] {
+                let mut bm = NxcbBuilder::new();
+                bm.set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, bw)
+                    .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, bh);
+                scene.apply_command_buffer(&bm.finish()).expect("resize");
+                scene.advance(0.0);
+                let _ = scene.draw(&mut r, &mut factory);
+                assert_eq!(
+                    allocs.get(),
+                    1,
+                    "varying PushShaderEffect bounds ({bw}x{bh}) must reuse pooled 192x128 target"
+                );
+            }
+            assert_eq!(scene.draw_order.target_pool().retained_count(), 1);
+        }
+
+        // Dropping `Scene` must drop `OffscreenTargetPool` and release every pooled canvas handle!
+        assert!(
+            weaks.borrow().iter().all(|w| w.upgrade().is_none()),
+            "dropping Scene must release every pooled RenderCanvasHandle with zero leak"
+        );
     }
 }

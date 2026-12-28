@@ -106,6 +106,9 @@ pub(crate) struct PreparedHookWgsl {
     pub authored_body_in_expanded: std::ops::Range<usize>,
     /// Starting byte offset of the authored body in the original authored source string.
     pub authored_body_offset: usize,
+    /// True when `nux_layer` sample coordinates in `authored_body` were rewritten
+    /// through `_nux_layer_uv` for 64px-bucketed offscreen capture sub-rect sampling.
+    pub rewrote_layer_subrect: bool,
 }
 
 const GROUP0_FRAME_STRUCT_PRELUDE: &str = r#"// --- Nuxie Engine Group 0 Frame Prelude ---
@@ -118,12 +121,31 @@ struct NuxFrame {
     pointer_x: f32,
     pointer_y: f32,
     pointer_down: f32,
+    _nux_scroll: vec2<f32>,
+    _nux_pad0: vec2<f32>,
+    _nux_safe_area: vec4<f32>,
+    _nux_layer_uv_scale_min: vec4<f32>,
+    _nux_layer_uv_max: vec4<f32>,
 };
 
 struct NuxVert {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
 };
+"#;
+
+const GROUP0_LAYER_SUBRECT_HELPERS: &str = r#"fn _nux_layer_uv(uv: vec2<f32>) -> vec2<f32> {
+    let _nux_s = nux._nux_layer_uv_scale_min.xy;
+    let _nux_lo = nux._nux_layer_uv_scale_min.zw;
+    let _nux_hi = nux._nux_layer_uv_max.xy;
+    let _nux_has_scale = _nux_s.x > 0.0 && _nux_s.y > 0.0;
+    return select(uv, clamp(uv * _nux_s, _nux_lo, _nux_hi), _nux_has_scale);
+}
+fn _nux_layer_grad(d: vec2<f32>) -> vec2<f32> {
+    let _nux_s = nux._nux_layer_uv_scale_min.xy;
+    let _nux_has_scale = _nux_s.x > 0.0 && _nux_s.y > 0.0;
+    return select(d, d * _nux_s, _nux_has_scale);
+}
 "#;
 
 const GROUP0_FRAME_BINDING: &str = "@group(0) @binding(0) var<uniform> nux: NuxFrame;\n";
@@ -2351,10 +2373,255 @@ pub(crate) fn parse_material3d_hook_directive(
 }
 
 /// Assemble a complete, validatable WGSL module from an authored Primer hook shader.
+/// Rewrites every `textureSample*(nux_layer, ...)` call in `authored_body` so
+/// its UV coordinate maps through `_nux_layer_uv(...)` (and gradients through
+/// `_nux_layer_grad(...)`).
+///
+/// Returns `None` (leaving the authored body untouched) if:
+/// - `authored_body` does not sample `nux_layer`,
+/// - `authored_body` references `_nux_layer_uv` / `_nux_layer_grad`,
+/// - ANY non-comment occurrence of `nux_layer` appears outside a supported
+///   3/4/5-arg `textureSample`/`textureSampleLevel`/`textureSampleBias`/`textureSampleGrad`
+///   call without a texel offset argument (e.g. `textureLoad`, `textureDimensions`,
+///   `textureGather`, helper argument, or 4-arg texel offset).
+fn rewrite_layer_subrect_samples(authored_body: &str) -> Option<String> {
+    let stripped = strip_wgsl_comments(authored_body);
+    if !contains_ident(&stripped, "nux_layer")
+        || contains_ident(&stripped, "_nux_layer_uv")
+        || contains_ident(&stripped, "_nux_layer_grad")
+    {
+        return None;
+    }
+
+    let bytes = authored_body.as_bytes();
+    let len = bytes.len();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+    let skip_ws_and_comments = |mut pos: usize| -> usize {
+        while pos < len {
+            if bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            } else if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'/' {
+                pos += 2;
+                while pos < len && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+                    pos += 1;
+                }
+            } else if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                pos += 2;
+                let mut depth = 1u32;
+                while pos < len && depth > 0 {
+                    if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                        depth += 1;
+                        pos += 2;
+                    } else if pos + 1 < len && bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                        depth -= 1;
+                        pos += 2;
+                    } else {
+                        pos += 1;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        pos
+    };
+
+    // Parses balanced `(...)` starting at `open_paren` (which must be `b'('`),
+    // returning `(arg_ranges, close_paren)` for top-level comma-separated args.
+    let parse_call_args = |open_paren: usize| -> Option<(Vec<(usize, usize)>, usize)> {
+        if open_paren >= len || bytes[open_paren] != b'(' {
+            return None;
+        }
+        let mut args = Vec::new();
+        let mut pos = open_paren + 1;
+        let mut arg_start = pos;
+        let mut paren = 0u32;
+        let mut bracket = 0u32;
+        let mut brace = 0u32;
+        while pos < len {
+            if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'/' {
+                pos += 2;
+                while pos < len && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+                    pos += 1;
+                }
+                continue;
+            }
+            if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                pos += 2;
+                let mut depth = 1u32;
+                while pos < len && depth > 0 {
+                    if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                        depth += 1;
+                        pos += 2;
+                    } else if pos + 1 < len && bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                        depth -= 1;
+                        pos += 2;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                continue;
+            }
+            match bytes[pos] {
+                b'(' => paren += 1,
+                b')' => {
+                    if paren == 0 && bracket == 0 && brace == 0 {
+                        let tail = authored_body[arg_start..pos].trim();
+                        if !tail.is_empty() {
+                            args.push((arg_start, pos));
+                        }
+                        return Some((args, pos));
+                    }
+                    paren = paren.checked_sub(1)?;
+                }
+                b'[' => bracket += 1,
+                b']' => bracket = bracket.checked_sub(1)?,
+                b'{' => brace += 1,
+                b'}' => brace = brace.checked_sub(1)?,
+                b',' if paren == 0 && bracket == 0 && brace == 0 => {
+                    args.push((arg_start, pos));
+                    arg_start = pos + 1;
+                }
+                _ => {}
+            }
+            pos += 1;
+        }
+        None
+    };
+
+    let mut out = String::with_capacity(authored_body.len() + 128);
+    let mut i = 0usize;
+    let mut copied_up_to = 0usize;
+    let mut rewrote_any = false;
+
+    while i < len {
+        // Skip comments verbatim.
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1u32;
+            while i < len && depth > 0 {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let ident_start = i;
+            i += 1;
+            while i < len && is_id(bytes[i]) {
+                i += 1;
+            }
+            let ident = &authored_body[ident_start..i];
+            if ident == "nux_layer" {
+                // Unmatched `nux_layer` reference outside a supported `textureSample*` call.
+                return None;
+            }
+            let expected_args = match ident {
+                "textureSample" => Some((3usize, false)),
+                "textureSampleLevel" | "textureSampleBias" => Some((4usize, false)),
+                "textureSampleGrad" => Some((5usize, true)),
+                _ => None,
+            };
+            if let Some((req_argc, is_grad)) = expected_args {
+                let open = skip_ws_and_comments(i);
+                if open < len && bytes[open] == b'(' {
+                    let (args, close) = parse_call_args(open)?;
+                    if let Some(&(a0_s, a0_e)) = args.first()
+                        && strip_wgsl_comments(&authored_body[a0_s..a0_e]).trim() == "nux_layer"
+                    {
+                        if args.len() != req_argc {
+                            // E.g. 4-arg `textureSample` with constant texel offset -> bail out.
+                            return None;
+                        }
+                        for &(as_, ae) in &args[1..] {
+                            if contains_ident(
+                                &strip_wgsl_comments(&authored_body[as_..ae]),
+                                "nux_layer",
+                            ) {
+                                return None;
+                            }
+                        }
+                        let (c_s, c_e) = args[2];
+                        let coord_src = &authored_body[c_s..c_e];
+                        if !is_grad {
+                            out.push_str(&authored_body[copied_up_to..c_s]);
+                            out.push_str("_nux_layer_uv(");
+                            out.push_str(coord_src);
+                            out.push(')');
+                            out.push_str(&authored_body[c_e..=close]);
+                        } else {
+                            let (gx_s, gx_e) = args[3];
+                            let (gy_s, gy_e) = args[4];
+                            out.push_str(&authored_body[copied_up_to..c_s]);
+                            out.push_str("_nux_layer_uv(");
+                            out.push_str(coord_src);
+                            out.push(')');
+                            out.push_str(&authored_body[c_e..gx_s]);
+                            out.push_str("_nux_layer_grad(");
+                            out.push_str(&authored_body[gx_s..gx_e]);
+                            out.push(')');
+                            out.push_str(&authored_body[gx_e..gy_s]);
+                            out.push_str("_nux_layer_grad(");
+                            out.push_str(&authored_body[gy_s..gy_e]);
+                            out.push(')');
+                            out.push_str(&authored_body[gy_e..=close]);
+                        }
+                        copied_up_to = close + 1;
+                        i = close + 1;
+                        rewrote_any = true;
+                        continue;
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    if !rewrote_any {
+        return None;
+    }
+    out.push_str(&authored_body[copied_up_to..]);
+    Some(out)
+}
+
 pub(crate) fn prepare_hook_wgsl(
     authored: &str,
     hook: ShaderHookKind,
     geometry: ShaderGeometryKind,
+) -> Result<PreparedHookWgsl, ShaderAssemblyError> {
+    prepare_hook_wgsl_with_layer_subrect(authored, hook, geometry, true)
+}
+
+pub(crate) fn prepare_hook_wgsl_without_layer_subrect(
+    authored: &str,
+    hook: ShaderHookKind,
+    geometry: ShaderGeometryKind,
+) -> Result<PreparedHookWgsl, ShaderAssemblyError> {
+    prepare_hook_wgsl_with_layer_subrect(authored, hook, geometry, false)
+}
+
+fn prepare_hook_wgsl_with_layer_subrect(
+    authored: &str,
+    hook: ShaderHookKind,
+    geometry: ShaderGeometryKind,
+    enable_layer_subrect: bool,
 ) -> Result<PreparedHookWgsl, ShaderAssemblyError> {
     let code = strip_wgsl_comments(authored);
 
@@ -2477,7 +2744,20 @@ pub(crate) fn prepare_hook_wgsl(
     }
 
     let (directives, authored_body) = split_leading_wgsl_directives(authored);
-    let mut out = String::with_capacity(authored.len() + GROUP0_FRAME_STRUCT_PRELUDE.len() + 2048);
+    let rewritten_body = if enable_layer_subrect
+        && hook == ShaderHookKind::LayerEffect
+        && uses_layer_ident
+    {
+        rewrite_layer_subrect_samples(authored_body)
+    } else {
+        None
+    };
+    let rewrote_layer_subrect = rewritten_body.is_some();
+    let effective_authored_body = rewritten_body.as_deref().unwrap_or(authored_body);
+
+    let mut out = String::with_capacity(
+        effective_authored_body.len() + GROUP0_FRAME_STRUCT_PRELUDE.len() + 2048,
+    );
     let directive_range_in_expanded = 0..directives.len();
     if !directives.is_empty() {
         out.push_str(directives);
@@ -2486,8 +2766,11 @@ pub(crate) fn prepare_hook_wgsl(
         }
     }
     out.push_str(GROUP0_FRAME_STRUCT_PRELUDE);
-    if uses_nux_ident {
+    if uses_nux_ident || rewrote_layer_subrect {
         out.push_str(GROUP0_FRAME_BINDING);
+    }
+    if rewrote_layer_subrect {
+        out.push_str(GROUP0_LAYER_SUBRECT_HELPERS);
     }
 
     if passes.is_empty() {
@@ -2619,9 +2902,9 @@ pub(crate) fn prepare_hook_wgsl(
 
     out.push_str("\n// --- Authored Hook WGSL ---\n");
     let body_start = out.len();
-    out.push_str(authored_body);
+    out.push_str(effective_authored_body);
     let body_end = out.len();
-    if !authored_body.ends_with('\n') {
+    if !effective_authored_body.ends_with('\n') {
         out.push('\n');
     }
 
@@ -2652,6 +2935,7 @@ pub(crate) fn prepare_hook_wgsl(
         directive_range_in_expanded,
         authored_body_in_expanded: body_start..body_end,
         authored_body_offset: directives.len(),
+        rewrote_layer_subrect,
     })
 }
 
@@ -2844,5 +3128,6 @@ fn prepare_material3d_hook_wgsl(
         directive_range_in_expanded,
         authored_body_in_expanded: body_start..body_end,
         authored_body_offset: directives.len(),
+        rewrote_layer_subrect: false,
     })
 }
