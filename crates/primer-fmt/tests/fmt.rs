@@ -723,23 +723,30 @@ component App
     assert!(fmt_ctx.contains("  state count = 0\n"));
     assert!(fmt_ctx.contains("    count = while(in(return(count)))\n"));
 
-    // 4. Indented `needs` block & embedded `<placeholder>` literals keep tight placeholders.
+    // 4. Indented `needs` block & embedded `<placeholder>` literals keep tight placeholders
+    //    across hyphens, digits, underscores, and dots.
     let indented_needs = "\
 use Beta, Alpha from \"models\"
 
-source watch_embedded(topic: string): string needs server, realtime.tool_<tool>.<topic>
+source watch_embedded(topic: string): string needs server, realtime.tool_<tool>.<topic>, realtime.<topic>-updates, realtime.<topic>2, realtime.tool-<topic>
 
 operation sync_items(): string
   needs
     server
     realtime.<tool>.<topic>
+    realtime.<topic>-updates
+    realtime.<topic>2
+    realtime.tool-<topic>
   \"ok\"
 ";
     let fmt_needs = format_source(indented_needs);
     assert_eq!(fmt_needs, format_source(&fmt_needs));
     assert!(fmt_needs.starts_with("use Alpha, Beta from \"models\"\n"));
-    assert!(fmt_needs.contains("needs server, realtime.tool_<tool>.<topic>\n"));
+    assert!(fmt_needs.contains("needs server, realtime.tool_<tool>.<topic>, realtime.<topic>-updates, realtime.<topic>2, realtime.tool-<topic>\n"));
     assert!(fmt_needs.contains("    realtime.<tool>.<topic>\n"));
+    assert!(fmt_needs.contains("    realtime.<topic>-updates\n"));
+    assert!(fmt_needs.contains("    realtime.<topic>2\n"));
+    assert!(fmt_needs.contains("    realtime.tool-<topic>\n"));
     assert!(
         primer_compile::read(&fmt_needs).refusals.is_empty(),
         "indented/embedded needs produced parse refusals:\n{fmt_needs}"

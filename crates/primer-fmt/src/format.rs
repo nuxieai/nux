@@ -689,14 +689,22 @@ fn should_space_between(
 ) -> bool {
     let prev_prev = curr_idx.checked_sub(2).and_then(|idx| tokens.get(idx));
 
+    // Inside a `needs` capability clause (`needs a, b.<x>-y, c.<z>2` or indented
+    // capability lines), each capability pattern is an indivisible token sequence
+    // with zero internal spaces: space ONLY after `needs` and after `,`.
+    if in_needs_clause && !(curr.kind == TokKind::Name && curr.text == "needs") {
+        if curr.kind == TokKind::Mark && curr.text == "," {
+            return false;
+        }
+        return (prev.kind == TokKind::Name && prev.text == "needs")
+            || (prev.kind == TokKind::Mark && prev.text == ",");
+    }
+
     // Never space right after opening delimiters, `.`, `?.`, `!`, or unary/vendor `-`.
     if prev.kind == TokKind::Mark {
         match prev.text.as_str() {
             "(" | "[" | "." | "?." | "!" => return false,
             "<" if angle_depth > 0 => return false,
-            ">" if in_needs_clause && curr.kind == TokKind::Name && !curr.had_space_before => {
-                return false;
-            }
             ":" | "::" if ctx == BlockContext::Style && curr_idx == 1 => return false,
             "=" => return last_was_spaced_eq,
             "-" => {
@@ -721,17 +729,7 @@ fn should_space_between(
     if curr.kind == TokKind::Mark {
         match curr.text.as_str() {
             ")" | "]" | "," | "." | "?." => return false,
-            "<" if is_generic_open => {
-                // Inside a `needs` clause, `<placeholder>` gets a leading space
-                // ONLY right after `needs` or `,` (preserving both
-                // `realtime.<tool>.<topic>` and embedded literal prefixes such
-                // as `realtime.tool_<tool>.<topic>`).
-                if in_needs_clause {
-                    return (prev.kind == TokKind::Name && prev.text == "needs")
-                        || (prev.kind == TokKind::Mark && prev.text == ",");
-                }
-                return false;
-            }
+            "<" if is_generic_open => return false,
             ">" if is_generic_close => return false,
             "=" => return is_spaced_eq,
             ":" => {
