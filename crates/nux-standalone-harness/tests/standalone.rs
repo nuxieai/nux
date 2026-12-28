@@ -1843,6 +1843,7 @@ component Screen
 
   state show_anchor = true
   state show_tip = false
+  state show_modal = false
   state active: option<enum<"email", "code">> = some("email")
   state email = ""
   state code = ""
@@ -1855,8 +1856,18 @@ component Screen
     show_tip = false
     on_dismiss
 
+  action toggle_modal
+    show_modal = not show_modal
+
+  action close_modal
+    show_modal = false
+
   action hide_anchor
     show_anchor = false
+
+  action hide_anchor_and_go_code
+    show_anchor = false
+    active = some("code")
 
   action set_email(v: string)
     email = v
@@ -1887,6 +1898,10 @@ component Screen
         text "Locked"
       button id="hide_anchor" press=hide_anchor
         text "Hide Anchor"
+      button id="hide_anchor_and_go_code" press=hide_anchor_and_go_code
+        text "Hide Anchor And Focus Code"
+      button id="open_modal" anchor="--modal" press=toggle_modal
+        text "Open Modal"
       button id="to_step2" press=on_next
         text "Step 2"
       if show_anchor
@@ -1900,6 +1915,14 @@ component Screen
               text "Done"
             button id="push_plain_inside" press=on_plain
               text "Leave"
+      if show_modal
+        overlay anchor="--modal" placement="bottom" trap-focus=true dismiss=close_modal
+          box id="modal_box"
+            text "Modal open" id="modal_text"
+            button id="close_tip_from_modal" press=close_tip
+              text "Close Tip"
+            button id="close_modal_btn" press=close_modal
+              text "Close Modal"
 "#;
 
     let test_pr = r#"test "declarative focus transitions, manual focus/blur, and Escape dismiss with focus restore"
@@ -1979,6 +2002,44 @@ test "anchor unmount auto-dismisses mounted overlay"
   tap "hide_anchor"
   expect missing "tip_text"
   expect state dismissed == 1
+
+test "anchor unmount in same action as explicit declarative focus keeps new focus"
+  event opened
+  expect route home
+  expect focused "email"
+  tap "info"
+  expect has "tip_text"
+  tap "hide_anchor_and_go_code"
+  expect missing "tip_text"
+  expect state dismissed == 1
+  expect focused "code"
+
+test "closing an unrelated overlay respects a still-mounted trap-focus overlay"
+  event opened
+  expect route home
+  // Action close of background tooltip while modal trap-focus=true holds focus
+  tap "info"
+  tap "open_modal"
+  expect has "tip_text"
+  expect has "modal_text"
+  focus "close_tip_from_modal"
+  expect focused "close_tip_from_modal"
+  tap "close_tip_from_modal"
+  expect missing "tip_text"
+  expect has "modal_text"
+  expect focused "close_tip_from_modal"
+  // Escape closing topmost tooltip opened above modal also keeps focus inside trapped modal
+  tap "info"
+  expect has "tip_text"
+  expect focused "close_tip_from_modal"
+  press key "Escape"
+  expect missing "tip_text"
+  expect has "modal_text"
+  expect focused "close_tip_from_modal"
+  // Closing the trapped modal itself restores focus to its anchor
+  tap "close_modal_btn"
+  expect missing "modal_text"
+  expect focused "open_modal"
 "#;
 
     let files = [("main.pr", main), ("main.test.pr", test_pr)];
@@ -1995,7 +2056,7 @@ test "anchor unmount auto-dismisses mounted overlay"
     let tested = test_folder(&built, &files, "overlay-focus");
     let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
     assert!(passed(&tested), "overlay/focus failures:\n{}", failures.join("\n\n"));
-    assert_eq!(tested.len(), 3);
+    assert_eq!(tested.len(), 5);
 
     // Focusing a disabled control fails cleanly.
     let disabled_test = r#"test "disabled control cannot take focus"
