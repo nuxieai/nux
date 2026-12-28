@@ -14,8 +14,8 @@ use std::sync::Arc;
 use nux_kernels::math::mat2d::Mat2D;
 use nux_render_api::shader_asset::{RSTB_MAGIC, RstbIndex};
 use nux_render_api::{
-    BlendMode, ColorInt, Factory, GpuCanvasShaderProvenance, ImageSampler,
-    MAX_SHADER_AGGREGATE_TARGET_BYTES as RENDER_MAX_SHADER_AGGREGATE_TARGET_BYTES,
+    BlendMode, ColorInt, DeferredFrameCommitToken, Factory, GpuCanvasShaderProvenance,
+    ImageSampler, MAX_SHADER_AGGREGATE_TARGET_BYTES as RENDER_MAX_SHADER_AGGREGATE_TARGET_BYTES,
     Mat2D as RenderMat2D, NuxFrameUniforms, OreContextHandle, PaintGlyphMeta, PaintVertex,
     RenderCanvasHandle, RenderCanvasPool, RenderImage, Renderer, ShaderGeometryKind,
     ShaderHookDrawGeometry, ShaderHookGpuCache, ShaderHookKind, ShaderHookPassParams,
@@ -212,6 +212,10 @@ pub(crate) struct CachedShaderRender {
     /// Strong handles keeping all bound user textures alive while cached so they
     /// cannot be deleted or pointer-ABA reused across frames.
     _retained_images: Vec<Rc<dyn RenderImage>>,
+    /// Producing deferred frame's commit token (`None` on immediate backends),
+    /// kept independent of read leases so cache hits never sample an output
+    /// whose producing frame was abandoned or failed replay.
+    commit_token: Option<Arc<DeferredFrameCommitToken>>,
 }
 
 impl CachedShaderRender {
@@ -3108,6 +3112,13 @@ impl ShaderTable {
                     && scissor_rect.is_none()
                     && !is_time_animated;
                 let retain_output = is_stateful_feedback || can_cache_static;
+                let current_token = if can_cache_static {
+                    factory
+                        .canvas_content_host()
+                        .and_then(|h| h.borrow().deferred_frame_commit_token())
+                } else {
+                    None
+                };
                 let candidate_key = if let (true, Some(ore)) = (can_cache_static, ore_opt.as_ref())
                 {
                     let (geom_tag, geom_a, geom_b) = match effective_geometry {
@@ -3163,6 +3174,7 @@ impl ShaderTable {
                         inputs_ubo: inputs_ubo.clone(),
                         texture_identities,
                         _retained_images: retained_images,
+                        commit_token: current_token.clone(),
                     })
                 } else {
                     None
@@ -3170,9 +3182,18 @@ impl ShaderTable {
 
                 // Fast path: reuse retained static GPU canvas without re-running the ORE
                 // shader pass when neither inputs, frame uniforms, dimensions, nor textures
-                // changed since the previous render AND the backing target has settled to
+                // changed since the previous render, the producing deferred frame committed
+                // (or is this exact open frame), AND the backing target has settled to
                 // exact `(pixel_w, pixel_h)` (allowing oversized post-resize targets to
                 // run `execute_pass` and shrink back to exact dimensions after 4 frames).
+                let cache_commit_ok = |cached: &CachedShaderRender| {
+                    cached.commit_token.as_ref().is_none_or(|tok| {
+                        tok.is_committed()
+                            || current_token
+                                .as_ref()
+                                .is_some_and(|cur| Arc::ptr_eq(tok, cur))
+                    })
+                };
                 if !entry_dirty
                     && let Some(ref ore) = ore_opt
                     && let Some(ref key) = candidate_key
@@ -3180,14 +3201,11 @@ impl ShaderTable {
                     && entry
                         .last_cached_render
                         .as_ref()
-                        .is_some_and(|cached| cached.matches(ore, key))
+                        .is_some_and(|cached| cached.matches(ore, key) && cache_commit_ok(cached))
                     && entry.surface_state.active_dimensions() == Some((pixel_w, pixel_h))
                     && entry.surface_state.backing_dimensions() == Some((pixel_w, pixel_h))
                     && let Some(canvas) = entry.surface_state.current_canvas().cloned()
                 {
-                    let current_token = factory
-                        .canvas_content_host()
-                        .and_then(|h| h.borrow().deferred_frame_commit_token());
                     entry
                         .surface_state
                         .record_deferred_use(current_token.as_ref());
@@ -3195,7 +3213,6 @@ impl ShaderTable {
                     final_canvas = Some(canvas);
                     active_dims = Some((pixel_w, pixel_h));
                     used_cached_render = true;
-                    new_cache_entry = candidate_key;
                 } else {
                     let allow_capacity_reuse =
                         matches!(role, ShaderNodeRole::Surface | ShaderNodeRole::Effect)
@@ -3378,7 +3395,9 @@ impl ShaderTable {
             entry.draw_count = entry.draw_count.saturating_add(1);
             entry.last_error = err;
             if succeeded {
-                entry.last_cached_render = new_cache_entry;
+                if !used_cached_render {
+                    entry.last_cached_render = new_cache_entry;
+                }
                 entry.last_rendered_size = Some((pixel_w, pixel_h));
             } else {
                 entry.last_cached_render = None;
