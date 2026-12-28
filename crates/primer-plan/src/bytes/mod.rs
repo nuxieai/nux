@@ -218,7 +218,7 @@
 //!
 //! ## Mode
 //!
-//! 1 newest, 2 queue, 3 parallel.
+//! 1 newest (`latest`), 2 queue, 3 parallel, 4 drop (default single-flight).
 //!
 //! ## Prop type
 //!
@@ -548,8 +548,10 @@ pub use write::Writer;
 /// `e.presented` and generalizes `presentationend=` across all six
 /// `presentation=` modes (UNIV-8989); version 41 adds `anchors` (`AnchorRow`)
 /// and `overlays` (`OverlayRow`) tables for component-/row-scoped anchored
-/// overlays alongside declarative control `focus=`/`blur=`.
-pub const PLAN_FORMAT_VERSION: u16 = 41;
+/// overlays alongside declarative control `focus=`/`blur=`; version 42 adds
+/// `Mode::Drop` (tag 4) as the single-flight default mutation concurrency mode
+/// alongside explicit `latest` (`Mode::Newest`, tag 1).
+pub const PLAN_FORMAT_VERSION: u16 = 42;
 
 /// The first four bytes of a plan.
 pub const PLAN_MAGIC: [u8; 4] = *b"PRMP";

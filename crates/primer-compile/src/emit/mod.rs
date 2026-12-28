@@ -2730,7 +2730,8 @@ impl<'p> Emit<'p> {
                 Err(Stop) => continue,
             };
             let mode = match mutation.mode {
-                None => primer_plan::Mode::Newest,
+                None => primer_plan::Mode::Drop,
+                Some(crate::syntax::Mode::Latest) => primer_plan::Mode::Newest,
                 Some(crate::syntax::Mode::Queue) => primer_plan::Mode::Queue,
                 Some(crate::syntax::Mode::Parallel) => primer_plan::Mode::Parallel,
             };

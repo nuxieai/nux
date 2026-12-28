@@ -1621,7 +1621,7 @@ fn mutations_hold(plan: &Plan, mutations: &[MutationRecord], budget: &mut Budget
         }
         let shape = match row.mode {
             Mode::Parallel => record.waiting.is_empty(),
-            Mode::Newest => record.out.len() <= 1 && record.waiting.is_empty(),
+            Mode::Drop | Mode::Newest => record.out.len() <= 1 && record.waiting.is_empty(),
             Mode::Queue => record.out.len() <= 1 && (record.waiting.is_empty() || !record.out.is_empty()),
         };
         let sent = record.out.iter().map(|out| out.ext).chain(record.waiting.iter().map(|waiting| waiting.ext));

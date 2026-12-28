@@ -2586,3 +2586,188 @@ fn mutation_then_and_else_pass_unwrapped_payloads_and_drain_queue() {
     assert_eq!(s4.record.slot(last_ok), Some(&Value::text("done!")));
     assert_eq!(Record::load(&plan, s4.record.save()).unwrap(), s4.record);
 }
+
+#[test]
+fn mode_drop_ignores_repeat_sends_preserves_first_answer_handles_two_sends_and_clears() {
+    let mut b = Builder::new("app", "drop_mode", 1);
+    let text = b.text();
+    let num = b.number();
+    let ans = b.shape(&[("label", text)]);
+    let failure_ty = b.failure_type();
+    let ok_count = b.slot("ok_count", num, |e| { e.number(0.0); });
+    let last_label = b.slot("last_label", text, |e| { e.text(""); });
+    let fail_count = b.slot("fail_count", num, |e| { e.number(0.0); });
+
+    let buy = b.declare_answered("buy", &[("sku", text)], Place::Client, ans);
+    let on_ok = b.action("on_ok", &[("res", ans)], &[ok_count, last_label], |e| {
+        e.slot(ok_count).number(1.0).add().store(ok_count);
+        e.param(0).field(0).store(last_label);
+    });
+    let on_fail = b.action("on_fail", &[("err", failure_ty)], &[fail_count], |e| {
+        e.slot(fail_count).number(1.0).add().store(fail_count);
+    });
+    let order = b.mutation_with_handlers("order", ans, Mode::Drop, Some(on_ok), true, Some(on_fail), true);
+
+    let main = b.component("Main");
+    let route = b.route("main", main, Presentation::Push);
+    let open = b.action("open", &[], &[], |e| { e.go(route, false); });
+    let send_a = b.action("send_a", &[], &[], |e| { e.text("sku-a").send_into(buy, order, 1); });
+    let send_b = b.action("send_b", &[], &[], |e| { e.text("sku-b").send_into(buy, order, 1); });
+    let send_twice = b.action("send_twice", &[], &[], |e| {
+        e.text("first").send_into(buy, order, 1);
+        e.text("second").send_into(buy, order, 1);
+    });
+    let reset = b.action("reset", &[], &[], |e| { e.clear_mutation(order); });
+    let h_a = b.handler(main, "send_a", &[], send_a, &[]);
+    let h_b = b.handler(main, "send_b", &[], send_b, &[]);
+    let h_twice = b.handler(main, "send_twice", &[], send_twice, &[]);
+    let h_reset = b.handler(main, "reset", &[], reset, &[]);
+    b.entry(open, &[]);
+
+    let provides = Provides::nothing().performing([("buy", Place::Client)]);
+    let plan = Plan::load(b.finish(), &provides).unwrap();
+    let started = step(&plan, Record::new(&plan, RecordId(1)).unwrap(), View::default(), start_event(&plan));
+    let instance = started.record.presented()[0].instance;
+
+    // 1. Two sends in the same action under Mode::Drop only issue the first call.
+    let gen0 = started.record.generation();
+    let s1 = step(
+        &plan,
+        started.record,
+        started.view,
+        Event {
+            now: Moment(10),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: gen0,
+            kind: EventKind::Scene { instance, path: vec![], heard: Heard::Handler(h_twice), values: vec![] },
+        },
+    );
+    let calls1: Vec<_> = s1.effects.iter().filter_map(|e| match e {
+        Effect::Call { id, arguments, .. } => Some((*id, arguments.clone())),
+        _ => None,
+    }).collect();
+    assert_eq!(calls1.len(), 1, "Mode::Drop must emit only the first call when two sends run in one action");
+    assert_eq!(calls1[0].1, vec![Value::text("first")]);
+    assert_eq!(s1.record.mutations()[0].out.len(), 1);
+    assert!(s1.record.mutations()[0].waiting.is_empty());
+
+    // 2. A repeat send while pending is ignored cleanly: no Call effect, first CallId preserved.
+    let first_id = calls1[0].0;
+    let gen1 = s1.record.generation();
+    let s2 = step(
+        &plan,
+        s1.record,
+        s1.view,
+        Event {
+            now: Moment(20),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: gen1,
+            kind: EventKind::Scene { instance, path: vec![], heard: Heard::Handler(h_b), values: vec![] },
+        },
+    );
+    assert!(!s2.effects.iter().any(|e| matches!(e, Effect::Call { .. })), "repeat send while pending must not emit a Call");
+    assert_eq!(s2.record.mutations()[0].out.len(), 1);
+    assert_eq!(s2.record.mutations()[0].out[0].id, first_id);
+
+    // 3. The original in-flight call's answer still lands and runs `then`.
+    let gen2 = s2.record.generation();
+    let s3 = step(
+        &plan,
+        s2.record,
+        s2.view,
+        Event {
+            now: Moment(30),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: gen2,
+            kind: EventKind::Reply { call: first_id, reply: Reply::Value(vec![Value::text("first-ok")]) },
+        },
+    );
+    assert_eq!(s3.record.slot(ok_count), Some(&Value::number(1.0).unwrap()));
+    assert_eq!(s3.record.slot(last_label), Some(&Value::text("first-ok")));
+    assert!(!s3.record.mutations()[0].pending());
+
+    // 4. Failure followed by retry clears failure on accepted retry and runs `then`.
+    let gen3 = s3.record.generation();
+    let s4 = step(
+        &plan,
+        s3.record,
+        s3.view,
+        Event {
+            now: Moment(40),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: gen3,
+            kind: EventKind::Scene { instance, path: vec![], heard: Heard::Handler(h_a), values: vec![] },
+        },
+    );
+    let fail_id = s4.effects.iter().find_map(|e| match e { Effect::Call { id, .. } => Some(*id), _ => None }).unwrap();
+    let gen4 = s4.record.generation();
+    let s5 = step(
+        &plan,
+        s4.record,
+        s4.view,
+        Event {
+            now: Moment(50),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: gen4,
+            kind: EventKind::Reply {
+                call: fail_id,
+                reply: Reply::Failure(Failure { code: FailureCode::Offline, reason: "net".into(), message: "off".into() }),
+            },
+        },
+    );
+    assert!(s5.record.mutations()[0].failure.is_some());
+    assert_eq!(s5.record.slot(fail_count), Some(&Value::number(1.0).unwrap()));
+
+    let gen5 = s5.record.generation();
+    let s6 = step(
+        &plan,
+        s5.record,
+        s5.view,
+        Event {
+            now: Moment(60),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: gen5,
+            kind: EventKind::Scene { instance, path: vec![], heard: Heard::Handler(h_b), values: vec![] },
+        },
+    );
+    assert!(s6.record.mutations()[0].failure.is_none(), "accepted retry must clear prior failure");
+    let retry_id = s6.effects.iter().find_map(|e| match e { Effect::Call { id, .. } => Some(*id), _ => None }).unwrap();
+
+    // 5. Explicit `clear` while pending allows a fresh call afterward.
+    let gen6 = s6.record.generation();
+    let s7 = step(
+        &plan,
+        s6.record,
+        s6.view,
+        Event {
+            now: Moment(70),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: gen6,
+            kind: EventKind::Scene { instance, path: vec![], heard: Heard::Handler(h_reset), values: vec![] },
+        },
+    );
+    assert!(!s7.record.mutations()[0].pending());
+    let gen7 = s7.record.generation();
+    let s8 = step(
+        &plan,
+        s7.record,
+        s7.view,
+        Event {
+            now: Moment(80),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: gen7,
+            kind: EventKind::Scene { instance, path: vec![], heard: Heard::Handler(h_a), values: vec![] },
+        },
+    );
+    let after_reset_id = s8.effects.iter().find_map(|e| match e { Effect::Call { id, .. } => Some(*id), _ => None }).expect("send after clear must dispatch");
+    assert_ne!(after_reset_id, retry_id);
+    assert_eq!(Record::load(&plan, s8.record.save()).unwrap(), s8.record);
+}

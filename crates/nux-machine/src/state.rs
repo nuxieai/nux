@@ -358,10 +358,14 @@ impl MutationRecord {
         self.out.len().saturating_add(self.waiting.len())
     }
 
-    /// Whether a send into it now is made at once: always, but for a
-    /// `queue` with a send out or waiting.
+    /// Whether a send into it now is made at once: always for `latest` and
+    /// `parallel`, and only while not pending for single-flight (`drop`) and
+    /// `queue`.
     pub(crate) fn makes_now(&self, mode: Mode) -> bool {
-        mode != Mode::Queue || !self.pending()
+        match mode {
+            Mode::Newest | Mode::Parallel => true,
+            Mode::Drop | Mode::Queue => !self.pending(),
+        }
     }
 
     /// Whether its next waiting send is made now: nothing is out and one
@@ -371,10 +375,12 @@ impl MutationRecord {
     }
 
     /// A send of `ext` into it, at position `at`. With `id` it is made under
-    /// it (`makes_now`), the newest replacing a send out, whose answer is
-    /// then dropped when it comes; its arguments come back for its call.
-    /// Without, it waits its turn with them. Either way the failure is
-    /// cleared. With `undo`, what it replaced is kept there.
+    /// it (`makes_now`), `latest` (`Mode::Newest`) replacing a send out whose
+    /// answer is then dropped when it comes; its arguments come back for its
+    /// call. Without `id`, single-flight (`Mode::Drop`) ignores the repeat
+    /// send cleanly as a no-op, while `queue` buffers it to wait its turn.
+    /// Accepted sends clear any prior failure. With `undo`, what it replaced
+    /// is kept there.
     pub(crate) fn send(
         &mut self,
         at: usize,
@@ -384,6 +390,9 @@ impl MutationRecord {
         arguments: Vec<Value>,
         mut undo: Option<&mut Vec<Undo>>,
     ) -> Option<Vec<Value>> {
+        if mode == Mode::Drop && id.is_none() {
+            return None;
+        }
         let failure = self.failure.take();
         keep(&mut undo, Undo::Failure(at, failure));
         match (mode, id) {
@@ -392,7 +401,7 @@ impl MutationRecord {
                 keep(&mut undo, Undo::Out(at, before));
                 Some(arguments)
             }
-            (Mode::Queue | Mode::Parallel, Some(id)) => {
+            (Mode::Drop | Mode::Queue | Mode::Parallel, Some(id)) => {
                 self.out.push(Out { id, ext });
                 keep(&mut undo, Undo::PushedOut(at));
                 Some(arguments)

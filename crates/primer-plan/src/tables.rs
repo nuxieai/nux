@@ -386,22 +386,26 @@ pub enum AnsweredBy {
 /// What a mutation does with a second send while one is out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// The newest wins: the send out before it is let go, and its answer is
-    /// dropped when it comes. Its call is still performed.
+    /// Single-flight (default): a repeat send while one is pending is ignored
+    /// cleanly, preserving the in-flight call and its answer/failure callbacks.
+    Drop,
+    /// `latest`: the newest wins — the send out before it is let go, and its
+    /// answer is dropped when it comes. Its call is still performed.
     Newest,
-    /// Sends wait their turn: each is made once the one before it is
-    /// answered, or failed, and its `then` has run.
+    /// `queue`: sends wait their turn; each is made once the one before it is
+    /// answered, or failed, and its `then`/`else` has run.
     Queue,
-    /// Every send is made at once; the last answer to arrive is what the
-    /// place holds.
+    /// `parallel`: every send is made at once; the last answer to arrive is
+    /// what the place holds.
     Parallel,
 }
 
 impl Mode {
-    /// The word the language uses, or `newest` for none written.
+    /// The word the language uses, or `drop` for none written.
     pub fn name(self) -> &'static str {
         match self {
-            Mode::Newest => "newest",
+            Mode::Drop => "drop",
+            Mode::Newest => "latest",
             Mode::Queue => "queue",
             Mode::Parallel => "parallel",
         }

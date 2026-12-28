@@ -2651,7 +2651,9 @@ impl Reader<'_> {
                 cursor.expect(words::COLON)?;
                 let is = cursor.a_type()?;
                 let at = cursor.here();
-                let mode = if cursor.eat_word(words::QUEUE) {
+                let mode = if cursor.eat_word(words::LATEST) {
+                    Some(ModeAt { mode: Mode::Latest, span: cursor.since(at) })
+                } else if cursor.eat_word(words::QUEUE) {
                     Some(ModeAt { mode: Mode::Queue, span: cursor.since(at) })
                 } else if cursor.eat_word(words::PARALLEL) {
                     Some(ModeAt { mode: Mode::Parallel, span: cursor.since(at) })
