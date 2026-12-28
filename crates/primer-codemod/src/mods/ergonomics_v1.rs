@@ -711,9 +711,9 @@ fn dedent_line_block(
     let mut line = start_line;
     while line <= end_line {
         let text = line_text(source, line)?;
-        let trimmed = text.trim_start_matches(' ');
-        if !trimmed.trim().is_empty() {
-            let leading = text.len().saturating_sub(trimmed.len());
+        let trimmed = text.trim_start();
+        if !trimmed.is_empty() {
+            let leading = text.len().saturating_sub(text.trim_start_matches(' ').len());
             if trimmed.starts_with("//") {
                 comment_min_indent = Some(match comment_min_indent {
                     Some(cur) => cur.min(leading),
@@ -739,11 +739,11 @@ fn dedent_line_block(
         if idx > 0 {
             out.push_str(nl);
         }
-        if text.trim().is_empty() {
+        let trimmed = text.trim_start();
+        if trimmed.is_empty() {
             continue;
         }
-        let trimmed = text.trim_start_matches(' ');
-        let leading = text.len().saturating_sub(trimmed.len());
+        let leading = text.len().saturating_sub(text.trim_start_matches(' ').len());
         let stripped = if leading >= base {
             text.get(base..).unwrap_or(trimmed)
         } else {
