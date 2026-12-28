@@ -378,6 +378,9 @@ impl ArtboardOccurrence {
 pub(crate) struct DeferredDestroyDrain {
     session: RefCell<nux_renderer::deferred::cmd::deferred_session::DeferredSession>,
     replayer: Rc<RefCell<nux_renderer::deferred::cmd::deferred_replayer::DeferredReplayer>>,
+    /// Number of live `NuxFile` and `ArtboardOccurrence` bindings on this
+    /// renderer generation that can still consume unreplayed commands.
+    active_owners: Cell<usize>,
     // Declared last so `session` and `replayer` drop their GPU resource
     // handles strictly before the native Vulkan context/manager drops.
     #[cfg(feature = "android-vulkan")]
@@ -397,6 +400,7 @@ impl DeferredDestroyDrain {
         Rc::new(Self {
             session: RefCell::new(session),
             replayer,
+            active_owners: Cell::new(0),
             #[cfg(feature = "android-vulkan")]
             vulkan_reclaim: None,
         })
@@ -411,8 +415,20 @@ impl DeferredDestroyDrain {
         Rc::new(Self {
             session: RefCell::new(session),
             replayer,
+            active_owners: Cell::new(0),
             vulkan_reclaim: Some(native),
         })
+    }
+
+    fn acquire_owner(&self) {
+        self.active_owners
+            .set(self.active_owners.get().saturating_add(1));
+    }
+
+    fn release_owner(&self) {
+        let current = self.active_owners.get();
+        debug_assert!(current > 0, "deferred owner lease count underflow");
+        self.active_owners.set(current.saturating_sub(1));
     }
 
     pub(crate) fn drain(&self) {
@@ -422,31 +438,124 @@ impl DeferredDestroyDrain {
         let Ok(mut replayer) = self.replayer.try_borrow_mut() else {
             return;
         };
+        let active_owners = self.active_owners.get();
         let has_unreplayed = session.has_unreplayed_non_destroy_commands();
-        let pending = if has_unreplayed {
+        let (pending, retire_canvases) = if active_owners == 0 {
+            // No live file or artboard occurrence remains on this renderer
+            // generation to consume any unreplayed recording. Discard abandoned
+            // commands/blobs and drain every pending destroy immediately.
+            (session.discard_unreplayed_and_take_pending_destroys(), true)
+        } else if has_unreplayed {
             // Another live file or script has recorded commands that have not
             // yet replayed and may still reference resources whose handles were
             // dropped after `reset_frame()`. Replay only the pre-reset destroy
             // prefix (guaranteed unreachable by post-reset commands) and defer
             // newly-queued destroys to the next frame's chronological replay.
-            session.take_reset_pending_destroys()
+            (session.take_reset_pending_destroys(), false)
         } else {
-            session.take_pending_destroys()
+            (session.take_pending_destroys(), true)
         };
         if !pending.empty() {
             replayer.replay_destroys(&pending.commands, &pending.ore_commands);
-            if !has_unreplayed {
-                // Replaying paint or ORE wrapped-canvas destroys can drop the
-                // last reference to a deferred RenderCanvas backing and enqueue
-                // its texture/target in `CanvasRetirer`.
-                drop(session.take_retired_canvas_backings());
-            }
+        }
+        if retire_canvases {
+            // Replaying paint or ORE wrapped-canvas destroys can drop the last
+            // reference to a deferred RenderCanvas backing and enqueue its
+            // texture/target in `CanvasRetirer`.
+            drop(session.take_retired_canvas_backings());
         }
         #[cfg(feature = "android-vulkan")]
         if let Some(native) = &self.vulkan_reclaim
             && let Ok(native) = native.try_borrow()
         {
             native.reclaim_completed_resources();
+        }
+    }
+}
+
+/// RAII lease tracking one live `NuxFile` or `ArtboardOccurrence` bound to a
+/// deferred renderer generation.
+#[cfg(any(
+    all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
+    feature = "android-vulkan"
+))]
+pub(crate) struct DeferredOwnerLease {
+    drain: std::rc::Weak<DeferredDestroyDrain>,
+}
+
+#[cfg(any(
+    all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
+    feature = "android-vulkan"
+))]
+impl DeferredOwnerLease {
+    pub(crate) fn new(drain: std::rc::Weak<DeferredDestroyDrain>) -> Self {
+        if let Some(drain) = drain.upgrade() {
+            drain.acquire_owner();
+        }
+        Self { drain }
+    }
+
+    fn weak_drain(&self) -> std::rc::Weak<DeferredDestroyDrain> {
+        std::rc::Weak::clone(&self.drain)
+    }
+}
+
+#[cfg(any(
+    all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
+    feature = "android-vulkan"
+))]
+impl Clone for DeferredOwnerLease {
+    fn clone(&self) -> Self {
+        Self::new(std::rc::Weak::clone(&self.drain))
+    }
+}
+
+#[cfg(any(
+    all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
+    feature = "android-vulkan"
+))]
+impl Drop for DeferredOwnerLease {
+    fn drop(&mut self) {
+        if let Some(drain) = self.drain.upgrade() {
+            drain.release_owner();
+        }
+    }
+}
+
+/// Non-owning handle extracted before dropping a scene owner so teardown can
+/// drain after the owner's `DeferredOwnerLease` has been released.
+enum DeferredDrainTarget {
+    None,
+    #[cfg(any(
+        all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
+        feature = "android-vulkan"
+    ))]
+    Deferred {
+        domain: Arc<RendererDomain>,
+        generation: u64,
+        drain: std::rc::Weak<DeferredDestroyDrain>,
+    },
+}
+
+impl DeferredDrainTarget {
+    fn drain(self) {
+        match self {
+            Self::None => {}
+            #[cfg(any(
+                all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
+                feature = "android-vulkan"
+            ))]
+            Self::Deferred {
+                domain,
+                generation,
+                drain,
+            } => {
+                if domain.generation.load(std::sync::atomic::Ordering::Relaxed) == generation
+                    && let Some(drain) = drain.upgrade()
+                {
+                    drain.drain();
+                }
+            }
         }
     }
 }
@@ -465,45 +574,45 @@ enum RendererDomainBinding {
     Metal {
         domain: Arc<RendererDomain>,
         generation: u64,
-        destroy_drain: std::rc::Weak<DeferredDestroyDrain>,
+        owner_lease: DeferredOwnerLease,
     },
     #[cfg(feature = "android-vulkan")]
     AndroidVulkan {
         domain: Arc<RendererDomain>,
         generation: u64,
-        destroy_drain: std::rc::Weak<DeferredDestroyDrain>,
+        owner_lease: DeferredOwnerLease,
     },
 }
 
 impl RendererDomainBinding {
-    fn drain_pending_destroys(&self) {
+    fn drain_target(&self) -> DeferredDrainTarget {
         match self {
-            Self::Callbacks { .. } => {}
+            Self::Callbacks { .. } => DeferredDrainTarget::None,
             #[cfg(all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")))]
             Self::Metal {
                 domain,
                 generation,
-                destroy_drain,
-            } => {
-                if domain.generation.load(std::sync::atomic::Ordering::Relaxed) == *generation
-                    && let Some(drain) = destroy_drain.upgrade()
-                {
-                    drain.drain();
-                }
-            }
+                owner_lease,
+            } => DeferredDrainTarget::Deferred {
+                domain: Arc::clone(domain),
+                generation: *generation,
+                drain: owner_lease.weak_drain(),
+            },
             #[cfg(feature = "android-vulkan")]
             Self::AndroidVulkan {
                 domain,
                 generation,
-                destroy_drain,
-            } => {
-                if domain.generation.load(std::sync::atomic::Ordering::Relaxed) == *generation
-                    && let Some(drain) = destroy_drain.upgrade()
-                {
-                    drain.drain();
-                }
-            }
+                owner_lease,
+            } => DeferredDrainTarget::Deferred {
+                domain: Arc::clone(domain),
+                generation: *generation,
+                drain: owner_lease.weak_drain(),
+            },
         }
+    }
+
+    fn drain_pending_destroys(&self) {
+        self.drain_target().drain();
     }
 }
 
@@ -2633,9 +2742,9 @@ pub unsafe extern "C" fn nux_file_free(file: *mut NuxFile) -> NuxStatus {
             return status;
         }
         let file = unsafe { Box::from_raw(file) };
-        let domain = file.renderer_domain.clone();
+        let drain = file.renderer_domain.drain_target();
         drop(file);
-        domain.drain_pending_destroys();
+        drain.drain();
         NuxStatus::Ok
     })
 }
@@ -2931,9 +3040,9 @@ pub unsafe extern "C" fn nux_artboard_instance_free(
             return status;
         }
         let instance = unsafe { Box::from_raw(instance) };
-        let domain = instance.occurrence.renderer_domain.clone();
+        let drain = instance.occurrence.renderer_domain.drain_target();
         drop(instance);
-        domain.drain_pending_destroys();
+        drain.drain();
         NuxStatus::Ok
     })
 }
@@ -5198,9 +5307,9 @@ pub unsafe extern "C" fn nux_player_free(player: *mut NuxPlayer) -> NuxStatus {
             return status;
         }
         let player = unsafe { Box::from_raw(player) };
-        let domain = player.artboard.renderer_domain.clone();
+        let drain = player.artboard.renderer_domain.drain_target();
         drop(player);
-        domain.drain_pending_destroys();
+        drain.drain();
         NuxStatus::Ok
     })
 }
@@ -5338,9 +5447,9 @@ pub unsafe extern "C" fn nux_state_machine_instance_free(
             return status;
         }
         let state_machine = unsafe { Box::from_raw(state_machine) };
-        let domain = state_machine.occurrence.renderer_domain.clone();
+        let drain = state_machine.occurrence.renderer_domain.drain_target();
         drop(state_machine);
-        domain.drain_pending_destroys();
+        drain.drain();
         NuxStatus::Ok
     })
 }

@@ -522,6 +522,15 @@ pub(crate) trait ExactSourceBackend: 'static {
     /// before flushing a 2D pass.
     fn prepare_for_2d_flush(&mut self) {}
 
+    /// Reserves a non-zero `(current_frame_number, safe_frame_number)` serial
+    /// pair for a standalone offscreen canvas flush whose caller passed
+    /// default/zero flush serials. Backends whose `GPUResourceManager` reclaims
+    /// caught-up frames immediately must advance `current > safe` before
+    /// recording so temporary pass resources stay alive until submission.
+    fn prepare_standalone_canvas_flush(&mut self) -> Result<(u64, u64), RendererError> {
+        Ok((0, 0))
+    }
+
     /// Invoked after `RenderContext::scrubStateAfterOreExecutable` completes.
     fn on_scrubbed_state_after_ore(&mut self) {}
 
@@ -1272,6 +1281,13 @@ impl<B: ExactSourceBackend> RenderCanvasFrame for ExactSourceRenderCanvasFrame<B
         }
         let mut backend = self.backend.borrow_mut();
         backend.prepare_for_2d_flush();
+        let (current_frame_number, safe_frame_number) = if resources.current_frame_number == 0 {
+            backend
+                .prepare_standalone_canvas_flush()
+                .map_err(|error| RenderCanvasError::new(error.to_string()))?
+        } else {
+            (resources.current_frame_number, resources.safe_frame_number)
+        };
         let context = unsafe { Pin::get_unchecked_mut(backend.context_mut()) };
         // SAFETY: this frame retains the nonnull source canvas returned by the
         // same context and has exclusive finish ownership of the active frame.
@@ -1281,8 +1297,8 @@ impl<B: ExactSourceBackend> RenderCanvasFrame for ExactSourceRenderCanvasFrame<B
                 canvas,
                 crate::mechanical_port::source::renderer::include::rive::renderer::render_context_hpp::FlushResources {
                     externalCommandBuffer: resources.external_command_buffer,
-                    currentFrameNumber: resources.current_frame_number,
-                    safeFrameNumber: resources.safe_frame_number,
+                    currentFrameNumber: current_frame_number,
+                    safeFrameNumber: safe_frame_number,
                     ..Default::default()
                 },
                 true,
@@ -1297,13 +1313,20 @@ impl<B: ExactSourceBackend> RenderCanvasFrame for ExactSourceRenderCanvasFrame<B
         }
         let mut backend = self.backend.borrow_mut();
         backend.prepare_for_2d_flush();
+        let (current_frame_number, safe_frame_number) = backend
+            .prepare_standalone_canvas_flush()
+            .map_err(|error| RenderCanvasError::new(error.to_string()))?;
         let context = unsafe { Pin::get_unchecked_mut(backend.context_mut()) };
         // SAFETY: this frame retains the nonnull source canvas and owns the active pass.
         let canvas = unsafe { &mut *self.source.get() };
         unsafe {
             context.finishRenderCanvasWithResourcesExecutable(
                 canvas,
-                crate::mechanical_port::source::renderer::include::rive::renderer::render_context_hpp::FlushResources::default(),
+                crate::mechanical_port::source::renderer::include::rive::renderer::render_context_hpp::FlushResources {
+                    currentFrameNumber: current_frame_number,
+                    safeFrameNumber: safe_frame_number,
+                    ..Default::default()
+                },
                 true,
             );
         }

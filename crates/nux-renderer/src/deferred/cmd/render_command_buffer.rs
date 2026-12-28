@@ -120,6 +120,12 @@ impl RenderCommandBuffer {
             .get(..end)
             .map_or_else(Vec::new, <[u8]>::to_vec)
     }
+    pub fn take_reset_destroys_and_clear(&mut self) -> Vec<u8> {
+        debug_assert!(!self.has_non_destroy_commands);
+        let bytes = self.take_reset_destroys_prefix();
+        self.stream.clear_bytes();
+        bytes
+    }
     pub fn reset(&mut self) {
         self.stream.clear_bytes();
         self.reset_destroys_end = 0;

@@ -2,10 +2,10 @@
 //! the same retained factory, handle admission and deferred scene recording.
 
 use super::{
-    HandleKind, NuxCapiResult, NuxFile, NuxPlayer, NuxStatus, PendingHandlePublication,
-    RendererDomain, RendererDomainBinding, enter_handle, enter_occurrence, ffi_guard,
-    ffi_guard_with_handle_result, ffi_guard_with_result, publish_result, register_handle,
-    remove_handle,
+    DeferredOwnerLease, HandleKind, NuxCapiResult, NuxFile, NuxPlayer, NuxStatus,
+    PendingHandlePublication, RendererDomain, RendererDomainBinding, enter_handle,
+    enter_occurrence, ffi_guard, ffi_guard_with_handle_result, ffi_guard_with_result,
+    publish_result, register_handle, remove_handle,
 };
 use nux::PersistentFactory;
 use nux::render_api::Mat2D;
@@ -189,7 +189,7 @@ pub unsafe extern "C" fn nux_file_new_empty_android_vulkan(
             RendererDomainBinding::AndroidVulkan {
                 domain: Arc::clone(&renderer.domain),
                 generation,
-                destroy_drain,
+                owner_lease: DeferredOwnerLease::new(destroy_drain),
             },
         ) {
             Ok(file) => {
@@ -2629,6 +2629,61 @@ end
                 assert_eq!(
                     purgatory_len, 0,
                     "cycle {cycle}: Android Vulkan teardown must reclaim retired allocations from GPUResourceManager purgatory"
+                );
+            }
+
+            // Closing an unrendered file with a registered image must discard
+            // the abandoned DecodeImage blob and drain pending destroys.
+            let abandoned_name = crate::NuxStringView {
+                data: b"abandoned.png".as_ptr().cast(),
+                len: 13,
+            };
+            for cycle in 0..2 {
+                let mut file = ptr::null_mut();
+                let mut file_result = ptr::null_mut();
+                assert_eq!(
+                    nux_file_new_empty_android_vulkan(
+                        renderer,
+                        16.0,
+                        16.0,
+                        &raw mut file,
+                        &raw mut file_result,
+                    ),
+                    NuxStatus::Ok
+                );
+                assert_eq!(nux_capi_result_free(file_result), NuxStatus::Ok);
+                assert_eq!(
+                    nux_file_register_image(
+                        file,
+                        abandoned_name,
+                        png_bytes.as_ptr(),
+                        png_bytes.len(),
+                        0.0,
+                        0.0,
+                    ),
+                    NuxStatus::Ok
+                );
+                assert_eq!(nux_file_free(file), NuxStatus::Ok);
+                let (stream_after, cache_len, pending_empty) = {
+                    let state = (&*renderer).state.borrow();
+                    let factory = state.factory.borrow();
+                    let stream_after = factory.session.stream_bytes();
+                    let cache_len = factory.session.live_image_cache_len();
+                    let mut session = factory.session.clone();
+                    let empty = session.take_pending_destroys().empty();
+                    (stream_after, cache_len, empty)
+                };
+                assert_eq!(
+                    stream_after, 0,
+                    "abandoned cycle {cycle}: Android Vulkan teardown must discard abandoned image blobs"
+                );
+                assert_eq!(
+                    cache_len, 0,
+                    "abandoned cycle {cycle}: Android Vulkan teardown must prune dead image cache entries"
+                );
+                assert!(
+                    pending_empty,
+                    "abandoned cycle {cycle}: Android Vulkan teardown must leave 0 pending destroys"
                 );
             }
 

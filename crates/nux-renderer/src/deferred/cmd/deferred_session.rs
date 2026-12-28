@@ -1095,6 +1095,63 @@ impl DeferredSession {
             ore_commands,
         }
     }
+    /// Discards abandoned unreplayed commands, blobs, and routing state when no
+    /// live scene owner remains that can consume the recording, and returns
+    /// every pending destroy (pre-reset prefix plus all newly dropped handles)
+    /// while leaving both command streams empty.
+    pub fn discard_unreplayed_and_take_pending_destroys(&mut self) -> PendingDestroyBytes {
+        let mut commands = self
+            .command_buffer()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_reset_destroys_prefix();
+        let mut ore_commands = self
+            .ore_context
+            .borrow()
+            .stream()
+            .borrow_mut()
+            .takeResetDestroysPrefix();
+
+        // Reset both streams and routing state WITHOUT folding discarded
+        // unreplayed ORE commands into `ore_tracker`. `reset_frame()` /
+        // `resetFrame()` reclaim oversized blob capacities, prune dead image
+        // cache entries, and drain all pending destroys into the fresh
+        // pure-destroy reset prefixes.
+        self.factory.borrow_mut().reset_frame();
+        self.ore_context.borrow_mut().resetFrame();
+        drop(self.canvas_retirer.take());
+        self.routing.borrow_mut().reset_frame();
+        self.targets.borrow_mut().open.clear();
+        self.canvas_renderers.borrow_mut().clear();
+        for shadow in self.screen_shadows.borrow().values() {
+            reset_shadow(shadow);
+        }
+
+        let fresh_commands = self
+            .command_buffer()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_reset_destroys_and_clear();
+        let fresh_ore_commands = self
+            .ore_context
+            .borrow()
+            .stream()
+            .borrow_mut()
+            .takeResetDestroysAndClear();
+        commands.extend_from_slice(&fresh_commands);
+        ore_commands.extend_from_slice(&fresh_ore_commands);
+        if !ore_commands.is_empty() {
+            self.routing
+                .borrow_mut()
+                .ore_tracker
+                .advance_slice(&ore_commands, &[], &mut |_| None);
+        }
+
+        PendingDestroyBytes {
+            commands,
+            ore_commands,
+        }
+    }
     pub fn live_image_cache_len(&self) -> usize {
         self.factory.borrow().live_image_cache_len()
     }
