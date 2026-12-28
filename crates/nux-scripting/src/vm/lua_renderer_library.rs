@@ -11,6 +11,7 @@ use std::{
 use super::command_server::PersistentRenderContext;
 use super::lua_canvas::ScriptedCanvas;
 use super::lua_paint::PaintCache;
+use super::lua_path::PathCache;
 use super::view_model::ScriptViewModelFrameContext;
 
 #[derive(Clone, Default)]
@@ -20,6 +21,7 @@ pub(crate) struct RendererBindings {
     open_canvas_frames: Rc<RefCell<OpenCanvasFrames>>,
     fast: Rc<BindingsFastState>,
     paint_cache: Rc<RefCell<PaintCache>>,
+    path_cache: Rc<RefCell<PathCache>>,
 }
 
 struct BindingsFastState {
@@ -31,6 +33,7 @@ struct BindingsFastState {
     has_factory_frame_id: Cell<bool>,
     factory_epoch: Cell<u64>,
     next_factory_epoch: Cell<u64>,
+    reconciler_installed: Cell<bool>,
 }
 
 impl Default for BindingsFastState {
@@ -44,6 +47,7 @@ impl Default for BindingsFastState {
             has_factory_frame_id: Cell::new(false),
             factory_epoch: Cell::new(0),
             next_factory_epoch: Cell::new(1),
+            reconciler_installed: Cell::new(false),
         }
     }
 }
@@ -80,6 +84,7 @@ impl RendererBindings {
             open_canvas_frames: Rc::default(),
             fast: Rc::default(),
             paint_cache: Rc::default(),
+            path_cache: Rc::default(),
         }
     }
 
@@ -94,7 +99,10 @@ impl RendererBindings {
             // runs so installation stays borrow-safe when another clone holds a borrow.
             self.fast.has_factory_frame_id.set(false);
             if let Ok(mut cache) = self.paint_cache.try_borrow_mut() {
-                cache.clear();
+                cache.reset_for_epoch(epoch);
+            }
+            if let Ok(mut cache) = self.path_cache.try_borrow_mut() {
+                cache.reset_for_epoch(epoch);
             }
         }
         Ok(())
@@ -151,6 +159,11 @@ impl RendererBindings {
     #[inline]
     pub(super) fn paint_cache(&self) -> &Rc<RefCell<PaintCache>> {
         &self.paint_cache
+    }
+
+    #[inline]
+    pub(super) fn path_cache(&self) -> &Rc<RefCell<PathCache>> {
+        &self.path_cache
     }
 
     pub(crate) fn register_open_canvas_frame(&self, canvas: Rc<RefCell<ScriptedCanvas>>) {
@@ -219,6 +232,44 @@ impl RendererBindings {
         lua.with_vm(|vm| {
             let mut install = || -> std::result::Result<(), crate::luau::vm::Error> {
                 vm.set_app_data(self.clone());
+                if !self.fast.reconciler_installed.replace(true) {
+                    let budget = super::host_memory_budget::HostMemoryBudget::for_vm(vm);
+                    let weak_paths = Rc::downgrade(&self.path_cache);
+                    let weak_paints = Rc::downgrade(&self.paint_cache);
+                    let budget_for_hook = budget.clone();
+                    budget.add_local_reconciler(move |needed_bytes| {
+                        let paths_opt = weak_paths.upgrade();
+                        let paints_opt = weak_paints.upgrade();
+                        if paths_opt.is_none() && paints_opt.is_none() {
+                            return false;
+                        }
+                        if needed_bytes == 0 {
+                            return true;
+                        }
+                        if let Some(paths) = paths_opt {
+                            let evicted = paths
+                                .try_borrow_mut()
+                                .map(|mut cache| {
+                                    cache.evict_for_budget(needed_bytes, &budget_for_hook)
+                                })
+                                .unwrap_or_default();
+                            drop(evicted);
+                        }
+                        if budget_for_hook
+                            .limit()
+                            .saturating_sub(budget_for_hook.used())
+                            < needed_bytes
+                            && let Some(paints) = paints_opt
+                        {
+                            let evicted = paints
+                                .try_borrow_mut()
+                                .map(|mut cache| cache.evict_retained_gradients())
+                                .unwrap_or_default();
+                            drop(evicted);
+                        }
+                        true
+                    });
+                }
                 super::lua_color::install_vm(vm)?;
                 super::lua_mat2d::install_vm(vm)?;
                 super::lua_path::install_vm(vm)?;
@@ -316,16 +367,21 @@ impl RendererBindings {
         let changed = self.render_context.adopt(factory);
         self.fast.has_persistent_context.set(installed);
         if changed {
-            if installed {
+            let new_epoch = if installed {
                 let epoch = self.fast.next_factory_epoch.get();
                 self.fast.next_factory_epoch.set(epoch.wrapping_add(1).max(1));
                 self.fast.factory_epoch.set(epoch);
+                epoch
             } else {
                 self.fast.factory_epoch.set(0);
-            }
+                0
+            };
             self.fast.has_factory_frame_id.set(false);
             if let Ok(mut cache) = self.paint_cache.try_borrow_mut() {
-                cache.clear();
+                cache.reset_for_epoch(new_epoch);
+            }
+            if let Ok(mut cache) = self.path_cache.try_borrow_mut() {
+                cache.reset_for_epoch(new_epoch);
             }
         }
         if self.render_context_is_late_bound()

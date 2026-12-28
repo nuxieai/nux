@@ -30,13 +30,67 @@ const PAINT_METHODS_KEY: &str = "nuxie.paint.methods";
 /// Maximum resident entries in the per-VM `Paint.with` cache.
 const PAINT_CACHE_CAPACITY: usize = 256;
 /// Maximum detached prior-frame paints retained for in-place cross-frame reuse
-/// when Luau's incremental GC collects transient `Paint.with` handles after
-/// eviction.
+/// when Luau's incremental GC collects transient `Paint.with` / `Paint.new` /
+/// `Paint:copy` handles.
 const PAINT_FREE_POOL_CAPACITY: usize = 128;
+/// Maximum gradient stop-memory charge eligible for retention in
+/// `PaintCache::free_pool` so giant stop arrays are freed promptly on GC.
+const MAX_POOLED_GRADIENT_BYTES: usize = 16 * 1024;
 /// Maximum LRU tail entries scanned when searching for an unreferenced
 /// prior-frame paint to recycle in place.
 const PAINT_CACHE_RECYCLE_SCAN: usize = 16;
 const NONE_SLOT: u16 = u16::MAX;
+
+#[derive(Clone, Copy, Debug)]
+struct PooledPaintState {
+    key: PaintCacheKey,
+    /// True only when the backend `RenderPaint` has never had a shader or
+    /// `shader(None)` call that could desync its simple color, and has no
+    /// active shader.
+    backend_clean_solid: bool,
+    /// True when `paint.color(...)` ran AFTER a shader was installed on this
+    /// backend paint. Because `DeferredRenderPaint::color` does not invalidate
+    /// its cached `shader_identity` while `RiveRenderPaint::color` clears its
+    /// shader, reinstalling a shader must first clear `shader(None)`.
+    shader_shadowed_by_color: bool,
+    has_non_identity_shader_transform: bool,
+}
+
+/// Detached backend paint retained in `PaintCache::free_pool`.
+///
+/// `paint` is declared before `retained_gradient` so dropping an entry drops
+/// the backend `RenderPaint` (releasing its retained shader) before refunding
+/// `retained_gradient`'s `HostMemoryCharge`.
+pub(super) struct PooledPaintEntry {
+    state: PooledPaintState,
+    paint: Rc<SharedRenderPaint>,
+    retained_gradient: Option<ScriptedGradient>,
+}
+
+/// Retired backend paint (and any shader charge it retained) returned by
+/// `PaintCache` so callers can drop it inside `with_lent_vm_result`.
+pub(super) struct RetiredPaint {
+    _paint: Rc<SharedRenderPaint>,
+    _retained_gradient: Option<ScriptedGradient>,
+}
+
+impl RetiredPaint {
+    #[inline]
+    fn from_paint(paint: Rc<SharedRenderPaint>) -> Self {
+        Self {
+            _paint: paint,
+            _retained_gradient: None,
+        }
+    }
+
+    #[inline]
+    fn from_entry(entry: PooledPaintEntry) -> Self {
+        Self {
+            _paint: entry.paint,
+            _retained_gradient: entry.retained_gradient,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PaintCacheKey {
@@ -100,6 +154,8 @@ pub(super) struct SharedRenderPaint {
     /// permitted when `Rc::strong_count == 1` and both `last_used_frame_id` and
     /// `current_frame` are confirmed distinct `Some(prev) != Some(curr)`.
     last_used_frame_id: Cell<Option<u64>>,
+    /// True once this backend paint has actually been submitted to `drawPath`.
+    drawn: Cell<bool>,
 }
 
 impl SharedRenderPaint {
@@ -107,12 +163,30 @@ impl SharedRenderPaint {
         Self {
             paint: RefCell::new(paint),
             last_used_frame_id: Cell::new(frame_id),
+            drawn: Cell::new(false),
         }
     }
 
     #[inline]
     pub(super) fn mark_used(&self, frame_id: Option<u64>) {
         self.last_used_frame_id.set(frame_id);
+    }
+
+    #[inline]
+    fn reset_for_reuse(&self, frame_id: Option<u64>) {
+        self.last_used_frame_id.set(frame_id);
+        self.drawn.set(false);
+    }
+
+    #[inline]
+    pub(super) fn mark_drawn(&self, frame_id: Option<u64>) {
+        self.last_used_frame_id.set(frame_id);
+        self.drawn.set(true);
+    }
+
+    #[inline]
+    fn was_drawn(&self) -> bool {
+        self.drawn.get()
     }
 
     #[inline]
@@ -144,7 +218,7 @@ pub(super) struct PaintCache {
     index: HashMap<PaintCacheKey, u16>,
     slots: Vec<Option<PaintCacheSlot>>,
     free_slots: Vec<u16>,
-    free_pool: Vec<(PaintCacheKey, Rc<SharedRenderPaint>)>,
+    free_pool: Vec<PooledPaintEntry>,
     head: u16,
     tail: u16,
 }
@@ -164,6 +238,11 @@ impl Default for PaintCache {
 }
 
 impl PaintCache {
+    pub(super) fn reset_for_epoch(&mut self, factory_epoch: u64) {
+        self.clear();
+        self.factory_epoch = factory_epoch;
+    }
+
     pub(super) fn clear(&mut self) {
         self.factory_epoch = 0;
         self.index.clear();
@@ -174,7 +253,22 @@ impl PaintCache {
         self.tail = NONE_SLOT;
     }
 
-    fn drain_for_factory(&mut self, factory_epoch: u64) -> Vec<Rc<SharedRenderPaint>> {
+    /// Evicts any pooled paints that retain a `ScriptedGradient` so their
+    /// `HostMemoryCharge` is refunded under tight-budget pressure.
+    pub(super) fn evict_retained_gradients(&mut self) -> Vec<RetiredPaint> {
+        let mut evicted = Vec::new();
+        let mut i = 0usize;
+        while i < self.free_pool.len() {
+            if self.free_pool[i].retained_gradient.is_some() {
+                evicted.push(RetiredPaint::from_entry(self.free_pool.swap_remove(i)));
+            } else {
+                i += 1;
+            }
+        }
+        evicted
+    }
+
+    fn drain_for_factory(&mut self, factory_epoch: u64) -> Vec<RetiredPaint> {
         if self.factory_epoch == factory_epoch {
             return Vec::new();
         }
@@ -185,10 +279,10 @@ impl PaintCache {
         self.tail = NONE_SLOT;
         let mut stale = Vec::with_capacity(self.slots.len().saturating_add(self.free_pool.len()));
         for slot in self.slots.drain(..).flatten() {
-            stale.push(slot.paint);
+            stale.push(RetiredPaint::from_paint(slot.paint));
         }
-        for (_, paint) in self.free_pool.drain(..) {
-            stale.push(paint);
+        for entry in self.free_pool.drain(..) {
+            stale.push(RetiredPaint::from_entry(entry));
         }
         stale
     }
@@ -257,7 +351,7 @@ impl PaintCache {
         factory_epoch: u64,
         key: PaintCacheKey,
         current_frame: Option<u64>,
-    ) -> (PaintCacheLookup, Vec<Rc<SharedRenderPaint>>) {
+    ) -> (PaintCacheLookup, Vec<RetiredPaint>) {
         let stale = self.drain_for_factory(factory_epoch);
         if let Some(&idx) = self.index.get(&key) {
             self.move_to_front(idx);
@@ -267,28 +361,39 @@ impl PaintCache {
             }
         }
 
-        // Prefer an exact-key match or recycling a detached prior-frame paint
-        // returned by Lua GC so animating colors do not emit MakePaint /
-        // DestroyResource even when GC sweeps several frames after eviction.
-        let mut fallback_free: Option<usize> = None;
+        // Prefer an exact-key clean solid match or recycling a detached
+        // prior-frame clean solid paint returned by Lua GC so animating colors
+        // do not emit MakePaint / DestroyResource. Never repurpose a
+        // shader-touched paint as a solid paint because `SerializingFactory`
+        // maps `shader(None)` to shader ID 0 (which resolves to the first
+        // serialized gradient on replay).
+        let mut clean_free: Option<usize> = None;
         let mut same_non_color_free: Option<usize> = None;
-        for (i, (old_key, paint)) in self.free_pool.iter().enumerate() {
-            if *old_key == key {
-                let (old_key, paint) = self.free_pool.swap_remove(i);
-                return (PaintCacheLookup::Recycled(old_key, paint), stale);
+        for (i, entry) in self.free_pool.iter().enumerate() {
+            let old_state = entry.state;
+            if !old_state.backend_clean_solid {
+                continue;
+            }
+            let paint = &entry.paint;
+            if !old_state.shader_shadowed_by_color
+                && !old_state.has_non_identity_shader_transform
+                && old_state.key == key
+            {
+                let entry = self.free_pool.swap_remove(i);
+                return (PaintCacheLookup::Recycled(entry), stale);
             }
             if Rc::strong_count(paint) != 1 || !paint.can_recycle_in_frame(current_frame) {
                 continue;
             }
-            if same_non_color_free.is_none() && old_key.same_non_color(&key) {
+            if same_non_color_free.is_none() && old_state.key.same_non_color(&key) {
                 same_non_color_free = Some(i);
-            } else if fallback_free.is_none() {
-                fallback_free = Some(i);
+            } else if clean_free.is_none() {
+                clean_free = Some(i);
             }
         }
-        if let Some(i) = same_non_color_free.or(fallback_free) {
-            let (old_key, paint) = self.free_pool.swap_remove(i);
-            return (PaintCacheLookup::Recycled(old_key, paint), stale);
+        if let Some(i) = same_non_color_free.or(clean_free) {
+            let entry = self.free_pool.swap_remove(i);
+            return (PaintCacheLookup::Recycled(entry), stale);
         }
 
         // Once the cache is at capacity, scan up to PAINT_CACHE_RECYCLE_SCAN
@@ -312,7 +417,19 @@ impl PaintCache {
                 if recyclable {
                     if same_non_color {
                         if let Some((old_key, paint)) = self.remove_slot(cur) {
-                            return (PaintCacheLookup::Recycled(old_key, paint), stale);
+                            return (
+                                PaintCacheLookup::Recycled(PooledPaintEntry {
+                                    state: PooledPaintState {
+                                        key: old_key,
+                                        backend_clean_solid: true,
+                                        shader_shadowed_by_color: false,
+                                        has_non_identity_shader_transform: false,
+                                    },
+                                    paint,
+                                    retained_gradient: None,
+                                }),
+                                stale,
+                            );
                         }
                     } else if fallback_slot.is_none() {
                         fallback_slot = Some(cur);
@@ -323,11 +440,67 @@ impl PaintCache {
             if let Some(idx) = fallback_slot
                 && let Some((old_key, paint)) = self.remove_slot(idx)
             {
-                return (PaintCacheLookup::Recycled(old_key, paint), stale);
+                return (
+                    PaintCacheLookup::Recycled(PooledPaintEntry {
+                        state: PooledPaintState {
+                            key: old_key,
+                            backend_clean_solid: true,
+                            shader_shadowed_by_color: false,
+                            has_non_identity_shader_transform: false,
+                        },
+                        paint,
+                        retained_gradient: None,
+                    }),
+                    stale,
+                );
             }
         }
 
         (PaintCacheLookup::Miss, stale)
+    }
+
+    /// Take an unreferenced prior-frame backend paint from `free_pool` for
+    /// uncached constructors (`Paint.new()`, gradient `Paint.with(...)`,
+    /// `Paint:copy(...)`) without touching resident cache entries.
+    ///
+    /// When `target_has_gradient` is `false`, only `backend_clean_solid`
+    /// handles are eligible so a shader-bearing paint is never downgraded to a
+    /// solid paint (preserving `SerializingFactory` replay where `shader(None)`
+    /// encodes shader ID 0).
+    fn take_recyclable_for_uncached(
+        &mut self,
+        factory_epoch: u64,
+        current_frame: Option<u64>,
+        target_has_gradient: bool,
+    ) -> (Option<PooledPaintEntry>, Vec<RetiredPaint>) {
+        let stale = self.drain_for_factory(factory_epoch);
+        if factory_epoch == 0 || current_frame.is_none() {
+            return (None, stale);
+        }
+        let mut preferred: Option<usize> = None;
+        let mut fallback: Option<usize> = None;
+        for (i, entry) in self.free_pool.iter().enumerate() {
+            if Rc::strong_count(&entry.paint) != 1
+                || !entry.paint.can_recycle_in_frame(current_frame)
+            {
+                continue;
+            }
+            if !target_has_gradient && !entry.state.backend_clean_solid {
+                continue;
+            }
+            let matches_pref = (!entry.state.backend_clean_solid) == target_has_gradient;
+            if matches_pref {
+                preferred = Some(i);
+                break;
+            }
+            if fallback.is_none() {
+                fallback = Some(i);
+            }
+        }
+        if let Some(i) = preferred.or(fallback) {
+            return (Some(self.free_pool.swap_remove(i)), stale);
+        }
+        (None, stale)
     }
 
     fn insert(
@@ -335,12 +508,12 @@ impl PaintCache {
         factory_epoch: u64,
         key: PaintCacheKey,
         paint: Rc<SharedRenderPaint>,
-    ) -> Vec<Rc<SharedRenderPaint>> {
+    ) -> Vec<RetiredPaint> {
         let mut to_drop = self.drain_for_factory(factory_epoch);
         if let Some(&existing_idx) = self.index.get(&key) {
             if let Some(Some(slot)) = self.slots.get_mut(usize::from(existing_idx)) {
                 let prev = std::mem::replace(&mut slot.paint, paint);
-                to_drop.push(prev);
+                to_drop.push(RetiredPaint::from_paint(prev));
             }
             self.move_to_front(existing_idx);
             return to_drop;
@@ -355,12 +528,12 @@ impl PaintCache {
         } else {
             let tail = self.tail;
             if let Some((_, evicted)) = self.remove_slot(tail) {
-                to_drop.push(evicted);
+                to_drop.push(RetiredPaint::from_paint(evicted));
             }
             match self.free_slots.pop() {
                 Some(idx) => idx,
                 None => {
-                    to_drop.push(paint);
+                    to_drop.push(RetiredPaint::from_paint(paint));
                     return to_drop;
                 }
             }
@@ -381,21 +554,33 @@ impl PaintCache {
     fn return_dropped_paint(
         &mut self,
         factory_epoch: u64,
-        key: PaintCacheKey,
+        state: PooledPaintState,
         paint: Rc<SharedRenderPaint>,
-    ) {
-        if self.factory_epoch == factory_epoch
-            && factory_epoch != 0
+        retained_gradient: Option<ScriptedGradient>,
+    ) -> Option<PooledPaintEntry> {
+        if factory_epoch != 0
+            && self.factory_epoch == factory_epoch
             && self.free_pool.len() < PAINT_FREE_POOL_CAPACITY
         {
-            self.free_pool.push((key, paint));
+            self.free_pool.push(PooledPaintEntry {
+                state,
+                paint,
+                retained_gradient,
+            });
+            None
+        } else {
+            Some(PooledPaintEntry {
+                state,
+                paint,
+                retained_gradient,
+            })
         }
     }
 }
 
 enum PaintCacheLookup {
     Hit(Rc<SharedRenderPaint>),
-    Recycled(PaintCacheKey, Rc<SharedRenderPaint>),
+    Recycled(PooledPaintEntry),
     Miss,
 }
 
@@ -489,6 +674,32 @@ fn apply_paint_key_diff(
     if from.color != to.color {
         paint.color(to.color);
     }
+}
+
+/// Apply ONLY the properties that differ between `old` and `to` onto a recycled
+/// gradient-less `RenderPaint`, clearing any prior shader / shader_transform
+/// when `!old.backend_clean_solid`.
+fn apply_recycled_solid_paint_diff(
+    paint: &mut dyn RenderPaintTrait,
+    old: PooledPaintState,
+    to: PaintCacheKey,
+) {
+    if old.backend_clean_solid {
+        apply_paint_key_diff(paint, old.key, to);
+        if old.has_non_identity_shader_transform {
+            paint.shader_transform(Mat2D::IDENTITY);
+        }
+        return;
+    }
+    apply_paint_non_color_diff(paint, old.key, to);
+    paint.shader(None);
+    if old.has_non_identity_shader_transform {
+        paint.shader_transform(Mat2D::IDENTITY);
+    }
+    // `shader(None)` resets `RiveRenderPaint`'s simple color to opaque black
+    // and marks `DeferredRenderPaint::color_known = false`, so write `to.color`
+    // unconditionally after clearing the shader.
+    paint.color(to.color);
 }
 
 struct PaintTagInstalled;
@@ -689,10 +900,18 @@ fn apply_paint_update_direct(
         .try_borrow_mut()
         .map_err(|_| paint_in_use_err())?;
     apply_cached_paint_update(this, update);
-    crate::luau::with_lent_vm_result(ctx, || {
+    if matches!(update, PaintUpdate::Color(_)) && this.backend_shader_touched {
+        this.backend_shader_shadowed_by_color = true;
+    }
+    let res = crate::luau::with_lent_vm_result(ctx, || {
         apply_backend_paint_update(&mut **paint, update);
         Ok(())
-    })
+    });
+    if res.is_err() {
+        // Backend state may now diverge from cached fields; never recycle.
+        this.factory_epoch = 0;
+    }
+    res
 }
 
 #[inline(never)]
@@ -701,6 +920,7 @@ fn apply_paint_gradient(
     render_paint: &Rc<SharedRenderPaint>,
     gradient_slot: &GradientSlot,
     gradient: Option<ScriptedGradient>,
+    clear_shadowed_shader: bool,
 ) -> std::result::Result<(), HostError> {
     let mut paint = render_paint
         .paint
@@ -713,6 +933,11 @@ fn apply_paint_gradient(
         std::mem::replace(&mut *slot, gradient.clone())
     };
     crate::luau::with_lent_vm_result(ctx, || {
+        if clear_shadowed_shader {
+            // `DeferredRenderPaint::color` does not invalidate `shader_identity`,
+            // so clear to `None` before reinstalling a previously shadowed gradient.
+            paint.shader(None);
+        }
         paint.shader(gradient.as_ref().map(|g| &*g.shader));
         drop(prev_gradient);
         drop(gradient);
@@ -793,9 +1018,16 @@ pub(super) struct ScriptedPaint {
     pub(super) render_paint: Rc<SharedRenderPaint>,
     /// True while `render_paint` originated from the per-VM `Paint.with` cache.
     /// Mutating this handle detaches into a private `RenderPaint` (Copy-on-Write)
-    /// when shared, and dropping an evicted last owner returns the backend paint
-    /// to the VM's bounded recycle pool.
+    /// when shared.
     shared_cached: bool,
+    /// True once a shader (`gradient`) or explicit `shader(None)` has been
+    /// applied to this backend paint, so cross-frame recycling clears the
+    /// shader and restores color unconditionally.
+    backend_shader_touched: bool,
+    /// True when `paint.color(...)` ran after a shader was installed on this
+    /// backend paint (so `DeferredRenderPaint::shader_identity` may still hold
+    /// the prior shader even though `RiveRenderPaint::color` cleared it).
+    backend_shader_shadowed_by_color: bool,
     factory_epoch: u64,
     writing: Cell<bool>,
     style: RenderPaintStyle,
@@ -811,24 +1043,49 @@ pub(super) struct ScriptedPaint {
 
 impl Drop for ScriptedPaint {
     fn drop(&mut self) {
-        if !self.shared_cached || self.factory_epoch == 0 {
+        if self.factory_epoch == 0 {
             return;
         }
-        // Only return to the recycle pool if this handle is the sole remaining
-        // owner (evicted from the cache map) and the factory epoch still matches.
+        // Return any unshared owned backend paint with a confirmed submission
+        // frame ID to the VM's bounded recycle pool when the factory epoch
+        // still matches. Keep any active `ScriptedGradient` attached to the
+        // pooled entry so its stop-memory `HostMemoryCharge` stays accounted
+        // for until the shader is replaced or dropped.
         if Rc::strong_count(&self.render_paint) == 1
-            && let Ok(mut cache) = self.context.paint_cache().try_borrow_mut()
+            && self.render_paint.last_used_frame_id.get().is_some()
         {
-            let key = PaintCacheKey::from_fields(
-                self.style,
-                self.color,
-                self.thickness,
-                self.join,
-                self.cap,
-                self.feather,
-                self.blend_mode,
-            );
-            cache.return_dropped_paint(self.factory_epoch, key, Rc::clone(&self.render_paint));
+            let retained_gradient = self.gradient.try_borrow().ok().and_then(|g| g.clone());
+            if let Some(grad) = retained_gradient.as_ref()
+                && (!self.render_paint.was_drawn()
+                    || grad.charge_bytes() > MAX_POOLED_GRADIENT_BYTES
+                    || !grad.budget_has_pool_headroom())
+            {
+                return;
+            }
+            if let Ok(mut cache) = self.context.paint_cache().try_borrow_mut() {
+                let state = PooledPaintState {
+                    key: PaintCacheKey::from_fields(
+                        self.style,
+                        self.color,
+                        self.thickness,
+                        self.join,
+                        self.cap,
+                        self.feather,
+                        self.blend_mode,
+                    ),
+                    backend_clean_solid: !self.backend_shader_touched,
+                    shader_shadowed_by_color: self.backend_shader_shadowed_by_color,
+                    has_non_identity_shader_transform: self.gradient_transform != Mat2D::IDENTITY,
+                };
+                let rejected = cache.return_dropped_paint(
+                    self.factory_epoch,
+                    state,
+                    Rc::clone(&self.render_paint),
+                    retained_gradient,
+                );
+                drop(cache);
+                drop(rejected);
+            }
         }
     }
 }
@@ -1062,12 +1319,22 @@ fn parse_paint_field_update(
 }
 
 impl ScriptedPaint {
+    #[cfg(test)]
     fn from_render_paint(render_paint: Box<dyn RenderPaintTrait>, frame_id: Option<u64>) -> Self {
+        Self::from_shared_render_paint(Rc::new(SharedRenderPaint::new(render_paint, frame_id)), 0)
+    }
+
+    fn from_shared_render_paint(
+        render_paint: Rc<SharedRenderPaint>,
+        factory_epoch: u64,
+    ) -> Self {
         Self {
             context: RendererBindings::default(),
-            render_paint: Rc::new(SharedRenderPaint::new(render_paint, frame_id)),
+            render_paint,
             shared_cached: false,
-            factory_epoch: 0,
+            backend_shader_touched: false,
+            backend_shader_shadowed_by_color: false,
+            factory_epoch,
             writing: Cell::new(false),
             style: RenderPaintStyle::Fill,
             color: 0xff00_0000,
@@ -1088,10 +1355,15 @@ impl ScriptedPaint {
         factory_epoch: u64,
         def: ParsedPaintDefinition,
     ) -> Self {
+        let backend_shader_touched =
+            def.saw_gradient_field || def.gradient.is_some();
+        let backend_shader_shadowed_by_color = backend_shader_touched && def.color_after_gradient;
         Self {
             context,
             render_paint,
             shared_cached,
+            backend_shader_touched,
+            backend_shader_shadowed_by_color,
             factory_epoch,
             writing: Cell::new(false),
             style: def.style,
@@ -1120,7 +1392,9 @@ impl ScriptedPaint {
         mut render_paint: Box<dyn RenderPaintTrait>,
         snapshot: PaintSnapshot,
         frame_id: Option<u64>,
+        factory_epoch: u64,
     ) -> Self {
+        let has_gradient = snapshot.gradient.is_some();
         render_paint.style(snapshot.style);
         render_paint.color(snapshot.color);
         render_paint.thickness(snapshot.thickness);
@@ -1134,13 +1408,19 @@ impl ScriptedPaint {
                 255,
             ),
         );
-        render_paint.shader(snapshot.gradient.as_ref().map(|gradient| &*gradient.shader));
-        render_paint.shader_transform(snapshot.gradient_transform);
+        if let Some(gradient) = snapshot.gradient.as_ref() {
+            render_paint.shader(Some(&*gradient.shader));
+        }
+        if snapshot.gradient_transform != Mat2D::IDENTITY {
+            render_paint.shader_transform(snapshot.gradient_transform);
+        }
         Self {
             context: snapshot.context,
             render_paint: Rc::new(SharedRenderPaint::new(render_paint, frame_id)),
             shared_cached: false,
-            factory_epoch: 0,
+            backend_shader_touched: has_gradient,
+            backend_shader_shadowed_by_color: false,
+            factory_epoch,
             writing: Cell::new(false),
             style: snapshot.style,
             color: snapshot.color,
@@ -1157,7 +1437,7 @@ impl ScriptedPaint {
     #[cfg(test)]
     fn copy_from(factory: &mut dyn RenderFactory, source: &Self) -> Self {
         let snapshot = PaintSnapshot::from_paint(source);
-        Self::from_render_paint_and_snapshot(factory.make_render_paint(), snapshot, None)
+        Self::from_render_paint_and_snapshot(factory.make_render_paint(), snapshot, None, 0)
     }
 
     #[inline(never)]
@@ -1193,7 +1473,20 @@ impl ScriptedPaint {
                     apply_paint_update_direct(ctx, self, update)?;
                 }
                 Some(ParsedPaintField::Gradient(gradient)) => {
-                    apply_paint_gradient(ctx, &self.render_paint, &self.gradient, gradient)?;
+                    let clear_shadowed =
+                        self.backend_shader_shadowed_by_color && gradient.is_some();
+                    self.backend_shader_touched = true;
+                    self.backend_shader_shadowed_by_color = false;
+                    if let Err(err) = apply_paint_gradient(
+                        ctx,
+                        &self.render_paint,
+                        &self.gradient,
+                        gradient,
+                        clear_shadowed,
+                    ) {
+                        self.factory_epoch = 0;
+                        return Err(err);
+                    }
                 }
                 None => {}
             }
@@ -1292,6 +1585,51 @@ fn push_scripted_paint(
 
 fn paint_new(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     let bindings = crate::luau::facade_app_data::<RendererBindings>(ctx).unwrap_or_default();
+    let factory_epoch = bindings.factory_epoch();
+    if factory_epoch != 0 {
+        let frame_id = crate::luau::with_lent_vm_result(ctx, || Ok(bindings.render_frame_id()))?;
+        let (recycled, stale) = bindings
+            .paint_cache()
+            .try_borrow_mut()
+            .map(|mut cache| cache.take_recyclable_for_uncached(factory_epoch, frame_id, false))
+            .unwrap_or((None, Vec::new()));
+        if let Err(err) = drop_retired_paints_in_script_boundary(ctx, stale) {
+            if let Some(entry) = recycled {
+                let _ = drop_retired_paint_in_script_boundary(ctx, RetiredPaint::from_entry(entry));
+            }
+            return Err(err);
+        }
+        if let Some(entry) = recycled {
+            let PooledPaintEntry {
+                state: old_state,
+                paint: recycled,
+                retained_gradient: old_gradient,
+            } = entry;
+            let update_res = crate::luau::with_lent_vm_result(ctx, || {
+                let mut paint = recycled
+                    .paint
+                    .try_borrow_mut()
+                    .map_err(|_| paint_in_use_err())?;
+                apply_recycled_solid_paint_diff(&mut **paint, old_state, PaintCacheKey::DEFAULT);
+                drop(old_gradient);
+                Ok(())
+            });
+            if let Err(err) = update_res {
+                drop_shared_paint_in_script_boundary(ctx, recycled)?;
+                return Err(err);
+            }
+            recycled.reset_for_reuse(frame_id);
+            let guard_clone = Rc::clone(&recycled);
+            let paint =
+                ScriptedPaint::from_shared_render_paint(recycled, factory_epoch)
+                    .with_context(bindings);
+            if let Err(err) = push_scripted_paint(ctx, paint) {
+                drop_shared_paint_in_script_boundary(ctx, guard_clone)?;
+                return Err(err);
+            }
+            return Ok(1);
+        }
+    }
     let (frame_id, render_paint) = crate::luau::with_lent_vm_result(ctx, || {
         bindings
             .with_factory_borrowed(|factory| {
@@ -1300,29 +1638,48 @@ fn paint_new(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
             })
             .map_err(|e| HostError::raw(e.to_string()))
     })?;
-    let paint = ScriptedPaint::from_render_paint(render_paint, frame_id).with_context(bindings);
-    push_scripted_paint(ctx, paint)
+    let shared = Rc::new(SharedRenderPaint::new(render_paint, frame_id));
+    let guard_clone = Rc::clone(&shared);
+    let paint = ScriptedPaint::from_shared_render_paint(shared, factory_epoch).with_context(bindings);
+    if let Err(err) = push_scripted_paint(ctx, paint) {
+        drop_shared_paint_in_script_boundary(ctx, guard_clone)?;
+        return Err(err);
+    }
+    Ok(1)
 }
 
 fn drop_paint_in_script_boundary(
     ctx: &mut HostCtx<'_>,
-    paint: ScriptedPaint,
+    mut paint: ScriptedPaint,
 ) -> std::result::Result<(), HostError> {
+    // Discard failed/partially initialized paints directly rather than
+    // returning them to the recycle pool.
+    paint.factory_epoch = 0;
     crate::luau::with_lent_vm_result(ctx, move || {
         drop(paint);
         Ok(())
     })
 }
 
-fn drop_shared_paints_in_script_boundary(
+fn drop_retired_paints_in_script_boundary(
     ctx: &mut HostCtx<'_>,
-    paints: Vec<Rc<SharedRenderPaint>>,
+    paints: Vec<RetiredPaint>,
 ) -> std::result::Result<(), HostError> {
     if paints.is_empty() {
         return Ok(());
     }
     crate::luau::with_lent_vm_result(ctx, move || {
         drop(paints);
+        Ok(())
+    })
+}
+
+fn drop_retired_paint_in_script_boundary(
+    ctx: &mut HostCtx<'_>,
+    paint: RetiredPaint,
+) -> std::result::Result<(), HostError> {
+    crate::luau::with_lent_vm_result(ctx, move || {
+        drop(paint);
         Ok(())
     })
 }
@@ -1354,7 +1711,12 @@ fn paint_with(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
             .try_borrow_mut()
             .map(|mut cache| cache.lookup_or_take_recyclable(factory_epoch, key, frame_id))
             .unwrap_or((PaintCacheLookup::Miss, Vec::new()));
-        drop_shared_paints_in_script_boundary(ctx, stale)?;
+        if let Err(err) = drop_retired_paints_in_script_boundary(ctx, stale) {
+            if let PaintCacheLookup::Recycled(entry) = lookup {
+                let _ = drop_retired_paint_in_script_boundary(ctx, RetiredPaint::from_entry(entry));
+            }
+            return Err(err);
+        }
 
         match lookup {
             PaintCacheLookup::Hit(shared) => {
@@ -1367,22 +1729,37 @@ fn paint_with(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
                 );
                 return push_scripted_paint(ctx, paint);
             }
-            PaintCacheLookup::Recycled(old_key, recycled) => {
-                if old_key != key {
+            PaintCacheLookup::Recycled(entry) => {
+                let PooledPaintEntry {
+                    state: old_state,
+                    paint: recycled,
+                    retained_gradient: old_gradient,
+                } = entry;
+                if !old_state.backend_clean_solid
+                    || old_state.shader_shadowed_by_color
+                    || old_state.has_non_identity_shader_transform
+                    || old_state.key != key
+                {
                     let update_res = crate::luau::with_lent_vm_result(ctx, || {
                         let mut paint = recycled
                             .paint
                             .try_borrow_mut()
                             .map_err(|_| paint_in_use_err())?;
-                        apply_paint_key_diff(&mut **paint, old_key, key);
+                        apply_recycled_solid_paint_diff(&mut **paint, old_state, key);
+                        drop(old_gradient);
                         Ok(())
                     });
                     if let Err(err) = update_res {
                         drop_shared_paint_in_script_boundary(ctx, recycled)?;
                         return Err(err);
                     }
+                } else if let Some(old_gradient) = old_gradient {
+                    let _ = crate::luau::with_lent_vm_result(ctx, move || {
+                        drop(old_gradient);
+                        Ok(())
+                    });
                 }
-                recycled.mark_used(frame_id);
+                recycled.reset_for_reuse(frame_id);
                 let cache_clone = Rc::clone(&recycled);
                 let paint = ScriptedPaint::from_definition(
                     bindings.clone(),
@@ -1400,7 +1777,7 @@ fn paint_with(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
                     .try_borrow_mut()
                     .map(|mut cache| cache.insert(factory_epoch, key, cache_clone))
                     .unwrap_or_default();
-                drop_shared_paints_in_script_boundary(ctx, evicted)?;
+                drop_retired_paints_in_script_boundary(ctx, evicted)?;
                 return Ok(1);
             }
             PaintCacheLookup::Miss => {
@@ -1434,14 +1811,132 @@ fn paint_with(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
                     .try_borrow_mut()
                     .map(|mut cache| cache.insert(factory_epoch, key, cache_clone))
                     .unwrap_or_default();
-                drop_shared_paints_in_script_boundary(ctx, evicted)?;
+                drop_retired_paints_in_script_boundary(ctx, evicted)?;
                 return Ok(1);
             }
         }
     }
 
     // Uncached path: paints carrying a gradient, non-identity gradientTransform,
-    // or constructed before a persistent factory is installed.
+    // or constructed before a persistent factory is installed. Try recycling a
+    // detached prior-frame backend paint from `free_pool` first so per-frame
+    // gradient `Paint.with(...)` calls avoid `MakePaint` / `DestroyResource`.
+    // Skip recycling for the rare `Paint.with({ color = ..., gradient = false })`
+    // form where explicit `shader(None)` after `color` carries backend-specific
+    // color-reset semantics.
+    let eligible_for_uncached_recycle = factory_epoch != 0
+        && !(parsed.saw_gradient_field && parsed.gradient.is_none());
+    if eligible_for_uncached_recycle {
+        let frame_id = match crate::luau::with_lent_vm_result(ctx, || Ok(bindings.render_frame_id()))
+        {
+            Ok(frame_id) => frame_id,
+            Err(err) => {
+                if let Some(grad) = parsed.gradient {
+                    let _ = crate::luau::with_lent_vm_result(ctx, move || {
+                        drop(grad);
+                        Ok(())
+                    });
+                }
+                return Err(err);
+            }
+        };
+        let (recycled, stale) = bindings
+            .paint_cache()
+            .try_borrow_mut()
+            .map(|mut cache| {
+                cache.take_recyclable_for_uncached(
+                    factory_epoch,
+                    frame_id,
+                    parsed.gradient.is_some(),
+                )
+            })
+            .unwrap_or((None, Vec::new()));
+        if let Err(err) = drop_retired_paints_in_script_boundary(ctx, stale) {
+            if let Some(entry) = recycled {
+                let _ = drop_retired_paint_in_script_boundary(ctx, RetiredPaint::from_entry(entry));
+            }
+            if let Some(grad) = parsed.gradient {
+                let _ = crate::luau::with_lent_vm_result(ctx, move || {
+                    drop(grad);
+                    Ok(())
+                });
+            }
+            return Err(err);
+        }
+        if let Some(entry) = recycled {
+            let PooledPaintEntry {
+                state: old_state,
+                paint: recycled,
+                retained_gradient: old_gradient,
+            } = entry;
+            let gradient_for_apply = parsed.gradient.clone();
+            let gradient_transform = parsed.gradient_transform;
+            let saw_gradient_field = parsed.saw_gradient_field;
+            let color_after_gradient = parsed.color_after_gradient;
+            let update_res = crate::luau::with_lent_vm_result(ctx, || {
+                let mut paint = recycled
+                    .paint
+                    .try_borrow_mut()
+                    .map_err(|_| paint_in_use_err())?;
+                if saw_gradient_field {
+                    apply_paint_non_color_diff(&mut **paint, old_state.key, key);
+                    if color_after_gradient {
+                        if old_state.shader_shadowed_by_color && gradient_for_apply.is_some() {
+                            paint.shader(None);
+                        }
+                        paint.shader(gradient_for_apply.as_ref().map(|g| &*g.shader));
+                        paint.color(key.color);
+                    } else if let Some(grad) = gradient_for_apply.as_ref() {
+                        // Never emit `color()` before `shader(Some(grad))` without
+                        // clearing `shader(None)` first: `DeferredRenderPaint::color`
+                        // does not invalidate `shader_identity`, so a subsequent
+                        // identical `shader(Some(grad))` would be elided while
+                        // `RiveRenderPaint::color` cleared the gradient.
+                        if old_state.shader_shadowed_by_color || old_state.key.color != key.color {
+                            paint.shader(None);
+                            if old_state.key.color != key.color {
+                                paint.color(key.color);
+                            }
+                        }
+                        paint.shader(Some(&*grad.shader));
+                    }
+                    if gradient_transform != Mat2D::IDENTITY {
+                        paint.shader_transform(gradient_transform);
+                    } else if old_state.has_non_identity_shader_transform {
+                        paint.shader_transform(Mat2D::IDENTITY);
+                    }
+                } else {
+                    apply_recycled_solid_paint_diff(&mut **paint, old_state, key);
+                    if gradient_transform != Mat2D::IDENTITY {
+                        paint.shader_transform(gradient_transform);
+                    }
+                }
+                drop(old_gradient);
+                drop(gradient_for_apply);
+                Ok(())
+            });
+            if let Err(err) = update_res {
+                let _ = drop_shared_paint_in_script_boundary(ctx, recycled);
+                if let Some(grad) = parsed.gradient {
+                    let _ = crate::luau::with_lent_vm_result(ctx, move || {
+                        drop(grad);
+                        Ok(())
+                    });
+                }
+                return Err(err);
+            }
+            recycled.reset_for_reuse(frame_id);
+            let guard_clone = Rc::clone(&recycled);
+            let paint =
+                ScriptedPaint::from_definition(bindings, recycled, false, factory_epoch, parsed);
+            if let Err(err) = push_scripted_paint(ctx, paint) {
+                drop_shared_paint_in_script_boundary(ctx, guard_clone)?;
+                return Err(err);
+            }
+            return Ok(1);
+        }
+    }
+
     let (frame_id, render_paint) = match crate::luau::with_lent_vm_result(ctx, || {
         bindings
             .with_factory_borrowed(|factory| {
@@ -1500,7 +1995,7 @@ fn paint_with(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     };
     let shared = Rc::new(SharedRenderPaint::new(render_paint, frame_id));
     let guard_clone = Rc::clone(&shared);
-    let paint = ScriptedPaint::from_definition(bindings, shared, false, 0, parsed);
+    let paint = ScriptedPaint::from_definition(bindings, shared, false, factory_epoch, parsed);
     if let Err(err) = push_scripted_paint(ctx, paint) {
         drop_shared_paint_in_script_boundary(ctx, guard_clone)?;
         return Err(err);
@@ -1519,35 +2014,179 @@ fn paint_copy(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
     } else {
         None
     };
-    let snapshot = {
+    let mut snapshot = {
         let this = cell
             .try_borrow()
             .map_err(|_| HostError::new("Paint is in use"))?;
         PaintSnapshot::from_paint(&this)
     };
-    let (frame_id, render_paint) = crate::luau::with_lent_vm_result(ctx, || {
-        snapshot
+    let factory_epoch = snapshot.context.factory_epoch();
+    let recycled_paint = if factory_epoch != 0 {
+        let frame_id = match crate::luau::with_lent_vm_result(ctx, || {
+            Ok(snapshot.context.render_frame_id())
+        }) {
+            Ok(frame_id) => frame_id,
+            Err(err) => {
+                if let Some(grad) = snapshot.gradient.take() {
+                    let _ = crate::luau::with_lent_vm_result(ctx, move || {
+                        drop(grad);
+                        Ok(())
+                    });
+                }
+                return Err(err);
+            }
+        };
+        let (recycled, stale) = snapshot
             .context
-            .with_factory_borrowed(|factory| {
-                let frame_id = snapshot.context.resolve_render_frame_id(factory);
-                Ok((frame_id, factory.make_render_paint()))
+            .paint_cache()
+            .try_borrow_mut()
+            .map(|mut cache| {
+                cache.take_recyclable_for_uncached(
+                    factory_epoch,
+                    frame_id,
+                    snapshot.gradient.is_some(),
+                )
             })
-            .map_err(|e| HostError::raw(e.to_string()))
-    })?;
-    let mut copy = crate::luau::with_lent_vm_result(ctx, || {
-        Ok(ScriptedPaint::from_render_paint_and_snapshot(
-            render_paint,
-            snapshot,
-            frame_id,
-        ))
-    })?;
+            .unwrap_or((None, Vec::new()));
+        if let Err(err) = drop_retired_paints_in_script_boundary(ctx, stale) {
+            if let Some(entry) = recycled {
+                let _ = drop_retired_paint_in_script_boundary(ctx, RetiredPaint::from_entry(entry));
+            }
+            if let Some(grad) = snapshot.gradient.take() {
+                let _ = crate::luau::with_lent_vm_result(ctx, move || {
+                    drop(grad);
+                    Ok(())
+                });
+            }
+            return Err(err);
+        }
+        recycled.map(|entry| (entry, frame_id))
+    } else {
+        None
+    };
+
+    let mut copy = match recycled_paint {
+        Some((entry, frame_id)) => {
+            let PooledPaintEntry {
+                state: old_state,
+                paint: recycled,
+                retained_gradient: old_gradient,
+            } = entry;
+            let target_key = PaintCacheKey::from_fields(
+                snapshot.style,
+                snapshot.color,
+                snapshot.thickness,
+                snapshot.join,
+                snapshot.cap,
+                snapshot.feather,
+                snapshot.blend_mode,
+            );
+            let gradient_for_apply = snapshot.gradient.clone();
+            let has_gradient = gradient_for_apply.is_some();
+            let gradient_transform = snapshot.gradient_transform;
+            let update_res = crate::luau::with_lent_vm_result(ctx, || {
+                let mut paint = recycled
+                    .paint
+                    .try_borrow_mut()
+                    .map_err(|_| paint_in_use_err())?;
+                if let Some(grad) = gradient_for_apply.as_ref() {
+                    apply_paint_non_color_diff(&mut **paint, old_state.key, target_key);
+                    if old_state.shader_shadowed_by_color || old_state.key.color != target_key.color
+                    {
+                        paint.shader(None);
+                        if old_state.key.color != target_key.color {
+                            paint.color(target_key.color);
+                        }
+                    }
+                    paint.shader(Some(&*grad.shader));
+                    if gradient_transform != Mat2D::IDENTITY {
+                        paint.shader_transform(gradient_transform);
+                    } else if old_state.has_non_identity_shader_transform {
+                        paint.shader_transform(Mat2D::IDENTITY);
+                    }
+                } else {
+                    apply_recycled_solid_paint_diff(&mut **paint, old_state, target_key);
+                    if gradient_transform != Mat2D::IDENTITY {
+                        paint.shader_transform(gradient_transform);
+                    }
+                }
+                drop(old_gradient);
+                drop(gradient_for_apply);
+                Ok(())
+            });
+            if let Err(err) = update_res {
+                let _ = drop_shared_paint_in_script_boundary(ctx, recycled);
+                if let Some(grad) = snapshot.gradient.take() {
+                    let _ = crate::luau::with_lent_vm_result(ctx, move || {
+                        drop(grad);
+                        Ok(())
+                    });
+                }
+                return Err(err);
+            }
+            recycled.reset_for_reuse(frame_id);
+            ScriptedPaint {
+                context: snapshot.context,
+                render_paint: recycled,
+                shared_cached: false,
+                backend_shader_touched: has_gradient,
+                backend_shader_shadowed_by_color: false,
+                factory_epoch,
+                writing: Cell::new(false),
+                style: snapshot.style,
+                color: snapshot.color,
+                thickness: snapshot.thickness,
+                join: snapshot.join,
+                cap: snapshot.cap,
+                feather: snapshot.feather,
+                blend_mode: snapshot.blend_mode,
+                gradient: Rc::new(RefCell::new(snapshot.gradient)),
+                gradient_transform: snapshot.gradient_transform,
+            }
+        }
+        None => {
+            let (frame_id, render_paint) = match crate::luau::with_lent_vm_result(ctx, || {
+                snapshot
+                    .context
+                    .with_factory_borrowed(|factory| {
+                        let frame_id = snapshot.context.resolve_render_frame_id(factory);
+                        Ok((frame_id, factory.make_render_paint()))
+                    })
+                    .map_err(|e| HostError::raw(e.to_string()))
+            }) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if let Some(grad) = snapshot.gradient.take() {
+                        let _ = crate::luau::with_lent_vm_result(ctx, move || {
+                            drop(grad);
+                            Ok(())
+                        });
+                    }
+                    return Err(err);
+                }
+            };
+            crate::luau::with_lent_vm_result(ctx, || {
+                Ok(ScriptedPaint::from_render_paint_and_snapshot(
+                    render_paint,
+                    snapshot,
+                    frame_id,
+                    factory_epoch,
+                ))
+            })?
+        }
+    };
     if let Some(definition) = definition
         && let Err(err) = copy.apply_definition_vm(ctx, &definition)
     {
         drop_paint_in_script_boundary(ctx, copy)?;
         return Err(err);
     }
-    push_scripted_paint(ctx, copy)
+    let guard_clone = Rc::clone(&copy.render_paint);
+    if let Err(err) = push_scripted_paint(ctx, copy) {
+        drop_shared_paint_in_script_boundary(ctx, guard_clone)?;
+        return Err(err);
+    }
+    Ok(1)
 }
 
 fn paint_namecall(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -1710,7 +2349,14 @@ fn detach_shared_paint_and_apply(
             Rc::new(SharedRenderPaint::new(fresh, frame_id)),
         );
         this.shared_cached = false;
-        this.factory_epoch = 0;
+        this.factory_epoch = snapshot.context.factory_epoch();
+        if is_gradient_write || snapshot.gradient.is_some() {
+            this.backend_shader_touched = true;
+            this.backend_shader_shadowed_by_color = false;
+        } else {
+            this.backend_shader_touched = false;
+            this.backend_shader_shadowed_by_color = false;
+        }
         let prev_grad = match parsed {
             ParsedPaintField::Update(update) => {
                 apply_cached_paint_update(&mut this, update);
@@ -1751,11 +2397,21 @@ fn update_paint_field(
     {
         let mut this = cell.try_borrow_mut().map_err(|_| paint_in_use_err())?;
         apply_cached_paint_update(&mut this, update);
+        if matches!(update, PaintUpdate::Color(_)) && this.backend_shader_touched {
+            this.backend_shader_shadowed_by_color = true;
+        }
     }
-    crate::luau::with_lent_vm_result(ctx, || {
+    let res = crate::luau::with_lent_vm_result(ctx, || {
         apply_backend_paint_update(&mut **paint, update);
         Ok(())
-    })
+    });
+    if res.is_err()
+        && let Ok(mut this) = cell.try_borrow_mut()
+    {
+        // Backend state may now diverge from cached fields; never recycle.
+        this.factory_epoch = 0;
+    }
+    res
 }
 
 fn paint_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError> {
@@ -1789,7 +2445,6 @@ fn paint_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
                 // Evicted from cache and no other Lua handle shares it: claim
                 // exclusive ownership without allocating a new backend paint.
                 this.shared_cached = false;
-                this.factory_epoch = 0;
                 false
             }
         } else {
@@ -1803,11 +2458,27 @@ fn paint_newindex(ctx: &mut HostCtx<'_>) -> std::result::Result<usize, HostError
     match parsed {
         ParsedPaintField::Update(update) => update_paint_field(ctx, &cell, update)?,
         ParsedPaintField::Gradient(gradient) => {
-            let (render_paint, gradient_slot) = {
-                let this = cell.try_borrow().map_err(|_| paint_in_use_err())?;
-                (Rc::clone(&this.render_paint), Rc::clone(&this.gradient))
+            let clear_shadowed_want = gradient.is_some();
+            let (render_paint, gradient_slot, clear_shadowed) = {
+                let mut this = cell.try_borrow_mut().map_err(|_| paint_in_use_err())?;
+                let clear_shadowed =
+                    this.backend_shader_shadowed_by_color && clear_shadowed_want;
+                this.backend_shader_touched = true;
+                this.backend_shader_shadowed_by_color = false;
+                (
+                    Rc::clone(&this.render_paint),
+                    Rc::clone(&this.gradient),
+                    clear_shadowed,
+                )
             };
-            apply_paint_gradient(ctx, &render_paint, &gradient_slot, gradient)?;
+            if let Err(err) =
+                apply_paint_gradient(ctx, &render_paint, &gradient_slot, gradient, clear_shadowed)
+            {
+                if let Ok(mut this) = cell.try_borrow_mut() {
+                    this.factory_epoch = 0;
+                }
+                return Err(err);
+            }
         }
     }
     Ok(0)
@@ -3957,6 +4628,361 @@ mod host_ctx_regression_tests {
             *paints[5].0.borrow(),
             *paints[7].0.borrow(),
             "Paint.with(t2) must match Paint.new():copy(t2)"
+        );
+    }
+
+    #[test]
+    fn pooled_drawn_gradient_paint_retains_charge_and_evicts_on_budget_pressure() {
+        use super::super::host_memory_budget::HostMemoryBudget;
+        use crate::NoopScriptHost;
+        use crate::contract::ScriptInstance;
+        use crate::vm::ScriptExecutionLimits;
+        use nux_render_api::RecordingFactory;
+
+        // Budget large enough for 1 gradient of 1000 stops (8,000 B) + small path
+        // with > 25% headroom so the drawn gradient paint enters free_pool,
+        // yet small enough that a second 2,000-stop gradient (16,000 B) MUST
+        // evict the pooled gradient paint to fit!
+        let limit = 20_000usize;
+        let vm = ScriptVm::new_with_execution_limits(
+            ScriptExecutionLimits::new()
+                .with_max_host_memory_bytes(limit)
+                .with_max_interrupts_per_callback(1_000_000),
+        )
+        .unwrap();
+        let mut factory = PersistentFactory::new(RecordingFactory::new());
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+        let budget = HostMemoryBudget::for_lua(vm.lua()).unwrap();
+
+        let chunk = vm
+            .load(
+                "pooled-gradient-budget",
+                r#"
+                local tri = Path.new()
+                tri:moveTo(Vector.xy(0, 0))
+                tri:lineTo(Vector.xy(10, 0))
+                tri:lineTo(Vector.xy(0, 10))
+                tri:close()
+                return function(_)
+                    return {
+                        draw = function(self, renderer)
+                            local stops = {}
+                            for i = 1, 1000 do
+                                stops[i] = { position = i / 1000, color = 0xff000000 + i }
+                            end
+                            local g = Gradient.linear(Vector.xy(0, 0), Vector.xy(10, 0), stops)
+                            local p = Paint.with({ gradient = g })
+                            renderer:drawPath(tri, p)
+                        end,
+                    }
+                end
+                "#,
+            )
+            .unwrap();
+        let generator: crate::luau::Function = chunk.call(()).unwrap();
+        let tbl: crate::luau::Table = generator.call(crate::luau::Value::Nil).unwrap();
+        let mut instance = vm.script_instance_from_table(tbl);
+        let mut host = NoopScriptHost;
+
+        vm.advance_render_frame();
+        {
+            let mut renderer = factory.borrow().make_renderer();
+            instance
+                .call_draw(&mut factory, &mut renderer, &mut host)
+                .unwrap();
+        }
+        vm.lua().gc_collect().unwrap();
+        assert!(
+            budget.used() >= 8_000,
+            "pooled gradient paint must retain its 8,000-byte stop charge while shader lives in free_pool (used={})",
+            budget.used()
+        );
+
+        // Now allocate MeshInstances(100) (14,400 B) — an unrelated host-memory
+        // consumer — proving HostMemoryBudget::reconcile reclaims the pooled
+        // gradient paint for ALL VM bindings (not only Path/Gradient)!
+        vm.eval::<()>(
+            r#"
+            local mesh = MeshInstances(100)
+            assert(mesh ~= nil)
+            "#,
+        )
+        .unwrap();
+        vm.lua().gc_collect().unwrap();
+
+        // Also draw a solid Paint.new(), collect it, advance frame, then build
+        // an UNDRAWN 1,000-stop gradient paint (reusing the solid handle):
+        // `reset_for_reuse` must clear `drawn` so dropping the undrawn gradient
+        // paint refunds its charge immediately to 0!
+        vm.advance_render_frame();
+        {
+            let solid_chunk = vm
+                .load(
+                    "solid-then-undrawn-grad",
+                    r#"
+                    local tri = Path.new()
+                    tri:moveTo(Vector.xy(0, 0))
+                    tri:lineTo(Vector.xy(5, 0))
+                    tri:lineTo(Vector.xy(0, 5))
+                    tri:close()
+                    return function(_)
+                        return {
+                            draw = function(self, renderer)
+                                local p = Paint.new()
+                                renderer:drawPath(tri, p)
+                            end,
+                        }
+                    end
+                    "#,
+                )
+                .unwrap();
+            let gen_s: crate::luau::Function = solid_chunk.call(()).unwrap();
+            let tbl_s: crate::luau::Table = gen_s.call(crate::luau::Value::Nil).unwrap();
+            let mut inst_s = vm.script_instance_from_table(tbl_s);
+            let mut r_s = factory.borrow().make_renderer();
+            inst_s.call_draw(&mut factory, &mut r_s, &mut host).unwrap();
+        }
+        vm.lua().gc_collect().unwrap();
+        vm.advance_render_frame();
+        vm.eval::<()>(
+            r#"
+            local stops = {}
+            for i = 1, 1000 do
+                stops[i] = { position = i / 1000, color = 0xff220000 + i }
+            end
+            local g_undrawn = Gradient.linear(Vector.xy(0, 0), Vector.xy(10, 0), stops)
+            local p_undrawn = Paint.with({ gradient = g_undrawn })
+            assert(p_undrawn ~= nil)
+            "#,
+        )
+        .unwrap();
+        vm.lua().gc_collect().unwrap();
+        assert!(
+            budget.used() < 8_000,
+            "undrawn gradient paint built from a recycled drawn solid handle must NOT retain its 8,000-byte charge (used={})",
+            budget.used()
+        );
+
+        drop(instance);
+        drop(generator);
+        drop(chunk);
+        drop(vm);
+        assert_eq!(
+            budget.used(),
+            0,
+            "all path and gradient charges must refund to 0 on VM drop"
+        );
+    }
+
+    #[test]
+    fn serialized_gradient_paint_is_not_recycled_into_solid_paint() {
+        use crate::NoopScriptHost;
+        use crate::contract::ScriptInstance;
+        use nux_render_api::serialized_replay::{
+            SerializedReplayHooks, replay_serialized_commands,
+        };
+        use nux_render_api::{RecordingFactory, SerializingFactory};
+
+        let vm = ScriptVm::new();
+        let mut ser_factory = PersistentFactory::new(SerializingFactory::new());
+        vm.install_render_factory(&mut ser_factory).unwrap();
+        vm.install_rive_globals().unwrap();
+
+        let chunk = vm
+            .load(
+                "serialized-grad-vs-solid",
+                r#"
+                local tri = Path.new()
+                tri:moveTo(Vector.xy(0, 0))
+                tri:lineTo(Vector.xy(10, 0))
+                tri:lineTo(Vector.xy(0, 10))
+                tri:close()
+                local frame = 0
+                return function(_)
+                    return {
+                        draw = function(self, renderer)
+                            frame += 1
+                            if frame == 1 then
+                                local g = Gradient.linear(Vector.xy(0, 0), Vector.xy(10, 0), {
+                                    { position = 0, color = 0xffff0000 },
+                                    { position = 1, color = 0xff0000ff },
+                                })
+                                local p = Paint.with({ gradient = g })
+                                renderer:drawPath(tri, p)
+                            else
+                                local p = Paint.new()
+                                renderer:drawPath(tri, p)
+                            end
+                        end,
+                    }
+                end
+                "#,
+            )
+            .unwrap();
+        let generator: crate::luau::Function = chunk.call(()).unwrap();
+        let tbl: crate::luau::Table = generator.call(crate::luau::Value::Nil).unwrap();
+        let mut instance = vm.script_instance_from_table(tbl);
+        let mut host = NoopScriptHost;
+
+        for _ in 0..2 {
+            vm.advance_render_frame();
+            let mut renderer = ser_factory.borrow().make_renderer();
+            instance
+                .call_draw(&mut ser_factory, &mut renderer, &mut host)
+                .unwrap();
+            vm.lua().gc_collect().unwrap();
+        }
+
+        let bytes = ser_factory.borrow().bytes().to_vec();
+        let mut rec_factory = RecordingFactory::new();
+        let mut rec_renderer = rec_factory.make_renderer();
+        let mut hooks = SerializedReplayHooks::default();
+        assert!(replay_serialized_commands(
+            &bytes,
+            &mut rec_factory,
+            &mut rec_renderer,
+            &mut hooks
+        ));
+        let stream = rec_factory.stream();
+        let draws: Vec<&str> = stream
+            .lines()
+            .filter(|l| l.starts_with("drawPath "))
+            .collect();
+        assert_eq!(draws.len(), 2, "expected 2 replayed draws:\n{stream}");
+        assert!(
+            draws[0].contains("shader=1"),
+            "frame 1 draw must retain gradient shader=1: {}",
+            draws[0]
+        );
+        assert!(
+            draws[1].contains("shader=0"),
+            "frame 2 Paint.new() must NOT inherit serialized shader=1: {}",
+            draws[1]
+        );
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn failed_setter_paint_is_excluded_from_recycle_pool() {
+        use nux_render_api::*;
+        use std::any::Any;
+
+        struct RejectFiveThicknessPaint {
+            thickness_calls: Rc<std::cell::Cell<usize>>,
+        }
+        impl RenderPaint for RejectFiveThicknessPaint {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn style(&mut self, _v: RenderPaintStyle) {}
+            fn color(&mut self, _v: ColorInt) {}
+            fn thickness(&mut self, v: f32) {
+                self.thickness_calls
+                    .set(self.thickness_calls.get().saturating_add(1));
+                if (v - 5.0).abs() < 1e-6 {
+                    panic!("rejected thickness 5");
+                }
+            }
+            fn join(&mut self, _v: StrokeJoin) {}
+            fn cap(&mut self, _v: StrokeCap) {}
+            fn feather(&mut self, _v: f32) {}
+            fn additiveness(&mut self, _v: f32) {}
+            fn blend_mode(&mut self, _v: BlendMode) {}
+            fn shader(&mut self, _s: Option<&dyn RenderShader>) {}
+            fn shader_transform(&mut self, _t: Mat2D) {}
+            fn invalidate_stroke(&mut self) {}
+        }
+
+        struct RejectFactory {
+            inner: NullFactory,
+            thickness_calls: Rc<std::cell::Cell<usize>>,
+        }
+        impl Factory for RejectFactory {
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, c, st)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, c, st)
+            }
+            fn make_render_path(&mut self, p: RawPath, fr: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(p, fr)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                Box::new(RejectFiveThicknessPaint {
+                    thickness_calls: Rc::clone(&self.thickness_calls),
+                })
+            }
+            fn decode_image(&mut self, b: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(b)
+            }
+        }
+
+        let vm = ScriptVm::new();
+        let thickness_calls = Rc::new(std::cell::Cell::new(0));
+        let mut factory = PersistentFactory::new(RejectFactory {
+            inner: NullFactory::new(),
+            thickness_calls: Rc::clone(&thickness_calls),
+        });
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+
+        vm.advance_render_frame();
+        let ok1: bool = vm
+            .eval(
+                r#"
+                local p = Paint.new()
+                local ok = pcall(function() p.thickness = 5 end)
+                return ok
+                "#,
+            )
+            .unwrap();
+        assert!(!ok1, "panicking thickness=5 setter must fail inside pcall");
+        vm.lua().gc_collect().unwrap();
+
+        vm.advance_render_frame();
+        let ok2: bool = vm
+            .eval(
+                r#"
+                local ok = pcall(function() return Paint.with({ thickness = 5 }) end)
+                return ok
+                "#,
+            )
+            .unwrap();
+        assert!(
+            !ok2,
+            "Paint.with({{ thickness = 5 }}) must NOT recycle the poisoned paint with diverged cached thickness=5"
+        );
+        assert_eq!(
+            thickness_calls.get(),
+            2,
+            "backend thickness(5) must be invoked again rather than skipped via a poisoned pool entry"
         );
     }
 }

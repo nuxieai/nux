@@ -27895,10 +27895,16 @@ mod tests {
             areas
         }
 
-        let mut scene = Scene::with_size(300.0, 200.0);
+        let mut scene = Scene::with_size(300.0, 260.0);
         let mut b = NxcbBuilder::new();
-        // Two sibling boxes, each with a 4px border ring and rounded corners.
-        for (idx, top_y) in [(10u64, 10.0f32), (20u64, 90.0f32)] {
+        // Three sibling boxes: two identical 120x60 boxes (reusing one immutable
+        // cached border ring RenderPath without mutation) and one 140x70 box
+        // (requiring a distinct RenderPath without mutating previously submitted paths).
+        for (idx, top_y, width, height) in [
+            (10u64, 10.0f32, 120.0f32, 60.0f32),
+            (20u64, 90.0f32, 120.0f32, 60.0f32),
+            (30u64, 170.0f32, 140.0f32, 70.0f32),
+        ] {
             b.create(idx, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
                 .create(
                     idx + 1,
@@ -27910,9 +27916,9 @@ mod tests {
                 .set_unsigned(ObjectRef::Id(idx + 1), css_keys::INSET_TOP_KIND, 1)
                 .set_number(ObjectRef::Id(idx + 1), css_keys::INSET_TOP_KIND + 1, top_y)
                 .set_unsigned(ObjectRef::Id(idx + 1), css_keys::WIDTH_KIND, 1)
-                .set_number(ObjectRef::Id(idx + 1), css_keys::WIDTH_KIND + 1, 120.0)
+                .set_number(ObjectRef::Id(idx + 1), css_keys::WIDTH_KIND + 1, width)
                 .set_unsigned(ObjectRef::Id(idx + 1), css_keys::HEIGHT_KIND, 1)
-                .set_number(ObjectRef::Id(idx + 1), css_keys::HEIGHT_KIND + 1, 60.0)
+                .set_number(ObjectRef::Id(idx + 1), css_keys::HEIGHT_KIND + 1, height)
                 .set_number(ObjectRef::Id(idx + 1), css_keys::BORDER_TOP, 4.0)
                 .set_number(ObjectRef::Id(idx + 1), css_keys::BORDER_TOP + 1, 4.0)
                 .set_number(ObjectRef::Id(idx + 1), css_keys::BORDER_TOP + 2, 4.0)
@@ -27966,19 +27972,25 @@ mod tests {
         let mut renderer = LockCheckingRenderer {
             submitted: Rc::clone(&submitted),
         };
-        // Drawing both bordered boxes in the same frame must not mutate any submitted path.
+        // Drawing all bordered boxes in the same frame must not mutate any submitted path.
         scene.draw(&mut renderer, &mut factory);
 
         let paths = submitted.borrow();
         assert_eq!(
             paths.len(),
-            2,
-            "expected 2 border ring draws, got {}",
+            3,
+            "expected 3 border ring draws, got {}",
             paths.len()
         );
+        // Children created with `after = None` prepend under root, so draw order is:
+        // idx=30 (140x70), idx=20 (120x60), idx=10 (120x60).
         assert_ne!(
             paths[0].id, paths[1].id,
-            "each bordered box in one frame must submit a distinct RenderPath"
+            "distinct bordered box geometry in one frame must submit a distinct RenderPath"
+        );
+        assert_eq!(
+            paths[1].id, paths[2].id,
+            "identical sibling border geometry should share one immutable cached RenderPath without mutation"
         );
         for p in paths.iter() {
             assert_eq!(
