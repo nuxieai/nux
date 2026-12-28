@@ -1,1 +1,1 @@
-476	option-question-dot	main	TypeScript, Swift, Kotlin	The purchase's status read through a purchase that may be missing, written `bought?.status`.	refused	option.question_dot	83:8	83:22
+476	option-question-dot	main	TypeScript, Swift, Kotlin	The purchase's status read through a purchase that may be missing, written `bought?.status`.	refused	option.value_needed	83:26	83:37

@@ -2088,7 +2088,7 @@ component App
         match compile_main(case_after_else_src) {
             Compiled::Refused(r) => {
                 let text = r.text(&[("main.pr", case_after_else_src)]);
-                assert!(text.contains("operation.body"), "expected operation.body, got:\n{text}");
+                assert!(text.contains("match.enum_wildcard"), "expected match.enum_wildcard, got:\n{text}");
             }
             Compiled::Built(_) => panic!("case after case else must be refused"),
         }

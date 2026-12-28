@@ -27,6 +27,8 @@ use crate::words;
 pub(crate) struct Tall<T> {
     pub value: T,
     pub height: usize,
+    /// Whether this expression was directly enclosed in parentheses `(...)`.
+    pub parenthesized: bool,
 }
 
 /// The height of a node whose parts go `heights` deep, or a refusal at
@@ -947,7 +949,7 @@ impl Cursor {
             if !list && !self.is_mark(words::OPTIONAL) {
                 self.type_at = self.index;
                 self.type_side = Side::AfterValue;
-                return Ok(Tall { value: is, height });
+                return Ok(Tall { value: is, height, parenthesized: false });
             }
             if !list && option_written {
                 return Err(option_nested(is.span));
@@ -1069,6 +1071,31 @@ impl Cursor {
         Ok(pattern)
     }
 
+    /// One or more comma-separated patterns for a `match` arm: `"a"` or
+    /// `"a", "b"`.
+    pub fn case_pattern(&mut self) -> Read<Pattern> {
+        let first_start = self.here();
+        let first = self.pattern()?;
+        let first_span = self.since(first_start);
+        if !self.eat(words::COMMA) {
+            return Ok(first);
+        }
+        let mut items = vec![(first_span, first)];
+        loop {
+            if self.is_word(words::CASE) {
+                return Err(self.expected(SYNTAX_EXPECTED, &format!("`{}`", words::LAMBDA)));
+            }
+            let item_start = self.here();
+            let item = self.pattern()?;
+            let item_span = self.since(item_start);
+            items.push((item_span, item));
+            if !self.eat(words::COMMA) {
+                break;
+            }
+        }
+        Ok(Pattern::Or(items))
+    }
+
     pub fn expression(&mut self) -> Read<Expr> {
         Ok(self.tall_expression()?.value)
     }
@@ -1082,12 +1109,12 @@ impl Cursor {
 
     /// The node `kind` from `start` to here, `height` deep.
     fn node(&self, start: Pos, kind: ExprKind, height: usize) -> Tall<Expr> {
-        Tall { value: Expr { span: self.since(start), kind }, height }
+        Tall { value: Expr { span: self.since(start), kind }, height, parenthesized: false }
     }
 
-    /// A whole value: `c ? a : b`, or anything tighter. The condition is
-    /// read from [`words::LEVELS`]' loosest level up, so `a ?? b ? c : d`
-    /// asks `a ?? b`; each value after it is a whole value again.
+    /// A whole value: `c ? a : b`, or anything tighter. `??` is looser than
+    /// `or` and tighter than `? :`, and requires explicit parentheses when
+    /// mixed directly with `? :`.
     fn expression_within(&mut self) -> Read<Tall<Expr>> {
         let start = self.here();
         if self.is_word(words::IF) {
@@ -1116,6 +1143,23 @@ impl Cursor {
         }
         self.expect(words::COLON)?;
         let otherwise = self.tall_expression()?;
+        let unparenthesized_coalesce = |expr: &Tall<Expr>| {
+            !expr.parenthesized && matches!(expr.value.kind, ExprKind::Binary { operator: Operator::Otherwise, .. })
+        };
+        if unparenthesized_coalesce(&condition) || unparenthesized_coalesce(&then) || unparenthesized_coalesce(&otherwise) {
+            let at = if unparenthesized_coalesce(&condition) {
+                condition.value.span
+            } else if unparenthesized_coalesce(&then) {
+                then.value.span
+            } else {
+                otherwise.value.span
+            };
+            return Err(Refused::new(
+                SYNTAX_EXPECTED,
+                at,
+                "parenthesize `??` when mixing it with `? :`, as `(a ?? b) ? c : d` or `c ? a : (b ?? d)`",
+            ));
+        }
         let height = over(self.since(start), &[condition.height, then.height, otherwise.height])?;
         let kind = ExprKind::If { condition: Box::new(condition.value), then: Box::new(then.value), otherwise: Box::new(otherwise.value) };
         Ok(self.node(start, kind, height))
@@ -1218,7 +1262,7 @@ impl Cursor {
             let case_start = self.here();
             self.expect_word(words::CASE)?;
             let from = self.here();
-            let pattern = self.pattern()?;
+            let pattern = self.case_pattern()?;
             let at = self.since(from);
             self.expect(words::LAMBDA)?;
             let head = self.since(case_start);
@@ -1368,7 +1412,15 @@ impl Cursor {
                 return Ok(left);
             };
             self.advance();
-            let right = self.binary(level.saturating_add(1))?;
+            let right = if operator == Operator::Otherwise {
+                // Right-associative `??`: `a ?? b ?? c` parses as `a ?? (b ?? c)`.
+                self.enter()?;
+                let read = self.binary(level);
+                self.leave();
+                read?
+            } else {
+                self.binary(level.saturating_add(1))?
+            };
             let height = over(at, &[left.height, right.height])?;
             let kind = ExprKind::Binary { operator, left: Box::new(left.value), right: Box::new(right.value) };
             left = self.node(start, kind, height);
@@ -1501,8 +1553,9 @@ impl Cursor {
             }
             Token::Mark(mark) if mark == words::OPEN => {
                 self.advance();
-                let inner = self.tall_expression()?;
+                let mut inner = self.tall_expression()?;
                 self.expect(words::CLOSE)?;
+                inner.parenthesized = true;
                 return Ok(inner);
             }
             Token::Mark(mark) if mark == words::OPEN_LIST => {

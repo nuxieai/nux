@@ -1022,6 +1022,13 @@ fn hash_pattern(h: &mut Fnv64, pattern: &Pattern) {
             h.tag(6);
             h.str(&name.text);
         }
+        Pattern::Or(items) => {
+            h.tag(7);
+            h.u64(items.len() as u64);
+            for (_, item) in items {
+                hash_pattern(h, item);
+            }
+        }
     }
 }
 

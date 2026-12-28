@@ -863,6 +863,7 @@ fn is_value_bound_top_level(parsed: &primer_compile::syntax::Parsed, symbol: &st
         Declaration::Derive(d) => d.name.text == symbol,
         Declaration::Function(d) => d.name.text == symbol,
         Declaration::Shape(d) => d.name.text == symbol,
+        Declaration::TypeAlias(d) => d.name.text == symbol,
         Declaration::Send(d) => d.name.text == symbol,
         Declaration::Operation(d) => d.name.text == symbol,
         Declaration::Component(_)
@@ -1022,6 +1023,7 @@ fn collect_here_in_declaration(
             }
         }
         Declaration::Shape(_)
+        | Declaration::TypeAlias(_)
         | Declaration::Resource(_)
         | Declaration::Theme(_)
         | Declaration::Font(_)

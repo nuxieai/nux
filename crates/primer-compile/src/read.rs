@@ -27,7 +27,7 @@ use crate::syntax::{
     Action, Animator, AnimatorLine, AnimatorLineKind, Asked, Attribute, BlendEntry, Broken, Case, Comment, Component, Declaration, Derive, Does, Duration, Element,
     Event, FailsCode, Expr, ExprKind, Field, File, Font, FontFace, Frame, FrameAt, Function, Goal, GoalLimit, GoalLimitKind, GoalTarget, Haptic, HapticBody, HapticTrack, Heading, HeadingAttribute, HeadingValue, Keyframes, Hearing, Layer, Limit, Made, Member, Mode, Move, ModeAt, Mutation, Name, Need, NeedsClause, Node, Nodes, Operation, OperationCase, OperationStep, OperationSteps, Parsed, Person, PersonGiven, Pos, Preference, Refused, Resource, RouteSurface, RouteTable, Preview,
      Runs, Schedule, Send, SendBody, Shape, Span, State, Step, StepPacing, StepPacingKind, Steps, Style, StylePart, TableRow, Tag, TagEvent, Take, Task, Test, TestStep, Text, Theme, ThemeToken,
-    StepCase, ThenAt, Typed, Unit, Use, UseName, NodeCase, Chooses, Chooser, CaseWritten, CaseLines, Binds, Operator,
+    StepCase, ThenAt, TypeAlias, Typed, Unit, Use, UseName, NodeCase, Chooses, Chooser, CaseWritten, CaseLines, Binds, Operator,
 };
 use crate::take_clock::SwipeDirection;
 use crate::words::{self, StepWord};
@@ -38,6 +38,7 @@ const TOP: &[&str] = &[
     words::COMPONENT,
     words::ENUM,
     words::SHAPE,
+    words::TYPE,
     words::RESOURCE,
     words::SEND,
     words::SOURCE,
@@ -1090,7 +1091,7 @@ fn case_start(case: &Line) -> Read<(Cursor, CaseStart)> {
         cursor.eat_word(words::CASE);
     }
     let from = cursor.here();
-    let pattern = cursor.pattern()?;
+    let pattern = cursor.case_pattern()?;
     let at = cursor.since(from);
     let written = written_in(case, at).map_or_else(String::new, str::to_string);
     let mark = if cursor.eat(words::ARROW) {
@@ -1144,7 +1145,11 @@ fn case_head(case: &Line, chooses: Chooses, option: bool) -> Read<CaseHead> {
             return Ok(CaseHead { start, one: Some(rest) });
         }
     }
-    if case.children.is_empty() && !option {
+    let empty_allowed = option
+        || (chooses == Chooses::Lines
+            && start.word
+            && matches!(start.pattern, crate::syntax::Pattern::Text(_) | crate::syntax::Pattern::Or(_)));
+    if case.children.is_empty() && !empty_allowed {
         return Err(Refused::case_empty(start.at, chooses));
     }
     Ok(CaseHead { start, one: None })
@@ -1869,6 +1874,15 @@ impl Reader<'_> {
                 let name = cursor.name("the shape's name")?;
                 let rules = cursor.rules()?;
                 Declaration::Shape(Shape { span, name, rules, fields: self.fields(&line.children, true), comments: noted(line) })
+            }
+            words::TYPE => {
+                cursor.expect_word(words::TYPE)?;
+                let name = cursor.name("the type's name")?;
+                cursor.expect(words::EQUALS)?;
+                let is = cursor.a_type()?;
+                cursor.finish()?;
+                childless(line, &format!("a `{}`", words::TYPE))?;
+                Declaration::TypeAlias(TypeAlias { span, name, is, comments: noted(line) })
             }
             words::ENUM => return Err(enum_declared(cursor, line)),
             words::FN => Declaration::Function(function(cursor, line)?),
@@ -2990,6 +3004,7 @@ impl Reader<'_> {
         }
     }
 
+    #[inline(never)]
     fn step(&mut self, line: &Line) -> Read<Step> {
         let span = line.block();
         let mut cursor = start(line)?;
@@ -3091,6 +3106,7 @@ impl Reader<'_> {
     /// lines that run when the value matched is that case: one line after
     /// `->`, or the lines beneath the case ([`case_head`]). A case refused
     /// leaves the others, and the `match` marked `broken`.
+    #[inline(never)]
     fn step_match(&mut self, line: &Line, mut cursor: Cursor) -> Read<Step> {
         cursor.expect_word(words::MATCH)?;
         let value = cursor.expression()?;
@@ -3339,6 +3355,7 @@ impl Reader<'_> {
     /// leaves the `match` with no cases, broken, each case's value kept as
     /// written, and the refusal of it held for a `match` on a value that
     /// may be `none` (`view.match`).
+    #[inline(never)]
     fn view_match(&mut self, line: &Line, mut cursor: Cursor, holder: Option<&Holder>) -> Read<Node> {
         cursor.expect_word(words::MATCH)?;
         let value = cursor.expression()?;
@@ -3917,7 +3934,7 @@ fn fits(line: &Line, word: &str, child: &Line) -> bool {
             text.ends_with(words::EQUALS) || text.strip_suffix(words::PERSIST).is_some_and(|rest| rest.trim_end().ends_with(words::EQUALS))
         }
         words::FN => line.text.trim_end().ends_with(words::EQUALS),
-        words::RESOURCE | words::SEND | words::SOURCE | words::EVENT | words::USE | words::MUTATION => false,
+        words::RESOURCE | words::SEND | words::SOURCE | words::EVENT | words::USE | words::MUTATION | words::TYPE => false,
         // The line beneath `on` names an action, alone or in `once(…)`.
         words::ON => first.is_some(),
         words::TASK => starts(words::SCHEDULES),
@@ -3935,6 +3952,7 @@ fn fits(line: &Line, word: &str, child: &Line) -> bool {
 const NAMED: &[(&str, &[&str], bool)] = &[
     (words::COMPONENT, &[], true),
     (words::SHAPE, &[], true),
+    (words::TYPE, &[words::EQUALS], false),
     (words::TASK, &[words::WHEN], false),
     (words::ACTION, &[words::OPEN], true),
     (words::STATE, &[words::COLON, words::EQUALS], false),

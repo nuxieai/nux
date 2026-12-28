@@ -228,8 +228,11 @@ mod list_index;
 mod location_value;
 mod map_no_at;
 mod match_case_form;
+mod match_duplicate_case;
+mod match_enum_wildcard;
 mod match_not_exhaustive;
 mod match_subject;
+mod match_unknown_case;
 mod material3d_unknown_uniform;
 mod maxlength_value;
 mod media_asset_fixed;
@@ -261,11 +264,11 @@ mod operation_body;
 mod operation_declaration;
 mod operation_host_ui;
 mod operation_needs;
-mod option_fallback;
 mod option_nested;
 mod option_question_dot;
 mod option_question_mark;
 mod option_value_needed;
+mod optional_coalesce_subject;
 mod optional_unguarded;
 mod overflow_own;
 mod overflow_scroll;
@@ -509,6 +512,7 @@ mod transition_spring;
 mod transition_value;
 mod type_mismatch;
 mod type_needed;
+mod type_recursive_alias;
 mod type_recursive_shape;
 mod type_unknown;
 mod use_circle;
@@ -773,8 +777,11 @@ pub mod public {
     pub use super::location_value::LOCATION_VALUE;
     pub use super::map_no_at::MAP_NO_AT;
     pub use super::match_case_form::MATCH_CASE_FORM;
+    pub use super::match_duplicate_case::MATCH_DUPLICATE_CASE;
+    pub use super::match_enum_wildcard::MATCH_ENUM_WILDCARD;
     pub use super::match_not_exhaustive::MATCH_NOT_EXHAUSTIVE;
     pub use super::match_subject::MATCH_SUBJECT;
+    pub use super::match_unknown_case::MATCH_UNKNOWN_CASE;
     pub use super::material3d_unknown_uniform::MATERIAL3D_UNKNOWN_UNIFORM;
     pub use super::maxlength_value::MAXLENGTH_VALUE;
     pub use super::media_asset_fixed::MEDIA_ASSET_FIXED;
@@ -806,11 +813,11 @@ pub mod public {
     pub use super::operation_declaration::OPERATION_DECLARATION;
     pub use super::operation_host_ui::OPERATION_HOST_UI;
     pub use super::operation_needs::OPERATION_NEEDS;
-    pub use super::option_fallback::OPTION_FALLBACK;
     pub use super::option_nested::OPTION_NESTED;
     pub use super::option_question_dot::OPTION_QUESTION_DOT;
     pub use super::option_question_mark::OPTION_QUESTION_MARK;
     pub use super::option_value_needed::OPTION_VALUE_NEEDED;
+    pub use super::optional_coalesce_subject::OPTIONAL_COALESCE_SUBJECT;
     pub use super::optional_unguarded::OPTIONAL_UNGUARDED;
     pub use super::overflow_own::OVERFLOW_OWN;
     pub use super::overflow_scroll::OVERFLOW_SCROLL;
@@ -1054,6 +1061,7 @@ pub mod public {
     pub use super::transition_value::TRANSITION_VALUE;
     pub use super::type_mismatch::TYPE_MISMATCH;
     pub use super::type_needed::TYPE_NEEDED;
+    pub use super::type_recursive_alias::TYPE_RECURSIVE_ALIAS;
     pub use super::type_recursive_shape::TYPE_RECURSIVE_SHAPE;
     pub use super::type_unknown::TYPE_UNKNOWN;
     pub use super::use_circle::USE_CIRCLE;
@@ -1319,8 +1327,11 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(location_value::ORDER), location_value::LOCATION_VALUE),
     (Some(map_no_at::ORDER), map_no_at::MAP_NO_AT),
     (Some(match_case_form::ORDER), match_case_form::MATCH_CASE_FORM),
+    (Some(match_duplicate_case::ORDER), match_duplicate_case::MATCH_DUPLICATE_CASE),
+    (Some(match_enum_wildcard::ORDER), match_enum_wildcard::MATCH_ENUM_WILDCARD),
     (Some(match_not_exhaustive::ORDER), match_not_exhaustive::MATCH_NOT_EXHAUSTIVE),
     (Some(match_subject::ORDER), match_subject::MATCH_SUBJECT),
+    (Some(match_unknown_case::ORDER), match_unknown_case::MATCH_UNKNOWN_CASE),
     (None, material3d_unknown_uniform::MATERIAL3D_UNKNOWN_UNIFORM),
     (Some(maxlength_value::ORDER), maxlength_value::MAXLENGTH_VALUE),
     (Some(media_asset_fixed::ORDER), media_asset_fixed::MEDIA_ASSET_FIXED),
@@ -1352,11 +1363,11 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(operation_declaration::ORDER), operation_declaration::OPERATION_DECLARATION),
     (Some(operation_host_ui::ORDER), operation_host_ui::OPERATION_HOST_UI),
     (Some(operation_needs::ORDER), operation_needs::OPERATION_NEEDS),
-    (Some(option_fallback::ORDER), option_fallback::OPTION_FALLBACK),
     (Some(option_nested::ORDER), option_nested::OPTION_NESTED),
     (Some(option_question_dot::ORDER), option_question_dot::OPTION_QUESTION_DOT),
     (Some(option_question_mark::ORDER), option_question_mark::OPTION_QUESTION_MARK),
     (Some(option_value_needed::ORDER), option_value_needed::OPTION_VALUE_NEEDED),
+    (Some(optional_coalesce_subject::ORDER), optional_coalesce_subject::OPTIONAL_COALESCE_SUBJECT),
     (Some(optional_unguarded::ORDER), optional_unguarded::OPTIONAL_UNGUARDED),
     (Some(overflow_own::ORDER), overflow_own::OVERFLOW_OWN),
     (Some(overflow_scroll::ORDER), overflow_scroll::OVERFLOW_SCROLL),
@@ -1600,6 +1611,7 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(transition_value::ORDER), transition_value::TRANSITION_VALUE),
     (Some(type_mismatch::ORDER), type_mismatch::TYPE_MISMATCH),
     (Some(type_needed::ORDER), type_needed::TYPE_NEEDED),
+    (Some(type_recursive_alias::ORDER), type_recursive_alias::TYPE_RECURSIVE_ALIAS),
     (Some(type_recursive_shape::ORDER), type_recursive_shape::TYPE_RECURSIVE_SHAPE),
     (Some(type_unknown::ORDER), type_unknown::TYPE_UNKNOWN),
     (Some(use_circle::ORDER), use_circle::USE_CIRCLE),
@@ -1950,8 +1962,11 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/location_value.rs", location_value::LOCATION_VALUE),
     ("src/refusals/kinds/map_no_at.rs", map_no_at::MAP_NO_AT),
     ("src/refusals/kinds/match_case_form.rs", match_case_form::MATCH_CASE_FORM),
+    ("src/refusals/kinds/match_duplicate_case.rs", match_duplicate_case::MATCH_DUPLICATE_CASE),
+    ("src/refusals/kinds/match_enum_wildcard.rs", match_enum_wildcard::MATCH_ENUM_WILDCARD),
     ("src/refusals/kinds/match_not_exhaustive.rs", match_not_exhaustive::MATCH_NOT_EXHAUSTIVE),
     ("src/refusals/kinds/match_subject.rs", match_subject::MATCH_SUBJECT),
+    ("src/refusals/kinds/match_unknown_case.rs", match_unknown_case::MATCH_UNKNOWN_CASE),
     ("src/refusals/kinds/material3d_unknown_uniform.rs", material3d_unknown_uniform::MATERIAL3D_UNKNOWN_UNIFORM),
     ("src/refusals/kinds/maxlength_value.rs", maxlength_value::MAXLENGTH_VALUE),
     ("src/refusals/kinds/media_asset_fixed.rs", media_asset_fixed::MEDIA_ASSET_FIXED),
@@ -1983,11 +1998,11 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/operation_declaration.rs", operation_declaration::OPERATION_DECLARATION),
     ("src/refusals/kinds/operation_host_ui.rs", operation_host_ui::OPERATION_HOST_UI),
     ("src/refusals/kinds/operation_needs.rs", operation_needs::OPERATION_NEEDS),
-    ("src/refusals/kinds/option_fallback.rs", option_fallback::OPTION_FALLBACK),
     ("src/refusals/kinds/option_nested.rs", option_nested::OPTION_NESTED),
     ("src/refusals/kinds/option_question_dot.rs", option_question_dot::OPTION_QUESTION_DOT),
     ("src/refusals/kinds/option_question_mark.rs", option_question_mark::OPTION_QUESTION_MARK),
     ("src/refusals/kinds/option_value_needed.rs", option_value_needed::OPTION_VALUE_NEEDED),
+    ("src/refusals/kinds/optional_coalesce_subject.rs", optional_coalesce_subject::OPTIONAL_COALESCE_SUBJECT),
     ("src/refusals/kinds/optional_unguarded.rs", optional_unguarded::OPTIONAL_UNGUARDED),
     ("src/refusals/kinds/overflow_own.rs", overflow_own::OVERFLOW_OWN),
     ("src/refusals/kinds/overflow_scroll.rs", overflow_scroll::OVERFLOW_SCROLL),
@@ -2231,6 +2246,7 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/transition_value.rs", transition_value::TRANSITION_VALUE),
     ("src/refusals/kinds/type_mismatch.rs", type_mismatch::TYPE_MISMATCH),
     ("src/refusals/kinds/type_needed.rs", type_needed::TYPE_NEEDED),
+    ("src/refusals/kinds/type_recursive_alias.rs", type_recursive_alias::TYPE_RECURSIVE_ALIAS),
     ("src/refusals/kinds/type_recursive_shape.rs", type_recursive_shape::TYPE_RECURSIVE_SHAPE),
     ("src/refusals/kinds/type_unknown.rs", type_unknown::TYPE_UNKNOWN),
     ("src/refusals/kinds/use_circle.rs", use_circle::USE_CIRCLE),
@@ -2368,7 +2384,6 @@ super::written_places! {
     FactCannotStart,
     FailsNotMember,
     FailsUnquoted,
-    Fallback,
     FallbackNever,
     FieldTwice,
     FillLeading,
@@ -2425,6 +2440,7 @@ super::written_places! {
     MapWritten,
     MatchInView,
     MatchSubject,
+    MatchUnknownCase,
     MaybeCondition,
     MaybeSpelled,
     MaybeUnspelled,
@@ -2489,7 +2505,6 @@ super::written_places! {
     PreviewTwice,
     ProductTrialField,
     PropNotAction,
-    QuestionDot,
     QuestionDotNever,
     QuestionMark,
     QuotedNumber,
@@ -2953,9 +2968,13 @@ const _: () = {
     let _: &[&str] = map_no_at::WRITTEN;
     let _: u32 = match_case_form::ORDER;
     let _: &[&str] = match_case_form::WRITTEN;
+    let _: u32 = match_duplicate_case::ORDER;
+    let _: u32 = match_enum_wildcard::ORDER;
     let _: u32 = match_not_exhaustive::ORDER;
     let _: u32 = match_subject::ORDER;
     let _: &[&str] = match_subject::WRITTEN;
+    let _: u32 = match_unknown_case::ORDER;
+    let _: &[&str] = match_unknown_case::WRITTEN;
     let _: u32 = maxlength_value::ORDER;
     let _: u32 = media_asset_fixed::ORDER;
     let _: u32 = media_runtime_input::ORDER;
@@ -2997,8 +3016,6 @@ const _: () = {
     let _: u32 = operation_declaration::ORDER;
     let _: u32 = operation_host_ui::ORDER;
     let _: u32 = operation_needs::ORDER;
-    let _: u32 = option_fallback::ORDER;
-    let _: &[&str] = option_fallback::WRITTEN;
     let _: u32 = option_nested::ORDER;
     let _: bool = option_nested::READER;
     let _: &[&str] = option_nested::WRITTEN;
@@ -3009,6 +3026,8 @@ const _: () = {
     let _: &[&str] = option_question_mark::WRITTEN;
     let _: u32 = option_value_needed::ORDER;
     let _: &[&str] = option_value_needed::WRITTEN;
+    let _: u32 = optional_coalesce_subject::ORDER;
+    let _: &[&str] = optional_coalesce_subject::WRITTEN;
     let _: u32 = optional_unguarded::ORDER;
     let _: bool = optional_unguarded::AT_EACH_PLACE;
     let _: &[&str] = optional_unguarded::WRITTEN;
@@ -3338,6 +3357,7 @@ const _: () = {
     let _: bool = type_mismatch::AT_EACH_PLACE;
     let _: &[&str] = type_mismatch::WRITTEN;
     let _: u32 = type_needed::ORDER;
+    let _: u32 = type_recursive_alias::ORDER;
     let _: u32 = type_recursive_shape::ORDER;
     let _: u32 = type_unknown::ORDER;
     let _: bool = type_unknown::AT_EACH_PLACE;

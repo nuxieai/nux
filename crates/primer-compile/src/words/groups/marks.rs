@@ -143,6 +143,7 @@ pub(crate) const WORDS: &[Word] = &[
     word(CLOSE_LIST, Place::Mark, "Closes what `[` opened.", HOST),
     word(COMMA, Place::Mark, "Separates the values a call is handed, the items of a list, the names a `use` brings in, or the resources a mutation refreshes.", PURCHASE),
     word(DOT, Place::Mark, "Reads a field of a value: `product.price`.", PURCHASE),
+    word(OPTIONAL_DOT, Place::Mark, "Reads a field of an `option<Shape>`, giving `none` when the option is `none`: `detail?.note`.", TYPE_ALIASES_AND_COALESCE),
     word(COLON, Place::Mark, "Gives a name its type, `close: action`, starts a part of a style, `:disabled`, or in `c ? a : b` comes before the value when the condition is false.", HELLO),
     word(EQUALS, Place::Mark, "Gives a name its value: a state's first, a derive's, a token's, a write in an action, an attribute's, or one handed over by name.", HELLO),
     word(LAMBDA, Place::Mark, "In a `match`, joins a case to what it gives, or to its one line: `case none => \"No reason given\"`.", STREAK),

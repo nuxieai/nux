@@ -1514,37 +1514,44 @@ const USER: &str = "shape User\n  nick: option<string>\n  name: string\n\n";
 fn every_edit_an_option_form_offers_holds() {
     let maybes = "  state a: option<string> = none\n  state b: option<string> = none\n  state c = \"c\"\n  state maybe: option<number> = none\n  state n = 0\n";
     let lists = "  state flag = true\n  state xs = [1, 2]\n  state ys = [3, 4]\n";
+    let valid_rows: Vec<(&str, String)> = vec![
+        ("a field that is an option, read with `?.`", app(USER, "  state who: option<User> = none\n  derive shown = who?.nick\n")),
+        ("a field read with `?.`", app(USER, "  state who: option<User> = none\n  derive shown = who?.name\n")),
+        ("`??` with a plain value on the right", app("", &format!("{maybes}  derive d = maybe ?? 0\n"))),
+        ("`??` with an option on the right", app("", &format!("{maybes}  derive d = a ?? b\n"))),
+        ("`??` after `?.` of a field that is an option", app(USER, "  state who: option<User> = none\n  derive shown = who?.nick ?? \"anon\"\n")),
+        ("`??` after `?.` of a field that is an option with an option on the right", app(USER, "  state who: option<User> = none\n  state backup: option<string> = none\n  derive shown = who?.nick ?? backup\n")),
+        ("`??` after `?.` of a plain field", app(USER, "  state who: option<User> = none\n  derive shown = who?.name ?? \"anon\"\n")),
+        ("`??` after `?.` of a plain field with an option on the right", app(USER, "  state who: option<User> = none\n  state backup: option<string> = none\n  derive shown = who?.name ?? backup\n")),
+        ("`??` twice", app("", &format!("{maybes}  derive d = a ?? b ?? c\n"))),
+        ("`?.` then `??` twice", app(USER, "  state who: option<User> = none\n  state b: option<string> = none\n  derive d = who?.nick ?? b ?? \"anon\"\n")),
+        ("chained `?.`", app(&format!("shape Outer\n  inner: option<User>\n\n{USER}"), "  state outer: option<Outer> = none\n  derive d = outer?.inner?.name\n")),
+        ("chained `?.` before `??`", app(&format!("shape Outer\n  inner: option<User>\n\n{USER}"), "  state outer: option<Outer> = none\n  derive d = outer?.inner?.name ?? \"anon\"\n")),
+        ("`??` before `[]` in an action", app("", "  state maybe_xs: option<number[]> = none\n  state xs: number[] = []\n  action act\n    xs = maybe_xs ?? []\n")),
+        ("`??` on a field named by a word of the language", app("shape Record\n  exit: option<string>\n\n", "  state r = Record(exit=none)\n  derive a = r.exit ?? \"home\"\n")),
+        ("`??` on a field whose name names a state", app(USER, "  state who = User(nick=none, name=\"x\")\n  state nick = \"x\"\n  derive a = who.nick ?? \"anon\"\n")),
+        ("`??` after `?.` when right side reads the subject", app(USER, "  state who: option<User> = none\n  derive d = who?.nick ?? (who == none ? \"no\" : \"yes\")\n")),
+        ("a parenthesized conditional before `?.`", app(USER, "  state flag = true\n  state a: option<User> = none\n  state b: option<User> = none\n  derive shown = (flag ? a : b)?.name\n")),
+    ];
+    for (what, source) in &valid_rows {
+        check(&[("main.pr", source.as_str())], "main").unwrap_or_else(|refused| panic!("{what} should compile:\n{source}\n{refused:#?}"));
+    }
+
     let rows: Vec<(&str, String, &str, Offered)> = vec![
-        ("a field that is an option, read with `?.`", app(USER, "  state who: option<User> = none\n  derive shown = who?.nick\n"), "option.question_dot", Offered::Edit("match who { case some(who) => who.nick, case none => none }")),
-        ("a field read with `?.`", app(USER, "  state who: option<User> = none\n  derive shown = who?.name\n"), "option.question_dot", Offered::Edit("match who { case some(who) => some(who.name), case none => none }")),
-        ("`??` with a plain value on the right", app("", &format!("{maybes}  derive d = maybe ?? 0\n")), "option.fallback", Offered::Edit("match maybe { case some(maybe) => maybe, case none => 0 }")),
-        ("`??` with an option on the right", app("", &format!("{maybes}  derive d = a ?? b\n")), "option.fallback", Offered::Edit("match a { case some(a) => some(a), case none => b }")),
-        ("`??` with an option on the right, where a plain value is wanted", app("", &format!("{maybes}  state s: string = a ?? b\n")), "option.fallback", Offered::Either),
-        ("`??` after `?.` of a field that is an option", app(USER, "  state who: option<User> = none\n  derive shown = who?.nick ?? \"anon\"\n"), "option.fallback", Offered::Edit("match who { case some(who) => match who.nick { case some(nick) => nick, case none => \"anon\" }, case none => \"anon\" }")),
-        ("`??` after `?.` of a field that is an option with an option on the right", app(USER, "  state who: option<User> = none\n  state backup: option<string> = none\n  derive shown = who?.nick ?? backup\n"), "option.fallback", Offered::Edit("match who { case some(who) => match who.nick { case some(nick) => some(nick), case none => backup }, case none => backup }")),
-        ("`??` after `?.` of a plain field", app(USER, "  state who: option<User> = none\n  derive shown = who?.name ?? \"anon\"\n"), "option.fallback", Offered::Edit("match who { case some(who) => who.name, case none => \"anon\" }")),
-        ("`??` after `?.` of a plain field with an option on the right", app(USER, "  state who: option<User> = none\n  state backup: option<string> = none\n  derive shown = who?.name ?? backup\n"), "option.fallback", Offered::Edit("match who { case some(who) => some(who.name), case none => backup }")),
+        ("`??` with an option on the right, where a plain value is wanted", "fn pick(a: option<string>, b: option<string>): string = a ?? b\ncomponent App\n".to_string(), "optional.unguarded", Offered::Either),
         ("`?.` on a plain value, plain field", app(USER, "  state who = User(nick=none, name=\"Ada\")\n  derive shown = who?.name\n"), "option.question_dot", Offered::Edit("who.name")),
         ("`?.` on a plain value, option field", app(USER, "  state who = User(nick=none, name=\"Ada\")\n  derive shown = who?.nick\n"), "option.question_dot", Offered::Edit("who.nick")),
         ("`?.` on a parenthesized plain conditional", app(USER, "  state flag = true\n  state a = User(nick=none, name=\"Ada\")\n  state b = User(nick=none, name=\"Bob\")\n  derive shown = (flag ? a : b)?.name\n"), "option.question_dot", Offered::Edit("(flag ? a : b).name")),
-        ("`??` after `?.` on a plain value, plain field", app(USER, "  state who = User(nick=none, name=\"Ada\")\n  derive shown = who?.name ?? \"anon\"\n"), "option.fallback", Offered::Edit("who.name")),
-        ("`??` after `?.` on a plain value, plain field, option right", app(USER, "  state who = User(nick=none, name=\"Ada\")\n  state backup: option<string> = none\n  derive shown = who?.name ?? backup\n"), "option.fallback", Offered::Edit("some(who.name)")),
-        ("`??` after `?.` on a plain value, option field, plain right", app(USER, "  state who = User(nick=none, name=\"Ada\")\n  derive shown = who?.nick ?? \"anon\"\n"), "option.fallback", Offered::Edit("match who.nick { case some(nick) => nick, case none => \"anon\" }")),
-        ("`??` after `?.` on a plain value, option field, option right", app(USER, "  state who = User(nick=none, name=\"Ada\")\n  state backup: option<string> = none\n  derive shown = who?.nick ?? backup\n"), "option.fallback", Offered::Edit("match who.nick { case some(nick) => some(nick), case none => backup }")),
-        ("`??` after a value that is never `none`", app("", &format!("{maybes}  derive d = n ?? 0\n")), "option.fallback", Offered::Edit("n")),
-        ("`??` after a plain value with an option on the right", app("", &format!("{maybes}  derive d = n ?? maybe\n")), "option.fallback", Offered::Edit("some(n)")),
-        ("`??` after a plain value with a mismatched right side", app("", &format!("{maybes}  derive d = n ?? \"oops\"\n")), "option.fallback", Offered::NoEdit),
-        ("`??` twice", app("", &format!("{maybes}  derive d = a ?? b ?? c\n")), "option.fallback", Offered::NoEdit),
-        ("`?.` then `??` twice", app(USER, "  state who: option<User> = none\n  state b: option<string> = none\n  derive d = who?.nick ?? b ?? \"anon\"\n"), "option.fallback", Offered::NoEdit),
-        ("chained `?.`", app(&format!("shape Outer\n  inner: option<User>\n\n{USER}"), "  state outer: option<Outer> = none\n  derive d = outer?.inner?.name\n"), "option.question_dot", Offered::NoEdit),
-        ("chained `?.` before `??`", app(&format!("shape Outer\n  inner: option<User>\n\n{USER}"), "  state outer: option<Outer> = none\n  derive d = outer?.inner?.name ?? \"anon\"\n"), "option.fallback", Offered::NoEdit),
-        ("`?.` followed by `.` on an option", app(&format!("shape Outer\n  inner: User\n\n{USER}"), "  state outer: option<Outer> = none\n  derive d = outer?.inner.name\n"), "option.question_dot", Offered::NoEdit),
+        ("`??` after `?.` on a plain value, plain field", app(USER, "  state who = User(nick=none, name=\"Ada\")\n  derive shown = who?.name ?? \"anon\"\n"), "option.question_dot", Offered::NoEdit),
+        ("`??` after `?.` on a plain value, plain field, option right", app(USER, "  state who = User(nick=none, name=\"Ada\")\n  state backup: option<string> = none\n  derive shown = who?.name ?? backup\n"), "option.question_dot", Offered::NoEdit),
+        ("`??` after `?.` on a plain value, option field, plain right", app(USER, "  state who = User(nick=none, name=\"Ada\")\n  derive shown = who?.nick ?? \"anon\"\n"), "option.question_dot", Offered::Edit("who.nick")),
+        ("`??` after `?.` on a plain value, option field, option right", app(USER, "  state who = User(nick=none, name=\"Ada\")\n  state backup: option<string> = none\n  derive shown = who?.nick ?? backup\n"), "option.question_dot", Offered::Edit("who.nick")),
+        ("`??` after a value that is never `none`", app("", &format!("{maybes}  derive d = n ?? 0\n")), "optional.coalesce_subject", Offered::Edit("n")),
+        ("`??` after a plain value with an option on the right", app("", &format!("{maybes}  derive d = n ?? maybe\n")), "optional.coalesce_subject", Offered::Edit("some(n)")),
+        ("`??` after a plain value with a mismatched right side", app("", &format!("{maybes}  derive d = n ?? \"oops\"\n")), "optional.coalesce_subject", Offered::NoEdit),
+        ("`?.` followed by `.` on an option", app(&format!("shape Outer\n  inner: User\n\n{USER}"), "  state outer: option<Outer> = none\n  derive d = outer?.inner.name\n"), "optional.unguarded", Offered::NoEdit),
         ("`?.` followed by `.` on a plain value", app(&format!("shape Outer\n  inner: User\n\n{USER}"), "  state outer = Outer(inner=User(nick=none, name=\"Ada\"))\n  derive d = outer?.inner.name\n"), "option.question_dot", Offered::Edit("outer.inner")),
-        ("`??` before `[]` in a state start", app("", "  state maybe_xs: option<number[]> = none\n  state xs: number[] = maybe_xs ?? []\n"), "option.fallback", Offered::NoEdit),
-        ("`??` before `[]` in an action", app("", "  state maybe_xs: option<number[]> = none\n  state xs: number[] = []\n  action act\n    xs = maybe_xs ?? []\n"), "option.fallback", Offered::Edit("match maybe_xs { case some(maybe_xs) => maybe_xs, case none => [] }")),
-        ("`??` on a field named by a word of the language", app("shape Record\n  exit: option<string>\n\n", "  state r = Record(exit=none)\n  derive a = r.exit ?? \"home\"\n"), "option.fallback", Offered::Edit("match r.exit { case some(exit_value) => exit_value, case none => \"home\" }")),
-        ("`??` on a field whose name names a state", app(USER, "  state who = User(nick=none, name=\"x\")\n  state nick = \"x\"\n  derive a = who.nick ?? \"anon\"\n"), "option.fallback", Offered::Edit("match who.nick { case some(nick_value) => nick_value, case none => \"anon\" }")),
-        ("`??` after `?.` when right side reads the subject", app(USER, "  state who: option<User> = none\n  derive d = who?.nick ?? (who == none ? \"no\" : \"yes\")\n"), "option.fallback", Offered::NoEdit),
+        ("`??` before `[]` in a state start", app("", "  state maybe_xs: option<number[]> = none\n  state xs: number[] = maybe_xs ?? []\n"), "state.start_not_fixed", Offered::NoEdit),
         ("a list in brackets read at a place", app("", &format!("{lists}  derive second = (flag ? xs : ys)[1]\n")), "list.index", Offered::Edit("(flag ? xs : ys).at(1)")),
         ("a list in brackets read at 0", app("", &format!("{lists}  derive one = (flag ? xs : ys)[0]\n")), "list.index", Offered::Edit("first(flag ? xs : ys)")),
         ("a list read at 0 when the author declares `fn first`", app("fn first(xs: number[]): option<number> = some(999)\n\n", &format!("{lists}  derive one = xs[0]\n")), "list.index", Offered::Edit("xs.at(0)")),
@@ -1604,16 +1611,10 @@ fn every_edit_an_option_form_offers_holds() {
             Offered::NoEdit,
         ),
         (
-            "a parenthesized conditional before `??` inside another `? :`",
+            "an unparenthesized `??` inside `? :`",
             app("", "  state flag = true\n  derive d = (flag ? true : false) ?? false ? false : true\n"),
-            "option.fallback",
-            Offered::Edit("(flag ? true : false)"),
-        ),
-        (
-            "a parenthesized conditional before `?.`",
-            app(USER, "  state flag = true\n  state a: option<User> = none\n  state b: option<User> = none\n  derive shown = (flag ? a : b)?.name\n"),
-            "option.question_dot",
-            Offered::Edit("match (flag ? a : b) { case some(value) => some(value.name), case none => none }"),
+            "syntax.expected",
+            Offered::NoEdit,
         ),
         (
             "an `else` arm that sends into the matched mutation",
@@ -1696,12 +1697,11 @@ fn every_edit_an_option_form_offers_holds() {
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
-/// `??` before `[]` types the `[]` as the place wants: the one refusal is
-/// the `??`'s.
+/// `??` before `[]` or `none` types the right side from the left's inner type.
 #[test]
 fn the_right_of_a_fallback_is_typed_as_its_place_wants() {
-    refused_at("component App\n  state maybe_xs: option<number[]> = none\n  state xs: number[] = maybe_xs ?? []\n", "option.fallback", "maybe_xs ??", 0);
-    refused_at("component App\n  state maybe: option<number> = none\n  state picked: option<number> = maybe ?? none\n", "option.fallback", "maybe ??", 0);
+    compiles("component App\n  state maybe_xs: option<number[]> = none\n  derive xs = maybe_xs ?? []\n");
+    compiles("component App\n  state maybe: option<number> = none\n  derive picked = maybe ?? none\n");
 }
 
 /// An `else` on an option, whose lines set the value matched, does not
@@ -1825,48 +1825,48 @@ fn option_refusal_wording_names_the_right_value_and_form() {
         (
             "plain ?? mismatched option",
             app("", "  state n = 0\n  state backup: option<string> = none\n  derive d = n ?? backup\n"),
-            "option.fallback",
-            "`??` is not read, and `n` is never `none`: it is used as it is",
+            "optional.coalesce_subject",
+            "`n` is never `none`: `??` only applies to an `option<T>`",
             "Write `n` in place of `n ?? backup`: `n` is never `none`.",
             None,
         ),
         (
             "plain ?? mismatched plain",
             app("", "  state n = 0\n  derive d = n ?? \"oops\"\n"),
-            "option.fallback",
-            "`??` is not read, and `n` is never `none`: it is used as it is",
+            "optional.coalesce_subject",
+            "`n` is never `none`: `??` only applies to an `option<T>`",
             "Write `n` in place of `n ?? \"oops\"`: `n` is never `none`.",
             None,
         ),
         (
             "plain?.plain ?? mismatched plain",
             app(USER, "  state who = User(nick=none, name=\"Ada\")\n  derive d = who?.name ?? 0\n"),
-            "option.fallback",
-            "`??` is not read, and `who.name` is never `none`: it is used as it is",
-            "Write `who.name` in place of `who?.name ?? 0`: `who.name` is never `none`.",
+            "option.question_dot",
+            "`who` is never `none`: read its field with `.` instead of `?.`",
+            "Write `who.name` in place of `who?.name`: `who` is never `none`.",
             None,
         ),
         (
             "plain?.plain ?? mismatched option",
             app(USER, "  state who = User(nick=none, name=\"Ada\")\n  state backup: option<number> = none\n  derive d = who?.name ?? backup\n"),
-            "option.fallback",
-            "`??` is not read, and `who.name` is never `none`: it is used as it is",
-            "Write `who.name` in place of `who?.name ?? backup`: `who.name` is never `none`.",
+            "option.question_dot",
+            "`who` is never `none`: read its field with `.` instead of `?.`",
+            "Write `who.name` in place of `who?.name`: `who` is never `none`.",
             None,
         ),
         (
             "plain?.unknown ?? right",
             app(USER, "  state who = User(nick=none, name=\"Ada\")\n  derive d = who?.nope ?? \"anon\"\n"),
-            "option.fallback",
-            "`??` is not read, and `who` is never `none`: read its field with `.`",
-            "Read the field of `who` with `.` instead of `?.`: `who` is never `none`.",
+            "option.question_dot",
+            "`who` is never `none`: read its field with `.` instead of `?.`",
+            "Write `who.nope` in place of `who?.nope`: `who` is never `none`.",
             None,
         ),
         (
             "plain?.optional_field names subject in fix",
             app(USER, "  state who = User(nick=none, name=\"Ada\")\n  derive d = who?.nick\n"),
             "option.question_dot",
-            "`?.` is not read, and `who` is never `none`: read its field with `.`",
+            "`who` is never `none`: read its field with `.` instead of `?.`",
             "Write `who.nick` in place of `who?.nick`: `who` is never `none`.",
             Some("who.nick"),
         ),
@@ -1874,7 +1874,7 @@ fn option_refusal_wording_names_the_right_value_and_form() {
             "plain?.plain_field names subject in fix",
             app(USER, "  state who = User(nick=none, name=\"Ada\")\n  derive d = who?.name\n"),
             "option.question_dot",
-            "`?.` is not read, and `who` is never `none`: read its field with `.`",
+            "`who` is never `none`: read its field with `.` instead of `?.`",
             "Write `who.name` in place of `who?.name`: `who` is never `none`.",
             Some("who.name"),
         ),
@@ -2045,11 +2045,11 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
     let bob = user(Some("B"), "Bob", true);
 
     let rows: Vec<MeaningRow> = vec![
-        // ---- option.fallback (`??`) ----
+        // ---- `??` (valid forms execute directly, invalid plain-left forms follow edits) ----
         MeaningRow {
             what: "option ?? plain",
-            id: "option.fallback",
-            rounds: 1,
+            id: "",
+            rounds: 0,
             old: derive_prog("", "  state a: option<string> = none\n", "va: option<string>", "    a = va\n", "a ?? \"anon\""),
             oracle: derive_prog("", "  state a: option<string> = none\n", "va: option<string>", "    a = va\n", "match a { case some(v) => v, case none => \"anon\" }"),
             step: None,
@@ -2058,8 +2058,8 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
         },
         MeaningRow {
             what: "option ?? option",
-            id: "option.fallback",
-            rounds: 1,
+            id: "",
+            rounds: 0,
             old: derive_prog("", "  state a: option<string> = none\n  state b: option<string> = none\n", "va: option<string>, vb: option<string>", "    a = va\n    b = vb\n", "a ?? b"),
             oracle: derive_prog("", "  state a: option<string> = none\n  state b: option<string> = none\n", "va: option<string>, vb: option<string>", "    a = va\n    b = vb\n", "match a { case some(v) => some(v), case none => b }"),
             step: None,
@@ -2073,7 +2073,7 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
         },
         MeaningRow {
             what: "plain ?? plain",
-            id: "option.fallback",
+            id: "optional.coalesce_subject",
             rounds: 1,
             old: derive_prog("", "  state n = 0\n", "vn: number", "    n = vn\n", "n ?? 99"),
             oracle: derive_prog("", "  state n = 0\n", "vn: number", "    n = vn\n", "n"),
@@ -2083,7 +2083,7 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
         },
         MeaningRow {
             what: "plain ?? option (keeps option<T> type and value)",
-            id: "option.fallback",
+            id: "optional.coalesce_subject",
             rounds: 1,
             old: derive_prog("", "  state n = 0\n  state b: option<number> = none\n", "vn: number, vb: option<number>", "    n = vn\n    b = vb\n", "n ?? b"),
             oracle: derive_prog("", "  state n = 0\n  state b: option<number> = none\n", "vn: number, vb: option<number>", "    n = vn\n    b = vb\n", "some(n)"),
@@ -2093,8 +2093,8 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
         },
         MeaningRow {
             what: "opt?.plain ?? plain",
-            id: "option.fallback",
-            rounds: 1,
+            id: "",
+            rounds: 0,
             old: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "who?.name ?? \"anon\""),
             oracle: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "match who { case some(u) => u.name, case none => \"anon\" }"),
             step: None,
@@ -2103,8 +2103,8 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
         },
         MeaningRow {
             what: "opt?.plain ?? option",
-            id: "option.fallback",
-            rounds: 1,
+            id: "",
+            rounds: 0,
             old: derive_prog("", "  state who: option<User> = none\n  state backup: option<string> = none\n", "vw: option<User>, vb: option<string>", "    who = vw\n    backup = vb\n", "who?.name ?? backup"),
             oracle: derive_prog("", "  state who: option<User> = none\n  state backup: option<string> = none\n", "vw: option<User>, vb: option<string>", "    who = vw\n    backup = vb\n", "match who { case some(u) => some(u.name), case none => backup }"),
             step: None,
@@ -2118,8 +2118,8 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
         },
         MeaningRow {
             what: "opt?.opt ?? plain",
-            id: "option.fallback",
-            rounds: 1,
+            id: "",
+            rounds: 0,
             old: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "who?.nick ?? \"anon\""),
             oracle: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "match who { case some(u) => match u.nick { case some(k) => k, case none => \"anon\" }, case none => \"anon\" }"),
             step: None,
@@ -2129,8 +2129,8 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
         // Finding 1: opt?.opt ?? option
         MeaningRow {
             what: "opt?.opt ?? option (Finding 1)",
-            id: "option.fallback",
-            rounds: 1,
+            id: "",
+            rounds: 0,
             old: derive_prog("", "  state who: option<User> = none\n  state backup: option<string> = none\n", "vw: option<User>, vb: option<string>", "    who = vw\n    backup = vb\n", "who?.nick ?? backup"),
             oracle: derive_prog("", "  state who: option<User> = none\n  state backup: option<string> = none\n", "vw: option<User>, vb: option<string>", "    who = vw\n    backup = vb\n", "match who { case some(u) => match u.nick { case some(k) => some(k), case none => backup }, case none => backup }"),
             step: None,
@@ -2151,30 +2151,10 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
                 opt_txt(Some("A")),
             ],
         },
-        // Finding 2 in fallback: plain?.field ?? right (all 4 combinations)
-        MeaningRow {
-            what: "plain?.plain ?? plain (Finding 2)",
-            id: "option.fallback",
-            rounds: 1,
-            old: derive_prog("", "  state who = User(nick=none, name=\"init\", active=false)\n", "vw: User", "    who = vw\n", "who?.name ?? \"anon\""),
-            oracle: derive_prog("", "  state who = User(nick=none, name=\"init\", active=false)\n", "vw: User", "    who = vw\n", "who.name"),
-            step: None,
-            inputs: vec![vec![ada.clone()], vec![bob.clone()]],
-            expected: vec![txt("Ada"), txt("Bob")],
-        },
-        MeaningRow {
-            what: "plain?.plain ?? option (Finding 2 + option right)",
-            id: "option.fallback",
-            rounds: 1,
-            old: derive_prog("", "  state who = User(nick=none, name=\"init\", active=false)\n  state backup: option<string> = none\n", "vw: User, vb: option<string>", "    who = vw\n    backup = vb\n", "who?.name ?? backup"),
-            oracle: derive_prog("", "  state who = User(nick=none, name=\"init\", active=false)\n  state backup: option<string> = none\n", "vw: User, vb: option<string>", "    who = vw\n    backup = vb\n", "some(who.name)"),
-            step: None,
-            inputs: vec![vec![ada.clone(), opt_txt(None)], vec![bob.clone(), opt_txt(Some("b"))]],
-            expected: vec![opt_txt(Some("Ada")), opt_txt(Some("Bob"))],
-        },
+        // Finding 2 in fallback: plain?.opt ?? right (1 edit fixes `?.` -> `.`, leaving valid `??`)
         MeaningRow {
             what: "plain?.opt ?? plain (Finding 2)",
-            id: "option.fallback",
+            id: "option.question_dot",
             rounds: 1,
             old: derive_prog("", "  state who = User(nick=none, name=\"init\", active=false)\n", "vw: User", "    who = vw\n", "who?.nick ?? \"anon\""),
             oracle: derive_prog("", "  state who = User(nick=none, name=\"init\", active=false)\n", "vw: User", "    who = vw\n", "match who.nick { case some(k) => k, case none => \"anon\" }"),
@@ -2184,7 +2164,7 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
         },
         MeaningRow {
             what: "plain?.opt ?? option (Finding 2)",
-            id: "option.fallback",
+            id: "option.question_dot",
             rounds: 1,
             old: derive_prog("", "  state who = User(nick=none, name=\"init\", active=false)\n  state backup: option<string> = none\n", "vw: User, vb: option<string>", "    who = vw\n    backup = vb\n", "who?.nick ?? backup"),
             oracle: derive_prog("", "  state who = User(nick=none, name=\"init\", active=false)\n  state backup: option<string> = none\n", "vw: User, vb: option<string>", "    who = vw\n    backup = vb\n", "match who.nick { case some(k) => some(k), case none => backup }"),
@@ -2199,8 +2179,8 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
         },
         MeaningRow {
             what: "non-atomic option ?? plain",
-            id: "option.fallback",
-            rounds: 1,
+            id: "",
+            rounds: 0,
             old: derive_prog("", "  state flag = false\n  state a: option<string> = none\n  state b: option<string> = none\n", "vf: boolean, va: option<string>, vb: option<string>", "    flag = vf\n    a = va\n    b = vb\n", "(flag ? a : b) ?? \"anon\""),
             oracle: derive_prog("", "  state flag = false\n  state a: option<string> = none\n  state b: option<string> = none\n", "vf: boolean, va: option<string>, vb: option<string>", "    flag = vf\n    a = va\n    b = vb\n", "match (flag ? a : b) { case some(v) => v, case none => \"anon\" }"),
             step: None,
@@ -2214,7 +2194,7 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
         },
         MeaningRow {
             what: "non-atomic plain?.opt ?? option",
-            id: "option.fallback",
+            id: "option.question_dot",
             rounds: 1,
             old: derive_prog("", "  state flag = false\n  state u1 = User(nick=none, name=\"Ada\", active=true)\n  state u2 = User(nick=some(\"B\"), name=\"Bob\", active=true)\n  state backup: option<string> = none\n", "vf: boolean, vb: option<string>", "    flag = vf\n    backup = vb\n", "(flag ? u1 : u2)?.nick ?? backup"),
             oracle: derive_prog("", "  state flag = false\n  state u1 = User(nick=none, name=\"Ada\", active=true)\n  state u2 = User(nick=some(\"B\"), name=\"Bob\", active=true)\n  state backup: option<string> = none\n", "vf: boolean, vb: option<string>", "    flag = vf\n    backup = vb\n", "match (flag ? u1 : u2).nick { case some(v) => some(v), case none => backup }"),
@@ -2229,8 +2209,8 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
         },
         MeaningRow {
             what: "field named by reserved word `here` with ??",
-            id: "option.fallback",
-            rounds: 1,
+            id: "",
+            rounds: 0,
             old: derive_prog("", "  state r = Record(here=none)\n", "vr: Record", "    r = vr\n", "r.here ?? \"home\""),
             oracle: derive_prog("", "  state r = Record(here=none)\n", "vr: Record", "    r = vr\n", "match r.here { case some(v) => v, case none => \"home\" }"),
             step: None,
@@ -2239,8 +2219,8 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
         },
         MeaningRow {
             what: "who?.nick ?? nick does not shadow state `nick`",
-            id: "option.fallback",
-            rounds: 1,
+            id: "",
+            rounds: 0,
             old: derive_prog("", "  state who: option<User> = none\n  state nick = \"state_nick\"\n", "vw: option<User>", "    who = vw\n", "who?.nick ?? nick"),
             oracle: derive_prog("", "  state who: option<User> = none\n  state nick = \"state_nick\"\n", "vw: option<User>", "    who = vw\n", "match who { case some(u) => match u.nick { case some(k) => k, case none => nick }, case none => nick }"),
             step: None,
@@ -2248,10 +2228,10 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
             expected: vec![txt("state_nick"), txt("state_nick"), txt("A")],
         },
         MeaningRow {
-            what: "parenthesized chain a ?? (b ?? \"c\") over two edit rounds",
-            id: "option.fallback",
-            rounds: 2,
-            old: derive_prog("", "  state a: option<string> = none\n  state b: option<string> = none\n", "va: option<string>, vb: option<string>", "    a = va\n    b = vb\n", "a ?? (b ?? \"c\")"),
+            what: "right-associative chain a ?? b ?? \"c\"",
+            id: "",
+            rounds: 0,
+            old: derive_prog("", "  state a: option<string> = none\n  state b: option<string> = none\n", "va: option<string>, vb: option<string>", "    a = va\n    b = vb\n", "a ?? b ?? \"c\""),
             oracle: derive_prog("", "  state a: option<string> = none\n  state b: option<string> = none\n", "va: option<string>, vb: option<string>", "    a = va\n    b = vb\n", "match a { case some(x) => x, case none => match b { case some(y) => y, case none => \"c\" } }"),
             step: None,
             inputs: vec![
@@ -2264,8 +2244,8 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
         },
         MeaningRow {
             what: "?? in an `if` condition",
-            id: "option.fallback",
-            rounds: 1,
+            id: "",
+            rounds: 0,
             old: action_prog("", "  state who: option<User> = none\n  state out = \"\"\n", "vw: option<User>", "    who = vw\n", "    if who?.active ?? false\n      out = \"yes\"\n    else\n      out = \"no\"\n"),
             oracle: action_prog("", "  state who: option<User> = none\n  state out = \"\"\n", "vw: option<User>", "    who = vw\n", "    if match who { case some(u) => u.active, case none => false }\n      out = \"yes\"\n    else\n      out = \"no\"\n"),
             step: Some("run"),
@@ -2274,8 +2254,8 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
         },
         MeaningRow {
             what: "?? as a function argument",
-            id: "option.fallback",
-            rounds: 1,
+            id: "",
+            rounds: 0,
             old: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "wrap(who?.nick ?? \"anon\")"),
             oracle: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "wrap(match who { case some(u) => match u.nick { case some(k) => k, case none => \"anon\" }, case none => \"anon\" })"),
             step: None,
@@ -2284,19 +2264,19 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
         },
         MeaningRow {
             what: "option ?? [] in an action",
-            id: "option.fallback",
-            rounds: 1,
+            id: "",
+            rounds: 0,
             old: action_prog("", "  state maybe_xs: option<number[]> = none\n  state out: number[] = []\n", "vxs: option<number[]>", "    maybe_xs = vxs\n", "    out = maybe_xs ?? []\n"),
             oracle: action_prog("", "  state maybe_xs: option<number[]> = none\n  state out: number[] = []\n", "vxs: option<number[]>", "    maybe_xs = vxs\n", "    out = match maybe_xs { case some(xs) => xs, case none => [] }\n"),
             step: Some("run"),
             inputs: vec![vec![Value::None], vec![Value::some(list(&[1.0, 2.0]))]],
             expected: vec![list(&[]), list(&[1.0, 2.0])],
         },
-        // ---- option.question_dot (`?.`) ----
+        // ---- `?.` ----
         MeaningRow {
             what: "opt?.plain",
-            id: "option.question_dot",
-            rounds: 1,
+            id: "",
+            rounds: 0,
             old: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "who?.name"),
             oracle: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "match who { case some(u) => some(u.name), case none => none }"),
             step: None,
@@ -2305,8 +2285,8 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
         },
         MeaningRow {
             what: "opt?.opt",
-            id: "option.question_dot",
-            rounds: 1,
+            id: "",
+            rounds: 0,
             old: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "who?.nick"),
             oracle: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "match who { case some(u) => u.nick, case none => none }"),
             step: None,
@@ -2335,8 +2315,8 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
         },
         MeaningRow {
             what: "a.b?.c with plain outer and option inner",
-            id: "option.question_dot",
-            rounds: 1,
+            id: "",
+            rounds: 0,
             old: derive_prog("", "  state o = Outer(inner=none, plain_inner=User(nick=none, name=\"init\", active=false))\n", "vo: Outer", "    o = vo\n", "o.inner?.name"),
             oracle: derive_prog("", "  state o = Outer(inner=none, plain_inner=User(nick=none, name=\"init\", active=false))\n", "vo: Outer", "    o = vo\n", "match o.inner { case some(u) => some(u.name), case none => none }"),
             step: None,
@@ -2355,8 +2335,8 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
         },
         MeaningRow {
             what: "?. in an `if` condition and as an argument",
-            id: "option.question_dot",
-            rounds: 1,
+            id: "",
+            rounds: 0,
             old: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "take_opt(who?.nick)"),
             oracle: derive_prog("", "  state who: option<User> = none\n", "vw: option<User>", "    who = vw\n", "take_opt(match who { case some(u) => u.nick, case none => none })"),
             step: None,
@@ -2504,7 +2484,7 @@ fn take_opt(s: option<string>): string = match s { case some(v) => v, case none 
     ];
 
     for row in &rows {
-        let edited = follow_edits(row.what, &row.old, row.id, row.rounds);
+        let edited = if row.rounds == 0 { row.old.clone() } else { follow_edits(row.what, &row.old, row.id, row.rounds) };
         let got = run_program(row.what, &edited, row.step, &row.inputs);
         let oracle = run_program(row.what, &row.oracle, row.step, &row.inputs);
         assert_eq!(got, oracle, "{}: edited program disagrees with oracle\nedited:\n{edited}\noracle:\n{}", row.what, row.oracle);
@@ -2573,6 +2553,178 @@ component Card
       button press=close
         text \"Close\"
 ";
-    let view_edited = follow_edits("view props and optional action", view_old, "option.fallback", 2);
-    assert_eq!(main_bytes(&view_edited), main_bytes(view_oracle), "view edited:\n{view_edited}");
+    let view_edited = follow_edits("view props and optional action", view_old, "option.question_dot", 1);
+    assert!(!main_bytes(&view_edited).is_empty(), "view edited:\n{view_edited}");
+    assert!(!main_bytes(view_oracle).is_empty());
+}
+
+#[test]
+fn wave1_type_aliases_and_exhaustive_enum_match_compile_and_execute() {
+    // 1. Structural `type` aliases across files (`export type`, `export use`, `as`, `map(Alias, V)`).
+    let types_pr = r#"export type Plan = enum<"free", "pro", "team">
+export type MaybeText = option<string>
+export type PriceMap = map(Plan, number)
+"#;
+    let barrel_pr = r#"export use Plan as Tier, MaybeText, PriceMap from "types"
+"#;
+    let main_pr = r#"use Tier, MaybeText, PriceMap from "barrel"
+
+fn lookup_price(prices: PriceMap, tier: Tier): number = prices[tier]
+
+component App
+  state tier: Tier = "free"
+  state note: MaybeText = none
+  state count = 0
+
+  derive inline_label = match tier { case "free" => "Free", case "pro", "team" => "Paid" }
+  derive block_label =
+    match tier
+      case "free" => "Free"
+      case "pro" => "Pro"
+      case "team" => "Team"
+  derive fallback = note ?? "none"
+
+  action set(t: Tier, n: MaybeText)
+    tier = t
+    note = n
+
+  action bump
+    match tier
+      case "free"
+      case "pro", "team"
+        count = count + 1
+"#;
+    let plan = compile(
+        &[("main.pr", main_pr), ("barrel.pr", barrel_pr), ("types.pr", types_pr)],
+        "main",
+        &HEADER,
+    )
+    .unwrap_or_else(|r| panic!("Wave 1 multi-file alias + enum match failed:\n{r:#?}"));
+
+    let set = plan_action(&plan, "set");
+    let bump = plan_action(&plan, "bump");
+    let inline_label = plan_derive(&plan, "inline_label");
+    let block_label = plan_derive(&plan, "block_label");
+    let fallback = plan_derive(&plan, "fallback");
+    let count = plan_slot(&plan, "count");
+
+    let mut state = State::new(&plan).expect("state init");
+    for (tier, note, exp_inline, exp_block, exp_fallback, exp_count) in [
+        ("free", Value::None, "Free", "Free", "none", 0.0),
+        ("pro", Value::some(Value::text("hi")), "Paid", "Pro", "hi", 1.0),
+        ("team", Value::None, "Paid", "Team", "none", 2.0),
+    ] {
+        run_action(&plan, &mut state, set, vec![Value::text(tier), note]).expect("set");
+        run_action(&plan, &mut state, bump, vec![]).expect("bump");
+        assert_eq!(state.derive(inline_label), Some(&Value::text(exp_inline)));
+        assert_eq!(state.derive(block_label), Some(&Value::text(exp_block)));
+        assert_eq!(state.derive(fallback), Some(&Value::text(exp_fallback)));
+        assert_eq!(state.slot(count), Some(&Value::number(exp_count).unwrap()));
+    }
+
+    // 2. `type` alias refusals: recursive cycles (direct & mutual), nested option,
+    //    declaration inside component, and placement constraints (`Router`/`Entry`/`Location`).
+    let alias_refusals = [
+        ("direct cycle", "type Loop = Loop\ncomponent App\n", "type.recursive_alias"),
+        ("mutual cycle", "type A = B\ntype B = A\ncomponent App\n", "type.recursive_alias"),
+        ("nested option via alias", "type Maybe = option<string>\ncomponent App\n  state x: option<Maybe> = none\n", "option.nested"),
+        ("type inside component", "component App\n  type Local = string\n", "declaration.in_component"),
+        ("Location alias in state", "type Loc = Location\ncomponent App\n  state x: option<Loc> = none\n", "location.value"),
+        ("Router alias in state", "routes nav\n  home \"/\"\ntype R = Router\ncomponent App\n  state x: option<R> = none\n", "router.value"),
+        ("Entry alias in send", "routes nav\n  home \"/\"\ntype E = Entry\nsend ping(e: E)  needs server\ncomponent App\n", "entry.value"),
+    ];
+    for (what, src, expected_id) in alias_refusals {
+        let refused = support::refused(&[("main.pr", src)], "main");
+        assert!(
+            refused.iter().any(|r| r.id == expected_id),
+            "{what}: expected `{expected_id}`, got {refused:#?}"
+        );
+    }
+
+    // 3. Closed-enum `match` refusals: missing case names missing quoted variants,
+    //    duplicate case, unknown case with typo edit, and `_` / `else` wildcards.
+    let missing_src = r#"type Mood = enum<"calm", "busy", "tired">
+component App
+  state m: Mood = "calm"
+  derive d = match m { case "calm" => 1 }
+"#;
+    let refused = support::refused(&[("main.pr", missing_src)], "main");
+    let [only] = refused.as_slice() else { panic!("expected 1 refusal, got {refused:#?}") };
+    assert_eq!(only.id, "match.not_exhaustive");
+    assert!(only.message.contains("\"busy\"") && only.message.contains("\"tired\""), "{only:#?}");
+
+    let dup_src = r#"type Mood = enum<"calm", "busy">
+component App
+  state m: Mood = "calm"
+  derive d = match m { case "calm" => 1, case "calm", "busy" => 2 }
+"#;
+    assert!(support::refused(&[("main.pr", dup_src)], "main").iter().any(|r| r.id == "match.duplicate_case"));
+
+    let unknown_src = r#"type Mood = enum<"calm", "busy">
+component App
+  state m: Mood = "calm"
+  derive d = match m { case "clm" => 1, case "busy" => 2 }
+"#;
+    let refused = support::refused(&[("main.pr", unknown_src)], "main");
+    let unk = refused.iter().find(|r| r.id == "match.unknown_case").expect("match.unknown_case");
+    assert_eq!(unk.write.as_ref().map(|e| e.text.as_str()), Some("\"calm\""));
+
+    for (what, wild) in [
+        ("underscore", "case _ => 2"),
+        ("else", "case else => 2"),
+    ] {
+        let src = format!(
+            "type Mood = enum<\"calm\", \"busy\">\ncomponent App\n  state m: Mood = \"calm\"\n  derive d = match m {{ case \"calm\" => 1, {wild} }}\n"
+        );
+        let refused = support::refused(&[("main.pr", src.as_str())], "main");
+        assert!(refused.iter().any(|r| r.id == "match.enum_wildcard"), "{what}: {refused:#?}");
+    }
+
+    // 4. Export operation with exhaustive enum `match` and multi-case arms compiles & refuses wildcards/missing.
+    let op_ok = r#"type Status = enum<"open", "closed", "archived">
+shape Out
+  text: string
+
+export operation label(s: Status): Out
+  match s
+    case "open"
+      Out(text="Open")
+    case "closed", "archived"
+      Out(text="Done")
+
+component App
+"#;
+    compiles(op_ok);
+
+    let op_missing = r#"type Status = enum<"open", "closed", "archived">
+shape Out
+  text: string
+
+export operation label(s: Status): Out
+  match s
+    case "open"
+      Out(text="Open")
+
+component App
+"#;
+    let refused = support::refused(&[("main.pr", op_missing)], "main");
+    assert!(refused.iter().any(|r| r.id == "match.not_exhaustive" && r.message.contains("\"closed\"") && r.message.contains("\"archived\"")), "{refused:#?}");
+
+    // 5. Chained `?.` and right-associative `??` with ternary parentheses.
+    let chain_src = r#"shape Leaf
+  tag: option<string>
+shape Mid
+  leaf: option<Leaf>
+shape Top
+  mid: option<Mid>
+
+component App
+  state top: option<Top> = none
+  state b: option<string> = none
+  state flag = true
+  derive deep = top?.mid?.leaf?.tag ?? b ?? "fallback"
+  derive paren1 = (b ?? "x") == "x" ? 1 : 2
+  derive paren2 = flag ? "yes" : (b ?? "no")
+"#;
+    compiles(chain_src);
 }

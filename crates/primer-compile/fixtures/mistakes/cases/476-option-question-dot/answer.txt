@@ -1,18 +1,20 @@
 == 476 option-question-dot (main.pr)
 
-main.pr:83:8 option.question_dot
+main.pr:83:26 option.value_needed
   83 |     if bought?.status == "completed"
-     |        ^^^^^^^^^^^^^^
-  a field of an option is read inside `case some(…)` of a `match`, and `?.` is not read
-  fix: Write `match bought { case some(bought) => some(bought.status), case none => none }` in place of `bought?.status`, or give a value in place of `none` after `case none =>`.
+     |                          ^^^^^^^^^^^
+  this is compared with an `option<enum<"completed", "canceled", "failed", "pending">>`, which is `some(…)` or `none`, and `"completed"` is neither
+  write: if bought?.status == some("completed")
+  fix: Write `some("completed")` in place of `"completed"`.
 
-main.pr:87:13 option.question_dot
+main.pr:87:31 option.value_needed
   87 |     else if bought?.status == "failed"
-     |             ^^^^^^^^^^^^^^
-  a field of an option is read inside `case some(…)` of a `match`, and `?.` is not read
-  fix: Write `match bought { case some(bought) => some(bought.status), case none => none }` in place of `bought?.status`, or give a value in place of `none` after `case none =>`.
+     |                               ^^^^^^^^
+  this is compared with an `option<enum<"completed", "canceled", "failed", "pending">>`, which is `some(…)` or `none`, and `"failed"` is neither
+  write: else if bought?.status == some("failed")
+  fix: Write `some("failed")` in place of `"failed"`.
 
-option.question_dot: A field of an `option<T>` is read inside a `match`, in `case some(x)`, where `x` is the value it holds: `match who { case some(who) => who.plan, case none => "free" }`. `?.` is not read.
+option.value_needed: A value goes in an `option<T>` written `some(value)`, and an option is compared with `some(value)` or `none`: `picked = some("annual")`, `picked == some("annual")`.
 
 2 refusals. Read and checked; the plan is written once these are fixed.
-`nux explain option.question_dot` shows a program refused with that id and the same program corrected.
+`nux explain option.value_needed` shows a program refused with that id and the same program corrected.

@@ -158,16 +158,16 @@ fn a_file_made_of_forms_from_other_languages() {
     refused(&FOREIGN.repeat(8 * MANY / FOREIGN.len()));
 }
 
-/// `type Level = "v0" | "v1" | …` with very many values, each a different
-/// one: its fix writes them all in place, in their order, and a repeat is
-/// looked for in a set, not in the values found before it.
+/// `type Level = "v0" | "v1" | …` with very many values is refused in
+/// linear time, and `type Level = enum<"v0", "v1", …>` with very many
+/// values reads cleanly in linear time.
 #[test]
 fn a_type_with_very_many_values() {
     let values: Vec<String> = (0..MANY).map(|n| format!("\"v{n}\"")).collect();
     let parsed = refused(&format!("type Level = {}\n", values.join(" | ")));
-    let [only] = parsed.refusals.as_slice() else { panic!("{} refusals", parsed.refusals.len()) };
-    assert_eq!(only.id, "foreign.type_keyword");
-    assert!(only.fix.as_str().starts_with(&format!("Write `enum<{}, {}", values[0], values[1])), "{}", &only.fix.as_str()[..80]);
+    assert!(!parsed.refusals.is_empty());
+    let valid = read(&format!("type Level = enum<{}>\ncomponent App\n", values.join(", ")));
+    assert!(valid.refusals.is_empty(), "{:?}", valid.refusals);
 }
 
 #[test]

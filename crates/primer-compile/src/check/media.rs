@@ -9672,6 +9672,7 @@ fn pattern_matches(pattern: &Pattern, value: &MediaValue) -> bool {
     match pattern {
         Pattern::None | Pattern::NotGiven => matches!(value, MediaValue::None),
         Pattern::Else => true,
+        Pattern::Enum { of, values } => matches!(value, MediaValue::Enum { of: val_of, value: pos, .. } if val_of == of && values.contains(pos)),
     }
 }
 

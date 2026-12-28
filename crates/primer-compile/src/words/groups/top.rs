@@ -129,6 +129,7 @@ pub(crate) const WORDS: &[Word] = &[
         NAVIGATED,
     ),
     word(SHAPE, Place::Top, "Declares a shape: a record whose fields are the `name: type` lines beneath it.", STREAK),
+    word(TYPE, Place::Top, "Declares a structural compile-time alias for a type: `type Status = enum<\"draft\", \"running\">`.", TYPE_ALIASES_AND_COALESCE),
     word(RESOURCE, Place::Top, "Declares a host resource with `needs`: `resource year: Year  needs server` or `needs client`.", HOST),
     word(SEND, Place::Top, "Declares a host call or server step block: `send log(name: string, props?)  needs server`; `: Type` gives its answer.", HOST),
     word(SOURCE, Place::Top, "Declares a host query or server media steps: `source check(code): Answer  needs server`; omit `: Type` for typed reads.", HOST),

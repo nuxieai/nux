@@ -1,8 +1,8 @@
 == 170 steps-nested-waits (done.pr)
 
-done.pr:7:13 limit.steps_size
-  7 | send server grow_library(n: number)
-    |             ^^^^^^^^^^^^
+done.pr:7:6 limit.steps_size
+  7 | send grow_library(n: number)  needs server
+    |      ^^^^^^^^^^^^
   `grow_library`'s steps are written as more than 1024 lines: a `let` that waits inside an `if` or a `match` writes the lines after it once for each way of reaching them
   fix: Move the inner part, an `if` that waits and the lines after it, to a send of its own, and call that send.
 

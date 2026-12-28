@@ -188,6 +188,7 @@ pub fn is_locally_bound(parsed: &Parsed, symbol: &str) -> bool {
     parsed.file.declarations.iter().any(|decl| match decl {
         Declaration::Component(d) => d.name.text == symbol,
         Declaration::Shape(d) => d.name.text == symbol,
+        Declaration::TypeAlias(d) => d.name.text == symbol,
         Declaration::Resource(d) => d.name.text == symbol,
         Declaration::Send(d) => d.name.text == symbol,
         Declaration::Function(d) => d.name.text == symbol,

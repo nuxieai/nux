@@ -1259,18 +1259,54 @@ impl<'p> Emit<'p> {
         for (index, pattern) in self.m().each(patterns.iter().enumerate()) {
             let untested = index == last || matches!(pattern, Pattern::Else);
             let next = code.label();
-            if !untested && matches!(pattern, Pattern::NotGiven) {
-                // The checker's [`Pattern::NotGiven`]: the presence test.
-                code.i(Instr::Local(local));
-                self.is_none(code, true)?;
-                code.jump_if_false(next);
-            } else if !untested {
-                // `case none`, tested; `case some(v)` is never tested, as
-                // it is an `else`.
-                code.i(Instr::Local(local));
-                code.of(Instr::None, &subject.ty);
-                code.i(Instr::Equal);
-                code.jump_if_false(next);
+            if !untested {
+                match pattern {
+                    Pattern::NotGiven => {
+                        // The checker's [`Pattern::NotGiven`]: the presence test.
+                        code.i(Instr::Local(local));
+                        self.is_none(code, true)?;
+                        code.jump_if_false(next);
+                    }
+                    Pattern::None => {
+                        // `case none`, tested; `case some(v)` is never tested, as
+                        // it is an `else`.
+                        code.i(Instr::Local(local));
+                        code.of(Instr::None, &subject.ty);
+                        code.i(Instr::Equal);
+                        code.jump_if_false(next);
+                    }
+                    Pattern::Enum { of, values } => match values.as_slice() {
+                        [] => code.jump(next),
+                        [only] => {
+                            code.i(Instr::Local(local));
+                            if !code.member(*of, *only) {
+                                return Err(self.fault("an enum value past its values"));
+                            }
+                            code.i(Instr::Equal);
+                            code.jump_if_false(next);
+                        }
+                        many => {
+                            let matched = code.label();
+                            for (vi, &v) in self.m().each(many.iter().enumerate()) {
+                                code.i(Instr::Local(local));
+                                if !code.member(*of, v) {
+                                    return Err(self.fault("an enum value past its values"));
+                                }
+                                code.i(Instr::Equal);
+                                if vi.saturating_add(1) < many.len() {
+                                    let try_next = code.label();
+                                    code.jump_if_false(try_next);
+                                    code.jump(matched);
+                                    code.place(try_next);
+                                } else {
+                                    code.jump_if_false(next);
+                                }
+                            }
+                            code.place(matched);
+                        }
+                    },
+                    Pattern::Else => {}
+                }
             }
             write(self, code, index, local)?;
             if untested {

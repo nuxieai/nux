@@ -497,6 +497,8 @@ pub struct Use {
 pub enum Declaration {
     Component(Component),
     Shape(Shape),
+    /// `[export] type Name = Type`: a compile-time structural type alias.
+    TypeAlias(TypeAlias),
     Resource(Resource),
     Send(Send),
     Function(Function),
@@ -523,6 +525,16 @@ pub enum Declaration {
     /// and its attributes beneath it, as fields: a tag of the view that
     /// is an engine object, which only a library Nuxie ships declares.
     Tag(Tag),
+}
+
+/// `[export] type Name = Type`: a structural compile-time alias for a type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeAlias {
+    pub span: Span,
+    pub name: Name,
+    pub is: Type,
+    /// The comments kept with it ([`Comment`]).
+    pub comments: Vec<Comment>,
 }
 
 /// `event on_select(id: string)` declared beneath a library `tag <name> host="..."`:
@@ -1320,6 +1332,7 @@ impl Declaration {
         match self {
             Self::Component(component) => component.span,
             Self::Shape(shape) => shape.span,
+            Self::TypeAlias(alias) => alias.span,
             Self::Resource(resource) => resource.span,
             Self::Send(send) => send.span,
             Self::Function(function) => function.span,
@@ -2522,4 +2535,7 @@ pub enum Pattern {
     /// `some(v)`: the case of an option that holds a value, which it
     /// names `v` in the case.
     Some(Name),
+    /// `case "a", "b"`: two or more patterns sharing one arm, each with
+    /// its own span.
+    Or(Vec<(Span, Pattern)>),
 }

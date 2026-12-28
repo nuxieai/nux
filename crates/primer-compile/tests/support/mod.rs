@@ -1320,7 +1320,7 @@ impl Walk<'_> {
                 self.expr(at, value);
                 for Case { span: _, pattern, value, declares: _ } in cases {
                     match pattern {
-                        Pattern::None | Pattern::NotGiven | Pattern::Else => {}
+                        Pattern::None | Pattern::NotGiven | Pattern::Else | Pattern::Enum { .. } => {}
                     }
                     self.expr(at, value);
                 }
@@ -1534,6 +1534,7 @@ fn chooses_by_value(case: &Case) -> bool {
     match &case.pattern {
         Pattern::None | Pattern::NotGiven => false,
         Pattern::Else => case.declares.is_none_or(|id| !reads_case_name(&case.value, id)),
+        Pattern::Enum { .. } => true,
     }
 }
 
@@ -1866,6 +1867,10 @@ impl Shower<'_> {
         match pattern {
             Pattern::None | Pattern::NotGiven => "none".to_string(),
             Pattern::Else => "else".to_string(),
+            Pattern::Enum { of, values } => {
+                let members = self.program.members(*of);
+                values.iter().map(|v| format!("{:?}", members.get(*v).map(String::as_str).unwrap_or("?"))).collect::<Vec<_>>().join(", ")
+            }
         }
     }
 }

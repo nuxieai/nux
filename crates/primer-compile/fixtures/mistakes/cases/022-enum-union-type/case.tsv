@@ -1,1 +1,1 @@
-022	enum-union-type	main	TypeScript	A union of string literals for an enum.	refused	foreign.type_keyword	22:3	22:7
+022	enum-union-type	main	TypeScript	A union of string literals for an enum.	refused	foreign.single_pipe	22:26	22:27

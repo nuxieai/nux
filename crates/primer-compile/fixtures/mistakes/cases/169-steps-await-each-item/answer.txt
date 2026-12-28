@@ -1,8 +1,8 @@
 == 169 steps-await-each-item (done.pr)
 
-done.pr:6:13 limit.steps_lets
-  6 | send server sync_all()
-    |             ^^^^^^^^
+done.pr:6:6 limit.steps_lets
+  6 | send sync_all()  needs server
+    |      ^^^^^^^^
   the steps of every send wait for at most 64 answers together, and `sync_all`'s bring them to 65
   fix: Wait for fewer answers: hold one answer that carries what several would, from a send that does more on the server.
 

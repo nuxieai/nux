@@ -63,7 +63,7 @@ pub(super) enum CheckedOpStep {
     },
     MatchEnum {
         subject: Expr,
-        cases: Vec<(Option<String>, Vec<CheckedOpStep>)>,
+        cases: Vec<(Vec<String>, Vec<CheckedOpStep>)>,
     },
     Return {
         value: Expr,
@@ -712,12 +712,34 @@ impl<'c, 'a> LowerState<'c, 'a> {
                             path: None,
                         }
                     };
-                    let mut lowered_cases: Vec<(Option<String>, Vec<OperationStep>)> = Vec::new();
-                    for (variant, branch_steps) in self.checker.meter.each(cases) {
+                    let mut lowered_cases: Vec<(Vec<String>, Vec<OperationStep>)> = Vec::new();
+                    for (variants, branch_steps) in self.checker.meter.each(cases) {
                         let mut lowered_branch = Vec::new();
                         self.lower_steps(branch_steps, &mut lowered_branch);
-                        lowered_cases.push((variant.clone(), lowered_branch));
+                        lowered_cases.push((variants.clone(), lowered_branch));
                     }
+                    let enum_cond = |meter: &super::meter::Meter, subj: &OperationExpr, variants: &[String]| -> OperationExpr {
+                        if variants.len() == 1 {
+                            OperationExpr::Binary {
+                                op: OperationBinOp::Eq,
+                                left: Box::new(subj.clone()),
+                                right: Box::new(OperationExpr::String(variants[0].clone())),
+                            }
+                        } else {
+                            let args = meter
+                                .each(variants)
+                                .map(|v| OperationExpr::Binary {
+                                    op: OperationBinOp::Eq,
+                                    left: Box::new(subj.clone()),
+                                    right: Box::new(OperationExpr::String(v.clone())),
+                                })
+                                .collect();
+                            OperationExpr::Logic {
+                                op: OperationLogicOp::Or,
+                                args,
+                            }
+                        }
+                    };
                     // When every non-final case unconditionally returns, emit a flat
                     // sequence of guarded `if` steps (depth 1) instead of right-nested
                     // `else` chains, so exhaustive matches over >16 enum members stay
@@ -727,19 +749,19 @@ impl<'c, 'a> LowerState<'c, 'a> {
                             .checker
                             .meter
                             .each(&lowered_cases[..lowered_cases.len().saturating_sub(1)])
-                            .all(|(variant, branch)| {
-                                variant.is_some() && steps_always_return(branch)
+                            .all(|(variants, branch)| {
+                                !variants.is_empty() && steps_always_return(branch)
                             });
                     if all_non_final_return {
                         let last_idx = lowered_cases.len().saturating_sub(1);
-                        for (idx, (variant, branch)) in
+                        for (idx, (variants, branch)) in
                             self.checker.meter.each(lowered_cases.into_iter().enumerate())
                         {
                             if idx == last_idx {
                                 for step in self.checker.meter.each(branch) {
                                     out_steps.push(step);
                                 }
-                            } else if let Some(val) = variant {
+                            } else if !variants.is_empty() {
                                 self.steps_emitted = self.steps_emitted.saturating_add(1);
                                 if self.steps_emitted > MAX_OPERATION_STEPS {
                                     self.fail(
@@ -751,11 +773,7 @@ impl<'c, 'a> LowerState<'c, 'a> {
                                     return;
                                 }
                                 out_steps.push(OperationStep::If {
-                                    cond: OperationExpr::Binary {
-                                        op: OperationBinOp::Eq,
-                                        left: Box::new(subj_ref.clone()),
-                                        right: Box::new(OperationExpr::String(val)),
-                                    },
+                                    cond: enum_cond(&self.checker.meter, &subj_ref, &variants),
                                     then_steps: branch,
                                     else_steps: None,
                                 });
@@ -763,39 +781,28 @@ impl<'c, 'a> LowerState<'c, 'a> {
                         }
                     } else {
                         let mut built_else: Option<Vec<OperationStep>> = None;
-                        for (variant, branch) in
+                        for (variants, branch) in
                             self.checker.meter.each(lowered_cases.into_iter().rev())
                         {
-                            match variant {
-                                None => {
-                                    built_else = Some(branch);
+                            if built_else.is_none() || variants.is_empty() {
+                                // Last exhaustive enum branch becomes the `else` block.
+                                built_else = Some(branch);
+                            } else {
+                                self.steps_emitted = self.steps_emitted.saturating_add(1);
+                                if self.steps_emitted > MAX_OPERATION_STEPS {
+                                    self.fail(
+                                        subject.span,
+                                        format!(
+                                            "operation exceeds maximum of {MAX_OPERATION_STEPS} steps"
+                                        ),
+                                    );
+                                    return;
                                 }
-                                Some(val) => {
-                                    if built_else.is_none() {
-                                        // Last exhaustive enum branch becomes the `else` block.
-                                        built_else = Some(branch);
-                                    } else {
-                                        self.steps_emitted = self.steps_emitted.saturating_add(1);
-                                        if self.steps_emitted > MAX_OPERATION_STEPS {
-                                            self.fail(
-                                                subject.span,
-                                                format!(
-                                                    "operation exceeds maximum of {MAX_OPERATION_STEPS} steps"
-                                                ),
-                                            );
-                                            return;
-                                        }
-                                        built_else = Some(vec![OperationStep::If {
-                                            cond: OperationExpr::Binary {
-                                                op: OperationBinOp::Eq,
-                                                left: Box::new(subj_ref.clone()),
-                                                right: Box::new(OperationExpr::String(val)),
-                                            },
-                                            then_steps: branch,
-                                            else_steps: built_else,
-                                        }]);
-                                    }
-                                }
+                                built_else = Some(vec![OperationStep::If {
+                                    cond: enum_cond(&self.checker.meter, &subj_ref, &variants),
+                                    then_steps: branch,
+                                    else_steps: built_else,
+                                }]);
                             }
                         }
                         if let Some(top) = built_else {
@@ -1161,6 +1168,51 @@ impl<'c, 'a> LowerState<'c, 'a> {
                             })
                         }
                         (out::Pattern::None | out::Pattern::NotGiven, None) => Some(val_expr),
+                        (out::Pattern::Enum { .. }, None) => Some(val_expr),
+                        (out::Pattern::Enum { of, values }, Some(other)) => {
+                            let matched_names: Vec<String> = self
+                                .checker
+                                .sets
+                                .get(of.set)
+                                .map(|s| {
+                                    self.checker
+                                        .meter
+                                        .each(values)
+                                        .filter_map(|&pos| s.members.get(pos).cloned())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let mut checks = Vec::new();
+                            for member in self.checker.meter.each(matched_names) {
+                                let cond_subj = self.clone_subst_bounded(
+                                    case.span,
+                                    &subj,
+                                    ctx.collection_depth,
+                                    &next_ctx,
+                                )?;
+                                if !self.charge_expr_budget(case.span, 3, 48) {
+                                    return None;
+                                }
+                                checks.push(OperationExpr::Binary {
+                                    op: OperationBinOp::Eq,
+                                    left: Box::new(cond_subj),
+                                    right: Box::new(OperationExpr::String(member)),
+                                });
+                            }
+                            let cond = match checks.len() {
+                                0 => OperationExpr::Bool(false),
+                                1 => checks.pop().unwrap_or(OperationExpr::Bool(false)),
+                                _ => OperationExpr::Logic {
+                                    op: OperationLogicOp::Or,
+                                    args: checks,
+                                },
+                            };
+                            Some(OperationExpr::If {
+                                cond: Box::new(cond),
+                                then_expr: Box::new(val_expr),
+                                else_expr: Box::new(other),
+                            })
+                        }
                     };
                 }
                 acc
@@ -2593,101 +2645,111 @@ impl<'a> Checker<'a> {
                         }
                         Ty::Enum(enum_id) => {
                             let members: Vec<String> = self
-                                .sets
-                                .get(enum_id.set)
-                                .map(|s| self.meter.each(&s.members).cloned().collect())
-                                .unwrap_or_default();
+                                .meter
+                                .each(self.written_members(enum_id))
+                                .cloned()
+                                .collect();
                             let mut covered: HashSet<String> = HashSet::new();
-                            let mut has_else = false;
-                            let mut checked_cases = Vec::new();
+                            let mut checked_cases: Vec<(Vec<String>, Vec<CheckedOpStep>)> = Vec::new();
                             let mut all_return = true;
+                            let mut refused_case = false;
                             for case in self.meter.each(cases) {
-                                if has_else {
-                                    self.refuse(
-                                        cx.file(),
-                                        case.at,
-                                        ids::OPERATION_BODY,
-                                        "`case else` must be the last branch in an operation `match`"
-                                            .to_owned(),
-                                        ids::OPERATION_BODY.remedy(),
-                                    );
-                                    continue;
-                                }
-                                match &case.pattern {
-                                    syn::Pattern::Text(val) => {
-                                        if !self.meter.each(&members).any(|m| m == val) {
-                                            self.refuse(
-                                                cx.file(),
-                                                case.at,
-                                                ids::OPERATION_BODY,
-                                                format!("`\"{val}\"` is not a member of this enum"),
-                                                ids::OPERATION_BODY.remedy(),
-                                            );
-                                            continue;
+                                let single = [(case.at, case.pattern.clone())];
+                                let items: &[(Span, syn::Pattern)] = match &case.pattern {
+                                    syn::Pattern::Or(items) => items.as_slice(),
+                                    _ => &single,
+                                };
+                                let mut arm_variants = Vec::new();
+                                for (item_span, item_pat) in self.meter.each(items) {
+                                    match item_pat {
+                                        syn::Pattern::Text(val) => {
+                                            if !self.meter.each(&members).any(|m| m == val) {
+                                                refused_case = true;
+                                                let shown = words::quoted(val).unwrap_or_else(|| val.clone());
+                                                self.refuse(
+                                                    cx.file(),
+                                                    *item_span,
+                                                    ids::MATCH_UNKNOWN_CASE,
+                                                    format!("`{shown}` is not a value of this enum"),
+                                                    ids::MATCH_UNKNOWN_CASE.remedy(),
+                                                );
+                                                continue;
+                                            }
+                                            if !covered.insert(val.clone()) {
+                                                refused_case = true;
+                                                let shown = words::quoted(val).unwrap_or_else(|| val.clone());
+                                                self.refuse(
+                                                    cx.file(),
+                                                    *item_span,
+                                                    ids::MATCH_DUPLICATE_CASE,
+                                                    format!("`{shown}` is already handled by an earlier case in this `{}`", words::MATCH),
+                                                    ids::MATCH_DUPLICATE_CASE.remedy(),
+                                                );
+                                                continue;
+                                            }
+                                            arm_variants.push(val.clone());
                                         }
-                                        if !covered.insert(val.clone()) {
+                                        syn::Pattern::Name(name) if name == "_" => {
+                                            refused_case = true;
                                             self.refuse(
                                                 cx.file(),
-                                                case.at,
-                                                ids::OPERATION_BODY,
-                                                format!("duplicate enum case `\"{val}\"`"),
-                                                ids::OPERATION_BODY.remedy(),
+                                                *item_span,
+                                                ids::MATCH_ENUM_WILDCARD,
+                                                format!("a `{}` on a closed enum takes no wildcard `_`: list each enum value explicitly", words::MATCH),
+                                                ids::MATCH_ENUM_WILDCARD.remedy(),
                                             );
-                                            continue;
                                         }
-                                        let (c_steps, c_ret) = self.check_operation_block(
-                                            cx,
-                                            &case.steps,
-                                            returns,
-                                            stats,
-                                        );
-                                        all_return = all_return && c_ret;
-                                        checked_cases.push((Some(val.clone()), c_steps));
-                                    }
-                                    syn::Pattern::Else => {
-                                        if has_else {
+                                        syn::Pattern::Else => {
+                                            refused_case = true;
                                             self.refuse(
                                                 cx.file(),
-                                                case.at,
-                                                ids::OPERATION_BODY,
-                                                "duplicate `case else` in operation `match`"
+                                                *item_span,
+                                                ids::MATCH_ENUM_WILDCARD,
+                                                format!("a `{}` on a closed enum takes no `{}` wildcard: list each enum value explicitly", words::MATCH, words::ELSE),
+                                                ids::MATCH_ENUM_WILDCARD.remedy(),
+                                            );
+                                        }
+                                        _ => {
+                                            refused_case = true;
+                                            self.refuse(
+                                                cx.file(),
+                                                *item_span,
+                                                ids::MATCH_CASE_FORM,
+                                                "matching an `enum` takes quoted enum values (`case \"a\"` or `case \"a\", \"b\"`)"
                                                     .to_owned(),
-                                                ids::OPERATION_BODY.remedy(),
+                                                ids::MATCH_CASE_FORM.remedy(),
                                             );
-                                            continue;
                                         }
-                                        has_else = true;
-                                        let (c_steps, c_ret) = self.check_operation_block(
-                                            cx,
-                                            &case.steps,
-                                            returns,
-                                            stats,
-                                        );
-                                        all_return = all_return && c_ret;
-                                        checked_cases.push((None, c_steps));
                                     }
-                                    _ => {
-                                        self.refuse(
-                                            cx.file(),
-                                            case.at,
-                                            ids::OPERATION_BODY,
-                                            "matching an `enum` takes quoted string cases or `case else`"
-                                                .to_owned(),
-                                            ids::OPERATION_BODY.remedy(),
-                                        );
-                                    }
+                                }
+                                let (c_steps, c_ret) = self.check_operation_block(
+                                    cx,
+                                    &case.steps,
+                                    returns,
+                                    stats,
+                                );
+                                all_return = all_return && c_ret;
+                                if !arm_variants.is_empty() {
+                                    checked_cases.push((arm_variants, c_steps));
                                 }
                             }
-                            if !has_else && covered.len() < members.len() {
+                            if !refused_case && covered.len() < members.len() {
+                                let missing: Vec<String> = self
+                                    .meter
+                                    .each(&members)
+                                    .filter(|m| !covered.contains(m.as_str()))
+                                    .map(|m| words::quoted(m).unwrap_or_else(|| m.clone()))
+                                    .collect();
+                                self.meter.charge(missing.len());
+                                let missing_list = missing.join(", "); // unmetered: charged above
                                 self.refuse(
                                     cx.file(),
                                     *span,
-                                    ids::OPERATION_BODY,
-                                    "enum `match` in an operation must handle every member or end with `case else`"
-                                        .to_owned(),
-                                    ids::OPERATION_BODY.remedy(),
+                                    ids::MATCH_NOT_EXHAUSTIVE,
+                                    format!("this `{}` does not cover {missing_list}", words::MATCH),
+                                    ids::MATCH_NOT_EXHAUSTIVE.remedy(),
                                 );
-                            } else {
+                            } else if !refused_case {
                                 if all_return && !checked_cases.is_empty() {
                                     returned = true;
                                 }

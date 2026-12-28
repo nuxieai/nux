@@ -144,19 +144,24 @@ pub fn tree(expr: &Expr) -> String {
         ExprKind::Match { value, cases, .. } => {
             let mut text = format!("(match {}", tree(value));
             for case in cases {
-                let pattern = match &case.pattern {
-                    Pattern::Name(name) => name.clone(),
-                    Pattern::Text(text) => format!("{text:?}"),
-                    Pattern::Number(number) => format!("{number}"),
-                    Pattern::None => "none".to_string(),
-                    Pattern::Else => "else".to_string(),
-                    Pattern::Some(name) => format!("some({})", name.text),
-                };
+                let pattern = pattern_tree(&case.pattern);
                 text.push_str(&format!(" [{pattern} {}]", tree(&case.value)));
             }
             text.push(')');
             text
         }
+    }
+}
+
+fn pattern_tree(pattern: &Pattern) -> String {
+    match pattern {
+        Pattern::Name(name) => name.clone(),
+        Pattern::Text(text) => format!("{text:?}"),
+        Pattern::Number(number) => format!("{number}"),
+        Pattern::None => "none".to_string(),
+        Pattern::Else => "else".to_string(),
+        Pattern::Some(name) => format!("some({})", name.text),
+        Pattern::Or(items) => items.iter().map(|(_, p)| pattern_tree(p)).collect::<Vec<_>>().join(", "),
     }
 }
 

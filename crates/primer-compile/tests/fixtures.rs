@@ -24,6 +24,7 @@ fn names(file: &File) -> Vec<&str> {
         .map(|declaration| match declaration {
             Declaration::Component(declared) => declared.name.text.as_str(),
             Declaration::Shape(declared) => declared.name.text.as_str(),
+            Declaration::TypeAlias(declared) => declared.name.text.as_str(),
             Declaration::Resource(declared) => declared.name.text.as_str(),
             Declaration::Send(declared) => declared.name.text.as_str(),
             Declaration::Function(declared) => declared.name.text.as_str(),

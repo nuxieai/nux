@@ -725,7 +725,7 @@ fn check_once(
             }
         }
     };
-    let mut checker = Checker::new(&sources, &meter, !refusals.is_empty(), mode);
+    let mut checker = Box::new(Checker::new(&sources, &meter, !refusals.is_empty(), mode));
     checker.assets = &assets;
     checker.drawings = &drawings;
     checker.resolved_media = resolved_media;
@@ -1846,6 +1846,7 @@ fn from_reader(file: usize, refused: syn::Refused) -> Raised {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Item {
     Shape(usize),
+    TypeAlias(usize),
     Resource(usize),
     Extern(usize),
     Send(usize),
@@ -1869,6 +1870,7 @@ enum Item {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Class {
     Shape,
+    TypeAlias,
     Resource,
     /// A send with an answer type, sent into a mutation.
     Extern,
@@ -1886,8 +1888,9 @@ enum Class {
 }
 
 /// Every class, each at its own position.
-const CLASSES: [Class; 11] = [
+const CLASSES: [Class; 12] = [
     Class::Shape,
+    Class::TypeAlias,
     Class::Resource,
     Class::Extern,
     Class::Send,
@@ -1908,6 +1911,7 @@ fn declared_class(declaration: &syn::Declaration) -> Option<Class> {
     Some(match declaration {
         syn::Declaration::Component(_) => Class::Component,
         syn::Declaration::Shape(_) => Class::Shape,
+        syn::Declaration::TypeAlias(_) => Class::TypeAlias,
         syn::Declaration::Resource(_) => Class::Resource,
         syn::Declaration::Send(send) => send_class(send),
         syn::Declaration::Function(_) => Class::Function,
@@ -1940,6 +1944,7 @@ fn send_class(send: &syn::Send) -> Class {
 fn denotes_class(class: Class) -> &'static str {
     match class {
         Class::Shape => "a shape",
+        Class::TypeAlias => "a type",
         Class::Resource => "a resource",
         Class::Extern => "a send with an answer type",
         Class::Send => "a send with no answer type",
@@ -2526,6 +2531,21 @@ pub(super) enum GraphicsContract {
     },
 }
 
+/// Resolution state of a top-level `type` alias.
+#[derive(Debug, Clone)]
+enum AliasState {
+    Pending,
+    Visiting,
+    Resolved(Option<Ty>),
+}
+
+/// Top-level `[export] type Name = Type` declaration being resolved.
+struct TypeAliasInfo<'a> {
+    file: usize,
+    syntax: &'a syn::TypeAlias,
+    state: AliasState,
+}
+
 pub(crate) struct Checker<'a> {
     files: Vec<FileInfo<'a>>,
     enums: Vec<EnumInfo>,
@@ -2537,6 +2557,7 @@ pub(crate) struct Checker<'a> {
     /// ([`set_key`]): the sets that share it.
     set_of: HashMap<u64, Vec<usize>>,
     shapes: Vec<ShapeInfo<'a>>,
+    type_aliases: Vec<TypeAliasInfo<'a>>,
     /// Whether each shape holds an entry of the stack, in a field or in a
     /// shape a field holds, however deep; empty until the shapes are
     /// resolved ([`Self::shape_entries`]).
@@ -3081,9 +3102,18 @@ enum Handing {
 
 impl Allow {
     /// Whether this level takes a declaration of `class`: a shape anywhere
-    /// but a map's key; nothing inside a map's key where the key starts.
+    /// but a map's key, and a `type` alias anywhere (including a map's key
+    /// where an enum alias is valid); nothing inside a map's key where the
+    /// key starts.
     fn takes(self, class: Class) -> bool {
-        !self.keyless && class == Class::Shape && !self.key
+        !self.keyless && ((class == Class::Shape && !self.key) || class == Class::TypeAlias)
+    }
+
+    /// Permissive top-level allow rules used while resolving a `type` alias
+    /// definition; use sites re-validate placement rules against their own
+    /// `Allow`.
+    fn alias() -> Self {
+        Self { head: true, action: true, key: false, handing: Handing::Whole, location: true, keyless: false }
     }
 
     /// Whether this level takes an `enum<…>`: anywhere but inside a map's
@@ -3170,6 +3200,7 @@ impl<'a> Checker<'a> {
             sets: Vec::new(),
             set_of: HashMap::new(),
             shapes: Vec::new(),
+            type_aliases: Vec::new(),
             shape_entries: Vec::new(),
             shape_depths: Vec::new(),
             resources: Vec::new(),
@@ -3553,6 +3584,11 @@ impl<'a> Checker<'a> {
                         self.shapes.push(ShapeInfo { file, syntax: shape, label: None, fields: Vec::new(), by_name: HashMap::new() });
                         (&shape.name, Item::Shape(id))
                     }
+                    syn::Declaration::TypeAlias(alias) => {
+                        let id = self.type_aliases.len();
+                        self.type_aliases.push(TypeAliasInfo { file, syntax: alias, state: AliasState::Pending });
+                        (&alias.name, Item::TypeAlias(id))
+                    }
                     syn::Declaration::Resource(resource) => {
                         let side = self.resource_place(file, resource);
                         let place_span = resource
@@ -3847,6 +3883,7 @@ impl<'a> Checker<'a> {
     fn class(&self, item: Item) -> Option<Class> {
         Some(match item {
             Item::Shape(_) => Class::Shape,
+            Item::TypeAlias(_) => Class::TypeAlias,
             Item::Resource(_) => Class::Resource,
             Item::Extern(declared) if self.externs.get(declared).is_some_and(|info| info.source) => Class::Source,
             Item::Extern(_) => Class::Extern,
@@ -4797,6 +4834,11 @@ impl<'a> Checker<'a> {
 
     /// Phase 4: every declared type, then the loops among shapes.
     fn resolve(&mut self) {
+        if !self.type_aliases.is_empty() {
+            for alias in self.meter.each(0..self.type_aliases.len()) {
+                let _ = self.resolve_type_alias(alias, None);
+            }
+        }
         for shape in self.meter.each(0..self.shapes.len()) {
             let Some((file, syntax)) = self.shapes.get(shape).map(|info| (info.file, info.syntax)) else { continue };
             let (fields, by_name) = self.fields(Site::File(file), &syntax.fields, TypeAt::Field);
@@ -5803,6 +5845,7 @@ impl<'a> Checker<'a> {
         self.meter.each(cases.iter()).any(|case| match &case.pattern {
             out::Pattern::None | out::Pattern::NotGiven => false,
             out::Pattern::Else => case.declares.is_none_or(|id| !self.reads_case_name(&case.value, id)),
+            out::Pattern::Enum { .. } => true,
         })
     }
 
@@ -6716,9 +6759,11 @@ impl<'a> Checker<'a> {
     /// ([`types::optional_action`]).
     /// The edit writes the action alone in its place.
     fn optional_action_prop(&mut self, file: usize, ty: &syn::Type) {
-        let syn::TypeKind::Optional(inner) = &ty.kind else { return };
         let line = |at: Span| self.written_at(file, at).filter(|text| !text.contains('\n'));
-        let (was, action) = (line(ty.span), line(inner.span));
+        let (was, action) = match &ty.kind {
+            syn::TypeKind::Optional(inner) => (line(ty.span), line(inner.span)),
+            _ => (None, None),
+        };
         let message = format!("an action prop is always given an action, never `{}`, so it is never an option", words::NONE);
         let fix = match (was, action) {
             (Some(was), Some(action)) => Remedy::written(
@@ -6789,6 +6834,13 @@ impl<'a> Checker<'a> {
                 }
                 match found {
                     Found::Item(Item::Shape(shape)) => Some(Ty::Shape(ShapeId(shape))),
+                    Found::Item(Item::TypeAlias(alias)) => {
+                        let resolved = self.resolve_type_alias(alias, Some((file, ty.span)))?;
+                        if !self.validate_alias_ty(file, mark, &resolved, allow) {
+                            return None;
+                        }
+                        Some(resolved)
+                    }
                     Found::Item(Item::Broken) => None,
                     // A location, in any program.
                     _ if name == words::LOCATION => self.location_type(file, mark, allow),
@@ -6850,6 +6902,11 @@ impl<'a> Checker<'a> {
             }
             syn::TypeKind::Optional(inner) => {
                 let inner = self.declared(site, inner, held_mark(ty, mark, inner), allow.held(true))?;
+                if matches!(inner, Ty::Optional(_)) {
+                    let message = format!("an `{}<…>` holds a value or `{}`, and this is an option inside one", words::OPTION, words::NONE);
+                    self.refuse(file, ty.span, ids::OPTION_NESTED, message, ids::OPTION_NESTED.remedy());
+                    return None;
+                }
                 self.nested(file, ty.span, optional(inner))
             }
             syn::TypeKind::Action(takes) => {
@@ -6893,6 +6950,66 @@ impl<'a> Checker<'a> {
         };
         self.handed_refused(file, at, router, why);
         None
+    }
+
+    /// Resolves a structural `type` alias once, detecting direct and indirect
+    /// alias cycles (`type.recursive_alias`).
+    #[inline(never)]
+    fn resolve_type_alias(&mut self, id: usize, use_site: Option<(usize, Span)>) -> Option<Ty> {
+        self.meter.charge(1);
+        let Some(info) = self.type_aliases.get(id) else {
+            return None;
+        };
+        match &info.state {
+            AliasState::Resolved(resolved) => return resolved.clone(),
+            AliasState::Visiting => {
+                let name = info.syntax.name.text.clone();
+                let (file, at) = use_site.unwrap_or((info.file, info.syntax.is.span));
+                let message = format!("`{name}` refers to itself through a `{}` alias cycle", words::TYPE);
+                self.refuse(file, at, ids::TYPE_RECURSIVE_ALIAS, message, ids::TYPE_RECURSIVE_ALIAS.remedy());
+                return None;
+            }
+            AliasState::Pending => {}
+        }
+        let (file, syntax) = {
+            let Some(info) = self.type_aliases.get_mut(id) else {
+                return None;
+            };
+            info.state = AliasState::Visiting;
+            (info.file, info.syntax)
+        };
+        let resolved = self.declared(Site::File(file), &syntax.is, syntax.is.span, Allow::alias());
+        if let Some(info) = self.type_aliases.get_mut(id) {
+            info.state = AliasState::Resolved(resolved.clone());
+        }
+        resolved
+    }
+
+    /// Re-validates placement constraints (`Router`, `Entry`, `Location`,
+    /// entry-holding `Shape`) of a `type` alias's expanded `Ty` at a use site.
+    #[inline(never)]
+    fn validate_alias_ty(&mut self, file: usize, mark: Span, ty: &Ty, allow: Allow) -> bool {
+        self.meter.charge(1);
+        match ty {
+            Ty::Router => self.router_type(file, mark, true, allow).is_some(),
+            Ty::Entry => self.router_type(file, mark, false, allow).is_some(),
+            Ty::Place => self.location_type(file, mark, allow).is_some(),
+            Ty::Shape(shape) => {
+                if let near::Verdict::Refused(said) = self.type_verdict(mark, Found::Item(Item::Shape(shape.0)), allow) {
+                    self.refuse(file, said.at, said.kind, said.message, said.fix);
+                    return false;
+                }
+                true
+            }
+            Ty::List(inner) => self.validate_alias_ty(file, mark, inner, allow.held(false)),
+            Ty::Optional(inner) => self.validate_alias_ty(file, mark, inner, allow.held(true)),
+            Ty::Map { value, .. } => self.validate_alias_ty(file, mark, value, allow.within()),
+            Ty::Action(takes) => {
+                self.meter.charge(takes.len());
+                takes.iter().all(|take| self.validate_alias_ty(file, mark, take, allow.taken())) // unmetered: charged above
+            }
+            _ => true,
+        }
     }
 
     /// `Location` written as a type at `at`, in any program: the one place

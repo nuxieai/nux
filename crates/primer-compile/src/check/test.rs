@@ -4687,6 +4687,7 @@ fn declared_word(declaration: &syn::Declaration) -> &'static str {
     match declaration {
         syn::Declaration::Component(_) => words::COMPONENT,
         syn::Declaration::Shape(_) => words::SHAPE,
+        syn::Declaration::TypeAlias(_) => words::TYPE,
         syn::Declaration::Resource(_) => words::RESOURCE,
         syn::Declaration::Send(_) => words::SEND,
         syn::Declaration::Function(_) => words::FN,
