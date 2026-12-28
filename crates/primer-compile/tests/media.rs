@@ -5046,13 +5046,16 @@ component Mini
     }
 
     // Evaluated defaults (including `??` and template helpers) must bundle the
-    // computed winner asset rather than only falling back to dead literal arms.
+    // computed winner asset rather than only falling back to dead literal arms,
+    // even when a sibling field on the same shape uses an expression unsupported
+    // by the media evaluator (e.g. `length([1, 2])`).
     let eval_main = r#"fn opt(): option<string> = some("assets/hero.png")
-fn templ(): string = `assets/${"badge"}.png`
+fn templ_opt(): option<string> = some(`assets/${"badge"}.png`)
 
 shape MediaCard
   cover: string = opt() ?? "assets/other.png"
-  icon: string = templ()
+  icon: string = templ_opt() ?? "assets/other.png"
+  count: number = length([1, 2])
   label: string = "hi"
 
 routes nav
@@ -5067,11 +5070,12 @@ component App
 component Screen
   props
     card: MediaCard
+    default_card: MediaCard = MediaCard()
     banner: string = opt() ?? "assets/other.png"
   view
     column
       image card.cover width=100 height=100
-      image card.icon width=40 height=40
+      image default_card.icon width=40 height=40
       image banner width=100 height=100
 "#;
     let eval_files = [("main.pr", eval_main)];
