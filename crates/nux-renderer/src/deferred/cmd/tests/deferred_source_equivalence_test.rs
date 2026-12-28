@@ -177,3 +177,246 @@ fn replay_self_append_matches_a_frozen_non_deferred_source_copy() {
 
     assert_eq!(&*actual.bytes(), &*expected.bytes());
 }
+
+#[test]
+fn serialized_same_shader_rebind_after_color_override_survives_deferred_replay() {
+    use nux_render_api::serialized_replay::{SerializedReplayHooks, replay_serialized_commands};
+    use std::any::Any;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ActiveSource {
+        Solid(ColorInt),
+        Shader(u64),
+    }
+
+    #[derive(Clone)]
+    struct TrackingShader(u64);
+    impl RenderShader for TrackingShader {
+        fn retain_shader(&self) -> Rc<dyn RenderShader> {
+            Rc::new(self.clone())
+        }
+        fn shader_identity(&self) -> usize {
+            self.0 as usize
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    /// Models `RiveRenderPaint` (`color()` clears gradient, `shader(Some)` installs gradient).
+    struct ImmediateLikePaint {
+        active: ActiveSource,
+    }
+    impl RenderPaint for ImmediateLikePaint {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn style(&mut self, _: RenderPaintStyle) {}
+        fn color(&mut self, value: ColorInt) {
+            self.active = ActiveSource::Solid(value);
+        }
+        fn thickness(&mut self, _: f32) {}
+        fn join(&mut self, _: StrokeJoin) {}
+        fn cap(&mut self, _: StrokeCap) {}
+        fn feather(&mut self, _: f32) {}
+        fn blend_mode(&mut self, _: BlendMode) {}
+        fn shader(&mut self, shader: Option<&dyn RenderShader>) {
+            self.active = match shader {
+                Some(s) => ActiveSource::Shader(
+                    s.as_any()
+                        .downcast_ref::<TrackingShader>()
+                        .expect("TrackingShader")
+                        .0,
+                ),
+                None => ActiveSource::Solid(0xff00_0000),
+            };
+        }
+        fn shader_transform(&mut self, _: Mat2D) {}
+        fn invalidate_stroke(&mut self) {}
+    }
+
+    struct TrackingFactory {
+        inner: NullFactory,
+        next_shader: u64,
+    }
+    impl Factory for TrackingFactory {
+        fn make_render_buffer(
+            &mut self,
+            t: RenderBufferType,
+            f: RenderBufferFlags,
+            s: usize,
+        ) -> Box<dyn RenderBuffer> {
+            self.inner.make_render_buffer(t, f, s)
+        }
+        fn make_linear_gradient(
+            &mut self,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: &[ColorInt],
+            _: &[f32],
+        ) -> Box<dyn RenderShader> {
+            let id = self.next_shader;
+            self.next_shader += 1;
+            Box::new(TrackingShader(id))
+        }
+        fn make_radial_gradient(
+            &mut self,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: &[ColorInt],
+            _: &[f32],
+        ) -> Box<dyn RenderShader> {
+            let id = self.next_shader;
+            self.next_shader += 1;
+            Box::new(TrackingShader(id))
+        }
+        fn make_render_path(&mut self, p: RawPath, r: FillRule) -> Box<dyn RenderPath> {
+            self.inner.make_render_path(p, r)
+        }
+        fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+            self.inner.make_empty_render_path()
+        }
+        fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+            Box::new(ImmediateLikePaint {
+                active: ActiveSource::Solid(0xff00_0000),
+            })
+        }
+        fn decode_image(&mut self, b: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+            self.inner.decode_image(b)
+        }
+    }
+
+    struct TrackingRenderer {
+        draws: Rc<RefCell<Vec<ActiveSource>>>,
+    }
+    impl Renderer for TrackingRenderer {
+        fn save(&mut self) {}
+        fn restore(&mut self) {}
+        fn transform(&mut self, _: Mat2D) {}
+        fn draw_path(&mut self, _: &dyn RenderPath, paint: &dyn RenderPaint) {
+            let paint = paint
+                .as_any()
+                .downcast_ref::<ImmediateLikePaint>()
+                .expect("ImmediateLikePaint");
+            self.draws.borrow_mut().push(paint.active);
+        }
+        fn clip_path(&mut self, _: &dyn RenderPath) {}
+        fn draw_image(
+            &mut self,
+            _: Option<&dyn RenderImage>,
+            _: ImageSampler,
+            _: BlendMode,
+            _: f32,
+        ) {
+        }
+        fn draw_image_mesh(
+            &mut self,
+            _: Option<&dyn RenderImage>,
+            _: ImageSampler,
+            _: Option<&dyn RenderBuffer>,
+            _: Option<&dyn RenderBuffer>,
+            _: Option<&dyn RenderBuffer>,
+            _: u32,
+            _: u32,
+            _: BlendMode,
+            _: f32,
+        ) {
+        }
+        fn modulate_opacity(&mut self, _: f32) {}
+    }
+
+    let mut source = SerializingFactory::new();
+    let mut source_renderer = source.make_renderer();
+    let mut raw = RawPath::new();
+    raw.move_to(0.0, 0.0);
+    raw.line_to(10.0, 0.0);
+    raw.line_to(0.0, 10.0);
+    raw.close();
+    let path = source.make_render_path(raw, FillRule::NonZero);
+    let grad = source.make_linear_gradient(
+        0.0,
+        0.0,
+        10.0,
+        0.0,
+        &[0xffff_0000, 0xff00_00ff],
+        &[0.0, 1.0],
+    );
+
+    // Paint A: single draw after `shader(g) -> color(0xff000000) -> shader(g)`
+    // (no intermediate draws, directly testing DeferredRenderPaint's dedup).
+    let mut paint_a = source.make_render_paint();
+    paint_a.shader(Some(grad.as_ref()));
+    paint_a.color(0xff00_0000);
+    paint_a.shader(Some(grad.as_ref()));
+    source_renderer.draw_path(path.as_ref(), paint_a.as_ref());
+
+    // Paint B: draws between each state transition (`shader -> black -> shader -> red -> shader`).
+    let mut paint_b = source.make_render_paint();
+    paint_b.shader(Some(grad.as_ref()));
+    source_renderer.draw_path(path.as_ref(), paint_b.as_ref());
+    paint_b.color(0xff00_0000);
+    source_renderer.draw_path(path.as_ref(), paint_b.as_ref());
+    paint_b.shader(Some(grad.as_ref()));
+    source_renderer.draw_path(path.as_ref(), paint_b.as_ref());
+    paint_b.color(0xff11_2233);
+    source_renderer.draw_path(path.as_ref(), paint_b.as_ref());
+    paint_b.shader(Some(grad.as_ref()));
+    source_renderer.draw_path(path.as_ref(), paint_b.as_ref());
+
+    let source_bytes = source.bytes().to_vec();
+
+    // Replay the serialized stream through DeferredFactory, then replay the
+    // deferred command stream into an immediate RiveRenderPaint-like backend.
+    let mut deferred = DeferredFactory::new();
+    let mut deferred_renderer = deferred.make_renderer(None);
+    let mut ser_hooks = SerializedReplayHooks::default();
+    assert!(replay_serialized_commands(
+        &source_bytes,
+        &mut deferred,
+        &mut deferred_renderer,
+        &mut ser_hooks
+    ));
+
+    let (cmd_bytes, blob_bytes) = {
+        let buffer = deferred.buffer.lock().unwrap();
+        (
+            buffer.command_bytes().to_vec(),
+            buffer.blob_bytes().to_vec(),
+        )
+    };
+
+    let draws = Rc::new(RefCell::new(Vec::new()));
+    let mut target_factory = TrackingFactory {
+        inner: NullFactory::new(),
+        next_shader: 0,
+    };
+    let mut target_renderer = TrackingRenderer {
+        draws: Rc::clone(&draws),
+    };
+    replay_render_commands(
+        &mut target_factory,
+        Some(&mut target_renderer),
+        &cmd_bytes,
+        &blob_bytes,
+        &mut ResourceTable::default(),
+        &mut ReplayHooks::default(),
+    );
+
+    assert_eq!(
+        *draws.borrow(),
+        vec![
+            ActiveSource::Shader(0),
+            ActiveSource::Shader(0),
+            ActiveSource::Solid(0xff00_0000),
+            ActiveSource::Shader(0),
+            ActiveSource::Solid(0xff11_2233),
+            ActiveSource::Shader(0),
+        ],
+        "DeferredFactory replay must preserve COLOR overrides and same-shader rebinds"
+    );
+}
