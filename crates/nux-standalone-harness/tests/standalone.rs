@@ -1844,6 +1844,8 @@ component Screen
   state show_anchor = true
   state show_tip = false
   state show_modal = false
+  state show_inner_tip = false
+  state show_sticky_modal = false
   state active: option<enum<"email", "code">> = some("email")
   state email = ""
   state code = ""
@@ -1861,6 +1863,16 @@ component Screen
 
   action close_modal
     show_modal = false
+    show_inner_tip = false
+
+  action toggle_inner_tip
+    show_inner_tip = not show_inner_tip
+
+  action close_inner_tip
+    show_inner_tip = false
+
+  action open_sticky_modal
+    show_sticky_modal = true
 
   action hide_anchor
     show_anchor = false
@@ -1902,6 +1914,8 @@ component Screen
         text "Hide Anchor And Focus Code"
       button id="open_modal" anchor="--modal" press=toggle_modal
         text "Open Modal"
+      button id="open_sticky_modal" anchor="--sticky-modal" press=open_sticky_modal
+        text "Open Sticky Modal"
       button id="to_step2" press=on_next
         text "Step 2"
       if show_anchor
@@ -1921,8 +1935,22 @@ component Screen
             text "Modal open" id="modal_text"
             button id="close_tip_from_modal" press=close_tip
               text "Close Tip"
+            button id="modal_tip_anchor" anchor="--modal-tip" press=toggle_inner_tip
+              text "Modal Tip"
             button id="close_modal_btn" press=close_modal
               text "Close Modal"
+            if show_inner_tip
+              overlay anchor="--modal-tip" placement="bottom" dismiss=close_inner_tip
+                box id="inner_tip_box"
+                  text "Inner tip" id="inner_tip_text"
+                  button id="close_inner_tip_btn" press=close_inner_tip
+                    text "Close Inner"
+      if show_sticky_modal
+        overlay anchor="--sticky-modal" placement="bottom" trap-focus=true dismiss=on_dismiss
+          box id="sticky_modal_box"
+            text "Sticky modal" id="sticky_modal_text"
+            button id="sticky_modal_btn" press=on_dismiss
+              text "Stay"
 "#;
 
     let test_pr = r#"test "declarative focus transitions, manual focus/blur, and Escape dismiss with focus restore"
@@ -2040,6 +2068,57 @@ test "closing an unrelated overlay respects a still-mounted trap-focus overlay"
   tap "close_modal_btn"
   expect missing "modal_text"
   expect focused "open_modal"
+
+test "focus restoration enforces active trap containment and fallback"
+  event opened
+  expect route home
+  // 1. External tooltip opened while modal holds focus, then focused inside tooltip and dismissed via Escape:
+  //    anchor `info` is outside modal, so restoration uses in-trap trigger `close_tip_from_modal` instead of escaping.
+  tap "open_modal"
+  focus "close_tip_from_modal"
+  tap "info"
+  expect has "tip_text"
+  focus "close_inside"
+  expect focused "close_inside"
+  press key "Escape"
+  expect missing "tip_text"
+  expect has "modal_text"
+  expect focused "close_tip_from_modal"
+  tap "close_modal_btn"
+  expect missing "modal_text"
+  // 2. External tooltip opened before modal (both anchor `info` and trigger `email` outside modal),
+  //    then focused inside tooltip and closed -> falls back to first focusable control inside modal.
+  focus "email"
+  tap "info"
+  tap "open_modal"
+  focus "close_inside"
+  tap "close_inside"
+  expect missing "tip_text"
+  expect has "modal_text"
+  expect focused "close_tip_from_modal"
+  // 3. Tooltip anchored INSIDE the modal still restores its in-trap anchor even when another modal button is focused.
+  tap "modal_tip_anchor"
+  expect has "inner_tip_text"
+  focus "close_modal_btn"
+  expect focused "close_modal_btn"
+  tap "close_inner_tip_btn"
+  expect missing "inner_tip_text"
+  expect focused "modal_tip_anchor"
+  tap "close_modal_btn"
+  expect missing "modal_text"
+  expect focused "open_modal"
+
+test "Escape on a trapping overlay whose dismiss does not unmount it still restores trigger"
+  event opened
+  expect route home
+  tap "open_sticky_modal"
+  expect has "sticky_modal_text"
+  focus "sticky_modal_btn"
+  expect focused "sticky_modal_btn"
+  press key "Escape"
+  expect has "sticky_modal_text"
+  expect state dismissed == 1
+  expect focused "open_sticky_modal"
 "#;
 
     let files = [("main.pr", main), ("main.test.pr", test_pr)];
@@ -2056,7 +2135,7 @@ test "closing an unrelated overlay respects a still-mounted trap-focus overlay"
     let tested = test_folder(&built, &files, "overlay-focus");
     let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
     assert!(passed(&tested), "overlay/focus failures:\n{}", failures.join("\n\n"));
-    assert_eq!(tested.len(), 5);
+    assert_eq!(tested.len(), 7);
 
     // Focusing a disabled control fails cleanly.
     let disabled_test = r#"test "disabled control cannot take focus"
