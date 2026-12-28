@@ -634,7 +634,12 @@ impl UploadedModelAsset {
         total
     }
 
-    fn release_prim_deform_entry(&mut self, removed: UploadedPrimitiveDeform) -> u64 {
+    fn release_prim_deform_entry_with_keep(
+        &mut self,
+        removed: UploadedPrimitiveDeform,
+        keep_shared_undef: impl Fn(u64) -> bool,
+        keep_shared_morph: impl Fn(u64) -> bool,
+    ) -> u64 {
         let mut freed = removed.gpu_bytes;
         if let Some(share_key) = removed.prim_share_key {
             let mut drop_base = false;
@@ -642,6 +647,7 @@ impl UploadedModelAsset {
                 if removed.needs_undeformed_vb {
                     base.undef_ref_count = base.undef_ref_count.saturating_sub(1);
                     if base.undef_ref_count == 0
+                        && !keep_shared_undef(share_key)
                         && let Some((_, b, _)) = base.undeformed_vertex_buffer.take()
                     {
                         freed = freed.saturating_add(b);
@@ -650,6 +656,7 @@ impl UploadedModelAsset {
                 if removed.needs_morph_tex {
                     base.morph_ref_count = base.morph_ref_count.saturating_sub(1);
                     if base.morph_ref_count == 0
+                        && !keep_shared_morph(share_key)
                         && let Some((_, _, b, _)) = base.morph_texture.take()
                     {
                         freed = freed.saturating_add(b);
@@ -670,10 +677,14 @@ impl UploadedModelAsset {
     /// Drops optional lazily-uploaded GPU deformation resources for any primitive
     /// where `keep_prim(prim_index)` is `false`, reclaiming shared bind-pose VBs
     /// and shared morph textures independently as soon as their respective active
-    /// refcounts hit zero.
+    /// refcounts hit zero — while preserving shared subresources explicitly
+    /// protected by `keep_shared_undef` / `keep_shared_morph` for pending uploads
+    /// in the current frame.
     pub(crate) fn evict_unused_deform_resources(
         &mut self,
         mut keep_prim: impl FnMut(usize) -> bool,
+        keep_shared_undef: impl Fn(u64) -> bool,
+        keep_shared_morph: impl Fn(u64) -> bool,
     ) -> u64 {
         let mut freed = 0u64;
         for pi in 0..self.primitives.len() {
@@ -686,7 +697,38 @@ impl UploadedModelAsset {
                 .and_then(Option::as_mut)
                 .and_then(|prim| prim.deform.take());
             if let Some(removed) = removed {
-                freed = freed.saturating_add(self.release_prim_deform_entry(removed));
+                freed = freed.saturating_add(self.release_prim_deform_entry_with_keep(
+                    removed,
+                    &keep_shared_undef,
+                    &keep_shared_morph,
+                ));
+            }
+        }
+        // Also reclaim any previously preserved shared subresources whose
+        // refcount is 0 and that are no longer protected on this frame.
+        let share_keys: Vec<u64> = self.shared_deform_bases.keys().collect();
+        for share_key in share_keys {
+            let mut drop_base = false;
+            if let Some(base) = self.shared_deform_bases.get_mut(&share_key) {
+                if base.undef_ref_count == 0
+                    && !keep_shared_undef(share_key)
+                    && let Some((_, b, _)) = base.undeformed_vertex_buffer.take()
+                {
+                    freed = freed.saturating_add(b);
+                }
+                if base.morph_ref_count == 0
+                    && !keep_shared_morph(share_key)
+                    && let Some((_, _, b, _)) = base.morph_texture.take()
+                {
+                    freed = freed.saturating_add(b);
+                }
+                drop_base = base.undef_ref_count == 0
+                    && base.morph_ref_count == 0
+                    && base.undeformed_vertex_buffer.is_none()
+                    && base.morph_texture.is_none();
+            }
+            if drop_base {
+                self.shared_deform_bases.remove(&share_key);
             }
         }
         self.gpu_bytes = self.gpu_bytes.saturating_sub(freed);
@@ -715,7 +757,9 @@ impl UploadedModelAsset {
                     .and_then(Option::as_mut)
                     .and_then(|p| p.deform.take())
             {
-                freed = freed.saturating_add(self.release_prim_deform_entry(removed));
+                freed = freed.saturating_add(
+                    self.release_prim_deform_entry_with_keep(removed, |_| false, |_| false),
+                );
             }
         }
         // Step 2: Check remaining shared subresources whose own upload token never
@@ -757,7 +801,9 @@ impl UploadedModelAsset {
                         .and_then(Option::as_mut)
                         .and_then(|p| p.deform.take())
                 {
-                    freed = freed.saturating_add(self.release_prim_deform_entry(removed));
+                    freed = freed.saturating_add(
+                        self.release_prim_deform_entry_with_keep(removed, |_| false, |_| false),
+                    );
                 }
             }
             if let Some(base) = self.shared_deform_bases.get_mut(&share_key) {
@@ -1084,7 +1130,8 @@ impl Model3dGpuCache {
                             break;
                         }
                         if let Some(asset_entry) = assets_map.get_mut(&k) {
-                            let freed = asset_entry.evict_unused_deform_resources(|_| false);
+                            let freed = asset_entry
+                                .evict_unused_deform_resources(|_| false, |_| false, |_| false);
                             if freed > 0 {
                                 cache_bytes = cache_bytes.saturating_sub(freed);
                                 evicted_deform = true;

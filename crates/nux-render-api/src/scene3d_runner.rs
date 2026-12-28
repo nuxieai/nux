@@ -3105,15 +3105,45 @@ impl Scene3dGpuCache {
             {
                 let mut uploaded_assets = self.uploaded_assets.0.borrow_mut();
                 let mut cache_bytes: u64 = uploaded_assets.values().map(|a| a.gpu_bytes).sum();
+                // Protect shared bind-pose VBs and morph textures required by any
+                // pending `needed_deform_prims` upload on THIS frame so switching
+                // between rest-weight variants under pressure reuses resident GPU
+                // bases instead of evicting and re-uploading them unbudgeted.
+                let mut needed_shared_undef: HashSet<(u32, u64)> = HashSet::new();
+                let mut needed_shared_morph: HashSet<(u32, u64)> = HashSet::new();
+                for &(aid, pi) in &needed_deform_prims {
+                    if let Some(deform) = params
+                        .assets
+                        .iter()
+                        .find(|a| a.asset_id == aid)
+                        .and_then(|a| a.primitives.get(pi))
+                        .and_then(|p| p.deform.as_ref())
+                        && let Some(share_key) = deform.prim_share_key
+                    {
+                        if deform
+                            .undeformed_vertex_bytes
+                            .is_some_and(|vb| !vb.is_empty())
+                        {
+                            needed_shared_undef.insert((aid, share_key));
+                        }
+                        if deform.morph_tex_width > 0
+                            && deform.morph_tex_height > 0
+                            && !deform.morph_tex_rgba32f_bytes.is_empty()
+                        {
+                            needed_shared_morph.insert((aid, share_key));
+                        }
+                    }
+                }
                 let evict_for_headroom = |uploaded_assets: &mut CompactU64HashMap<u32, UploadedModelAsset>,
                                           cache_bytes: &mut u64,
-                                          needed_bytes: u64,
-                                          evicted_any: &mut bool| {
+                                          needed_bytes: u64|
+                 -> bool {
                     if cache_bytes.saturating_add(needed_bytes)
                         <= MAX_SHARED_MODEL3D_GPU_CACHE_BYTES
                     {
-                        return;
+                        return false;
                     }
+                    let mut evicted = false;
                     // Step 1: Reclaim stale/unused GPU deformation resources from
                     // cached assets (unreferenced assets first, then referenced assets
                     // whose previously-deformed primitives are not GPU-deformed this frame).
@@ -3128,10 +3158,11 @@ impl Scene3dGpuCache {
                             break;
                         }
                         if let Some(asset_entry) = uploaded_assets.get_mut(&k) {
-                            let freed = asset_entry.evict_unused_deform_resources(|_| false);
+                            let freed = asset_entry
+                                .evict_unused_deform_resources(|_| false, |_| false, |_| false);
                             if freed > 0 {
                                 *cache_bytes = cache_bytes.saturating_sub(freed);
-                                *evicted_any = true;
+                                evicted = true;
                             }
                         }
                     }
@@ -3149,12 +3180,14 @@ impl Scene3dGpuCache {
                                 break;
                             }
                             if let Some(asset_entry) = uploaded_assets.get_mut(&k) {
-                                let freed = asset_entry.evict_unused_deform_resources(|pi| {
-                                    needed_deform_prims.contains(&(k, pi))
-                                });
+                                let freed = asset_entry.evict_unused_deform_resources(
+                                    |pi| needed_deform_prims.contains(&(k, pi)),
+                                    |sk| needed_shared_undef.contains(&(k, sk)),
+                                    |sk| needed_shared_morph.contains(&(k, sk)),
+                                );
                                 if freed > 0 {
                                     *cache_bytes = cache_bytes.saturating_sub(freed);
-                                    *evicted_any = true;
+                                    evicted = true;
                                 }
                             }
                         }
@@ -3168,26 +3201,32 @@ impl Scene3dGpuCache {
                         }
                         if let Some(removed) = uploaded_assets.remove(&k) {
                             *cache_bytes = cache_bytes.saturating_sub(removed.gpu_bytes);
-                            *evicted_any = true;
+                            evicted = true;
                         }
                     }
+                    evicted
+                };
+                // Immediately drop cached bind groups & bump eviction generation
+                // BEFORE any fallible replacement upload so strong texture-view
+                // references release before allocating new GPU buffers/textures
+                // and an upload `?` error can never leave evicted resources pinned.
+                let flush_eviction = |uploaded_cache: &SharedModel3dAssetCache,
+                                      model_bg_cache: &SurfaceModelBindGroupCacheCell| {
+                    uploaded_cache.bump_eviction_generation();
+                    let mut model_bgs = model_bg_cache.0.borrow_mut();
+                    model_bgs.cached_bg0.clear();
+                    model_bgs.cached_shadow_bgs.clear();
                 };
 
-                let mut evicted_any = false;
                 for asset in params.assets {
                     if !uploaded_assets.contains_key(&asset.asset_id) {
                         let base_asset_bytes =
                             estimate_model_asset_gpu_bytes(asset.primitives, asset.images);
-                        evict_for_headroom(
-                            &mut uploaded_assets,
-                            &mut cache_bytes,
-                            base_asset_bytes,
-                            &mut evicted_any,
-                        );
+                        if evict_for_headroom(&mut uploaded_assets, &mut cache_bytes, base_asset_bytes)
+                        {
+                            flush_eviction(&self.uploaded_assets, &state.model_bg_cache);
+                        }
                         if cache_bytes.saturating_add(base_asset_bytes) > frame_static_limit {
-                            if evicted_any {
-                                self.uploaded_assets.bump_eviction_generation();
-                            }
                             return Err(format!(
                                 "scene3d static glTF GPU cache budget exceeded ({} > {frame_static_limit} bytes)",
                                 cache_bytes.saturating_add(base_asset_bytes)
@@ -3219,20 +3258,22 @@ impl Scene3dGpuCache {
                     else {
                         continue;
                     };
-                    let extra_bytes = uploaded_assets.get(&aid).map_or_else(
+                    let mut extra_bytes = uploaded_assets.get(&aid).map_or_else(
                         || estimate_primitive_deform_gpu_bytes(deform_data),
                         |a| a.estimate_additional_deform_bytes(deform_data),
                     );
-                    evict_for_headroom(
-                        &mut uploaded_assets,
-                        &mut cache_bytes,
-                        extra_bytes,
-                        &mut evicted_any,
-                    );
-                    if cache_bytes.saturating_add(extra_bytes) > frame_static_limit {
-                        if evicted_any {
-                            self.uploaded_assets.bump_eviction_generation();
+                    if evict_for_headroom(&mut uploaded_assets, &mut cache_bytes, extra_bytes) {
+                        flush_eviction(&self.uploaded_assets, &state.model_bg_cache);
+                        // Recompute after eviction in case an unshared/unprotected base changed.
+                        extra_bytes = uploaded_assets.get(&aid).map_or_else(
+                            || estimate_primitive_deform_gpu_bytes(deform_data),
+                            |a| a.estimate_additional_deform_bytes(deform_data),
+                        );
+                        if evict_for_headroom(&mut uploaded_assets, &mut cache_bytes, extra_bytes) {
+                            flush_eviction(&self.uploaded_assets, &state.model_bg_cache);
                         }
+                    }
+                    if cache_bytes.saturating_add(extra_bytes) > frame_static_limit {
                         return Err(format!(
                             "scene3d static glTF deform GPU cache budget exceeded ({} > {frame_static_limit} bytes)",
                             cache_bytes.saturating_add(extra_bytes)
@@ -3248,9 +3289,6 @@ impl Scene3dGpuCache {
                         )?;
                         cache_bytes = cache_bytes.saturating_add(added);
                     }
-                }
-                if evicted_any {
-                    self.uploaded_assets.bump_eviction_generation();
                 }
             }
 
@@ -16473,6 +16511,64 @@ mod tests {
                 base.morph_texture.is_some() && base.morph_ref_count == 1,
                 "active zero-rest variant's shared morph texture must remain uploaded"
             );
+        }
+
+        // Phase 4b (R3-3 / R3-4): Switching from rest-weight variant Prim 0 to
+        // Prim 1 under cache pressure MUST keep the shared morph texture alive
+        // (zero morph texture re-uploads!) while evicting Prim 0's per-prim slot
+        // and flushing cached bind groups before replacement uploads!
+        let evict_gen_before = cache.uploaded_assets.eviction_generation();
+        {
+            let mut uploaded = cache.uploaded_assets.0.borrow_mut();
+            let e904 = uploaded.get_mut(&904).expect("asset 904");
+            let extra = MAX_SHARED_MODEL3D_GPU_CACHE_BYTES - 1024;
+            if let Some(Some(p0)) = e904.primitives.get_mut(0)
+                && let Some(ref mut d) = p0.deform
+            {
+                d.gpu_bytes += extra;
+            }
+            e904.gpu_bytes += extra;
+        }
+        telemetry.borrow_mut().tex_allocs.clear();
+        let [_, mixed_draw_1] = mixed_both_draws;
+        cache
+            .execute_pass(
+                &mut factory,
+                &mut surface,
+                &Scene3dPassParams {
+                    pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                    shadow_shader_rstb: &[],
+                    assets: &mixed_assets,
+                    draws: &[mixed_draw_1],
+                    width: 64,
+                    height: 64,
+                    clear_color: [0.0, 0.0, 0.0, 1.0],
+                    directional_shadow: false,
+                    contact_shadow_image: None,
+                    sample_count: 1,
+                },
+            )
+            .expect("switching variant Prim 0 -> Prim 1 under cache pressure succeeds");
+        assert!(
+            cache.uploaded_assets.eviction_generation() > evict_gen_before,
+            "evicting stale Prim 0 deform slot must bump eviction_generation"
+        );
+        assert_eq!(
+            telemetry
+                .borrow()
+                .tex_allocs
+                .iter()
+                .filter(|l| *l == "nux.scene3d.morph_tex")
+                .count(),
+            0,
+            "switching rest-weight variants under pressure MUST protect shared morph texture from eviction/re-upload"
+        );
+        {
+            let uploaded = cache.uploaded_assets.0.borrow();
+            let e904 = uploaded.get(&904).expect("asset 904 kept");
+            let base = e904.shared_deform_bases.get(&77).expect("shared 77 kept");
+            assert_eq!(base.morph_ref_count, 1);
+            assert_eq!(base.undef_ref_count, 1);
         }
 
         // Phase 5: Abandoned deferred recording frame MUST invalidate uncommitted
