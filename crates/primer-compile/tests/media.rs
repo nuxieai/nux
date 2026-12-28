@@ -4889,3 +4889,41 @@ component App
         host.scene.assets
     );
 }
+
+#[test]
+fn widened_enum_match_in_publish_time_picture_prompt_expands_all_cases() {
+    let source = r#"use picture, Picture from "nuxie/media"
+
+component App
+  state mode: enum<"a", "b"> = "a"
+  state first: enum<"one", "two"> = "one"
+  state second: enum<"two", "three"> = "three"
+  derive picked =
+    match mode
+      case "a" => first
+      case "b" => second
+  derive prompt_text =
+    match picked
+      case "one" => "sunrise over mountains"
+      case "two" => "misty forest trail"
+      case "three" => "starlit desert dunes"
+  resource hero = picture(model="xai/grok-imagine-image-2.0", prompt=prompt_text)
+"#;
+    let files = [("main.pr", source)];
+    let checked = check_in_with_media(&files, &[], &[], &[], "main")
+        .unwrap_or_else(|r| panic!("widened enum match in picture prompt failed:\n{}", r.text(&files)));
+    let prompts: std::collections::BTreeSet<String> = checked
+        .media_steps
+        .iter()
+        .filter_map(|step| step.prompt.clone())
+        .collect();
+    assert_eq!(
+        prompts,
+        std::collections::BTreeSet::from([
+            "sunrise over mountains".to_string(),
+            "misty forest trail".to_string(),
+            "starlit desert dunes".to_string(),
+        ]),
+        "expected all three widened enum match prompts to expand, got {prompts:?}"
+    );
+}

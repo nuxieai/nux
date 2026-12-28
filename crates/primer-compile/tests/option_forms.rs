@@ -2728,3 +2728,137 @@ component App
 "#;
     compiles(chain_src);
 }
+
+#[test]
+fn wave1_review_regressions() {
+    // 1. Long forward type-alias chain resolves iteratively without deep recursion.
+    let mut forward = String::new();
+    for i in 0..1000 {
+        forward.push_str(&format!("type A{i} = A{}\n", i + 1));
+    }
+    forward.push_str("type A1000 = number\ncomponent App\n  state x: A0 = 1\n");
+    let handle = std::thread::Builder::new()
+        .stack_size(512 << 10)
+        .spawn(move || {
+            let checked = check(&[("main.pr", forward.as_str())], "main");
+            assert!(checked.is_ok(), "1000-deep forward alias chain failed: {:?}", checked.err());
+        })
+        .expect("spawn thread");
+    handle.join().expect("forward alias thread panicked");
+
+    // 2. Aliased map holding an entry-containing shape is refused (`entry.value`).
+    let entry_alias_map = r#"routes nav
+  home "/"
+
+shape Wrapped
+  e: Entry
+
+type WrappedMap = map(enum<"a", "b">, Wrapped)
+type WrappedList = Wrapped[]
+
+shape HolderDirect
+  m: WrappedMap
+
+shape HolderNested
+  m: map(enum<"a", "b">, WrappedList)
+
+component App
+"#;
+    let refused = support::refused(&[("main.pr", entry_alias_map)], "main");
+    let entry_refusals = refused.iter().filter(|r| r.id == "entry.value").count();
+    assert_eq!(entry_refusals, 2, "expected 2 entry.value refusals, got {refused:#?}");
+
+    // 3. Expanded type-alias value-depth limits are enforced at use sites after `shape_depths()`.
+    let lists_31 = "[]".repeat(31);
+    let lists_30 = "[]".repeat(30);
+    let too_deep_alias = format!(
+        "shape S\n  a: number\n\ntype Deep = S{lists_31}\n\ncomponent App\n  action go(x: Deep)\n"
+    );
+    let refused = support::refused(&[("main.pr", too_deep_alias.as_str())], "main");
+    assert!(
+        refused.iter().any(|r| r.id == "limit.type_nesting"),
+        "expected limit.type_nesting for 31-list shape alias, got {refused:#?}"
+    );
+    let ok_depth_alias = format!(
+        "shape S\n  a: number\n\ntype DeepOk = S{lists_30}\n\ncomponent App\n  action go(x: DeepOk)\n"
+    );
+    compiles(&ok_depth_alias);
+
+    // 4. Chained `?.` works inside `export operation` for both optional and plain intermediate fields.
+    let op_chain = r#"shape Profile
+  nick: option<string>
+
+shape PlainProfile
+  nick: string
+
+shape User
+  profile: option<Profile>
+  plain: PlainProfile
+
+shape Out
+  a: string
+  b: string
+
+export operation greetings(u: option<User>): Out
+  Out(a=u?.profile?.nick ?? "guest", b=u?.plain?.nick ?? "anon")
+
+component App
+"#;
+    compiles(op_chain);
+
+    // 5. Coalesce fallback uses wider expected enum type (`Small` ?? `"c"` where `Big` is expected),
+    //    and chained `?.` executes properly for both optional and non-optional intermediate fields.
+    let wider_and_chain = r#"type Small = enum<"a", "b">
+type Big = enum<"a", "b", "c">
+
+shape Inner
+  nick: option<string>
+  tag: string
+
+shape Outer
+  opt_inner: option<Inner>
+  plain_inner: Inner
+
+fn widen(x: option<Small>): Big = x ?? "c"
+fn widen_opt(x: option<Small>): option<Big> = x ?? some("c")
+
+component App
+  state s: option<Small> = none
+  state o: option<Outer> = none
+
+  derive widened = widen(s)
+  derive widened_opt = widen_opt(s)
+  derive opt_nick = o?.opt_inner?.nick ?? "guest"
+  derive plain_tag = o?.plain_inner?.tag ?? "none"
+
+  action set_s(v: option<Small>)
+    s = v
+
+  action set_o(v: option<Outer>)
+    o = v
+"#;
+    let plan = compile(&[("main.pr", wider_and_chain)], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("wider enum coalesce + chained `?.` failed:\n{r:#?}"));
+    let set_s = plan_action(&plan, "set_s");
+    let set_o = plan_action(&plan, "set_o");
+    let widened = plan_derive(&plan, "widened");
+    let widened_opt = plan_derive(&plan, "widened_opt");
+    let opt_nick = plan_derive(&plan, "opt_nick");
+    let plain_tag = plan_derive(&plan, "plain_tag");
+
+    let mut state = State::new(&plan).expect("state init");
+    assert_eq!(state.derive(widened), Some(&Value::text("c")));
+    assert_eq!(state.derive(widened_opt), Some(&Value::some(Value::text("c"))));
+    assert_eq!(state.derive(opt_nick), Some(&Value::text("guest")));
+    assert_eq!(state.derive(plain_tag), Some(&Value::text("none")));
+
+    run_action(&plan, &mut state, set_s, vec![Value::some(Value::text("b"))]).expect("set_s");
+    assert_eq!(state.derive(widened), Some(&Value::text("b")));
+    assert_eq!(state.derive(widened_opt), Some(&Value::some(Value::text("b"))));
+
+    let inner_val = Value::Record(vec![Value::some(Value::text("zed")), Value::text("vip")]);
+    let outer_val = Value::Record(vec![Value::some(inner_val.clone()), inner_val]);
+    run_action(&plan, &mut state, set_o, vec![Value::some(outer_val)]).expect("set_o");
+    assert_eq!(state.derive(opt_nick), Some(&Value::text("zed")));
+    assert_eq!(state.derive(plain_tag), Some(&Value::text("vip")));
+}

@@ -1570,37 +1570,89 @@ impl<'a> Checker<'a> {
             }
         };
         if optional_dot {
-            let id = self.matched.len();
-            self.matched.push(None);
-            let inner_ty = bare(&of.ty).clone();
-            let matched_read = Expr { span: of.span, ty: inner_ty, kind: ExprKind::Read(Read::Matched(id)) };
-            let field_read = Expr { span, ty: ty.clone(), kind: ExprKind::Field { of: Box::new(matched_read), field } };
-            let result_ty = optional(ty.clone());
-            let some_value = if matches!(ty, Ty::Optional(_)) {
-                field_read
-            } else {
-                Expr { span, ty: result_ty.clone(), kind: ExprKind::As(Box::new(field_read)) }
-            };
-            let none_pattern = if !is_poison(&of.ty) && self.asked_given(&of.ty) {
-                out::Pattern::NotGiven
-            } else {
-                out::Pattern::None
-            };
-            let none_value = Expr { span, ty: result_ty.clone(), kind: ExprKind::None };
-            return Expr {
-                span,
-                ty: result_ty,
-                kind: ExprKind::Match {
-                    value: Box::new(of),
-                    cases: vec![
-                        out::Case { span, pattern: none_pattern, value: none_value, declares: None },
-                        out::Case { span, pattern: out::Pattern::Else, value: some_value, declares: Some(id) },
-                    ],
-                },
-            };
+            return self.optional_field(of, span, field, ty);
         }
         let ty = if maybe { optional(ty) } else { ty };
         Expr { span, ty, kind: ExprKind::Field { of: Box::new(of), field } }
+    }
+
+    /// Lowers `of?.field` into nested `match` expressions, flattening chained
+    /// `?.` reads into the innermost `some` arm so intermediate receivers keep
+    /// direct field paths (for `export operation` and compact bytecode).
+    #[inline(never)]
+    fn optional_field(&mut self, mut base: Expr, span: Span, field: out::Field, ty: Ty) -> Expr {
+        let result_ty = optional(ty.clone());
+        let wrap_field = |receiver: Expr| -> Expr {
+            let field_read = Expr { span, ty: ty.clone(), kind: ExprKind::Field { of: Box::new(receiver), field } };
+            if matches!(ty, Ty::Optional(_)) {
+                field_read
+            } else {
+                Expr { span, ty: result_ty.clone(), kind: ExprKind::As(Box::new(field_read)) }
+            }
+        };
+        let mut cursor = &mut base;
+        loop {
+            if !self.meter.charge(1) {
+                return super::poisoned(span);
+            }
+            let is_opt_match = matches!(
+                &cursor.kind,
+                ExprKind::Match { cases, .. }
+                    if matches!(
+                        cases.as_slice(),
+                        [
+                            out::Case { pattern: out::Pattern::None | out::Pattern::NotGiven, value: Expr { kind: ExprKind::None, .. }, .. },
+                            out::Case { pattern: out::Pattern::Else, .. },
+                        ]
+                    )
+            );
+            if !is_opt_match {
+                break;
+            }
+            cursor.span = span;
+            cursor.ty = result_ty.clone();
+            let ExprKind::Match { cases, .. } = &mut cursor.kind else {
+                return super::poisoned(span);
+            };
+            let [none_case, some_case] = cases.as_mut_slice() else {
+                return super::poisoned(span);
+            };
+            none_case.span = span;
+            none_case.value.span = span;
+            none_case.value.ty = result_ty.clone();
+            some_case.span = span;
+            cursor = &mut some_case.value;
+        }
+        let leaf = std::mem::replace(cursor, Expr { span, ty: result_ty.clone(), kind: ExprKind::None });
+        *cursor = match leaf.kind {
+            ExprKind::None => Expr { span, ty: result_ty, kind: ExprKind::None },
+            ExprKind::As(inner) if !matches!(inner.ty, Ty::Optional(_)) => wrap_field(*inner),
+            _ => {
+                let id = self.matched.len();
+                self.matched.push(None);
+                let inner_ty = bare(&leaf.ty).clone();
+                let matched_read = Expr { span: leaf.span, ty: inner_ty, kind: ExprKind::Read(Read::Matched(id)) };
+                let some_value = wrap_field(matched_read);
+                let none_pattern = if !is_poison(&leaf.ty) && self.asked_given(&leaf.ty) {
+                    out::Pattern::NotGiven
+                } else {
+                    out::Pattern::None
+                };
+                let none_value = Expr { span, ty: result_ty.clone(), kind: ExprKind::None };
+                Expr {
+                    span,
+                    ty: result_ty,
+                    kind: ExprKind::Match {
+                        value: Box::new(leaf),
+                        cases: vec![
+                            out::Case { span, pattern: none_pattern, value: none_value, declares: None },
+                            out::Case { span, pattern: out::Pattern::Else, value: some_value, declares: Some(id) },
+                        ],
+                    },
+                }
+            }
+        };
+        base
     }
 
     /// One-line text of `expr` in `file` for lifting into an edit at a new
@@ -3649,9 +3701,17 @@ impl<'a> Checker<'a> {
         } else {
             let left_hint = want.map(|w| optional(w.ty().clone()));
             let left_expr = self.expr(cx, left, left_hint.as_ref().map(Want::Hint));
-            let right_hint_ty = match &left_expr.ty {
-                Ty::Optional(inner) if !is_poison(inner) => Some((**inner).clone()),
-                _ => want.map(|w| w.ty().clone()).filter(|ty| !is_poison(ty)),
+            let want_ty = want.map(|w| w.ty().clone()).filter(|ty| !is_poison(ty));
+            let right_hint_ty = match (&left_expr.ty, want_ty) {
+                (Ty::Optional(inner), Some(w)) if !is_poison(inner) => {
+                    if self.fits_value(bare(&w), inner) == Fit::Yes {
+                        Some(w)
+                    } else {
+                        Some((**inner).clone())
+                    }
+                }
+                (Ty::Optional(inner), None) if !is_poison(inner) => Some((**inner).clone()),
+                (_, want_ty) => want_ty,
             };
             let right_expr = self.expr(cx, right, right_hint_ty.as_ref().map(Want::Hint));
             (left_expr, right_expr)
