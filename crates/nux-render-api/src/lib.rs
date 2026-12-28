@@ -1917,6 +1917,11 @@ pub trait RenderImage: Any {
     fn deferred_image_id(&self) -> Option<u32> {
         None
     }
+    /// Generation paired with [`Self::deferred_image_id`] when backed by a
+    /// generational deferred resource table.
+    fn deferred_image_generation(&self) -> Option<u32> {
+        None
+    }
     /// Source `RiveRenderImage` RTTI projection. Foreign images have no GPU
     /// texture; the returned owner keeps a supported texture alive.
     fn ore_texture_info(&self) -> Option<nux_ore_metal::context::CanvasTextureInfo> {
