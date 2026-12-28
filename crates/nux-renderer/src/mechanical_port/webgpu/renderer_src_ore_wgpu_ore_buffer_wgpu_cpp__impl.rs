@@ -120,7 +120,10 @@ pub(crate) fn projectedBackingCountAfterUpdate(buffer: &BufferWGPU) -> usize {
     if !state.m_boundSinceUpdate {
         return len;
     }
-    let serial = context(&state).currentFrameSerial();
+    let Some(ctx) = state.try_context() else {
+        return len;
+    };
+    let serial = ctx.currentFrameSerial();
     let can_reuse = state
         .m_pool
         .iter()

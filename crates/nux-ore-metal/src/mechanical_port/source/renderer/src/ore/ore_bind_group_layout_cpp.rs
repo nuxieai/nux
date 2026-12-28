@@ -109,10 +109,14 @@ mod script_guard_tests {
         struct InterningTestCtx {
             base: Context,
             made: usize,
+            recording: bool,
         }
         impl ContextApi for InterningTestCtx {
             fn contextBase(&self) -> &Context {
                 &self.base
+            }
+            fn isRecording(&self) -> bool {
+                self.recording
             }
             fn features(&self) -> Features {
                 self.base.features()
@@ -215,6 +219,7 @@ mod script_guard_tests {
         let mut ctx = InterningTestCtx {
             base: crate::new_context_backend_base(Features::default(), None),
             made: 0,
+            recording: false,
         };
 
         let static_layout =
@@ -244,6 +249,25 @@ mod script_guard_tests {
                 .expect("interned dynamic layout");
         assert!(dynamic_again.ptr_eq(&dynamic_layout));
         assert_eq!(ctx.made, 2);
+
+        // On deferred recording contexts, dynamic layouts MUST bypass the context-wide
+        // intern table so an abandoned recording frame (`resetFrame`) can never leave a
+        // stale uncommitted deferred layout handle cached for subsequent frames.
+        let mut rec_ctx = InterningTestCtx {
+            base: crate::new_context_backend_base(Features::default(), None),
+            made: 0,
+            recording: true,
+        };
+        let rec_dyn_1 =
+            makeBindGroupLayoutFromBindingMap(&mut rec_ctx, &map, 0, &[0], None, None, None, None)
+                .expect("recorded dynamic layout 1");
+        let rec_dyn_2 =
+            makeBindGroupLayoutFromBindingMap(&mut rec_ctx, &map, 0, &[0], None, None, None, None)
+                .expect("recorded dynamic layout 2");
+        assert!(rec_dyn_1.bindGroupLayoutBase().unwrap().hasDynamicOffset(0));
+        assert!(rec_dyn_2.bindGroupLayoutBase().unwrap().hasDynamicOffset(0));
+        assert!(!rec_dyn_1.ptr_eq(&rec_dyn_2));
+        assert_eq!(rec_ctx.made, 2);
     }
 }
 
@@ -986,7 +1010,15 @@ pub fn makeBindGroupLayoutFromBindingMap(
     let unfilterable =
         unsampledFloatTextureBindings(bindingMap, vertexPairs, fragmentPairs, groupIndex);
     let activeDynamic = activeDynamicUboBindings(bindingMap, groupIndex, dynamicUBOBindings);
-    let mut layoutId = bindingMap.layoutIdForGroup(groupIndex);
+    let mut layoutId = if !activeDynamic.is_empty() && ctx.isRecording() {
+        // Deferred recording contexts discard recorded `MakeBindGroupLayout` commands
+        // on `resetFrame` without clearing the context-wide intern table; bypass
+        // interning for dynamic layouts while recording so abandoned frames never
+        // poison subsequent frames with unresolved layout handles.
+        BindingMap::kNoLayoutId
+    } else {
+        bindingMap.layoutIdForGroup(groupIndex)
+    };
     if layoutId != BindingMap::kNoLayoutId {
         layoutId = saltLayoutId(layoutId, &nonFiltering, kNonFilteringLayoutIdSalt);
         layoutId = saltLayoutId(layoutId, &unfilterable, kUnfilterableLayoutIdSalt);
