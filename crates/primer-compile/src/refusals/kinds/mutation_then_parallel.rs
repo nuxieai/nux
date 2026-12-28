@@ -10,8 +10,8 @@ pub(crate) const ORDER: u32 = 86;
 pub const MUTATION_THEN_PARALLEL: Kind = Kind {
     id: "mutation.then_parallel",
     unit: Unit::Place,
-    rule: "A `parallel` mutation takes no `then`: its sends go out at once and land in any order. A mutation with `then` is written with nothing, so the newest send wins, or with `queue`, so each waits its turn.",
-    fix: "Remove `then`, or write `queue` in place of `parallel`.",
+    rule: "A `parallel` mutation takes no `then`: its sends go out at once and land in any order. A mutation with `then` uses the single-flight default, `latest`, or `queue`.",
+    fix: "Remove `then`, or replace `parallel` with the single-flight default, `latest`, or `queue`.",
     wrong: wrong(main!("\
 shape Pong
   ok: boolean

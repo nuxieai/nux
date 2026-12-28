@@ -10,8 +10,8 @@ pub(crate) const ORDER: u32 = 505;
 pub const MUTATION_PARALLEL_ELSE: Kind = Kind {
     id: "mutation.parallel_else",
     unit: Unit::Place,
-    rule: "A `parallel` mutation takes no `else`: its sends go out at once in any order. Use newest-wins (default) or `queue` with `else`.",
-    fix: "Remove `else`, or replace `parallel` with `queue`.",
+    rule: "A `parallel` mutation takes no `else`: its sends go out at once in any order. Use the single-flight default, `latest`, or `queue` with `else`.",
+    fix: "Remove `else`, or replace `parallel` with the single-flight default, `latest`, or `queue`.",
     wrong: wrong(main!("\
 shape Pong
   ok: boolean
