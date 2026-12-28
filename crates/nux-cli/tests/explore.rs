@@ -132,5 +132,48 @@ test "probe completes"
     let (code, _) = run_args(&["check", dir_str, "--explore"]);
     assert_eq!(code, WRONG, "nux check --explore must exit 2");
 
+    // 5. Passing stories are still explored when another test fails, while exit code stays 1.
+    let two_tests = format!(
+        "{test_pr}\ntest \"unrelated failure\"\n  event opened\n  expect state msg == \"nope\"\n"
+    );
+    fs::write(dir.join("main.test.pr"), two_tests).unwrap();
+    let (code, mixed_json) = run_args(&["test", dir_str, "--explore", "--json"]);
+    assert_eq!(code, REFUSED, "baseline failure must still exit 1:\n{mixed_json}");
+    let parsed_mixed: serde_json::Value = serde_json::from_str(&mixed_json).unwrap();
+    assert!(
+        parsed_mixed["explore"]["findings"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "passing story must still be explored when another test fails:\n{mixed_json}"
+    );
+
+    // 6. Nested `--root nested/main` places synthetic repro beside nested root.
+    let nested_dir = temp_dir("nested");
+    fs::create_dir_all(nested_dir.join("nested")).unwrap();
+    fs::write(nested_dir.join("nested/main.pr"), main_pr).unwrap();
+    fs::write(nested_dir.join("nested/main.test.pr"), test_pr).unwrap();
+    let nested_str = nested_dir.to_str().unwrap();
+    let (code, nested_json) = run_args(&[
+        "test",
+        nested_str,
+        "--root",
+        "nested/main",
+        "--explore",
+        "--strict-explore",
+        "--json",
+    ]);
+    assert_eq!(
+        code, REFUSED,
+        "nested --root --strict-explore must find and verify silent failures:\n{nested_json}"
+    );
+    let parsed_nested: serde_json::Value = serde_json::from_str(&nested_json).unwrap();
+    assert!(
+        parsed_nested["explore"]["findings"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "nested root must emit verified findings:\n{nested_json}"
+    );
+
+    let _ = fs::remove_dir_all(&nested_dir);
     let _ = fs::remove_dir_all(&dir);
 }

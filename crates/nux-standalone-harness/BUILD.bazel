@@ -57,6 +57,21 @@ rust_test(
 )
 
 rust_test(
+    name = "nux-standalone-harness__test_explore",
+    crate_name = "explore",
+    crate_root = "tests/explore.rs",
+    srcs = _test_sources,
+    compile_data = _compile_data,
+    data = _compile_data + [],
+    edition = "2024",
+    version = "0.18.0",
+    crate_features = ["default"],
+    deps = [":nux-standalone-harness__test"] + ["//crates/nux-client-host:nux-client-host__test", "//crates/nux-machine:nux-machine__test", "//crates/primer-compile:primer-compile__test", "//crates/primer-folder:primer-folder__test", "//crates/primer-plan:primer-plan__test"],
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True, package_name = "bazel/cargo/nux-standalone-harness"),
+    rustc_env = dict(dict({"CARGO_PKG_NAME": "nux-standalone-harness"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir).items() + []),
+)
+
+rust_test(
     name = "nux-standalone-harness__test_standalone",
     crate_name = "standalone",
     crate_root = "tests/standalone.rs",
