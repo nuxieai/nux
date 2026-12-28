@@ -528,6 +528,13 @@ pub(crate) fn validate_hook_stage_interface(
         {
             validate_vs_fs_pair(module, vs_inst, fs)?;
         }
+        if let Some(vs_deform) = module
+            .entry_points
+            .iter()
+            .find(|ep| ep.stage == naga::ShaderStage::Vertex && ep.name == "vs_main_deformed")
+        {
+            validate_vs_fs_pair(module, vs_deform, fs)?;
+        }
         return Ok(());
     }
 
@@ -1470,7 +1477,12 @@ fn fs_material(in: NuxFrag3d) -> NuxMaterialOut {
                 .iter()
                 .map(|e| (e.stage, e.logical.as_str()))
                 .collect::<Vec<_>>(),
-            vec![(0, "vs_main"), (0, "vs_main_instanced"), (1, "fs_main")]
+            vec![
+                (0, "vs_main"),
+                (0, "vs_main_instanced"),
+                (0, "vs_main_deformed"),
+                (1, "fs_main")
+            ]
         );
         assert_eq!(basic_pub.interface.hook_kind, ShaderHookKind::Material3d);
         assert!(!basic_pub.interface.reads.uses_time);
@@ -1679,6 +1691,120 @@ fn fs_material(in: NuxFrag3d) -> NuxMaterialOut {
                 rstb_path.display(),
                 enveloped.len(),
                 bytes_arr.join(", ")
+            );
+        }
+    }
+
+    #[test]
+    fn material3d_deformed_layout_contract_and_entry_isolation() {
+        let sources = [
+            (
+                "lit_no_vs",
+                r#"
+/// @hook material3d
+fn fs_material(f: NuxFrag3d) -> NuxMaterialOut {
+    var mat = nux_pbr_default(f);
+    mat.albedo = vec3<f32>(0.8, 0.3, 0.2);
+    return mat;
+}
+"#,
+            ),
+            (
+                "unlit_with_vs",
+                r#"
+/// @hook material3d unlit
+fn vs_material(v: NuxVert3d) -> NuxVert3d {
+    var out = v;
+    out.position = v.position + v.normal * 0.02;
+    return out;
+}
+fn fs_material(f: NuxFrag3d) -> NuxMaterialOut {
+    return nux_unlit(f.world_normal * 0.5 + vec3<f32>(0.5), 1.0);
+}
+"#,
+            ),
+        ];
+
+        for (label, src) in sources {
+            let assembled = assemble_hook_publish_artifact(
+                src,
+                ShaderHookKind::Material3d,
+                ShaderGeometryKind::Custom,
+            )
+            .unwrap_or_else(|e| panic!("{label} failed to assemble: {e}"));
+            let decoded = decode_rstb_container(&assembled.rstb).expect("RSTB decodes");
+
+            // Check Naga reflection of `NuxDeform3d` struct layout (7,184 bytes; offsets 0, 16, 1040).
+            let assembled_wgsl = crate::shader::hooks::prepare_hook_wgsl(
+                src,
+                ShaderHookKind::Material3d,
+                ShaderGeometryKind::Custom,
+            )
+            .expect("hook WGSL assembles");
+            let module =
+                naga::front::wgsl::parse_str(&assembled_wgsl.wgsl).expect("naga parses assembled wgsl");
+            let deform_ty = module
+                .types
+                .iter()
+                .find_map(|(_, ty)| {
+                    (ty.name.as_deref() == Some("NuxDeform3d")).then_some(&ty.inner)
+                })
+                .expect("NuxDeform3d struct present in assembled Material3D");
+            match deform_ty {
+                naga::TypeInner::Struct { members, span } => {
+                    assert_eq!(*span, 7184, "{label}: NuxDeform3d span must be 7184 bytes");
+                    let offsets: Vec<u32> = members.iter().map(|m| m.offset).collect();
+                    assert_eq!(offsets, vec![0, 16, 1040], "{label}: NuxDeform3d offsets");
+                }
+                other => panic!("{label}: expected struct for NuxDeform3d, got {other:?}"),
+            }
+
+            // Check per-entry binding isolation via ORE's `applyBindingMapFromDesc` +
+            // `bindingMapForEntries`: `vs_main` and `vs_main_instanced` MUST NOT pull bindings
+            // 13/14, while `vs_main_deformed` MUST declare both 13 (UBO) and 14 (morph texture).
+            let bmap_var = decoded
+                .variants
+                .iter()
+                .find(|v| v.target == 16)
+                .expect("WGSL binding map variant");
+            let entry_bindings_sec = decoded
+                .sections
+                .iter()
+                .find(|s| s.tag == nux_ore_metal::rstb_entry_bindings::kRstbEntryBindingsTag)
+                .expect("RSTB entry bindings section");
+            let mut sm = nux_ore_metal::new_shader_module_backend_base();
+            sm.applyBindingMapFromDesc(&nux_ore_metal::types::ShaderModuleDesc {
+                bindingMapBytes: Some(&bmap_var.blob),
+                bindingMapSize: bmap_var.blob.len() as u32,
+                entryBindingBytes: Some(&entry_bindings_sec.payload),
+                entryBindingSize: entry_bindings_sec.payload.len() as u32,
+                ..Default::default()
+            });
+            for entry_name in ["vs_main", "vs_main_instanced"] {
+                let filtered = nux_ore_metal::bind_group_layout::bindingMapForEntries(
+                    Some(&sm),
+                    Some(entry_name),
+                    Some(&sm),
+                    Some("fs_main"),
+                );
+                assert!(
+                    !filtered.entries().iter().any(|e| e.group == 0 && (e.binding == 13 || e.binding == 14)),
+                    "{label}: {entry_name} must NOT pull Group 0 deform bindings 13/14"
+                );
+            }
+            let def_filtered = nux_ore_metal::bind_group_layout::bindingMapForEntries(
+                Some(&sm),
+                Some("vs_main_deformed"),
+                Some(&sm),
+                Some("fs_main"),
+            );
+            assert!(
+                def_filtered.entries().iter().any(|e| e.group == 0 && e.binding == 13),
+                "{label}: vs_main_deformed must declare Group 0 binding 13 (NuxDeform3d)"
+            );
+            assert!(
+                def_filtered.entries().iter().any(|e| e.group == 0 && e.binding == 14),
+                "{label}: vs_main_deformed must declare Group 0 binding 14 (nux_morph_tex)"
             );
         }
     }

@@ -59,7 +59,8 @@ pub use filter_runner::{
 pub use model3d_runner::{
     MODEL3D_UBO_BYTE_SIZE, Model3dAddressMode, Model3dFilterMode, Model3dGpuCache,
     Model3dImageData, Model3dMeshPrimitiveData, Model3dPassDraw, Model3dPassParams,
-    Model3dSamplerSpec, Model3dSurfaceState, Model3dTextureData, SharedModel3dAssetCache,
+    Model3dPrimitiveDeformData, Model3dSamplerSpec, Model3dSurfaceState, Model3dTextureData,
+    SharedModel3dAssetCache,
 };
 pub use nux_ore_metal::context::FrameDescriptor as OreFrameDescriptor;
 pub use nxif::{
@@ -77,15 +78,16 @@ pub use routing::{
 pub use scene3d_runner::{
     CustomMaterialPrepareSpec, CustomMaterialVariantSpec, MAX_SCENE3D_AGGREGATE_GPU_BYTES,
     MAX_SCENE3D_DRAWS_PER_FRAME, MAX_SCENE3D_TARGET_DIMENSION, Material3dPrewarmSpec,
-    SCENE3D_INSTANCE_STRIDE, SCENE3D_MIN_DYNAMIC_UBO_ALIGNMENT, SCENE3D_SHADOW_MAP_SIZE,
-    SCENE3D_SHADOW_UBO_BYTE_SIZE, SCENE3D_UBO_BYTE_SIZE, SCENE3D_UBO_NATIVE_BACKING_MULTIPLIER,
-    SCENE3D_UBO_RING_SLOTS, SCENE3D_VERTEX_STRIDE, Scene3dAssetUpload, Scene3dBlendMode, Scene3dGeometryRef,
+    SCENE3D_DEFORM_UBO_BYTE_SIZE, SCENE3D_INSTANCE_STRIDE, SCENE3D_MIN_DYNAMIC_UBO_ALIGNMENT,
+    SCENE3D_SHADOW_MAP_SIZE, SCENE3D_SHADOW_UBO_BYTE_SIZE, SCENE3D_SKIN_STRIDE,
+    SCENE3D_UBO_BYTE_SIZE, SCENE3D_UBO_NATIVE_BACKING_MULTIPLIER, SCENE3D_UBO_RING_SLOTS,
+    SCENE3D_VERTEX_STRIDE, Scene3dAssetUpload, Scene3dBlendMode, Scene3dGeometryRef,
     Scene3dGpuCache, Scene3dMaterialShader, Scene3dPassDraw, Scene3dPassParams,
     Scene3dSurfaceState, decode_builtin_scene3d_pbr_artifact,
     decode_builtin_scene3d_shadow_artifact, estimate_scene3d_resident_target_bytes,
     estimate_scene3d_target_bytes, estimate_scene3d_target_bytes_with_samples,
-    material3d_artifact_supports_instancing, resolve_prewarm_ore, scene3d_aligned_ubo_stride,
-    sort_scene3d_draw_indices,
+    material3d_artifact_supports_deformation, material3d_artifact_supports_instancing,
+    resolve_prewarm_ore, scene3d_aligned_ubo_stride, sort_scene3d_draw_indices,
 };
 pub use serializing::{SerializingFactory, SerializingRenderer};
 pub use shader_asset::{RstbTargetProfile, ShaderAssetError, slice_enveloped_rstb, slice_rstb};

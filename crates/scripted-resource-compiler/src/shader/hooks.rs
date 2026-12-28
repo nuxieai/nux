@@ -582,6 +582,15 @@ struct NuxScene3d {
 };
 
 @group(0) @binding(0) var<uniform> nux: NuxScene3d;
+
+struct NuxDeform3d {
+    deform_info: vec4<u32>,
+    active_morphs: array<vec4<f32>, 64>,
+    joints: array<vec4<f32>, 384>,
+};
+
+@group(0) @binding(13) var<uniform> nux_deform: NuxDeform3d;
+@group(0) @binding(14) var nux_morph_tex: texture_2d<f32>;
 "#;
 
 const MATERIAL3D_IO_AND_VERTEX_PRELUDE: &str = r#"struct NuxVertexIn3d {
@@ -598,6 +607,11 @@ struct NuxInstanceIn3d {
     @location(7) inst_row2: vec4<f32>,
     @location(8) inst_color: vec4<f32>,
     @location(9) inst_custom: vec4<f32>,
+};
+
+struct NuxSkinIn3d {
+    @location(5) joints: vec4<u32>,
+    @location(6) weights: vec4<f32>,
 };
 
 struct NuxVertexOut3d {
@@ -674,6 +688,12 @@ fn _nux_transform_normal(model: mat4x4<f32>, local_normal: vec3<f32>) -> vec3<f3
     let wn = (n0 * local_normal.x + n1 * local_normal.y + n2 * local_normal.z) * sign_det;
     let wn_len = length(wn);
     return select(vec3<f32>(0.0, 1.0, 0.0), wn / wn_len, wn_len > 1e-6);
+}
+
+fn _nux_fetch_morph_delta(texel_idx: u32) -> vec3<f32> {
+    let x = i32(texel_idx & nux_deform.deform_info.z);
+    let y = i32(texel_idx >> nux_deform.deform_info.w);
+    return textureLoad(nux_morph_tex, vec2<i32>(x, y), 0).xyz;
 }
 "#;
 
@@ -1060,6 +1080,70 @@ fn vs_main_instanced(in: NuxVertexIn3d, inst: NuxInstanceIn3d) -> NuxVertexOut3d
     out.instance_custom = inst.inst_custom;
     return out;
 }
+
+@vertex
+fn vs_main_deformed(in: NuxVertexIn3d, skin: NuxSkinIn3d, @builtin(vertex_index) vid: u32) -> NuxVertexOut3d {
+    var pos = in.position;
+    var norm = in.normal;
+    let base_norm = in.normal;
+    var norm_modified: bool = false;
+    let morph_count = min(nux_deform.deform_info.x, 64u);
+    for (var i: u32 = 0u; i < morph_count; i = i + 1u) {
+        let m = nux_deform.active_morphs[i];
+        let w = m.x;
+        if m.y >= 0.0 {
+            pos += _nux_fetch_morph_delta(u32(m.y) + vid) * w;
+        }
+        if m.z >= 0.0 {
+            norm += _nux_fetch_morph_delta(u32(m.z) + vid) * w;
+            norm_modified = true;
+        }
+    }
+    if norm_modified {
+        let nlen = length(norm);
+        if nlen > 1e-6 {
+            norm = norm / nlen;
+        } else {
+            let blen = length(base_norm);
+            norm = select(vec3<f32>(0.0, 1.0, 0.0), base_norm, blen > 1e-6);
+        }
+    }
+    if nux_deform.deform_info.y != 0u {
+        let w_sum = abs(skin.weights.x) + abs(skin.weights.y) + abs(skin.weights.z) + abs(skin.weights.w);
+        if w_sum > 0.0 {
+            let j0 = min(skin.joints.x, 127u) * 3u;
+            let j1 = min(skin.joints.y, 127u) * 3u;
+            let j2 = min(skin.joints.z, 127u) * 3u;
+            let j3 = min(skin.joints.w, 127u) * 3u;
+            let r0 = nux_deform.joints[j0] * skin.weights.x
+                   + nux_deform.joints[j1] * skin.weights.y
+                   + nux_deform.joints[j2] * skin.weights.z
+                   + nux_deform.joints[j3] * skin.weights.w;
+            let r1 = nux_deform.joints[j0 + 1u] * skin.weights.x
+                   + nux_deform.joints[j1 + 1u] * skin.weights.y
+                   + nux_deform.joints[j2 + 1u] * skin.weights.z
+                   + nux_deform.joints[j3 + 1u] * skin.weights.w;
+            let r2 = nux_deform.joints[j0 + 2u] * skin.weights.x
+                   + nux_deform.joints[j1 + 2u] * skin.weights.y
+                   + nux_deform.joints[j2 + 2u] * skin.weights.z
+                   + nux_deform.joints[j3 + 2u] * skin.weights.w;
+            let skin_mat = _nux_reconstruct_instance_model(r0, r1, r2);
+            pos = (skin_mat * vec4<f32>(pos, 1.0)).xyz;
+            norm = _nux_transform_normal(skin_mat, norm);
+        }
+    }
+    var out: NuxVertexOut3d;
+    let wp = nux.model * vec4<f32>(pos, 1.0);
+    out.clip_pos = nux.view_proj * wp;
+    out.world_pos = wp.xyz;
+    out.world_normal = _nux_transform_normal(nux.model, norm);
+    out.uv = in.uv;
+    out.color = in.color;
+    out.uv1 = in.uv1;
+    out.instance_color = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    out.instance_custom = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    return out;
+}
 "#;
 
 const MATERIAL3D_VERTEX_WRAPPERS_WITH_VS: &str = r#"@vertex
@@ -1106,6 +1190,80 @@ fn vs_main_instanced(in: NuxVertexIn3d, inst: NuxInstanceIn3d) -> NuxVertexOut3d
     out.clip_pos = nux.view_proj * wp;
     out.world_pos = wp.xyz;
     out.world_normal = _nux_transform_normal(model, v.normal);
+    out.uv = v.uv;
+    out.color = v.color;
+    out.uv1 = v.uv1;
+    out.instance_color = v.instance_color;
+    out.instance_custom = v.instance_custom;
+    return out;
+}
+
+@vertex
+fn vs_main_deformed(in: NuxVertexIn3d, skin: NuxSkinIn3d, @builtin(vertex_index) vid: u32) -> NuxVertexOut3d {
+    var pos = in.position;
+    var norm = in.normal;
+    let base_norm = in.normal;
+    var norm_modified: bool = false;
+    let morph_count = min(nux_deform.deform_info.x, 64u);
+    for (var i: u32 = 0u; i < morph_count; i = i + 1u) {
+        let m = nux_deform.active_morphs[i];
+        let w = m.x;
+        if m.y >= 0.0 {
+            pos += _nux_fetch_morph_delta(u32(m.y) + vid) * w;
+        }
+        if m.z >= 0.0 {
+            norm += _nux_fetch_morph_delta(u32(m.z) + vid) * w;
+            norm_modified = true;
+        }
+    }
+    if norm_modified {
+        let nlen = length(norm);
+        if nlen > 1e-6 {
+            norm = norm / nlen;
+        } else {
+            let blen = length(base_norm);
+            norm = select(vec3<f32>(0.0, 1.0, 0.0), base_norm, blen > 1e-6);
+        }
+    }
+    if nux_deform.deform_info.y != 0u {
+        let w_sum = abs(skin.weights.x) + abs(skin.weights.y) + abs(skin.weights.z) + abs(skin.weights.w);
+        if w_sum > 0.0 {
+            let j0 = min(skin.joints.x, 127u) * 3u;
+            let j1 = min(skin.joints.y, 127u) * 3u;
+            let j2 = min(skin.joints.z, 127u) * 3u;
+            let j3 = min(skin.joints.w, 127u) * 3u;
+            let r0 = nux_deform.joints[j0] * skin.weights.x
+                   + nux_deform.joints[j1] * skin.weights.y
+                   + nux_deform.joints[j2] * skin.weights.z
+                   + nux_deform.joints[j3] * skin.weights.w;
+            let r1 = nux_deform.joints[j0 + 1u] * skin.weights.x
+                   + nux_deform.joints[j1 + 1u] * skin.weights.y
+                   + nux_deform.joints[j2 + 1u] * skin.weights.z
+                   + nux_deform.joints[j3 + 1u] * skin.weights.w;
+            let r2 = nux_deform.joints[j0 + 2u] * skin.weights.x
+                   + nux_deform.joints[j1 + 2u] * skin.weights.y
+                   + nux_deform.joints[j2 + 2u] * skin.weights.z
+                   + nux_deform.joints[j3 + 2u] * skin.weights.w;
+            let skin_mat = _nux_reconstruct_instance_model(r0, r1, r2);
+            pos = (skin_mat * vec4<f32>(pos, 1.0)).xyz;
+            norm = _nux_transform_normal(skin_mat, norm);
+        }
+    }
+    let v_in = NuxVert3d(
+        pos,
+        norm,
+        in.uv,
+        in.color,
+        in.uv1,
+        vec4<f32>(1.0, 1.0, 1.0, 1.0),
+        vec4<f32>(0.0, 0.0, 0.0, 0.0),
+    );
+    let v = vs_material(v_in);
+    var out: NuxVertexOut3d;
+    let wp = nux.model * vec4<f32>(v.position, 1.0);
+    out.clip_pos = nux.view_proj * wp;
+    out.world_pos = wp.xyz;
+    out.world_normal = _nux_transform_normal(nux.model, v.normal);
     out.uv = v.uv;
     out.color = v.color;
     out.uv1 = v.uv1;
@@ -2983,11 +3141,13 @@ fn prepare_material3d_hook_wgsl(
     for reserved in [
         "NuxLight3d",
         "NuxScene3d",
+        "NuxDeform3d",
         "NuxVert3d",
         "NuxFrag3d",
         "NuxMaterialOut",
         "NuxVertexIn3d",
         "NuxInstanceIn3d",
+        "NuxSkinIn3d",
         "NuxVertexOut3d",
     ] {
         if has_struct_named(code, reserved) {

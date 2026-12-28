@@ -116,11 +116,31 @@ pub struct Model3dTextureData {
     pub sampler: Model3dSamplerSpec,
 }
 
+/// Optional static immutable GPU deformation payload for one baked primitive
+/// (uploaded lazily on demand when `<scene3d>` draws that primitive via
+/// `vs_main_deformed`).
+#[derive(Clone, Copy, Debug)]
+pub struct Model3dPrimitiveDeformData<'a> {
+    pub vertex_count: u32,
+    /// Undeformed bind-pose `PbrVertex` stream (`56 B/vert`) when distinct from
+    /// `Model3dMeshPrimitiveData::vertex_bytes` (`None` reuses `vertex_bytes`).
+    pub undeformed_vertex_bytes: Option<&'a [u8]>,
+    /// Pre-validated, pre-normalized per-vertex `JOINTS_0` (`uint16x4`) +
+    /// `WEIGHTS_0` (`float4`) stream (`24 B/vert`); `None` for morph-only meshes.
+    pub skin_vertex_bytes: Option<&'a [u8]>,
+    /// Power-of-two width in `{16, 32, ..., 2048}` of `morph_tex_rgba32f_bytes`,
+    /// or `0` when this primitive has no morph delta texels.
+    pub morph_tex_width: u32,
+    pub morph_tex_height: u32,
+    pub morph_tex_rgba32f_bytes: &'a [u8],
+}
+
 /// Raw interleaved vertex & index bytes for one baked primitive.
 pub struct Model3dMeshPrimitiveData<'a> {
     pub vertex_bytes: &'a [u8],
     pub index_bytes: &'a [u8],
     pub index_count: u32,
+    pub deform: Option<Model3dPrimitiveDeformData<'a>>,
 }
 
 /// One primitive submission within a `<model3d>` render pass.
@@ -162,10 +182,19 @@ pub struct Model3dPassParams<'a> {
     pub height: u32,
 }
 
+pub(crate) struct UploadedPrimitiveDeform {
+    pub(crate) undeformed_vertex_buffer: Option<AnyResourceHandle>,
+    pub(crate) skin_vertex_buffer: Option<AnyResourceHandle>,
+    pub(crate) morph_texture: Option<(AnyResourceHandle, AnyResourceHandle)>,
+    pub(crate) vertex_count: u32,
+    pub(crate) gpu_bytes: u64,
+}
+
 pub(crate) struct UploadedPrimitive {
     pub(crate) vertex_buffer: AnyResourceHandle,
     pub(crate) index_buffer: AnyResourceHandle,
     pub(crate) index_count: u32,
+    pub(crate) deform: Option<UploadedPrimitiveDeform>,
 }
 
 pub(crate) struct UploadedModelImage {
@@ -197,6 +226,166 @@ pub(crate) fn shared_model3d_cache_limit(single_asset: bool) -> u64 {
     } else {
         MAX_SHARED_MODEL3D_GPU_CACHE_BYTES
     }
+}
+
+pub(crate) fn estimate_primitive_deform_gpu_bytes(deform: &Model3dPrimitiveDeformData<'_>) -> u64 {
+    let mut total = 0u64;
+    if let Some(vb) = deform.undeformed_vertex_bytes {
+        total = total.saturating_add(vb.len() as u64);
+    }
+    if let Some(sb) = deform.skin_vertex_bytes {
+        total = total.saturating_add(sb.len() as u64);
+    }
+    if deform.morph_tex_width > 0
+        && deform.morph_tex_height > 0
+        && !deform.morph_tex_rgba32f_bytes.is_empty()
+    {
+        total = total.saturating_add(deform.morph_tex_rgba32f_bytes.len() as u64);
+    }
+    total
+}
+
+pub(crate) fn upload_rgba32f_texture(
+    ctx: &mut dyn ContextApi,
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+    label: &str,
+) -> Result<(AnyResourceHandle, AnyResourceHandle), String> {
+    let row_bytes = width
+        .checked_mul(16)
+        .ok_or_else(|| format!("{label} row byte overflow"))?;
+    let expected = (row_bytes as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| format!("{label} size overflow"))?;
+    if width == 0 || height == 0 || bytes.len() != expected {
+        return Err(format!(
+            "{label} buffer length ({}) does not match {}x{} rgba32float ({expected})",
+            bytes.len(),
+            width,
+            height
+        ));
+    }
+    ctx.clearLastError();
+    let tex = ctx
+        .makeTexture(&TextureDesc {
+            width,
+            height,
+            format: TextureFormat::rgba32float,
+            numMipmaps: 1,
+            label: Some(label),
+            ..TextureDesc::default()
+        })
+        .ok_or_else(|| format!("{label} texture create failed: {}", ctx.lastError()))?;
+
+    let aligned_row = row_bytes.div_ceil(ROW_ALIGNMENT) * ROW_ALIGNMENT;
+    if aligned_row == row_bytes {
+        tex.upload(&TextureDataDesc {
+            data: Some(bytes),
+            bytesPerRow: row_bytes,
+            rowsPerImage: height,
+            mipLevel: 0,
+            width,
+            height,
+            ..TextureDataDesc::default()
+        })
+        .map_err(|e| format!("{label} upload failed: {e:?}"))?;
+    } else {
+        let total = (aligned_row as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| format!("{label} padded upload size overflow"))?;
+        let mut padded = vec![0u8; total];
+        for y in 0..height as usize {
+            let src_start = y * (row_bytes as usize);
+            let dst_start = y * (aligned_row as usize);
+            padded[dst_start..dst_start + (row_bytes as usize)]
+                .copy_from_slice(&bytes[src_start..src_start + (row_bytes as usize)]);
+        }
+        tex.upload(&TextureDataDesc {
+            data: Some(&padded),
+            bytesPerRow: aligned_row,
+            rowsPerImage: height,
+            mipLevel: 0,
+            width,
+            height,
+            ..TextureDataDesc::default()
+        })
+        .map_err(|e| format!("{label} padded upload failed: {e:?}"))?;
+    }
+    ctx.clearLastError();
+    let view = ctx
+        .makeTextureView(&TextureViewDesc {
+            texture: Some(&tex),
+            mipCount: 1,
+            ..TextureViewDesc::default()
+        })
+        .ok_or_else(|| format!("{label} texture view failed: {}", ctx.lastError()))?;
+    Ok((tex, view))
+}
+
+pub(crate) fn make_zero_rgba32f_fallback_texture(
+    ctx: &mut dyn ContextApi,
+    label: &str,
+) -> Result<(AnyResourceHandle, AnyResourceHandle), String> {
+    // 16x1 rgba32float = 256 bytes, satisfying WebGPU/Metal/Vulkan 256-byte row alignment with zero padding.
+    let zeros = [0u8; 16 * 16];
+    upload_rgba32f_texture(ctx, 16, 1, &zeros, label)
+}
+
+pub(crate) fn upload_primitive_deform_buffers(
+    ctx: &mut dyn ContextApi,
+    deform: &Model3dPrimitiveDeformData<'_>,
+) -> Result<UploadedPrimitiveDeform, String> {
+    let gpu_bytes = estimate_primitive_deform_gpu_bytes(deform);
+    let undeformed_vertex_buffer = if let Some(vb_bytes) = deform.undeformed_vertex_bytes
+        && !vb_bytes.is_empty()
+    {
+        Some(make_ore_buffer(
+            ctx,
+            BufferUsage::vertex,
+            vb_bytes,
+            true,
+            "nux.scene3d.base_vb",
+            "scene3d undeformed vertex buffer",
+        )?)
+    } else {
+        None
+    };
+    let skin_vertex_buffer = if let Some(sb_bytes) = deform.skin_vertex_bytes
+        && !sb_bytes.is_empty()
+    {
+        Some(make_ore_buffer(
+            ctx,
+            BufferUsage::vertex,
+            sb_bytes,
+            true,
+            "nux.scene3d.skin_vb",
+            "scene3d skin vertex buffer",
+        )?)
+    } else {
+        None
+    };
+    let morph_texture = if deform.morph_tex_width > 0
+        && deform.morph_tex_height > 0
+        && !deform.morph_tex_rgba32f_bytes.is_empty()
+    {
+        Some(upload_rgba32f_texture(
+            ctx,
+            deform.morph_tex_width,
+            deform.morph_tex_height,
+            deform.morph_tex_rgba32f_bytes,
+            "nux.scene3d.morph_tex",
+        )?)
+    } else {
+        None
+    };
+    Ok(UploadedPrimitiveDeform {
+        undeformed_vertex_buffer,
+        skin_vertex_buffer,
+        morph_texture,
+        vertex_count: deform.vertex_count,
+        gpu_bytes,
+    })
 }
 
 pub(crate) fn estimate_model_asset_gpu_bytes(
@@ -880,6 +1069,7 @@ pub(crate) fn upload_model_asset_slices(
             vertex_buffer: vb,
             index_buffer: ib,
             index_count: prim.index_count,
+            deform: None,
         }));
     }
 
@@ -2631,6 +2821,7 @@ fn schlick_fresnel_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> v
             vertex_bytes: &vb,
             index_bytes: &ib,
             index_count: 3,
+            deform: None,
         };
         let px = [255u8, 128, 64, 255];
         let img = || Model3dImageData {

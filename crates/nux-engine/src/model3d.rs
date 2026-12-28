@@ -112,11 +112,51 @@ pub(crate) fn glb_bake_count() -> usize {
 }
 
 /// Pre-baked vertex/index byte buffers for one primitive of a registered GLB asset.
-#[derive(Clone)]
 pub struct BakedPrimitiveBytes {
     pub vertex_bytes: Vec<u8>,
     pub index_bytes: Vec<u8>,
     pub index_count: u32,
+    /// Lazily prepared static immutable GPU deformation buffers (undeformed bind-pose
+    /// vertices if distinct from `vertex_bytes`, pre-normalized `JOINTS_0`/`WEIGHTS_0`
+    /// vertex stream, and target-major `rgba32float` morph-delta texture).
+    /// Computed at most once on the first animated `<scene3d>` frame so static models
+    /// and `<model3d>` pay zero extra bake cost or memory.
+    gpu_deform: std::sync::OnceLock<Option<nux_model3d::bake::GpuPrimitiveDeformData>>,
+}
+
+impl Clone for BakedPrimitiveBytes {
+    fn clone(&self) -> Self {
+        let cell = std::sync::OnceLock::new();
+        if let Some(val) = self.gpu_deform.get() {
+            let _ = cell.set(val.clone());
+        }
+        Self {
+            vertex_bytes: self.vertex_bytes.clone(),
+            index_bytes: self.index_bytes.clone(),
+            index_count: self.index_count,
+            gpu_deform: cell,
+        }
+    }
+}
+
+impl BakedPrimitiveBytes {
+    /// Returns (and lazily initializes once) the immutable GPU deformation buffers
+    /// for `bm` if eligible for GPU vertex-shader skinning/morphing.
+    pub fn gpu_deform_or_init(
+        &self,
+        model: &Model,
+        bm: &nux_model3d::bake::BakedMesh,
+    ) -> Option<&nux_model3d::bake::GpuPrimitiveDeformData> {
+        self.gpu_deform
+            .get_or_init(|| nux_model3d::bake::build_gpu_primitive_deform_data(model, bm))
+            .as_ref()
+    }
+
+    /// Returns the already-initialized GPU deformation buffers without triggering
+    /// initialization (used when building upload descriptors for static models).
+    pub fn gpu_deform_cached(&self) -> Option<&nux_model3d::bake::GpuPrimitiveDeformData> {
+        self.gpu_deform.get().and_then(Option::as_ref)
+    }
 }
 
 /// Immutable parsed and baked `.glb` model payload shared across `EngineAssetStore`
@@ -180,6 +220,7 @@ impl BakedModel3d {
                     vertex_bytes: m.vertex_bytes(),
                     index_bytes: m.index_bytes(),
                     index_count: m.indices.len() as u32,
+                    gpu_deform: std::sync::OnceLock::new(),
                 })
                 .collect(),
         );
@@ -198,6 +239,7 @@ impl BakedModel3d {
             vertex_bytes: shadow_vbytes,
             index_bytes: shadow_ibytes,
             index_count: shadow_idxs.len() as u32,
+            gpu_deform: std::sync::OnceLock::new(),
         });
         let shadow_image = Arc::new(contact_shadow_texture_rgba());
         Arc::new(Self {
@@ -1582,12 +1624,14 @@ impl Model3dTable {
                 vertex_bytes: &b.vertex_bytes,
                 index_bytes: &b.index_bytes,
                 index_count: b.index_count,
+                deform: None,
             });
         }
         prim_views.push(Model3dMeshPrimitiveData {
             vertex_bytes: &asset.shadow_prim.vertex_bytes,
             index_bytes: &asset.shadow_prim.index_bytes,
             index_count: asset.shadow_prim.index_count,
+            deform: None,
         });
 
         let map_wrap = |w: GlWrap| match w {
