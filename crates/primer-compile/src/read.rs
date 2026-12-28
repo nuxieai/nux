@@ -5977,7 +5977,7 @@ mod tests {
         let top = words::either(&top_offered());
         let members = words::either(&members_offered());
         let rule = format!(
-            "A line at the top of a file starts with {top}, and in a test file with `{}`; a line in a component starts with {members}.",
+            "Top-level lines start with {top}, or `{}` (in test files); component lines start with {members}.",
             words::TEST
         );
         assert_eq!(SYNTAX_UNKNOWN_DECLARATION.rule, rule);

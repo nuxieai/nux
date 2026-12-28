@@ -22,10 +22,10 @@ pub(crate) const WORDS: &[Word] = &[
     word(
         MATCH,
         Place::View,
-        "Takes apart an `option<T>` (`case some(v)` and `case none`) or exhaustively matches a closed `enum<…>` (`case \"a\"` or `case \"a\", \"b\"`), each with its element.",
+        "Branches on an `option<T>` (`case some(v)`, `case none`) or closed `enum<…>` (`case \"a\"`, `case \"a\", \"b\"`), each with its element.",
         STREAK,
     ),
-    word(CASE, Place::View, "Starts one case of a view's `match`, alone on its line with its element beneath: `case some(v)`, `case none`, or `case \"a\"` / `case \"a\", \"b\"`.", STREAK),
+    word(CASE, Place::View, "Starts one case of a view `match` with its element beneath: `case some(v)`, `case none`, or `case \"a\"` / `case \"a\", \"b\"`.", STREAK),
     word(
         FOR,
         Place::View,

@@ -74,7 +74,7 @@ pub(crate) const WORDS: &[Word] = &[
     word(
         MATCH,
         Place::Action,
-        "Takes apart an `option<T>` (`case some(v)` and `case none`) or exhaustively matches a closed `enum<…>` (`case \"a\"` or `case \"a\", \"b\"`), each with its lines beneath.",
+        "Branches on an `option<T>` (`case some(v)`, `case none`) or closed `enum<…>` (`case \"a\"`, `case \"a\", \"b\"`), each with its lines.",
         STREAK,
     ),
     word(CASE, Place::Action, "Starts one case of a `match`, alone on its line: `case some(v)`, `case none`, or `case \"a\"` / `case \"a\", \"b\"`.", STREAK),
@@ -83,7 +83,7 @@ pub(crate) const WORDS: &[Word] = &[
     word(REFRESH, Place::Action, "`refresh taken` asks that resource of the root again, with the arguments it has.", HOST),
     word(HAPTIC, Place::Action, "Triggers a device haptic preset on the client: `haptic \"success\"` or `haptic \"medium\" intensity=0.8`.", HAPTICS),
     word(INTENSITY, Place::Action, "Optional `0..=1` strength on an action `haptic` line: `haptic \"success\" intensity=0.8`.", HAPTICS),
-    word(MATCH, Place::Value, "Gives a value from an `option<T>` (`case some(v)`, `case none`) or closed `enum<…>` (`case \"a\"`, `case \"a\", \"b\"`), inline `{ ... }` or indented beneath `=`.", STREAK),
+    word(MATCH, Place::Value, "Matches an `option<T>` or closed `enum<…>` (`case some(v)`, `case none`, `case \"a\"`), inline `{ ... }` or indented beneath `=`.", STREAK),
     word(CASE, Place::Value, "Starts one case of a `match`: `case some(v) => …`, `case none => …`, or `case \"a\" => …` / `case \"a\", \"b\" => …`.", STREAK),
     word(SOME, Place::Value, "Puts a value in an `option<T>`: `picked = some(plan)`; in a `match`, `case some(v)` is the case where there is one, and `v` reads it.", STREAK),
     word(FIRST, Place::Value, "A list's first item, as an option: `first(plans)`.", STREAK),
