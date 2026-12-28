@@ -1100,6 +1100,11 @@ fn enqueue_ready_pso_job(
                 promote_queued_pipeline_job(&mut inner.queue, &key, incoming_priority);
             }
         }
+        if let Some(pos) = inner.pipeline_lru.iter().position(|k| k == &key)
+            && let Some(moved) = inner.pipeline_lru.remove(pos)
+        {
+            inner.pipeline_lru.push_back(moved);
+        }
         return ReadyPsoEnqueue::AlreadyTracked;
     }
     evict_ready_pipeline_if_full(inner, incoming_priority);
@@ -1634,6 +1639,14 @@ impl MetalShaderPrewarmer {
             .get_key_value(source)
             .map(|(k, _)| Arc::clone(k));
         if let Some(existing_arc) = existing_key {
+            if let Some(pos) = inner
+                .library_lru
+                .iter()
+                .position(|existing| Arc::ptr_eq(existing, &existing_arc))
+                && let Some(moved) = inner.library_lru.remove(pos)
+            {
+                inner.library_lru.push_back(moved);
+            }
             let (ready_lib, promoted_pending) =
                 if let Some(entry) = inner.libraries.get_mut(&existing_arc) {
                     let was_promoted = incoming_priority > entry.priority

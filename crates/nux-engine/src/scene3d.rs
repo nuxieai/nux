@@ -41,7 +41,8 @@ use nux_render_api::{
     Scene3dGpuCache, Scene3dMaterialShader, Scene3dPassDraw, Scene3dPassParams,
     Scene3dSurfaceState, ShaderHookKind, ShaderHookTextureBinding, ShaderUniformValue,
     SharedModel3dAssetCache, WeakOreContextHandle, estimate_scene3d_resident_target_bytes,
-    material3d_artifact_supports_instancing, prewarm_builtin_scene3d_shaders, resolve_prewarm_ore,
+    material3d_artifact_supports_instancing, prewarm_builtin_scene3d_shaders_for_samples,
+    resolve_prewarm_ore,
 };
 
 use crate::haptic::{ScriptHapticRequest, push_coalesced_script_haptic};
@@ -5277,15 +5278,61 @@ impl Scene3dTable {
     /// `scene3d_pbr.rstb` and `scene3d_shadow.rstb` shader libraries and
     /// canonical PSOs once per `(OreContext, TextureFormat, msaa_samples)` when
     /// this scene contains `<scene3d>` nodes or registered `Material3d` shaders.
+    ///
+    /// Tracks the effective sample counts selected by live `<scene3d>` entries
+    /// (including `1x` MSAA fallback under the 64 MiB GPU budget) and warms both
+    /// `4x` and `1x` on non-memoryless 4x devices for deferred routes.
     pub fn prewarm_builtin_shaders(&mut self, factory: &mut dyn Factory) {
         if self.entries.is_empty() && self.registry.borrow().shaders_by_id.is_empty() {
             return;
         }
-        let _ = prewarm_builtin_scene3d_shaders(
-            factory,
-            scene3d_pbr_shader_rstb(),
-            scene3d_shadow_shader_rstb(),
-        );
+        let mut want_msaa4 = false;
+        let mut want_msaa1 = false;
+        let mut any_live = false;
+        for entry in &self.entries {
+            if !entry.alive {
+                continue;
+            }
+            any_live = true;
+            let sample_count = if let Some(last_s) = entry.surface.last_sample_count() {
+                last_s
+            } else if let Ok(w) = entry.world.try_borrow() {
+                let res_scale = entry.resolution_scale.clamp(0.25, 2.0);
+                let display_scale = w.pixel_ratio.clamp(0.5, 4.0);
+                let pw = ((w.width * res_scale * display_scale).round() as u32)
+                    .clamp(1, MAX_SCENE3D_TARGET_DIMENSION);
+                let ph = ((w.height * res_scale * display_scale).round() as u32)
+                    .clamp(1, MAX_SCENE3D_TARGET_DIMENSION);
+                self.gpu.select_sample_count(
+                    factory,
+                    pw,
+                    ph,
+                    w.shadow_mode == Scene3dShadowMode::Directional,
+                    0,
+                )
+            } else {
+                4
+            };
+            if sample_count >= 4 {
+                want_msaa4 = true;
+            } else {
+                want_msaa1 = true;
+            }
+        }
+        if !any_live {
+            want_msaa4 = true;
+            if !self.gpu.supports_memoryless_targets(factory) {
+                want_msaa1 = true;
+            }
+        }
+        let pbr_rstb = scene3d_pbr_shader_rstb();
+        let shadow_rstb = scene3d_shadow_shader_rstb();
+        if want_msaa4 {
+            let _ = prewarm_builtin_scene3d_shaders_for_samples(factory, pbr_rstb, shadow_rstb, 4);
+        }
+        if want_msaa1 {
+            let _ = prewarm_builtin_scene3d_shaders_for_samples(factory, pbr_rstb, shadow_rstb, 1);
+        }
     }
 
     /// Enqueues asynchronous background compilation for registered `Material3d`
@@ -5516,8 +5563,21 @@ impl Scene3dTable {
         //      FIFO `seq`) and are never starved by closed prior apps.
         //    - Secondary non-instanced fallbacks for already-mounted batch-only
         //      shaders remain `speculative = true` and respect `allow_speculative`.
+        //    - Cap total active-priority working set per `Scene3dTable` at 48
+        //      (leaving headroom alongside 64 2D shaders + built-ins + filters
+        //      under Metal's 128-library limit) so oversized deferred rosters
+        //      cannot wrap the backend LRU and evict mounted Frame-0 shaders.
+        const MAX_DEFERRED_MATERIAL3D_PREWARM_WORKING_SET: usize = 48;
         let check_deferred = !self.deferred_prewarm_done;
+        let mut deferred_capped = false;
         if check_deferred {
+            let active_in_flight = ordered_specs.iter().filter(|s| !s.4).count();
+            let mut deferred_active_budget = MAX_DEFERRED_MATERIAL3D_PREWARM_WORKING_SET
+                .saturating_sub(
+                    self.prewarmed_active_materials
+                        .len()
+                        .saturating_add(active_in_flight),
+                );
             let mut deferred_ids: Vec<u32> = reg.shaders_by_id.keys().collect();
             deferred_ids.sort_unstable();
             for aid in deferred_ids {
@@ -5530,6 +5590,13 @@ impl Scene3dTable {
                     let blend_mode = Scene3dBlendMode::from_alpha_mode(flags.alpha_mode);
                     let key = Self::pack_prewarm_key(aid, blend_mode, false, device_msaa);
                     if !self.prewarmed_materials.contains(&key) && seen_keys.insert(key) {
+                        if !is_secondary_of_mounted {
+                            if deferred_active_budget == 0 {
+                                deferred_capped = true;
+                                continue;
+                            }
+                            deferred_active_budget = deferred_active_budget.saturating_sub(1);
+                        }
                         ordered_specs.push((
                             aid,
                             blend_mode,
@@ -5543,6 +5610,7 @@ impl Scene3dTable {
             }
         }
 
+        let mut mid_batch_eviction = false;
         if !ordered_specs.is_empty() {
             let specs: Vec<Material3dPrewarmSpec<'_>> = ordered_specs
                 .iter()
@@ -5565,34 +5633,55 @@ impl Scene3dTable {
             let admitted = self.gpu.prewarm_custom_materials(&target_ore, &specs);
             let final_eviction_gen = target_ore.borrow().shaderPrewarmEvictionGeneration();
             if final_eviction_gen != eviction_gen {
+                // An eviction occurred during this batch: earlier entries in the
+                // same batch or prior frames may have been evicted, so retain
+                // only the last admitted MRU spec at `final_eviction_gen` and
+                // re-validate earlier items on the next frame.
+                mid_batch_eviction = true;
                 self.prewarmed_materials.clear();
                 self.prewarmed_active_materials.clear();
                 self.deferred_prewarm_done = false;
                 self.last_prewarm_eviction_gen = final_eviction_gen;
-            }
-            for (spec, was_admitted) in specs.iter().zip(admitted) {
-                if was_admitted {
+                if let Some((last_spec, true)) =
+                    specs.iter().zip(admitted).rev().find(|&(_, ok)| ok)
+                {
                     let key = Self::pack_prewarm_key(
-                        spec.asset_id,
-                        spec.blend_mode,
-                        spec.instanced,
-                        spec.sample_count,
+                        last_spec.asset_id,
+                        last_spec.blend_mode,
+                        last_spec.instanced,
+                        last_spec.sample_count,
                     );
                     self.prewarmed_materials.insert(key);
-                    if !spec.speculative {
+                    if !last_spec.speculative {
                         self.prewarmed_active_materials.insert(key);
+                    }
+                }
+            } else {
+                for (spec, was_admitted) in specs.iter().zip(admitted) {
+                    if was_admitted {
+                        let key = Self::pack_prewarm_key(
+                            spec.asset_id,
+                            spec.blend_mode,
+                            spec.instanced,
+                            spec.sample_count,
+                        );
+                        self.prewarmed_materials.insert(key);
+                        if !spec.speculative {
+                            self.prewarmed_active_materials.insert(key);
+                        }
                     }
                 }
             }
         }
 
-        if check_deferred {
-            self.deferred_prewarm_done = reg.shaders_by_id.iter().all(|(aid, sh)| {
-                let default_bm =
-                    Scene3dBlendMode::from_alpha_mode(sh.interface.material_flags.alpha_mode);
-                self.prewarmed_materials
-                    .contains(&Self::pack_prewarm_key(aid, default_bm, false, device_msaa))
-            });
+        if check_deferred && !mid_batch_eviction {
+            self.deferred_prewarm_done = deferred_capped
+                || reg.shaders_by_id.iter().all(|(aid, sh)| {
+                    let default_bm =
+                        Scene3dBlendMode::from_alpha_mode(sh.interface.material_flags.alpha_mode);
+                    self.prewarmed_materials
+                        .contains(&Self::pack_prewarm_key(aid, default_bm, false, device_msaa))
+                });
         }
     }
 
@@ -23881,7 +23970,7 @@ end
             base: Context,
             target: ShaderTarget,
             eviction_gen: Rc<Cell<u64>>,
-            calls: Rc<RefCell<Vec<(Option<String>, String, Vec<Vec<(u32, u32)>>, bool)>>>,
+            calls: Rc<RefCell<Vec<(Option<String>, String, Vec<Vec<(u32, u32)>>, u32, bool)>>>,
         }
         #[allow(non_snake_case)]
         impl ContextApi for FullSpeculativeOre {
@@ -23975,18 +24064,25 @@ end
                 _: &[u8],
                 hint: Option<&ShaderPrewarmPipelineHint>,
             ) -> bool {
-                let (label, vs, vbs, spec) = hint.map_or((None, String::new(), Vec::new(), false), |h| {
-                    let vbs = h
-                        .vertex_buffers
-                        .iter()
-                        .map(|vb| vb.attributes.iter().map(|&(s, off, _)| (s, off)).collect())
-                        .collect();
-                    (h.label.clone(), h.vertex_entry.clone(), vbs, h.speculative)
-                });
+                let (label, vs, vbs, samples, spec) =
+                    hint.map_or((None, String::new(), Vec::new(), 1, false), |h| {
+                        let vbs = h
+                            .vertex_buffers
+                            .iter()
+                            .map(|vb| vb.attributes.iter().map(|&(s, off, _)| (s, off)).collect())
+                            .collect();
+                        (
+                            h.label.clone(),
+                            h.vertex_entry.clone(),
+                            vbs,
+                            h.sample_count,
+                            h.speculative,
+                        )
+                    });
                 if spec {
                     return false;
                 }
-                self.calls.borrow_mut().push((label, vs, vbs, spec));
+                self.calls.borrow_mut().push((label, vs, vbs, samples, spec));
                 true
             }
         }
@@ -24096,8 +24192,11 @@ end
 
         let eviction_gen = Rc::new(Cell::new(0u64));
         let calls = Rc::new(RefCell::new(Vec::new()));
+        let mut feat_mem4x = Features::default();
+        feat_mem4x.maxSamples = 4;
+        feat_mem4x.memorylessRenderTargets = true;
         let ore: OreContextHandle = Rc::new(RefCell::new(FullSpeculativeOre {
-            base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+            base: nux_ore_metal::new_context_backend_base(feat_mem4x, None),
             target: target_profile,
             eviction_gen: Rc::clone(&eviction_gen),
             calls: Rc::clone(&calls),
@@ -24115,16 +24214,17 @@ end
         );
         assert!(calls.borrow().is_empty());
 
-        // 1. Built-in Scene3D PBR (Opaque + AlphaBlend + Instanced) + Shadow (Single + Instanced)
-        //    shaders prewarm once with `speculative = false`, even before any <scene3d> is mounted!
+        // 1. Built-in Scene3D PBR (Opaque + AlphaBlend + Instanced Opaque + Instanced AlphaBlend)
+        //    + Shadow (Single + Instanced) shaders prewarm once with `speculative = false`,
+        //    even before any <scene3d> is mounted!
         tbl.prewarm_builtin_shaders(&mut fac);
         let builtin_count = calls.borrow().len();
         assert_eq!(
-            builtin_count, 5,
-            "must prewarm scene3d_pbr (opaque, alpha_blend, instanced) + scene3d_shadow (single, instanced)"
+            builtin_count, 6,
+            "must prewarm scene3d_pbr (opaque, alpha_blend, instanced opaque, instanced alpha_blend) + scene3d_shadow (single, instanced)"
         );
         assert!(
-            calls.borrow().iter().all(|(_, _, _, spec)| !*spec),
+            calls.borrow().iter().all(|(_, _, _, _, spec)| !*spec),
             "built-in Scene3D prewarms must use Active priority (speculative = false)"
         );
         // Verify instanced PBR prewarm hint includes ALL 5 instance attributes (slots 5..=9),
@@ -24132,7 +24232,7 @@ end
         let inst_call = calls
             .borrow()
             .iter()
-            .find(|(label, vs, vbs, _)| {
+            .find(|(label, vs, vbs, _, _)| {
                 label.as_deref() == Some("nuxie.scene3d.pbr")
                     && vs.contains("vs_main_instanced")
                     && vbs.len() == 2
@@ -24157,7 +24257,7 @@ end
             "unmounted deferred-route Material3d shader must not be starved when speculative capacity is full"
         );
         assert_eq!(
-            calls.borrow().last().map(|(l, _, _, s)| (l.clone(), *s)),
+            calls.borrow().last().map(|(l, _, _, _, s)| (l.clone(), *s)),
             Some((Some("nuxie.scene3d.material".to_owned()), false))
         );
         assert!(tbl.deferred_prewarm_done);
@@ -24182,6 +24282,76 @@ end
         tbl.prewarm_builtin_shaders(&mut fac);
         tbl.prewarm_registered_materials(&mut fac);
         assert_eq!(calls.borrow().len(), settled_count);
+
+        // 4. Non-memoryless 4x device: deferred Scene3D warms BOTH 4x AND 1x PBR fallback
+        //    (4x: 4 PBR + 2 Shadow = 6; 1x: 4 PBR skipping already-warmed Shadow = +4 -> 10),
+        //    and a live 2048x2048 Scene3D on a fresh non-memoryless 4x device selects 1x directly!
+        let mut feat_4x_non_mem = Features::default();
+        feat_4x_non_mem.maxSamples = 4;
+        feat_4x_non_mem.memorylessRenderTargets = false;
+        let calls_4x = Rc::new(RefCell::new(Vec::new()));
+        let ore_4x: OreContextHandle = Rc::new(RefCell::new(FullSpeculativeOre {
+            base: nux_ore_metal::new_context_backend_base(feat_4x_non_mem, None),
+            target: target_profile,
+            eviction_gen: Rc::new(Cell::new(0)),
+            calls: Rc::clone(&calls_4x),
+        }));
+        let mut fac_4x = OreFactory {
+            inner: NullFactory,
+            ore: ore_4x,
+        };
+        tbl.prewarm_builtin_shaders(&mut fac_4x);
+        assert_eq!(
+            calls_4x.borrow().len(),
+            10,
+            "non-memoryless 4x device with deferred Scene3D must prewarm 4x (6 hints) + 1x PBR fallback (4 hints)"
+        );
+        assert_eq!(
+            calls_4x
+                .borrow()
+                .iter()
+                .filter(|(l, _, _, s, _)| l.as_deref() == Some("nuxie.scene3d.pbr") && *s == 4)
+                .count(),
+            4
+        );
+        assert_eq!(
+            calls_4x
+                .borrow()
+                .iter()
+                .filter(|(l, _, _, s, _)| l.as_deref() == Some("nuxie.scene3d.pbr") && *s == 1)
+                .count(),
+            4
+        );
+
+        let calls_budget_1x = Rc::new(RefCell::new(Vec::new()));
+        let ore_budget_1x: OreContextHandle = Rc::new(RefCell::new(FullSpeculativeOre {
+            base: nux_ore_metal::new_context_backend_base(feat_4x_non_mem, None),
+            target: target_profile,
+            eviction_gen: Rc::new(Cell::new(0)),
+            calls: Rc::clone(&calls_budget_1x),
+        }));
+        let mut fac_budget_1x = OreFactory {
+            inner: NullFactory,
+            ore: ore_budget_1x,
+        };
+        let mut big_tbl = Scene3dTable::new();
+        let big_sid = big_tbl.alloc_scene3d(NodeIdx(42), None);
+        {
+            let mut w = big_tbl.entry(big_sid).expect("entry").world.borrow_mut();
+            w.width = 2048.0;
+            w.height = 2048.0;
+            w.pixel_ratio = 1.0;
+        }
+        big_tbl.prewarm_builtin_shaders(&mut fac_budget_1x);
+        assert_eq!(
+            calls_budget_1x.borrow().len(),
+            6,
+            "live 2048x2048 Scene3D on non-memoryless 4x device must prewarm 1x built-ins directly (6 hints)"
+        );
+        assert!(
+            calls_budget_1x.borrow().iter().all(|(_, _, _, s, _)| *s == 1),
+            "live 2048x2048 Scene3D on non-memoryless 4x device must emit sample_count == 1 for all hints"
+        );
     }
 
     #[cfg(target_vendor = "apple")]
@@ -24308,17 +24478,17 @@ end
                 let videos = VideoTable::new();
                 // Pass 1 (Directional): exercises Opaque PBR, 5-attr Instanced PBR, Shadow, Instanced Shadow.
                 let _ = tbl.render_scene3d_to_canvas(sid, 64.0, 64.0, &models, &shaders, &videos, fac);
-                // Pass 2 (Contact shadow on entity only): exercises AlphaBlend non-instanced PBR.
+                // Pass 2 (Contact shadow on BOTH entity AND instanced batch): exercises
+                // AlphaBlend non-instanced PBR AND AlphaBlend 5-attr Instanced PBR!
                 {
                     let mut w = tbl.entry(sid).expect("entry").world.borrow_mut();
                     w.shadow_mode = Scene3dShadowMode::Contact;
-                    w.batches[0].visible = false;
                     w.dirty_render = true;
                 }
                 let _ = tbl.render_scene3d_to_canvas(sid, 64.0, 64.0, &models, &shaders, &videos, fac);
             };
 
-        // Warm path: prewarm built-ins off-thread -> 5 background Metal PSO compiles, then
+        // Warm path: prewarm built-ins off-thread -> 6 background Metal PSO compiles, then
         // live Scene3D render passes incur STRICTLY 0 synchronous Metal PSO compiles!
         let mut warm_fac = LiveMetalFactory {
             inner: NullFactory,
@@ -24329,18 +24499,18 @@ end
         warm_metal.borrow().wait_for_shader_prewarm_idle();
         assert_eq!(
             warm_metal.borrow().pso_compile_count(),
-            5,
-            "built-in Scene3D prewarm must compile Opaque + AlphaBlend + 5-attr Instanced PBR + Shadow + Instanced Shadow off-thread"
+            6,
+            "built-in Scene3D prewarm must compile Opaque + AlphaBlend + Instanced Opaque + Instanced AlphaBlend PBR + Shadow + Instanced Shadow off-thread"
         );
         render_directional_then_contact(&mut warm_tbl, warm_sid, &mut warm_fac);
         assert_eq!(
             warm_metal.borrow().pso_compile_count(),
-            5,
-            "warm Scene3D render passes (Opaque + AlphaBlend + 5-attr Instanced PBR + Shadow + Instanced Shadow) must incur 0 synchronous Metal PSO compiles"
+            6,
+            "warm Scene3D render passes (all 6 built-in PBR + Shadow variants) must incur 0 synchronous Metal PSO compiles"
         );
 
-        // Cold control: without prewarm, the exact same Scene3D render passes compile all 5 PSOs
-        // synchronously (proving all 5 pipeline variants genuinely ran through `ContextMetal::makePipeline`).
+        // Cold control: without prewarm, the exact same Scene3D render passes compile all 6 PSOs
+        // synchronously (proving all 6 pipeline variants genuinely ran through `ContextMetal::makePipeline`).
         let cold_metal: Rc<RefCell<ContextMetal>> =
             Rc::new(RefCell::new(*ContextMetal::make_system_default().expect("metal")));
         let mut cold_fac = LiveMetalFactory {
@@ -24351,8 +24521,8 @@ end
         render_directional_then_contact(&mut cold_tbl, cold_sid, &mut cold_fac);
         assert_eq!(
             cold_metal.borrow().pso_compile_count(),
-            5,
-            "cold Scene3D render passes must compile all 5 built-in Metal PSOs synchronously"
+            6,
+            "cold Scene3D render passes must compile all 6 built-in Metal PSOs synchronously"
         );
     }
 }
