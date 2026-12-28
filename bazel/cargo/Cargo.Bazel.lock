@@ -1,5 +1,5 @@
 {
-  "checksum": "2aea83ce3af5e0670dfea87c07db87199ec1f117a93e26b9f76ec906698d84e6",
+  "checksum": "f76105eb215c1f37bade27c81b9e4c351e4fe58de8edf7496208e988e2bb335e",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -6927,6 +6927,23 @@
       ],
       "version": "0.18.0"
     },
+    "primer-fmt 0.18.0": {
+      "common_attrs": {
+        "edition": "2024"
+      },
+      "library_target_name": "primer_fmt",
+      "name": "primer-fmt",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "primer_fmt",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.18.0"
+    },
     "primer-folder 0.18.0": {
       "common_attrs": {
         "deps": [
@@ -11460,6 +11477,7 @@
     "pixel-compare 0.18.0": "bazel/cargo/pixel-compare",
     "primer-codemod 0.18.0": "bazel/cargo/primer-codemod",
     "primer-compile 0.18.0": "bazel/cargo/primer-compile",
+    "primer-fmt 0.18.0": "bazel/cargo/primer-fmt",
     "primer-folder 0.18.0": "bazel/cargo/primer-folder",
     "primer-map 0.18.0": "bazel/cargo/primer-map",
     "primer-plan 0.18.0": "bazel/cargo/primer-plan",

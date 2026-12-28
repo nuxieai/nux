@@ -609,7 +609,7 @@ send purchase(): Purchase  needs client
 
 component App
   state notice = \"\"
-  mutation bought: Purchase  then receipt  else receipt_failed
+  mutation bought: Purchase then receipt else receipt_failed
   action receipt(res: Purchase)
     if res.status == \"completed\"
       notice = \"ok\"
@@ -749,7 +749,7 @@ send ping(): Pong  needs client
 component App
   state good = false
   state err = false
-  mutation pong: Pong  then done  else done_failed
+  mutation pong: Pong then done else done_failed
   action done(res: Pong)
     good = res.ok
 
@@ -991,5 +991,40 @@ component App
         assert!(commented_parens_rep.files.is_empty());
         assert_eq!(commented_parens_rep.reviews.len(), 1);
         assert_eq!(commented_parens_rep.reviews[0].code, "ergonomics_v1.extract_failed");
+    }
+
+    #[test]
+    fn migrate_options_format_normalizes_modified_files_via_primer_fmt() {
+        let erg = find_codemod("ergonomics-v1").expect("registered");
+        let src = "\
+shape Pong
+  ok: boolean
+send ping(): Pong   needs   client
+
+component App
+  state  good  =  false
+  mutation  pong:  Pong   then  done
+  action done
+    match pong
+      case some(res)
+        good  =  res.ok
+      case none
+";
+        let rep = run_codemod(
+            erg,
+            &[("main.pr".to_owned(), src.to_owned())],
+            MigrateOptions {
+                verify_idempotent: true,
+                format: true,
+                ..MigrateOptions::default()
+            },
+        )
+        .expect("idempotent formatted migration");
+        assert!(rep.reviews.is_empty());
+        assert_eq!(rep.files.len(), 1);
+        assert!(rep.files[0].after.contains("send ping(): Pong needs client\n"));
+        assert!(rep.files[0].after.contains("  state good = false\n"));
+        assert!(rep.files[0].after.contains("  mutation pong: Pong then done\n"));
+        assert!(rep.files[0].after.contains("  action done(res: Pong)\n    good = res.ok\n"));
     }
 }

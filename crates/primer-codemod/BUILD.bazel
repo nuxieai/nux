@@ -28,7 +28,7 @@ rust_library(
     edition = "2024",
     version = "0.18.0",
     crate_features = ["default"],
-    deps = ["//crates/primer-compile:primer-compile", "//crates/primer-plan:primer-plan"],
+    deps = ["//crates/primer-compile:primer-compile", "//crates/primer-fmt:primer-fmt", "//crates/primer-plan:primer-plan"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/primer-codemod"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-codemod"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -42,7 +42,7 @@ rust_library(
     edition = "2024",
     version = "0.18.0",
     crate_features = ["default"],
-    deps = ["//crates/primer-compile:primer-compile__test", "//crates/primer-plan:primer-plan__test"],
+    deps = ["//crates/primer-compile:primer-compile__test", "//crates/primer-fmt:primer-fmt__test", "//crates/primer-plan:primer-plan__test"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/primer-codemod"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-codemod"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -65,7 +65,7 @@ rust_library(
     edition = "2024",
     version = "0.18.0",
     crate_features = [],
-    deps = ["//crates/primer-compile:primer-compile__host", "//crates/primer-plan:primer-plan__host"],
+    deps = ["//crates/primer-compile:primer-compile__host", "//crates/primer-fmt:primer-fmt__host", "//crates/primer-plan:primer-plan__host"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/primer-codemod"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-codemod"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -79,7 +79,7 @@ rust_library(
     edition = "2024",
     version = "0.18.0",
     crate_features = [],
-    deps = ["//crates/primer-compile:primer-compile__editor", "//crates/primer-plan:primer-plan__editor"],
+    deps = ["//crates/primer-compile:primer-compile__editor", "//crates/primer-fmt:primer-fmt__editor", "//crates/primer-plan:primer-plan__editor"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/primer-codemod"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-codemod"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -93,7 +93,7 @@ rust_library(
     edition = "2024",
     version = "0.18.0",
     crate_features = [],
-    deps = ["//crates/primer-compile:primer-compile__publisher", "//crates/primer-plan:primer-plan__publisher"],
+    deps = ["//crates/primer-compile:primer-compile__publisher", "//crates/primer-fmt:primer-fmt__publisher", "//crates/primer-plan:primer-plan__publisher"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/primer-codemod"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-codemod"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -107,7 +107,7 @@ rust_library(
     edition = "2024",
     version = "0.18.0",
     crate_features = [],
-    deps = ["//crates/primer-compile:primer-compile__webgpu", "//crates/primer-plan:primer-plan__webgpu"],
+    deps = ["//crates/primer-compile:primer-compile__webgpu", "//crates/primer-fmt:primer-fmt__webgpu", "//crates/primer-plan:primer-plan__webgpu"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/primer-codemod"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-codemod"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -121,7 +121,7 @@ rust_library(
     edition = "2024",
     version = "0.18.0",
     crate_features = [],
-    deps = ["//crates/primer-compile:primer-compile__webgl2", "//crates/primer-plan:primer-plan__webgl2"],
+    deps = ["//crates/primer-compile:primer-compile__webgl2", "//crates/primer-fmt:primer-fmt__webgl2", "//crates/primer-plan:primer-plan__webgl2"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/primer-codemod"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-codemod"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -135,7 +135,7 @@ rust_library(
     edition = "2024",
     version = "0.18.0",
     crate_features = [],
-    deps = ["//crates/primer-compile:primer-compile__apple", "//crates/primer-plan:primer-plan__apple"],
+    deps = ["//crates/primer-compile:primer-compile__apple", "//crates/primer-fmt:primer-fmt__apple", "//crates/primer-plan:primer-plan__apple"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/primer-codemod"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-codemod"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )
@@ -149,7 +149,7 @@ rust_library(
     edition = "2024",
     version = "0.18.0",
     crate_features = [],
-    deps = ["//crates/primer-compile:primer-compile__android", "//crates/primer-plan:primer-plan__android"],
+    deps = ["//crates/primer-compile:primer-compile__android", "//crates/primer-fmt:primer-fmt__android", "//crates/primer-plan:primer-plan__android"],
     proc_macro_deps = all_crate_deps(proc_macro = True, package_name = "bazel/cargo/primer-codemod"),
     rustc_env = dict({"CARGO_PKG_NAME": "primer-codemod"}, CARGO_MANIFEST_DIR = "$${pwd}/" + _source_dir, BAZEL_CARGO_MANIFEST_DIR = _source_dir),
 )

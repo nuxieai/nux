@@ -9,6 +9,7 @@ description = "Pure in-memory span-based static codemod and auto-fix engine for 
 
 [dependencies]
 primer-compile = { path = "../primer-compile" }
+primer-fmt = { path = "../primer-fmt" }
 primer-plan = { path = "../primer-plan" }
 
 [package.metadata.bazel]

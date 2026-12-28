@@ -14,4 +14,5 @@ path = "lib.rs"
 
 [dependencies]
 "primer-compile" = { "path" = "../primer-compile" }
+"primer-fmt" = { "path" = "../primer-fmt" }
 "primer-plan" = { "path" = "../primer-plan" }

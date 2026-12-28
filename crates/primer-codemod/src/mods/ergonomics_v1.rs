@@ -23,9 +23,7 @@ use primer_compile::syntax::{
     Pos, Span, Step, StepCase, TemplatePart,
 };
 
-use crate::ast_edit::{
-    append_to_line, line_char_len, line_ending, line_text, whole_line_range_span,
-};
+use crate::ast_edit::{line_char_len, line_ending, line_text, whole_line_range_span};
 use crate::codemod::{Codemod, FileContext, FileTransform, ManualReview};
 use crate::patch::FileEdit;
 
@@ -1360,13 +1358,27 @@ fn transform_component(
                 });
                 continue;
             };
-            let Some(mut_edit) = append_to_line(
-                ctx.source,
-                mutation.span.start.line,
-                format!("  else {failed_name}"),
-            ) else {
+            let Some(mut_raw_line) = line_text(ctx.source, mutation.span.start.line) else {
                 continue;
             };
+            let Some(mut_line_len) = line_char_len(ctx.source, mutation.span.start.line) else {
+                continue;
+            };
+            let mut_indent = mut_raw_line
+                .bytes()
+                .take_while(|b| *b == b' ')
+                .count();
+            let formatted_mut_line = primer_fmt::format_line_snippet(
+                &format!("{} else {failed_name}", mut_raw_line.trim()),
+                mut_indent,
+            );
+            let mut_edit = FileEdit::new(
+                Span::new(
+                    Pos::new(mutation.span.start.line, 1),
+                    Pos::new(mutation.span.start.line, mut_line_len.saturating_add(1)),
+                ),
+                formatted_mut_line,
+            );
 
             reserved_names.insert(failed_name.clone());
             let act_pad = " ".repeat(act_indent);

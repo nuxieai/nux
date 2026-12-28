@@ -35,6 +35,7 @@ mod check;
 mod diff;
 mod explain;
 mod fix;
+mod fmt;
 mod init;
 mod manifest_config;
 mod migrate;
@@ -81,6 +82,7 @@ pub const COMMANDS: &[Command] =
         Command { name: "check", usage: check::USAGE, run: check::run },
         Command { name: "diff", usage: diff::USAGE, run: diff::run },
         Command { name: "test", usage: check::TEST_USAGE, run: check::run_test },
+        Command { name: "fmt", usage: fmt::USAGE, run: fmt::run },
         Command { name: "fix", usage: fix::USAGE, run: fix::run },
         Command { name: "migrate", usage: migrate::USAGE, run: migrate::run },
         Command { name: "build", usage: build::USAGE, run: build::run },

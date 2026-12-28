@@ -1,0 +1,14 @@
+[package]
+name = "primer-fmt"
+version = "0.18.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Pure, deterministic, zero-config canonical formatter for Primer (.pr) source files."
+
+[dependencies]
+primer-compile = { path = "../primer-compile" }
+
+[package.metadata.bazel]
+test-compile-memory-gib = 2

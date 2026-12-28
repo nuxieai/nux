@@ -108,6 +108,7 @@ fn run_migration(asked: RunArgs, out: &mut dyn Write) -> i32 {
         verify_idempotent: asked.verify,
         markdown: asked.markdown,
         markdown_options: MarkdownOptions { include_refused: asked.include_refused },
+        format: false,
     };
 
     let report = match run_codemod(codemod, &input_pairs, options) {
