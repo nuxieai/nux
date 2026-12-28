@@ -951,6 +951,14 @@ impl SharedModel3dAssetCache {
         Rc::ptr_eq(&self.0, &other.0)
     }
 
+    /// Returns the resident base static GPU byte footprint (`base_gpu_bytes`)
+    /// for `asset_id` if currently uploaded in this shared cache (including any
+    /// `<model3d>` ground contact-shadow primitive and shadow texture mip chain
+    /// already appended to the shared GPU asset).
+    pub fn resident_base_gpu_bytes(&self, asset_id: u32) -> Option<u64> {
+        self.0.borrow().get(&asset_id).map(|u| u.base_gpu_bytes)
+    }
+
     #[inline]
     pub(crate) fn eviction_generation(&self) -> u64 {
         self.1.get()
