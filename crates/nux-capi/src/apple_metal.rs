@@ -3922,6 +3922,505 @@ fragment float4 fs_main() { return float4(1.0); }
 
         assert_eq!(unsafe { nux_renderer_free(renderer) }, NuxStatus::Ok);
     }
+
+    #[cfg(feature = "apple-authored-msl")]
+    #[test]
+    fn live_metal_pooled_filter_shader_and_pulsing_opacity_incur_zero_warm_gpu_allocs_and_clean_teardown()
+    {
+        use nux::engine::{NxcbBuilder, ObjectRef};
+        use nux_ore_metal::context::ContextApi;
+        use nux_ore_metal::ore_cmd::ore_make_replay::OreKind;
+        use objc2::rc::autoreleasepool;
+        use objc2_core_foundation::CGSize;
+        use objc2_metal::MTLPixelFormat;
+        use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+        use primer_folder::{ShaderGeometryKind, ShaderHookKind, compile_hook_shader_asset};
+        use std::collections::BTreeSet;
+
+        const W: u32 = 256;
+        const H: u32 = 256;
+        const LAYOUT_COMPONENT: u16 = 409;
+        const LAYOUT_CSS_STYLE: u16 = 61000;
+        const DISPLAY: u16 = 61000;
+        const POSITION: u16 = 61002;
+        const WIDTH_KIND: u16 = 61021;
+        const HEIGHT_KIND: u16 = 61024;
+        const INSET_TOP_KIND: u16 = 61051;
+        const INSET_LEFT_KIND: u16 = 61060;
+        const PROP_OPACITY: u16 = 18;
+        const FILL: u16 = 20;
+        const SOLID_COLOR: u16 = 18;
+        const SOLID_COLOR_VALUE: u16 = 37;
+        const TYPE_BOX_FILTER: u16 = 61006;
+        const PROP_FILTER_BLUR: u16 = 61120;
+        const PROP_FILTER_DROP_SHADOW_OFFSET_Y: u16 = 61129;
+        const PROP_FILTER_DROP_SHADOW_BLUR: u16 = 61130;
+        const PROP_FILTER_DROP_SHADOW_COLOR: u16 = 61131;
+        const TYPE_SHADER_EFFECT: u16 = 63001;
+        const PROP_SHADER_EFFECT_ASSET_ID: u16 = 63010;
+
+        const INVERT_WGSL: &str = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let c = textureSample(nux_layer, nux_sampler, in.uv);
+    return vec4<f32>((1.0 - c.rgb) * c.a, c.a);
+}
+"#;
+        let invert_rstb = compile_hook_shader_asset(
+            INVERT_WGSL,
+            ShaderHookKind::LayerEffect,
+            ShaderGeometryKind::Quad,
+        )
+        .expect("compile invert.wgsl");
+
+        let mut renderer = ptr::null_mut();
+        let mut result = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_renderer_new_metal(W, H, &raw mut renderer, &raw mut result) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_capi_result_free(result) }, NuxStatus::Ok);
+
+        let mut device_ptr = ptr::null_mut();
+        result = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_renderer_copy_metal_device(renderer, &raw mut device_ptr, &raw mut result) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_capi_result_free(result) }, NuxStatus::Ok);
+        let device: Retained<ProtocolObject<dyn MTLDevice>> =
+            unsafe { Retained::from_raw(device_ptr.cast()).expect("MTLDevice") };
+        let layer = CAMetalLayer::new();
+        layer.setDevice(Some(&device));
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        layer.setFramebufferOnly(true);
+        layer.setDrawableSize(CGSize::new(W.into(), H.into()));
+        layer.setMaximumDrawableCount(3);
+        layer.setAllowsNextDrawableTimeout(true);
+
+        let apply_batch = |player: *mut NuxPlayer, bytes: Vec<u8>| {
+            struct ApplyOnce {
+                bytes: Vec<u8>,
+                applied: bool,
+            }
+            unsafe extern "C" fn drive(
+                ctx: *mut c_void,
+                round: *const crate::NuxPlayerDriverRound,
+                writer: *mut crate::NuxSceneWriter,
+            ) -> NuxStatus {
+                let st = unsafe { &mut *ctx.cast::<ApplyOnce>() };
+                if unsafe { (*round).index } != 0 || st.applied {
+                    return NuxStatus::Ok;
+                }
+                st.applied = true;
+                let mut root: crate::NuxSceneObject = unsafe { std::mem::zeroed() };
+                root.struct_size = std::mem::size_of::<crate::NuxSceneObject>() as u32;
+                root.object_kind = crate::NUX_SCENE_COMMAND_OBJECT_LOADED;
+                root.local_id = 0;
+                let mut outcome: crate::NuxSceneCommandOutcome = unsafe { std::mem::zeroed() };
+                outcome.struct_size = std::mem::size_of::<crate::NuxSceneCommandOutcome>() as u32;
+                let s = unsafe {
+                    crate::nux_scene_writer_apply_commands(
+                        writer,
+                        &root,
+                        st.bytes.as_ptr(),
+                        st.bytes.len(),
+                        &mut outcome,
+                    )
+                };
+                assert_eq!(s, NuxStatus::Ok);
+                assert_eq!(outcome.refusal, crate::NUX_SCENE_COMMAND_REFUSAL_NONE);
+                NuxStatus::Ok
+            }
+            let mut st = ApplyOnce {
+                bytes,
+                applied: false,
+            };
+            let driver = crate::NuxPlayerDriver {
+                struct_size: std::mem::size_of::<crate::NuxPlayerDriver>() as u32,
+                context: ptr::from_mut(&mut st).cast(),
+                drive: Some(drive),
+                release: None,
+            };
+            assert_eq!(unsafe { crate::nux_player_driver_set(player, &driver) }, NuxStatus::Ok);
+            let step = crate::NuxPlayerStep {
+                elapsed_seconds: 1.0 / 60.0,
+                ..crate::NuxPlayerStep::default()
+            };
+            let mut step_res = ptr::null_mut();
+            assert_eq!(unsafe { crate::nux_player_step(player, &step, &raw mut step_res) }, NuxStatus::Ok);
+            assert_eq!(unsafe { crate::nux_player_step_result_free(step_res) }, NuxStatus::Ok);
+            assert_eq!(unsafe { crate::nux_player_driver_clear(player) }, NuxStatus::Ok);
+            assert!(st.applied);
+        };
+
+        let render_once = |player: *mut NuxPlayer| -> bool {
+            autoreleasepool(|_| {
+                let Some(drawable) = layer.nextDrawable() else {
+                    return false;
+                };
+                let drawable_ptr = (Retained::as_ptr(&drawable)
+                    as *mut ProtocolObject<dyn CAMetalDrawable>)
+                    .cast::<c_void>();
+                let op = NuxMetalRenderOperation {
+                    drawable_state: NUX_METAL_DRAWABLE_STATE_AVAILABLE,
+                    drawable: drawable_ptr,
+                    clear_color: 0xff10_141c,
+                    ..NuxMetalRenderOperation::default()
+                };
+                let mut outcome = NuxRendererOutcome::default();
+                let mut render_result = ptr::null_mut();
+                let st = unsafe {
+                    nux_renderer_render_player(
+                        renderer,
+                        player,
+                        &raw const op,
+                        &raw mut outcome,
+                        &raw mut render_result,
+                    )
+                };
+                if !render_result.is_null() {
+                    assert_eq!(unsafe { nux_capi_result_free(render_result) }, NuxStatus::Ok);
+                }
+                assert_eq!(st, NuxStatus::Ok);
+                assert_eq!(outcome.disposition, NUX_RENDERER_DISPOSITION_PRESENTED);
+                true
+            })
+        };
+
+        // Snapshot all live ORE (slot, generation, kind_discriminant) in `DeferredReplayer::ore`.
+        // Any newly allocated ORE texture, view wrap, or BindGroup creates a brand-new
+        // `(slot, generation)` entry not present in the warm baseline snapshot.
+        let ore_resource_snapshot = || -> BTreeSet<(usize, u32, u8)> {
+            let state = unsafe { &*renderer }.state.borrow();
+            let factory = state.factory.borrow();
+            let replayer = factory.replayer.borrow();
+            replayer
+                .ore
+                .objects
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, obj)| {
+                    obj.as_ref()?;
+                    let kind_tag = match replayer.ore.kinds[idx] {
+                        OreKind::texture => 1u8,
+                        OreKind::textureView => 2u8,
+                        OreKind::bindGroup => 3u8,
+                        OreKind::buffer => 4u8,
+                        _ => 9u8,
+                    };
+                    Some((idx, replayer.ore.generations[idx], kind_tag))
+                })
+                .collect()
+        };
+        let census = || {
+            unsafe { &*renderer }
+                .state
+                .borrow()
+                .factory
+                .borrow()
+                .replayer
+                .borrow()
+                .gpu_census()
+        };
+        let has_pending_destroys = || {
+            let mut session = unsafe { &*renderer }
+                .state
+                .borrow()
+                .factory
+                .borrow()
+                .session
+                .clone();
+            !session.take_pending_destroys().empty()
+        };
+
+        let mut file = ptr::null_mut();
+        result = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_file_new_empty_metal(renderer, W as f32, H as f32, &raw mut file, &raw mut result) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_capi_result_free(result) }, NuxStatus::Ok);
+        let shader_name = "shaders/invert.wgsl";
+        assert_eq!(
+            unsafe {
+                crate::nux_file_register_shader_with_trusted_native_shaders(
+                    file,
+                    crate::NuxStringView {
+                        data: shader_name.as_ptr().cast(),
+                        len: shader_name.len(),
+                    },
+                    invert_rstb.as_ptr(),
+                    invert_rstb.len(),
+                )
+            },
+            NuxStatus::Ok
+        );
+        let mut artboard = ptr::null_mut();
+        let mut player = ptr::null_mut();
+        assert_eq!(unsafe { crate::nux_artboard_instance_new(file, 0, &raw mut artboard) }, NuxStatus::Ok);
+        assert_eq!(unsafe { crate::nux_player_new_static(artboard, &raw mut player) }, NuxStatus::Ok);
+
+        // Build scene with:
+        // - 4 blurred + drop-shadowed cards (sharing 1 FilterScratchPool + pooled outputs)
+        // - 1 ShaderEffect (`invert.wgsl`) card (transient pooled output)
+        // - 2 conditional branches (id=200 awake, id=220 asleep) with identical 64x64 blur
+        // - 1 pulsing opacity isolation card (id=300, two overlapping fills)
+        let mut b = NxcbBuilder::new();
+        b.create(1, LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), WIDTH_KIND + 1, W as f32)
+            .set_unsigned(ObjectRef::Id(2), HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), HEIGHT_KIND + 1, H as f32);
+        for i in 0..4u64 {
+            let base = 10 + i * 10;
+            let x = 8.0 + (i % 2) as f32 * 64.0;
+            let y = 8.0 + (i / 2) as f32 * 64.0;
+            b.create(base, LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+                .create(base + 1, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(base)), None)
+                .set_unsigned(ObjectRef::Id(base + 1), DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(base + 1), POSITION, 2)
+                .set_unsigned(ObjectRef::Id(base + 1), INSET_LEFT_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), INSET_LEFT_KIND + 1, x)
+                .set_unsigned(ObjectRef::Id(base + 1), INSET_TOP_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), INSET_TOP_KIND + 1, y)
+                .set_unsigned(ObjectRef::Id(base + 1), WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), WIDTH_KIND + 1, 48.0)
+                .set_unsigned(ObjectRef::Id(base + 1), HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), HEIGHT_KIND + 1, 48.0)
+                .create(base + 2, FILL, Some(ObjectRef::Id(base)), None)
+                .create(base + 3, SOLID_COLOR, Some(ObjectRef::Id(base + 2)), None)
+                .set_color(ObjectRef::Id(base + 3), SOLID_COLOR_VALUE, 0xFF30_90F0)
+                .create(base + 4, TYPE_BOX_FILTER, Some(ObjectRef::Id(base)), None)
+                .set_number(ObjectRef::Id(base + 4), PROP_FILTER_BLUR, 4.0)
+                .set_number(ObjectRef::Id(base + 4), PROP_FILTER_DROP_SHADOW_OFFSET_Y, 3.0)
+                .set_number(ObjectRef::Id(base + 4), PROP_FILTER_DROP_SHADOW_BLUR, 5.0)
+                .set_color(ObjectRef::Id(base + 4), PROP_FILTER_DROP_SHADOW_COLOR, 0x9000_0000);
+        }
+        // ShaderEffect card
+        b.create(100, LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(101, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(100)), None)
+            .set_unsigned(ObjectRef::Id(101), DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(101), POSITION, 2)
+            .set_unsigned(ObjectRef::Id(101), INSET_LEFT_KIND, 1)
+            .set_number(ObjectRef::Id(101), INSET_LEFT_KIND + 1, 144.0)
+            .set_unsigned(ObjectRef::Id(101), INSET_TOP_KIND, 1)
+            .set_number(ObjectRef::Id(101), INSET_TOP_KIND + 1, 8.0)
+            .set_unsigned(ObjectRef::Id(101), WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(101), WIDTH_KIND + 1, 64.0)
+            .set_unsigned(ObjectRef::Id(101), HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(101), HEIGHT_KIND + 1, 64.0)
+            .create(102, FILL, Some(ObjectRef::Id(100)), None)
+            .create(103, SOLID_COLOR, Some(ObjectRef::Id(102)), None)
+            .set_color(ObjectRef::Id(103), SOLID_COLOR_VALUE, 0xFFE0_4080)
+            .create(104, TYPE_SHADER_EFFECT, Some(ObjectRef::Id(100)), None)
+            .set_asset(ObjectRef::Id(104), PROP_SHADER_EFFECT_ASSET_ID, shader_name);
+        // Conditional branches A (200) and B (220)
+        for (base, color) in [(200u64, 0xFF40_E080u32), (220u64, 0xFFE0_B030u32)] {
+            b.create(base, LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+                .create(base + 1, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(base)), None)
+                .set_unsigned(ObjectRef::Id(base + 1), DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(base + 1), POSITION, 2)
+                .set_unsigned(ObjectRef::Id(base + 1), INSET_LEFT_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), INSET_LEFT_KIND + 1, 144.0)
+                .set_unsigned(ObjectRef::Id(base + 1), INSET_TOP_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), INSET_TOP_KIND + 1, 88.0)
+                .set_unsigned(ObjectRef::Id(base + 1), WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), WIDTH_KIND + 1, 56.0)
+                .set_unsigned(ObjectRef::Id(base + 1), HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), HEIGHT_KIND + 1, 56.0)
+                .create(base + 2, FILL, Some(ObjectRef::Id(base)), None)
+                .create(base + 3, SOLID_COLOR, Some(ObjectRef::Id(base + 2)), None)
+                .set_color(ObjectRef::Id(base + 3), SOLID_COLOR_VALUE, color)
+                .create(base + 4, TYPE_BOX_FILTER, Some(ObjectRef::Id(base)), None)
+                .set_number(ObjectRef::Id(base + 4), PROP_FILTER_BLUR, 3.0);
+        }
+        b.sleep(true, &[ObjectRef::Id(220)]);
+        // Pulsing opacity isolation card (two fills -> forces PushIsolation when opacity < 1)
+        b.create(300, LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(300), PROP_OPACITY, 0.5)
+            .create(301, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(300)), None)
+            .set_unsigned(ObjectRef::Id(301), DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(301), POSITION, 2)
+            .set_unsigned(ObjectRef::Id(301), INSET_LEFT_KIND, 1)
+            .set_number(ObjectRef::Id(301), INSET_LEFT_KIND + 1, 16.0)
+            .set_unsigned(ObjectRef::Id(301), INSET_TOP_KIND, 1)
+            .set_number(ObjectRef::Id(301), INSET_TOP_KIND + 1, 156.0)
+            .set_unsigned(ObjectRef::Id(301), WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(301), WIDTH_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(301), HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(301), HEIGHT_KIND + 1, 64.0)
+            .create(302, FILL, Some(ObjectRef::Id(300)), None)
+            .create(303, SOLID_COLOR, Some(ObjectRef::Id(302)), None)
+            .set_color(ObjectRef::Id(303), SOLID_COLOR_VALUE, 0xFFFF_4040)
+            .create(304, FILL, Some(ObjectRef::Id(300)), None)
+            .create(305, SOLID_COLOR, Some(ObjectRef::Id(304)), None)
+            .set_color(ObjectRef::Id(305), SOLID_COLOR_VALUE, 0xFF40_40FF);
+        apply_batch(player, b.finish());
+
+        // Warmup Frame 0 (branch A) and Frame 1 (branch B) so both conditional surfaces warm BGs.
+        if !render_once(player) {
+            assert_eq!(unsafe { crate::nux_player_free(player) }, NuxStatus::Ok);
+            assert_eq!(unsafe { crate::nux_artboard_instance_free(artboard) }, NuxStatus::Ok);
+            assert_eq!(unsafe { crate::nux_file_free(file) }, NuxStatus::Ok);
+            assert_eq!(unsafe { nux_renderer_free(renderer) }, NuxStatus::Ok);
+            return;
+        }
+        let mut sw_ab = NxcbBuilder::new();
+        sw_ab
+            .sleep(true, &[ObjectRef::Id(200)])
+            .sleep(false, &[ObjectRef::Id(220)]);
+        apply_batch(player, sw_ab.finish());
+        assert!(render_once(player));
+        let mut sw_ba = NxcbBuilder::new();
+        sw_ba
+            .sleep(true, &[ObjectRef::Id(220)])
+            .sleep(false, &[ObjectRef::Id(200)]);
+        apply_batch(player, sw_ba.finish());
+        assert!(render_once(player));
+
+        // Capture warm GPU baseline on live Apple Metal!
+        let warm_ore_before = ore_resource_snapshot();
+        let warm_census_before = census();
+        let (warm_pool_count, warm_pool_bytes, warm_filter_bytes) = {
+            let p = unsafe { &*player };
+            let eng = p.artboard.engine.as_ref().expect("engine").borrow();
+            (
+                eng.player.scene.draw_order.target_pool().retained_count(),
+                eng.player.scene.draw_order.target_pool().total_bytes(),
+                eng.player.scene.filters.total_retained_gpu_bytes(),
+            )
+        };
+        assert!(warm_pool_count >= 5, "filters, shader effect, and opacity must use target_pool");
+
+        // 1. Run 8 warm frames alternating conditional branches A <-> B:
+        //    MUST incur 0 new ORE textures, 0 new ORE BindGroups, 0 new ORE texture views,
+        //    and 0 new pooled RenderCanvases!
+        for frame in 0..8usize {
+            let mut toggle = NxcbBuilder::new();
+            if frame % 2 == 0 {
+                toggle
+                    .sleep(true, &[ObjectRef::Id(200)])
+                    .sleep(false, &[ObjectRef::Id(220)]);
+            } else {
+                toggle
+                    .sleep(true, &[ObjectRef::Id(220)])
+                    .sleep(false, &[ObjectRef::Id(200)]);
+            }
+            apply_batch(player, toggle.finish());
+            assert!(render_once(player));
+        }
+        let warm_ore_after = ore_resource_snapshot();
+        let new_ore_entries: Vec<_> = warm_ore_after.difference(&warm_ore_before).collect();
+        assert!(
+            new_ore_entries.is_empty(),
+            "warm filter/shader/conditional-branch frames must allocate 0 new ORE textures/views/BindGroups on Metal; new={new_ore_entries:?}"
+        );
+        assert_eq!(
+            census().ore_texture_bytes,
+            warm_census_before.ore_texture_bytes,
+            "warm ORE texture VRAM must remain strictly flat"
+        );
+        {
+            let p = unsafe { &*player };
+            let eng = p.artboard.engine.as_ref().expect("engine").borrow();
+            assert_eq!(
+                eng.player.scene.draw_order.target_pool().retained_count(),
+                warm_pool_count
+            );
+            assert_eq!(
+                eng.player.scene.draw_order.target_pool().total_bytes(),
+                warm_pool_bytes
+            );
+            assert_eq!(
+                eng.player.scene.filters.total_retained_gpu_bytes(),
+                warm_filter_bytes
+            );
+        }
+
+        // 2. Pulsing opacity isolation pauses at opacity=1.0 for 75 REAL Metal frames
+        //    (> old IDLE_EVICT_FRAMES=60), then resumes opacity=0.5 -> MUST reuse its
+        //    warm pooled canvas with 0 ORE/canvas reallocs!
+        let mut pause_op = NxcbBuilder::new();
+        pause_op.set_number(ObjectRef::Id(300), PROP_OPACITY, 1.0);
+        apply_batch(player, pause_op.finish());
+        for _ in 0..75 {
+            assert!(render_once(player));
+        }
+        let mut resume_op = NxcbBuilder::new();
+        resume_op.set_number(ObjectRef::Id(300), PROP_OPACITY, 0.5);
+        apply_batch(player, resume_op.finish());
+        assert!(render_once(player));
+        let post_pulse_ore = ore_resource_snapshot();
+        let new_post_pulse: Vec<_> = post_pulse_ore.difference(&warm_ore_before).collect();
+        assert!(
+            new_post_pulse.is_empty(),
+            "resuming after 75 idle frames (>60) must incur 0 ORE reallocs; new={new_post_pulse:?}"
+        );
+        {
+            let p = unsafe { &*player };
+            let eng = p.artboard.engine.as_ref().expect("engine").borrow();
+            assert_eq!(
+                eng.player.scene.draw_order.target_pool().retained_count(),
+                warm_pool_count,
+                "pulsing isolation target must stay warm across 75 idle frames without eviction/reallocation"
+            );
+            assert_eq!(
+                eng.player.scene.draw_order.target_pool().total_bytes(),
+                warm_pool_bytes,
+                "pulsing isolation pool bytes must stay strictly constant"
+            );
+        }
+
+        // 3. Production teardown drains 100% of per-scene canvases, filter scratch,
+        //    UBOs, and BindGroups immediately, leaving only OreContext-shared pipelines;
+        //    calling `clearSharedCaches()` drains the remaining shared cache to 0 (#1968).
+        assert_eq!(unsafe { crate::nux_player_free(player) }, NuxStatus::Ok);
+        assert_eq!(unsafe { crate::nux_artboard_instance_free(artboard) }, NuxStatus::Ok);
+        assert_eq!(unsafe { crate::nux_file_free(file) }, NuxStatus::Ok);
+        let after_free_census = census();
+        let live_bgs_after_free = ore_resource_snapshot()
+            .into_iter()
+            .filter(|&(_, _, tag)| tag == 3)
+            .count();
+        assert_eq!(after_free_census.images, 0, "teardown must leave 0 resident images");
+        assert_eq!(after_free_census.ore_buffers, 0, "teardown must leave 0 resident ORE UBOs");
+        assert_eq!(live_bgs_after_free, 0, "teardown must leave 0 resident ORE BindGroups");
+        assert!(
+            after_free_census.ore_texture_bytes <= 4,
+            "teardown must release all filter scratch & canvas textures (only optional 1x1 shared fallback <= 4B); got {}B",
+            after_free_census.ore_texture_bytes
+        );
+        assert!(
+            !has_pending_destroys(),
+            "production teardown must leave 0 pending destroys"
+        );
+        {
+            let state = unsafe { &*renderer }.state.borrow();
+            let factory = state.factory.borrow();
+            {
+                let ore = factory.session.ore_context.borrow();
+                ore.contextBase().clearSharedCaches();
+                ore.clearInternedBindGroupLayouts();
+            }
+            let mut session = factory.session.clone();
+            let pending = session.take_pending_destroys();
+            if !pending.empty() {
+                factory
+                    .replayer
+                    .borrow_mut()
+                    .replay_destroys(&pending.commands, &pending.ore_commands);
+            }
+        }
+        assert_eq!(
+            census().live_objects(),
+            0,
+            "clearSharedCaches() after teardown must leave 0 stranded Metal/ORE GPU objects"
+        );
+        assert_eq!(unsafe { nux_renderer_free(renderer) }, NuxStatus::Ok);
+    }
 }
 
 /// Run `present` for one video of a player imported through this renderer's

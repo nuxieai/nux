@@ -2786,6 +2786,36 @@ impl Scene {
         }
     }
 
+    /// Returns `true` when `ROOT` is awake and at least one awake node in the
+    /// scene may consume offscreen targets (an awake `Shader`, `BoxFilter`,
+    /// active `LiveFlight`, or awake node with opacity `< 1.0`).
+    ///
+    /// Used on `Sleep` so partial-subtree toggles (`<if>` / `<match>` / cards /
+    /// tabs) recycle sleeping targets into `OffscreenTargetPool` instead of
+    /// nuking the whole scene's pool and `static_path_cache`, while sleeping
+    /// an entire route or the last offscreen consumer still releases 100% of
+    /// pooled GPU targets immediately.
+    fn has_awake_offscreen_consumer(&self) -> bool {
+        if !self.tree.node_is_awake_in_tree(NodeIdx::ROOT) {
+            return false;
+        }
+        if self.shaders.has_any_awake_shader(&self.tree)
+            || self.filters.has_any_awake_filter(&self.tree)
+            || self.flights.has_active()
+        {
+            return true;
+        }
+        for (i, &op) in self.transforms.opacity.iter().enumerate() {
+            if op < 1.0 {
+                let idx = NodeIdx(i as u32);
+                if self.tree.is_idx_alive(idx) && self.tree.node_is_awake_in_tree(idx) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Put a subtree to sleep (or wake it) in O(1).
     pub fn set_sleep(&mut self, reference: ObjectRef, asleep: bool) -> bool {
         let Some(idx) = self.resolve_ref(reference) else {
@@ -2795,9 +2825,14 @@ impl Scene {
         if asleep {
             self.motions
                 .reset_asleep_follow_haptics(&self.tree, &mut self.haptics);
-            self.shaders.release_asleep_targets(&self.tree);
-            self.filters.release_asleep_targets(&self.tree);
-            self.draw_order.clear_target_pool();
+            self.shaders
+                .release_asleep_targets_into_pool(&self.tree, Some(self.draw_order.target_pool_mut()));
+            self.filters
+                .release_asleep_targets_into_pool(&self.tree, Some(self.draw_order.target_pool_mut()));
+            if !self.has_awake_offscreen_consumer() {
+                self.draw_order.clear_target_pool();
+                self.filters.release_scratch();
+            }
             self.filters.sweep_dead_canvas_caches_if_evicted();
             self.shaders.sweep_dead_canvas_caches_if_evicted();
             if self.scene3d.release_sleeping_targets(&self.tree) {
@@ -9046,6 +9081,7 @@ impl Scene {
             self.newly_created_epoch = 1;
         }
         let batch_epoch = self.newly_created_epoch;
+        let mut batch_any_node_slept = false;
 
         for (_, record) in stream.iter() {
             match record {
@@ -9951,11 +9987,17 @@ impl Scene {
                         }
                     }
                     if any_node_slept {
+                        batch_any_node_slept = true;
                         self.motions
                             .reset_asleep_follow_haptics(&self.tree, &mut self.haptics);
-                        self.shaders.release_asleep_targets(&self.tree);
-                        self.filters.release_asleep_targets(&self.tree);
-                        self.draw_order.clear_target_pool();
+                        self.shaders.release_asleep_targets_into_pool(
+                            &self.tree,
+                            Some(self.draw_order.target_pool_mut()),
+                        );
+                        self.filters.release_asleep_targets_into_pool(
+                            &self.tree,
+                            Some(self.draw_order.target_pool_mut()),
+                        );
                         self.filters.sweep_dead_canvas_caches_if_evicted();
                         self.shaders.sweep_dead_canvas_caches_if_evicted();
                         if self.scene3d.release_sleeping_targets(&self.tree) {
@@ -10010,6 +10052,15 @@ impl Scene {
                     receipt.written = receipt.written.saturating_add(1);
                 }
             }
+        }
+
+        if batch_any_node_slept {
+            if !self.has_awake_offscreen_consumer() {
+                self.draw_order.clear_target_pool();
+                self.filters.release_scratch();
+            }
+            self.filters.sweep_dead_canvas_caches_if_evicted();
+            self.shaders.sweep_dead_canvas_caches_if_evicted();
         }
 
         if receipt.structural_changed {
@@ -10239,7 +10290,10 @@ impl Scene {
                         .map(|s| s.owner_node)
                         .filter(|n| n.is_some())
                         .unwrap_or_else(|| self.tree.parent(r_idx));
-                    self.shaders.retire_shader(sid);
+                    self.shaders.retire_shader_into_pool(
+                        sid,
+                        Some(self.draw_order.target_pool_mut()),
+                    );
                     if was_paint && parent_idx != NodeIdx::NONE {
                         if self.tree.kind(parent_idx) == NodeKind::Box {
                             let box_id = BoxId(self.tree.payload(parent_idx));
@@ -10374,8 +10428,10 @@ impl Scene {
                     self.draw_order.retire_clip(self.tree.payload(r_idx));
                 }
                 NodeKind::BoxFilter => {
-                    self.filters
-                        .retire_filter(FilterId(self.tree.payload(r_idx)));
+                    self.filters.retire_filter_into_pool(
+                        FilterId(self.tree.payload(r_idx)),
+                        Some(self.draw_order.target_pool_mut()),
+                    );
                     if r_idx == idx {
                         resync_parent_ctx = true;
                     }
@@ -11268,7 +11324,12 @@ impl Scene {
                     && self
                         .filters
                         .owner_has_any_active_filter(owner_node, &self.tree);
-                let changed = self.filters.set_property(fid, property, value);
+                let changed = self.filters.set_property_with_pool(
+                    fid,
+                    property,
+                    value,
+                    Some(self.draw_order.target_pool_mut()),
+                );
                 if changed && owner_node.is_some() && self.tree.is_idx_alive(owner_node) {
                     let is_active = self
                         .filters
@@ -39672,6 +39733,10 @@ mod tests {
         assert_eq!(factory.interleaved_flushes.get(), 1, "cold miss inside capture flushes ORE once");
         assert_eq!(scene.filters.cached_static_image_count(), 1);
         let bytes_cold = scene.filters.cached_static_image_bytes();
+        assert!(
+            bytes_cold < scene.filters.total_retained_gpu_bytes(),
+            "blur+shadow intermediate scratch must live on shared FilterGpuCache, not per-surface cached_static_image_bytes"
+        );
 
         // Frame 1 (steady): CACHE HIT -> 0 inner captures, 0 ORE passes, 0 interleaved flushes!
         factory.reset_counters();
@@ -39682,7 +39747,7 @@ mod tests {
         assert_eq!(factory.ore_passes.get(), 0, "0 ORE filter passes on cache hit");
         assert_eq!(factory.interleaved_flushes.get(), 0, "0 interleaved ORE splits on cache hit");
 
-        // Frame 2 (pure translation + scratch reclamation on 2nd consecutive hit!):
+        // Frame 2 (pure translation: cached output stays output-only with 0 per-surface scratch):
         let mut b_move = NxcbBuilder::new();
         b_move
             .set_number(ObjectRef::Id(11), INSET_LEFT_KIND + 1, 56.0)
@@ -39694,9 +39759,10 @@ mod tests {
         assert_eq!(s2.draw.static_filter_cache_hits, 1, "pure translation must hit static cache");
         assert_eq!(factory.ore_passes.get(), 0);
         assert_eq!(factory.captures_begun.get(), 1);
-        assert!(
-            scene.filters.cached_static_image_bytes() < bytes_cold,
-            "2nd consecutive cache hit must reclaim intermediate blur/shadow scratch textures"
+        assert_eq!(
+            scene.filters.cached_static_image_bytes(),
+            bytes_cold,
+            "per-surface cached static bytes must stay output-only across cache hits"
         );
 
         // Frame 3 (rotation + opacity fade): still CACHE HIT!
@@ -40014,6 +40080,11 @@ mod tests {
         }
         assert_eq!(scene.filters.cached_static_image_count(), 0);
         assert_eq!(scene.filters.cached_static_image_bytes(), 0);
+        assert_eq!(
+            scene.filters.total_retained_gpu_bytes(),
+            0,
+            "idle TTL eviction must also reclaim shared intermediate filter scratch"
+        );
 
         // --- 4. Mutable RenderImage (e.g. RenderCanvas::render_image()) must NEVER cache ---
         let mut mut_scene = Scene::with_size(200.0, 200.0);
@@ -40983,5 +41054,216 @@ mod tests {
         let hits = scene.hit_test_nodes_with_bounds(170.0, 60.0);
         let ov40_u32 = scene.resolve_ref(ObjectRef::Id(40)).unwrap().0;
         assert!(!hits.iter().any(|(n, _)| *n == ov40_u32), "anchorless overlay must be excluded from hit_test_nodes_with_bounds");
+    }
+
+    #[test]
+    fn conditional_branch_sleep_recycles_targets_and_keeps_pool_warm_until_all_consumers_sleep() {
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        use nux_render_api::{
+            ColorInt, DeferredCanvasHost, DeferredCanvasHostHandle, Factory, RecordingFactory,
+            RenderCanvas, RenderCanvasError, RenderCanvasFrame, RenderCanvasFrameMode, RenderImage,
+            RenderImageSizeState, Renderer,
+        };
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        struct StubImg(u32, u32, RenderImageSizeState);
+        impl RenderImage for StubImg {
+            fn image_size_state(&self) -> &RenderImageSizeState {
+                &self.2
+            }
+            fn width(&self) -> u32 {
+                self.0
+            }
+            fn height(&self) -> u32 {
+                self.1
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn retain_image(&self) -> Rc<dyn RenderImage> {
+                Rc::new(StubImg(self.0, self.1, RenderImageSizeState::default()))
+            }
+            fn image_identity(&self) -> usize {
+                std::ptr::from_ref(self) as usize
+            }
+        }
+        struct StubCanvas(u32, u32, Rc<dyn RenderImage>);
+        impl RenderCanvas for StubCanvas {
+            fn width(&self) -> u32 {
+                self.0
+            }
+            fn height(&self) -> u32 {
+                self.1
+            }
+            fn is_backed(&self) -> bool {
+                true
+            }
+            fn begin_frame_with_mode(
+                &mut self,
+                _: ColorInt,
+                _: RenderCanvasFrameMode,
+            ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+                Err(RenderCanvasError::unsupported())
+            }
+            fn render_image(&self) -> Rc<dyn RenderImage> {
+                Rc::clone(&self.2)
+            }
+        }
+        struct CountingHost {
+            inner: RecordingFactory,
+            allocs: Rc<Cell<usize>>,
+        }
+        impl DeferredCanvasHost for CountingHost {
+            fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<nux_render_api::RenderCanvasHandle> {
+                self.allocs.set(self.allocs.get() + 1);
+                let img: Rc<dyn RenderImage> =
+                    Rc::new(StubImg(w, h, RenderImageSizeState::default()));
+                Some(Rc::new(RefCell::new(Box::new(StubCanvas(w, h, img)))))
+            }
+            fn begin_canvas_content(
+                &mut self,
+                _: nux_render_api::RenderCanvasHandle,
+                _: ColorInt,
+            ) -> Option<Box<dyn Renderer>> {
+                Some(Box::new(self.inner.make_renderer()))
+            }
+            fn end_canvas_content(&mut self, _: &nux_render_api::RenderCanvasHandle) {}
+            fn content_canvas_image(
+                &mut self,
+                canvas: &nux_render_api::RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                Some(canvas.borrow().render_image())
+            }
+        }
+        struct CountingFactory {
+            inner: RecordingFactory,
+            host: DeferredCanvasHostHandle,
+        }
+        impl Factory for CountingFactory {
+            fn make_render_buffer(
+                &mut self,
+                ty: nux_render_api::RenderBufferType,
+                flags: nux_render_api::RenderBufferFlags,
+                sz: usize,
+            ) -> Box<dyn nux_render_api::RenderBuffer> {
+                self.inner.make_render_buffer(ty, flags, sz)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn nux_render_api::RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn nux_render_api::RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, colors, stops)
+            }
+            fn make_render_path(
+                &mut self,
+                raw: nux_render_api::RawPath,
+                rule: nux_render_api::FillRule,
+            ) -> Box<dyn nux_render_api::RenderPath> {
+                self.inner.make_render_path(raw, rule)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn nux_render_api::RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn nux_render_api::RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                data: &[u8],
+            ) -> Result<Box<dyn RenderImage>, nux_render_api::ImageDecodeError> {
+                self.inner.decode_image(data)
+            }
+            fn canvas_content_host(&mut self) -> Option<DeferredCanvasHostHandle> {
+                Some(Rc::clone(&self.host))
+            }
+        }
+
+        let allocs = Rc::new(Cell::new(0usize));
+        let host: DeferredCanvasHostHandle = Rc::new(RefCell::new(CountingHost {
+            inner: RecordingFactory::new(),
+            allocs: Rc::clone(&allocs),
+        }));
+        let mut factory = CountingFactory {
+            inner: RecordingFactory::new(),
+            host,
+        };
+
+        // Mount two conditional branches A (awake) and B (initially asleep), each an
+        // isolated 100x80 translucent group with two fills.
+        let mut scene = Scene::with_size(200.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        for (base, color) in [(10u64, 0xFFFF_0000u32), (20u64, 0xFF00_CC44u32)] {
+            b.create(base, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .set_number(ObjectRef::Id(base), PROP_OPACITY, 0.5)
+                .create(base + 1, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(base)), None)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), css_keys::WIDTH_KIND + 1, 100.0)
+                .set_unsigned(ObjectRef::Id(base + 1), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), css_keys::HEIGHT_KIND + 1, 80.0)
+                .create(base + 2, TYPE_FILL, Some(ObjectRef::Id(base)), None)
+                .create(base + 3, TYPE_SOLID_COLOR, Some(ObjectRef::Id(base + 2)), None)
+                .set_color(ObjectRef::Id(base + 3), PROP_SOLID_COLOR_VALUE, color)
+                .create(base + 4, TYPE_FILL, Some(ObjectRef::Id(base)), None)
+                .create(base + 5, TYPE_SOLID_COLOR, Some(ObjectRef::Id(base + 4)), None)
+                .set_color(ObjectRef::Id(base + 5), PROP_SOLID_COLOR_VALUE, 0xFF00_00FF);
+        }
+        b.sleep(true, &[ObjectRef::Id(20)]);
+        scene.apply_command_buffer(&b.finish()).expect("mount branches");
+        scene.advance(0.0);
+
+        let mut r = factory.inner.make_renderer();
+        let s0 = scene.draw(&mut r, &mut factory);
+        assert_eq!(s0.draw.isolations_applied, 1);
+        assert_eq!(allocs.get(), 1);
+        assert_eq!(scene.draw_order.target_pool().retained_count(), 1);
+
+        // Conditional <if> switch in ONE command batch: sleep A AND wake B!
+        // Pool MUST stay warm (NOT cleared mid-batch!) so B reuses A's canvas with 0 allocs!
+        let mut toggle = NxcbBuilder::new();
+        toggle
+            .sleep(true, &[ObjectRef::Id(10)])
+            .sleep(false, &[ObjectRef::Id(20)]);
+        scene.apply_command_buffer(&toggle.finish()).expect("toggle branch A -> B");
+        scene.advance(0.0);
+        assert_eq!(
+            scene.draw_order.target_pool().retained_count(),
+            1,
+            "switching conditional branches must preserve warm target pool"
+        );
+        let s1 = scene.draw(&mut r, &mut factory);
+        assert_eq!(s1.draw.isolations_applied, 1);
+        assert_eq!(
+            allocs.get(),
+            1,
+            "branch B must reuse branch A's pooled offscreen target with ZERO reallocations"
+        );
+
+        // Sleeping the last awake offscreen consumer MUST still clear the pool completely.
+        let mut sleep_last = NxcbBuilder::new();
+        sleep_last.sleep(true, &[ObjectRef::Id(20)]);
+        scene.apply_command_buffer(&sleep_last.finish()).expect("sleep last branch");
+        assert_eq!(
+            scene.draw_order.target_pool().retained_count(),
+            0,
+            "sleeping the last offscreen consumer must immediately release pooled GPU targets"
+        );
     }
 }

@@ -185,6 +185,58 @@ pub trait DeferredCanvasHost {
     }
 }
 
+/// Frame-managed pool of offscreen [`RenderCanvasHandle`] targets exposed by
+/// `nux-engine`'s `OffscreenTargetPool` so `nux-render-api` GPU runners
+/// ([`crate::FilterGpuCache`], [`crate::ShaderHookGpuCache`]) can lease
+/// transient per-frame output canvases and recycle retired retained canvases
+/// without allocating standalone per-node `RenderCanvas` backings.
+pub trait RenderCanvasPool {
+    /// Leases a 64px-bucketed offscreen canvas covering at least `(width, height)`
+    /// (clamped to `max_dim` and bounded by `max_bucket_bytes`) for the current
+    /// frame, returning `(canvas, backing_width, backing_height)`.
+    ///
+    /// Returned canvases remain exclusively leased for the current frame (zero
+    /// same-frame aliasing in deferred replay) and return to the available pool
+    /// on the next frame start once `Rc::strong_count == 1`.
+    fn acquire_bucketed_canvas(
+        &mut self,
+        host: &mut dyn DeferredCanvasHost,
+        width: u32,
+        height: u32,
+        max_dim: u32,
+        max_bucket_bytes: u64,
+    ) -> Option<(RenderCanvasHandle, u32, u32)>;
+
+    /// Leases an exact `(width, height)` offscreen canvas for the current frame
+    /// (used when the consumer requires 1:1 UV or matching depth dimensions).
+    fn acquire_exact_canvas(
+        &mut self,
+        host: &mut dyn DeferredCanvasHost,
+        width: u32,
+        height: u32,
+    ) -> Option<RenderCanvasHandle>;
+
+    /// Returns a freshly leased canvas back to the available pool within the
+    /// same frame when wrapping or pass setup aborts before any GPU work uses it.
+    fn release_unused_canvas(&mut self, canvas: &RenderCanvasHandle);
+
+    /// Takes ownership of an idle pooled canvas covering `(width, height)` for
+    /// cross-frame retention (e.g. static leaf-image filter cache or `nux_prev`
+    /// temporal feedback), removing it from pool byte accounting so the caller
+    /// owns its lifetime and later recycles it via [`Self::recycle_retained_canvas`].
+    fn take_retained_canvas(
+        &mut self,
+        width: u32,
+        height: u32,
+        allow_oversized: bool,
+        max_bucket_bytes: u64,
+    ) -> Option<(RenderCanvasHandle, u32, u32)>;
+
+    /// Recycles a retired, resized, or evicted retained canvas back into the pool
+    /// so future frames reuse its GPU backing textures instead of destroying them.
+    fn recycle_retained_canvas(&mut self, canvas: RenderCanvasHandle);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

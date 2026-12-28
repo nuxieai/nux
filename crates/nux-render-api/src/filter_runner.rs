@@ -41,19 +41,21 @@ use crate::authored_ore_shader::{ExactGpuCanvasShaderOccurrence, profile_for_tar
 use crate::model3d_runner::decode_builtin_verified_artifact;
 use crate::scene3d_runner::resolve_prewarm_ore;
 use crate::shader_hook_runner::{
-    BucketedTargetDecision, CachedCanvasSampleView, CapacityReusePolicy, DeadCanvasCacheSweeper,
-    OreResourceKey, RetainedTarget, SharedCanvasBindGroupRegistry, WeakRenderCanvas,
-    apply_retained_target_decision, can_cache_canvas_sample_views, can_cache_deferred_bg,
-    deferred_token_live, ensure_ubo_pool, insert_cached_canvas_view, lookup_cached_canvas_view,
-    make_ore_bind_group, make_render_target_texture_and_view,
-    maybe_sweep_dead_canvas_bind_groups_for_frame, ore_resource_key, plan_bucketed_target,
-    prune_cached_canvas_views, register_canvas_bg_sweeper, sweep_dead_canvas_bind_groups,
+    BucketedTargetDecision, CapacityReusePolicy, DeadCanvasCacheSweeper,
+    MAX_CACHED_SHARED_CANVAS_VIEWS, OreResourceKey, RetainedTarget,
+    SharedCanvasBindGroupRegistry, SharedCanvasViewCache, WeakRenderCanvas,
+    apply_retained_target_decision_with_pool, can_cache_canvas_sample_views,
+    can_cache_deferred_bg, deferred_token_live, ensure_ubo_pool, insert_cached_canvas_view,
+    lookup_cached_canvas_view, make_ore_bind_group, make_render_target_texture_and_view,
+    maybe_sweep_dead_canvas_bind_groups_for_frame, notify_pooled_canvas_evicted, ore_resource_key,
+    plan_bucketed_target, recycle_retained_target, register_canvas_bg_sweeper,
+    resolve_cached_canvas_color_view, sweep_dead_canvas_bind_groups,
     sweep_dead_canvas_bind_groups_if_evicted, wrap_canvas_for_sampling,
 };
 use crate::{
     ColorInt, Factory, GpuCanvasShaderArtifact, GpuCanvasShaderEntrySelection,
     GpuCanvasShaderProfile, GpuCanvasShaderStage, OreContextHandle, RenderCanvasHandle,
-    WeakOreContextHandle, stable_ore_weak, weak_ore_matches,
+    RenderCanvasPool, WeakOreContextHandle, stable_ore_weak, weak_ore_matches,
 };
 
 const FILTER_LABEL: &str = "nuxie.css_filter";
@@ -639,8 +641,11 @@ pub struct FilterPassOutput {
     pub active_height: u32,
 }
 
-const MAX_CACHED_FILTER_CANVAS_VIEWS: usize = 4;
 const MAX_CACHED_FILTER_BGS: usize = 24;
+
+/// Number of unused frames before an idle shared CSS-filter scratch texture is
+/// evicted (matching `OffscreenTargetPool::IDLE_EVICT_FRAMES`).
+pub const FILTER_SCRATCH_IDLE_EVICT_FRAMES: u64 = 300;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CachedFilterBgKey {
@@ -657,17 +662,11 @@ struct CachedFilterBgEntry {
     bind_group: AnyResourceHandle,
     _wrapped_views: [Option<AnyResourceHandle>; 2],
     canvas_weaks: [Option<WeakRenderCanvas>; 2],
+    scratch_weaks: [Option<Weak<()>>; 2],
     commit_token: Option<Arc<AtomicBool>>,
 }
 
 impl CachedFilterBgEntry {
-    #[inline]
-    fn uses_scratch_view(&self) -> bool {
-        let slot0_is_scratch = self.canvas_weaks[0].is_none();
-        let slot1_is_scratch = self.key.aux_view.is_some() && self.canvas_weaks[1].is_none();
-        slot0_is_scratch || slot1_is_scratch
-    }
-
     #[inline]
     fn canvas_weaks_alive(&self) -> bool {
         self.canvas_weaks
@@ -675,20 +674,41 @@ impl CachedFilterBgEntry {
             .flatten()
             .all(|w| w.strong_count() > 0)
     }
+
+    #[inline]
+    fn scratch_weaks_alive(&self) -> bool {
+        self.scratch_weaks
+            .iter()
+            .flatten()
+            .all(|w| w.strong_count() > 0)
+    }
+
+    #[inline]
+    fn all_weaks_alive(&self) -> bool {
+        self.canvas_weaks_alive() && self.scratch_weaks_alive()
+    }
+
+    #[inline]
+    fn has_any_weak(&self) -> bool {
+        self.canvas_weaks.iter().any(Option::is_some)
+            || self.scratch_weaks.iter().any(Option::is_some)
+    }
 }
 
 #[derive(Clone)]
 struct FilterTexInput {
     view: AnyResourceHandle,
     canvas_weak: Option<WeakRenderCanvas>,
+    scratch_weak: Option<Weak<()>>,
 }
 
 impl FilterTexInput {
     #[inline]
-    fn scratch(view: AnyResourceHandle) -> Self {
+    fn scratch(view: AnyResourceHandle, liveness: Weak<()>) -> Self {
         Self {
             view,
             canvas_weak: None,
+            scratch_weak: Some(liveness),
         }
     }
 }
@@ -702,6 +722,9 @@ struct FilterBgCacheCtx<'a> {
 }
 
 struct ScratchTex {
+    // Liveness sentinel dropped BEFORE sweeping dependent BindGroups and
+    // dropping `view` / `_texture` (guarantees BG -> View -> Texture drop order).
+    liveness: Rc<()>,
     // Consumer-before-producer drop order: view drops before underlying texture.
     view: AnyResourceHandle,
     _texture: AnyResourceHandle,
@@ -710,32 +733,272 @@ struct ScratchTex {
     active_width: u32,
     active_height: u32,
     shrink_streak: u16,
+    frame_max_w: u32,
+    frame_max_h: u32,
+    used_this_frame: bool,
+    created_frame: u64,
+    last_used_frame: u64,
+    commit_token: Option<Arc<AtomicBool>>,
+}
+
+fn retire_scratch_entries(ore: Option<&OreContextHandle>, retired: Vec<ScratchTex>) {
+    if retired.is_empty() {
+        return;
+    }
+    let mut gpu_handles: Vec<(AnyResourceHandle, AnyResourceHandle)> =
+        Vec::with_capacity(retired.len());
+    for s in retired {
+        drop(s.liveness);
+        gpu_handles.push((s.view, s._texture));
+    }
+    notify_pooled_canvas_evicted();
+    if let Some(ore) = ore {
+        sweep_dead_canvas_bind_groups(ore);
+    }
+    // Tuple drops `.0` (`view`) before `.1` (`_texture`).
+    drop(gpu_handles);
+}
+
+/// Shared pool of intermediate CSS-filter ORE scratch textures
+/// (`downsample_chain`, `ping_a`, `ping_b`, `shadow_tmp`) owned by
+/// [`FilterGpuCache`] and reused across every `BoxFilter` in the scene.
+///
+/// Because ORE render passes execute strictly sequentially in command-stream
+/// order and every pass clears its target with `LoadOp::clear` and clamps
+/// sampling to `[0..active_w, 0..active_h]`, all filters in a frame safely
+/// share one scratch pyramid instead of retaining per-node scratch textures.
+#[derive(Default)]
+struct FilterScratchPool {
+    ore: Option<WeakOreContextHandle>,
+    ore_format: Option<TextureFormat>,
+    downsample_chain: Vec<Option<ScratchTex>>,
+    ping_a: Option<ScratchTex>,
+    ping_b: Option<ScratchTex>,
+    shadow_tmp: Option<ScratchTex>,
+    frame_counter: u64,
+    managed_frames: bool,
+}
+
+impl FilterScratchPool {
+    fn has_scratch(&self) -> bool {
+        self.downsample_chain.iter().any(Option::is_some)
+            || self.ping_a.is_some()
+            || self.ping_b.is_some()
+            || self.shadow_tmp.is_some()
+    }
+
+    fn retained_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for s in self.downsample_chain.iter().flatten() {
+            total = total.saturating_add(rgba_bytes(s.width, s.height));
+        }
+        if let Some(a) = &self.ping_a {
+            total = total.saturating_add(rgba_bytes(a.width, a.height));
+        }
+        if let Some(b) = &self.ping_b {
+            total = total.saturating_add(rgba_bytes(b.width, b.height));
+        }
+        if let Some(s) = &self.shadow_tmp {
+            total = total.saturating_add(rgba_bytes(s.width, s.height));
+        }
+        total
+    }
+
+    fn drain_all_into(&mut self, retired: &mut Vec<ScratchTex>) {
+        retired.extend(self.downsample_chain.drain(..).flatten());
+        if let Some(s) = self.ping_a.take() {
+            retired.push(s);
+        }
+        if let Some(s) = self.ping_b.take() {
+            retired.push(s);
+        }
+        if let Some(s) = self.shadow_tmp.take() {
+            retired.push(s);
+        }
+    }
+
+    fn release_all(&mut self, ore: Option<&OreContextHandle>) {
+        let mut retired = Vec::new();
+        self.drain_all_into(&mut retired);
+        retire_scratch_entries(ore, retired);
+    }
+
+    fn clear(&mut self, ore: Option<&OreContextHandle>) {
+        self.release_all(ore);
+        self.ore = None;
+        self.ore_format = None;
+    }
+
+    fn ensure_ore(&mut self, ore: &OreContextHandle, format: TextureFormat) {
+        let matches = self
+            .ore
+            .as_ref()
+            .is_some_and(|w| weak_ore_matches(w, ore))
+            && self.ore_format == Some(format);
+        if !matches {
+            let old_ore = self.ore.as_ref().and_then(Weak::upgrade);
+            self.release_all(old_ore.as_ref());
+            self.ore = Some(stable_ore_weak(ore));
+            self.ore_format = Some(format);
+        }
+    }
+
+    fn prune_abandoned(
+        &mut self,
+        is_recording: bool,
+        effective_token: Option<&Arc<AtomicBool>>,
+        ore: &OreContextHandle,
+    ) {
+        if !is_recording {
+            return;
+        }
+        let mut retired = Vec::new();
+        let prune_slot = |slot: &mut Option<ScratchTex>, retired: &mut Vec<ScratchTex>| {
+            if slot.as_ref().is_some_and(|s| {
+                s.commit_token
+                    .as_ref()
+                    .is_some_and(|tok| !deferred_token_live(Some(tok), effective_token))
+            }) && let Some(old) = slot.take()
+            {
+                retired.push(old);
+            }
+        };
+        for slot in &mut self.downsample_chain {
+            prune_slot(slot, &mut retired);
+        }
+        prune_slot(&mut self.ping_a, &mut retired);
+        prune_slot(&mut self.ping_b, &mut retired);
+        prune_slot(&mut self.shadow_tmp, &mut retired);
+        while self.downsample_chain.last().is_some_and(Option::is_none) {
+            self.downsample_chain.pop();
+        }
+        retire_scratch_entries(Some(ore), retired);
+    }
+
+    fn begin_frame(&mut self, ore: Option<&OreContextHandle>) {
+        self.managed_frames = true;
+        self.frame_counter = self.frame_counter.saturating_add(1);
+        let now = self.frame_counter;
+        let mut retired = Vec::new();
+        let step_slot = |slot: &mut Option<ScratchTex>, retired: &mut Vec<ScratchTex>| {
+            let mut drop_slot = false;
+            if let Some(s) = slot.as_mut() {
+                if s.used_this_frame {
+                    let max_w = s.frame_max_w.max(1);
+                    let max_h = s.frame_max_h.max(1);
+                    let excess_bytes =
+                        rgba_bytes(s.width, s.height).saturating_sub(rgba_bytes(max_w, max_h));
+                    let dec = plan_bucketed_target(
+                        Some((
+                            s.width,
+                            s.height,
+                            s.active_width,
+                            s.active_height,
+                            s.shrink_streak,
+                        )),
+                        max_w,
+                        max_h,
+                        s.width.max(max_w),
+                        crate::shader_hook_runner::MAX_SHADER_AGGREGATE_TARGET_BYTES,
+                        Some(CapacityReusePolicy::FILTER_TARGET),
+                    );
+                    match dec {
+                        BucketedTargetDecision::Reuse { new_shrink_streak } => {
+                            s.active_width = max_w;
+                            s.active_height = max_h;
+                            s.shrink_streak = new_shrink_streak;
+                        }
+                        BucketedTargetDecision::Allocate { .. } => {
+                            // Only shrink shared scratch when excess VRAM is meaningful
+                            // (>= 256 KiB); otherwise keep the warm texture to avoid
+                            // rebuilding every filter's cached BindGroups for a few KiB.
+                            if excess_bytes
+                                >= CapacityReusePolicy::FILTER_TARGET.fast_shrink_min_excess_bytes
+                            {
+                                drop_slot = true;
+                            } else {
+                                s.active_width = max_w;
+                                s.active_height = max_h;
+                                s.shrink_streak = 0;
+                            }
+                        }
+                    }
+                    s.used_this_frame = false;
+                    s.frame_max_w = 0;
+                    s.frame_max_h = 0;
+                } else if now.saturating_sub(s.last_used_frame) >= FILTER_SCRATCH_IDLE_EVICT_FRAMES
+                {
+                    drop_slot = true;
+                }
+            }
+            if drop_slot && let Some(old) = slot.take() {
+                retired.push(old);
+            }
+        };
+        for slot in &mut self.downsample_chain {
+            step_slot(slot, &mut retired);
+        }
+        step_slot(&mut self.ping_a, &mut retired);
+        step_slot(&mut self.ping_b, &mut retired);
+        step_slot(&mut self.shadow_tmp, &mut retired);
+        while self.downsample_chain.last().is_some_and(Option::is_none) {
+            self.downsample_chain.pop();
+        }
+        retire_scratch_entries(ore, retired);
+    }
+
+    fn trim_unused_this_frame_for_budget(&mut self, ore: &OreContextHandle, max_bytes: u64) {
+        let mut cur_bytes = self.retained_bytes();
+        if cur_bytes <= max_bytes {
+            return;
+        }
+        let mut retired = Vec::new();
+        let trim_slot = |slot: &mut Option<ScratchTex>,
+                         cur_bytes: &mut u64,
+                         retired: &mut Vec<ScratchTex>| {
+            if *cur_bytes > max_bytes
+                && slot.as_ref().is_some_and(|s| !s.used_this_frame)
+                && let Some(old) = slot.take()
+            {
+                *cur_bytes = cur_bytes.saturating_sub(rgba_bytes(old.width, old.height));
+                retired.push(old);
+            }
+        };
+        trim_slot(&mut self.shadow_tmp, &mut cur_bytes, &mut retired);
+        trim_slot(&mut self.ping_b, &mut cur_bytes, &mut retired);
+        trim_slot(&mut self.ping_a, &mut cur_bytes, &mut retired);
+        for slot in self.downsample_chain.iter_mut().rev() {
+            if cur_bytes <= max_bytes {
+                break;
+            }
+            trim_slot(slot, &mut cur_bytes, &mut retired);
+        }
+        while self.downsample_chain.last().is_some_and(Option::is_none) {
+            self.downsample_chain.pop();
+        }
+        retire_scratch_entries(Some(ore), retired);
+    }
 }
 
 #[derive(Default)]
 struct FilterCanvasBgCache {
     // Consumer-before-producer drop order:
-    // 1. Cached bind groups (reference UBOs, scratch views, wrapped canvas views)
+    // Cached bind groups (reference UBOs, shared scratch views, wrapped canvas views).
     cached_bind_groups: Vec<CachedFilterBgEntry>,
-    // 2. Wrapped source/scene canvas sample views (weak-keyed, zero pool pinning)
-    cached_canvas_views: Vec<CachedCanvasSampleView>,
 }
 
 impl DeadCanvasCacheSweeper for RefCell<FilterCanvasBgCache> {
     fn sweep_dead_canvases(&self) {
         if let Ok(mut cache) = self.try_borrow_mut() {
-            // Consumer-before-producer: drop dead-canvas bind groups before wrapped views.
             cache
                 .cached_bind_groups
-                .retain(|entry| entry.canvas_weaks_alive());
-            cache
-                .cached_canvas_views
-                .retain(|entry| entry.canvas.strong_count() > 0);
+                .retain(|entry| entry.all_weaks_alive());
         }
     }
 }
 
-/// Per-element retained output and intermediate scratch targets for CSS filters.
+/// Per-element retained output (for static leaf-image caching or non-pooled
+/// fallback), UBO pool, and BindGroup cache for CSS filters.
 #[derive(Default)]
 pub struct FilterSurfaceState {
     ore: Option<WeakOreContextHandle>,
@@ -743,29 +1006,32 @@ pub struct FilterSurfaceState {
     resources_commit_token: Option<Arc<AtomicBool>>,
     bg_sweeper_registry: Option<Weak<RefCell<SharedCanvasBindGroupRegistry>>>,
     // Consumer-before-producer drop order:
-    // 1. Cached bind groups + wrapped canvas sample views (weakly registered on OreContext)
+    // 1. Cached bind groups (weakly registered on OreContext)
     bg_cache: Rc<RefCell<FilterCanvasBgCache>>,
-    // 2. Retained output target, intermediate scratch textures, and UBO pool
+    // 2. Optional retained output target and UBO pool
     output: Option<RetainedTarget>,
-    downsample_chain: Vec<ScratchTex>,
-    ping_a: Option<ScratchTex>,
-    ping_b: Option<ScratchTex>,
-    shadow_tmp: Option<ScratchTex>,
     ubos: Vec<AnyResourceHandle>,
 }
 
 impl FilterSurfaceState {
     pub fn clear(&mut self) {
-        {
-            let mut bg = self.bg_cache.borrow_mut();
-            bg.cached_bind_groups.clear();
-            bg.cached_canvas_views.clear();
-        }
+        self.bg_cache.borrow_mut().cached_bind_groups.clear();
         self.output = None;
-        self.downsample_chain.clear();
-        self.ping_a = None;
-        self.ping_b = None;
-        self.shadow_tmp = None;
+        self.ubos.clear();
+        self.ore = None;
+        self.ore_format = None;
+        self.resources_commit_token = None;
+        self.bg_sweeper_registry = None;
+    }
+
+    /// Clears this surface like [`Self::clear`], recycling any retained output
+    /// [`RenderCanvasHandle`] back into `pool` (after dropping dependent bind
+    /// groups and the ORE target view) so future filters reuse its GPU textures.
+    pub fn clear_into_pool(&mut self, pool: &mut dyn RenderCanvasPool) {
+        self.bg_cache.borrow_mut().cached_bind_groups.clear();
+        if let Some(out) = self.output.take() {
+            recycle_retained_target(out, Some(pool));
+        }
         self.ubos.clear();
         self.ore = None;
         self.ore_format = None;
@@ -821,15 +1087,13 @@ impl FilterSurfaceState {
         let mut bg = self.bg_cache.borrow_mut();
         if !can_cache_deferred_bg(is_recording, current_token) {
             bg.cached_bind_groups.clear();
-            bg.cached_canvas_views.clear();
             return;
         }
         bg.cached_bind_groups.retain(|entry| {
             entry.key.sampler == sampler_key
                 && deferred_token_live(entry.commit_token.as_ref(), effective_token)
-                && entry.canvas_weaks_alive()
+                && entry.all_weaks_alive()
         });
-        prune_cached_canvas_views(&mut bg.cached_canvas_views, is_recording, current_token);
     }
 
     /// Active rendered pixel dimensions inside `state.output`, if allocated.
@@ -859,27 +1123,17 @@ impl FilterSurfaceState {
             && self.ore_format == Some(format)
     }
 
-    /// Returns `true` if any intermediate blur/drop-shadow scratch textures are
-    /// currently retained.
+    /// Returns `true` if this surface retains private intermediate scratch
+    /// textures. Intermediate scratch textures are now pooled centrally on
+    /// [`FilterGpuCache`], so per-surface scratch retention is always `false`.
     pub fn has_scratch(&self) -> bool {
-        !self.downsample_chain.is_empty()
-            || self.ping_a.is_some()
-            || self.ping_b.is_some()
-            || self.shadow_tmp.is_some()
+        false
     }
 
-    /// Releases intermediate blur/drop-shadow scratch textures while keeping the
-    /// retained `output` canvas intact.
+    /// Drops this surface's cached filter BindGroups while keeping any retained
+    /// `output` canvas intact.
     pub fn release_scratch(&mut self) {
-        {
-            let mut bg = self.bg_cache.borrow_mut();
-            bg.cached_bind_groups.clear();
-            bg.cached_canvas_views.clear();
-        }
-        self.downsample_chain.clear();
-        self.ping_a = None;
-        self.ping_b = None;
-        self.shadow_tmp = None;
+        self.bg_cache.borrow_mut().cached_bind_groups.clear();
     }
 
     /// Returns `true` when `state.output` carries oversized bucketed backing
@@ -907,25 +1161,12 @@ impl FilterSurfaceState {
         hit_streak >= threshold
     }
 
-    /// Approximate GPU target bytes currently retained by this filter surface.
+    /// Approximate GPU target bytes currently retained by this filter surface's
+    /// dedicated `output` target (`0` for transient pooled filters).
     pub fn retained_bytes(&self) -> u64 {
-        let mut total = 0u64;
-        if let Some(out) = &self.output {
-            total = total.saturating_add(u64::from(out.width) * u64::from(out.height) * 4);
-        }
-        for s in &self.downsample_chain {
-            total = total.saturating_add(u64::from(s.width) * u64::from(s.height) * 4);
-        }
-        if let Some(a) = &self.ping_a {
-            total = total.saturating_add(u64::from(a.width) * u64::from(a.height) * 4);
-        }
-        if let Some(b) = &self.ping_b {
-            total = total.saturating_add(u64::from(b.width) * u64::from(b.height) * 4);
-        }
-        if let Some(s) = &self.shadow_tmp {
-            total = total.saturating_add(u64::from(s.width) * u64::from(s.height) * 4);
-        }
-        total
+        self.output
+            .as_ref()
+            .map_or(0, |out| rgba_bytes(out.width, out.height))
     }
 }
 
@@ -1022,6 +1263,13 @@ struct SharedFilterPrewarmState {
 #[derive(Default)]
 pub struct FilterGpuCache {
     ore: Option<WeakOreContextHandle>,
+    // Consumer-before-producer drop order:
+    // 1. Shared weak-keyed wrapped canvas sample/color views (registered on OreContext)
+    view_sweeper_registry: Option<Weak<RefCell<SharedCanvasBindGroupRegistry>>>,
+    view_cache: Rc<RefCell<SharedCanvasViewCache>>,
+    // 2. Shared intermediate blur/drop-shadow ORE scratch textures across all scene filters
+    scratch_pool: FilterScratchPool,
+    // 3. Compiled filter pipelines
     pipelines: Option<Rc<CompiledFilterPipelines>>,
     pipelines_commit_token: Option<Arc<AtomicBool>>,
     pipeline_generation: u64,
@@ -1032,8 +1280,54 @@ impl FilterGpuCache {
         Self::default()
     }
 
+    /// Advances the shared filter scratch pool frame clock, evaluating per-frame
+    /// high-water shrink decisions and evicting scratch textures idle for at
+    /// least [`FILTER_SCRATCH_IDLE_EVICT_FRAMES`].
+    pub fn begin_frame(&mut self) {
+        let ore = self.ore.as_ref().and_then(Weak::upgrade);
+        self.scratch_pool.begin_frame(ore.as_ref());
+    }
+
+    /// Returns `true` if any shared intermediate blur/drop-shadow scratch
+    /// textures are currently retained.
+    #[inline]
+    pub fn has_scratch(&self) -> bool {
+        self.scratch_pool.has_scratch()
+    }
+
+    /// Approximate GPU bytes currently retained in the shared intermediate
+    /// blur/drop-shadow scratch pool.
+    #[inline]
+    pub fn scratch_retained_bytes(&self) -> u64 {
+        self.scratch_pool.retained_bytes()
+    }
+
+    /// Releases all shared intermediate blur/drop-shadow scratch textures
+    /// (sweeping any dependent cached filter BindGroups before dropping views
+    /// and textures).
+    pub fn release_scratch(&mut self) {
+        let ore = self.ore.as_ref().and_then(Weak::upgrade);
+        self.scratch_pool.release_all(ore.as_ref());
+    }
+
+    fn ensure_view_sweeper_registered(&mut self, ore: &OreContextHandle) {
+        if self
+            .view_sweeper_registry
+            .as_ref()
+            .is_some_and(|w| w.strong_count() > 0)
+        {
+            return;
+        }
+        let weak: Weak<dyn DeadCanvasCacheSweeper> = Rc::downgrade(&self.view_cache) as _;
+        self.view_sweeper_registry = Some(register_canvas_bg_sweeper(ore, weak));
+    }
+
     pub fn clear(&mut self) {
-        if let Some(ore) = self.ore.as_ref().and_then(std::rc::Weak::upgrade) {
+        let ore = self.ore.as_ref().and_then(Weak::upgrade);
+        self.view_cache.borrow_mut().clear();
+        self.view_sweeper_registry = None;
+        self.scratch_pool.clear(ore.as_ref());
+        if let Some(ore) = ore {
             let shared = ore
                 .borrow()
                 .contextBase()
@@ -1215,6 +1509,18 @@ impl FilterGpuCache {
         {
             return Ok(key);
         }
+        if !same_ore {
+            let old_ore = self.ore.as_ref().and_then(Weak::upgrade);
+            self.view_cache.borrow_mut().clear();
+            self.view_sweeper_registry = None;
+            self.scratch_pool.clear(old_ore.as_ref());
+        } else if self
+            .pipelines
+            .as_ref()
+            .is_some_and(|p| p.ore_key.1 != target_format)
+        {
+            self.view_cache.borrow_mut().clear();
+        }
         let shared = ore
             .borrow()
             .contextBase()
@@ -1270,6 +1576,32 @@ impl FilterGpuCache {
         source_canvas: &RenderCanvasHandle,
         source_active_size: Option<(u32, u32)>,
         spec: &CssFilterSpec,
+    ) -> Result<Option<FilterPassOutput>, String> {
+        self.execute_element_filter_with_pool(
+            factory,
+            state,
+            source_canvas,
+            source_active_size,
+            spec,
+            None,
+            true,
+        )
+    }
+
+    /// Executes an element CSS `filter:` chain, pooling intermediate blur/shadow
+    /// ORE scratch textures on [`FilterGpuCache`] and leasing transient per-frame
+    /// output canvases from `output_pool` when `!retain_output` (or adopting and
+    /// recycling retained canvases through `output_pool` when `retain_output`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_element_filter_with_pool<'p>(
+        &mut self,
+        factory: &mut dyn Factory,
+        state: &mut FilterSurfaceState,
+        source_canvas: &RenderCanvasHandle,
+        source_active_size: Option<(u32, u32)>,
+        spec: &CssFilterSpec,
+        output_pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+        retain_output: bool,
     ) -> Result<Option<FilterPassOutput>, String> {
         if !spec.is_active() {
             return Ok(None);
@@ -1368,12 +1700,15 @@ impl FilterGpuCache {
                 None
             },
         };
-        let Some(pipelines) = self.pipelines.as_ref() else {
+        let Some(pipelines) = self.pipelines.as_ref().map(Rc::clone) else {
             return Ok(None);
         };
         let sampler_key = ore_resource_key(&pipelines.linear_clamp_sampler);
         state.ensure_ore(&ore, target_format);
         state.reconcile_deferred_caches(is_recording, current_token.as_ref(), sampler_key);
+        self.view_cache
+            .borrow_mut()
+            .prune(is_recording, can_cache_canvas_views, current_token.as_ref());
 
         let max_dim = factory
             .canvas_content_host()
@@ -1381,9 +1716,12 @@ impl FilterGpuCache {
             .max(1);
         let retained_budget = crate::shader_hook_runner::MAX_SHADER_AGGREGATE_TARGET_BYTES
             .saturating_sub(source_backing_bytes);
-        if prepare_filter_targets(
+        let prepared = prepare_filter_targets(
             factory,
             &ore,
+            &mut self.scratch_pool,
+            &self.view_cache,
+            &mut self.view_sweeper_registry,
             state,
             (src_w, src_h),
             shadow_tmp_req,
@@ -1393,21 +1731,20 @@ impl FilterGpuCache {
             target_format,
             max_dim,
             retained_budget,
-        )? && is_recording
-        {
+            bg_ctx,
+            output_pool,
+            retain_output,
+        )?;
+        if prepared.allocated_surface_resource && is_recording {
             state.resources_commit_token = current_token.clone();
         }
-
-        let Some(out_target) = state.output.as_ref() else {
-            return Ok(None);
-        };
-        let out_view = out_target.view.clone();
-        let out_canvas = out_target.canvas.clone();
-        let (out_bw, out_bh) = (out_target.width, out_target.height);
+        let out_view = prepared.out_view;
+        let out_canvas = prepared.out_canvas;
+        let (out_bw, out_bh) = (prepared.out_bw, prepared.out_bh);
 
         let (src_input, pending_canvas_view) = resolve_filter_canvas_input(
             &ore,
-            state,
+            &self.view_cache,
             source_canvas,
             bg_ctx,
             "css_filter failed to wrap source canvas",
@@ -1421,22 +1758,23 @@ impl FilterGpuCache {
         // and composite tinted shadow under sharp source.
         // If blur or color-matrix also follows (or stands alone), chain cleanly into `out_view`.
         if let Some(ds) = shadow {
-            let (ds_target_view, ds_target_bw, ds_target_bh) = if has_blur {
-                state
+            let (ds_target_view, ds_target_liveness, ds_target_bw, ds_target_bh) = if has_blur {
+                self.scratch_pool
                     .shadow_tmp
                     .as_ref()
-                    .map(|t| (t.view.clone(), t.width, t.height))
+                    .map(|t| (t.view.clone(), Some(Rc::downgrade(&t.liveness)), t.width, t.height))
                     .ok_or_else(|| {
                         "css_filter missing drop-shadow intermediate target".to_owned()
                     })?
             } else {
-                (out_view.clone(), out_bw, out_bh)
+                (out_view.clone(), None, out_bw, out_bh)
             };
 
             let (shadow_src_input, sh_uv_rect, sh_uv_bounds) = if let Some(s_sched) = shadow_sched {
-                let (view, sh_aw, sh_ah, sh_bw, sh_bh) = run_blur_chain(
+                let (view, liveness, sh_aw, sh_ah, sh_bw, sh_bh) = run_blur_chain(
                     &ore,
-                    pipelines,
+                    &pipelines,
+                    &self.scratch_pool,
                     state,
                     &mut ubo_cursor,
                     &src_input,
@@ -1449,7 +1787,11 @@ impl FilterGpuCache {
                     bg_ctx,
                 )?;
                 let (r, b) = subrect_uv_and_bounds(sh_aw, sh_ah, sh_bw, sh_bh);
-                (FilterTexInput::scratch(view), r, b)
+                (
+                    FilterTexInput::scratch(view, liveness.unwrap_or_default()),
+                    r,
+                    b,
+                )
             } else {
                 (src_input.clone(), src_uv_rect, src_uv_bounds)
             };
@@ -1495,10 +1837,14 @@ impl FilterGpuCache {
                 let cm_opt = has_cm.then_some(spec.color_matrix);
                 let (st_uv_rect, _) =
                     subrect_uv_and_bounds(src_w, src_h, ds_target_bw, ds_target_bh);
-                let ds_input = FilterTexInput::scratch(ds_target_view);
+                let ds_input = FilterTexInput::scratch(
+                    ds_target_view,
+                    ds_target_liveness.unwrap_or_default(),
+                );
                 let _ = run_blur_chain(
                     &ore,
-                    pipelines,
+                    &pipelines,
+                    &self.scratch_pool,
                     state,
                     &mut ubo_cursor,
                     &ds_input,
@@ -1515,7 +1861,8 @@ impl FilterGpuCache {
             let cm_opt = has_cm.then_some(spec.color_matrix);
             let _ = run_blur_chain(
                 &ore,
-                pipelines,
+                &pipelines,
+                &self.scratch_pool,
                 state,
                 &mut ubo_cursor,
                 &src_input,
@@ -1557,24 +1904,25 @@ impl FilterGpuCache {
             )?;
         }
 
-        let has_cached_canvases = {
-            let mut bg = state.bg_cache.borrow_mut();
-            if let Some(view) = pending_canvas_view {
-                insert_cached_canvas_view(
-                    &mut bg.cached_canvas_views,
-                    MAX_CACHED_FILTER_CANVAS_VIEWS,
-                    source_canvas,
-                    view,
-                    bg_ctx.commit_token.cloned(),
-                );
-            }
-            !bg.cached_canvas_views.is_empty()
-                || bg
-                    .cached_bind_groups
-                    .iter()
-                    .any(|e| e.canvas_weaks.iter().any(Option::is_some))
-        };
-        if has_cached_canvases {
+        if let Some(view) = pending_canvas_view {
+            insert_cached_canvas_view(
+                &mut self.view_cache.borrow_mut().sample_views,
+                MAX_CACHED_SHARED_CANVAS_VIEWS,
+                source_canvas,
+                view,
+                bg_ctx.commit_token.cloned(),
+            );
+        }
+        if !self.view_cache.borrow().is_empty() {
+            self.ensure_view_sweeper_registered(&ore);
+        }
+        if state
+            .bg_cache
+            .borrow()
+            .cached_bind_groups
+            .iter()
+            .any(CachedFilterBgEntry::has_any_weak)
+        {
             state.ensure_sweeper_registered(&ore);
         }
 
@@ -1598,6 +1946,31 @@ impl FilterGpuCache {
         out_w: u32,
         out_h: u32,
         spec: &BackdropFilterSpec,
+    ) -> Result<Option<FilterPassOutput>, String> {
+        self.execute_backdrop_filter_with_pool(
+            factory,
+            state,
+            scene_canvas,
+            out_w,
+            out_h,
+            spec,
+            None,
+        )
+    }
+
+    /// Executes a `backdrop-filter:` pass using [`FilterGpuCache`]'s shared
+    /// scratch pyramid and leasing transient output canvases from `output_pool`
+    /// when provided.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_backdrop_filter_with_pool<'p>(
+        &mut self,
+        factory: &mut dyn Factory,
+        state: &mut FilterSurfaceState,
+        scene_canvas: &RenderCanvasHandle,
+        out_w: u32,
+        out_h: u32,
+        spec: &BackdropFilterSpec,
+        output_pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
     ) -> Result<Option<FilterPassOutput>, String> {
         if !spec.is_active() || out_w == 0 || out_h == 0 {
             return Ok(None);
@@ -1673,20 +2046,27 @@ impl FilterGpuCache {
                 None
             },
         };
-        let Some(pipelines) = self.pipelines.as_ref() else {
+        let Some(pipelines) = self.pipelines.as_ref().map(Rc::clone) else {
             return Ok(None);
         };
         let sampler_key = ore_resource_key(&pipelines.linear_clamp_sampler);
         state.ensure_ore(&ore, target_format);
         state.reconcile_deferred_caches(is_recording, current_token.as_ref(), sampler_key);
+        self.view_cache
+            .borrow_mut()
+            .prune(is_recording, can_cache_canvas_views, current_token.as_ref());
 
         let max_dim = factory
             .canvas_content_host()
             .map_or(4096, |h| h.borrow().max_canvas_dim())
             .max(1);
-        if prepare_filter_targets(
+        let retain_output = output_pool.is_none();
+        let prepared = prepare_filter_targets(
             factory,
             &ore,
+            &mut self.scratch_pool,
+            &self.view_cache,
+            &mut self.view_sweeper_registry,
             state,
             (final_w, final_h),
             None,
@@ -1696,20 +2076,19 @@ impl FilterGpuCache {
             target_format,
             max_dim,
             crate::shader_hook_runner::MAX_SHADER_AGGREGATE_TARGET_BYTES,
-        )? && is_recording
-        {
+            bg_ctx,
+            output_pool,
+            retain_output,
+        )?;
+        if prepared.allocated_surface_resource && is_recording {
             state.resources_commit_token = current_token.clone();
         }
-
-        let Some(out_target) = state.output.as_ref() else {
-            return Ok(None);
-        };
-        let out_view = out_target.view.clone();
-        let out_canvas = out_target.canvas.clone();
-        let (out_bw, out_bh) = (out_target.width, out_target.height);
+        let out_view = prepared.out_view;
+        let out_canvas = prepared.out_canvas;
+        let (out_bw, out_bh) = (prepared.out_bw, prepared.out_bh);
         let (src_input, pending_canvas_view) = resolve_filter_canvas_input(
             &ore,
-            state,
+            &self.view_cache,
             scene_canvas,
             bg_ctx,
             "backdrop_filter failed to wrap scene canvas",
@@ -1720,7 +2099,8 @@ impl FilterGpuCache {
             let cm_opt = has_cm.then_some(spec.color_matrix);
             let _ = run_blur_chain(
                 &ore,
-                pipelines,
+                &pipelines,
+                &self.scratch_pool,
                 state,
                 &mut ubo_cursor,
                 &src_input,
@@ -1768,24 +2148,25 @@ impl FilterGpuCache {
             )?;
         }
 
-        let has_cached_canvases = {
-            let mut bg = state.bg_cache.borrow_mut();
-            if let Some(view) = pending_canvas_view {
-                insert_cached_canvas_view(
-                    &mut bg.cached_canvas_views,
-                    MAX_CACHED_FILTER_CANVAS_VIEWS,
-                    scene_canvas,
-                    view,
-                    bg_ctx.commit_token.cloned(),
-                );
-            }
-            !bg.cached_canvas_views.is_empty()
-                || bg
-                    .cached_bind_groups
-                    .iter()
-                    .any(|e| e.canvas_weaks.iter().any(Option::is_some))
-        };
-        if has_cached_canvases {
+        if let Some(view) = pending_canvas_view {
+            insert_cached_canvas_view(
+                &mut self.view_cache.borrow_mut().sample_views,
+                MAX_CACHED_SHARED_CANVAS_VIEWS,
+                scene_canvas,
+                view,
+                bg_ctx.commit_token.cloned(),
+            );
+        }
+        if !self.view_cache.borrow().is_empty() {
+            self.ensure_view_sweeper_registered(&ore);
+        }
+        if state
+            .bg_cache
+            .borrow()
+            .cached_bind_groups
+            .iter()
+            .any(CachedFilterBgEntry::has_any_weak)
+        {
             state.ensure_sweeper_registered(&ore);
         }
 
@@ -1826,14 +2207,14 @@ fn subrect_uv_and_bounds(
 
 fn resolve_filter_canvas_input(
     ore: &OreContextHandle,
-    state: &mut FilterSurfaceState,
+    view_cache: &Rc<RefCell<SharedCanvasViewCache>>,
     canvas: &RenderCanvasHandle,
     bg_ctx: FilterBgCacheCtx<'_>,
     err_msg: &str,
 ) -> Result<(FilterTexInput, Option<AnyResourceHandle>), String> {
     if bg_ctx.can_cache_canvas_views
         && let Some(hit) = lookup_cached_canvas_view(
-            &mut state.bg_cache.borrow_mut().cached_canvas_views,
+            &mut view_cache.borrow_mut().sample_views,
             canvas,
             bg_ctx.is_recording,
         )
@@ -1842,6 +2223,7 @@ fn resolve_filter_canvas_input(
             FilterTexInput {
                 view: hit,
                 canvas_weak: Some(Rc::downgrade(canvas)),
+                scratch_weak: None,
             },
             None,
         ));
@@ -1855,6 +2237,7 @@ fn resolve_filter_canvas_input(
         FilterTexInput {
             view: wrapped,
             canvas_weak: Some(Rc::downgrade(canvas)),
+            scratch_weak: None,
         },
         pending,
     ))
@@ -1864,11 +2247,13 @@ fn resolve_filter_canvas_input(
 /// Gaussian blur (with optional fused 5x4 color matrix on the vertical pass)
 /// using targets pre-planned for the frame by [`prepare_filter_targets`].
 /// Writes into `dest` (`(view, active_w, active_h, backing_w, backing_h)`) if
-/// provided, or into `state.ping_b`, returning `(view, active_w, active_h, backing_w, backing_h)`.
+/// provided, or into `scratch.ping_b`, returning
+/// `(view, scratch_liveness, active_w, active_h, backing_w, backing_h)`.
 #[allow(clippy::too_many_arguments)]
 fn run_blur_chain(
     ore: &OreContextHandle,
     pipelines: &CompiledFilterPipelines,
+    scratch: &FilterScratchPool,
     state: &mut FilterSurfaceState,
     ubo_cursor: &mut usize,
     src_input: &FilterTexInput,
@@ -1879,7 +2264,7 @@ fn run_blur_chain(
     fused_cm: Option<ColorMatrix5x4>,
     dest: Option<(&AnyResourceHandle, u32, u32, u32, u32)>,
     bg_ctx: FilterBgCacheCtx<'_>,
-) -> Result<(AnyResourceHandle, u32, u32, u32, u32), String> {
+) -> Result<(AnyResourceHandle, Option<Weak<()>>, u32, u32, u32, u32), String> {
     let k = schedule.decimation_k as usize;
 
     // 1. Power-of-2 tent/box decimation pyramid (crops ROI directly on pass 0).
@@ -1891,10 +2276,11 @@ fn run_blur_chain(
     if k > 0 {
         let target_dims = build_downsample_dims(cur_w, cur_h, k);
         for (level, &(dw, dh)) in target_dims.iter().enumerate() {
-            let (dst_view, dst_bw, dst_bh) = state
+            let (dst_view, dst_liveness, dst_bw, dst_bh) = scratch
                 .downsample_chain
                 .get(level)
-                .map(|t| (t.view.clone(), t.width, t.height))
+                .and_then(Option::as_ref)
+                .map(|t| (t.view.clone(), Rc::downgrade(&t.liveness), t.width, t.height))
                 .ok_or_else(|| "css_filter missing downsample level target".to_owned())?;
             let step_u = 0.5 * cur_uv_rect[2] / cur_w.max(1) as f32;
             let step_v = 0.5 * cur_uv_rect[3] / cur_h.max(1) as f32;
@@ -1929,7 +2315,7 @@ fn run_blur_chain(
                 &ubo_data,
                 bg_ctx,
             )?;
-            cur_input = FilterTexInput::scratch(dst_view);
+            cur_input = FilterTexInput::scratch(dst_view, dst_liveness);
             cur_w = dw;
             cur_h = dh;
             let (next_uv_rect, _) = subrect_uv_and_bounds(dw, dh, dst_bw, dst_bh);
@@ -1937,11 +2323,11 @@ fn run_blur_chain(
         }
     }
 
-    // 2. Horizontal separable Gaussian pass -> `state.ping_a` at active `(cur_w, cur_h)`.
-    let (ping_a_view, ping_a_bw, ping_a_bh) = state
+    // 2. Horizontal separable Gaussian pass -> `scratch.ping_a` at active `(cur_w, cur_h)`.
+    let (ping_a_view, ping_a_liveness, ping_a_bw, ping_a_bh) = scratch
         .ping_a
         .as_ref()
-        .map(|t| (t.view.clone(), t.width, t.height))
+        .map(|t| (t.view.clone(), Rc::downgrade(&t.liveness), t.width, t.height))
         .ok_or_else(|| "css_filter missing horizontal blur scratch target".to_owned())?;
 
     let texel_u = cur_uv_rect[2] / cur_w.max(1) as f32;
@@ -1994,14 +2380,23 @@ fn run_blur_chain(
     )?;
 
     // 3. Vertical separable Gaussian pass (with optional fused 5x4 color matrix) -> final view.
-    let (final_view, final_aw, final_ah, final_bw, final_bh) =
+    let (final_view, final_liveness, final_aw, final_ah, final_bw, final_bh) =
         if let Some((dst, aw, ah, bw, bh)) = dest {
-            (dst.clone(), aw, ah, bw, bh)
+            (dst.clone(), None, aw, ah, bw, bh)
         } else {
-            state
+            scratch
                 .ping_b
                 .as_ref()
-                .map(|t| (t.view.clone(), cur_w, cur_h, t.width, t.height))
+                .map(|t| {
+                    (
+                        t.view.clone(),
+                        Some(Rc::downgrade(&t.liveness)),
+                        cur_w,
+                        cur_h,
+                        t.width,
+                        t.height,
+                    )
+                })
                 .ok_or_else(|| "css_filter missing vertical blur scratch target".to_owned())?
         };
 
@@ -2025,7 +2420,7 @@ fn run_blur_chain(
         shadow_color: [0.0; 4],
         shadow_params: [0.0; 4],
     };
-    let ping_a_input = FilterTexInput::scratch(ping_a_view);
+    let ping_a_input = FilterTexInput::scratch(ping_a_view, ping_a_liveness);
     run_single_tex_pass(
         ore,
         &pipelines.gaussian,
@@ -2042,7 +2437,14 @@ fn run_blur_chain(
         bg_ctx,
     )?;
 
-    Ok((final_view, final_aw, final_ah, final_bw, final_bh))
+    Ok((
+        final_view,
+        final_liveness,
+        final_aw,
+        final_ah,
+        final_bw,
+        final_bh,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2181,6 +2583,10 @@ fn run_filter_tex_pass(
                         src_input.canvas_weak.clone(),
                         aux_input.and_then(|a| a.canvas_weak.clone()),
                     ],
+                    scratch_weaks: [
+                        src_input.scratch_weak.clone(),
+                        aux_input.and_then(|a| a.scratch_weak.clone()),
+                    ],
                     commit_token: bg_ctx.commit_token.cloned(),
                 });
             }
@@ -2198,7 +2604,7 @@ fn run_filter_tex_pass(
         dst_backing_h,
     )?;
     if let Some(entry) = pending_entry {
-        if entry.canvas_weaks.iter().any(Option::is_some) {
+        if entry.has_any_weak() {
             state.ensure_sweeper_registered(ore);
         }
         let mut bg_cache = state.bg_cache.borrow_mut();
@@ -2464,14 +2870,26 @@ fn planned_backing_bytes(
     }
 }
 
-/// Plans and ensures all retained GPU targets for one filter invocation once per
-/// frame while strictly enforcing `retained_budget` across actual backing sizes
-/// (both growth and reuse), falling back to exact active dimensions whenever
-/// bucketed headroom would exceed `retained_budget`.
+struct PreparedFilterOutput {
+    out_view: AnyResourceHandle,
+    out_canvas: RenderCanvasHandle,
+    out_bw: u32,
+    out_bh: u32,
+    allocated_surface_resource: bool,
+}
+
+/// Plans and ensures all output and shared intermediate scratch GPU targets for
+/// one filter invocation while strictly enforcing `retained_budget` across
+/// actual backing sizes, leasing transient outputs from `output_pool` when
+/// `!retain_output` and sharing intermediate scratch across all filters on
+/// [`FilterGpuCache`].
 #[allow(clippy::too_many_arguments)]
-fn prepare_filter_targets(
+fn prepare_filter_targets<'p>(
     factory: &mut dyn Factory,
     ore: &OreContextHandle,
+    scratch: &mut FilterScratchPool,
+    view_cache: &Rc<RefCell<SharedCanvasViewCache>>,
+    view_sweeper_registry: &mut Option<Weak<RefCell<SharedCanvasBindGroupRegistry>>>,
     state: &mut FilterSurfaceState,
     output_req: (u32, u32),
     shadow_tmp_req: Option<(u32, u32)>,
@@ -2481,43 +2899,44 @@ fn prepare_filter_targets(
     format: TextureFormat,
     max_dim: u32,
     retained_budget: u64,
-) -> Result<bool, String> {
-    // Drop scratch-referencing cached bind groups BEFORE releasing unused
-    // scratch targets (consumer-before-producer drop order).
-    let dropping_unused_scratch = state.downsample_chain.len() > downsample_reqs.len()
-        || (shadow_tmp_req.is_none() && state.shadow_tmp.is_some())
-        || (ping_a_req.is_none() && state.ping_a.is_some())
-        || (ping_b_req.is_none() && state.ping_b.is_some());
-    if dropping_unused_scratch {
-        state
-            .bg_cache
-            .borrow_mut()
-            .cached_bind_groups
-            .retain(|entry| !entry.uses_scratch_view());
+    bg_ctx: FilterBgCacheCtx<'_>,
+    mut output_pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+    retain_output: bool,
+) -> Result<PreparedFilterOutput, String> {
+    scratch.ensure_ore(ore, format);
+    scratch.prune_abandoned(bg_ctx.is_recording, bg_ctx.commit_token, ore);
+
+    // In standalone (unmanaged) mode, reclaim unused scratch slots immediately
+    // when blur/drop-shadow disables or decimation depth drops. In scene-managed
+    // mode (`FilterGpuCache::begin_frame`), preserve sibling scratch slots across
+    // calls in the same frame and only trim unused-this-frame slots on budget pressure.
+    if !scratch.managed_frames {
+        let mut retired = Vec::new();
+        while scratch.downsample_chain.len() > downsample_reqs.len() {
+            if let Some(Some(old)) = scratch.downsample_chain.pop() {
+                retired.push(old);
+            }
+        }
+        if shadow_tmp_req.is_none()
+            && let Some(old) = scratch.shadow_tmp.take()
+        {
+            retired.push(old);
+        }
+        if ping_a_req.is_none()
+            && let Some(old) = scratch.ping_a.take()
+        {
+            retired.push(old);
+        }
+        if ping_b_req.is_none()
+            && let Some(old) = scratch.ping_b.take()
+        {
+            retired.push(old);
+        }
+        retire_scratch_entries(Some(ore), retired);
     }
 
-    // Release unused scratch targets first so disabling blur/drop-shadow or
-    // lowering decimation depth reclaims VRAM before allocating replacements.
-    state.downsample_chain.truncate(downsample_reqs.len());
-    if shadow_tmp_req.is_none() {
-        state.shadow_tmp = None;
-    }
-    if ping_a_req.is_none() {
-        state.ping_a = None;
-    }
-    if ping_b_req.is_none() {
-        state.ping_b = None;
-    }
-
-    let output_prev = state.output.as_ref().map(|t| {
-        (
-            t.width,
-            t.height,
-            t.active_width,
-            t.active_height,
-            t.shrink_streak,
-        )
-    });
+    let managed = scratch.managed_frames;
+    let now_frame = scratch.frame_counter;
     let scratch_prev = |slot: Option<&ScratchTex>| {
         slot.map(|s| {
             (
@@ -2529,43 +2948,101 @@ fn prepare_filter_targets(
             )
         })
     };
-    let shadow_prev = scratch_prev(state.shadow_tmp.as_ref());
-    let ping_a_prev = scratch_prev(state.ping_a.as_ref());
-    let ping_b_prev = scratch_prev(state.ping_b.as_ref());
+    let shadow_prev = scratch_prev(scratch.shadow_tmp.as_ref());
+    let ping_a_prev = scratch_prev(scratch.ping_a.as_ref());
+    let ping_b_prev = scratch_prev(scratch.ping_b.as_ref());
+
+    let plan_scratch_slot = |slot: Option<&ScratchTex>,
+                             w: u32,
+                             h: u32,
+                             policy: Option<CapacityReusePolicy>| {
+        let req_w = w.max(1);
+        let req_h = h.max(1);
+        let prev = scratch_prev(slot);
+        if managed
+            && let Some(s) = slot
+            && policy.is_some()
+        {
+            if s.width >= req_w && s.height >= req_h {
+                // Never shrink mid-frame in managed mode; `begin_frame` handles
+                // shrinking against the full-frame high-water mark.
+                return BucketedTargetDecision::Reuse {
+                    new_shrink_streak: s.shrink_streak,
+                };
+            }
+            if s.created_frame == now_frame {
+                // Same-frame sibling growth (cold Frame 0 high-water discovery):
+                // cover both earlier and current siblings at exact union bounds
+                // without speculative growth padding or 60-frame settle churn.
+                let union_w = req_w.max(s.width).min(max_dim.max(req_w));
+                let union_h = req_h.max(s.height).min(max_dim.max(req_h));
+                if rgba_bytes(union_w, union_h) <= retained_budget {
+                    return BucketedTargetDecision::Allocate {
+                        backing_w: union_w,
+                        backing_h: union_h,
+                    };
+                }
+            }
+        }
+        plan_bucketed_target(prev, req_w, req_h, max_dim, retained_budget, policy)
+    };
+
+    let use_transient_output = !retain_output && output_pool.is_some();
+    let output_prev = if use_transient_output {
+        None
+    } else {
+        state.output.as_ref().map(|t| {
+            (
+                t.width,
+                t.height,
+                t.active_width,
+                t.active_height,
+                t.shrink_streak,
+            )
+        })
+    };
 
     let plan_set = |policy: Option<CapacityReusePolicy>| {
-        let out_dec = plan_bucketed_target(
-            output_prev,
-            output_req.0,
-            output_req.1,
-            max_dim,
-            retained_budget,
-            policy,
-        );
+        let out_dec = if use_transient_output {
+            BucketedTargetDecision::Allocate {
+                backing_w: output_req.0.max(1),
+                backing_h: output_req.1.max(1),
+            }
+        } else {
+            plan_bucketed_target(
+                output_prev,
+                output_req.0,
+                output_req.1,
+                max_dim,
+                retained_budget,
+                policy,
+            )
+        };
         let mut total_bytes = planned_backing_bytes(output_prev, out_dec);
 
         let shadow_dec = shadow_tmp_req.map(|(w, h)| {
-            let d = plan_bucketed_target(shadow_prev, w, h, max_dim, retained_budget, policy);
+            let d = plan_scratch_slot(scratch.shadow_tmp.as_ref(), w, h, policy);
             total_bytes = total_bytes.saturating_add(planned_backing_bytes(shadow_prev, d));
             d
         });
 
         let mut ds_decs = Vec::with_capacity(downsample_reqs.len());
         for (level, &(w, h)) in downsample_reqs.iter().enumerate() {
-            let prev = scratch_prev(state.downsample_chain.get(level));
-            let d = plan_bucketed_target(prev, w, h, max_dim, retained_budget, policy);
+            let slot = scratch.downsample_chain.get(level).and_then(Option::as_ref);
+            let prev = scratch_prev(slot);
+            let d = plan_scratch_slot(slot, w, h, policy);
             total_bytes = total_bytes.saturating_add(planned_backing_bytes(prev, d));
             ds_decs.push(d);
         }
 
         let ping_a_dec = ping_a_req.map(|(w, h)| {
-            let d = plan_bucketed_target(ping_a_prev, w, h, max_dim, retained_budget, policy);
+            let d = plan_scratch_slot(scratch.ping_a.as_ref(), w, h, policy);
             total_bytes = total_bytes.saturating_add(planned_backing_bytes(ping_a_prev, d));
             d
         });
 
         let ping_b_dec = ping_b_req.map(|(w, h)| {
-            let d = plan_bucketed_target(ping_b_prev, w, h, max_dim, retained_budget, policy);
+            let d = plan_scratch_slot(scratch.ping_b.as_ref(), w, h, policy);
             total_bytes = total_bytes.saturating_add(planned_backing_bytes(ping_b_prev, d));
             d
         });
@@ -2579,102 +3056,174 @@ fn prepare_filter_targets(
         // memory over the unified 64 MiB budget; fall back cleanly to exact sizes.
         plan = plan_set(None);
     }
-    let (out_dec, shadow_dec, ds_decs, ping_a_dec, ping_b_dec, _) = plan;
+    let (out_dec, shadow_dec, ds_decs, ping_a_dec, ping_b_dec, planned_total_bytes) = plan;
+    let active_scratch_bytes =
+        planned_total_bytes.saturating_sub(planned_backing_bytes(output_prev, out_dec));
 
-    let reallocating_existing_scratch = matches!(
-        (state.shadow_tmp.is_some(), shadow_dec),
-        (true, Some(BucketedTargetDecision::Allocate { .. }))
-    ) || matches!(
-        (state.ping_a.is_some(), ping_a_dec),
-        (true, Some(BucketedTargetDecision::Allocate { .. }))
-    ) || matches!(
-        (state.ping_b.is_some(), ping_b_dec),
-        (true, Some(BucketedTargetDecision::Allocate { .. }))
-    ) || ds_decs
-        .iter()
-        .take(state.downsample_chain.len())
-        .any(|d| matches!(d, BucketedTargetDecision::Allocate { .. }));
-    if reallocating_existing_scratch {
-        state
-            .bg_cache
-            .borrow_mut()
-            .cached_bind_groups
-            .retain(|entry| !entry.uses_scratch_view());
+    if managed {
+        let scratch_cap = retained_budget.saturating_sub(rgba_bytes(output_req.0, output_req.1));
+        scratch.trim_unused_this_frame_for_budget(ore, scratch_cap);
     }
 
-    let mut allocated_any = apply_retained_target_decision(
+    // Prepare shared intermediate scratch slots first, retiring any replaced
+    // scratch textures in strict BG -> View -> Texture order.
+    let now_frame = scratch.frame_counter;
+    let commit_token_owned = bg_ctx.commit_token.cloned();
+    let mut retired_scratch = Vec::new();
+    {
+        let mut ctx = ore.borrow_mut();
+        if let (Some((w, h)), Some(dec)) = (shadow_tmp_req, shadow_dec) {
+            apply_scratch_decision(
+                &mut *ctx,
+                &mut scratch.shadow_tmp,
+                w,
+                h,
+                dec,
+                format,
+                now_frame,
+                commit_token_owned.as_ref(),
+                &mut retired_scratch,
+            )?;
+        }
+        if scratch.downsample_chain.len() < downsample_reqs.len() {
+            scratch
+                .downsample_chain
+                .resize_with(downsample_reqs.len(), || None);
+        }
+        for (level, (&(w, h), &dec)) in downsample_reqs.iter().zip(ds_decs.iter()).enumerate() {
+            apply_scratch_decision(
+                &mut *ctx,
+                &mut scratch.downsample_chain[level],
+                w,
+                h,
+                dec,
+                format,
+                now_frame,
+                commit_token_owned.as_ref(),
+                &mut retired_scratch,
+            )?;
+        }
+        if let (Some((w, h)), Some(dec)) = (ping_a_req, ping_a_dec) {
+            apply_scratch_decision(
+                &mut *ctx,
+                &mut scratch.ping_a,
+                w,
+                h,
+                dec,
+                format,
+                now_frame,
+                commit_token_owned.as_ref(),
+                &mut retired_scratch,
+            )?;
+        }
+        if let (Some((w, h)), Some(dec)) = (ping_b_req, ping_b_dec) {
+            apply_scratch_decision(
+                &mut *ctx,
+                &mut scratch.ping_b,
+                w,
+                h,
+                dec,
+                format,
+                now_frame,
+                commit_token_owned.as_ref(),
+                &mut retired_scratch,
+            )?;
+        }
+    }
+    retire_scratch_entries(Some(ore), retired_scratch);
+
+    // Prepare output target: lease transient output from `output_pool` when
+    // `!retain_output`, falling back cleanly to `state.output` if pool is full
+    // mid-frame or unavailable.
+    if use_transient_output
+        && let Some(pool) = output_pool.as_deref_mut()
+        && let Some(host) = factory.canvas_content_host()
+    {
+        let output_budget = retained_budget.saturating_sub(active_scratch_bytes);
+        if let Some((canvas, out_bw, out_bh)) = pool.acquire_bucketed_canvas(
+            &mut *host.borrow_mut(),
+            output_req.0,
+            output_req.1,
+            max_dim,
+            output_budget,
+        ) {
+            if let Some(old) = state.output.take() {
+                recycle_retained_target(old, Some(pool));
+            }
+            let out_view = match resolve_cached_canvas_color_view(
+                factory,
+                ore,
+                view_cache,
+                view_sweeper_registry,
+                &canvas,
+                bg_ctx.is_recording,
+                bg_ctx.can_cache_canvas_views,
+                bg_ctx.commit_token,
+                "css_filter pooled output canvas could not be wrapped",
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    pool.release_unused_canvas(&canvas);
+                    return Err(e);
+                }
+            };
+            return Ok(PreparedFilterOutput {
+                out_view,
+                out_canvas: canvas,
+                out_bw,
+                out_bh,
+                allocated_surface_resource: false,
+            });
+        }
+    }
+
+    // Retained output path (static leaf-image cache, direct non-pooled callers,
+    // or pool-exhausted fallback).
+    let fallback_out_dec = if use_transient_output {
+        let cur_prev = state.output.as_ref().map(|t| {
+            (
+                t.width,
+                t.height,
+                t.active_width,
+                t.active_height,
+                t.shrink_streak,
+            )
+        });
+        let output_budget = retained_budget.saturating_sub(active_scratch_bytes);
+        plan_bucketed_target(
+            cur_prev,
+            output_req.0,
+            output_req.1,
+            max_dim,
+            output_budget,
+            Some(CapacityReusePolicy::FILTER_TARGET),
+        )
+    } else {
+        out_dec
+    };
+    let allocated_surface_resource = apply_retained_target_decision_with_pool(
         factory,
         ore,
         &mut state.output,
         output_req.0,
         output_req.1,
-        out_dec,
+        fallback_out_dec,
+        output_pool,
     )?;
-
-    let mut ctx = ore.borrow_mut();
-    if let (Some((w, h)), Some(dec)) = (shadow_tmp_req, shadow_dec)
-        && apply_scratch_decision(&mut *ctx, &mut state.shadow_tmp, w, h, dec, format)?
-    {
-        allocated_any = true;
-    }
-    for (level, (&(w, h), &dec)) in downsample_reqs.iter().zip(ds_decs.iter()).enumerate() {
-        let req_w = w.max(1);
-        let req_h = h.max(1);
-        if let Some(existing) = state.downsample_chain.get_mut(level) {
-            match dec {
-                BucketedTargetDecision::Reuse { new_shrink_streak } => {
-                    existing.active_width = req_w;
-                    existing.active_height = req_h;
-                    existing.shrink_streak = new_shrink_streak;
-                }
-                BucketedTargetDecision::Allocate {
-                    backing_w,
-                    backing_h,
-                } => {
-                    *existing = match make_scratch_tex(
-                        &mut *ctx, backing_w, backing_h, req_w, req_h, format,
-                    ) {
-                        Ok(t) => t,
-                        Err(_) if backing_w != req_w || backing_h != req_h => {
-                            make_scratch_tex(&mut *ctx, req_w, req_h, req_w, req_h, format)?
-                        }
-                        Err(e) => return Err(e),
-                    };
-                    allocated_any = true;
-                }
-            }
-        } else {
-            let (bw, bh) = match dec {
-                BucketedTargetDecision::Allocate {
-                    backing_w,
-                    backing_h,
-                } => (backing_w, backing_h),
-                BucketedTargetDecision::Reuse { .. } => (req_w, req_h),
-            };
-            let tex = match make_scratch_tex(&mut *ctx, bw, bh, req_w, req_h, format) {
-                Ok(t) => t,
-                Err(_) if bw != req_w || bh != req_h => {
-                    make_scratch_tex(&mut *ctx, req_w, req_h, req_w, req_h, format)?
-                }
-                Err(e) => return Err(e),
-            };
-            state.downsample_chain.push(tex);
-            allocated_any = true;
-        }
-    }
-    if let (Some((w, h)), Some(dec)) = (ping_a_req, ping_a_dec)
-        && apply_scratch_decision(&mut *ctx, &mut state.ping_a, w, h, dec, format)?
-    {
-        allocated_any = true;
-    }
-    if let (Some((w, h)), Some(dec)) = (ping_b_req, ping_b_dec)
-        && apply_scratch_decision(&mut *ctx, &mut state.ping_b, w, h, dec, format)?
-    {
-        allocated_any = true;
-    }
-    Ok(allocated_any)
+    let out_target = state
+        .output
+        .as_ref()
+        .ok_or_else(|| "css_filter output target missing".to_owned())?;
+    Ok(PreparedFilterOutput {
+        out_view: out_target.view.clone(),
+        out_canvas: out_target.canvas.clone(),
+        out_bw: out_target.width,
+        out_bh: out_target.height,
+        allocated_surface_resource,
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_scratch_decision(
     ctx: &mut dyn ContextApi,
     slot: &mut Option<ScratchTex>,
@@ -2682,6 +3231,9 @@ fn apply_scratch_decision(
     height: u32,
     decision: BucketedTargetDecision,
     format: TextureFormat,
+    now_frame: u64,
+    commit_token: Option<&Arc<AtomicBool>>,
+    retired: &mut Vec<ScratchTex>,
 ) -> Result<bool, String> {
     let req_w = width.max(1);
     let req_h = height.max(1);
@@ -2691,6 +3243,10 @@ fn apply_scratch_decision(
                 s.active_width = req_w;
                 s.active_height = req_h;
                 s.shrink_streak = new_shrink_streak;
+                s.used_this_frame = true;
+                s.last_used_frame = now_frame;
+                s.frame_max_w = s.frame_max_w.max(req_w);
+                s.frame_max_h = s.frame_max_h.max(req_h);
                 return Ok(false);
             }
         }
@@ -2698,20 +3254,39 @@ fn apply_scratch_decision(
             backing_w,
             backing_h,
         } => {
-            let tex = match make_scratch_tex(ctx, backing_w, backing_h, req_w, req_h, format) {
+            let tex = match make_scratch_tex(
+                ctx,
+                backing_w,
+                backing_h,
+                req_w,
+                req_h,
+                format,
+                now_frame,
+                commit_token.cloned(),
+            ) {
                 Ok(t) => t,
-                Err(_) if backing_w != req_w || backing_h != req_h => {
-                    make_scratch_tex(ctx, req_w, req_h, req_w, req_h, format)?
-                }
+                Err(_) if backing_w != req_w || backing_h != req_h => make_scratch_tex(
+                    ctx,
+                    req_w,
+                    req_h,
+                    req_w,
+                    req_h,
+                    format,
+                    now_frame,
+                    commit_token.cloned(),
+                )?,
                 Err(e) => return Err(e),
             };
-            *slot = Some(tex);
+            if let Some(old) = slot.replace(tex) {
+                retired.push(old);
+            }
             return Ok(true);
         }
     }
     Err("css_filter scratch reuse missed existing slot".to_owned())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_scratch_tex(
     ctx: &mut dyn ContextApi,
     backing_w: u32,
@@ -2719,6 +3294,8 @@ fn make_scratch_tex(
     active_w: u32,
     active_h: u32,
     format: TextureFormat,
+    now_frame: u64,
+    commit_token: Option<Arc<AtomicBool>>,
 ) -> Result<ScratchTex, String> {
     let bw = backing_w.max(1);
     let bh = backing_h.max(1);
@@ -2737,6 +3314,7 @@ fn make_scratch_tex(
         "css_filter scratch view",
     )?;
     Ok(ScratchTex {
+        liveness: Rc::new(()),
         view,
         _texture: tex,
         width: bw,
@@ -2744,6 +3322,12 @@ fn make_scratch_tex(
         active_width: aw,
         active_height: ah,
         shrink_streak: 0,
+        frame_max_w: aw,
+        frame_max_h: ah,
+        used_this_frame: true,
+        created_frame: now_frame,
+        last_used_frame: now_frame,
+        commit_token,
     })
 }
 
@@ -3779,6 +4363,8 @@ mod tests {
         struct SpyStats {
             bind_groups: usize,
             wrap_canvas_sample: usize,
+            wrap_canvas_color: usize,
+            textures: usize,
             draws: Rc<Cell<usize>>,
             next_id: u32,
             last_canvas_tex_id: u32,
@@ -3857,6 +4443,7 @@ mod tests {
             }
             fn makeTexture(&mut self, desc: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
                 let id = self.alloc();
+                self.stats.borrow_mut().textures += 1;
                 Some(
                     ResourceHandle::new_texture(
                         None,
@@ -3980,6 +4567,7 @@ mod tests {
                 &mut self,
                 info: CanvasTextureInfo,
             ) -> Option<AnyResourceHandle> {
+                self.stats.borrow_mut().wrap_canvas_color += 1;
                 let tex = self.makeTexture(&TextureDesc {
                     width: info.width.max(1),
                     height: info.height.max(1),
@@ -4376,7 +4964,7 @@ mod tests {
                 .execute_element_filter(&mut factory, &mut state, &src_a, None, &blur_shadow_spec)
                 .expect("sessionless f0");
             assert!(state.bg_cache.borrow().cached_bind_groups.is_empty());
-            assert!(state.bg_cache.borrow().cached_canvas_views.is_empty());
+            assert!(cache.view_cache.borrow().sample_views.is_empty());
 
             // 2. Cold Frame 0 with commit token: wraps src_a once and creates pass BGs.
             let tok0 = Arc::new(AtomicBool::new(false));
@@ -4469,7 +5057,7 @@ mod tests {
                 "warm frame after pruning dropped canvas must hit src_b cache with 0 BGs"
             );
             assert_eq!(
-                state.bg_cache.borrow().cached_canvas_views.len(),
+                cache.view_cache.borrow().sample_views.len(),
                 1,
                 "dropped canvas weak view must be pruned immediately"
             );
@@ -4511,7 +5099,14 @@ mod tests {
                 "dead-canvas sweep must drop BindGroup -> TextureView -> Texture in order; destroyed={destroyed:?}"
             );
             assert!(culled_state.bg_cache.borrow().cached_bind_groups.is_empty());
-            assert!(culled_state.bg_cache.borrow().cached_canvas_views.is_empty());
+            assert!(
+                !cache
+                    .view_cache
+                    .borrow()
+                    .sample_views
+                    .iter()
+                    .any(|e| e.canvas.strong_count() == 0)
+            );
 
             // Also verify auto-sweep when a sibling filter executes on the next frame!
             let culled_src2 = make_canvas(96, 96, 1502);
@@ -4541,9 +5136,9 @@ mod tests {
                 "sibling filter on next frame must auto-sweep culled filter surface's dead canvas backing"
             );
 
-            // 7. Strict LRU bounds under churn (30 distinct canvases) + clean scratch/teardown drop!
+            // 7. Strict LRU bounds under churn (40 distinct canvases) + clean scratch/teardown drop!
             let mut live_canvases = Vec::new();
-            for i in 0..30usize {
+            for i in 0..40usize {
                 let c = make_canvas(64, 64, 2000 + i);
                 let tok = Arc::new(AtomicBool::new(false));
                 *token_slot.borrow_mut() = Some(Arc::clone(&tok));
@@ -4552,12 +5147,13 @@ mod tests {
                     .expect("churn");
                 tok.store(true, Ordering::Release);
                 live_canvases.push(c);
-                assert!(state.bg_cache.borrow().cached_canvas_views.len() <= MAX_CACHED_FILTER_CANVAS_VIEWS);
+                assert!(
+                    cache.view_cache.borrow().sample_views.len() <= MAX_CACHED_SHARED_CANVAS_VIEWS
+                );
                 assert!(state.bg_cache.borrow().cached_bind_groups.len() <= MAX_CACHED_FILTER_BGS);
             }
             state.release_scratch();
             assert!(state.bg_cache.borrow().cached_bind_groups.is_empty());
-            assert!(state.bg_cache.borrow().cached_canvas_views.is_empty());
             state.clear();
             assert!(state.output_canvas().is_none());
 
@@ -4694,7 +5290,7 @@ mod tests {
             let vk_bgs_f0 = vk_stats.borrow().bind_groups;
             let vk_wraps_f0 = vk_stats.borrow().wrap_canvas_sample;
             assert!(vk_bgs_f0 >= 3, "blur k>=1 uses >=3 passes");
-            assert!(vk_state.bg_cache.borrow().cached_canvas_views.is_empty());
+            assert!(vk_cache.view_cache.borrow().sample_views.is_empty());
 
             let tok_vk1 = Arc::new(AtomicBool::new(false));
             *token_slot.borrow_mut() = Some(Arc::clone(&tok_vk1));
@@ -4712,6 +5308,285 @@ mod tests {
                 vk_bgs_f0 + 1,
                 "Vulkan must still hit cached BindGroups for all internal scratch passes (only pass 0 rebuilds)"
             );
+        }
+
+        // 9. Pooled transient filter outputs + shared FilterScratchPool across 8 siblings,
+        //    mount/unmount churn, culled-sibling scratch sweep, and idle TTL eviction!
+        if let Some(target) = non_vulkan_target {
+            struct SimpleTestPool {
+                available: Vec<RenderCanvasHandle>,
+                in_use: Vec<RenderCanvasHandle>,
+                allocs: usize,
+                next_id: usize,
+            }
+            impl SimpleTestPool {
+                fn new() -> Self {
+                    Self {
+                        available: Vec::new(),
+                        in_use: Vec::new(),
+                        allocs: 0,
+                        next_id: 90_000,
+                    }
+                }
+                fn begin_frame(&mut self) {
+                    let mut still = Vec::new();
+                    for c in self.in_use.drain(..) {
+                        if Rc::strong_count(&c) == 1 {
+                            self.available.push(c);
+                        } else {
+                            still.push(c);
+                        }
+                    }
+                    self.in_use = still;
+                }
+            }
+            impl crate::RenderCanvasPool for SimpleTestPool {
+                fn acquire_bucketed_canvas(
+                    &mut self,
+                    _host: &mut dyn crate::DeferredCanvasHost,
+                    width: u32,
+                    height: u32,
+                    _max_dim: u32,
+                    _max_bucket_bytes: u64,
+                ) -> Option<(RenderCanvasHandle, u32, u32)> {
+                    if let Some(pos) = self.available.iter().position(|c| {
+                        let b = c.borrow();
+                        b.width() >= width && b.height() >= height && Rc::strong_count(c) == 1
+                    }) {
+                        let c = self.available.remove(pos);
+                        let (w, h) = {
+                            let b = c.borrow();
+                            (b.width(), b.height())
+                        };
+                        let h_out = Rc::clone(&c);
+                        self.in_use.push(c);
+                        return Some((h_out, w, h));
+                    }
+                    self.allocs += 1;
+                    self.next_id += 1;
+                    let c = make_canvas(width, height, self.next_id);
+                    let h_out = Rc::clone(&c);
+                    self.in_use.push(c);
+                    Some((h_out, width, height))
+                }
+                fn acquire_exact_canvas(
+                    &mut self,
+                    host: &mut dyn crate::DeferredCanvasHost,
+                    width: u32,
+                    height: u32,
+                ) -> Option<RenderCanvasHandle> {
+                    self.acquire_bucketed_canvas(host, width, height, 4096, u64::MAX)
+                        .map(|(c, _, _)| c)
+                }
+                fn release_unused_canvas(&mut self, canvas: &RenderCanvasHandle) {
+                    if let Some(pos) = self.in_use.iter().position(|c| Rc::ptr_eq(c, canvas)) {
+                        let c = self.in_use.remove(pos);
+                        self.available.push(c);
+                    }
+                }
+                fn take_retained_canvas(
+                    &mut self,
+                    width: u32,
+                    height: u32,
+                    _allow_oversized: bool,
+                    _max_bucket_bytes: u64,
+                ) -> Option<(RenderCanvasHandle, u32, u32)> {
+                    let pos = self.available.iter().position(|c| {
+                        let b = c.borrow();
+                        b.width() == width && b.height() == height && Rc::strong_count(c) == 1
+                    })?;
+                    let c = self.available.remove(pos);
+                    Some((c, width, height))
+                }
+                fn recycle_retained_canvas(&mut self, canvas: RenderCanvasHandle) {
+                    if Rc::strong_count(&canvas) == 1 {
+                        self.available.push(canvas);
+                    } else {
+                        self.in_use.push(canvas);
+                    }
+                }
+            }
+
+            let pool_stream = RegisteredStream::new();
+            let pool_stats = Rc::new(RefCell::new(SpyStats::default()));
+            let pool_ore: OreContextHandle = Rc::new(RefCell::new(BgSpyOre {
+                base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+                target,
+                recording: true,
+                stats: Rc::clone(&pool_stats),
+                stream: Rc::clone(&pool_stream.stream),
+            }));
+            let mut factory = TestFactory {
+                inner: crate::NullFactory,
+                ore: Rc::clone(&pool_ore),
+                host: Rc::clone(&host),
+                next_canvas_id: 200,
+                ephemeral_ore: false,
+                frame_id: None,
+            };
+            let mut cache = FilterGpuCache::new();
+            let mut pool = SimpleTestPool::new();
+            let spec = CssFilterSpec {
+                blur_px: 12.0,
+                color_matrix: ColorMatrix5x4::saturate(1.2),
+                drop_shadow: Some(DropShadowSpec {
+                    offset_x_px: 0.0,
+                    offset_y_px: 4.0,
+                    blur_px: 6.0,
+                    color: 0x8000_0000,
+                }),
+                min_decimation_k: 0,
+            };
+            let sources: Vec<RenderCanvasHandle> = (0..8)
+                .map(|i| make_canvas(128, 128, 7000 + i))
+                .collect();
+            let mut states: Vec<FilterSurfaceState> =
+                (0..8).map(|_| FilterSurfaceState::default()).collect();
+
+            // Frame 0: warm 8 sibling blurred+shadowed filters sharing ONE scratch pyramid!
+            pool.begin_frame();
+            cache.begin_frame();
+            let tok0 = Arc::new(AtomicBool::new(false));
+            *token_slot.borrow_mut() = Some(Arc::clone(&tok0));
+            let mut f0_outputs = Vec::new();
+            for (st, src) in states.iter_mut().zip(sources.iter()) {
+                let out = cache
+                    .execute_element_filter_with_pool(
+                        &mut factory,
+                        st,
+                        src,
+                        None,
+                        &spec,
+                        Some(&mut pool),
+                        false,
+                    )
+                    .expect("pooled f0")
+                    .expect("pooled f0 output");
+                assert_eq!(st.retained_bytes(), 0, "transient pooled filter retains 0 private output bytes");
+                f0_outputs.push(out.canvas);
+            }
+            tok0.store(true, Ordering::Release);
+            drop(f0_outputs);
+            assert_eq!(pool.allocs, 8, "8 simultaneous sibling outputs leased on Frame 0");
+            assert!(cache.has_scratch() && cache.scratch_retained_bytes() > 0);
+            let warm_tex_base = pool_stats.borrow().textures;
+            let warm_bgs_base = pool_stats.borrow().bind_groups;
+            let warm_sample_wraps_base = pool_stats.borrow().wrap_canvas_sample;
+            let warm_color_wraps_base = pool_stats.borrow().wrap_canvas_color;
+
+            // Frames 1..=3 (steady 8 siblings): 0 warm canvas allocs, 0 warm scratch textures,
+            // 0 warm BindGroups, 0 warm sample/color wraps!
+            for _ in 1..=3 {
+                pool.begin_frame();
+                cache.begin_frame();
+                let tok = Arc::new(AtomicBool::new(false));
+                *token_slot.borrow_mut() = Some(Arc::clone(&tok));
+                let mut outs = Vec::new();
+                for (st, src) in states.iter_mut().zip(sources.iter()) {
+                    let out = cache
+                        .execute_element_filter_with_pool(
+                            &mut factory,
+                            st,
+                            src,
+                            None,
+                            &spec,
+                            Some(&mut pool),
+                            false,
+                        )
+                        .expect("pooled warm")
+                        .expect("pooled warm output");
+                    outs.push(out.canvas);
+                }
+                tok.store(true, Ordering::Release);
+                drop(outs);
+            }
+            assert_eq!(pool.allocs, 8, "0 warm output canvas allocs across steady 8-sibling frames");
+            assert_eq!(
+                pool_stats.borrow().textures,
+                warm_tex_base,
+                "0 warm ORE scratch/wrap texture allocs across steady 8-sibling frames"
+            );
+            assert_eq!(
+                pool_stats.borrow().bind_groups,
+                warm_bgs_base,
+                "0 warm BindGroup allocs across steady 8-sibling frames"
+            );
+            assert_eq!(pool_stats.borrow().wrap_canvas_sample, warm_sample_wraps_base);
+            assert_eq!(pool_stats.borrow().wrap_canvas_color, warm_color_wraps_base);
+
+            // Frame 4 (mount/unmount churn): replace 4 sibling states with fresh defaults ->
+            // 0 warm canvas allocs, 0 warm ORE scratch textures, 0 warm view wraps!
+            for slot in &mut states[4..] {
+                *slot = FilterSurfaceState::default();
+            }
+            pool.begin_frame();
+            cache.begin_frame();
+            let tok4 = Arc::new(AtomicBool::new(false));
+            *token_slot.borrow_mut() = Some(Arc::clone(&tok4));
+            let mut f4_outs = Vec::new();
+            for (st, src) in states.iter_mut().zip(sources.iter()) {
+                let out = cache
+                    .execute_element_filter_with_pool(
+                        &mut factory,
+                        st,
+                        src,
+                        None,
+                        &spec,
+                        Some(&mut pool),
+                        false,
+                    )
+                    .expect("pooled mount/unmount")
+                    .expect("pooled mount/unmount output");
+                f4_outs.push(out.canvas);
+            }
+            tok4.store(true, Ordering::Release);
+            drop(f4_outs);
+            assert_eq!(pool.allocs, 8, "mount/unmount must reuse pooled output canvases (0 allocs)");
+            assert_eq!(
+                pool_stats.borrow().textures,
+                warm_tex_base,
+                "mount/unmount must reuse shared FilterScratchPool (0 scratch makeTexture allocs)"
+            );
+            assert_eq!(pool_stats.borrow().wrap_canvas_sample, warm_sample_wraps_base);
+            assert_eq!(pool_stats.borrow().wrap_canvas_color, warm_color_wraps_base);
+
+            // Growing shared scratch on sibling 0 sweeps dead scratch-referencing BGs on culled sibling 1!
+            assert!(!states[1].bg_cache.borrow().cached_bind_groups.is_empty());
+            let big_src = make_canvas(256, 256, 7999);
+            pool.begin_frame();
+            cache.begin_frame();
+            let tok5 = Arc::new(AtomicBool::new(false));
+            *token_slot.borrow_mut() = Some(Arc::clone(&tok5));
+            let _ = cache
+                .execute_element_filter_with_pool(
+                    &mut factory,
+                    &mut states[0],
+                    &big_src,
+                    None,
+                    &spec,
+                    Some(&mut pool),
+                    false,
+                )
+                .expect("grow scratch");
+            tok5.store(true, Ordering::Release);
+            assert!(
+                states[1]
+                    .bg_cache
+                    .borrow()
+                    .cached_bind_groups
+                    .iter()
+                    .all(|e| e.scratch_weaks.iter().all(Option::is_none)),
+                "growing shared scratch must immediately sweep dead scratch BGs on culled siblings"
+            );
+
+            // Idle TTL eviction reclaims 100% of shared scratch after FILTER_SCRATCH_IDLE_EVICT_FRAMES.
+            for _ in 0..FILTER_SCRATCH_IDLE_EVICT_FRAMES {
+                cache.begin_frame();
+            }
+            assert!(!cache.has_scratch());
+            assert_eq!(cache.scratch_retained_bytes(), 0);
+            cache.clear();
+            assert!(cache.view_cache.borrow().is_empty());
         }
     }
 }

@@ -5374,3 +5374,296 @@ fn static_leaf_filtered_image_cache_matches_cold_metal_pixels_across_transforms_
         free_player(r, f, ab, p);
     });
 }
+
+#[cfg(feature = "apple-authored-msl")]
+#[test]
+fn pooled_filter_shader_outputs_and_shared_scratch_match_cold_metal_pixels_and_preserve_feedback() {
+    use nux::engine::{NxcbBuilder, ObjectRef};
+    use primer_folder::{ShaderGeometryKind, ShaderHookKind, compile_hook_shader_asset};
+
+    const LAYOUT_COMPONENT: u16 = 409;
+    const LAYOUT_CSS_STYLE: u16 = 61000;
+    const DISPLAY: u16 = 61000;
+    const POSITION: u16 = 61002;
+    const WIDTH_KIND: u16 = 61021;
+    const HEIGHT_KIND: u16 = 61024;
+    const INSET_TOP_KIND: u16 = 61051;
+    const INSET_LEFT_KIND: u16 = 61060;
+    const FILL: u16 = 20;
+    const SOLID_COLOR: u16 = 18;
+    const SOLID_COLOR_VALUE: u16 = 37;
+    const TYPE_BOX_FILTER: u16 = 61006;
+    const PROP_FILTER_BLUR: u16 = 61120;
+    const PROP_FILTER_DROP_SHADOW_OFFSET_Y: u16 = 61129;
+    const PROP_FILTER_DROP_SHADOW_BLUR: u16 = 61130;
+    const PROP_FILTER_DROP_SHADOW_COLOR: u16 = 61131;
+    const PROP_BACKDROP_BLUR: u16 = 61132;
+    const TYPE_SHADER_DRAWABLE: u16 = 63000;
+    const TYPE_SHADER_EFFECT: u16 = 63001;
+    const PROP_SHADER_DRAWABLE_ASSET_ID: u16 = 63000;
+    const PROP_SHADER_EFFECT_ASSET_ID: u16 = 63010;
+
+    const INVERT_EFFECT_WGSL: &str = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let c = textureSample(nux_layer, nux_sampler, in.uv);
+    return vec4<f32>((1.0 - c.rgb) * c.a, c.a);
+}
+"#;
+    const ACCUM_FEEDBACK_WGSL: &str = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    let prev = textureSample(nux_prev, nux_sampler, in.uv);
+    let r = min(prev.r + 0.25, 1.0);
+    return vec4<f32>(r, 0.1, 0.2, 1.0);
+}
+"#;
+    let invert_rstb = compile_hook_shader_asset(
+        INVERT_EFFECT_WGSL,
+        ShaderHookKind::LayerEffect,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("compile invert.wgsl");
+    let feedback_rstb = compile_hook_shader_asset(
+        ACCUM_FEEDBACK_WGSL,
+        ShaderHookKind::Surface,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("compile feedback.wgsl");
+
+    const W: u32 = 256;
+    const H: u32 = 192;
+
+    let make_player = || -> (
+        *mut NuxRenderer,
+        *mut NuxFile,
+        *mut NuxArtboardInstance,
+        *mut NuxPlayer,
+    ) {
+        let r = renderer(W, H);
+        let mut file = ptr::null_mut();
+        let mut result = ptr::null_mut();
+        assert_eq!(
+            unsafe { nux_file_new_empty_metal(r, W as f32, H as f32, &raw mut file, &raw mut result) },
+            NuxStatus::Ok
+        );
+        unsafe { assert_result(result, NuxStatus::Ok) };
+        for (name, bytes) in [
+            ("shaders/invert.wgsl", &invert_rstb),
+            ("shaders/feedback.wgsl", &feedback_rstb),
+        ] {
+            assert_eq!(
+                unsafe {
+                    nux_file_register_shader_with_trusted_native_shaders(
+                        file,
+                        NuxStringView {
+                            data: name.as_ptr().cast(),
+                            len: name.len(),
+                        },
+                        bytes.as_ptr(),
+                        bytes.len(),
+                    )
+                },
+                NuxStatus::Ok
+            );
+        }
+        let mut ab = ptr::null_mut();
+        let mut p = ptr::null_mut();
+        assert_eq!(unsafe { nux_artboard_instance_new(file, 0, &raw mut ab) }, NuxStatus::Ok);
+        assert_eq!(unsafe { nux_player_new_static(ab, &raw mut p) }, NuxStatus::Ok);
+        (r, file, ab, p)
+    };
+    let free_player =
+        |r: *mut NuxRenderer, f: *mut NuxFile, ab: *mut NuxArtboardInstance, p: *mut NuxPlayer| {
+            assert_eq!(unsafe { nux_player_free(p) }, NuxStatus::Ok);
+            assert_eq!(unsafe { nux_artboard_instance_free(ab) }, NuxStatus::Ok);
+            assert_eq!(unsafe { nux_file_free(f) }, NuxStatus::Ok);
+            assert_eq!(unsafe { nux_renderer_free(r) }, NuxStatus::Ok);
+        };
+
+    // Scene with 3 differently-sized blurred/shadowed siblings sharing ONE FilterScratchPool,
+    // a ShaderEffect sibling, and a backdrop-filter overlay.
+    let build_multi_scene = |show_branch_b: bool| -> Vec<u8> {
+        let mut b = NxcbBuilder::new();
+        b.create(1, LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), WIDTH_KIND + 1, W as f32)
+            .set_unsigned(ObjectRef::Id(2), HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), HEIGHT_KIND + 1, H as f32)
+            .create(3, FILL, Some(ObjectRef::Id(1)), None)
+            .create(4, SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+            .set_color(ObjectRef::Id(4), SOLID_COLOR_VALUE, 0xFF14_1820);
+        // Large card (100x70) blurred + drop-shadowed -> warms large scratch pyramid
+        b.create(10, LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(11, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(11), DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(11), POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), INSET_LEFT_KIND, 1)
+            .set_number(ObjectRef::Id(11), INSET_LEFT_KIND + 1, 12.0)
+            .set_unsigned(ObjectRef::Id(11), INSET_TOP_KIND, 1)
+            .set_number(ObjectRef::Id(11), INSET_TOP_KIND + 1, 12.0)
+            .set_unsigned(ObjectRef::Id(11), WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), HEIGHT_KIND + 1, 70.0)
+            .create(12, FILL, Some(ObjectRef::Id(10)), None)
+            .create(13, SOLID_COLOR, Some(ObjectRef::Id(12)), None)
+            .set_color(ObjectRef::Id(13), SOLID_COLOR_VALUE, 0xFFFF_20A0)
+            .create(14, TYPE_BOX_FILTER, Some(ObjectRef::Id(10)), None)
+            .set_number(ObjectRef::Id(14), PROP_FILTER_BLUR, 5.0)
+            .set_number(ObjectRef::Id(14), PROP_FILTER_DROP_SHADOW_OFFSET_Y, 4.0)
+            .set_number(ObjectRef::Id(14), PROP_FILTER_DROP_SHADOW_BLUR, 6.0)
+            .set_color(ObjectRef::Id(14), PROP_FILTER_DROP_SHADOW_COLOR, 0xB000_0000);
+        // Smaller card (44x36) blurred right after large bright magenta card -> must show 0 bleed!
+        b.create(20, LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(21, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+            .set_unsigned(ObjectRef::Id(21), DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(21), POSITION, 2)
+            .set_unsigned(ObjectRef::Id(21), INSET_LEFT_KIND, 1)
+            .set_number(ObjectRef::Id(21), INSET_LEFT_KIND + 1, 140.0)
+            .set_unsigned(ObjectRef::Id(21), INSET_TOP_KIND, 1)
+            .set_number(ObjectRef::Id(21), INSET_TOP_KIND + 1, 16.0)
+            .set_unsigned(ObjectRef::Id(21), WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), WIDTH_KIND + 1, 44.0)
+            .set_unsigned(ObjectRef::Id(21), HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), HEIGHT_KIND + 1, 36.0)
+            .create(22, FILL, Some(ObjectRef::Id(20)), None)
+            .create(23, SOLID_COLOR, Some(ObjectRef::Id(22)), None)
+            .set_color(ObjectRef::Id(23), SOLID_COLOR_VALUE, 0xFF00_E040)
+            .create(24, TYPE_BOX_FILTER, Some(ObjectRef::Id(20)), None)
+            .set_number(ObjectRef::Id(24), PROP_FILTER_BLUR, 3.0);
+        // Conditional ShaderEffect branch A (id=30) vs branch B (id=40)
+        for (base, color) in [(30u64, 0xFF20_60FFu32), (40u64, 0xFFFF_C020u32)] {
+            b.create(base, LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+                .create(base + 1, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(base)), None)
+                .set_unsigned(ObjectRef::Id(base + 1), DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(base + 1), POSITION, 2)
+                .set_unsigned(ObjectRef::Id(base + 1), INSET_LEFT_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), INSET_LEFT_KIND + 1, 16.0)
+                .set_unsigned(ObjectRef::Id(base + 1), INSET_TOP_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), INSET_TOP_KIND + 1, 108.0)
+                .set_unsigned(ObjectRef::Id(base + 1), WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), WIDTH_KIND + 1, 68.0)
+                .set_unsigned(ObjectRef::Id(base + 1), HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(base + 1), HEIGHT_KIND + 1, 52.0)
+                .create(base + 2, FILL, Some(ObjectRef::Id(base)), None)
+                .create(base + 3, SOLID_COLOR, Some(ObjectRef::Id(base + 2)), None)
+                .set_color(ObjectRef::Id(base + 3), SOLID_COLOR_VALUE, color)
+                .create(base + 4, TYPE_SHADER_EFFECT, Some(ObjectRef::Id(base)), None)
+                .set_asset(
+                    ObjectRef::Id(base + 4),
+                    PROP_SHADER_EFFECT_ASSET_ID,
+                    "shaders/invert.wgsl",
+                );
+        }
+        b.sleep(true, &[ObjectRef::Id(if show_branch_b { 30 } else { 40 })]);
+        // Backdrop-filter glass pill over the right side
+        b.create(50, LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(51, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(50)), None)
+            .set_unsigned(ObjectRef::Id(51), DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(51), POSITION, 2)
+            .set_unsigned(ObjectRef::Id(51), INSET_LEFT_KIND, 1)
+            .set_number(ObjectRef::Id(51), INSET_LEFT_KIND + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(51), INSET_TOP_KIND, 1)
+            .set_number(ObjectRef::Id(51), INSET_TOP_KIND + 1, 96.0)
+            .set_unsigned(ObjectRef::Id(51), WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(51), WIDTH_KIND + 1, 96.0)
+            .set_unsigned(ObjectRef::Id(51), HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(51), HEIGHT_KIND + 1, 64.0)
+            .create(52, FILL, Some(ObjectRef::Id(50)), None)
+            .create(53, SOLID_COLOR, Some(ObjectRef::Id(52)), None)
+            .set_color(ObjectRef::Id(53), SOLID_COLOR_VALUE, 0x40FF_FFFF)
+            .create(54, TYPE_BOX_FILTER, Some(ObjectRef::Id(50)), None)
+            .set_number(ObjectRef::Id(54), PROP_BACKDROP_BLUR, 6.0);
+        b.finish()
+    };
+
+    autoreleasepool(|_| {
+        // 1. Render warm multi-frame sequence toggling branches A -> B -> A -> B,
+        //    then verify exact Metal pixel parity against a fresh cold branch-B player!
+        let (r, f, ab, p) = make_player();
+        apply_nxcb_batch(p, build_multi_scene(false));
+        let _ = render_rect_layout_scale_readback(r, p, W, H, 1.0);
+        for step in 0..4usize {
+            let mut toggle = NxcbBuilder::new();
+            if step % 2 == 0 {
+                toggle
+                    .sleep(true, &[ObjectRef::Id(30)])
+                    .sleep(false, &[ObjectRef::Id(40)]);
+            } else {
+                toggle
+                    .sleep(true, &[ObjectRef::Id(40)])
+                    .sleep(false, &[ObjectRef::Id(30)]);
+            }
+            apply_nxcb_batch(p, toggle.finish());
+            let _ = render_rect_layout_scale_readback(r, p, W, H, 1.0);
+        }
+        // Final toggle to branch B (step 4 -> B active)
+        let mut to_b = NxcbBuilder::new();
+        to_b.sleep(true, &[ObjectRef::Id(30)])
+            .sleep(false, &[ObjectRef::Id(40)]);
+        apply_nxcb_batch(p, to_b.finish());
+        let (warm_px, warm_st) = render_rect_layout_scale_readback(r, p, W, H, 1.0);
+
+        let (rc, fc, abc, pc) = make_player();
+        apply_nxcb_batch(pc, build_multi_scene(true));
+        let (cold_px, cold_st) = render_rect_layout_scale_readback(rc, pc, W, H, 1.0);
+
+        let mut max_d = 0u8;
+        let mut max_xy = (0usize, 0usize);
+        for y in 0..H as usize {
+            for x in 0..W as usize {
+                let wo = y * warm_st + x * 4;
+                let co = y * cold_st + x * 4;
+                for c in 0..4 {
+                    let d = warm_px[wo + c].abs_diff(cold_px[co + c]);
+                    if d > max_d {
+                        max_d = d;
+                        max_xy = (x, y);
+                    }
+                }
+            }
+        }
+        assert!(
+            max_d <= 1,
+            "pooled multi-filter + ShaderEffect + backdrop-filter diverged from cold Metal render: max_diff={max_d} at {max_xy:?}"
+        );
+        free_player(rc, fc, abc, pc);
+        free_player(r, f, ab, p);
+
+        // 2. `nux_prev` temporal feedback shader MUST retain cross-frame history accurately!
+        let (rf, ff, abf, pf) = make_player();
+        let mut fb = NxcbBuilder::new();
+        fb.create(1, LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), WIDTH_KIND + 1, 64.0)
+            .set_unsigned(ObjectRef::Id(2), HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), HEIGHT_KIND + 1, 64.0)
+            .create(3, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(1)), None)
+            .set_asset(
+                ObjectRef::Id(3),
+                PROP_SHADER_DRAWABLE_ASSET_ID,
+                "shaders/feedback.wgsl",
+            );
+        apply_nxcb_batch(pf, fb.finish());
+        let mut red_samples = [0u8; 3];
+        for slot in &mut red_samples {
+            let _ = scheduling(pf, 1.0 / 60.0);
+            let (px, st) = render_rect_layout_scale_readback(rf, pf, W, H, 1.0);
+            let off = 32 * st + 32 * 4;
+            // BGRA8Unorm: index +2 is Red channel.
+            *slot = px[off + 2];
+        }
+        assert!(
+            red_samples[0] >= 50
+                && red_samples[1] > red_samples[0] + 40
+                && red_samples[2] > red_samples[1] + 40,
+            "nux_prev temporal feedback must accumulate across frames (red={red_samples:?})"
+        );
+        free_player(rf, ff, abf, pf);
+    });
+}

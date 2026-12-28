@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use nux_engine::filter::{PROP_BACKDROP_BLUR, PROP_BACKDROP_SATURATE, TYPE_BOX_FILTER};
@@ -54,12 +55,29 @@ impl RenderCanvas for DummyCanvas {
 
 struct SessionHost {
     session: DeferredSession,
+    /// Distinct offscreen Rive capture canvases opened via `begin_canvas_content`
+    /// or `resume_canvas_content` (SceneTex, PushShaderEffect capture, external
+    /// backdrop root), distinct from transient ORE filter/shader output canvases
+    /// leased from `OffscreenTargetPool`.
     allocs: Rc<Cell<usize>>,
+    seen_capture_canvases: HashSet<usize>,
+    pool_allocs: Rc<Cell<usize>>,
+}
+
+impl SessionHost {
+    fn record_capture_canvas(&mut self, canvas: &RenderCanvasHandle) {
+        if self
+            .seen_capture_canvases
+            .insert(Rc::as_ptr(canvas) as *const () as usize)
+        {
+            self.allocs.set(self.allocs.get() + 1);
+        }
+    }
 }
 
 impl DeferredCanvasHost for SessionHost {
     fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
-        self.allocs.set(self.allocs.get() + 1);
+        self.pool_allocs.set(self.pool_allocs.get() + 1);
         let img: Rc<dyn RenderImage> =
             Rc::from(NullFactory::new().decode_image(&[]).expect("null image"));
         Some(Rc::new(RefCell::new(Box::new(DummyCanvas(w, h, img)))))
@@ -72,6 +90,7 @@ impl DeferredCanvasHost for SessionHost {
         canvas: RenderCanvasHandle,
         clear_color: ColorInt,
     ) -> Option<Box<dyn Renderer>> {
+        self.record_capture_canvas(&canvas);
         self.session.begin_canvas_content(canvas, clear_color)
     }
     fn end_canvas_content(&mut self, canvas: &RenderCanvasHandle) {
@@ -84,6 +103,7 @@ impl DeferredCanvasHost for SessionHost {
         self.session.is_recording_canvas_content()
     }
     fn resume_canvas_content(&mut self, canvas: RenderCanvasHandle) -> Option<Box<dyn Renderer>> {
+        self.record_capture_canvas(&canvas);
         self.session.resume_canvas_content(canvas)
     }
     fn flush_interleaved_ore(&mut self) {
@@ -246,9 +266,12 @@ fn make_session_factory(
     };
     let session = DeferredSession::with_caps(caps);
     let allocs = Rc::new(Cell::new(0usize));
+    let pool_allocs = Rc::new(Cell::new(0usize));
     let host: DeferredCanvasHostHandle = Rc::new(RefCell::new(SessionHost {
         session: session.clone(),
         allocs: Rc::clone(&allocs),
+        seen_capture_canvases: HashSet::new(),
+        pool_allocs,
     }));
     let factory = SessionFactory {
         session: session.clone(),
@@ -563,13 +586,13 @@ fn cross_player_external_backdrop_root_blurs_lower_layer_and_handles_reduce_tran
         .borrow_mut()
         .make_content_canvas(400, 400)
         .expect("host shared canvas");
-    assert_eq!(allocs.get(), 1);
     {
         let mut lower_renderer = factory
             .host
             .borrow_mut()
             .begin_canvas_content(shared_canvas.clone(), 0x0000_0000)
             .expect("begin lower canvas");
+        assert_eq!(allocs.get(), 1);
         let lower_stats = lower.draw(lower_renderer.as_mut(), &mut factory);
         assert_eq!(lower_stats.draw.backdrop_splits, 0);
         drop(lower_renderer);
