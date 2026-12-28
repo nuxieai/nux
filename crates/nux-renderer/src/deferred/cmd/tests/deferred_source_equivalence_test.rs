@@ -368,6 +368,15 @@ fn serialized_same_shader_rebind_after_color_override_survives_deferred_replay()
     paint_b.shader(Some(grad.as_ref()));
     source_renderer.draw_path(path.as_ref(), paint_b.as_ref());
 
+    // Paint C: explicit `shader(None)` clear after `color(red) -> shader(g0) -> color(black)`
+    // must remain solid black through deferred replay instead of reinstalling shader 0 (`g0`).
+    let mut paint_c = source.make_render_paint();
+    paint_c.color(0xffff_0000);
+    paint_c.shader(Some(grad.as_ref()));
+    paint_c.color(0xff00_0000);
+    paint_c.shader(None);
+    source_renderer.draw_path(path.as_ref(), paint_c.as_ref());
+
     let source_bytes = source.bytes().to_vec();
 
     // Replay the serialized stream through DeferredFactory, then replay the
@@ -416,7 +425,8 @@ fn serialized_same_shader_rebind_after_color_override_survives_deferred_replay()
             ActiveSource::Shader(0),
             ActiveSource::Solid(0xff11_2233),
             ActiveSource::Shader(0),
+            ActiveSource::Solid(0xff00_0000),
         ],
-        "DeferredFactory replay must preserve COLOR overrides and same-shader rebinds"
+        "DeferredFactory replay must preserve COLOR overrides, same-shader rebinds, and explicit shader(None) clears"
     );
 }

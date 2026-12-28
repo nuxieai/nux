@@ -154,8 +154,13 @@ pub fn replay_serialized_commands(
                 let Some(paint) = paints.get_mut(&id) else {
                     return false;
                 };
-                // ID zero also spells nullptr: an existing shader zero wins.
-                paint.shader(shaders.get(&shader).map(|shader| shader.as_ref()));
+                // `NO_SHADER_ID` unambiguously clears the shader; legacy streams
+                // encoding `nullptr` as `0` still resolve against `shaders`
+                // (falling back to `None` when no shader `0` exists).
+                let resolved = (shader != NO_SHADER_ID)
+                    .then(|| shaders.get(&shader).map(|shader| shader.as_ref()))
+                    .flatten();
+                paint.shader(resolved);
             }
             SHADER_TRANSFORM => {
                 let id = reader.read_var_uint();

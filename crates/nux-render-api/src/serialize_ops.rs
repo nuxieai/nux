@@ -58,6 +58,11 @@ operations! {
     MAKE_ANGULAR_GRADIENT = makeAngularGradient = 45,
 }
 
+/// Unambiguous wire sentinel for `RenderPaint::shader(None)` on `SHADER` ops.
+/// `SerializingFactory` allocates shader IDs starting from `0`, so encoding
+/// `None` as `0` collides with the first created gradient on replay.
+pub(crate) const NO_SHADER_ID: u64 = u64::MAX;
+
 pub(crate) fn serialize_raw_path(writer: &mut crate::serializing::Writer, path: RawPathRef<'_>) {
     writer.varuint(path.verbs().len() as u64);
     for verb in path.verbs() {

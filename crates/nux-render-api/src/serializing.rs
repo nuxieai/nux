@@ -650,7 +650,7 @@ impl RenderPaint for SerializingRenderPaint {
             // moves (RiveRenderPaint switches paint type / resets simple color),
             // so stop trusting the cached color after any shader transition.
             self.color_known = false;
-            self.write_uint(SHADER, id.unwrap_or(0));
+            self.write_uint(SHADER, id.unwrap_or(NO_SHADER_ID));
         }
     }
 
@@ -1268,6 +1268,11 @@ mod tests {
         paint.shader(Some(g2.as_ref()));
         paint.color(0xff11_2233);
         paint.shader(Some(g2.as_ref()));
+        // 3. Explicit shader(None) after shader(g1) + color(black) must replay as Shader(None),
+        //    not rebind shader 0 (g1).
+        paint.shader(Some(g1.as_ref()));
+        paint.color(0xff00_0000);
+        paint.shader(None);
 
         let bytes = ser.bytes().to_vec();
         let ops = Rc::new(RefCell::new(Vec::new()));
@@ -1295,6 +1300,9 @@ mod tests {
                 ReplayOp::Shader(Some(1)),
                 ReplayOp::Color(0xff11_2233),
                 ReplayOp::Shader(Some(1)),
+                ReplayOp::Shader(Some(0)),
+                ReplayOp::Color(0xff00_0000),
+                ReplayOp::Shader(None),
             ]
         );
     }
