@@ -2758,3 +2758,198 @@ component Home
     };
     assert!(r.refusals.iter().any(|x| x.id == "test.key_type_mismatch"), "got {:?}", r.refusals);
 }
+
+#[test]
+fn wave2_slot_children_in_receiver_for_scope_alias_and_diagnostics() {
+    // 1. Slot children rendered inside a receiver's keyed `for` loop (both
+    //    unspecialized inline `for`, specialized dynamic-color `for`, and
+    //    component-row `for`), plus component use `id` matching its root
+    //    element `id` (`Card id="buy"` with root `button id="buy"`).
+    let main = r#"routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state hit = ""
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("home"))
+
+  action mark(tag: string)
+    hit = tag
+
+  view
+    for e in stack(nav) key=e.id
+      Home(mark=mark)
+
+component Home
+  props
+    mark: action(string)
+
+  view
+    column
+      Repeat id="plain_repeat"
+        button id="plain_btn" press=mark("plain")
+          text "Plain"
+      StyledRepeat id="styled_repeat"
+        button id="styled_btn" press=mark("styled")
+          text "Styled"
+      RowRepeat id="row_repeat"
+        button id="row_btn" press=mark("row")
+          text "Row"
+      Card id="buy" press=mark("card-buy")
+      Card id="monthly" press=mark("card-monthly")
+      Outer id="outer" press=mark("nested")
+
+component Repeat
+  slot
+  state keys = ["a", "b"]
+  view
+    column
+      for x in keys key=x
+        column
+          children
+
+component StyledRepeat
+  slot
+  state bright = true
+  state keys = ["x", "y"]
+  view
+    column color=(bright ? #2563EB : #EF4444)
+      for k in keys key=k
+        column
+          children
+
+component RowRepeat
+  slot
+  state keys = ["r1", "r2"]
+  view
+    column
+      for k in keys key=k
+        RowWrap
+          children
+
+component RowWrap
+  slot
+  view
+    column
+      children
+
+component Card
+  props
+    press: action
+  view
+    button id="buy" press=press
+      text "Buy"
+
+component Outer
+  props
+    press: action
+  view
+    Inner id="inner" press=press
+
+component Inner
+  props
+    press: action
+  view
+    button id="deep" press=press
+      text "Deep"
+"#;
+
+    let test_pr = r#"test "receiver-for slot children and scope alias disambiguation work"
+  event opened
+  expect has "plain_btn" in "plain_repeat" key="a"
+  expect missing "plain_btn" in "plain_repeat" key="z"
+  tap "plain_btn" in "plain_repeat" key="b"
+  expect state hit == "plain"
+  expect has "styled_btn" in "styled_repeat" key="x"
+  expect missing "styled_btn" in "styled_repeat" key="missing"
+  tap "styled_btn" in "styled_repeat" key="y"
+  expect state hit == "styled"
+  expect has "row_btn" in "row_repeat" key="r1"
+  expect missing "row_btn" in "row_repeat" key="r9"
+  tap "row_btn" in "row_repeat" key="r2"
+  expect state hit == "row"
+  tap "buy" in "buy"
+  expect state hit == "card-buy"
+  tap "buy" in "monthly"
+  expect state hit == "card-monthly"
+  tap "deep" in "outer" in "inner"
+  expect state hit == "nested"
+"#;
+
+    let files = [("main.pr", main), ("main.test.pr", test_pr)];
+    let built = match compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(b) => b,
+        Compiled::Refused(r) => panic!("wave2 receiver-for fixture refused:\n{}", r.text(&files)),
+    };
+    let tested = test_folder(&built, &files, "wave2-receiver-for");
+    let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&tested), "wave2 receiver-for failures:\n{}", failures.join("\n\n"));
+
+    // Missing `key=` on slot child inside receiver's `for` loop is refused with `test.not_built`.
+    let missing_key = "test \"missing key\"\n  event opened\n  expect missing \"plain_btn\" in \"plain_repeat\"\n";
+    let r = match compile(&Folder { root: ROOT, header: HEADER, files: &[("main.pr", main), ("main.test.pr", missing_key)], assets: &[], drawings: &[] }) {
+        Compiled::Refused(r) => r,
+        Compiled::Built(_) => panic!("slot child inside receiver `for` without `key=` must be refused"),
+    };
+    assert!(r.refusals.iter().any(|x| x.id == "test.not_built"), "got {:?}", r.refusals);
+
+    // Multi-qualifier failing later scope blames `"bad"` and lists nested `"inner"`.
+    let bad_later_scope = "test \"bad later scope\"\n  event opened\n  tap \"deep\" in \"outer\" in \"bad\"\n";
+    let r = match compile(&Folder { root: ROOT, header: HEADER, files: &[("main.pr", main), ("main.test.pr", bad_later_scope)], assets: &[], drawings: &[] }) {
+        Compiled::Refused(r) => r,
+        Compiled::Built(_) => panic!("bad later scope must be refused"),
+    };
+    let scope_err = r.refusals.iter().find(|x| x.id == "test.unknown_scope").expect("expected test.unknown_scope");
+    assert!(scope_err.message.contains("`bad`"), "expected message to blame `bad`, got: {}", scope_err.message);
+    assert!(scope_err.message.contains("\"inner\""), "expected message to list nested \"inner\", got: {}", scope_err.message);
+
+    // Bare `for`-row target inside `take` gives a `take`-safe remedy (does not advise adding `key=` inside `take`).
+    let take_row = r#"routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action leave
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(leave=leave)
+
+component Home
+  props
+    leave: action
+  state rows = ["a", "b"]
+  view
+    column
+      for r in rows key=r
+        button id="row_btn" press=leave
+          text r
+
+take walk
+  event opened
+  tap "row_btn"
+"#;
+    let r = match compile(&Folder { root: ROOT, header: HEADER, files: &[("main.pr", take_row)], assets: &[], drawings: &[] }) {
+        Compiled::Refused(r) => r,
+        Compiled::Built(_) => panic!("bare for-row in take must be refused"),
+    };
+    let row_err = r.refusals.iter().find(|x| x.id == "test.not_built").expect("expected test.not_built");
+    assert!(row_err.message.contains("`take`"), "expected take-specific message, got: {}", row_err.message);
+}

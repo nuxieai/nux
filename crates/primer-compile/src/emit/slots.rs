@@ -280,10 +280,13 @@ fn lower_for(
         0,
         spec_depth,
     );
+    let mut forwarded_uses = Vec::new();
+    collect_slot_target_uses(meter, &body, &mut forwarded_uses);
     let synth_index = base_components.saturating_add(extra.len());
     let final_name = format!("{}$for_{}", caller.name.text, extra.len());
     meter.charge(final_name.len().saturating_add(1));
     synth.name.text = final_name.clone();
+    synth.slot_uses = forwarded_uses;
     synth.view = body;
     extra.push(synth);
 
@@ -1879,7 +1882,7 @@ fn replace_children_with_use(
                 };
                 if had {
                     if !in_use_children {
-                        forward_use_spans.push(row.row.span);
+                        forward_use_spans.push(row.span);
                     }
                     replaced = true;
                 }
@@ -1919,7 +1922,7 @@ fn collect_slot_target_uses(meter: &Meter, nodes: &[ViewNode], out: &mut Vec<(Sp
             }
             ViewNode::For(row) => {
                 if row.row.slot_target.is_some() {
-                    out.push((row.row.span, row.row.component));
+                    out.push((row.span, row.row.component));
                 }
             }
             ViewNode::If { then, otherwise, .. } => {
@@ -1950,8 +1953,8 @@ fn collect_forwarded_slot_uses(meter: &Meter, nodes: &[ViewNode], spans: &[Span]
                 }
             }
             ViewNode::For(row) => {
-                if meter.each(spans).any(|s| *s == row.row.span) {
-                    out.push((row.row.span, row.row.component));
+                if meter.each(spans).any(|s| *s == row.span) {
+                    out.push((row.span, row.row.component));
                 }
             }
             ViewNode::If { then, otherwise, .. } => {

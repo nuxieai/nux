@@ -245,7 +245,7 @@ fn stillwater_test_file_reads_into_its_tests() {
     assert_eq!(first.steps.len(), 18);
     assert!(matches!(&first.steps[1].does, Does::Given { .. }));
     assert!(matches!(&first.steps[2].does, Does::Given { .. }));
-    assert!(matches!(&first.steps[8].does, Does::ExpectText { id, .. } if id.text == "title"));
+    assert!(matches!(&first.steps[8].does, Does::ExpectText { target, .. } if target.id.text == "title"));
     assert!(matches!(first.steps[12].does, Does::ExpectRoute(None)));
     assert!(matches!(first.steps[13].does, Does::ExpectHeld(held) if held.side == Side::Server));
 }

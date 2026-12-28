@@ -491,11 +491,15 @@ pub enum CheckedStep {
     /// Descend through a `ViewNode::Use` into the used component's own `view`.
     UseComponent { span: Span },
     /// Descend through a `ViewNode::Use` into its passed slot children (`used.children`).
-    UseSlot { span: Span },
+    /// `receiver_keys` holds row keys (outermost first) for any `for` loops inside
+    /// the receiver component that enclose its `children` placement(s).
+    UseSlot { span: Span, receiver_keys: Vec<RowKeyLiteral> },
     /// Descend through a `ViewNode::For` loop into one keyed row (`key=...`).
     /// When `into_slot` is true, descends into `row.row.children` via the row's
-    /// slot fill rather than into `row.row.component`'s own `view`.
-    ForRow { span: Span, key: RowKeyLiteral, into_slot: bool },
+    /// slot fill rather than into `row.row.component`'s own `view`, with
+    /// `receiver_keys` carrying any `for` row keys inside `row.row.component`
+    /// that enclose its `children` placement(s).
+    ForRow { span: Span, key: RowKeyLiteral, into_slot: bool, receiver_keys: Vec<RowKeyLiteral> },
 }
 
 /// An element a step of a test names by its `id`: on each component a

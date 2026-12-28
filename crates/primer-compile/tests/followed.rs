@@ -1336,6 +1336,7 @@ fn place(by: Written) -> Case {
         W::SetMutation => Row::main("action.not_state", line("asked = 1")).or(&[("asked = 1", "send asked = ask()")]).or(&[("asked = 1", "asked = none")]).into(),
         W::LetTwice => Row::main("name.declared_twice", line("let n = 2")).or(&[("let n = 2", "let new_n = 2")]).into(),
         W::MutationThenRole => Row::main("name.wrong_role", base(&[("then got", "then n")])).or(&[("then n", "then got")]).into(),
+        W::MutationElseRole => Row::main("name.wrong_role", base(&[("then got", "else n")])).or(&[("else n", "else got")]).into(),
         // Routes and what runs.
         W::RunnableFill => Row::main("name.wrong_role", base(&[("close=begin", "close=note")])).or(&[("close=note", "close=begin")]).or(&[("close=note", "close=exit")]).into(),
         W::RunnablePress => Case::Rows(vec![
@@ -1829,6 +1830,68 @@ fn place(by: Written) -> Case {
             .or(&[("tap \"clsoe\"", "tap \"close\"")])
             .or(&[("      text title\n", "      text title id=\"clsoe\"\n")])
             .into(),
+        W::AmbiguousId => Row::main(
+            "test.ambiguous_id",
+            tested(&[("  expect ended\n", "  tap \"hit\"\n  expect ended\n")]).with_main(|main| {
+                changed(
+                    main,
+                    &[
+                        (
+                            "      text title\n",
+                            "      text title\n      Tile id=\"first\" press=close\n      Tile id=\"second\" press=close\n",
+                        ),
+                        (
+                            "\ncomponent Card\n",
+                            "\ncomponent Tile\n  props\n    press: action\n  view\n    button id=\"hit\" press=press\n      text \"Hit\"\n\ncomponent Card\n",
+                        ),
+                    ],
+                )
+            }),
+        )
+        .or(&[(r#"tap "hit""#, r#"tap "hit" in "first""#)])
+        .into(),
+        W::UnknownScope => Row::main(
+            "test.unknown_scope",
+            tested(&[("  expect ended\n", "  tap \"hit\" in \"missing\"\n  expect ended\n")]).with_main(|main| {
+                changed(
+                    main,
+                    &[
+                        ("      text title\n", "      text title\n      Tile id=\"first\" press=close\n"),
+                        (
+                            "\ncomponent Card\n",
+                            "\ncomponent Tile\n  props\n    press: action\n  view\n    button id=\"hit\" press=press\n      text \"Hit\"\n\ncomponent Card\n",
+                        ),
+                    ],
+                )
+            }),
+        )
+        .or(&[(r#"in "missing""#, r#"in "first""#)])
+        .into(),
+        W::KeyOutsideFor => Row::main(
+            "test.key_outside_for",
+            tested(&[("  expect ended\n", "  tap \"close\" key=\"a\"\n  expect ended\n")]),
+        )
+        .or(&[(r#"tap "close" key="a""#, r#"tap "close""#)])
+        .into(),
+        W::KeyTypeMismatch => Row::main(
+            "test.key_type_mismatch",
+            tested(&[("  expect ended\n", "  tap \"badge\" key=1\n  expect ended\n")])
+                .with_main(|main| using_in(main, "      for name in [\"a\"] key=name\n        Badge(label=name, tap=choose) id=\"badge\"")),
+        )
+        .or(&[(r#"key=1"#, r#"key="a""#)])
+        .into(),
+        W::QualifiedInTake => Row::main(
+            "test.qualified_in_take",
+            changed(
+                BASE,
+                &[(
+                    "component Card\n",
+                    "take t\n  tap \"close\" in \"first\"\n\ncomponent Card\n",
+                )],
+            ),
+        )
+        .or(&[(r#"tap "close" in "first""#, r#"tap "close""#)])
+        .into(),
         W::ExpectTextForm => Case::Rows(vec![
             Row::main("syntax.expected", tested(&[("  expect ended\n", "  expect text \"close\" != \"Close\"\n")]))
                 .what("another mark")
