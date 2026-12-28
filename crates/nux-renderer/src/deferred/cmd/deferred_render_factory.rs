@@ -5,7 +5,7 @@ use super::{
     deferred_render_resource::*,
     foreign_image_registry::ForeignImageRegistry,
     id_allocator::IdAllocator,
-    image_decode_pool::PredecodeBatch,
+    image_decode_pool::{PredecodeBatch, PredecodeSnapshot},
     render_command_buffer::{RenderCommandBuffer, SharedIdAllocator},
     render_commands::*,
     render_handle::INVALID_RENDER_HANDLE,
@@ -48,7 +48,8 @@ pub struct DeferredFactory {
     instances_ids: SharedIdAllocator,
     images: HashMap<ImageDigestKey, LiveImage>,
     predecode_enabled: bool,
-    predecoded_images: Option<Arc<PredecodeBatch>>,
+    predecode_budget_saturated: bool,
+    predecoded_batches: Vec<Arc<PredecodeBatch>>,
     pub(super) canvas_registry: Option<Rc<RefCell<ForeignImageRegistry>>>,
 }
 
@@ -75,7 +76,8 @@ impl DeferredFactory {
             instances_ids: Arc::new(Mutex::new(IdAllocator::default())),
             images: HashMap::new(),
             predecode_enabled: false,
-            predecoded_images: None,
+            predecode_budget_saturated: false,
+            predecoded_batches: Vec::new(),
             canvas_registry: None,
         }
     }
@@ -98,19 +100,24 @@ impl DeferredFactory {
     pub fn set_predecode_enabled(&mut self, enabled: bool) {
         self.predecode_enabled = enabled;
         if !enabled {
-            self.predecoded_images = None;
+            self.predecode_budget_saturated = false;
+            self.predecoded_batches.clear();
         }
     }
-    pub fn clone_predecoded_images(&self) -> Option<Arc<PredecodeBatch>> {
-        self.predecoded_images.as_ref().map(Arc::clone)
+    pub fn snapshot_predecoded_images(&self) -> Option<PredecodeSnapshot> {
+        for batch in &self.predecoded_batches {
+            batch.freeze();
+        }
+        PredecodeSnapshot::from_batches(self.predecoded_batches.clone())
     }
     pub fn pending_predecode_len(&self) -> usize {
-        self.predecoded_images
-            .as_ref()
-            .map_or(0, |batch| batch.len())
+        self.predecoded_batches
+            .iter()
+            .fold(0usize, |acc, batch| acc.saturating_add(batch.len()))
     }
     pub fn reset_frame(&mut self) {
-        self.predecoded_images = None;
+        self.predecode_budget_saturated = false;
+        self.predecoded_batches.clear();
         self.prune_dead_images();
         let mut buffer = self.buffer.lock().unwrap();
         buffer.reset();
@@ -144,7 +151,7 @@ impl DeferredFactory {
 }
 impl Drop for DeferredFactory {
     fn drop(&mut self) {
-        self.predecoded_images = None;
+        self.predecoded_batches.clear();
         let mut buffer = self.buffer.lock().unwrap();
         buffer.unregister_recorder();
         buffer.drain_destroys();
@@ -386,11 +393,24 @@ impl Factory for DeferredFactory {
             },
         );
         drop(buffer);
-        if self.predecode_enabled {
-            let batch = self
-                .predecoded_images
-                .get_or_insert_with(|| Arc::new(PredecodeBatch::new()));
-            let _ = batch.enqueue(base.id, base.generation(), width, height, data);
+        if self.predecode_enabled && !self.predecode_budget_saturated {
+            let needs_fresh = self
+                .predecoded_batches
+                .last()
+                .is_none_or(|batch| batch.is_frozen());
+            if needs_fresh {
+                self.predecoded_batches.push(Arc::new(PredecodeBatch::new()));
+            }
+            if let Some(batch) = self.predecoded_batches.last() {
+                if !batch.enqueue(base.id, base.generation(), width, height, data) {
+                    if batch.is_budget_saturated() {
+                        self.predecode_budget_saturated = true;
+                    }
+                    if batch.is_empty() {
+                        let _ = self.predecoded_batches.pop();
+                    }
+                }
+            }
         }
         let base = Rc::new(base);
         let size_state = RenderImageSizeState::default();

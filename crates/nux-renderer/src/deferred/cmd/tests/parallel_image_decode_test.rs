@@ -13,7 +13,7 @@ use std::{
     any::Any,
     cell::RefCell,
     rc::Rc,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Mutex, PoisonError},
     thread::{self, ThreadId},
     time::Instant,
 };
@@ -357,8 +357,8 @@ fn speculative_predecode_at_registration_matches_serial_and_drains_on_replay() {
     let multi_core = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) > 1;
     if multi_core {
         assert_eq!(session.pending_predecode_len(), 8);
-        if let Some(batch) = session.clone_predecoded_images() {
-            batch.wait_all_finished_for_test();
+        if let Some(snapshot) = session.snapshot_predecoded_images() {
+            snapshot.wait_all_finished_for_test();
         }
     }
 
@@ -501,9 +501,10 @@ fn teardown_discard_and_drop_cancel_pending_predecodes_cleanly() {
         .iter()
         .map(|bytes| session.decode_image(bytes).expect("record PNG"))
         .collect();
-    let weak_batch = session
-        .clone_predecoded_images()
-        .map(|batch| Arc::downgrade(&batch));
+    let weak_batches = session
+        .snapshot_predecoded_images()
+        .map(|snapshot| snapshot.weak_batches_for_test())
+        .unwrap_or_default();
     drop(handles);
 
     // Abandon the unreplayed recording via PR A's discard path while workers
@@ -514,7 +515,7 @@ fn teardown_discard_and_drop_cancel_pending_predecodes_cleanly() {
     assert_eq!(session.stream_bytes(), 0);
     assert_eq!(session.live_image_cache_len(), 0);
     assert_eq!(session.pending_predecode_len(), 0);
-    if let Some(weak) = weak_batch {
+    for weak in weak_batches {
         assert!(
             weak.upgrade().is_none(),
             "PredecodeBatch must be dropped immediately on discard so all jobs cancel"
@@ -528,12 +529,13 @@ fn teardown_discard_and_drop_cancel_pending_predecodes_cleanly() {
 
     // Also verify unbinding the render context cancels and drains pending predecodes.
     let h2 = session.decode_image(&pngs[0]).expect("record PNG");
-    let weak_batch2 = session
-        .clone_predecoded_images()
-        .map(|batch| Arc::downgrade(&batch));
+    let weak_batches2 = session
+        .snapshot_predecoded_images()
+        .map(|snapshot| snapshot.weak_batches_for_test())
+        .unwrap_or_default();
     session.bind_render_context(None);
     assert_eq!(session.pending_predecode_len(), 0);
-    if let Some(weak) = weak_batch2 {
+    for weak in weak_batches2 {
         assert!(weak.upgrade().is_none());
     }
     assert_eq!(pool_in_flight_bytes_for_test(), (0, 0));
@@ -544,9 +546,13 @@ fn teardown_discard_and_drop_cancel_pending_predecodes_cleanly() {
     let h3 = session.decode_image(&pngs[1]).expect("record PNG");
     let frame = snapshot_frame(&mut session);
     session.reset_frame();
-    let weak_batch3 = frame.predecoded_images.as_ref().map(Arc::downgrade);
+    let weak_batches3 = frame
+        .predecoded_images
+        .as_ref()
+        .map(|snapshot| snapshot.weak_batches_for_test())
+        .unwrap_or_default();
     drop(frame);
-    if let Some(weak) = weak_batch3 {
+    for weak in weak_batches3 {
         assert!(
             weak.upgrade().is_none(),
             "dropping an un-replayed DeferredFrame must release PredecodeBatch"
@@ -555,6 +561,232 @@ fn teardown_discard_and_drop_cancel_pending_predecodes_cleanly() {
     assert_eq!(pool_in_flight_bytes_for_test(), (0, 0));
     drop(h3);
     let _ = session.discard_unreplayed_and_take_pending_destroys();
+    assert_eq!(pool_in_flight_bytes_for_test(), (0, 0));
+}
+
+#[test]
+fn snapshot_frame_isolates_predecode_jobs_from_subsequent_recording() {
+    let _guard = TEST_POOL_GUARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let png_a = make_gradient_png(256, 256, 11);
+    let png_b = make_gradient_png(512, 512, 22);
+    let mut sink = CapturingSink::new(true);
+    let mut session = DeferredSession::with_caps(Default::default());
+    session.bind_render_context(sink.factory.persistent_context());
+
+    let handle_a = session.decode_image(&png_a).expect("record A");
+    let frame_a = snapshot_frame(&mut session);
+
+    // Record B on the same un-reset session, then discard the session recording.
+    let handle_b = session.decode_image(&png_b).expect("record B");
+    drop(handle_a);
+    drop(handle_b);
+    let _ = session.discard_unreplayed_and_take_pending_destroys();
+
+    // Only A (256*256*4 = 256 KiB) may remain reserved for `frame_a`; B's
+    // batch (512*512*4 = 1 MiB) must have been isolated and synchronously
+    // cancelled on discard.
+    let multi_core = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) > 1;
+    if multi_core {
+        assert_eq!(
+            frame_a
+                .predecoded_images
+                .as_ref()
+                .map_or(0, |snap| snap.len()),
+            1,
+            "earlier snapshot must contain only A's decode job, not later B"
+        );
+        assert_eq!(pool_in_flight_bytes_for_test().0, 256 * 256 * 4);
+    }
+
+    // Replaying `frame_a` consumes A and leaves 0 bytes reserved even while
+    // `frame_a` itself is still live.
+    let mut replayer = DeferredReplayer::default();
+    replayer.replay_frame(&frame_a, &mut sink);
+    assert_eq!(replayer.gpu_census().images, 1);
+    assert_eq!(pool_in_flight_bytes_for_test(), (0, 0));
+    drop(frame_a);
+    assert_eq!(pool_in_flight_bytes_for_test(), (0, 0));
+}
+
+#[test]
+fn mixed_size_4_64_16_mib_enforces_64_mib_ceiling_on_every_inline_fallback() {
+    let _guard = TEST_POOL_GUARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    // 4 MiB, 64 MiB, 16 MiB, 64 MiB — exercises both FIFO speculative cutoff
+    // AND repeated inline fallbacks with a conflicting speculative job.
+    let png_4 = make_solid_png(1024, 1024, [10, 20, 30, 255]);
+    let png_64_a = make_solid_png(4096, 4096, [40, 50, 60, 255]);
+    let png_16 = make_solid_png(2048, 2048, [70, 80, 90, 255]);
+    let png_64_b = make_solid_png(4096, 4096, [100, 110, 120, 255]);
+
+    struct MixedBudgetFactory {
+        inner: NullFactory,
+        next_id: usize,
+        first_pixels: Vec<[u8; 4]>,
+    }
+    impl Factory for MixedBudgetFactory {
+        fn make_render_buffer(
+            &mut self,
+            buffer_type: RenderBufferType,
+            flags: RenderBufferFlags,
+            size_in_bytes: usize,
+        ) -> Box<dyn RenderBuffer> {
+            self.inner
+                .make_render_buffer(buffer_type, flags, size_in_bytes)
+        }
+        fn make_linear_gradient(
+            &mut self,
+            sx: f32,
+            sy: f32,
+            ex: f32,
+            ey: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner
+                .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+        }
+        fn make_radial_gradient(
+            &mut self,
+            cx: f32,
+            cy: f32,
+            radius: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner
+                .make_radial_gradient(cx, cy, radius, colors, stops)
+        }
+        fn make_render_path(&mut self, path: RawPath, fill_rule: FillRule) -> Box<dyn RenderPath> {
+            self.inner.make_render_path(path, fill_rule)
+        }
+        fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+            self.inner.make_empty_render_path()
+        }
+        fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+            self.inner.make_render_paint()
+        }
+        fn decode_image(&mut self, data: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+            let (in_flight_decoded, _) = pool_in_flight_bytes_for_test();
+            assert!(
+                in_flight_decoded <= 64 * 1024 * 1024,
+                "in-flight decoded bytes exceeded 64 MiB during inline decode: {in_flight_decoded}"
+            );
+            let decoded = decode_deferred_image_rgba(data).ok_or(ImageDecodeError)?;
+            self.next_id += 1;
+            self.first_pixels
+                .push(decoded.pixels[..4].try_into().unwrap());
+            Ok(Box::new(CapturedImage {
+                id: self.next_id,
+                width: decoded.width,
+                height: decoded.height,
+                size_state: RenderImageSizeState::default(),
+            }))
+        }
+        fn supports_decoded_rgba8_upload(&self) -> bool {
+            true
+        }
+        fn upload_decoded_rgba8_image(
+            &mut self,
+            width: u32,
+            height: u32,
+            pixels: &[u8],
+        ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+            let (in_flight_decoded, _) = pool_in_flight_bytes_for_test();
+            assert!(
+                in_flight_decoded <= 64 * 1024 * 1024,
+                "in-flight decoded bytes exceeded 64 MiB during upload: {in_flight_decoded}"
+            );
+            self.next_id += 1;
+            self.first_pixels.push(pixels[..4].try_into().unwrap());
+            Ok(Box::new(CapturedImage {
+                id: self.next_id,
+                width,
+                height,
+                size_state: RenderImageSizeState::default(),
+            }))
+        }
+    }
+    struct MixedSink {
+        factory: PersistentFactory<MixedBudgetFactory>,
+    }
+    impl DeferredFrameSink for MixedSink {
+        fn factory(&mut self) -> PersistentFactoryContext {
+            self.factory.persistent_context().unwrap()
+        }
+        fn render_context(&mut self) -> Option<PersistentFactoryContext> {
+            None
+        }
+        fn ore_context(&mut self) -> Option<OreContextHandle> {
+            None
+        }
+        fn begin_screen_frame(&mut self, _target: u64) -> Option<RendererOwner> {
+            Some(Rc::new(RefCell::new(Box::new(NullRenderer))))
+        }
+    }
+
+    // Case 1: Speculative recording of 4 -> 64 -> 16 -> 64 MiB.
+    let mut sink = MixedSink {
+        factory: PersistentFactory::new(MixedBudgetFactory {
+            inner: NullFactory::new(),
+            next_id: 0,
+            first_pixels: Vec::new(),
+        }),
+    };
+    let mut session = DeferredSession::with_caps(Default::default());
+    session.bind_render_context(sink.factory.persistent_context());
+    let _h1 = session.decode_image(&png_4).expect("4 MiB");
+    let _h2 = session.decode_image(&png_64_a).expect("64 MiB A");
+    let _h3 = session.decode_image(&png_16).expect("16 MiB");
+    let _h4 = session.decode_image(&png_64_b).expect("64 MiB B");
+
+    let multi_core = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) > 1;
+    if multi_core {
+        // FIFO speculative admission admits 4 MiB, stops at 64 MiB, and does
+        // not jump ahead to pin 16 MiB behind it.
+        assert_eq!(session.pending_predecode_len(), 1);
+        assert_eq!(pool_in_flight_bytes_for_test().0, 4 * 1024 * 1024);
+    }
+
+    let frame = take_frame(&mut session);
+    let mut replayer = DeferredReplayer::default();
+    replayer.replay_frame(&frame, &mut sink);
+    assert_eq!(replayer.gpu_census().images, 4);
+    assert_eq!(
+        sink.factory.borrow().first_pixels,
+        vec![
+            [10, 20, 30, 255],
+            [40, 50, 60, 255],
+            [70, 80, 90, 255],
+            [100, 110, 120, 255],
+        ]
+    );
+    assert_eq!(pool_in_flight_bytes_for_test(), (0, 0));
+
+    // Case 2: Unbound replay (pure rolling-window batch + inline fallback) of
+    // the exact same mixed 4 -> 64 -> 16 -> 64 MiB frame.
+    let mut sink2 = MixedSink {
+        factory: PersistentFactory::new(MixedBudgetFactory {
+            inner: NullFactory::new(),
+            next_id: 0,
+            first_pixels: Vec::new(),
+        }),
+    };
+    let mut replayer2 = DeferredReplayer::default();
+    replayer2.replay_frame(&frame, &mut sink2);
+    assert_eq!(replayer2.gpu_census().images, 4);
+    assert_eq!(
+        sink2.factory.borrow().first_pixels,
+        vec![
+            [10, 20, 30, 255],
+            [40, 50, 60, 255],
+            [70, 80, 90, 255],
+            [100, 110, 120, 255],
+        ]
+    );
     assert_eq!(pool_in_flight_bytes_for_test(), (0, 0));
 }
 

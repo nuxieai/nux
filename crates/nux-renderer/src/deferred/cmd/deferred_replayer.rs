@@ -7,7 +7,7 @@ use super::{
         collect_sampled_canvases,
     },
     gpu_census::{GpuCensus, take_gpu_census},
-    image_decode_pool::PredecodeBatch,
+    image_decode_pool::PredecodeSnapshot,
     render_handle::{CANVAS_HANDLE_FLAG, CANVAS_HANDLE_MASK, INVALID_RENDER_HANDLE},
     render_replay::*,
 };
@@ -112,7 +112,7 @@ pub struct DeferredFrame {
     pub retired_canvas_backings: Vec<super::deferred_canvas::RetiredCanvasBacking>,
     pub content_canvases: HashMap<u32, RenderCanvasHandle>,
     pub canvas_images: Vec<Rc<dyn RenderImage>>,
-    pub predecoded_images: Option<Arc<PredecodeBatch>>,
+    pub predecoded_images: Option<PredecodeSnapshot>,
     pub commands: Vec<u8>,
     pub blobs: Vec<u8>,
     pub ore_commands: Vec<u8>,
@@ -142,7 +142,7 @@ pub fn snapshot_frame(session: &mut DeferredSession) -> DeferredFrame {
         ore_commands: stream.command_bytes().to_vec(),
         ore_blobs: stream.blob_bytes().to_vec(),
         canvas_images: session.canvases().borrow().images().to_vec(),
-        predecoded_images: session.clone_predecoded_images(),
+        predecoded_images: session.snapshot_predecoded_images(),
         content_canvases: session.content_canvases(),
         retired_canvas_backings: session.take_retired_canvas_backings(),
         ore_reals,
@@ -221,7 +221,7 @@ impl DeferredReplayer {
         let stream = ore.stream();
         let stream = stream.borrow();
         let reals = ore.realResources();
-        let predecoded_images = session.clone_predecoded_images();
+        let predecoded_images = session.snapshot_predecoded_images();
         let ok = self.replay(
             buffer.command_bytes(),
             buffer.blob_bytes(),
@@ -234,7 +234,7 @@ impl DeferredReplayer {
             &segments,
             ore.caps(),
             ore.drawnTargetSize(),
-            predecoded_images.as_deref(),
+            predecoded_images.as_ref(),
         );
         commit_token.store(ok, Ordering::Release);
     }
@@ -251,7 +251,7 @@ impl DeferredReplayer {
             &frame.segments,
             &frame.ore_caps,
             frame.ore_target_size,
-            frame.predecoded_images.as_deref(),
+            frame.predecoded_images.as_ref(),
         );
         frame.frame_commit_token.store(ok, Ordering::Release);
     }
@@ -269,7 +269,7 @@ impl DeferredReplayer {
         segments: &[DeferredSegment],
         ore_caps: &ReplayCaps,
         ore_target_size: u32,
-        predecoded_images: Option<&PredecodeBatch>,
+        predecoded_images: Option<&PredecodeSnapshot>,
     ) -> bool {
         self.stats = ReplayStats::default();
         let target = if ore_target_size != 0 && sink.ore_context().is_some() {
