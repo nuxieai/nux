@@ -2062,7 +2062,7 @@ struct ShapeInfo<'a> {
     syntax: &'a syn::Shape,
     label: Option<String>,
     fields: Vec<FieldDecl>,
-    defaults: Vec<Option<out::Expr>>,
+    defaults: Vec<Option<std::rc::Rc<out::Expr>>>,
     by_name: HashMap<&'a str, usize>,
 }
 
@@ -2379,7 +2379,7 @@ struct ComponentInfo<'a> {
     lost: bool,
     prop_syntax: Vec<&'a syn::Field>,
     props: Vec<FieldDecl>,
-    prop_defaults: Vec<Option<out::Expr>>,
+    prop_defaults: Vec<Option<std::rc::Rc<out::Expr>>>,
     /// The word `props` that declares them, for a refusal that lists them.
     props_span: Option<Span>,
     /// Where it declares `slot`, when it accepts child elements from its use sites.
@@ -4937,7 +4937,10 @@ impl<'a> Checker<'a> {
     }
 
     /// Resolves compile-time fixed default expressions (`= <expr>`) declared
-    /// on `shape` fields in topological shape-constructor dependency order.
+    /// on `shape` fields in fine-grained field-default dependency order,
+    /// tracking only omitted fields with defaults (including cycles routed
+    /// through top-level functions) while allowing non-cyclic references that
+    /// supply fields explicitly.
     #[inline(never)]
     fn resolve_shape_defaults(&mut self) {
         let count = self.shapes.len();
@@ -4947,73 +4950,336 @@ impl<'a> Checker<'a> {
         if !has_any {
             return;
         }
-        self.meter.charge(count);
-        let mut edges: Vec<Vec<Edge>> = vec![Vec::new(); count]; // unmetered: charged above, a slot for each shape
+        let mut field_nodes: Vec<(usize, usize)> = Vec::new();
+        let mut shape_field_nodes: Vec<Vec<Option<usize>>> = Vec::new();
         for shape in self.meter.each(0..count) {
-            let Some((file, syntax)) = self.shapes.get(shape).map(|info| (info.file, info.syntax)) else {
+            let Some(syntax) = self.shapes.get(shape).map(|info| info.syntax) else {
+                shape_field_nodes.push(Vec::new());
+                continue;
+            };
+            let mut row = Vec::new();
+            for (field_idx, field) in self.meter.each(syntax.fields.iter().enumerate()) {
+                if field.default.is_some() {
+                    let id = field_nodes.len();
+                    field_nodes.push((shape, field_idx));
+                    row.push(Some(id));
+                } else {
+                    row.push(None);
+                }
+            }
+            shape_field_nodes.push(row);
+        }
+        if field_nodes.is_empty() || self.meter.out() {
+            return;
+        }
+        let fn_offset = field_nodes.len();
+        let fn_count = self.functions.len();
+        let total = fn_offset.saturating_add(fn_count);
+        if !self.meter.charge(total) {
+            return;
+        }
+        let mut edges: Vec<Vec<Edge>> = vec![Vec::new(); total]; // unmetered: charged above, one slot per field or function node
+        for (node, &(shape, field_idx)) in self.meter.each(field_nodes.iter().enumerate()) {
+            let Some((file, default_expr)) = self
+                .shapes
+                .get(shape)
+                .and_then(|info| Some((info.file, info.syntax.fields.get(field_idx)?.default.as_ref()?)))
+            else {
                 continue;
             };
             let cx = self.cx(Site::File(file));
             let mut out = Vec::new();
-            for field in self.meter.each(&syntax.fields) {
-                let Some(default_expr) = field.default.as_ref() else { continue };
-                let mut calls = Vec::new();
-                calls_in(self.meter, default_expr, &mut calls);
-                for (name, at) in self.meter.each(calls) {
-                    if let Found::Item(Item::Shape(to)) = self.find(&cx, name, Space::Value) {
-                        out.push(Edge { to, at });
-                    }
-                }
+            self.collect_default_dep_edges(&cx, default_expr, &shape_field_nodes, fn_offset, &mut out);
+            if let Some(slot) = edges.get_mut(node) {
+                *slot = out;
             }
-            if let Some(slot) = edges.get_mut(shape) {
+        }
+        for func in self.meter.each(0..fn_count) {
+            let Some(body) = self.functions.get(func).map(|info| &info.syntax.body) else { continue };
+            let cx = self.function_cx(func);
+            let mut out = Vec::new();
+            self.collect_default_dep_edges(&cx, body, &shape_field_nodes, fn_offset, &mut out);
+            if let Some(slot) = edges.get_mut(fn_offset.saturating_add(func)) {
                 *slot = out;
             }
         }
         let walked = graph::walk(&edges, self.meter);
-        let mut cyclic = vec![false; count]; // unmetered: charged above
-        for (from, edge) in self.meter.each(walked.loops) {
-            if cyclic.get(from) == Some(&true) {
+        if !self.meter.charge(total) {
+            return;
+        }
+        let mut rev_edges: Vec<Vec<usize>> = vec![Vec::new(); total]; // unmetered: charged above, one slot per node
+        for (from, out_edges) in self.meter.each(edges.iter().enumerate()) {
+            for edge in self.meter.each(out_edges) {
+                if let Some(slot) = rev_edges.get_mut(edge.to) {
+                    slot.push(from);
+                }
+            }
+        }
+        if !self.meter.charge(total.saturating_mul(3)) {
+            return;
+        }
+        let mut visited = vec![false; total]; // unmetered: charged above, one slot per node
+        let mut in_scc = vec![false; total]; // unmetered: charged above, reused scratch buffer
+        let mut cyclic = vec![false; fn_offset]; // unmetered: charged above, one slot per field node
+        for &start in self.meter.each(walked.order.iter().rev()) {
+            if visited.get(start) != Some(&false) {
                 continue;
             }
-            if let Some(slot) = cyclic.get_mut(from) {
+            if let Some(slot) = visited.get_mut(start) {
                 *slot = true;
             }
-            let Some((file, name)) = self.shapes.get(from).map(|info| (info.file, info.syntax.name.text.clone())) else {
-                continue;
-            };
-            let message = format!("`{name}` default refers to itself through a default cycle");
-            self.refuse(file, edge.at, ids::TYPE_RECURSIVE_SHAPE, message, ids::TYPE_RECURSIVE_SHAPE.remedy());
-        }
-        for shape in self.meter.each(walked.order) {
-            if cyclic.get(shape) == Some(&true) {
+            let mut stack = vec![start];
+            let mut comp = Vec::new();
+            while let Some(node) = stack.pop() {
+                if !self.meter.charge(1) {
+                    return;
+                }
+                comp.push(node);
+                let incoming = rev_edges.get(node).map(Vec::as_slice).unwrap_or(&[]);
+                for &prev in self.meter.each(incoming) {
+                    if visited.get(prev) == Some(&false) {
+                        if let Some(slot) = visited.get_mut(prev) {
+                            *slot = true;
+                        }
+                        stack.push(prev);
+                    }
+                }
+            }
+            let has_field = self.meter.each(&comp).any(|&n| n < fn_offset);
+            if !has_field {
                 continue;
             }
-            let Some((file, syntax, field_tys)) = self.shapes.get(shape).map(|info| {
-                let tys: Vec<Ty> = self.meter.each(&info.fields).map(|f| f.ty.clone()).collect();
-                (info.file, info.syntax, tys)
+            let is_cycle = comp.len() > 1
+                || comp.first().is_some_and(|&only| {
+                    let outgoing = edges.get(only).map(Vec::as_slice).unwrap_or(&[]);
+                    self.meter.each(outgoing).any(|edge| edge.to == only)
+                });
+            if !is_cycle {
+                continue;
+            }
+            for &node in self.meter.each(&comp) {
+                if let Some(slot) = in_scc.get_mut(node) {
+                    *slot = true;
+                }
+            }
+            for &node in self.meter.each(&comp) {
+                if node >= fn_offset {
+                    continue;
+                }
+                if let Some(slot) = cyclic.get_mut(node) {
+                    *slot = true;
+                }
+                let Some(&(shape, field_idx)) = field_nodes.get(node) else { continue };
+                let Some((file, name, field_span)) = self.shapes.get(shape).and_then(|info| {
+                    let f = info.syntax.fields.get(field_idx)?;
+                    Some((info.file, info.syntax.name.text.clone(), f.span))
+                }) else {
+                    continue;
+                };
+                let outgoing = edges.get(node).map(Vec::as_slice).unwrap_or(&[]);
+                let at = self
+                    .meter
+                    .each(outgoing)
+                    .find(|edge| in_scc.get(edge.to) == Some(&true))
+                    .map_or(field_span, |edge| edge.at);
+                let message = format!("`{name}` default refers to itself through a default cycle");
+                self.refuse(file, at, ids::TYPE_RECURSIVE_SHAPE, message, ids::TYPE_RECURSIVE_SHAPE.remedy());
+            }
+            for &node in self.meter.each(&comp) {
+                if let Some(slot) = in_scc.get_mut(node) {
+                    *slot = false;
+                }
+            }
+        }
+        // Pre-size defaults slots for shapes that declare at least one field
+        // default, and poison cyclic defaults so callers do not cascade into
+        // spurious missing-field refusals.
+        for shape in self.meter.each(0..count) {
+            let has_default = shape_field_nodes
+                .get(shape)
+                .is_some_and(|row| self.meter.each(row).any(Option::is_some));
+            if !has_default {
+                continue;
+            }
+            let len = self.shapes.get(shape).map_or(0, |info| info.fields.len());
+            if !self.meter.charge(len) {
+                return;
+            }
+            if let Some(info) = self.shapes.get_mut(shape) {
+                info.defaults = vec![None; len]; // unmetered: charged above, one slot per field
+            }
+        }
+        for (node, &(shape, field_idx)) in self.meter.each(field_nodes.iter().enumerate()) {
+            if cyclic.get(node) != Some(&true) {
+                continue;
+            }
+            let Some(field_span) = self
+                .shapes
+                .get(shape)
+                .and_then(|info| info.syntax.fields.get(field_idx))
+                .map(|f| f.span)
+            else {
+                continue;
+            };
+            if let Some(slot) = self.shapes.get_mut(shape).and_then(|info| info.defaults.get_mut(field_idx)) {
+                *slot = Some(std::rc::Rc::new(poisoned(field_span)));
+            }
+        }
+        for node in self.meter.each(walked.order) {
+            if node >= fn_offset || cyclic.get(node) == Some(&true) {
+                continue;
+            }
+            let Some(&(shape, field_idx)) = field_nodes.get(node) else { continue };
+            let Some((file, syntax, field_syn, ty)) = self.shapes.get(shape).and_then(|info| {
+                let field_syn = info.syntax.fields.get(field_idx)?;
+                let field_decl = info.fields.get(field_idx)?;
+                Some((info.file, info.syntax, field_syn, field_decl.ty.clone()))
             }) else {
                 continue;
             };
-            let mut defaults: Vec<Option<out::Expr>> = vec![None; field_tys.len()]; // unmetered: one per field, charged above
-            for (index, (field_syn, ty)) in self.meter.each(syntax.fields.iter().zip(field_tys.iter()).enumerate()) {
-                let Some(default_syn) = field_syn.default.as_ref() else { continue };
-                if is_poison(ty) {
-                    continue;
-                }
-                let mut cx = self.cx(Site::File(file));
-                let set = expected::Set::Field { shape: &syntax.name.text };
-                let value = self.value(&mut cx, default_syn, ty, expected::Expected::declared(set, file, &field_syn.name));
-                if let Some(at) = self.unfixed(&value, false) {
-                    let message = "a shape field default starts from what is fixed when the plan is made, and this reads something that changes".to_string();
-                    self.refuse(file, at, ids::STATE_START_NOT_FIXED, message, ids::STATE_START_NOT_FIXED.remedy());
-                    continue;
-                }
-                if let Some(slot) = defaults.get_mut(index) {
-                    *slot = Some(value);
-                }
+            let Some(default_syn) = field_syn.default.as_ref() else { continue };
+            if is_poison(&ty) {
+                continue;
             }
-            if let Some(info) = self.shapes.get_mut(shape) {
-                info.defaults = defaults;
+            let mut cx = self.cx(Site::File(file));
+            let set = expected::Set::Field { shape: &syntax.name.text };
+            let value = self.value(&mut cx, default_syn, &ty, expected::Expected::declared(set, file, &field_syn.name));
+            if let Some(at) = self.unfixed(&value, false) {
+                let message = "a shape field default starts from what is fixed when the plan is made, and this reads something that changes".to_string();
+                self.refuse(file, at, ids::STATE_START_NOT_FIXED, message, ids::STATE_START_NOT_FIXED.remedy());
+                continue;
+            }
+            let stored = if expr_depth_exceeds(self.meter, &value, crate::limits::MAX_DEPTH) {
+                let message = format!(
+                    "an expression or a type nests at most {} levels deep, and this one goes deeper",
+                    crate::limits::MAX_DEPTH
+                );
+                self.refuse(file, default_syn.span, ids::LIMIT_DEPTH, message, ids::LIMIT_DEPTH.remedy());
+                poisoned(field_syn.span)
+            } else {
+                value
+            };
+            if let Some(slot) = self.shapes.get_mut(shape).and_then(|info| info.defaults.get_mut(field_idx)) {
+                *slot = Some(std::rc::Rc::new(stored));
+            }
+        }
+    }
+
+    /// Walks `expr` iteratively to collect default dependency edges from a
+    /// shape field default or function body to omitted shape field defaults
+    /// (`0..fn_offset`) and called top-level functions (`fn_offset..`).
+    fn collect_default_dep_edges(
+        &self,
+        cx: &Cx<'a>,
+        expr: &'a syn::Expr,
+        shape_field_nodes: &[Vec<Option<usize>>],
+        fn_offset: usize,
+        out: &mut Vec<Edge>,
+    ) {
+        enum Work<'a> {
+            Expr(&'a syn::Expr),
+            PopShadow,
+        }
+        let mut work: Vec<Work<'a>> = vec![Work::Expr(expr)];
+        let mut shadowed: Vec<&'a str> = Vec::new();
+        while let Some(item) = work.pop() {
+            if !self.meter.charge(1) {
+                return;
+            }
+            match item {
+                Work::PopShadow => {
+                    shadowed.pop();
+                }
+                Work::Expr(cur) => match &cur.kind {
+                    syn::ExprKind::Call { name, arguments } => {
+                        let is_shadowed = self.meter.each(&shadowed).any(|&s| s == name.text.as_str());
+                        if !is_shadowed {
+                            match self.find(cx, name.text.as_str(), Space::Value) {
+                                Found::Item(Item::Shape(to_shape)) => {
+                                    if let (Some(decl), Some(to_nodes)) = (self.shapes.get(to_shape), shape_field_nodes.get(to_shape)) {
+                                        let mut supplied: HashSet<&'a str> = HashSet::new();
+                                        for arg in self.meter.each(arguments) {
+                                            if let Some(arg_name) = arg.name.as_ref() {
+                                                supplied.insert(arg_name.text.as_str());
+                                            } else if let syn::ExprKind::Name(bare) = &arg.value.kind {
+                                                supplied.insert(bare.as_str());
+                                            }
+                                        }
+                                        for (f_idx, node_opt) in self.meter.each(to_nodes.iter().enumerate()) {
+                                            if let Some(to_node) = *node_opt
+                                                && let Some(field) = decl.fields.get(f_idx)
+                                                && !supplied.contains(field.name.text.as_str())
+                                            {
+                                                out.push(Edge { to: to_node, at: cur.span });
+                                            }
+                                        }
+                                    }
+                                }
+                                Found::Item(Item::Function(to_fn)) => {
+                                    out.push(Edge { to: fn_offset.saturating_add(to_fn), at: cur.span });
+                                }
+                                _ => {}
+                            }
+                        }
+                        for arg in self.meter.each(arguments) {
+                            work.push(Work::Expr(&arg.value));
+                        }
+                    }
+                    syn::ExprKind::Template(parts) => {
+                        for part in self.meter.each(parts) {
+                            if let syn::TemplatePart::Value(v) = part {
+                                work.push(Work::Expr(v));
+                            }
+                        }
+                    }
+                    syn::ExprKind::List(items) => {
+                        for elem in self.meter.each(items) {
+                            work.push(Work::Expr(elem));
+                        }
+                    }
+                    syn::ExprKind::Field { of, .. }
+                    | syn::ExprKind::Not(of)
+                    | syn::ExprKind::Negative(of) => work.push(Work::Expr(of)),
+                    syn::ExprKind::Index { of, index, .. } => {
+                        work.push(Work::Expr(index));
+                        work.push(Work::Expr(of));
+                    }
+                    syn::ExprKind::Lambda { receives, value } => {
+                        shadowed.push(receives.text.as_str());
+                        work.push(Work::PopShadow);
+                        work.push(Work::Expr(value));
+                    }
+                    syn::ExprKind::Binary { left, right, .. } => {
+                        work.push(Work::Expr(right));
+                        work.push(Work::Expr(left));
+                    }
+                    syn::ExprKind::If { condition, then, otherwise } => {
+                        work.push(Work::Expr(otherwise));
+                        work.push(Work::Expr(then));
+                        work.push(Work::Expr(condition));
+                    }
+                    syn::ExprKind::Match { value, cases, .. } => {
+                        for case in self.meter.each(cases) {
+                            if let syn::Pattern::Some(bind) = &case.pattern {
+                                shadowed.push(bind.text.as_str());
+                                work.push(Work::PopShadow);
+                            }
+                            work.push(Work::Expr(&case.value));
+                        }
+                        work.push(Work::Expr(value));
+                    }
+                    syn::ExprKind::Name(_)
+                    | syn::ExprKind::Number(_)
+                    | syn::ExprKind::Percent(_)
+                    | syn::ExprKind::Rem(_)
+                    | syn::ExprKind::Duration { .. }
+                    | syn::ExprKind::Time { .. }
+                    | syn::ExprKind::TimeOfDay { .. }
+                    | syn::ExprKind::Text(_)
+                    | syn::ExprKind::Color(_)
+                    | syn::ExprKind::Boolean(_)
+                    | syn::ExprKind::None => {}
+                },
             }
         }
     }
@@ -5039,7 +5305,10 @@ impl<'a> Checker<'a> {
             if !self.meter.each(&prop_syntax).any(|field| field.default.is_some()) {
                 continue;
             }
-            let mut defaults: Vec<Option<out::Expr>> = vec![None; prop_tys.len()]; // unmetered: one per prop, charged above
+            if !self.meter.charge(prop_tys.len()) {
+                return;
+            }
+            let mut defaults: Vec<Option<std::rc::Rc<out::Expr>>> = vec![None; prop_tys.len()]; // unmetered: one per prop, charged above
             for (index, (field_syn, ty)) in self.meter.each(prop_syntax.iter().zip(prop_tys.iter()).enumerate()) {
                 let Some(default_syn) = field_syn.default.as_ref() else { continue };
                 if is_poison(ty) {
@@ -5058,8 +5327,18 @@ impl<'a> Checker<'a> {
                     self.refuse(file, at, ids::STATE_START_NOT_FIXED, message, ids::STATE_START_NOT_FIXED.remedy());
                     continue;
                 }
+                let stored = if expr_depth_exceeds(self.meter, &value, crate::limits::MAX_DEPTH) {
+                    let message = format!(
+                        "an expression or a type nests at most {} levels deep, and this one goes deeper",
+                        crate::limits::MAX_DEPTH
+                    );
+                    self.refuse(file, default_syn.span, ids::LIMIT_DEPTH, message, ids::LIMIT_DEPTH.remedy());
+                    poisoned(field_syn.span)
+                } else {
+                    value
+                };
                 if let Some(slot) = defaults.get_mut(index) {
-                    *slot = Some(value);
+                    *slot = Some(std::rc::Rc::new(stored));
                 }
             }
             if let Some(info) = self.components.get_mut(component) {
@@ -5071,20 +5350,51 @@ impl<'a> Checker<'a> {
     /// Clones a checked compile-time default expression for a call/constructor
     /// site at `span`, rewriting spans to the site and allocating fresh
     /// internal `Read::Matched` / `item_id` binder IDs so repeated
-    /// instantiations never collide in the emitter.
-    pub(super) fn instantiate_default_expr(&mut self, expr: &out::Expr, span: Span) -> out::Expr {
+    /// instantiations never collide in the emitter. Charges all copied text
+    /// and vectors to the meter before cloning and enforces `MAX_DEPTH`.
+    pub(super) fn instantiate_default_expr(&mut self, file: usize, expr: &out::Expr, span: Span) -> out::Expr {
         let mut remap: HashMap<usize, usize> = HashMap::new();
-        self.instantiate_default_inner(expr, span, &mut remap)
+        let mut exceeded_depth = false;
+        match self.instantiate_default_inner(expr, span, 0, &mut remap, &mut exceeded_depth) {
+            Some(instantiated) => instantiated,
+            None => {
+                if exceeded_depth {
+                    let message = format!(
+                        "an expression or a type nests at most {} levels deep, and this one goes deeper",
+                        crate::limits::MAX_DEPTH
+                    );
+                    self.refuse(file, span, ids::LIMIT_DEPTH, message, ids::LIMIT_DEPTH.remedy());
+                }
+                poisoned(span)
+            }
+        }
     }
 
-    fn instantiate_default_inner(&mut self, expr: &out::Expr, span: Span, remap: &mut HashMap<usize, usize>) -> out::Expr {
-        if !self.meter.charge(1) {
-            return poisoned(span);
+    fn instantiate_default_inner(
+        &mut self,
+        expr: &out::Expr,
+        span: Span,
+        depth: usize,
+        remap: &mut HashMap<usize, usize>,
+        exceeded_depth: &mut bool,
+    ) -> Option<out::Expr> {
+        if depth > crate::limits::MAX_DEPTH {
+            *exceeded_depth = true;
+            return None;
         }
+        if !self.meter.charge(1) {
+            return None;
+        }
+        let next_depth = depth.saturating_add(1);
         let kind = match &expr.kind {
             out::ExprKind::Number(n) => out::ExprKind::Number(*n),
             out::ExprKind::Boolean(b) => out::ExprKind::Boolean(*b),
-            out::ExprKind::Text(s) => out::ExprKind::Text(s.clone()),
+            out::ExprKind::Text(s) => {
+                if !self.meter.charge(s.len().max(1)) {
+                    return None;
+                }
+                out::ExprKind::Text(s.clone())
+            }
             out::ExprKind::None => out::ExprKind::None,
             out::ExprKind::Duration(d) => out::ExprKind::Duration(syn::Duration { span, count: d.count, unit: d.unit }),
             out::ExprKind::Refused => out::ExprKind::Refused,
@@ -5092,16 +5402,27 @@ impl<'a> Checker<'a> {
                 let mut out_parts = Vec::new();
                 for part in self.meter.each(parts) {
                     out_parts.push(match part {
-                        out::Part::Text(s) => out::Part::Text(s.clone()),
-                        out::Part::Value(v) => out::Part::Value(self.instantiate_default_inner(v, span, remap)),
+                        out::Part::Text(s) => {
+                            if !self.meter.charge(s.len().max(1)) {
+                                return None;
+                            }
+                            out::Part::Text(s.clone())
+                        }
+                        out::Part::Value(v) => out::Part::Value(self.instantiate_default_inner(v, span, next_depth, remap, exceeded_depth)?),
                     });
+                }
+                if self.meter.out() {
+                    return None;
                 }
                 out::ExprKind::Template(out_parts)
             }
             out::ExprKind::List(items) => {
                 let mut out_items = Vec::new();
                 for item in self.meter.each(items) {
-                    out_items.push(self.instantiate_default_inner(item, span, remap));
+                    out_items.push(self.instantiate_default_inner(item, span, next_depth, remap, exceeded_depth)?);
+                }
+                if self.meter.out() {
+                    return None;
                 }
                 out::ExprKind::List(out_items)
             }
@@ -5109,42 +5430,54 @@ impl<'a> Checker<'a> {
                 out::Read::Matched(id) => out::Read::Matched(remap.get(id).copied().unwrap_or(*id)),
                 other => other.clone(),
             }),
-            out::ExprKind::Field { of, field } => out::ExprKind::Field {
-                of: Box::new(self.instantiate_default_inner(of, span, remap)),
-                field: field.clone(),
-            },
+            out::ExprKind::Field { of, field } => {
+                if let out::Field::Entry(out::EntryField::Param { name, at }) = field
+                    && !self.meter.charge(name.len().saturating_add(at.len()).max(1))
+                {
+                    return None;
+                }
+                out::ExprKind::Field {
+                    of: Box::new(self.instantiate_default_inner(of, span, next_depth, remap, exceeded_depth)?),
+                    field: field.clone(),
+                }
+            }
             out::ExprKind::Index { of, index } => out::ExprKind::Index {
-                of: Box::new(self.instantiate_default_inner(of, span, remap)),
-                index: Box::new(self.instantiate_default_inner(index, span, remap)),
+                of: Box::new(self.instantiate_default_inner(of, span, next_depth, remap, exceeded_depth)?),
+                index: Box::new(self.instantiate_default_inner(index, span, next_depth, remap, exceeded_depth)?),
             },
-            out::ExprKind::Unwrap(of) => out::ExprKind::Unwrap(Box::new(self.instantiate_default_inner(of, span, remap))),
-            out::ExprKind::Not(of) => out::ExprKind::Not(Box::new(self.instantiate_default_inner(of, span, remap))),
-            out::ExprKind::Negative(of) => out::ExprKind::Negative(Box::new(self.instantiate_default_inner(of, span, remap))),
-            out::ExprKind::As(of) => out::ExprKind::As(Box::new(self.instantiate_default_inner(of, span, remap))),
+            out::ExprKind::Unwrap(of) => out::ExprKind::Unwrap(Box::new(self.instantiate_default_inner(of, span, next_depth, remap, exceeded_depth)?)),
+            out::ExprKind::Not(of) => out::ExprKind::Not(Box::new(self.instantiate_default_inner(of, span, next_depth, remap, exceeded_depth)?)),
+            out::ExprKind::Negative(of) => out::ExprKind::Negative(Box::new(self.instantiate_default_inner(of, span, next_depth, remap, exceeded_depth)?)),
+            out::ExprKind::As(of) => out::ExprKind::As(Box::new(self.instantiate_default_inner(of, span, next_depth, remap, exceeded_depth)?)),
             out::ExprKind::Given { value, equal } => out::ExprKind::Given {
-                value: Box::new(self.instantiate_default_inner(value, span, remap)),
+                value: Box::new(self.instantiate_default_inner(value, span, next_depth, remap, exceeded_depth)?),
                 equal: *equal,
             },
             out::ExprKind::Binary { operator, left, right } => out::ExprKind::Binary {
                 operator: *operator,
-                left: Box::new(self.instantiate_default_inner(left, span, remap)),
-                right: Box::new(self.instantiate_default_inner(right, span, remap)),
+                left: Box::new(self.instantiate_default_inner(left, span, next_depth, remap, exceeded_depth)?),
+                right: Box::new(self.instantiate_default_inner(right, span, next_depth, remap, exceeded_depth)?),
             },
             out::ExprKind::If { condition, then, otherwise } => out::ExprKind::If {
-                condition: Box::new(self.instantiate_default_inner(condition, span, remap)),
-                then: Box::new(self.instantiate_default_inner(then, span, remap)),
-                otherwise: Box::new(self.instantiate_default_inner(otherwise, span, remap)),
+                condition: Box::new(self.instantiate_default_inner(condition, span, next_depth, remap, exceeded_depth)?),
+                then: Box::new(self.instantiate_default_inner(then, span, next_depth, remap, exceeded_depth)?),
+                otherwise: Box::new(self.instantiate_default_inner(otherwise, span, next_depth, remap, exceeded_depth)?),
             },
             out::ExprKind::Match { value, cases } => {
-                let value = Box::new(self.instantiate_default_inner(value, span, remap));
+                let value = Box::new(self.instantiate_default_inner(value, span, next_depth, remap, exceeded_depth)?);
                 let mut out_cases = Vec::new();
                 for case in self.meter.each(cases) {
+                    if let out::Pattern::Enum { values, .. } = &case.pattern
+                        && !self.meter.charge(values.len().max(1))
+                    {
+                        return None;
+                    }
                     let prev_and_new = case.declares.map(|old_id| {
                         let new_id = self.matched.len();
                         self.matched.push(None);
                         (old_id, remap.insert(old_id, new_id), new_id)
                     });
-                    let case_val = self.instantiate_default_inner(&case.value, span, remap);
+                    let case_val = self.instantiate_default_inner(&case.value, span, next_depth, remap, exceeded_depth);
                     if let Some((old_id, prev, _)) = prev_and_new {
                         match prev {
                             Some(old_mapped) => {
@@ -5158,18 +5491,28 @@ impl<'a> Checker<'a> {
                     out_cases.push(out::Case {
                         span,
                         pattern: case.pattern.clone(),
-                        value: case_val,
+                        value: case_val?,
                         declares: prev_and_new.map(|(_, _, new_id)| new_id),
                     });
                 }
+                if self.meter.out() {
+                    return None;
+                }
                 out::ExprKind::Match { value, cases: out_cases }
             }
-            out::ExprKind::Call(call) => out::ExprKind::Call(self.instantiate_default_call(call, span, remap)),
+            out::ExprKind::Call(call) => out::ExprKind::Call(self.instantiate_default_call(call, span, next_depth, remap, exceeded_depth)?),
         };
-        out::Expr { span, ty: expr.ty.clone(), kind }
+        Some(out::Expr { span, ty: expr.ty.clone(), kind })
     }
 
-    fn instantiate_default_call(&mut self, call: &out::Call, span: Span, remap: &mut HashMap<usize, usize>) -> out::Call {
+    fn instantiate_default_call(
+        &mut self,
+        call: &out::Call,
+        span: Span,
+        depth: usize,
+        remap: &mut HashMap<usize, usize>,
+        exceeded_depth: &mut bool,
+    ) -> Option<out::Call> {
         match call {
             out::Call::Function { function, arguments } => {
                 let mut out_args = Vec::new();
@@ -5177,48 +5520,66 @@ impl<'a> Checker<'a> {
                     out_args.push(out::Argument {
                         span,
                         to: arg.to.clone(),
-                        value: self.instantiate_default_inner(&arg.value, span, remap),
+                        value: self.instantiate_default_inner(&arg.value, span, depth, remap, exceeded_depth)?,
                     });
                 }
-                out::Call::Function { function: *function, arguments: out_args }
+                if self.meter.out() {
+                    return None;
+                }
+                Some(out::Call::Function { function: *function, arguments: out_args })
             }
             out::Call::Shape { shape, fields } => {
                 let mut out_fields = Vec::new();
                 for field in self.meter.each(fields) {
-                    out_fields.push(self.instantiate_default_inner(field, span, remap));
+                    out_fields.push(self.instantiate_default_inner(field, span, depth, remap, exceeded_depth)?);
                 }
-                out::Call::Shape { shape: *shape, fields: out_fields }
+                if self.meter.out() {
+                    return None;
+                }
+                Some(out::Call::Shape { shape: *shape, fields: out_fields })
             }
-            out::Call::Valid { shape, of } => out::Call::Valid {
+            out::Call::Valid { shape, of } => Some(out::Call::Valid {
                 shape: *shape,
-                of: Box::new(self.instantiate_default_inner(of, span, remap)),
-            },
-            out::Call::Problem { shape, field, of } => out::Call::Problem {
+                of: Box::new(self.instantiate_default_inner(of, span, depth, remap, exceeded_depth)?),
+            }),
+            out::Call::Problem { shape, field, of } => Some(out::Call::Problem {
                 shape: *shape,
                 field: *field,
-                of: Box::new(self.instantiate_default_inner(of, span, remap)),
-            },
-            out::Call::BuiltinLength(of) => out::Call::BuiltinLength(Box::new(self.instantiate_default_inner(of, span, remap))),
-            out::Call::BuiltinAbs(of) => out::Call::BuiltinAbs(Box::new(self.instantiate_default_inner(of, span, remap))),
-            out::Call::BuiltinRound { value, digits } => out::Call::BuiltinRound {
-                value: Box::new(self.instantiate_default_inner(value, span, remap)),
+                of: Box::new(self.instantiate_default_inner(of, span, depth, remap, exceeded_depth)?),
+            }),
+            out::Call::BuiltinLength(of) => Some(out::Call::BuiltinLength(Box::new(self.instantiate_default_inner(of, span, depth, remap, exceeded_depth)?))),
+            out::Call::BuiltinAbs(of) => Some(out::Call::BuiltinAbs(Box::new(self.instantiate_default_inner(of, span, depth, remap, exceeded_depth)?))),
+            out::Call::BuiltinRound { value, digits } => Some(out::Call::BuiltinRound {
+                value: Box::new(self.instantiate_default_inner(value, span, depth, remap, exceeded_depth)?),
                 digits: *digits,
-            },
-            out::Call::BuiltinSum { list, field } => out::Call::BuiltinSum {
-                list: Box::new(self.instantiate_default_inner(list, span, remap)),
-                field: field.clone(),
-            },
-            out::Call::BuiltinSortBy { list, field, desc } => out::Call::BuiltinSortBy {
-                list: Box::new(self.instantiate_default_inner(list, span, remap)),
-                field: field.clone(),
-                desc: *desc,
-            },
+            }),
+            out::Call::BuiltinSum { list, field } => {
+                if let Some(f) = field.as_ref()
+                    && !self.meter.charge(f.len().max(1))
+                {
+                    return None;
+                }
+                Some(out::Call::BuiltinSum {
+                    list: Box::new(self.instantiate_default_inner(list, span, depth, remap, exceeded_depth)?),
+                    field: field.clone(),
+                })
+            }
+            out::Call::BuiltinSortBy { list, field, desc } => {
+                if !self.meter.charge(field.len().max(1)) {
+                    return None;
+                }
+                Some(out::Call::BuiltinSortBy {
+                    list: Box::new(self.instantiate_default_inner(list, span, depth, remap, exceeded_depth)?),
+                    field: field.clone(),
+                    desc: *desc,
+                })
+            }
             out::Call::BuiltinMap { list, item_id, body } => {
-                let list = Box::new(self.instantiate_default_inner(list, span, remap));
+                let list = Box::new(self.instantiate_default_inner(list, span, depth, remap, exceeded_depth)?);
                 let new_id = self.matched.len();
                 self.matched.push(None);
                 let prev = remap.insert(*item_id, new_id);
-                let body = Box::new(self.instantiate_default_inner(body, span, remap));
+                let body = self.instantiate_default_inner(body, span, depth, remap, exceeded_depth);
                 match prev {
                     Some(old_mapped) => {
                         remap.insert(*item_id, old_mapped);
@@ -5227,14 +5588,14 @@ impl<'a> Checker<'a> {
                         remap.remove(item_id);
                     }
                 }
-                out::Call::BuiltinMap { list, item_id: new_id, body }
+                Some(out::Call::BuiltinMap { list, item_id: new_id, body: Box::new(body?) })
             }
             out::Call::BuiltinFilter { list, item_id, body } => {
-                let list = Box::new(self.instantiate_default_inner(list, span, remap));
+                let list = Box::new(self.instantiate_default_inner(list, span, depth, remap, exceeded_depth)?);
                 let new_id = self.matched.len();
                 self.matched.push(None);
                 let prev = remap.insert(*item_id, new_id);
-                let body = Box::new(self.instantiate_default_inner(body, span, remap));
+                let body = self.instantiate_default_inner(body, span, depth, remap, exceeded_depth);
                 match prev {
                     Some(old_mapped) => {
                         remap.insert(*item_id, old_mapped);
@@ -5243,16 +5604,28 @@ impl<'a> Checker<'a> {
                         remap.remove(item_id);
                     }
                 }
-                out::Call::BuiltinFilter { list, item_id: new_id, body }
+                Some(out::Call::BuiltinFilter { list, item_id: new_id, body: Box::new(body?) })
             }
             out::Call::Router(out::RouterCall::Path { route, values }) => {
                 let mut out_vals = Vec::new();
                 for val in self.meter.each(values) {
-                    out_vals.push(self.instantiate_default_inner(val, span, remap));
+                    out_vals.push(self.instantiate_default_inner(val, span, depth, remap, exceeded_depth)?);
                 }
-                out::Call::Router(out::RouterCall::Path { route: *route, values: out_vals })
+                if self.meter.out() {
+                    return None;
+                }
+                Some(out::Call::Router(out::RouterCall::Path { route: *route, values: out_vals }))
             }
-            other => other.clone(),
+            out::Call::Router(out::RouterCall::Query { entry, name }) => {
+                if !self.meter.charge(name.len().max(1)) {
+                    return None;
+                }
+                Some(out::Call::Router(out::RouterCall::Query {
+                    entry: Box::new(self.instantiate_default_inner(entry, span, depth, remap, exceeded_depth)?),
+                    name: name.clone(),
+                }))
+            }
+            other => Some(other.clone()),
         }
     }
 
@@ -8547,6 +8920,23 @@ fn shapes_in(ty: &Ty, at: Span, edges: &mut Vec<Edge>) {
         }
         _ => {}
     }
+}
+
+/// Returns `true` if `expr` nests strictly deeper than `max_depth` levels.
+/// Walked iteratively so even over-deep expressions cannot overflow the stack.
+fn expr_depth_exceeds(meter: &Meter, expr: &out::Expr, max_depth: usize) -> bool {
+    let mut stack: Vec<(&out::Expr, usize)> = vec![(expr, 0)];
+    while let Some((cur, depth)) = stack.pop() {
+        if !meter.charge(1) {
+            return false;
+        }
+        if depth > max_depth {
+            return true;
+        }
+        let next = depth.saturating_add(1);
+        cur.each_part(&mut |child| stack.push((child, next)));
+    }
+    false
 }
 
 /// Every name an expression calls, and where the call is written.

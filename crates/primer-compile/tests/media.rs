@@ -4989,3 +4989,87 @@ component Gallery
         host.scene.assets
     );
 }
+
+#[test]
+fn computed_prop_default_and_imported_shape_default_retain_folder_assets() {
+    let photo_pr = r#"fn private_fallback(): string = "assets/hero.png"
+
+export shape Photo
+  url: string = private_fallback()
+"#;
+    let main_pr = r#"use Photo from "photo"
+
+fn local_fallback(): string = "assets/banner.png"
+
+routes nav
+  home "/"
+
+component App
+  view
+    for e in stack(nav) key=e.id
+      Home(photo=Photo())
+
+component Home
+  props
+    photo: Photo
+    banner: string = local_fallback()
+
+  view
+    column
+      image photo.url width=100 height=100
+      image banner width=100 height=100
+      Mini(src=Photo().url)
+
+component Mini
+  props
+    src: string
+  view
+    image src width=40 height=40
+"#;
+    let files = [("main.pr", main_pr), ("photo.pr", photo_pr)];
+    let assets = [
+        Asset { path: "assets/hero.png", kind: AssetKind::Picture { width: 100, height: 100 }, bytes: 1024 },
+        Asset { path: "assets/banner.png", kind: AssetKind::Picture { width: 100, height: 100 }, bytes: 1024 },
+    ];
+    let checked = check_in_with_media(&files, &assets, &[], &[], "main")
+        .unwrap_or_else(|r| panic!("computed/imported default media failed:\n{}", r.text(&files)));
+    let host = emit_for_host(&checked, &files, &HEADER).expect("emit host");
+    for expected in ["assets/hero.png", "assets/banner.png"] {
+        assert!(
+            host.scene
+                .assets
+                .iter()
+                .any(|a| matches!(a, primer_plan::SceneAsset::Picture { path, .. } if path == expected)),
+            "expected {expected} to be bundled in scene.assets: {:?}",
+            host.scene.assets
+        );
+    }
+}
+
+#[test]
+fn typed_match_option_lifting_expands_publish_time_media() {
+    let source = r#"use picture, Picture from "nuxie/media"
+
+fn selected(mode: enum<"a", "b">): option<string> = match mode { case "a" => "pro", case "b" => none }
+
+component App
+  state mode: enum<"a", "b"> = "a"
+  resource hero = picture(
+    model="xai/grok-imagine-image-2.0",
+    prompt=selected(mode) == some("pro") ? "sunset beach" : "snowy peaks"
+  )
+"#;
+    let files = [("main.pr", source)];
+    let checked = check_in_with_media(&files, &[], &[], &[], "main")
+        .unwrap_or_else(|r| panic!("typed match option lifting media failed:\n{}", r.text(&files)));
+    let prompts: std::collections::BTreeSet<String> = checked
+        .media_steps
+        .iter()
+        .filter_map(|step| step.prompt.clone())
+        .collect();
+    assert_eq!(
+        prompts,
+        std::collections::BTreeSet::from(["sunset beach".to_string(), "snowy peaks".to_string()]),
+        "expected both match option-lifted media prompts to expand, got {prompts:?}"
+    );
+}

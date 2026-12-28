@@ -1873,7 +1873,7 @@ impl Reader<'_> {
                 cursor.expect_word(words::SHAPE)?;
                 let name = cursor.name("the shape's name")?;
                 let rules = cursor.rules()?;
-                Declaration::Shape(Shape { span, name, rules, fields: self.fields(&line.children, true), comments: noted(line) })
+                Declaration::Shape(Shape { span, name, rules, fields: self.fields(&line.children, true, true), comments: noted(line) })
             }
             words::TYPE => {
                 cursor.expect_word(words::TYPE)?;
@@ -2475,7 +2475,7 @@ impl Reader<'_> {
                 field_lines.push(child.clone());
             }
         }
-        let fields = self.fields(&field_lines, true);
+        let fields = self.fields(&field_lines, true, false);
         Ok(Tag { span: line.block(), word, name, attributes, fields, events, needs, comments: noted(line) })
     }
 
@@ -2641,7 +2641,7 @@ impl Reader<'_> {
             words::PROPS => {
                 cursor.expect_word(words::PROPS)?;
                 cursor.finish()?;
-                Member::Props { span, fields: self.fields(&line.children, false), comments: noted(line) }
+                Member::Props { span, fields: self.fields(&line.children, false, true), comments: noted(line) }
             }
             words::STATE => Member::State(state(cursor, line).map_err(|refused| persist_refused(line, refused, PERSIST_PLACE))?),
             words::DERIVE => Member::Derive(derive(cursor, line).map_err(|refused| persist_refused(line, refused, PERSIST_DERIVE))?),
@@ -2775,7 +2775,7 @@ impl Reader<'_> {
     /// and a line that reads as one is the shape's field, as written. A
     /// shape's field (`rules`) reads its rules after its type
     /// ([`Cursor::rules`]); a prop's line ends at its type.
-    fn fields(&mut self, lines: &[Line], rules: bool) -> Vec<Field> {
+    fn fields(&mut self, lines: &[Line], rules: bool, defaults: bool) -> Vec<Field> {
         let mut fields = Vec::new();
         let mut held: Option<(usize, &'static str)> = None;
         for (index, line) in lines.iter().enumerate() {
@@ -2794,7 +2794,7 @@ impl Reader<'_> {
                 }
                 let mut cursor = start(line)?;
                 let field = cursor.field()?;
-                let default = if cursor.eat(words::EQUALS) { Some(cursor.expression()?) } else { None };
+                let default = if defaults && cursor.eat(words::EQUALS) { Some(cursor.expression()?) } else { None };
                 let written = if rules { cursor.rules()? } else { Vec::new() };
                 cursor.finish()?;
                 childless(line, "a field")?;

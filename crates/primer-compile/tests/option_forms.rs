@@ -3096,3 +3096,77 @@ component Pill
         );
     }
 }
+
+#[test]
+fn wave2_default_graph_depth_metering_and_tag_guard() {
+    // 1. Non-cyclic mutual reference where A supplies B's field explicitly compiles and evaluates to 3.
+    let mutual_ok = r#"shape A
+  x: number = B(y=3).y
+
+shape B
+  y: number = A().x
+
+component App
+  derive ax = A().x
+  derive by = B().y
+"#;
+    let plan = compile(&[("main.pr", mutual_ok)], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("non-cyclic mutual shape default should compile:\n{r:#?}"));
+    let state = State::new(&plan).expect("state init");
+    assert_eq!(state.derive(plan_derive(&plan, "ax")), Some(&Value::number(3.0).unwrap()));
+    assert_eq!(state.derive(plan_derive(&plan, "by")), Some(&Value::number(3.0).unwrap()));
+
+    // 2. Indirect default cycle routed through a top-level function refuses with `type.recursive_shape`.
+    let fn_cycle = r#"shape A
+  x: number = helper()
+
+fn helper(): number = A().x
+
+component App
+  derive ax = A().x
+"#;
+    let got = support::refused(&[("main.pr", fn_cycle)], "main");
+    assert!(
+        got.iter().any(|r| r.id == "type.recursive_shape"),
+        "indirect default cycle via fn should refuse with type.recursive_shape, got {got:#?}"
+    );
+
+    // 3. Deep acyclic default chain (> MAX_DEPTH) refuses cleanly with `limit.depth` without stack overflow.
+    let mut deep = String::new();
+    for i in 0..140 {
+        deep.push_str(&format!("shape S{i}\n"));
+        if i + 1 < 140 {
+            deep.push_str(&format!("  x: number = S{}().x\n\n", i + 1));
+        } else {
+            deep.push_str("  x: number = 1\n\n");
+        }
+    }
+    deep.push_str("component App\n  derive out = S0().x\n");
+    let deep_refused = support::refused(&[("main.pr", &deep)], "main");
+    assert!(
+        deep_refused.iter().any(|r| r.id == "limit.depth"),
+        "deep default chain should refuse with limit.depth, got {deep_refused:#?}"
+    );
+
+    // 4. Huge string default instantiated many times is metered and refuses with `limit.work`.
+    let big = "a".repeat(20_000);
+    let mut amp = format!("shape Big\n  s: string = \"{big}\"\n\ncomponent App\n  derive xs = [\n");
+    for i in 0..400 {
+        let sep = if i + 1 < 400 { "," } else { "" };
+        amp.push_str(&format!("    Big().s{sep}\n"));
+    }
+    amp.push_str("  ]\n");
+    let amp_err = check(&[("main.pr", &amp)], "main").expect_err("large string default amplification must hit limit.work");
+    assert!(
+        amp_err.ran_out || amp_err.refusals.iter().any(|r| r.id == "limit.work"),
+        "expected limit.work, got {amp_err:#?}"
+    );
+
+    // 5. Library `tag` fields must NOT accept `= <default>` syntax.
+    let tag_default = "tag Box\n  pad: number = 4\n";
+    let read_res = primer_compile::read(tag_default);
+    assert!(
+        !read_res.refusals.is_empty(),
+        "tag field default syntax must be refused by reader"
+    );
+}

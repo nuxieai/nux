@@ -3201,37 +3201,40 @@ impl<'a> Checker<'a> {
                 match self.find(&cx, name.text.as_str(), super::expr::Space::Value) {
                     super::expr::Found::Item(super::Item::Shape(shape_idx)) => {
                         if let Some(wanted) = field_proj.pop() {
-                            let target_expr: Option<(Option<usize>, &'a syn::Expr)> = if let Some(decl) = self.shapes.get(shape_idx)
+                            if let Some(decl) = self.shapes.get(shape_idx)
                                 && self.meter.charge(arguments.len().saturating_add(decl.fields.len()).max(1))
                             {
-                                arguments
-                                    .iter()
-                                    .find(|arg| arg_named(arg) == Some(wanted))
-                                    .map(|arg| (None, &arg.value))
-                                    .or_else(|| {
-                                        let pos = decl.fields.iter().position(|f| f.name.text == wanted)?;
-                                        let default = decl.syntax.fields.get(pos)?.default.as_ref()?;
-                                        Some((Some(decl.file), default))
-                                    })
-                            } else {
-                                None
-                            };
-                            if let Some((default_file, expr)) = target_expr {
-                                let target_caller = default_file.map_or(caller, |_| caller);
-                                self.collect_syn_expr_folder_pictures(
-                                    target_caller,
-                                    expr,
-                                    if default_file.is_some() { &[] } else { row_local_sources },
-                                    field_proj,
-                                    next_depth,
-                                    out,
-                                );
+                                if let Some(arg) = arguments.iter().find(|arg| arg_named(arg) == Some(wanted)) {
+                                    self.collect_syn_expr_folder_pictures(
+                                        caller,
+                                        &arg.value,
+                                        row_local_sources,
+                                        field_proj,
+                                        next_depth,
+                                        out,
+                                    );
+                                } else if let Some(pos) = decl.fields.iter().position(|f| f.name.text == wanted)
+                                    && let Some(checked_default) = decl.defaults.get(pos).and_then(Option::as_deref)
+                                    && let Some(checked_proj) = self.resolve_syn_field_proj(&checked_default.ty, field_proj)
+                                {
+                                    self.collect_checked_expr_folder_pictures_projected(
+                                        caller,
+                                        ExprOrigin::View,
+                                        checked_default,
+                                        checked_proj,
+                                        out,
+                                    );
+                                }
                             }
                             field_proj.push(wanted);
                         } else {
+                            let mut supplied = HashSet::new();
                             for arg in arguments {
                                 if !self.meter.charge(1) {
                                     return;
+                                }
+                                if let Some(arg_name) = arg_named(arg) {
+                                    supplied.insert(arg_name);
                                 }
                                 self.collect_syn_expr_folder_pictures(
                                     caller,
@@ -3241,6 +3244,20 @@ impl<'a> Checker<'a> {
                                     next_depth,
                                     out,
                                 );
+                            }
+                            if let Some(decl) = self.shapes.get(shape_idx) {
+                                for (idx, field) in self.meter.each(decl.fields.iter().enumerate()) {
+                                    if !supplied.contains(field.name.text.as_str())
+                                        && let Some(checked_default) = decl.defaults.get(idx).and_then(Option::as_deref)
+                                    {
+                                        self.collect_checked_expr_folder_pictures(
+                                            caller,
+                                            ExprOrigin::View,
+                                            checked_default,
+                                            out,
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -5839,6 +5856,16 @@ impl<'a> Checker<'a> {
                                     0,
                                     &mut found_pics,
                                 );
+                            } else if given.is_none()
+                                && let Some(checked_default) = target_info.prop_defaults.get(prop_idx).and_then(Option::as_deref)
+                            {
+                                self.collect_checked_expr_folder_pictures_projected(
+                                    target,
+                                    ExprOrigin::View,
+                                    checked_default,
+                                    checked_proj.clone(),
+                                    &mut found_pics,
+                                );
                             }
                             if !found_pics.is_empty() {
                                 prod_pics
@@ -5866,6 +5893,15 @@ impl<'a> Checker<'a> {
                                 row_locals.prod_sources.as_slice(),
                                 &mut field_proj,
                                 0,
+                                &mut found_pics,
+                            );
+                        } else if given.is_none()
+                            && let Some(checked_default) = target_info.prop_defaults.get(prop_idx).and_then(Option::as_deref)
+                        {
+                            self.collect_checked_expr_folder_pictures(
+                                target,
+                                ExprOrigin::View,
+                                checked_default,
                                 &mut found_pics,
                             );
                         }

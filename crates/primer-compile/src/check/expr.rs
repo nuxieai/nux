@@ -2919,20 +2919,26 @@ impl<'a> Checker<'a> {
         for (index, slot) in self.meter.each(fields.into_iter().enumerate()) {
             let Some(field) = self.shapes.get(shape).and_then(|info| info.fields.get(index)) else { continue };
             let field_ty = field.ty.clone();
-            let default_expr = self.shapes.get(shape).and_then(|info| info.defaults.get(index)).and_then(|d| d.as_ref()).cloned();
             match slot {
                 Some(value) => out.push(value),
-                None if default_expr.is_some() => {
-                    if let Some(default_expr) = default_expr {
-                        out.push(self.instantiate_default_expr(&default_expr, span));
-                    }
-                }
-                None if matches!(field_ty, Ty::Optional(_)) => out.push(Expr { span, ty: field_ty, kind: ExprKind::None }),
-                None if meant_fields.contains(&index) => out.push(super::poisoned(span)), // unmetered: at most MAX_LOOKUPS
-                // A field the reader refused a line of the shape beside.
-                None if self.incomplete_shape(shape) => out.push(super::poisoned(span)),
                 None => {
-                    if let Some(syntax) = declared.and_then(|(syntax, _)| syntax.fields.get(index)) {
+                    if let Some(default_expr) = self
+                        .shapes
+                        .get(shape)
+                        .and_then(|info| info.defaults.get(index))
+                        .and_then(Option::as_ref)
+                        .cloned()
+                    {
+                        out.push(self.instantiate_default_expr(cx.file(), &default_expr, span));
+                    } else if matches!(field_ty, Ty::Optional(_)) {
+                        out.push(Expr { span, ty: field_ty, kind: ExprKind::None });
+                    } else if meant_fields.contains(&index) {
+                        // unmetered: at most MAX_LOOKUPS
+                        out.push(super::poisoned(span));
+                    } else if self.incomplete_shape(shape) {
+                        // A field the reader refused a line of the shape beside.
+                        out.push(super::poisoned(span));
+                    } else if let Some(syntax) = declared.and_then(|(syntax, _)| syntax.fields.get(index)) {
                         needs.names.push(syntax.name.text.clone());
                     }
                 }
@@ -4249,6 +4255,7 @@ impl<'a> Checker<'a> {
         let Decided { subject, patterns, some_first, .. } = decided;
         let mut out = Vec::new();
         for (((case, pattern), value), bind) in self.meter.each(cases.iter().zip(patterns).zip(values).zip(&binds)) {
+            let value = turned(&result, value);
             out.push(out::Case { span: case.span, pattern, value, declares: bind.as_ref().map(|(_, matched)| matched.id) });
         }
         if some_first {
