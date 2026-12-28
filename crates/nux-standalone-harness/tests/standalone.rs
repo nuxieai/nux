@@ -1853,6 +1853,8 @@ component Screen
         text "Clear"
       button id="lock" press=lock
         text "Lock"
+      button id="static_disabled" disabled=true press=lock
+        text "Locked"
       button id="hide_anchor" press=hide_anchor
         text "Hide Anchor"
       if show_anchor
@@ -1948,6 +1950,26 @@ test "anchor unmount auto-dismisses mounted overlay"
     assert!(!passed(&disabled_tested), "focusing disabled control must fail");
     let msg = disabled_tested[0].failure.as_ref().unwrap().to_string();
     assert!(msg.contains("disabled"), "expected disabled focus failure, got:\n{msg}");
+
+    // Focusing a statically disabled custom button (`disabled=true` in SemanticData stateFlags) fails cleanly.
+    let static_disabled_test = r#"test "statically disabled button cannot take focus"
+  event opened
+  focus "static_disabled"
+"#;
+    let static_disabled_files = [("main.pr", main), ("main.test.pr", static_disabled_test)];
+    let Compiled::Built(static_disabled_built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &static_disabled_files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("static disabled focus fixture compiles");
+    };
+    let static_disabled_tested = test_folder(&static_disabled_built, &static_disabled_files, "overlay-focus-static-disabled");
+    assert!(!passed(&static_disabled_tested), "focusing statically disabled button must fail");
+    let static_msg = static_disabled_tested[0].failure.as_ref().unwrap().to_string();
+    assert!(static_msg.contains("disabled"), "expected disabled focus failure, got:\n{static_msg}");
 }
 
 #[test]

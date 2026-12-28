@@ -1450,8 +1450,11 @@ impl<'a> StandaloneSession<'a> {
             return true;
         }
         // Static `disabled=true` on custom controls (such as default `button`) is stored
-        // in the element's `SemanticData` (`kind == 668`, `isDisabled == 1002`) constants.
+        // in the element's `SemanticData` (`kind == 668`) via `stateFlags` (`988`, bit `1 << 6`)
+        // or `isDisabled` (`1002`, `Bool(true)`).
         const TYPE_SEMANTIC_DATA: u16 = 668;
+        const PROP_SEMANTIC_STATE_FLAGS: u16 = 988;
+        const STATE_BIT_DISABLED: u32 = 1 << 6;
         const PROP_SEMANTIC_IS_DISABLED: u16 = 1002;
         let t = self.plan.tables();
         if let Some((el_id, _)) = self.plan.made_object(component, object)
@@ -1467,8 +1470,10 @@ impl<'a> StandaloneSession<'a> {
                 if let Ok(off) = u32::try_from(pos)
                     && let Some(consts) = t.constants_of(el.objects.start.saturating_add(off))
                     && consts.iter().any(|c| {
-                        c.property == PROP_SEMANTIC_IS_DISABLED
-                            && matches!(c.value, primer_plan::EngineValue::Bool(true))
+                        (c.property == PROP_SEMANTIC_IS_DISABLED
+                            && matches!(c.value, primer_plan::EngineValue::Bool(true)))
+                            || (c.property == PROP_SEMANTIC_STATE_FLAGS
+                                && matches!(c.value, primer_plan::EngineValue::Unsigned(flags) if (flags & STATE_BIT_DISABLED) != 0))
                     })
                 {
                     return true;
