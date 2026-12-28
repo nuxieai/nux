@@ -577,8 +577,9 @@ impl<'p, 's, 't> Maker<'p, 's, 't> {
         for prop_decl in &preview.props {
             let Some(field) = target.props.get(prop_decl.prop) else { continue };
             let Some(value) = evaluated.get(&prop_decl.prop) else { continue };
-            let is_literal = written_exprs
-                .get(&prop_decl.value.span)
+            let written_expr = written_exprs.get(&prop_decl.value.span).copied();
+            let omitted = written_expr.is_none();
+            let is_literal = written_expr
                 .is_some_and(|expr| preview_literal(self.program, expr, &prop_decl.value));
             props.push(MapPreviewProp {
                 prop: u32::try_from(prop_decl.prop).unwrap_or(u32::MAX),
@@ -586,6 +587,7 @@ impl<'p, 's, 't> Maker<'p, 's, 't> {
                 ty: argument_type(&field.ty),
                 at: at(file, prop_decl.value.span),
                 literal: is_literal,
+                omitted,
                 value: preview_value_from_plan(self.program, &field.ty, value),
             });
         }
@@ -2053,10 +2055,14 @@ fn preview_literal_depth(program: &Checked, written: &syn::Expr, checked: &Expr,
         return true;
     }
     let next = depth.saturating_add(1);
+    let mut checked_unwrapped = checked;
+    while let ExprKind::As(inner) = &checked_unwrapped.kind {
+        checked_unwrapped = inner;
+    }
     match &written.kind {
         syn::ExprKind::None => matches!(checked.kind, ExprKind::None),
         syn::ExprKind::List(items) => {
-            let ExprKind::List(checked_items) = &checked.kind else { return false };
+            let ExprKind::List(checked_items) = &checked_unwrapped.kind else { return false };
             items.len() == checked_items.len()
                 && items
                     .iter()
@@ -2068,7 +2074,7 @@ fn preview_literal_depth(program: &Checked, written: &syn::Expr, checked: &Expr,
             arg.name.is_none() && preview_literal_depth(program, &arg.value, inner, next)
         }
         syn::ExprKind::Call { arguments, .. } => {
-            let ExprKind::Call(crate::checked::Call::Shape { shape, fields }) = &checked.kind else { return false };
+            let ExprKind::Call(crate::checked::Call::Shape { shape, fields }) = &checked_unwrapped.kind else { return false };
             let Some(decl) = program.shapes.get(shape.0) else { return false };
             arguments.iter().all(|arg| {
                 let Some(arg_name) = &arg.name else { return false };
@@ -2099,6 +2105,7 @@ fn map_shapes(program: &Checked, _read: &[syn::Parsed], shape_types: &[Option<pr
             name: decl.name.text.clone(),
             file: decl_file_u32,
             fields: decl.fields.iter().map(|f| f.name.text.clone()).collect(),
+            defaulted_fields: decl.defaulted_fields.clone(),
             in_files,
         });
     }
@@ -14729,5 +14736,78 @@ component Done
             Some("Answer"),
             "unknown/non-completed store status must not be labeled Bought: {line:#?}"
         );
+    }
+
+    #[test]
+    fn wave2_preview_map_omitted_defaulted_and_wrapped_literals() {
+        let source = r#"shape Config
+  label: option<string> = "default"
+  note: option<string>
+
+shape Plain
+  title: string
+
+routes nav
+  home "/"
+
+component App
+  view
+    for e in stack(nav) key=e.id
+      Card
+
+component Card
+  props
+    title: string = "Hello"
+    tags: option<string[]>
+    cfg: option<Config>
+    plain: option<Plain>
+  view
+    text title
+
+preview "WrappedAndOmitted"
+  Card(tags=["red"], cfg=Config(label=none))
+"#;
+        let files = [("main.pr", source)];
+        let program = check(&files, "main").unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let header = Header { app: "app", experience: "wave2-preview-map", version: 1 };
+        let host = emit_for_host(&program, &files, &header).unwrap_or_else(|r| panic!("{}", r.text(&files)));
+
+        let preview = host
+            .map
+            .previews
+            .iter()
+            .find(|p| p.name == "WrappedAndOmitted")
+            .expect("WrappedAndOmitted preview");
+        let prop = |name: &str| preview.props.iter().find(|p| p.name == name).unwrap_or_else(|| panic!("missing prop {name}"));
+
+        // Omitted defaulted prop and omitted implicit-none prop carry evaluated values and `omitted: true`.
+        let title = prop("title");
+        assert!(title.omitted);
+        assert!(!title.literal);
+        assert_eq!(title.value, MapPreviewValue::String("Hello".to_string()));
+
+        let plain = prop("plain");
+        assert!(plain.omitted);
+        assert!(!plain.literal);
+        assert_eq!(plain.value, MapPreviewValue::None);
+
+        // Implicitly wrapped compound literals (`tags=["red"]`, `cfg=Config(label=none)`) stay `literal: true, omitted: false`.
+        let tags = prop("tags");
+        assert!(!tags.omitted);
+        assert!(tags.literal);
+
+        let cfg = prop("cfg");
+        assert!(!cfg.omitted);
+        assert!(cfg.literal);
+
+        // MapShape records only fields with explicit `= default`.
+        let cfg_shape = host.map.shapes.iter().find(|s| s.name == "Config").expect("Config shape");
+        assert_eq!(cfg_shape.defaulted_fields, vec!["label".to_string()]);
+        let plain_shape = host.map.shapes.iter().find(|s| s.name == "Plain").expect("Plain shape");
+        assert!(plain_shape.defaulted_fields.is_empty());
+
+        let json = host.map.json();
+        assert!(json.contains(r#""omitted":true"#), "{json}");
+        assert!(json.contains(r#""defaultedFields":["label"]"#), "{json}");
     }
 }

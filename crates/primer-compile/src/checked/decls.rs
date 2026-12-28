@@ -171,6 +171,8 @@ pub struct ShapeDecl {
     pub label: Option<String>,
     /// In order: a field is its position.
     pub fields: Vec<FieldDecl>,
+    /// Field names declaring an explicit `= <default>` expression.
+    pub defaulted_fields: Vec<String>,
     /// Whether it holds an entry of the stack, in a field or in a shape a
     /// field holds, however deep.
     pub holds_entry: bool,
