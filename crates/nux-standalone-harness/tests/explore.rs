@@ -971,13 +971,14 @@ test "start completes"
 }
 
 /// Regression: canceled enum outcome leaving manual busy flag stuck must be caught,
-/// and mixed duration+enum shapes + sorted enum sweep order must work cleanly.
+/// and mixed duration+enum shapes + sorted enum sweep order must select `a="canceled"`
+/// ahead of `z="z2"` when capped at 2 enum outcomes.
 #[test]
 fn canceled_outcome_stuck_and_sorted_mixed_duration_sweep() {
     let main_pr = r#"
 shape Mixed
   z: enum<"z1", "z2", "z3">
-  a: enum<"a1", "a2", "a3">
+  a: enum<"ok", "canceled", "other">
   ttl: duration
 
 send probe(): Mixed  needs client
@@ -989,6 +990,7 @@ event client opened()
 
 component App
   mutation m: Mixed then done else failed_cb
+  state busy = false
   state msg = ""
 
   on opened
@@ -998,43 +1000,50 @@ component App
     nav = push(nav, path("home"))
 
   action go
-    if not pending(m)
+    if not busy
+      busy = true
       send m = probe()
 
   action done(val: Mixed)
-    msg = val.a
+    if val.a == "ok"
+      busy = false
+      msg = "ok"
+    else
+      // Bug: forgets `busy = false` on `"canceled"`!
+      msg = val.a
 
   action failed_cb(err: Failure)
+    busy = false
     msg = "err"
 
   view
     for e in stack(nav) key=e.id
       if e.name == "home"
-        Home(busy=pending(m), msg=msg, go=go)
+        Home(msg=msg, go=go)
 
 component Home
   props
-    busy: boolean
     msg: string
     go: action
 
   view
     column
       text msg id="msg"
-      button id="go" disabled=busy press=go
+      button id="go" press=go
         text "Go"
 "#;
     let test_pr = r#"
 test "mixed duration shape"
   event opened
   tap "go"
-  probe answers z="z1" a="a1" ttl=1s
-  expect state msg == "a1"
+  probe answers z="z1" a="ok" ttl=1s
+  expect state msg == "ok"
 "#;
     let files = [("main.pr", main_pr), ("main.test.pr", test_pr)];
     let built = compile_and_assert_passing(&files);
-    // Cap at 2 enum outcomes: sorted sweep must cover baseline + `a="a2"` (not `z="z2"`),
-    // and duration field must NOT discard enum probes!
+    // Cap at 2 enum outcomes: sorted sweep MUST select `(z="z1", a="ok")` and
+    // `(z="z1", a="canceled")` (field `a` before `z`), triggering the canceled
+    // recovery probe and producing a verified `StuckAfterFailure` finding!
     let report = explore_folder(
         &built,
         &files,
@@ -1050,11 +1059,25 @@ test "mixed duration shape"
         report.stories[0].truncation_reason.as_deref(),
         Some("max_enum_outcomes")
     );
-    // 2 transport + 1 repeat + 2 retry (offline+timeout) + 2 enum outcomes = 7 branches!
+    let stuck = report
+        .findings
+        .iter()
+        .find(|f| {
+            matches!(
+                &f.kind,
+                ExploreFindingKind::StuckAfterFailure {
+                    extern_name,
+                    control_id,
+                    code,
+                } if extern_name == "probe" && control_id == "go" && code == "canceled"
+            )
+        })
+        .expect("sorted sweep at cap=2 must hit a=\"canceled\" and flag stuck control");
+    assert!(stuck.repro_verified);
     assert!(
-        report.total_explored_branches >= 7,
-        "mixed duration+enum shape must execute enum probes, got {} branches",
-        report.total_explored_branches
+        stuck.repro_test.contains("probe answers z=\"z1\" a=\"canceled\" ttl=1s"),
+        "expected exact sorted enum outcome in reproducer:\n{}",
+        stuck.repro_test
     );
 }
 
