@@ -269,12 +269,7 @@ fn collect_remaining_batch_decode_descriptors<'a>(
             let already_predecoded =
                 predecoded.is_some_and(|batch| batch.has_active(c.id, c.generation));
             if !already_predecoded && !encoded.is_empty() && !is_ktx2_bytes(encoded) {
-                descriptors.push(BatchDecodeDescriptor {
-                    ordinal,
-                    width: c.width,
-                    height: c.height,
-                    encoded,
-                });
+                descriptors.push(BatchDecodeDescriptor { ordinal, encoded });
             }
             ordinal = ordinal.saturating_add(1);
         } else {
@@ -474,8 +469,6 @@ pub(crate) fn replay_render_commands_with_optional_factory(
                                 // future jobs if needed) BEFORE admitting
                                 // remaining batch work.
                                 inline_lease = prepare_inline_decoded_budget(
-                                    c.width,
-                                    c.height,
                                     encoded,
                                     hooks.predecoded_images,
                                     None,
@@ -513,11 +506,10 @@ pub(crate) fn replay_render_commands_with_optional_factory(
                         TakePredecoded::Unavailable => {
                             // Ensure EVERY inline fallback (first or
                             // subsequent) enforces the unified 64 MiB ceiling
-                            // against any remaining speculative or rolling jobs.
+                            // against any remaining speculative, rolling, or
+                            // other live-frame jobs.
                             if inline_lease.is_none() {
                                 inline_lease = prepare_inline_decoded_budget(
-                                    c.width,
-                                    c.height,
                                     encoded,
                                     hooks.predecoded_images,
                                     batch_predecoder.as_mut(),
