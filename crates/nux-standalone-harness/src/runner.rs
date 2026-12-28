@@ -1613,9 +1613,8 @@ impl<'a> StandaloneSession<'a> {
 
             // Validate existing focus before applying mount-only `autofocus=true`
             // so a newly mounted screen's autofocus field can claim focus cleanly,
-            // and capture trigger restoration if focus disappeared with a closing overlay
-            // on the active top screen.
-            let mut pending_overlay_restore: Option<(Instance, Vec<Step>, ComponentId, ObjectId)> = None;
+            // and capture trigger restoration for any departing overlay on the
+            // active top screen.
             if let Some((fi, fp, fc, fo)) = self.focused.clone() {
                 let still_live = fi == instance
                     && live_comps.iter().any(|(p, c)| *p == fp && *c == fc)
@@ -1623,18 +1622,19 @@ impl<'a> StandaloneSession<'a> {
                     && !self.control_is_disabled(fi, &fp, fc, fo);
                 if !still_live {
                     self.focused = None;
-                    if let Some(ov) = departing_overlays
-                        .iter()
-                        .rev()
-                        .find(|ov| ov.instance == instance && ov.instance == fi && fp.starts_with(&ov.path))
-                    {
-                        pending_overlay_restore = self.overlay_restore_target(ov).filter(|(ri, rp, rc, _)| {
-                            *ri == instance && live_comps.iter().any(|(p, c)| p == rp && c == rc)
-                        });
-                    }
                 }
             }
+            let pending_overlay_restore = departing_overlays
+                .iter()
+                .rev()
+                .find(|ov| ov.instance == instance)
+                .and_then(|ov| {
+                    self.overlay_restore_target(ov).filter(|(ri, rp, rc, _)| {
+                        *ri == instance && live_comps.iter().any(|(p, c)| p == rp && c == rc)
+                    })
+                });
 
+            let mut focus_explicitly_set = false;
             let mut live_focus_bindings: Vec<((Instance, Vec<Step>, ComponentId, ObjectId), bool)> = Vec::new();
             for (path, comp) in &live_comps {
                 if let Some(bindings) = t.bindings_of(*comp) {
@@ -1668,9 +1668,11 @@ impl<'a> StandaloneSession<'a> {
                 if (prev.is_none() || prev == Some(false)) && *desired {
                     if !self.control_is_disabled(key.0, &key.1, key.2, key.3) {
                         self.focused = Some(key.clone());
+                        focus_explicitly_set = true;
                     }
                 } else if prev == Some(true) && !*desired && self.focused.as_ref() == Some(key) {
                     self.focused = None;
+                    focus_explicitly_set = true;
                 }
                 if let Some((_, slot)) = self.focus_bindings_seen.iter_mut().find(|(k, _)| k == key) {
                     *slot = *desired;
@@ -1693,11 +1695,12 @@ impl<'a> StandaloneSession<'a> {
                     self.autofocus_seen.push(key.clone());
                     if self.focused.is_none() && !self.control_is_disabled(key.0, &key.1, key.2, key.3) {
                         self.focused = Some(key);
+                        focus_explicitly_set = true;
                     }
                 }
             }
 
-            if self.focused.is_none()
+            if !focus_explicitly_set
                 && let Some(restore) = pending_overlay_restore
             {
                 self.focused = Some(restore);
