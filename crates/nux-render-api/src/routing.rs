@@ -191,6 +191,11 @@ pub trait DeferredCanvasHost {
 /// transient per-frame output canvases and recycle retired retained canvases
 /// without allocating standalone per-node `RenderCanvas` backings.
 pub trait RenderCanvasPool {
+    /// Ensures pooled canvases belong to `factory`'s active rendering domain
+    /// (backing `render_context` / `persistent_context` and `ore()` context),
+    /// clearing stale entries if the caller switched devices or renderers.
+    fn sync_render_domain(&mut self, _factory: &mut dyn crate::Factory) {}
+
     /// Leases a 64px-bucketed offscreen canvas covering at least `(width, height)`
     /// (clamped to `max_dim` and bounded by `max_bucket_bytes`) for the current
     /// frame, returning `(canvas, backing_width, backing_height)`.

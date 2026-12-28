@@ -732,6 +732,12 @@ struct ScratchTex {
     height: u32,
     active_width: u32,
     active_height: u32,
+    /// Prior frame's high-water active dimensions across all siblings that used
+    /// this shared scratch slot, kept distinct from `active_width`/`active_height`
+    /// (which reflect the most recent sibling pass) so `begin_frame` compares
+    /// consecutive frame maxima when advancing or resetting `shrink_streak`.
+    prev_frame_max_w: u32,
+    prev_frame_max_h: u32,
     shrink_streak: u16,
     frame_max_w: u32,
     frame_max_h: u32,
@@ -892,8 +898,8 @@ impl FilterScratchPool {
                         Some((
                             s.width,
                             s.height,
-                            s.active_width,
-                            s.active_height,
+                            s.prev_frame_max_w,
+                            s.prev_frame_max_h,
                             s.shrink_streak,
                         )),
                         max_w,
@@ -906,6 +912,8 @@ impl FilterScratchPool {
                         BucketedTargetDecision::Reuse { new_shrink_streak } => {
                             s.active_width = max_w;
                             s.active_height = max_h;
+                            s.prev_frame_max_w = max_w;
+                            s.prev_frame_max_h = max_h;
                             s.shrink_streak = new_shrink_streak;
                         }
                         BucketedTargetDecision::Allocate { .. } => {
@@ -919,6 +927,8 @@ impl FilterScratchPool {
                             } else {
                                 s.active_width = max_w;
                                 s.active_height = max_h;
+                                s.prev_frame_max_w = max_w;
+                                s.prev_frame_max_h = max_h;
                                 s.shrink_streak = 0;
                             }
                         }
@@ -947,31 +957,61 @@ impl FilterScratchPool {
         retire_scratch_entries(ore, retired);
     }
 
-    fn trim_unused_this_frame_for_budget(&mut self, ore: &OreContextHandle, max_bytes: u64) {
-        let mut cur_bytes = self.retained_bytes();
-        if cur_bytes <= max_bytes {
+    /// Trims only slots that are BOTH unused so far this frame AND not required
+    /// by the current filter invocation so aggregate live scratch stays within
+    /// `max_unneeded_bytes` without ever invalidating planned `Reuse` slots.
+    fn trim_unneeded_this_frame_for_budget(
+        &mut self,
+        ore: &OreContextHandle,
+        max_unneeded_bytes: u64,
+        need_shadow: bool,
+        need_ds_levels: usize,
+        need_ping_a: bool,
+        need_ping_b: bool,
+    ) {
+        let mut unneeded_bytes = 0u64;
+        if !need_shadow && let Some(s) = &self.shadow_tmp {
+            unneeded_bytes = unneeded_bytes.saturating_add(rgba_bytes(s.width, s.height));
+        }
+        if !need_ping_a && let Some(s) = &self.ping_a {
+            unneeded_bytes = unneeded_bytes.saturating_add(rgba_bytes(s.width, s.height));
+        }
+        if !need_ping_b && let Some(s) = &self.ping_b {
+            unneeded_bytes = unneeded_bytes.saturating_add(rgba_bytes(s.width, s.height));
+        }
+        for s in self.downsample_chain.iter().skip(need_ds_levels).flatten() {
+            unneeded_bytes = unneeded_bytes.saturating_add(rgba_bytes(s.width, s.height));
+        }
+        if unneeded_bytes <= max_unneeded_bytes {
             return;
         }
         let mut retired = Vec::new();
         let trim_slot = |slot: &mut Option<ScratchTex>,
-                         cur_bytes: &mut u64,
+                         unneeded_bytes: &mut u64,
                          retired: &mut Vec<ScratchTex>| {
-            if *cur_bytes > max_bytes
+            if *unneeded_bytes > max_unneeded_bytes
                 && slot.as_ref().is_some_and(|s| !s.used_this_frame)
                 && let Some(old) = slot.take()
             {
-                *cur_bytes = cur_bytes.saturating_sub(rgba_bytes(old.width, old.height));
+                *unneeded_bytes =
+                    unneeded_bytes.saturating_sub(rgba_bytes(old.width, old.height));
                 retired.push(old);
             }
         };
-        trim_slot(&mut self.shadow_tmp, &mut cur_bytes, &mut retired);
-        trim_slot(&mut self.ping_b, &mut cur_bytes, &mut retired);
-        trim_slot(&mut self.ping_a, &mut cur_bytes, &mut retired);
-        for slot in self.downsample_chain.iter_mut().rev() {
-            if cur_bytes <= max_bytes {
+        if !need_shadow {
+            trim_slot(&mut self.shadow_tmp, &mut unneeded_bytes, &mut retired);
+        }
+        if !need_ping_b {
+            trim_slot(&mut self.ping_b, &mut unneeded_bytes, &mut retired);
+        }
+        if !need_ping_a {
+            trim_slot(&mut self.ping_a, &mut unneeded_bytes, &mut retired);
+        }
+        for slot in self.downsample_chain.iter_mut().skip(need_ds_levels).rev() {
+            if unneeded_bytes <= max_unneeded_bytes {
                 break;
             }
-            trim_slot(slot, &mut cur_bytes, &mut retired);
+            trim_slot(slot, &mut unneeded_bytes, &mut retired);
         }
         while self.downsample_chain.last().is_some_and(Option::is_none) {
             self.downsample_chain.pop();
@@ -1710,6 +1750,10 @@ impl FilterGpuCache {
             .borrow_mut()
             .prune(is_recording, can_cache_canvas_views, current_token.as_ref());
 
+        let mut output_pool = output_pool;
+        if let Some(pool) = output_pool.as_deref_mut() {
+            pool.sync_render_domain(factory);
+        }
         let max_dim = factory
             .canvas_content_host()
             .map_or(4096, |h| h.borrow().max_canvas_dim())
@@ -2056,6 +2100,10 @@ impl FilterGpuCache {
             .borrow_mut()
             .prune(is_recording, can_cache_canvas_views, current_token.as_ref());
 
+        let mut output_pool = output_pool;
+        if let Some(pool) = output_pool.as_deref_mut() {
+            pool.sync_render_domain(factory);
+        }
         let max_dim = factory
             .canvas_content_host()
             .map_or(4096, |h| h.borrow().max_canvas_dim())
@@ -3061,8 +3109,15 @@ fn prepare_filter_targets<'p>(
         planned_total_bytes.saturating_sub(planned_backing_bytes(output_prev, out_dec));
 
     if managed {
-        let scratch_cap = retained_budget.saturating_sub(rgba_bytes(output_req.0, output_req.1));
-        scratch.trim_unused_this_frame_for_budget(ore, scratch_cap);
+        let max_unneeded_bytes = retained_budget.saturating_sub(planned_total_bytes);
+        scratch.trim_unneeded_this_frame_for_budget(
+            ore,
+            max_unneeded_bytes,
+            shadow_tmp_req.is_some(),
+            downsample_reqs.len(),
+            ping_a_req.is_some(),
+            ping_b_req.is_some(),
+        );
     }
 
     // Prepare shared intermediate scratch slots first, retiring any replaced
@@ -3321,6 +3376,8 @@ fn make_scratch_tex(
         height: bh,
         active_width: aw,
         active_height: ah,
+        prev_frame_max_w: aw,
+        prev_frame_max_h: ah,
         shrink_streak: 0,
         frame_max_w: aw,
         frame_max_h: ah,
@@ -5587,6 +5644,311 @@ mod tests {
             assert_eq!(cache.scratch_retained_bytes(), 0);
             cache.clear();
             assert!(cache.view_cache.borrow().is_empty());
+
+            // -----------------------------------------------------------------
+            // 10. Regression (P1 #2): scratch budget trimming must ONLY evict
+            //     slots not needed by the current invocation (never dropping
+            //     `ping_a` that `plan_set` just planned as `Reuse`!).
+            //     Scenario: 2300x2300 full-res blur (k=0, ping_a ~21.16 MB) +
+            //     2048x2048 half-res blur (k=1, downsample[0] 1024x1024 = 4 MB).
+            //     Next frame runs 2300x2300 first -> trims downsample[0] cleanly
+            //     and reuses ping_a with 0 errors and 0 ping_a reallocations.
+            // -----------------------------------------------------------------
+            let mut trim_cache = FilterGpuCache::new();
+            let mut trim_pool = SimpleTestPool::new();
+            let mut st_full = FilterSurfaceState::default();
+            let mut st_half = FilterSurfaceState::default();
+            let src_2300 = make_canvas(2300, 2300, 8100);
+            let src_2048 = make_canvas(2048, 2048, 8101);
+            let spec_k0 = CssFilterSpec {
+                blur_px: 4.0,
+                color_matrix: ColorMatrix5x4::IDENTITY,
+                drop_shadow: None,
+                min_decimation_k: 0,
+            };
+            let spec_k1 = CssFilterSpec {
+                blur_px: 16.0,
+                color_matrix: ColorMatrix5x4::IDENTITY,
+                drop_shadow: None,
+                min_decimation_k: 0,
+            };
+            // Frame 0: 2300x2300 (k=0) allocates ping_a, then 2048x2048 (k=1) adds downsample[0].
+            trim_pool.begin_frame();
+            trim_cache.begin_frame();
+            let tok_t0 = Arc::new(AtomicBool::new(false));
+            *token_slot.borrow_mut() = Some(Arc::clone(&tok_t0));
+            let o_full_0 = trim_cache
+                .execute_element_filter_with_pool(
+                    &mut factory,
+                    &mut st_full,
+                    &src_2300,
+                    None,
+                    &spec_k0,
+                    Some(&mut trim_pool),
+                    false,
+                )
+                .expect("frame 0 2300x2300 k=0 must succeed")
+                .expect("output");
+            let o_half_0 = trim_cache
+                .execute_element_filter_with_pool(
+                    &mut factory,
+                    &mut st_half,
+                    &src_2048,
+                    None,
+                    &spec_k1,
+                    Some(&mut trim_pool),
+                    false,
+                )
+                .expect("frame 0 2048x2048 k=1 must succeed")
+                .expect("output");
+            tok_t0.store(true, Ordering::Release);
+            drop((o_full_0, o_half_0));
+            assert!(trim_cache.scratch_pool.ping_a.is_some());
+            assert!(
+                trim_cache
+                    .scratch_pool
+                    .downsample_chain
+                    .first()
+                    .and_then(Option::as_ref)
+                    .is_some(),
+                "frame 0 k=1 filter must allocate downsample_chain[0]"
+            );
+            let ping_a_key_before = ore_resource_key(
+                &trim_cache
+                    .scratch_pool
+                    .ping_a
+                    .as_ref()
+                    .expect("ping_a")
+                    .view,
+            );
+
+            // Frame 1: 2300x2300 (k=0) runs first while scratch holds ping_a (21.16 MB) +
+            // downsample[0] (4 MB) > remaining budget (64 MiB - 2*21.16 MB).
+            // Must trim unneeded downsample[0] and REUSE ping_a cleanly!
+            trim_pool.begin_frame();
+            trim_cache.begin_frame();
+            let tok_t1 = Arc::new(AtomicBool::new(false));
+            *token_slot.borrow_mut() = Some(Arc::clone(&tok_t1));
+            let o_full_1 = trim_cache
+                .execute_element_filter_with_pool(
+                    &mut factory,
+                    &mut st_full,
+                    &src_2300,
+                    None,
+                    &spec_k0,
+                    Some(&mut trim_pool),
+                    false,
+                )
+                .expect("frame 1 2300x2300 k=0 must NOT fail by trimming needed ping_a")
+                .expect("output");
+            tok_t1.store(true, Ordering::Release);
+            drop(o_full_1);
+            assert!(
+                trim_cache.scratch_pool.downsample_chain.is_empty(),
+                "unneeded downsample_chain[0] must be trimmed under tight budget"
+            );
+            assert_eq!(
+                ore_resource_key(
+                    &trim_cache
+                        .scratch_pool
+                        .ping_a
+                        .as_ref()
+                        .expect("ping_a preserved")
+                        .view,
+                ),
+                ping_a_key_before,
+                "needed ping_a must be reused intact without reallocation"
+            );
+            trim_cache.clear();
+
+            // -----------------------------------------------------------------
+            // 11. Regression (P2 #4): `prev_frame_max` compares consecutive frame
+            //     high-water marks rather than the last sibling pass:
+            //     (a) Multi-sibling steady frames (400x400 then 100x100) steadily
+            //         advance `shrink_streak` and reclaim oversized 1280x960 scratch.
+            //     (b) Single continuously shrinking filter (400 -> 384 -> ... -> 256)
+            //         resets `shrink_streak` every frame (0 mid-animation shrinks)
+            //         and only reclaims after settling for 4 steady frames.
+            // -----------------------------------------------------------------
+            // (a) Multi-sibling settle-shrink:
+            let mut shrink_cache = FilterGpuCache::new();
+            let mut shrink_pool = SimpleTestPool::new();
+            let mut st_a = FilterSurfaceState::default();
+            let mut st_b = FilterSurfaceState::default();
+            let src_big = make_canvas(1280, 960, 8200);
+            let src_med = make_canvas(400, 400, 8201);
+            let src_sml = make_canvas(100, 100, 8202);
+            shrink_pool.begin_frame();
+            shrink_cache.begin_frame();
+            let tok_s0 = Arc::new(AtomicBool::new(false));
+            *token_slot.borrow_mut() = Some(Arc::clone(&tok_s0));
+            let o_big = shrink_cache
+                .execute_element_filter_with_pool(
+                    &mut factory,
+                    &mut st_a,
+                    &src_big,
+                    None,
+                    &spec_k0,
+                    Some(&mut shrink_pool),
+                    false,
+                )
+                .expect("big f0")
+                .expect("big out");
+            tok_s0.store(true, Ordering::Release);
+            drop(o_big);
+            assert_eq!(
+                shrink_cache.scratch_pool.ping_a.as_ref().map(|s| (s.width, s.height)),
+                Some((1280, 960))
+            );
+            // Run 5 frames with BOTH 400x400 (first) AND 100x100 (second):
+            // high-water mark is steadily (400, 400), > 2x smaller & >= 256 KiB excess.
+            for _ in 0..5 {
+                shrink_pool.begin_frame();
+                shrink_cache.begin_frame();
+                let tok = Arc::new(AtomicBool::new(false));
+                *token_slot.borrow_mut() = Some(Arc::clone(&tok));
+                let om = shrink_cache
+                    .execute_element_filter_with_pool(
+                        &mut factory,
+                        &mut st_a,
+                        &src_med,
+                        None,
+                        &spec_k0,
+                        Some(&mut shrink_pool),
+                        false,
+                    )
+                    .expect("med")
+                    .expect("med out");
+                let os = shrink_cache
+                    .execute_element_filter_with_pool(
+                        &mut factory,
+                        &mut st_b,
+                        &src_sml,
+                        None,
+                        &spec_k0,
+                        Some(&mut shrink_pool),
+                        false,
+                    )
+                    .expect("sml")
+                    .expect("sml out");
+                tok.store(true, Ordering::Release);
+                drop((om, os));
+            }
+            // One more begin_frame triggers fast_shrink (4 steady frames at 400x400),
+            // dropping the oversized 1280x960 ping_a so the next frame allocates 400x400!
+            shrink_pool.begin_frame();
+            shrink_cache.begin_frame();
+            assert!(
+                shrink_cache.scratch_pool.ping_a.is_none(),
+                "steady multi-sibling frames must advance shrink_streak and reclaim oversized 1280x960 scratch"
+            );
+            let tok_s_after = Arc::new(AtomicBool::new(false));
+            *token_slot.borrow_mut() = Some(Arc::clone(&tok_s_after));
+            let om_after = shrink_cache
+                .execute_element_filter_with_pool(
+                    &mut factory,
+                    &mut st_a,
+                    &src_med,
+                    None,
+                    &spec_k0,
+                    Some(&mut shrink_pool),
+                    false,
+                )
+                .expect("med after shrink")
+                .expect("out");
+            tok_s_after.store(true, Ordering::Release);
+            drop(om_after);
+            assert_eq!(
+                shrink_cache.scratch_pool.ping_a.as_ref().map(|s| (s.width, s.height)),
+                Some((400, 400))
+            );
+            shrink_cache.clear();
+
+            // (b) Single continuously shrinking filter must NOT shrink mid-animation:
+            let mut anim_cache = FilterGpuCache::new();
+            let mut anim_pool = SimpleTestPool::new();
+            let mut st_anim = FilterSurfaceState::default();
+            anim_pool.begin_frame();
+            anim_cache.begin_frame();
+            let tok_a0 = Arc::new(AtomicBool::new(false));
+            *token_slot.borrow_mut() = Some(Arc::clone(&tok_a0));
+            let o_a0 = anim_cache
+                .execute_element_filter_with_pool(
+                    &mut factory,
+                    &mut st_anim,
+                    &src_big,
+                    None,
+                    &spec_k0,
+                    Some(&mut anim_pool),
+                    false,
+                )
+                .expect("anim f0")
+                .expect("out");
+            tok_a0.store(true, Ordering::Release);
+            drop(o_a0);
+            let anim_ping_key = ore_resource_key(
+                &anim_cache.scratch_pool.ping_a.as_ref().expect("ping_a").view,
+            );
+            for step in 0..10u32 {
+                let dim = 400 - step * 16;
+                let src_step = make_canvas(dim, dim, 8300 + step as usize);
+                anim_pool.begin_frame();
+                anim_cache.begin_frame();
+                assert_eq!(
+                    anim_cache
+                        .scratch_pool
+                        .ping_a
+                        .as_ref()
+                        .map(|s| ore_resource_key(&s.view)),
+                    Some(anim_ping_key),
+                    "continuously resizing filter at step {step} ({dim}px) must NOT shrink mid-animation"
+                );
+                let tok = Arc::new(AtomicBool::new(false));
+                *token_slot.borrow_mut() = Some(Arc::clone(&tok));
+                let oa = anim_cache
+                    .execute_element_filter_with_pool(
+                        &mut factory,
+                        &mut st_anim,
+                        &src_step,
+                        None,
+                        &spec_k0,
+                        Some(&mut anim_pool),
+                        false,
+                    )
+                    .expect("anim step")
+                    .expect("out");
+                tok.store(true, Ordering::Release);
+                drop(oa);
+            }
+            // Once settled at 256x256 for 4 consecutive frames, oversized 1280x960 reclaims cleanly.
+            let src_settled = make_canvas(256, 256, 8399);
+            for _ in 0..4 {
+                anim_pool.begin_frame();
+                anim_cache.begin_frame();
+                let tok = Arc::new(AtomicBool::new(false));
+                *token_slot.borrow_mut() = Some(Arc::clone(&tok));
+                let oa = anim_cache
+                    .execute_element_filter_with_pool(
+                        &mut factory,
+                        &mut st_anim,
+                        &src_settled,
+                        None,
+                        &spec_k0,
+                        Some(&mut anim_pool),
+                        false,
+                    )
+                    .expect("settled")
+                    .expect("out");
+                tok.store(true, Ordering::Release);
+                drop(oa);
+            }
+            anim_pool.begin_frame();
+            anim_cache.begin_frame();
+            assert!(
+                anim_cache.scratch_pool.ping_a.is_none(),
+                "settled single filter must reclaim oversized 1280x960 scratch after 4 steady frames"
+            );
+            anim_cache.clear();
         }
     }
 }

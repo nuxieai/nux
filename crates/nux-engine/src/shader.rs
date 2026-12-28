@@ -318,6 +318,7 @@ pub struct ShaderTable {
     last_prewarm_ore: Option<WeakOreContextHandle>,
     last_prewarm_eviction_gen: u64,
     pixel_ratio: f32,
+    reduce_motion: bool,
     pub(crate) flush_ore_before_draw: bool,
 }
 
@@ -347,8 +348,16 @@ impl ShaderTable {
             last_prewarm_ore: None,
             last_prewarm_eviction_gen: 0,
             pixel_ratio: 1.0,
+            reduce_motion: false,
             flush_ore_before_draw: false,
         }
+    }
+
+    /// Updates host reduced-motion state so time-only shaders whose `nux.time`
+    /// clock is frozen retain static output caching on unrelated redraws.
+    #[inline]
+    pub fn set_reduce_motion(&mut self, reduced: bool) {
+        self.reduce_motion = reduced;
     }
 
     #[inline]
@@ -976,7 +985,7 @@ impl ShaderTable {
     pub fn retire_shader_into_pool<'p>(
         &mut self,
         id: ShaderId,
-        mut pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+        pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
     ) {
         let Some(entry) = self.shaders.get_mut(id.as_usize()) else {
             return;
@@ -1678,6 +1687,7 @@ impl ShaderTable {
         reduce_motion: bool,
         tree: &TreeTable,
     ) -> ShaderAdvanceStats {
+        self.reduce_motion = reduce_motion;
         if self.shaders.is_empty() || !dt.is_finite() || dt < 0.0 {
             return ShaderAdvanceStats::default();
         }
@@ -3005,8 +3015,9 @@ impl ShaderTable {
         // shaders so off-screen pixels (e.g. off-screen overhang of rotated/cropped plates
         // or tall bottles) are not fragment-shaded. Static steady-state shaders render full
         // un-scissored once and hit the static render cache on every subsequent frame.
-        let is_actively_changing = (asset.interface.reads.uses_time && !paused)
-            || last_rendered_size.is_some_and(|prev| prev != (pixel_w, pixel_h));
+        let is_actively_changing =
+            (asset.interface.reads.uses_time && !paused && !self.reduce_motion)
+                || last_rendered_size.is_some_and(|prev| prev != (pixel_w, pixel_h));
         let scissor_rect = if is_actively_changing
             && layer_canvas.is_none()
             && paint_vertices.is_none()
@@ -3080,7 +3091,8 @@ impl ShaderTable {
                     layer_canvas
                 };
                 let ore_opt = factory.ore();
-                let is_time_animated = asset.interface.reads.uses_time && !paused;
+                let is_time_animated =
+                    asset.interface.reads.uses_time && !paused && !self.reduce_motion;
                 let can_cache_static = ore_opt.is_some()
                     && pass_layer.is_none()
                     && paint_vertices.is_none()

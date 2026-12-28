@@ -2011,6 +2011,9 @@ impl ShaderHookGpuCache {
             return Ok(None);
         };
         self.ensure_ore(&ore);
+        if let Some(pool) = output_pool.as_deref_mut() {
+            pool.sync_render_domain(factory);
+        }
         let current_token = factory
             .canvas_content_host()
             .and_then(|h| h.borrow().deferred_frame_commit_token());
