@@ -3890,3 +3890,780 @@ fn deferred_frame_commit_token_tracks_ore_replay_success_and_failure() {
         );
     }
 }
+
+#[test]
+fn deferred_session_filter_and_shader_hook_bind_groups_cache_and_recover() {
+    use nux_ore_metal::ore_cmd::ore_command_buffer::OreCommandReader;
+    use nux_ore_metal::ore_cmd::ore_commands::{CommandType, ore_payload_size_of};
+    use nux_render_api::{
+        NUX_INTERFACE_SECTION, NullRenderer, NuxFrameUniforms, PersistentFactory,
+        PersistentFactoryContext, ShaderGeometryKind, ShaderHookDrawGeometry, ShaderHookGpuCache,
+        ShaderHookKind, ShaderHookPassParams, ShaderHookSurfaceState, ShaderInterface,
+        ShaderReadFlags, encode_shader_interface,
+    };
+    use nux_renderer::deferred::cmd::deferred_replayer::{
+        DeferredFrameSink, DeferredReplayer, take_frame,
+    };
+    use nux_renderer::deferred::cmd::render_replay::RendererOwner;
+    use std::cell::Cell;
+    use std::sync::atomic::Ordering;
+
+    struct ActivePassStub;
+    #[allow(non_snake_case)]
+    impl nux_ore_metal::context::ActiveRenderPass for ActivePassStub {
+        fn isFinished(&self) -> bool {
+            false
+        }
+        fn finish(&self) {}
+    }
+
+    struct CountingReplayPass {
+        draws: Rc<Cell<usize>>,
+    }
+    #[allow(non_snake_case)]
+    impl nux_ore_metal::render_pass::RenderPassApi for CountingReplayPass {
+        fn asAny(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn asAnyMut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn intoAny(self: Box<Self>) -> Box<dyn std::any::Any> {
+            self
+        }
+        fn activeToken(&self) -> std::rc::Weak<dyn nux_ore_metal::context::ActiveRenderPass> {
+            std::rc::Weak::<ActivePassStub>::new()
+        }
+        fn setPipeline(&mut self, _: Option<&nux_ore_metal::gpu_resource::AnyResourceHandle>) {}
+        fn setBindGroup(
+            &mut self,
+            _: u32,
+            _: Option<&nux_ore_metal::gpu_resource::AnyResourceHandle>,
+            _: Option<&[u32]>,
+            _: u32,
+        ) {
+        }
+        fn setVertexBuffer(
+            &mut self,
+            _: u32,
+            _: Option<&nux_ore_metal::gpu_resource::AnyResourceHandle>,
+            _: u32,
+        ) {
+        }
+        fn setIndexBuffer(
+            &mut self,
+            _: Option<&nux_ore_metal::gpu_resource::AnyResourceHandle>,
+            _: nux_ore_metal::types::IndexFormat,
+            _: u32,
+        ) {
+        }
+        fn setViewport(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+        fn setScissorRect(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+        fn setStencilReference(&mut self, _: u32) {}
+        fn setBlendColor(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+        fn draw(&mut self, _: u32, _: u32, _: u32, _: u32) {
+            self.draws.set(self.draws.get() + 1);
+        }
+        fn drawIndexed(&mut self, _: u32, _: u32, _: u32, _: i32, _: u32) {
+            self.draws.set(self.draws.get() + 1);
+        }
+        fn finish(&mut self) {}
+        fn validate(&self) {}
+    }
+
+    #[derive(Default)]
+    struct ReplayCounts {
+        make_bind_group: usize,
+        wrap_canvas_sample: usize,
+        draws: Rc<Cell<usize>>,
+        next_id: u32,
+    }
+
+    struct CountingReplayOre {
+        base: nux_ore_metal::context::Context,
+        counts: Rc<RefCell<ReplayCounts>>,
+    }
+    impl CountingReplayOre {
+        fn alloc(&self) -> u32 {
+            let mut c = self.counts.borrow_mut();
+            c.next_id += 1;
+            c.next_id
+        }
+        fn make_view(&mut self, w: u32, h: u32) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            let tex = self.makeTexture(&nux_ore_metal::types::TextureDesc {
+                width: w.max(1),
+                height: h.max(1),
+                depthOrArrayLayers: 1,
+                format: TextureFormat::rgba8unorm,
+                renderTarget: true,
+                numMipmaps: 1,
+                sampleCount: 1,
+                ..nux_ore_metal::types::TextureDesc::default()
+            })?;
+            self.makeTextureViewImpl(&nux_ore_metal::types::TextureViewDesc {
+                texture: Some(&tex),
+                dimension: nux_ore_metal::types::TextureViewDimension::texture2D,
+                aspect: nux_ore_metal::types::TextureAspect::all,
+                baseMipLevel: 0,
+                mipCount: 1,
+                baseLayer: 0,
+                layerCount: 1,
+            })
+        }
+    }
+    #[allow(non_snake_case)]
+    impl nux_ore_metal::context::ContextApi for CountingReplayOre {
+        fn contextBase(&self) -> &nux_ore_metal::context::Context {
+            &self.base
+        }
+        fn features(&self) -> Features {
+            self.base.features()
+        }
+        fn lastError(&self) -> String {
+            self.base.lastError()
+        }
+        fn clearLastError(&self) {
+            self.base.clearLastError();
+        }
+        fn setLastError(&self, msg: &str) {
+            self.base.setLastError(msg);
+        }
+        fn isRecording(&self) -> bool {
+            false
+        }
+        fn makeBuffer(
+            &mut self,
+            desc: &nux_ore_metal::types::BufferDesc<'_>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            let h = self.alloc();
+            Some(
+                nux_ore_metal::gpu_resource::ResourceHandle::new(
+                    None,
+                    nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredBuffer::new(
+                        h, 1, None, None, desc.size, desc.usage,
+                    ),
+                )
+                .erase(),
+            )
+        }
+        fn makeTexture(
+            &mut self,
+            desc: &nux_ore_metal::types::TextureDesc<'_>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            let h = self.alloc();
+            Some(
+                nux_ore_metal::gpu_resource::ResourceHandle::new_texture(
+                    None,
+                    nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredTexture::new(
+                        h, 1, None, None, desc,
+                    ),
+                )
+                .erase(),
+            )
+        }
+        fn makeTextureViewImpl(
+            &mut self,
+            desc: &nux_ore_metal::types::TextureViewDesc<'_>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            let h = self.alloc();
+            Some(
+                nux_ore_metal::gpu_resource::ResourceHandle::new(
+                    None,
+                    nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredTextureView::new(
+                        h,
+                        1,
+                        None,
+                        None,
+                        desc.texture.cloned(),
+                        desc,
+                    ),
+                )
+                .erase(),
+            )
+        }
+        fn makeSampler(
+            &mut self,
+            _: &nux_ore_metal::types::SamplerDesc,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            let h = self.alloc();
+            Some(
+                nux_ore_metal::gpu_resource::ResourceHandle::new(
+                    None,
+                    nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredSampler::new(
+                        h, 1, None, None,
+                    ),
+                )
+                .erase(),
+            )
+        }
+        fn makeShaderModule(
+            &mut self,
+            desc: &nux_ore_metal::types::ShaderModuleDesc<'_>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            let h = self.alloc();
+            let mut m =
+                nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredShaderModule::new(
+                    h, 1, None, None,
+                );
+            m.base.applyBindingMapFromDesc(desc);
+            Some(nux_ore_metal::gpu_resource::ResourceHandle::new(None, m).erase())
+        }
+        fn makeBindGroupLayout(
+            &mut self,
+            desc: &nux_ore_metal::types::BindGroupLayoutDesc<'_>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            let h = self.alloc();
+            Some(
+                nux_ore_metal::gpu_resource::ResourceHandle::new(
+                    None,
+                    nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredBindGroupLayout::new(
+                        h, 1, None, None, desc,
+                    ),
+                )
+                .erase(),
+            )
+        }
+        fn makePipeline(
+            &mut self,
+            desc: &nux_ore_metal::types::PipelineDesc<'_>,
+            _: Option<&mut String>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            let h = self.alloc();
+            let p = nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredPipeline::new(
+                h, 1, None, None, desc,
+            )?;
+            Some(nux_ore_metal::gpu_resource::ResourceHandle::new(None, p).erase())
+        }
+        fn makeBindGroup(
+            &mut self,
+            desc: &nux_ore_metal::types::BindGroupDesc<'_>,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            self.counts.borrow_mut().make_bind_group += 1;
+            let h = self.alloc();
+            Some(
+                nux_ore_metal::gpu_resource::ResourceHandle::new(
+                    None,
+                    nux_ore_metal::ore_cmd::ore_deferred_resource::DeferredBindGroup::new(
+                        h, 1, None, None, desc,
+                    ),
+                )
+                .erase(),
+            )
+        }
+        fn beginRenderPass(
+            &mut self,
+            _: &nux_ore_metal::types::RenderPassDesc<'_>,
+            _: Option<&mut String>,
+        ) -> Option<Box<dyn nux_ore_metal::render_pass::RenderPassApi>> {
+            Some(Box::new(CountingReplayPass {
+                draws: Rc::clone(&self.counts.borrow().draws),
+            }))
+        }
+        fn beginFrame(&mut self, _: &nux_ore_metal::context::FrameDescriptor) {}
+        fn endFrame(&mut self) {}
+        fn waitForGPU(&mut self) {}
+        unsafe fn wrapCanvasSampleView(
+            &mut self,
+            canvas: nux_ore_metal::context::CanvasTextureInfo,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            self.counts.borrow_mut().wrap_canvas_sample += 1;
+            self.make_view(canvas.width, canvas.height)
+        }
+        unsafe fn wrapCanvasTextureInfo(
+            &mut self,
+            canvas: nux_ore_metal::context::CanvasTextureInfo,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            self.make_view(canvas.width, canvas.height)
+        }
+        unsafe fn wrapCanvasTexture(
+            &mut self,
+            _: *mut std::ffi::c_void,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            self.make_view(64, 64)
+        }
+        unsafe fn wrapRiveTexture(
+            &mut self,
+            _: *mut std::ffi::c_void,
+            w: u32,
+            h: u32,
+        ) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+            self.make_view(w, h)
+        }
+        fn shaderTarget(&self) -> ShaderTarget {
+            ShaderTarget::wgsl
+        }
+    }
+
+    struct ReplayBackedCanvas(u32, u32, Rc<dyn RenderImage>);
+    impl RenderCanvas for ReplayBackedCanvas {
+        fn width(&self) -> u32 {
+            self.0
+        }
+        fn height(&self) -> u32 {
+            self.1
+        }
+        fn is_backed(&self) -> bool {
+            true
+        }
+        fn render_image(&self) -> Rc<dyn RenderImage> {
+            Rc::clone(&self.2)
+        }
+        fn ore_texture_info(&self) -> Option<nux_ore_metal::context::CanvasTextureInfo> {
+            Some(nux_ore_metal::context::CanvasTextureInfo {
+                canvas: std::ptr::from_ref(self) as *mut std::ffi::c_void,
+                texture: std::ptr::from_ref(self) as *mut std::ffi::c_void,
+                width: self.0,
+                height: self.1,
+                owner: None,
+            })
+        }
+        fn begin_frame_with_mode(
+            &mut self,
+            _: nux_render_api::ColorInt,
+            _: nux_render_api::RenderCanvasFrameMode,
+        ) -> Result<Box<dyn nux_render_api::RenderCanvasFrame>, nux_render_api::RenderCanvasError>
+        {
+            Err(nux_render_api::RenderCanvasError::unsupported())
+        }
+    }
+
+    struct SessionBackedFactory {
+        session: DeferredSession,
+        host: DeferredCanvasHostHandle,
+    }
+    struct SessionTokenHost(DeferredSession);
+    impl DeferredCanvasHost for SessionTokenHost {
+        fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
+            let img: Rc<dyn RenderImage> = Rc::from(NullFactory::new().decode_image(&[]).ok()?);
+            Some(Rc::new(RefCell::new(Box::new(ReplayBackedCanvas(w, h, img)))))
+        }
+        fn content_canvas_image(
+            &mut self,
+            canvas: &RenderCanvasHandle,
+        ) -> Option<Rc<dyn RenderImage>> {
+            Some(canvas.borrow().render_image())
+        }
+        fn begin_canvas_content(
+            &mut self,
+            canvas: RenderCanvasHandle,
+            clear: nux_render_api::ColorInt,
+        ) -> Option<Box<dyn nux_render_api::Renderer>> {
+            self.0.begin_canvas_content(canvas, clear)
+        }
+        fn end_canvas_content(&mut self, canvas: &RenderCanvasHandle) {
+            self.0.end_canvas_content(canvas);
+        }
+        fn deferred_frame_commit_token(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+            self.0.deferred_frame_commit_token()
+        }
+    }
+    impl Factory for SessionBackedFactory {
+        fn ore(&mut self) -> Option<OreContextHandle> {
+            self.session.ore()
+        }
+        fn canvas_content_host(&mut self) -> Option<DeferredCanvasHostHandle> {
+            Some(Rc::clone(&self.host))
+        }
+        fn deferred_canvas_host(&mut self) -> Option<DeferredCanvasHostHandle> {
+            Some(Rc::clone(&self.host))
+        }
+        fn make_deferred_render_canvas(
+            &mut self,
+            w: u32,
+            h: u32,
+        ) -> Result<Box<dyn RenderCanvas>, nux_render_api::RenderCanvasError> {
+            let img: Rc<dyn RenderImage> = Rc::from(
+                NullFactory::new()
+                    .decode_image(&[])
+                    .map_err(|_| nux_render_api::RenderCanvasError::unsupported())?,
+            );
+            Ok(Box::new(ReplayBackedCanvas(w, h, img)))
+        }
+        fn make_render_buffer(
+            &mut self,
+            t: nux_render_api::RenderBufferType,
+            f: nux_render_api::RenderBufferFlags,
+            s: usize,
+        ) -> Box<dyn nux_render_api::RenderBuffer> {
+            self.session.make_render_buffer(t, f, s)
+        }
+        fn make_linear_gradient(
+            &mut self,
+            sx: f32,
+            sy: f32,
+            ex: f32,
+            ey: f32,
+            c: &[nux_render_api::ColorInt],
+            st: &[f32],
+        ) -> Box<dyn nux_render_api::RenderShader> {
+            self.session.make_linear_gradient(sx, sy, ex, ey, c, st)
+        }
+        fn make_radial_gradient(
+            &mut self,
+            cx: f32,
+            cy: f32,
+            r: f32,
+            c: &[nux_render_api::ColorInt],
+            st: &[f32],
+        ) -> Box<dyn nux_render_api::RenderShader> {
+            self.session.make_radial_gradient(cx, cy, r, c, st)
+        }
+        fn make_render_path(
+            &mut self,
+            raw: nux_render_api::RawPath,
+            rule: nux_render_api::FillRule,
+        ) -> Box<dyn nux_render_api::RenderPath> {
+            self.session.make_render_path(raw, rule)
+        }
+        fn make_empty_render_path(&mut self) -> Box<dyn nux_render_api::RenderPath> {
+            self.session.make_empty_render_path()
+        }
+        fn make_render_paint(&mut self) -> Box<dyn nux_render_api::RenderPaint> {
+            self.session.make_render_paint()
+        }
+        fn decode_image(
+            &mut self,
+            data: &[u8],
+        ) -> Result<Box<dyn RenderImage>, nux_render_api::ImageDecodeError> {
+            self.session.decode_image(data)
+        }
+    }
+
+    struct Sink {
+        factory: PersistentFactory<NullFactory>,
+        ore: OreContextHandle,
+    }
+    impl DeferredFrameSink for Sink {
+        fn factory(&mut self) -> PersistentFactoryContext {
+            self.factory
+                .persistent_context()
+                .expect("persistent context")
+        }
+        fn render_context(&mut self) -> Option<PersistentFactoryContext> {
+            self.factory.persistent_context()
+        }
+        fn ore_context(&mut self) -> Option<OreContextHandle> {
+            Some(Rc::clone(&self.ore))
+        }
+        fn begin_screen_frame(&mut self, _: u64) -> Option<RendererOwner> {
+            Some(Rc::new(RefCell::new(Box::new(NullRenderer))))
+        }
+    }
+
+    fn count_wire_ops(ore_commands: &[u8], ore_blobs: &[u8]) -> (usize, usize, usize) {
+        let mut reader = OreCommandReader::new(ore_commands, ore_blobs);
+        let (mut bgs, mut wraps, mut destroys) = (0usize, 0usize, 0usize);
+        while let Some(kind) = reader.next::<CommandType>() {
+            match kind {
+                CommandType::makeBindGroup => bgs += 1,
+                CommandType::wrapCanvasView => wraps += 1,
+                CommandType::destroyResource => destroys += 1,
+                _ => {}
+            }
+            reader.skip(ore_payload_size_of(kind));
+        }
+        (bgs, wraps, destroys)
+    }
+
+    let caps = ReplayCaps {
+        features: Features::default(),
+        featuresKnown: true,
+        shaderTarget: ShaderTarget::wgsl,
+        canvasTargetFormat: TextureFormat::rgba8unorm,
+    };
+    let session = DeferredSession::with_caps(caps);
+    let host: DeferredCanvasHostHandle = Rc::new(RefCell::new(SessionTokenHost(session.clone())));
+    let mut factory = SessionBackedFactory {
+        session,
+        host: Rc::clone(&host),
+    };
+    let replay_counts = Rc::new(RefCell::new(ReplayCounts::default()));
+    let replay_ore: OreContextHandle = Rc::new(RefCell::new(CountingReplayOre {
+        base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+        counts: Rc::clone(&replay_counts),
+    }));
+    let mut replayer = DeferredReplayer::default();
+    let mut sink = Sink {
+        factory: PersistentFactory::new(NullFactory::new()),
+        ore: Rc::clone(&replay_ore),
+    };
+
+    // --- Part A: Real DeferredSession + DeferredReplayer FilterGpuCache ---
+    let mut filter_cache = FilterGpuCache::new();
+    let mut filter_state = FilterSurfaceState::default();
+    let src_pooled = host
+        .borrow_mut()
+        .make_content_canvas(128, 128)
+        .expect("pooled src");
+    let blur_spec = CssFilterSpec {
+        blur_px: 12.0,
+        color_matrix: ColorMatrix5x4::saturate(1.3),
+        drop_shadow: Some(DropShadowSpec {
+            offset_x_px: 2.0,
+            offset_y_px: 3.0,
+            blur_px: 5.0,
+            color: 0x8000_0000,
+        }),
+        min_decimation_k: 0,
+    };
+
+    // Frame 0 (cold): records & replays WrapCanvasView + MakeBindGroup, commits true.
+    let _ = filter_cache
+        .execute_element_filter(&mut factory, &mut filter_state, &src_pooled, None, &blur_spec)
+        .expect("filter f0")
+        .expect("filter f0 out");
+    factory.session.flush_interleaved_ore();
+    let f0 = take_frame(&mut factory.session);
+    assert_eq!(
+        Rc::strong_count(&src_pooled),
+        2, // `src_pooled` + `f0.content_canvases`
+        "FilterSurfaceState must not add strong Rc to pooled canvas"
+    );
+    let (wire_bgs_f0, wire_wraps_f0, _) = count_wire_ops(&f0.ore_commands, &f0.ore_blobs);
+    assert!(wire_bgs_f0 >= 4);
+    assert!(wire_wraps_f0 >= 2);
+    replayer.replay_frame(&f0, &mut sink);
+    assert!(f0.frame_commit_token.load(Ordering::Acquire));
+    drop(f0);
+    assert_eq!(
+        Rc::strong_count(&src_pooled),
+        1,
+        "after frame drop, pooled canvas strong_count must be 1 for OffscreenTargetPool reuse"
+    );
+
+    // Warm Frames 1..3 with the same pooled source canvas: 0 wire MakeBindGroup,
+    // 0 wire WrapCanvasView, 0 replay makeBindGroup, draws > 0 every frame!
+    let replay_bgs_after_f0 = replay_counts.borrow().make_bind_group;
+    let replay_wraps_after_f0 = replay_counts.borrow().wrap_canvas_sample;
+    for _ in 0..3 {
+        let draws_before = replay_counts.borrow().draws.get();
+        let _ = filter_cache
+            .execute_element_filter(&mut factory, &mut filter_state, &src_pooled, None, &blur_spec)
+            .expect("filter warm")
+            .expect("filter warm out");
+        factory.session.flush_interleaved_ore();
+        let fw = take_frame(&mut factory.session);
+        let (wb, ww, _) = count_wire_ops(&fw.ore_commands, &fw.ore_blobs);
+        assert_eq!(wb, 0, "warm deferred FilterRunner frame must emit 0 MakeBindGroup");
+        assert_eq!(ww, 0, "warm deferred FilterRunner frame must emit 0 WrapCanvasView");
+        replayer.replay_frame(&fw, &mut sink);
+        assert!(fw.frame_commit_token.load(Ordering::Acquire));
+        assert!(replay_counts.borrow().draws.get() > draws_before);
+        drop(fw);
+        assert_eq!(Rc::strong_count(&src_pooled), 1);
+    }
+    assert_eq!(replay_counts.borrow().make_bind_group, replay_bgs_after_f0);
+    assert_eq!(
+        replay_counts.borrow().wrap_canvas_sample,
+        replay_wraps_after_f0
+    );
+
+    // Abandoned frame with a new canvas -> next frame cleanly rebuilds and commits true!
+    let src_resized = host
+        .borrow_mut()
+        .make_content_canvas(256, 256)
+        .expect("resized src");
+    let _ = filter_cache
+        .execute_element_filter(&mut factory, &mut filter_state, &src_resized, None, &blur_spec)
+        .expect("abandoned resized")
+        .expect("out");
+    factory.session.flush_interleaved_ore();
+    let abandoned = take_frame(&mut factory.session);
+    assert!(!abandoned.frame_commit_token.load(Ordering::Acquire));
+    drop(abandoned);
+
+    let draws_before_recover = replay_counts.borrow().draws.get();
+    let _ = filter_cache
+        .execute_element_filter(&mut factory, &mut filter_state, &src_resized, None, &blur_spec)
+        .expect("recovered resized")
+        .expect("out");
+    factory.session.flush_interleaved_ore();
+    let recovered = take_frame(&mut factory.session);
+    let (wb_rec, ww_rec, _) = count_wire_ops(&recovered.ore_commands, &recovered.ore_blobs);
+    assert!(wb_rec >= 4, "recovery after abandoned resize must re-emit MakeBindGroup");
+    assert!(ww_rec >= 2, "recovery after abandoned resize must re-emit WrapCanvasView");
+    replayer.replay_frame(&recovered, &mut sink);
+    assert!(
+        recovered.frame_commit_token.load(Ordering::Acquire),
+        "recovered deferred filter frame must commit cleanly with 0 unresolved handles"
+    );
+    assert!(replay_counts.borrow().draws.get() > draws_before_recover);
+    drop(recovered);
+
+    // Dropping old canvas + warm frame on `src_resized` emits DestroyResource for old
+    // entries and hits cache with 0 MakeBindGroup / 0 WrapCanvasView!
+    drop(src_pooled);
+    let _ = filter_cache
+        .execute_element_filter(&mut factory, &mut filter_state, &src_resized, None, &blur_spec)
+        .expect("warm resized")
+        .expect("out");
+    factory.session.flush_interleaved_ore();
+    let f_warm2 = take_frame(&mut factory.session);
+    let (wb2, ww2, _) = count_wire_ops(&f_warm2.ore_commands, &f_warm2.ore_blobs);
+    assert_eq!(wb2, 0);
+    assert_eq!(ww2, 0);
+    replayer.replay_frame(&f_warm2, &mut sink);
+    assert!(f_warm2.frame_commit_token.load(Ordering::Acquire));
+    drop(f_warm2);
+
+    // --- Part B: Real DeferredSession + DeferredReplayer ShaderHookGpuCache ---
+    let hook_iface = ShaderInterface {
+        hook_kind: ShaderHookKind::LayerEffect,
+        geometry: ShaderGeometryKind::Quad,
+        reads: ShaderReadFlags {
+            uses_layer: true,
+            uses_prev: false,
+            ..ShaderReadFlags::default()
+        },
+        ubo_size: 16,
+        fields: Vec::new(),
+        textures: Vec::new(),
+        passes: Vec::new(),
+        material_flags: nux_render_api::Material3dFlags::default(),
+    };
+    let hook_rstb = {
+        let nxif = encode_shader_interface(&hook_iface).unwrap();
+        let mut wgsl = vec![2u8];
+        for (stage, name) in [(0u8, b"vs_main" as &[u8]), (1u8, b"fs_main" as &[u8])] {
+            wgsl.push(stage);
+            wgsl.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            wgsl.extend_from_slice(name);
+            wgsl.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            wgsl.extend_from_slice(name);
+        }
+        let src = b"// deferred shader hook bg test";
+        wgsl.extend_from_slice(&(src.len() as u32).to_le_bytes());
+        wgsl.extend_from_slice(src);
+        let bmap_entries: &[(u8, u32, u8, u8, u16, u16)] = &[
+            (0, 0, 0, 3, 0, 0),
+            (0, 1, 3, 2, u16::MAX, 1),
+            (0, 2, 5, 2, u16::MAX, 2),
+            (1, 0, 0, 3, 0, 0),
+        ];
+        let mut bmap = Vec::with_capacity(12 + bmap_entries.len() * 18);
+        bmap.extend_from_slice(&[3u8, 2, 18, 0]);
+        bmap.extend_from_slice(&(bmap_entries.len() as u32).to_le_bytes());
+        bmap.extend_from_slice(&[0u8, 0, 0, 0]);
+        for &(g, b, k, v, nvs, nfs) in bmap_entries {
+            let space = match k {
+                3 => 1u8,
+                5 => 2u8,
+                _ => 0u8,
+            };
+            let (vdim, stype) = if k == 3 { (2u8, 1u8) } else { (0u8, 0u8) };
+            bmap.push(g);
+            bmap.push(b as u8);
+            bmap.push(k);
+            bmap.push(v);
+            bmap.push(space);
+            bmap.extend_from_slice(&nvs.to_le_bytes());
+            bmap.extend_from_slice(&nfs.to_le_bytes());
+            bmap.extend_from_slice(&u16::MAX.to_le_bytes());
+            bmap.push(vdim);
+            bmap.push(stype);
+            bmap.push(0);
+            bmap.extend_from_slice(&0u32.to_le_bytes());
+        }
+        use nux_render_api::shader_asset::{
+            RSTB_MAGIC, RSTB_VERSION, WGSL_BINDING_MAP_TARGET, WGSL_SOURCE_TARGET,
+        };
+        let variants: &[(u8, &[u8])] = &[
+            (WGSL_SOURCE_TARGET, &wgsl),
+            (WGSL_BINDING_MAP_TARGET, &bmap),
+        ];
+        let sections: &[(u8, &[u8])] = &[(NUX_INTERFACE_SECTION, &nxif)];
+        let mut out = vec![0u8];
+        out.extend_from_slice(&RSTB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&RSTB_VERSION.to_le_bytes());
+        out.push(variants.len() as u8);
+        out.push(sections.len() as u8);
+        let mut off = 0u32;
+        for &(t, blob) in variants {
+            out.push(t);
+            out.extend_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+            off += blob.len() as u32;
+        }
+        for &(tag, payload) in sections {
+            out.push(tag);
+            out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+        for &(_, blob) in variants {
+            out.extend_from_slice(blob);
+        }
+        out
+    };
+
+    let mut hook_cache = ShaderHookGpuCache::new();
+    let mut hook_state = ShaderHookSurfaceState::default();
+    let layer_pooled = host
+        .borrow_mut()
+        .make_content_canvas(128, 128)
+        .expect("pooled layer");
+    let ubo = [0u8; 16];
+    let params = ShaderHookPassParams {
+        asset_id: 42,
+        artifact_bytes: &hook_rstb,
+        provenance: None,
+        interface: &hook_iface,
+        frame: NuxFrameUniforms::default(),
+        inputs_ubo: &ubo,
+        geometry: ShaderHookDrawGeometry::Quad,
+        paint_vertices: None,
+        width: 128,
+        height: 128,
+        has_feedback: false,
+        depth: false,
+        layer_canvas: Some(&layer_pooled),
+        user_textures: &[],
+        scissor_rect: None,
+        allow_capacity_reuse: false,
+        allow_user_texture_cache: true,
+    };
+
+    // Cold Frame 0 -> commits true.
+    let _ = hook_cache
+        .execute_pass(&mut factory, &mut hook_state, &params)
+        .expect("hook f0")
+        .expect("hook out");
+    factory.session.flush_interleaved_ore();
+    let hf0 = take_frame(&mut factory.session);
+    replayer.replay_frame(&hf0, &mut sink);
+    assert!(hf0.frame_commit_token.load(Ordering::Acquire));
+    drop(hf0);
+    assert_eq!(Rc::strong_count(&layer_pooled), 1);
+
+    // Warm Frames 1..3: 0 wire MakeBindGroup, 0 wire WrapCanvasView, 0 replay makeBindGroup!
+    let hook_replay_bgs = replay_counts.borrow().make_bind_group;
+    let hook_replay_wraps = replay_counts.borrow().wrap_canvas_sample;
+    for _ in 0..3 {
+        let draws_before = replay_counts.borrow().draws.get();
+        let _ = hook_cache
+            .execute_pass(&mut factory, &mut hook_state, &params)
+            .expect("hook warm")
+            .expect("hook out");
+        factory.session.flush_interleaved_ore();
+        let hfw = take_frame(&mut factory.session);
+        let (wb, ww, _) = count_wire_ops(&hfw.ore_commands, &hfw.ore_blobs);
+        assert_eq!(wb, 0, "warm deferred ShaderHook LayerEffect must emit 0 MakeBindGroup");
+        assert_eq!(ww, 0, "warm deferred ShaderHook LayerEffect must emit 0 WrapCanvasView");
+        replayer.replay_frame(&hfw, &mut sink);
+        assert!(hfw.frame_commit_token.load(Ordering::Acquire));
+        assert!(replay_counts.borrow().draws.get() > draws_before);
+        drop(hfw);
+        assert_eq!(Rc::strong_count(&layer_pooled), 1);
+    }
+    assert_eq!(replay_counts.borrow().make_bind_group, hook_replay_bgs);
+    assert_eq!(replay_counts.borrow().wrap_canvas_sample, hook_replay_wraps);
+
+    // Teardown drops all cached resources cleanly and emits DestroyResource commands.
+    filter_state.clear();
+    hook_state.release_targets();
+    let pending = factory.session.take_pending_destroys();
+    let (_, _, destroyed) = count_wire_ops(&pending.ore_commands, &[]);
+    assert!(
+        destroyed > 0,
+        "clearing FilterSurfaceState and ShaderHookSurfaceState must enqueue ORE DestroyResource commands"
+    );
+}
