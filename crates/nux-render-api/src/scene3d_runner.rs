@@ -14,7 +14,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Weak as SyncWeak};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -45,7 +45,7 @@ use crate::model3d_runner::{
     estimate_primitive_deform_gpu_bytes, make_model3d_sampler, make_zero_rgba32f_fallback_texture,
     ore_confirmed_max_samples, ore_supports_memoryless_render_targets, pbr_vertex_attributes,
     resolve_pbr_texture, resolve_pbr_texture_set, shared_model3d_cache_limit,
-    upload_model_asset_slices, upload_primitive_deform_buffers, upload_rgba_texture_with_mipmaps,
+    upload_model_asset_slices, upload_primitive_deform_into_asset, upload_rgba_texture_with_mipmaps,
 };
 use crate::nxif::ShaderInterface;
 use crate::shader_hook_runner::{
@@ -2226,32 +2226,73 @@ impl Scene3dGpuCache {
 
         // Pre-flight check static glTF geometry, texture, and lazily-uploaded GPU
         // deformation buffer cache budget across all referenced models in this frame
-        // BEFORE allocating GPU targets or buffers.
+        // BEFORE allocating GPU targets or buffers. Only count base asset bytes plus
+        // deformation resources actively referenced on THIS frame — stale deform
+        // uploads from prior frames are evictable under pressure and must not block
+        // subsequent static or multi-asset frames.
         let mut frame_asset_bytes_by_id: CompactU64HashMap<u32, u64> = CompactU64HashMap::new();
         let mut frame_static_asset_bytes = 0u64;
         {
             let uploaded_assets = self.uploaded_assets.0.borrow();
+            let mut counted_shared_undef: HashSet<(u32, u64)> = HashSet::new();
+            let mut counted_shared_morph: HashSet<(u32, u64)> = HashSet::new();
             for asset in params.assets {
                 if !frame_asset_bytes_by_id.contains_key(&asset.asset_id) {
-                    let mut bytes = uploaded_assets.get(&asset.asset_id).map_or_else(
+                    let uploaded_opt = uploaded_assets.get(&asset.asset_id);
+                    let mut bytes = uploaded_opt.map_or_else(
                         || estimate_model_asset_gpu_bytes(asset.primitives, asset.images),
-                        |u| u.gpu_bytes,
+                        |u| u.base_gpu_bytes,
                     );
                     for &(aid, pi) in &needed_deform_prims {
                         if aid != asset.asset_id {
                             continue;
                         }
-                        let already_uploaded = uploaded_assets
-                            .get(&aid)
+                        if let Some(existing_deform) = uploaded_opt
                             .and_then(|u| u.primitives.get(pi))
                             .and_then(Option::as_ref)
-                            .is_some_and(|p| p.deform.is_some());
-                        if !already_uploaded
-                            && let Some(deform) =
-                                asset.primitives.get(pi).and_then(|p| p.deform.as_ref())
+                            .and_then(|p| p.deform.as_ref())
                         {
-                            bytes =
-                                bytes.saturating_add(estimate_primitive_deform_gpu_bytes(deform));
+                            bytes = bytes.saturating_add(existing_deform.gpu_bytes);
+                            if let Some(share_key) = existing_deform.prim_share_key
+                                && let Some(base) =
+                                    uploaded_opt.and_then(|u| u.shared_deform_bases.get(&share_key))
+                            {
+                                if let Some((_, b)) = base.undeformed_vertex_buffer
+                                    && counted_shared_undef.insert((aid, share_key))
+                                {
+                                    bytes = bytes.saturating_add(b);
+                                }
+                                if let Some((_, _, b)) = base.morph_texture
+                                    && counted_shared_morph.insert((aid, share_key))
+                                {
+                                    bytes = bytes.saturating_add(b);
+                                }
+                            }
+                        } else if let Some(deform) =
+                            asset.primitives.get(pi).and_then(|p| p.deform.as_ref())
+                        {
+                            if let Some(share_key) = deform.prim_share_key {
+                                bytes = bytes.saturating_add(
+                                    deform.skin_vertex_bytes.map_or(0u64, |b| b.len() as u64),
+                                );
+                                if let Some(vb) = deform.undeformed_vertex_bytes
+                                    && !vb.is_empty()
+                                    && counted_shared_undef.insert((aid, share_key))
+                                {
+                                    bytes = bytes.saturating_add(vb.len() as u64);
+                                }
+                                if deform.morph_tex_width > 0
+                                    && deform.morph_tex_height > 0
+                                    && !deform.morph_tex_rgba32f_bytes.is_empty()
+                                    && counted_shared_morph.insert((aid, share_key))
+                                {
+                                    bytes = bytes
+                                        .saturating_add(deform.morph_tex_rgba32f_bytes.len() as u64);
+                                }
+                            } else {
+                                bytes = bytes
+                                    .saturating_add(estimate_primitive_deform_gpu_bytes(deform));
+                            }
                         }
                     }
                     frame_asset_bytes_by_id.insert(asset.asset_id, bytes);
@@ -3000,39 +3041,93 @@ impl Scene3dGpuCache {
             {
                 let mut uploaded_assets = self.uploaded_assets.0.borrow_mut();
                 let mut cache_bytes: u64 = uploaded_assets.values().map(|a| a.gpu_bytes).sum();
+                let evict_for_headroom = |uploaded_assets: &mut CompactU64HashMap<u32, UploadedModelAsset>,
+                                          cache_bytes: &mut u64,
+                                          needed_bytes: u64,
+                                          evicted_any: &mut bool| {
+                    if cache_bytes.saturating_add(needed_bytes)
+                        <= MAX_SHARED_MODEL3D_GPU_CACHE_BYTES
+                    {
+                        return;
+                    }
+                    // Step 1: Reclaim stale/unused GPU deformation resources from
+                    // cached assets (unreferenced assets first, then referenced assets
+                    // whose previously-deformed primitives are not GPU-deformed this frame).
+                    let unref_ids: Vec<u32> = uploaded_assets
+                        .keys()
+                        .filter(|k| !frame_asset_bytes_by_id.contains_key(k))
+                        .collect();
+                    for &k in &unref_ids {
+                        if cache_bytes.saturating_add(needed_bytes)
+                            <= MAX_SHARED_MODEL3D_GPU_CACHE_BYTES
+                        {
+                            break;
+                        }
+                        if let Some(asset_entry) = uploaded_assets.get_mut(&k) {
+                            let freed = asset_entry.evict_unused_deform_resources(|_| false);
+                            if freed > 0 {
+                                *cache_bytes = cache_bytes.saturating_sub(freed);
+                                *evicted_any = true;
+                            }
+                        }
+                    }
+                    if cache_bytes.saturating_add(needed_bytes)
+                        > MAX_SHARED_MODEL3D_GPU_CACHE_BYTES
+                    {
+                        let ref_ids: Vec<u32> = uploaded_assets
+                            .keys()
+                            .filter(|k| frame_asset_bytes_by_id.contains_key(k))
+                            .collect();
+                        for k in ref_ids {
+                            if cache_bytes.saturating_add(needed_bytes)
+                                <= MAX_SHARED_MODEL3D_GPU_CACHE_BYTES
+                            {
+                                break;
+                            }
+                            if let Some(asset_entry) = uploaded_assets.get_mut(&k) {
+                                let freed = asset_entry.evict_unused_deform_resources(|pi| {
+                                    needed_deform_prims.contains(&(k, pi))
+                                });
+                                if freed > 0 {
+                                    *cache_bytes = cache_bytes.saturating_sub(freed);
+                                    *evicted_any = true;
+                                }
+                            }
+                        }
+                    }
+                    // Step 2: Evict whole unreferenced static assets if still over cap.
+                    for k in unref_ids {
+                        if cache_bytes.saturating_add(needed_bytes)
+                            <= MAX_SHARED_MODEL3D_GPU_CACHE_BYTES
+                        {
+                            break;
+                        }
+                        if let Some(removed) = uploaded_assets.remove(&k) {
+                            *cache_bytes = cache_bytes.saturating_sub(removed.gpu_bytes);
+                            *evicted_any = true;
+                        }
+                    }
+                };
+
+                let mut evicted_any = false;
                 for asset in params.assets {
                     if !uploaded_assets.contains_key(&asset.asset_id) {
                         let base_asset_bytes =
                             estimate_model_asset_gpu_bytes(asset.primitives, asset.images);
-                        let planned_asset_bytes = frame_asset_bytes_by_id
-                            .get(&asset.asset_id)
-                            .copied()
-                            .unwrap_or(base_asset_bytes);
-                        if cache_bytes.saturating_add(planned_asset_bytes)
-                            > MAX_SHARED_MODEL3D_GPU_CACHE_BYTES
-                        {
-                            let evict_ids: Vec<u32> = uploaded_assets
-                                .keys()
-                                .filter(|k| !frame_asset_bytes_by_id.contains_key(k))
-                                .collect();
-                            for k in evict_ids {
-                                if cache_bytes.saturating_add(planned_asset_bytes)
-                                    <= MAX_SHARED_MODEL3D_GPU_CACHE_BYTES
-                                {
-                                    break;
-                                }
-                                if let Some(removed) = uploaded_assets.remove(&k) {
-                                    cache_bytes = cache_bytes.saturating_sub(removed.gpu_bytes);
-                                    self.uploaded_assets.bump_eviction_generation();
-                                }
+                        evict_for_headroom(
+                            &mut uploaded_assets,
+                            &mut cache_bytes,
+                            base_asset_bytes,
+                            &mut evicted_any,
+                        );
+                        if cache_bytes.saturating_add(base_asset_bytes) > frame_static_limit {
+                            if evicted_any {
+                                self.uploaded_assets.bump_eviction_generation();
                             }
-                            if cache_bytes.saturating_add(planned_asset_bytes) > frame_static_limit
-                            {
-                                return Err(format!(
-                                    "scene3d static glTF GPU cache budget exceeded ({} > {frame_static_limit} bytes)",
-                                    cache_bytes.saturating_add(planned_asset_bytes)
-                                ));
-                            }
+                            return Err(format!(
+                                "scene3d static glTF GPU cache budget exceeded ({} > {frame_static_limit} bytes)",
+                                cache_bytes.saturating_add(base_asset_bytes)
+                            ));
                         }
                         let uploaded = upload_scene3d_asset(&mut *ctx, asset, base_asset_bytes)?;
                         cache_bytes = cache_bytes.saturating_add(uploaded.gpu_bytes);
@@ -3060,40 +3155,37 @@ impl Scene3dGpuCache {
                     else {
                         continue;
                     };
-                    let extra_bytes = estimate_primitive_deform_gpu_bytes(deform_data);
-                    if cache_bytes.saturating_add(extra_bytes) > MAX_SHARED_MODEL3D_GPU_CACHE_BYTES
-                    {
-                        let evict_ids: Vec<u32> = uploaded_assets
-                            .keys()
-                            .filter(|k| !frame_asset_bytes_by_id.contains_key(k))
-                            .collect();
-                        for k in evict_ids {
-                            if cache_bytes.saturating_add(extra_bytes)
-                                <= MAX_SHARED_MODEL3D_GPU_CACHE_BYTES
-                            {
-                                break;
-                            }
-                            if let Some(removed) = uploaded_assets.remove(&k) {
-                                cache_bytes = cache_bytes.saturating_sub(removed.gpu_bytes);
-                                self.uploaded_assets.bump_eviction_generation();
-                            }
+                    let extra_bytes = uploaded_assets.get(&aid).map_or_else(
+                        || estimate_primitive_deform_gpu_bytes(deform_data),
+                        |a| a.estimate_additional_deform_bytes(deform_data),
+                    );
+                    evict_for_headroom(
+                        &mut uploaded_assets,
+                        &mut cache_bytes,
+                        extra_bytes,
+                        &mut evicted_any,
+                    );
+                    if cache_bytes.saturating_add(extra_bytes) > frame_static_limit {
+                        if evicted_any {
+                            self.uploaded_assets.bump_eviction_generation();
                         }
-                        if cache_bytes.saturating_add(extra_bytes) > frame_static_limit {
-                            return Err(format!(
-                                "scene3d static glTF deform GPU cache budget exceeded ({} > {frame_static_limit} bytes)",
-                                cache_bytes.saturating_add(extra_bytes)
-                            ));
-                        }
+                        return Err(format!(
+                            "scene3d static glTF deform GPU cache budget exceeded ({} > {frame_static_limit} bytes)",
+                            cache_bytes.saturating_add(extra_bytes)
+                        ));
                     }
-                    let uploaded_deform = upload_primitive_deform_buffers(&mut *ctx, deform_data)?;
-                    if let Some(asset_entry) = uploaded_assets.get_mut(&aid)
-                        && let Some(Some(prim_entry)) = asset_entry.primitives.get_mut(pi)
-                    {
-                        let added = uploaded_deform.gpu_bytes;
-                        prim_entry.deform = Some(uploaded_deform);
-                        asset_entry.gpu_bytes = asset_entry.gpu_bytes.saturating_add(added);
+                    if let Some(asset_entry) = uploaded_assets.get_mut(&aid) {
+                        let added = upload_primitive_deform_into_asset(
+                            &mut *ctx,
+                            asset_entry,
+                            pi,
+                            deform_data,
+                        )?;
                         cache_bytes = cache_bytes.saturating_add(added);
                     }
+                }
+                if evicted_any {
+                    self.uploaded_assets.bump_eviction_generation();
                 }
             }
 
@@ -3406,20 +3498,24 @@ impl Scene3dGpuCache {
                 for (si, &(slot_idx, draw_idx)) in shadow_casters.iter().enumerate() {
                     let draw = &params.draws[draw_idx];
                     let deform_slot = draw_deform_slots[slot_idx];
-                    let prim_deform = deform_slot.and_then(|_| match draw.geometry {
-                        Scene3dGeometryRef::ModelPrimitive {
-                            asset_id,
-                            primitive_index,
-                            ..
-                        } => uploaded_assets
-                            .get(&asset_id)
-                            .and_then(|a| a.primitives.get(primitive_index))
-                            .and_then(Option::as_ref)
-                            .and_then(|p| p.deform.as_ref()),
-                        _ => None,
-                    });
+                    let (prim_has_deform, prim_morph_view) = deform_slot
+                        .map_or((false, None), |_| match draw.geometry {
+                            Scene3dGeometryRef::ModelPrimitive {
+                                asset_id,
+                                primitive_index,
+                                ..
+                            } => uploaded_assets.get(&asset_id).map_or((false, None), |a| {
+                                let has = a
+                                    .primitives
+                                    .get(primitive_index)
+                                    .and_then(Option::as_ref)
+                                    .is_some_and(|p| p.deform.is_some());
+                                (has, a.deform_morph_view(primitive_index))
+                            }),
+                            _ => (false, None),
+                        });
                     let eff_inst = effective_draw_instance_count(draw);
-                    let mode = if prim_deform.is_some() && shadow_pipes.deformed.is_some() {
+                    let mode = if prim_has_deform && shadow_pipes.deformed.is_some() {
                         Scene3dVertexMode::Deformed
                     } else if eff_inst > 0 && shadow_pipes.instanced.is_some() {
                         Scene3dVertexMode::Instanced
@@ -3450,9 +3546,7 @@ impl Scene3dGpuCache {
                         } else {
                             (dslice.offset, None)
                         };
-                        let mview = prim_deform
-                            .and_then(|d| d.morph_texture.as_ref().map(|(_, v)| v))
-                            .unwrap_or(fallback_morph_view);
+                        let mview = prim_morph_view.unwrap_or(fallback_morph_view);
                         (Some((dbuf, doff, dslice.bound_size)), ddyn, Some(mview))
                     } else {
                         (None, None, None)
@@ -3685,10 +3779,7 @@ impl Scene3dGpuCache {
                             ..
                         } => uploaded_assets
                             .get(&asset_id)
-                            .and_then(|a| a.primitives.get(primitive_index))
-                            .and_then(Option::as_ref)
-                            .and_then(|p| p.deform.as_ref())
-                            .and_then(|d| d.morph_texture.as_ref().map(|(_, v)| v)),
+                            .and_then(|a| a.deform_morph_view(primitive_index)),
                         _ => None,
                     };
                     let mview = prim_morph_view.unwrap_or(fallback_morph_view);
@@ -4387,9 +4478,8 @@ fn resolve_draw_buffers<'a>(
             let asset = uploaded_assets.get(&asset_id)?;
             let prim = asset.primitives.get(primitive_index)?.as_ref()?;
             if use_gpu_deform && let Some(ref deform) = prim.deform {
-                let vb = deform
-                    .undeformed_vertex_buffer
-                    .as_ref()
+                let vb = asset
+                    .deform_undeformed_vb(primitive_index)
                     .unwrap_or(&prim.vertex_buffer);
                 let skin_vb = deform.skin_vertex_buffer.as_ref().or(dummy_skin_vb);
                 return Some((vb, skin_vb, &prim.index_buffer, prim.index_count));
@@ -4882,6 +4972,8 @@ fn upload_scene3d_asset(
         primitives,
         images,
         textures,
+        shared_deform_bases: CompactU64HashMap::new(),
+        base_gpu_bytes: gpu_bytes,
         gpu_bytes,
     })
 }
@@ -15532,6 +15624,7 @@ mod tests {
                 index_count: 3,
                 deform: Some(Model3dPrimitiveDeformData {
                     vertex_count: 3,
+                    prim_share_key: None,
                     undeformed_vertex_bytes: None,
                     skin_vertex_bytes: None,
                     morph_tex_width: 16,
@@ -15546,6 +15639,7 @@ mod tests {
                 index_count: 3,
                 deform: Some(Model3dPrimitiveDeformData {
                     vertex_count: 3,
+                    prim_share_key: None,
                     undeformed_vertex_bytes: Some(&verts),
                     skin_vertex_bytes: Some(&skin_bytes),
                     morph_tex_width: 16,
@@ -15829,5 +15923,266 @@ mod tests {
             1,
             "changed dynamic_vertex_revision must re-upload dynamic VB"
         );
+
+        // Phase 3: Shared `prim_share_key` deduplicates GPU morph texture + undeformed VB
+        // across baked rest-weight variants AND stale deform resources evict cleanly under
+        // budget pressure when a subsequent frame renders static + a heavy second asset!
+        let shared_prims = [
+            Model3dMeshPrimitiveData {
+                vertex_bytes: &verts,
+                index_bytes: &indices,
+                index_count: 3,
+                deform: Some(Model3dPrimitiveDeformData {
+                    vertex_count: 3,
+                    prim_share_key: Some(42),
+                    undeformed_vertex_bytes: Some(&verts),
+                    skin_vertex_bytes: None,
+                    morph_tex_width: 16,
+                    morph_tex_height: 1,
+                    morph_tex_rgba32f_bytes: &morph_tex_bytes,
+                }),
+            },
+            Model3dMeshPrimitiveData {
+                vertex_bytes: &verts,
+                index_bytes: &indices,
+                index_count: 3,
+                deform: Some(Model3dPrimitiveDeformData {
+                    vertex_count: 3,
+                    prim_share_key: Some(42),
+                    undeformed_vertex_bytes: Some(&verts),
+                    skin_vertex_bytes: None,
+                    morph_tex_width: 16,
+                    morph_tex_height: 1,
+                    morph_tex_rgba32f_bytes: &morph_tex_bytes,
+                }),
+            },
+        ];
+        let shared_assets = [Scene3dAssetUpload {
+            asset_id: 902,
+            primitives: &shared_prims,
+            images: &[],
+            textures: &[],
+        }];
+        let shared_deform_ubo = [0u8; SCENE3D_DEFORM_UBO_BYTE_SIZE];
+        let shared_draws = [
+            Scene3dPassDraw {
+                geometry: Scene3dGeometryRef::ModelPrimitive {
+                    asset_id: 902,
+                    primitive_index: 0,
+                    dynamic_vertex_bytes: None,
+                    dynamic_vertex_revision: None,
+                    deform_ubo_bytes: Some(&shared_deform_ubo),
+                },
+                ubo_bytes: &ubo,
+                shadow_ubo_bytes: &shadow_ubo,
+                blend_mode: Scene3dBlendMode::Opaque,
+                double_sided: false,
+                mirrored: false,
+                cast_shadow: false,
+                sort_depth: 1.0,
+                instance_bytes: None,
+                instance_cache_key: None,
+                instance_count: 1,
+                texture_asset_id: None,
+                base_color_texture: None,
+                metallic_roughness_texture: None,
+                emissive_texture: None,
+                normal_texture: None,
+                occlusion_texture: None,
+                custom_material: None,
+                use_contact_shadow_texture: false,
+            },
+            Scene3dPassDraw {
+                geometry: Scene3dGeometryRef::ModelPrimitive {
+                    asset_id: 902,
+                    primitive_index: 1,
+                    dynamic_vertex_bytes: None,
+                    dynamic_vertex_revision: None,
+                    deform_ubo_bytes: Some(&shared_deform_ubo),
+                },
+                ubo_bytes: &ubo,
+                shadow_ubo_bytes: &shadow_ubo,
+                blend_mode: Scene3dBlendMode::Opaque,
+                double_sided: false,
+                mirrored: false,
+                cast_shadow: false,
+                sort_depth: 1.0,
+                instance_bytes: None,
+                instance_cache_key: None,
+                instance_count: 1,
+                texture_asset_id: None,
+                base_color_texture: None,
+                metallic_roughness_texture: None,
+                emissive_texture: None,
+                normal_texture: None,
+                occlusion_texture: None,
+                custom_material: None,
+                use_contact_shadow_texture: false,
+            },
+        ];
+        telemetry.borrow_mut().tex_allocs.clear();
+        cache
+            .execute_pass(
+                &mut factory,
+                &mut surface,
+                &Scene3dPassParams {
+                    pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                    shadow_shader_rstb: &[],
+                    assets: &shared_assets,
+                    draws: &shared_draws,
+                    width: 64,
+                    height: 64,
+                    clear_color: [0.0, 0.0, 0.0, 1.0],
+                    directional_shadow: false,
+                    contact_shadow_image: None,
+                    sample_count: 1,
+                },
+            )
+            .expect("shared prim_share_key pass succeeds");
+        assert_eq!(
+            telemetry
+                .borrow()
+                .tex_allocs
+                .iter()
+                .filter(|l| *l == "nux.scene3d.morph_tex")
+                .count(),
+            1,
+            "two primitives sharing prim_share_key must upload only ONE morph texture"
+        );
+        {
+            let uploaded = cache.uploaded_assets.0.borrow();
+            let entry = uploaded.get(&902).expect("asset 902 uploaded");
+            let expected_base = estimate_model_asset_gpu_bytes(&shared_prims, &[]);
+            let single_shared_deform = estimate_primitive_deform_gpu_bytes(
+                shared_prims[0].deform.as_ref().expect("deform"),
+            );
+            assert_eq!(
+                entry.gpu_bytes,
+                expected_base + single_shared_deform,
+                "shared prim_share_key must count shared morph texture + undeformed VB only once"
+            );
+        }
+
+        // Simulate cache pressure: inflate asset 902's stale deform accounting so a
+        // subsequent static frame referencing asset 902 + asset 903 must evict
+        // asset 902's unused deform resources instead of failing the pass!
+        {
+            let mut uploaded = cache.uploaded_assets.0.borrow_mut();
+            let e902 = uploaded.get_mut(&902).expect("asset 902");
+            let extra = MAX_SHARED_MODEL3D_GPU_CACHE_BYTES - 1024;
+            if let Some(base) = e902.shared_deform_bases.get_mut(&42)
+                && let Some((_, _, ref mut b)) = base.morph_texture
+            {
+                *b += extra;
+            }
+            e902.gpu_bytes += extra;
+        }
+        let asset_903_prims = [Model3dMeshPrimitiveData {
+            vertex_bytes: &verts,
+            index_bytes: &indices,
+            index_count: 3,
+            deform: None,
+        }];
+        let static_two_assets = [
+            Scene3dAssetUpload {
+                asset_id: 902,
+                primitives: &shared_prims,
+                images: &[],
+                textures: &[],
+            },
+            Scene3dAssetUpload {
+                asset_id: 903,
+                primitives: &asset_903_prims,
+                images: &[],
+                textures: &[],
+            },
+        ];
+        let static_two_draws = [
+            Scene3dPassDraw {
+                geometry: Scene3dGeometryRef::ModelPrimitive {
+                    asset_id: 902,
+                    primitive_index: 0,
+                    dynamic_vertex_bytes: None,
+                    dynamic_vertex_revision: None,
+                    deform_ubo_bytes: None,
+                },
+                ubo_bytes: &ubo,
+                shadow_ubo_bytes: &shadow_ubo,
+                blend_mode: Scene3dBlendMode::Opaque,
+                double_sided: false,
+                mirrored: false,
+                cast_shadow: false,
+                sort_depth: 1.0,
+                instance_bytes: None,
+                instance_cache_key: None,
+                instance_count: 1,
+                texture_asset_id: None,
+                base_color_texture: None,
+                metallic_roughness_texture: None,
+                emissive_texture: None,
+                normal_texture: None,
+                occlusion_texture: None,
+                custom_material: None,
+                use_contact_shadow_texture: false,
+            },
+            Scene3dPassDraw {
+                geometry: Scene3dGeometryRef::ModelPrimitive {
+                    asset_id: 903,
+                    primitive_index: 0,
+                    dynamic_vertex_bytes: None,
+                    dynamic_vertex_revision: None,
+                    deform_ubo_bytes: None,
+                },
+                ubo_bytes: &ubo,
+                shadow_ubo_bytes: &shadow_ubo,
+                blend_mode: Scene3dBlendMode::Opaque,
+                double_sided: false,
+                mirrored: false,
+                cast_shadow: false,
+                sort_depth: 1.0,
+                instance_bytes: None,
+                instance_cache_key: None,
+                instance_count: 1,
+                texture_asset_id: None,
+                base_color_texture: None,
+                metallic_roughness_texture: None,
+                emissive_texture: None,
+                normal_texture: None,
+                occlusion_texture: None,
+                custom_material: None,
+                use_contact_shadow_texture: false,
+            },
+        ];
+        cache
+            .execute_pass(
+                &mut factory,
+                &mut surface,
+                &Scene3dPassParams {
+                    pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                    shadow_shader_rstb: &[],
+                    assets: &static_two_assets,
+                    draws: &static_two_draws,
+                    width: 64,
+                    height: 64,
+                    clear_color: [0.0, 0.0, 0.0, 1.0],
+                    directional_shadow: false,
+                    contact_shadow_image: None,
+                    sample_count: 1,
+                },
+            )
+            .expect("stale deform eviction must allow static multi-asset frame to succeed");
+        {
+            let uploaded = cache.uploaded_assets.0.borrow();
+            let e902 = uploaded.get(&902).expect("asset 902 kept");
+            assert_eq!(
+                e902.gpu_bytes, e902.base_gpu_bytes,
+                "evicting stale deform resources must restore asset 902 gpu_bytes to base_gpu_bytes"
+            );
+            assert!(
+                e902.shared_deform_bases.is_empty(),
+                "shared_deform_bases must drop when last referencing prim deform is evicted"
+            );
+            assert!(uploaded.contains_key(&903), "asset 903 uploaded cleanly");
+        }
     }
 }

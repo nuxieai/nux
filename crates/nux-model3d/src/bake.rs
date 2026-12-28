@@ -4,6 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use crate::error::ReadError;
 use crate::math::{self, Matrix};
@@ -335,11 +336,35 @@ fn blended_skin_matrix(prim: &Primitive, vertex: usize, skinning: &[Matrix]) -> 
 }
 
 /// Transforms a normal vector by the cofactor (inverse-transpose * sign(det))
-/// of the upper-left 3x3 of `m`.
+/// of the upper-left 3x3 of `m`, rescaling the basis columns first so tiny or
+/// large uniform scales (e.g. millimeter-authored glTF models) match the GPU
+/// `transform_normal` WGSL helper without underflowing `1e-6`.
 fn transform_normal_cofactor(m: &Matrix, n: [f32; 3]) -> [f32; 3] {
-    let c0 = [m[0], m[1], m[2]];
-    let c1 = [m[4], m[5], m[6]];
-    let c2 = [m[8], m[9], m[10]];
+    let raw_c0 = [m[0], m[1], m[2]];
+    let raw_c1 = [m[4], m[5], m[6]];
+    let raw_c2 = [m[8], m[9], m[10]];
+    let len3 = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let basis_scale = len3(raw_c0).max(len3(raw_c1)).max(len3(raw_c2));
+    let inv_scale = if basis_scale > 1e-20 && basis_scale.is_finite() {
+        basis_scale.recip()
+    } else {
+        1.0
+    };
+    let c0 = [
+        raw_c0[0] * inv_scale,
+        raw_c0[1] * inv_scale,
+        raw_c0[2] * inv_scale,
+    ];
+    let c1 = [
+        raw_c1[0] * inv_scale,
+        raw_c1[1] * inv_scale,
+        raw_c1[2] * inv_scale,
+    ];
+    let c2 = [
+        raw_c2[0] * inv_scale,
+        raw_c2[1] * inv_scale,
+        raw_c2[2] * inv_scale,
+    ];
     let n0 = cross3(c1, c2);
     let n1 = cross3(c2, c0);
     let n2 = cross3(c0, c1);
@@ -600,6 +625,11 @@ pub struct GpuMorphTargetLayout {
 
 /// Static immutable per-primitive GPU deformation buffers (prepared once per
 /// unique deformed primitive and uploaded once to GPU memory).
+///
+/// Underlying byte slices are reference-counted (`Arc<[u8]>`) so multiple
+/// `BakedMesh` variants of the same `(mesh, primitive)` (e.g., nodes with
+/// different rest morph weights) share immutable morph-delta textures,
+/// undeformed bind-pose vertex streams, and skin streams without duplicating RAM.
 #[derive(Clone, Debug)]
 pub struct GpuPrimitiveDeformData {
     pub vertex_count: u32,
@@ -607,34 +637,67 @@ pub struct GpuPrimitiveDeformData {
     /// rest-baked `BakedMesh` differs from bind pose (`skin.is_some()` or non-zero
     /// rest morph weights). `None` means the static `BakedMesh` vertex buffer is
     /// already the exact undeformed bind pose (zero duplicate vertex memory).
-    pub undeformed_vertex_bytes: Option<Vec<u8>>,
+    pub undeformed_vertex_bytes: Option<Arc<[u8]>>,
     /// Pre-validated, pre-normalized per-vertex `JOINTS_0` (`[u16; 4]`) +
     /// `WEIGHTS_0` (`[f32; 4]`) stream (`24 B/vert`). `None` for morph-only primitives.
-    pub skin_vertex_bytes: Option<Vec<u8>>,
+    pub skin_vertex_bytes: Option<Arc<[u8]>>,
     /// Power-of-two width in `{16, 32, ..., 2048}` of `morph_tex_rgba32f_bytes`,
     /// or `0` when this primitive has no morph delta texels.
     pub morph_tex_width: u32,
     pub morph_tex_height: u32,
     /// Tightly-packed `morph_tex_width * morph_tex_height * 16` little-endian
     /// `rgba32float` bytes in target-major order (`pos` plane then `norm` plane).
-    pub morph_tex_rgba32f_bytes: Vec<u8>,
+    pub morph_tex_rgba32f_bytes: Arc<[u8]>,
     /// Per-target texel base offsets indexed 1:1 with `prim.morph_targets`.
     pub morph_targets: Vec<GpuMorphTargetLayout>,
 }
 
-/// Precomputed per-joint local-space AABBs for a skinned primitive, enabling
-/// tight O(active_joints + active_morphs) deformed AABB bounds without scanning
-/// vertices on the CPU every frame.
+/// Exact zero-allocation GPU/CPU byte estimate for a GPU-deform-eligible
+/// primitive, separated by immutable sub-buffer so callers can account for
+/// shared morph/undeformed/skin buffers accurately before allocating.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuDeformByteEstimate {
+    pub vertex_count: u32,
+    pub undeformed_vb_bytes: u64,
+    pub skin_vb_bytes: u64,
+    pub morph_tex_bytes: u64,
+}
+
+impl GpuDeformByteEstimate {
+    /// Total static GPU bytes required for this primitive if none of its
+    /// sub-buffers are shared with another uploaded primitive.
+    pub fn total_bytes(&self) -> u64 {
+        self.undeformed_vb_bytes
+            .saturating_add(self.skin_vb_bytes)
+            .saturating_add(self.morph_tex_bytes)
+    }
+}
+
+/// Precomputed per-joint local-space AABBs and exact linear centroid accumulators
+/// for a skinned primitive, enabling conservative O(active_joints + active_morphs)
+/// shadow-frustum bounds AND accurate weight-averaged sorting centers without
+/// scanning vertices on the CPU every frame.
 #[derive(Clone, Debug, Default)]
 pub struct PrimJointBounds {
     /// `(joint_index, local_min, local_max)` for each joint influencing >= 1 vertex.
     pub joints: Vec<(u16, [f32; 3], [f32; 3])>,
     /// Optional local AABB of vertices whose skinning falls back to `IDENTITY`.
     pub unskinned: Option<([f32; 3], [f32; 3])>,
+    /// Per-joint `(joint_index, weighted_pos_sum, weight_sum)` matching
+    /// `blended_skin_matrix` weight normalization so the exact vertex-averaged
+    /// skinned centroid `sum_j (M_j * [weighted_pos_sum_j; weight_sum_j]) / vertex_count`
+    /// is evaluated in O(active_joints) for transparent draw sorting.
+    pub centroid_joints: Vec<(u16, [f32; 3], f32)>,
+    /// Sum of local positions of finite vertices whose skinning falls back to `IDENTITY`.
+    pub centroid_unskinned_pos_sum: [f32; 3],
+    /// Count of finite vertices whose skinning falls back to `IDENTITY`.
+    pub centroid_unskinned_count: u32,
+    /// Total finite vertex count contributing to `centroid_joints` + `centroid_unskinned_pos_sum`.
+    pub centroid_vertex_count: u32,
 }
 
-/// Builds per-joint local-space AABBs for a skinned primitive once at asset
-/// registration time.
+/// Builds per-joint local-space AABBs and exact linear centroid weights for a
+/// skinned primitive once at asset registration time.
 pub fn compute_prim_joint_bounds(prim: &Primitive, joint_count: usize) -> PrimJointBounds {
     let vcount = prim.positions.len();
     if vcount == 0 || joint_count == 0 {
@@ -643,15 +706,21 @@ pub fn compute_prim_joint_bounds(prim: &Primitive, joint_count: usize) -> PrimJo
     let mut mins: Vec<[f32; 3]> = vec![[f32::INFINITY; 3]; joint_count];
     let mut maxs: Vec<[f32; 3]> = vec![[f32::NEG_INFINITY; 3]; joint_count];
     let mut touched: Vec<bool> = vec![false; joint_count];
+    let mut weighted_pos_sums: Vec<[f64; 3]> = vec![[0.0; 3]; joint_count];
+    let mut weight_sums: Vec<f64> = vec![0.0; joint_count];
     let mut unskinned_min = [f32::INFINITY; 3];
     let mut unskinned_max = [f32::NEG_INFINITY; 3];
     let mut any_unskinned = false;
+    let mut unskinned_pos_sum = [0.0f64; 3];
+    let mut unskinned_count: u32 = 0;
+    let mut vertex_count: u32 = 0;
 
     for (vi, &p) in prim.positions.iter().enumerate() {
         if !p.iter().all(|c| c.is_finite()) {
             continue;
         }
-        let mut weighted_any = false;
+        vertex_count = vertex_count.saturating_add(1);
+        let mut total_abs = 0.0f32;
         let mut has_nonfinite_weight = false;
         for inf in &prim.influences {
             let Some(&joints) = inf.joints.get(vi) else {
@@ -669,81 +738,145 @@ pub fn compute_prim_joint_bounds(prim: &Primitive, joint_count: usize) -> PrimJo
                     has_nonfinite_weight = true;
                     break;
                 }
-                for c in 0..3 {
-                    mins[ji][c] = mins[ji][c].min(p[c]);
-                    maxs[ji][c] = maxs[ji][c].max(p[c]);
-                }
-                touched[ji] = true;
-                weighted_any = true;
+                total_abs += w.abs();
             }
         }
-        if has_nonfinite_weight || !weighted_any {
-            if let Some(first_j) = prim
-                .influences
-                .first()
-                .and_then(|inf| inf.joints.get(vi))
-                .map(|j| usize::from(j[0]))
-                .filter(|&ji| ji < joint_count)
-            {
-                for c in 0..3 {
-                    mins[first_j][c] = mins[first_j][c].min(p[c]);
-                    maxs[first_j][c] = maxs[first_j][c].max(p[c]);
+        if !has_nonfinite_weight && total_abs > 0.0 && total_abs.is_finite() {
+            let inv = f64::from(total_abs.recip());
+            for inf in &prim.influences {
+                let Some(&joints) = inf.joints.get(vi) else {
+                    continue;
+                };
+                let Some(&weights) = inf.weights.get(vi) else {
+                    continue;
+                };
+                for (j, w) in joints.into_iter().zip(weights) {
+                    let ji = usize::from(j);
+                    if w == 0.0 || ji >= joint_count {
+                        continue;
+                    }
+                    let nw = f64::from(w) * inv;
+                    if let (Some(jmin), Some(jmax), Some(jt), Some(wpos), Some(wsum)) = (
+                        mins.get_mut(ji),
+                        maxs.get_mut(ji),
+                        touched.get_mut(ji),
+                        weighted_pos_sums.get_mut(ji),
+                        weight_sums.get_mut(ji),
+                    ) {
+                        jmin[0] = jmin[0].min(p[0]);
+                        jmin[1] = jmin[1].min(p[1]);
+                        jmin[2] = jmin[2].min(p[2]);
+                        jmax[0] = jmax[0].max(p[0]);
+                        jmax[1] = jmax[1].max(p[1]);
+                        jmax[2] = jmax[2].max(p[2]);
+                        *jt = true;
+                        wpos[0] += nw * f64::from(p[0]);
+                        wpos[1] += nw * f64::from(p[1]);
+                        wpos[2] += nw * f64::from(p[2]);
+                        *wsum += nw;
+                    }
                 }
-                touched[first_j] = true;
-            } else {
-                for c in 0..3 {
-                    unskinned_min[c] = unskinned_min[c].min(p[c]);
-                    unskinned_max[c] = unskinned_max[c].max(p[c]);
-                }
-                any_unskinned = true;
             }
+        } else if let Some(first_j) = prim
+            .influences
+            .first()
+            .and_then(|inf| inf.joints.get(vi))
+            .map(|j| usize::from(j[0]))
+            .filter(|&ji| ji < joint_count)
+        {
+            if let (Some(jmin), Some(jmax), Some(jt), Some(wpos), Some(wsum)) = (
+                mins.get_mut(first_j),
+                maxs.get_mut(first_j),
+                touched.get_mut(first_j),
+                weighted_pos_sums.get_mut(first_j),
+                weight_sums.get_mut(first_j),
+            ) {
+                jmin[0] = jmin[0].min(p[0]);
+                jmin[1] = jmin[1].min(p[1]);
+                jmin[2] = jmin[2].min(p[2]);
+                jmax[0] = jmax[0].max(p[0]);
+                jmax[1] = jmax[1].max(p[1]);
+                jmax[2] = jmax[2].max(p[2]);
+                *jt = true;
+                wpos[0] += f64::from(p[0]);
+                wpos[1] += f64::from(p[1]);
+                wpos[2] += f64::from(p[2]);
+                *wsum += 1.0;
+            }
+        } else {
+            unskinned_min[0] = unskinned_min[0].min(p[0]);
+            unskinned_min[1] = unskinned_min[1].min(p[1]);
+            unskinned_min[2] = unskinned_min[2].min(p[2]);
+            unskinned_max[0] = unskinned_max[0].max(p[0]);
+            unskinned_max[1] = unskinned_max[1].max(p[1]);
+            unskinned_max[2] = unskinned_max[2].max(p[2]);
+            any_unskinned = true;
+            unskinned_pos_sum[0] += f64::from(p[0]);
+            unskinned_pos_sum[1] += f64::from(p[1]);
+            unskinned_pos_sum[2] += f64::from(p[2]);
+            unskinned_count = unskinned_count.saturating_add(1);
         }
     }
 
     let mut joints = Vec::new();
+    let mut centroid_joints = Vec::new();
     for ji in 0..joint_count {
-        if touched[ji]
+        if touched.get(ji).copied().unwrap_or(false)
             && let Ok(ju16) = u16::try_from(ji)
+            && let (Some(&jmin), Some(&jmax), Some(&wpos), Some(&wsum)) = (
+                mins.get(ji),
+                maxs.get(ji),
+                weighted_pos_sums.get(ji),
+                weight_sums.get(ji),
+            )
         {
-            joints.push((ju16, mins[ji], maxs[ji]));
+            joints.push((ju16, jmin, jmax));
+            centroid_joints.push((
+                ju16,
+                [wpos[0] as f32, wpos[1] as f32, wpos[2] as f32],
+                wsum as f32,
+            ));
         }
     }
     PrimJointBounds {
         joints,
         unskinned: any_unskinned.then_some((unskinned_min, unskinned_max)),
+        centroid_joints,
+        centroid_unskinned_pos_sum: [
+            unskinned_pos_sum[0] as f32,
+            unskinned_pos_sum[1] as f32,
+            unskinned_pos_sum[2] as f32,
+        ],
+        centroid_unskinned_count: unskinned_count,
+        centroid_vertex_count: vertex_count,
     }
 }
 
-/// Builds immutable GPU vertex-shader deformation resources for `bm` if it is
-/// eligible for GPU skinning and/or morph-target blending.
-///
-/// Returns `None` when the primitive is static (neither skinned nor morphed) or
-/// exceeds GPU vertex-shader limits (un-normalled flat-shaded mesh, `> 4` bone
-/// influences per vertex, `> MAX_GPU_SKIN_JOINTS` joints, `> MAX_GPU_MORPH_TARGETS`
-/// morph targets, or `> MAX_GPU_MORPH_TEXELS` morph delta texels), in which case
-/// `<scene3d>` seamlessly falls back to CPU `bake_primitive_deformed`.
-pub fn build_gpu_primitive_deform_data(
+/// Zero-allocation eligibility check and exact byte-size estimator matching
+/// [`build_gpu_primitive_deform_data`] rule-for-rule (including
+/// [`MAX_GPU_SKIN_JOINTS`], [`MAX_GPU_MORPH_TARGETS`], and
+/// [`MAX_GPU_MORPH_TEXELS`]).
+pub fn estimate_gpu_primitive_deform_bytes(
     model: &Model,
     bm: &BakedMesh,
-) -> Option<GpuPrimitiveDeformData> {
+) -> Option<GpuDeformByteEstimate> {
     let prim = model
         .meshes
         .get(bm.mesh)
         .and_then(|m| m.primitives.get(bm.primitive))?;
-    // Un-normalled meshes synthesize flat face normals from deformed triangle
-    // neighbors, which cannot be computed independently per vertex in a VS.
     prim.normals.as_deref()?;
     let vcount = prim.positions.len();
     if vcount == 0 || vcount > MAX_BAKED_VERTICES || bm.vertices.len() != vcount {
         return None;
     }
+    let vertex_count = u32::try_from(vcount).ok()?;
     let has_skin = bm.skin.is_some();
     let has_morphs = !prim.morph_targets.is_empty();
     if !has_skin && !has_morphs {
         return None;
     }
 
-    let skin_vertex_bytes = if let Some(skin_idx) = bm.skin {
+    let skin_vb_bytes = if let Some(skin_idx) = bm.skin {
         let skin = model.skins.get(skin_idx)?;
         let joint_count = skin.joints.len().min(skin.inverse_bind_matrices.len());
         if joint_count > MAX_GPU_SKIN_JOINTS || prim.influences.len() > 1 {
@@ -753,50 +886,117 @@ pub fn build_gpu_primitive_deform_data(
             if inf.joints.len() < vcount || inf.weights.len() < vcount {
                 return None;
             }
-            let mut skin_bytes = Vec::with_capacity(vcount.checked_mul(GPU_SKIN_VERTEX_STRIDE)?);
-            for vi in 0..vcount {
-                let raw_j = inf.joints[vi];
-                let raw_w = inf.weights[vi];
-                let mut valid_j = [0u16; 4];
-                let mut valid_w = [0.0f32; 4];
-                let mut total = 0.0f32;
-                for k in 0..4 {
-                    let j = raw_j[k];
-                    let w = raw_w[k];
-                    if w == 0.0 || usize::from(j) >= joint_count {
-                        continue;
-                    }
-                    valid_j[k] = j;
-                    valid_w[k] = w;
-                    total += w.abs();
-                }
-                if total > 0.0 && total.is_finite() {
-                    let inv = total.recip();
-                    for w in &mut valid_w {
-                        *w *= inv;
-                    }
-                } else if usize::from(raw_j[0]) < joint_count {
-                    valid_j = [raw_j[0], 0, 0, 0];
-                    valid_w = [1.0, 0.0, 0.0, 0.0];
-                } else {
-                    valid_j = [0, 0, 0, 0];
-                    valid_w = [0.0, 0.0, 0.0, 0.0];
-                }
-                for j in valid_j {
-                    skin_bytes.extend_from_slice(&j.to_le_bytes());
-                }
-                for w in valid_w {
-                    skin_bytes.extend_from_slice(&w.to_le_bytes());
-                }
-            }
-            Some(skin_bytes)
+            u64::from(vertex_count).checked_mul(GPU_SKIN_VERTEX_STRIDE as u64)?
         } else {
-            None
+            0
         }
     } else {
-        None
+        0
     };
 
+    if prim.morph_targets.len() > MAX_GPU_MORPH_TARGETS {
+        return None;
+    }
+    let mut total_texels: usize = 0;
+    for mt in &prim.morph_targets {
+        if mt.positions.is_some() {
+            let _ = u32::try_from(total_texels).ok()?;
+            total_texels = total_texels.checked_add(vcount)?;
+        }
+        if mt.normals.is_some() {
+            let _ = u32::try_from(total_texels).ok()?;
+            total_texels = total_texels.checked_add(vcount)?;
+        }
+    }
+    if total_texels > MAX_GPU_MORPH_TEXELS {
+        return None;
+    }
+    let morph_tex_bytes = if total_texels > 0 {
+        let total_u32 = u32::try_from(total_texels).ok()?;
+        let tex_width = total_u32
+            .clamp(16, MAX_GPU_MORPH_TEX_WIDTH)
+            .next_power_of_two()
+            .min(MAX_GPU_MORPH_TEX_WIDTH);
+        let tex_height = total_u32.div_ceil(tex_width);
+        let texel_cap = u64::from(tex_width).checked_mul(u64::from(tex_height))?;
+        texel_cap.checked_mul(16)?
+    } else {
+        0
+    };
+
+    let undeformed_vb_bytes = if bm.skin.is_some() || bm.rest_has_nonzero_morph {
+        u64::from(vertex_count).checked_mul(PbrVertex::STRIDE_BYTES as u64)?
+    } else {
+        0
+    };
+
+    Some(GpuDeformByteEstimate {
+        vertex_count,
+        undeformed_vb_bytes,
+        skin_vb_bytes,
+        morph_tex_bytes,
+    })
+}
+
+/// Packs pre-validated, pre-normalized per-vertex `JOINTS_0`/`WEIGHTS_0`
+/// stream (`24 B/vert`) for `prim` and `joint_count`.
+pub fn build_gpu_skin_vertex_bytes(
+    prim: &Primitive,
+    vcount: usize,
+    joint_count: usize,
+) -> Option<Arc<[u8]>> {
+    if joint_count > MAX_GPU_SKIN_JOINTS || prim.influences.len() > 1 {
+        return None;
+    }
+    let inf = prim.influences.first()?;
+    if inf.joints.len() < vcount || inf.weights.len() < vcount {
+        return None;
+    }
+    let mut skin_bytes = Vec::with_capacity(vcount.checked_mul(GPU_SKIN_VERTEX_STRIDE)?);
+    for vi in 0..vcount {
+        let raw_j = *inf.joints.get(vi)?;
+        let raw_w = *inf.weights.get(vi)?;
+        let mut valid_j = [0u16; 4];
+        let mut valid_w = [0.0f32; 4];
+        let mut total = 0.0f32;
+        for k in 0..4 {
+            let j = raw_j[k];
+            let w = raw_w[k];
+            if w == 0.0 || usize::from(j) >= joint_count {
+                continue;
+            }
+            valid_j[k] = j;
+            valid_w[k] = w;
+            total += w.abs();
+        }
+        if total > 0.0 && total.is_finite() {
+            let inv = total.recip();
+            for w in &mut valid_w {
+                *w *= inv;
+            }
+        } else if usize::from(raw_j[0]) < joint_count {
+            valid_j = [raw_j[0], 0, 0, 0];
+            valid_w = [1.0, 0.0, 0.0, 0.0];
+        } else {
+            valid_j = [0, 0, 0, 0];
+            valid_w = [0.0, 0.0, 0.0, 0.0];
+        }
+        for j in valid_j {
+            skin_bytes.extend_from_slice(&j.to_le_bytes());
+        }
+        for w in valid_w {
+            skin_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    Some(Arc::from(skin_bytes))
+}
+
+/// Packs target-major `rgba32float` morph-delta texture bytes and per-target
+/// texel offsets for `prim`.
+pub fn build_gpu_morph_texture(
+    prim: &Primitive,
+    vcount: usize,
+) -> Option<(u32, u32, Arc<[u8]>, Vec<GpuMorphTargetLayout>)> {
     if prim.morph_targets.len() > MAX_GPU_MORPH_TARGETS {
         return None;
     }
@@ -825,59 +1025,97 @@ pub fn build_gpu_primitive_deform_data(
     if total_texels > MAX_GPU_MORPH_TEXELS {
         return None;
     }
-
-    let (morph_tex_width, morph_tex_height, morph_tex_rgba32f_bytes) = if total_texels > 0 {
-        let total_u32 = u32::try_from(total_texels).ok()?;
-        let tex_width = total_u32
-            .clamp(16, MAX_GPU_MORPH_TEX_WIDTH)
-            .next_power_of_two()
-            .min(MAX_GPU_MORPH_TEX_WIDTH);
-        let tex_height = total_u32.div_ceil(tex_width);
-        let texel_cap = (tex_width as usize).checked_mul(tex_height as usize)?;
-        let byte_cap = texel_cap.checked_mul(16)?;
-        let mut bytes = vec![0u8; byte_cap];
-        let mut write_texel = 0usize;
-        for mt in &prim.morph_targets {
-            if let Some(pos) = mt.positions.as_deref() {
-                for vi in 0..vcount {
-                    let dp = pos.get(vi).copied().unwrap_or([0.0; 3]);
-                    let off = write_texel * 16;
-                    bytes[off..off + 4].copy_from_slice(&dp[0].to_le_bytes());
-                    bytes[off + 4..off + 8].copy_from_slice(&dp[1].to_le_bytes());
-                    bytes[off + 8..off + 12].copy_from_slice(&dp[2].to_le_bytes());
-                    write_texel += 1;
+    if total_texels == 0 {
+        return Some((0, 0, Arc::from([]), morph_targets));
+    }
+    let total_u32 = u32::try_from(total_texels).ok()?;
+    let tex_width = total_u32
+        .clamp(16, MAX_GPU_MORPH_TEX_WIDTH)
+        .next_power_of_two()
+        .min(MAX_GPU_MORPH_TEX_WIDTH);
+    let tex_height = total_u32.div_ceil(tex_width);
+    let texel_cap = (tex_width as usize).checked_mul(tex_height as usize)?;
+    let byte_cap = texel_cap.checked_mul(16)?;
+    let mut bytes = vec![0u8; byte_cap];
+    let mut write_texel = 0usize;
+    for mt in &prim.morph_targets {
+        if let Some(pos) = mt.positions.as_deref() {
+            for vi in 0..vcount {
+                let dp = pos.get(vi).copied().unwrap_or([0.0; 3]);
+                let off = write_texel.checked_mul(16)?;
+                if let Some(dst) = bytes.get_mut(off..off.checked_add(12)?) {
+                    dst[0..4].copy_from_slice(&dp[0].to_le_bytes());
+                    dst[4..8].copy_from_slice(&dp[1].to_le_bytes());
+                    dst[8..12].copy_from_slice(&dp[2].to_le_bytes());
                 }
-            }
-            if let Some(norm) = mt.normals.as_deref() {
-                for vi in 0..vcount {
-                    let dn = norm.get(vi).copied().unwrap_or([0.0; 3]);
-                    let off = write_texel * 16;
-                    bytes[off..off + 4].copy_from_slice(&dn[0].to_le_bytes());
-                    bytes[off + 4..off + 8].copy_from_slice(&dn[1].to_le_bytes());
-                    bytes[off + 8..off + 12].copy_from_slice(&dn[2].to_le_bytes());
-                    write_texel += 1;
-                }
+                write_texel = write_texel.checked_add(1)?;
             }
         }
-        (tex_width, tex_height, bytes)
+        if let Some(norm) = mt.normals.as_deref() {
+            for vi in 0..vcount {
+                let dn = norm.get(vi).copied().unwrap_or([0.0; 3]);
+                let off = write_texel.checked_mul(16)?;
+                if let Some(dst) = bytes.get_mut(off..off.checked_add(12)?) {
+                    dst[0..4].copy_from_slice(&dn[0].to_le_bytes());
+                    dst[4..8].copy_from_slice(&dn[1].to_le_bytes());
+                    dst[8..12].copy_from_slice(&dn[2].to_le_bytes());
+                }
+                write_texel = write_texel.checked_add(1)?;
+            }
+        }
+    }
+    Some((tex_width, tex_height, Arc::from(bytes), morph_targets))
+}
+
+/// Packs the undeformed bind-pose `PbrVertex` stream (`56 B/vert`) for `prim`.
+pub fn build_gpu_undeformed_vertex_bytes(prim: &Primitive, vcount: usize) -> Option<Arc<[u8]>> {
+    let (verts, _, _) =
+        bake_primitive_deformed(prim, None, None, vcount, MAX_BAKED_INDICES).ok()?;
+    let mut vb = Vec::with_capacity(verts.len().checked_mul(PbrVertex::STRIDE_BYTES)?);
+    for v in &verts {
+        vb.extend_from_slice(&v.to_le_bytes());
+    }
+    Some(Arc::from(vb))
+}
+
+/// Builds immutable GPU vertex-shader deformation resources for `bm` if it is
+/// eligible for GPU skinning and/or morph-target blending.
+///
+/// Returns `None` when the primitive is static (neither skinned nor morphed) or
+/// exceeds GPU vertex-shader limits (un-normalled flat-shaded mesh, `> 4` bone
+/// influences per vertex, `> MAX_GPU_SKIN_JOINTS` joints, `> MAX_GPU_MORPH_TARGETS`
+/// morph targets, or `> MAX_GPU_MORPH_TEXELS` morph delta texels), in which case
+/// `<scene3d>` seamlessly falls back to CPU `bake_primitive_deformed`.
+pub fn build_gpu_primitive_deform_data(
+    model: &Model,
+    bm: &BakedMesh,
+) -> Option<GpuPrimitiveDeformData> {
+    let est = estimate_gpu_primitive_deform_bytes(model, bm)?;
+    let prim = model
+        .meshes
+        .get(bm.mesh)
+        .and_then(|m| m.primitives.get(bm.primitive))?;
+    let vcount = est.vertex_count as usize;
+
+    let skin_vertex_bytes = if est.skin_vb_bytes > 0 {
+        let skin = model.skins.get(bm.skin?)?;
+        let joint_count = skin.joints.len().min(skin.inverse_bind_matrices.len());
+        Some(build_gpu_skin_vertex_bytes(prim, vcount, joint_count)?)
     } else {
-        (0, 0, Vec::new())
+        None
     };
 
-    let undeformed_vertex_bytes = if bm.skin.is_some() || bm.rest_has_nonzero_morph {
-        let (verts, _, _) =
-            bake_primitive_deformed(prim, None, None, vcount, MAX_BAKED_INDICES).ok()?;
-        let mut vb = Vec::with_capacity(verts.len().checked_mul(PbrVertex::STRIDE_BYTES)?);
-        for v in &verts {
-            vb.extend_from_slice(&v.to_le_bytes());
-        }
-        Some(vb)
+    let (morph_tex_width, morph_tex_height, morph_tex_rgba32f_bytes, morph_targets) =
+        build_gpu_morph_texture(prim, vcount)?;
+
+    let undeformed_vertex_bytes = if est.undeformed_vb_bytes > 0 {
+        Some(build_gpu_undeformed_vertex_bytes(prim, vcount)?)
     } else {
         None
     };
 
     Some(GpuPrimitiveDeformData {
-        vertex_count: u32::try_from(vcount).ok()?,
+        vertex_count: est.vertex_count,
         undeformed_vertex_bytes,
         skin_vertex_bytes,
         morph_tex_width,
@@ -3706,7 +3944,92 @@ mod tests {
         let over_morphs_b = try_bake_model(&over_morphs_m).unwrap();
         assert!(build_gpu_primitive_deform_data(&over_morphs_m, &over_morphs_b.meshes[0]).is_none());
 
-        // 6. Non-affine / non-finite joint matrices rejected by `pack_gpu_deform_ubo`
+        // 6. Over MAX_GPU_MORPH_TEXELS (100,000 verts x 22 position targets = 2,200,000 > 2,097,152)
+        //    must be rejected consistently by BOTH `estimate_gpu_primitive_deform_bytes` and
+        //    `build_gpu_primitive_deform_data`.
+        let mut over_texels = Primitive {
+            index_in_file: 0,
+            positions: Arc::from(vec![[0.0, 0.0, 0.0]; 100_000]),
+            normals: Some(Arc::from(vec![[0.0, 0.0, 1.0]; 100_000])),
+            tangents: None,
+            tex_coords: Vec::new(),
+            colors: None,
+            influences: Vec::new(),
+            indices: Arc::from(vec![0, 1, 2]),
+            material: None,
+            bounds: crate::Bounds::EMPTY,
+            morph_targets: Vec::new(),
+        };
+        over_texels.morph_targets = vec![
+            MorphTarget {
+                positions: Some(Arc::from(vec![[0.01, 0.0, 0.0]; 100_000])),
+                normals: None,
+                tangents: None,
+            };
+            22
+        ];
+        let over_texels_m = make_model(over_texels, None);
+        let over_texels_b = try_bake_model(&over_texels_m).unwrap();
+        assert!(estimate_gpu_primitive_deform_bytes(&over_texels_m, &over_texels_b.meshes[0]).is_none());
+        assert!(build_gpu_primitive_deform_data(&over_texels_m, &over_texels_b.meshes[0]).is_none());
+
+        // 7. Tiny uniform scale (0.0001) on a skinned joint must preserve +Z normal in CPU
+        //    `transform_normal_cofactor` matching GPU `transform_normal` (no premature +Y fallback).
+        let mut tiny_skin = base_prim.clone();
+        tiny_skin.influences = vec![inf.clone()];
+        let tiny_mat = [
+            1e-4, 0.0, 0.0, 0.0,
+            0.0, 1e-4, 0.0, 0.0,
+            0.0, 0.0, 1e-4, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let (tiny_verts, _, _) = bake_primitive_deformed(
+            &tiny_skin,
+            None,
+            Some(&[tiny_mat]),
+            MAX_BAKED_VERTICES,
+            MAX_BAKED_INDICES,
+        )
+        .expect("tiny uniform scale skin bake");
+        for v in &tiny_verts {
+            assert!(
+                (v.normal[2] - 1.0).abs() < 1e-5 && v.normal[1].abs() < 1e-5,
+                "0.0001 uniform joint scale must preserve +Z normal matching WGSL transform_normal, got {:?}",
+                v.normal
+            );
+        }
+
+        // 8. `compute_prim_joint_bounds` linear centroid matches 99% z=2 + 1% z=102 -> z=3.0
+        //    (NOT conservative AABB midpoint z=52.0), while conservative bounds span [2.0, 102.0].
+        let mut weighted_skin = base_prim.clone();
+        weighted_skin.positions = Arc::from(vec![[0.0, 0.0, 0.0]; 3]);
+        weighted_skin.influences = vec![Influences {
+            joints: Arc::from(vec![[0, 1, 0, 0]; 3]),
+            weights: Arc::from(vec![[0.99, 0.01, 0.0, 0.0]; 3]),
+        }];
+        let jb_weighted = compute_prim_joint_bounds(&weighted_skin, 2);
+        let m_near = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0, 1.0,
+        ];
+        let m_far = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 102.0, 1.0,
+        ];
+        let mats_pair = [m_near, m_far];
+        let mut csum = [0.0f32; 3];
+        for &(ji, wpos, wsum) in &jb_weighted.centroid_joints {
+            let m = &mats_pair[ji as usize];
+            csum[0] += m[0] * wpos[0] + m[4] * wpos[1] + m[8] * wpos[2] + m[12] * wsum;
+            csum[1] += m[1] * wpos[0] + m[5] * wpos[1] + m[9] * wpos[2] + m[13] * wsum;
+            csum[2] += m[2] * wpos[0] + m[6] * wpos[1] + m[10] * wpos[2] + m[14] * wsum;
+        }
+        let inv_n = 1.0 / (jb_weighted.centroid_vertex_count as f32);
+        let centroid_z = csum[2] * inv_n;
+        assert!(
+            (centroid_z - 3.0).abs() < 1e-4,
+            "weighted linear centroid must be z=3.0 (not conservative midpoint 52.0), got {centroid_z}"
+        );
+
+        // 9. Exact estimate parity + non-affine / non-finite joint matrices rejected by `pack_gpu_deform_ubo`
         let mut valid_skin = base_prim;
         valid_skin.influences = vec![inf];
         let valid_m = make_model(
@@ -3719,8 +4042,19 @@ mod tests {
             }),
         );
         let valid_b = try_bake_model(&valid_m).unwrap();
+        let est = estimate_gpu_primitive_deform_bytes(&valid_m, &valid_b.meshes[0])
+            .expect("valid skin estimate");
         let gd = build_gpu_primitive_deform_data(&valid_m, &valid_b.meshes[0])
             .expect("valid skin eligible");
+        assert_eq!(
+            est.undeformed_vb_bytes,
+            gd.undeformed_vertex_bytes.as_ref().map_or(0, |b| b.len() as u64)
+        );
+        assert_eq!(
+            est.skin_vb_bytes,
+            gd.skin_vertex_bytes.as_ref().map_or(0, |b| b.len() as u64)
+        );
+        assert_eq!(est.morph_tex_bytes, gd.morph_tex_rgba32f_bytes.len() as u64);
         assert!(pack_gpu_deform_ubo(&gd, &[], Some(&[math::IDENTITY])).is_some());
         let mut projective = math::IDENTITY;
         projective[3] = 0.25;

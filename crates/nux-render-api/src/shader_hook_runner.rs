@@ -3728,10 +3728,10 @@ pub fn prewarm_builtin_scene3d_shaders(
 }
 
 /// Enqueues asynchronous off-thread compilation of the built-in `scene3d_pbr.rstb`
-/// (Opaque, AlphaBlend, Instanced Opaque, Instanced AlphaBlend) and
-/// `scene3d_shadow.rstb` (Single, Instanced) shader libraries and PSOs for
-/// `requested_samples` (clamped to `4` if `maxSamples >= 4 && requested_samples >= 4`,
-/// else `1`).
+/// (Opaque, AlphaBlend, Instanced Opaque, Instanced AlphaBlend, Deformed Opaque,
+/// Deformed AlphaBlend) and `scene3d_shadow.rstb` (Single, Instanced, Deformed)
+/// shader libraries and PSOs for `requested_samples` (clamped to `4` if
+/// `maxSamples >= 4 && requested_samples >= 4`, else `1`).
 ///
 /// Eliminates the synchronous 100–250 ms main-thread compile freeze when a
 /// conditional or secondary-route `<scene3d>` mounts on a warm frame or falls
@@ -3931,8 +3931,8 @@ pub fn prewarm_builtin_scene3d_shaders_for_samples(
             if all_admitted {
                 let inst_alpha_hint = ShaderPrewarmPipelineHint {
                     vertex_entry: vs_inst_entry,
-                    fragment_entry: fs_entry,
-                    vertex_buffers: vec![vb_hint, inst_vb_hint],
+                    fragment_entry: fs_entry.clone(),
+                    vertex_buffers: vec![vb_hint.clone(), inst_vb_hint],
                     color_targets: vec![ColorTargetState {
                         format: target_format,
                         blendEnabled: true,
@@ -3947,6 +3947,74 @@ pub fn prewarm_builtin_scene3d_shaders_for_samples(
                 if !prewarm_ore
                     .borrow_mut()
                     .prewarmShaderSource(src, Some(&inst_alpha_hint))
+                {
+                    all_admitted = false;
+                }
+            }
+        }
+        // Also warm Deformed Opaque + Deformed AlphaBlend (`vs_main_deformed` with
+        // vertex buffer slot 1 `SkinIn` attributes) so animated skinned/morphed
+        // built-in PBR models incur zero synchronous PSO compiles.
+        if all_admitted
+            && let Some(vs_deform_entry) = pbr_art
+                .entries()
+                .iter()
+                .find(|e| {
+                    e.stage == GpuCanvasShaderStage::Vertex
+                        && e.logical_entry_point == "vs_main_deformed"
+                })
+                .map(|e| e.physical_entry_point.clone())
+        {
+            let skin_attrs: Vec<(u32, u32, VertexFormat)> =
+                crate::scene3d_runner::skin_vertex_attributes()
+                    .into_iter()
+                    .map(|a| (a.shaderSlot, a.offset, a.format))
+                    .collect();
+            let skin_vb_hint = ShaderPrewarmVertexBufferHint {
+                stride: crate::SCENE3D_SKIN_STRIDE,
+                step_mode: VertexStepMode::vertex,
+                attributes: skin_attrs,
+            };
+            let deform_opaque_hint = ShaderPrewarmPipelineHint {
+                vertex_entry: vs_deform_entry.clone(),
+                fragment_entry: fs_entry.clone(),
+                vertex_buffers: vec![vb_hint.clone(), skin_vb_hint.clone()],
+                color_targets: vec![ColorTargetState {
+                    format: target_format,
+                    blendEnabled: false,
+                    blend: BlendState::default(),
+                    writeMask: ColorWriteMask::all,
+                }],
+                depth_format: TextureFormat::depth32float,
+                sample_count: msaa_samples,
+                label: Some("nuxie.scene3d.pbr".to_owned()),
+                speculative: false,
+            };
+            if !prewarm_ore
+                .borrow_mut()
+                .prewarmShaderSource(src, Some(&deform_opaque_hint))
+            {
+                all_admitted = false;
+            }
+            if all_admitted {
+                let deform_alpha_hint = ShaderPrewarmPipelineHint {
+                    vertex_entry: vs_deform_entry,
+                    fragment_entry: fs_entry,
+                    vertex_buffers: vec![vb_hint, skin_vb_hint],
+                    color_targets: vec![ColorTargetState {
+                        format: target_format,
+                        blendEnabled: true,
+                        blend: alpha_blend_state,
+                        writeMask: ColorWriteMask::all,
+                    }],
+                    depth_format: TextureFormat::depth32float,
+                    sample_count: msaa_samples,
+                    label: Some("nuxie.scene3d.pbr".to_owned()),
+                    speculative: false,
+                };
+                if !prewarm_ore
+                    .borrow_mut()
+                    .prewarmShaderSource(src, Some(&deform_alpha_hint))
                 {
                     all_admitted = false;
                 }
@@ -4021,8 +4089,8 @@ pub fn prewarm_builtin_scene3d_shaders_for_samples(
             };
             let shadow_inst_hint = ShaderPrewarmPipelineHint {
                 vertex_entry: vs_inst_entry,
-                fragment_entry: fs_entry,
-                vertex_buffers: vec![shadow_vb_hint, shadow_inst_vb_hint],
+                fragment_entry: fs_entry.clone(),
+                vertex_buffers: vec![shadow_vb_hint.clone(), shadow_inst_vb_hint],
                 color_targets: vec![ColorTargetState {
                     format: TextureFormat::rgba8unorm,
                     blendEnabled: false,
@@ -4037,6 +4105,50 @@ pub fn prewarm_builtin_scene3d_shaders_for_samples(
             if !prewarm_ore
                 .borrow_mut()
                 .prewarmShaderSource(src, Some(&shadow_inst_hint))
+            {
+                all_admitted = false;
+            }
+        }
+        // Also warm Deformed directional shadow (`vs_main_deformed` with skin VB slot 1)
+        // so animated shadow casters incur zero synchronous PSO compiles.
+        if all_admitted
+            && let Some(vs_deform_entry) = shadow_art
+                .entries()
+                .iter()
+                .find(|e| {
+                    e.stage == GpuCanvasShaderStage::Vertex
+                        && e.logical_entry_point == "vs_main_deformed"
+                })
+                .map(|e| e.physical_entry_point.clone())
+        {
+            let skin_attrs: Vec<(u32, u32, VertexFormat)> =
+                crate::scene3d_runner::skin_vertex_attributes()
+                    .into_iter()
+                    .map(|a| (a.shaderSlot, a.offset, a.format))
+                    .collect();
+            let shadow_skin_vb_hint = ShaderPrewarmVertexBufferHint {
+                stride: crate::SCENE3D_SKIN_STRIDE,
+                step_mode: VertexStepMode::vertex,
+                attributes: skin_attrs,
+            };
+            let shadow_deform_hint = ShaderPrewarmPipelineHint {
+                vertex_entry: vs_deform_entry,
+                fragment_entry: fs_entry,
+                vertex_buffers: vec![shadow_vb_hint, shadow_skin_vb_hint],
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::rgba8unorm,
+                    blendEnabled: false,
+                    blend: BlendState::default(),
+                    writeMask: ColorWriteMask::all,
+                }],
+                depth_format: TextureFormat::depth32float,
+                sample_count: 1,
+                label: Some("nuxie.scene3d.shadow".to_owned()),
+                speculative: false,
+            };
+            if !prewarm_ore
+                .borrow_mut()
+                .prewarmShaderSource(src, Some(&shadow_deform_hint))
             {
                 all_admitted = false;
             }

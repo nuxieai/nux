@@ -57,10 +57,11 @@ pub use filter_runner::{
     decode_builtin_filter_artifact, estimate_element_filter_retained_bytes, plan_gaussian_schedule,
 };
 pub use model3d_runner::{
-    MODEL3D_UBO_BYTE_SIZE, Model3dAddressMode, Model3dFilterMode, Model3dGpuCache,
-    Model3dImageData, Model3dMeshPrimitiveData, Model3dPassDraw, Model3dPassParams,
-    Model3dPrimitiveDeformData, Model3dSamplerSpec, Model3dSurfaceState, Model3dTextureData,
-    SharedModel3dAssetCache,
+    MAX_SHARED_MODEL3D_GPU_CACHE_BYTES, MODEL3D_UBO_BYTE_SIZE, Model3dAddressMode,
+    Model3dFilterMode, Model3dGpuCache, Model3dImageData, Model3dMeshPrimitiveData,
+    Model3dPassDraw, Model3dPassParams, Model3dPrimitiveDeformData, Model3dSamplerSpec,
+    Model3dSurfaceState, Model3dTextureData, SharedModel3dAssetCache,
+    estimate_model_asset_gpu_bytes, shared_model3d_cache_limit,
 };
 pub use nux_ore_metal::context::FrameDescriptor as OreFrameDescriptor;
 pub use nxif::{
