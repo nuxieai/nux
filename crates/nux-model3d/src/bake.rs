@@ -675,39 +675,73 @@ impl GpuDeformByteEstimate {
 
 /// Precomputed per-joint local-space AABBs and exact linear centroid accumulators
 /// for a skinned primitive, enabling conservative O(active_joints + active_morphs)
-/// shadow-frustum bounds AND accurate weight-averaged sorting centers without
-/// scanning vertices on the CPU every frame.
+/// shadow-frustum bounds AND exact weight-averaged sorting centers (including
+/// per-joint localized morph contributions) without scanning vertices every frame.
 #[derive(Clone, Debug, Default)]
 pub struct PrimJointBounds {
-    /// `(joint_index, local_min, local_max)` for each joint influencing >= 1 vertex.
+    /// `(joint_index, local_min, local_max)` for each joint influencing >= 1
+    /// referenced vertex.
     pub joints: Vec<(u16, [f32; 3], [f32; 3])>,
-    /// Optional local AABB of vertices whose skinning falls back to `IDENTITY`.
+    /// Optional local AABB of referenced vertices whose skinning falls back to `IDENTITY`.
     pub unskinned: Option<([f32; 3], [f32; 3])>,
-    /// Per-joint `(joint_index, weighted_pos_sum, weight_sum)` matching
-    /// `blended_skin_matrix` weight normalization so the exact vertex-averaged
-    /// skinned centroid `sum_j (M_j * [weighted_pos_sum_j; weight_sum_j]) / vertex_count`
+    /// Per-joint `(joint_index, weighted_pos_sum, weight_sum)` over referenced
+    /// finite vertices matching `blended_skin_matrix` weight normalization so the
+    /// exact vertex-averaged skinned centroid `sum_j (M_j * [weighted_pos_sum_j; weight_sum_j]) / vertex_count`
     /// is evaluated in O(active_joints) for transparent draw sorting.
     pub centroid_joints: Vec<(u16, [f32; 3], f32)>,
-    /// Sum of local positions of finite vertices whose skinning falls back to `IDENTITY`.
+    /// Per-morph-target sparse per-joint weighted delta sums `(joint_index, delta_sum)`
+    /// over referenced finite vertices so combined skinning + localized morphs
+    /// transform each joint's morph displacement through that joint's 3x3 matrix.
+    pub centroid_morph_joints: Vec<Vec<(u16, [f32; 3])>>,
+    /// Per-morph-target delta sum over referenced finite vertices whose skinning
+    /// falls back to `IDENTITY`.
+    pub centroid_morph_unskinned: Vec<[f32; 3]>,
+    /// Sum of local positions of referenced finite vertices whose skinning falls back to `IDENTITY`.
     pub centroid_unskinned_pos_sum: [f32; 3],
-    /// Count of finite vertices whose skinning falls back to `IDENTITY`.
+    /// Count of referenced finite vertices whose skinning falls back to `IDENTITY`.
     pub centroid_unskinned_count: u32,
-    /// Total finite vertex count contributing to `centroid_joints` + `centroid_unskinned_pos_sum`.
+    /// Total referenced finite vertex count contributing to `centroid_joints` + `centroid_unskinned_pos_sum`.
     pub centroid_vertex_count: u32,
 }
 
-/// Builds per-joint local-space AABBs and exact linear centroid weights for a
-/// skinned primitive once at asset registration time.
+/// Returns a per-vertex mask marking vertices referenced by `prim.indices`
+/// (or all vertices when `prim.indices` is empty) so bounds and sorting centers
+/// ignore unreferenced vertices in shared glTF position accessors.
+pub fn referenced_vertex_mask(prim: &Primitive) -> Vec<bool> {
+    let vcount = prim.positions.len();
+    if prim.indices.is_empty() {
+        return vec![true; vcount];
+    }
+    let mut mask = vec![false; vcount];
+    for &idx in prim.indices.iter() {
+        if let Some(slot) = mask.get_mut(idx as usize) {
+            *slot = true;
+        }
+    }
+    mask
+}
+
+/// Builds per-joint local-space AABBs and exact linear centroid weights
+/// (including per-joint morph contributions) over `prim`'s referenced vertices
+/// once at asset registration time.
 pub fn compute_prim_joint_bounds(prim: &Primitive, joint_count: usize) -> PrimJointBounds {
     let vcount = prim.positions.len();
     if vcount == 0 || joint_count == 0 {
         return PrimJointBounds::default();
     }
+    let ref_mask = referenced_vertex_mask(prim);
+    let morph_count = prim.morph_targets.len().min(MAX_GPU_MORPH_TARGETS);
     let mut mins: Vec<[f32; 3]> = vec![[f32::INFINITY; 3]; joint_count];
     let mut maxs: Vec<[f32; 3]> = vec![[f32::NEG_INFINITY; 3]; joint_count];
     let mut touched: Vec<bool> = vec![false; joint_count];
     let mut weighted_pos_sums: Vec<[f64; 3]> = vec![[0.0; 3]; joint_count];
     let mut weight_sums: Vec<f64> = vec![0.0; joint_count];
+    let mut morph_joint_sums: Vec<Vec<[f64; 3]>> = if morph_count > 0 {
+        vec![vec![[0.0; 3]; joint_count]; morph_count]
+    } else {
+        Vec::new()
+    };
+    let mut morph_unskinned_sums: Vec<[f64; 3]> = vec![[0.0; 3]; morph_count];
     let mut unskinned_min = [f32::INFINITY; 3];
     let mut unskinned_max = [f32::NEG_INFINITY; 3];
     let mut any_unskinned = false;
@@ -716,7 +750,7 @@ pub fn compute_prim_joint_bounds(prim: &Primitive, joint_count: usize) -> PrimJo
     let mut vertex_count: u32 = 0;
 
     for (vi, &p) in prim.positions.iter().enumerate() {
-        if !p.iter().all(|c| c.is_finite()) {
+        if !ref_mask.get(vi).copied().unwrap_or(false) || !p.iter().all(|c| c.is_finite()) {
             continue;
         }
         vertex_count = vertex_count.saturating_add(1);
@@ -775,6 +809,24 @@ pub fn compute_prim_joint_bounds(prim: &Primitive, joint_count: usize) -> PrimJo
                         wpos[2] += nw * f64::from(p[2]);
                         *wsum += nw;
                     }
+                    for ti in 0..morph_count {
+                        if let Some(d) = prim
+                            .morph_targets
+                            .get(ti)
+                            .and_then(|mt| mt.positions.as_deref())
+                            .and_then(|ps| ps.get(vi))
+                            .copied()
+                            .filter(|d| {
+                                d.iter().all(|c| c.is_finite())
+                                    && (d[0] != 0.0 || d[1] != 0.0 || d[2] != 0.0)
+                            })
+                            && let Some(mj) = morph_joint_sums.get_mut(ti).and_then(|v| v.get_mut(ji))
+                        {
+                            mj[0] += nw * f64::from(d[0]);
+                            mj[1] += nw * f64::from(d[1]);
+                            mj[2] += nw * f64::from(d[2]);
+                        }
+                    }
                 }
             }
         } else if let Some(first_j) = prim
@@ -803,6 +855,26 @@ pub fn compute_prim_joint_bounds(prim: &Primitive, joint_count: usize) -> PrimJo
                 wpos[2] += f64::from(p[2]);
                 *wsum += 1.0;
             }
+            for ti in 0..morph_count {
+                if let Some(d) = prim
+                    .morph_targets
+                    .get(ti)
+                    .and_then(|mt| mt.positions.as_deref())
+                    .and_then(|ps| ps.get(vi))
+                    .copied()
+                    .filter(|d| {
+                        d.iter().all(|c| c.is_finite())
+                            && (d[0] != 0.0 || d[1] != 0.0 || d[2] != 0.0)
+                    })
+                    && let Some(mj) = morph_joint_sums
+                        .get_mut(ti)
+                        .and_then(|v| v.get_mut(first_j))
+                {
+                    mj[0] += f64::from(d[0]);
+                    mj[1] += f64::from(d[1]);
+                    mj[2] += f64::from(d[2]);
+                }
+            }
         } else {
             unskinned_min[0] = unskinned_min[0].min(p[0]);
             unskinned_min[1] = unskinned_min[1].min(p[1]);
@@ -815,6 +887,24 @@ pub fn compute_prim_joint_bounds(prim: &Primitive, joint_count: usize) -> PrimJo
             unskinned_pos_sum[1] += f64::from(p[1]);
             unskinned_pos_sum[2] += f64::from(p[2]);
             unskinned_count = unskinned_count.saturating_add(1);
+            for ti in 0..morph_count {
+                if let Some(d) = prim
+                    .morph_targets
+                    .get(ti)
+                    .and_then(|mt| mt.positions.as_deref())
+                    .and_then(|ps| ps.get(vi))
+                    .copied()
+                    .filter(|d| {
+                        d.iter().all(|c| c.is_finite())
+                            && (d[0] != 0.0 || d[1] != 0.0 || d[2] != 0.0)
+                    })
+                    && let Some(mu) = morph_unskinned_sums.get_mut(ti)
+                {
+                    mu[0] += f64::from(d[0]);
+                    mu[1] += f64::from(d[1]);
+                    mu[2] += f64::from(d[2]);
+                }
+            }
         }
     }
 
@@ -838,10 +928,30 @@ pub fn compute_prim_joint_bounds(prim: &Primitive, joint_count: usize) -> PrimJo
             ));
         }
     }
+    let centroid_morph_joints: Vec<Vec<(u16, [f32; 3])>> = morph_joint_sums
+        .into_iter()
+        .map(|per_joint| {
+            let mut sparse = Vec::new();
+            for (ji, s) in per_joint.into_iter().enumerate() {
+                if (s[0].abs() > 1e-12 || s[1].abs() > 1e-12 || s[2].abs() > 1e-12)
+                    && let Ok(ju16) = u16::try_from(ji)
+                {
+                    sparse.push((ju16, [s[0] as f32, s[1] as f32, s[2] as f32]));
+                }
+            }
+            sparse
+        })
+        .collect();
+    let centroid_morph_unskinned: Vec<[f32; 3]> = morph_unskinned_sums
+        .into_iter()
+        .map(|s| [s[0] as f32, s[1] as f32, s[2] as f32])
+        .collect();
     PrimJointBounds {
         joints,
         unskinned: any_unskinned.then_some((unskinned_min, unskinned_max)),
         centroid_joints,
+        centroid_morph_joints,
+        centroid_morph_unskinned,
         centroid_unskinned_pos_sum: [
             unskinned_pos_sum[0] as f32,
             unskinned_pos_sum[1] as f32,

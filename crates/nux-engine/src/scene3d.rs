@@ -15,7 +15,8 @@ use nux_model3d::bake::{
     BakedMesh, DecodedTextureImage, GpuDeformByteEstimate, MAX_BAKED_INDICES, MAX_BAKED_VERTICES,
     MAX_GPU_SKIN_JOINTS, PbrVertex, PrimJointBounds, bake_primitive_deformed,
     compute_prim_joint_bounds, contact_shadow_quad, contact_shadow_texture_rgba,
-    estimate_gpu_primitive_deform_bytes, pack_gpu_deform_ubo, skin_matrices,
+    estimate_gpu_primitive_deform_bytes, pack_gpu_deform_ubo, referenced_vertex_mask,
+    skin_matrices,
 };
 use nux_model3d::math::{self as model_math, Matrix};
 use nux_model3d::primitive::{
@@ -1042,12 +1043,12 @@ pub struct Scene3dAssetRegistry {
     pub model_prim_bounds: SharedU64Map<u32, Vec<([f32; 3], [f32; 3])>>,
     /// Precomputed unmorphed base AABB, vertex mean, and per-target position-delta
     /// `(min, max, mean)` per baked primitive (`asset.baked.meshes[i]`) for O(targets)
-    /// conservative bounds and representative sorting centers.
-    pub model_prim_morph_bounds: SharedU64Map<u32, Vec<Option<PrimMorphBounds>>>,
-    /// Precomputed per-joint local-space AABBs per baked skinned primitive for
-    /// O(active_joints + active_morphs) deformed shadow/sort bounds without scanning
-    /// vertices on the CPU every frame.
-    pub model_prim_joint_bounds: SharedU64Map<u32, Vec<Option<PrimJointBounds>>>,
+    /// conservative bounds and representative sorting centers (shared across rest-weight
+    /// variants of the same `(mesh, primitive)`).
+    pub model_prim_morph_bounds: SharedU64Map<u32, Vec<Option<std::sync::Arc<PrimMorphBounds>>>>,
+    /// Precomputed per-joint local-space AABBs and exact centroid accumulators per
+    /// GPU-deform-eligible skinned primitive (shared across rest-weight variants).
+    pub model_prim_joint_bounds: SharedU64Map<u32, Vec<Option<std::sync::Arc<PrimJointBounds>>>>,
     /// Cached flag per registered model indicating whether any primitive has a skin
     /// or morph targets (used to prewarm `vs_main_deformed` for mounted materials).
     pub model_has_deformable_prims: SharedU64Map<u32, bool>,
@@ -2743,7 +2744,7 @@ impl Scene3dWorld {
                     if let Some(&rest) = prim_bounds_list.and_then(|v| v.get(draw.mesh_index)) {
                         let morph_info = prim_morph_bounds_list
                             .and_then(|v| v.get(draw.mesh_index))
-                            .and_then(|o| o.as_ref());
+                            .and_then(|o| o.as_deref());
                         let (pmin, pmax) = conservative_morph_aabb(rest, morph_info, prim_morphs);
                         let (rmin, rmax) = spatial::transform_aabb(pmin, pmax, &base_xform);
                         expand_aabb(&mut bmin, &mut bmax, &mut any, rmin, rmax);
@@ -2829,7 +2830,7 @@ impl Scene3dWorld {
                 let (pmin, pmax) = if morph_budget_exceeded {
                     let morph_info = prim_morph_bounds_list
                         .and_then(|v| v.get(draw.mesh_index))
-                        .and_then(|o| o.as_ref());
+                        .and_then(|o| o.as_deref());
                     conservative_morph_aabb(rest, morph_info, prim_morphs)
                 } else {
                     rest
@@ -5045,7 +5046,9 @@ impl Scene3dTable {
                 }
             })
             .collect();
-        let prim_morph_bounds: Vec<Option<PrimMorphBounds>> = asset
+        let mut shared_morph_bounds: HashMap<(usize, usize), std::sync::Arc<PrimMorphBounds>> =
+            HashMap::new();
+        let prim_morph_bounds: Vec<Option<std::sync::Arc<PrimMorphBounds>>> = asset
             .baked
             .meshes
             .iter()
@@ -5059,12 +5062,19 @@ impl Scene3dTable {
                 if prim.morph_targets.is_empty() && !is_skinned {
                     return None;
                 }
+                let mp_key = (bm.mesh, bm.primitive);
+                if let Some(existing) = shared_morph_bounds.get(&mp_key) {
+                    return Some(std::sync::Arc::clone(existing));
+                }
+                let ref_mask = referenced_vertex_mask(prim);
                 let mut base_min = [f32::INFINITY; 3];
                 let mut base_max = [f32::NEG_INFINITY; 3];
                 let mut base_sum = [0.0f64; 3];
                 let mut base_count: u64 = 0;
-                for &p in prim.positions.iter() {
-                    if p.iter().all(|c| c.is_finite()) {
+                for (vi, &p) in prim.positions.iter().enumerate() {
+                    if ref_mask.get(vi).copied().unwrap_or(false)
+                        && p.iter().all(|c| c.is_finite())
+                    {
                         for c in 0..3 {
                             base_min[c] = base_min[c].min(p[c]);
                             base_max[c] = base_max[c].max(p[c]);
@@ -5094,10 +5104,11 @@ impl Scene3dTable {
                         let mut dsum = [0.0f64; 3];
                         let mut any_d = false;
                         for (vi, &d) in pos.iter().enumerate() {
-                            if prim
-                                .positions
-                                .get(vi)
-                                .is_none_or(|p| !p.iter().all(|c| c.is_finite()))
+                            if !ref_mask.get(vi).copied().unwrap_or(false)
+                                || prim
+                                    .positions
+                                    .get(vi)
+                                    .is_none_or(|p| !p.iter().all(|c| c.is_finite()))
                             {
                                 continue;
                             }
@@ -5125,20 +5136,33 @@ impl Scene3dTable {
                         }
                     })
                     .collect();
-                Some(PrimMorphBounds {
+                let built = std::sync::Arc::new(PrimMorphBounds {
                     base_min,
                     base_max,
                     base_mean,
                     deltas,
-                })
+                });
+                shared_morph_bounds.insert(mp_key, std::sync::Arc::clone(&built));
+                Some(built)
             })
             .collect();
-        let prim_joint_bounds: Vec<Option<PrimJointBounds>> = asset
+        // Gate per-joint bound & centroid preprocessing strictly on GPU deformation
+        // eligibility (skipping >128-joint rigs, un-normalled meshes, multi-influence
+        // primitives, and over-texel morph meshes that always run on CPU) and share
+        // results across distinct rest-weight variants of the same `(mesh, prim, skin)`.
+        let mut shared_joint_bounds: HashMap<(usize, usize, usize), std::sync::Arc<PrimJointBounds>> =
+            HashMap::new();
+        let prim_joint_bounds: Vec<Option<std::sync::Arc<PrimJointBounds>>> = asset
             .baked
             .meshes
             .iter()
             .map(|bm| {
                 let skin_idx = bm.skin?;
+                estimate_gpu_primitive_deform_bytes(&asset.model, bm)?;
+                let key = (bm.mesh, bm.primitive, skin_idx);
+                if let Some(existing) = shared_joint_bounds.get(&key) {
+                    return Some(std::sync::Arc::clone(existing));
+                }
                 let skin = asset.model.skins.get(skin_idx)?;
                 let prim = asset
                     .model
@@ -5146,7 +5170,9 @@ impl Scene3dTable {
                     .get(bm.mesh)
                     .and_then(|m| m.primitives.get(bm.primitive))?;
                 let joint_count = skin.joints.len().min(skin.inverse_bind_matrices.len());
-                Some(compute_prim_joint_bounds(prim, joint_count))
+                let built = std::sync::Arc::new(compute_prim_joint_bounds(prim, joint_count));
+                shared_joint_bounds.insert(key, std::sync::Arc::clone(&built));
+                Some(built)
             })
             .collect();
         let has_deformable_prims = asset.baked.meshes.iter().any(|bm| {
@@ -9105,22 +9131,38 @@ impl Scene3dTable {
                                         } else {
                                             None
                                         };
+                                        let cpu_est =
+                                            vcount.saturating_mul(PbrVertex::STRIDE_BYTES as u64);
                                         if let Some(est) = gpu_admitted {
-                                            estimated_deform_bytes = estimated_deform_bytes
-                                                .saturating_add(deform_ubo_stride);
-                                            if est.skin_vb_bytes == 0 {
+                                            let dummy_delta = if est.skin_vb_bytes == 0 {
                                                 let dummy = u64::from(est.vertex_count)
                                                     .saturating_mul(u64::from(SCENE3D_SKIN_STRIDE));
-                                                let delta = dummy
-                                                    .saturating_sub(estimated_dummy_skin_bytes);
-                                                estimated_dummy_skin_bytes =
-                                                    estimated_dummy_skin_bytes.max(dummy);
+                                                dummy.saturating_sub(estimated_dummy_skin_bytes)
+                                            } else {
+                                                0
+                                            };
+                                            let gpu_est =
+                                                deform_ubo_stride.saturating_add(dummy_delta);
+                                            if gpu_est <= cpu_est {
                                                 estimated_deform_bytes =
-                                                    estimated_deform_bytes.saturating_add(delta);
+                                                    estimated_deform_bytes.saturating_add(gpu_est);
+                                                if est.skin_vb_bytes == 0 {
+                                                    estimated_dummy_skin_bytes =
+                                                        estimated_dummy_skin_bytes.max(
+                                                            u64::from(est.vertex_count)
+                                                                .saturating_mul(u64::from(
+                                                                    SCENE3D_SKIN_STRIDE,
+                                                                )),
+                                                        );
+                                                }
+                                            } else {
+                                                // Small primitives can always fall back to CPU
+                                                // (`cpu_est < gpu_est`) before crowding out draws
+                                                // or forcing MSAA down to 1x.
+                                                estimated_deform_bytes =
+                                                    estimated_deform_bytes.saturating_add(cpu_est);
                                             }
                                         } else {
-                                            let cpu_est = vcount
-                                                .saturating_mul(PbrVertex::STRIDE_BYTES as u64);
                                             estimated_deform_bytes = estimated_deform_bytes
                                                 .saturating_add(cpu_est.max(deform_ubo_stride));
                                         }
@@ -9537,6 +9579,61 @@ impl Scene3dTable {
             (remaining_extra_bytes / (PbrVertex::STRIDE_BYTES as u64)) as usize;
         let mut reserved_dummy_skin_bytes: u64 = 0;
         let mut draw_deform_static_budget = DeformStaticBudget::new(frame_static_deform_headroom);
+        // Compute registry CPU deform headroom ONCE per draw-build attempt instead
+        // of rescanning every registered model on every animated primitive draw.
+        let mut reg_cpu_deform_remaining =
+            MAX_REGISTRY_GPU_DEFORM_CPU_BYTES.saturating_sub(reg.total_gpu_deform_cpu_bytes());
+        // Count total planned draws once so small animated primitives (where a
+        // 14.8 KiB GPU deform UBO costs more than CPU vertices) reserve base draw
+        // UBO budget for all subsequent draws instead of crowding them out.
+        let total_planned_draws: usize = {
+            let mut count = 0usize;
+            for ei in 0..w.alive.len() {
+                if !w.alive[ei] || !w.visible[ei] {
+                    continue;
+                }
+                let add = match w.source[ei] {
+                    EntityGeometrySource::Empty => 0,
+                    EntityGeometrySource::Mesh(mh) if w.mesh_alive(mh) => {
+                        1 + usize::from(use_contact_shadow && w.cast_shadow[ei])
+                    }
+                    EntityGeometrySource::Model { asset_id, .. } => {
+                        reg.models_by_id.get(&asset_id).map_or(0, |a| {
+                            let p = a.baked.draws.len();
+                            p + usize::from(use_contact_shadow && w.cast_shadow[ei] && p > 0)
+                        })
+                    }
+                    _ => 0,
+                };
+                count = count.saturating_add(add).min(MAX_SCENE3D_DRAWS_PER_FRAME);
+                if count >= MAX_SCENE3D_DRAWS_PER_FRAME {
+                    break;
+                }
+            }
+            for b in &w.batches {
+                if count >= MAX_SCENE3D_DRAWS_PER_FRAME {
+                    break;
+                }
+                if !b.alive || !b.visible || b.active_count == 0 {
+                    continue;
+                }
+                let add = match b.source {
+                    EntityGeometrySource::Empty => 0,
+                    EntityGeometrySource::Mesh(mh) if w.mesh_alive(mh) => {
+                        1 + usize::from(use_contact_shadow && b.cast_shadow)
+                    }
+                    EntityGeometrySource::Model { asset_id, .. } => {
+                        reg.models_by_id.get(&asset_id).map_or(0, |a| {
+                            let p = a.baked.draws.len();
+                            p + usize::from(use_contact_shadow && b.cast_shadow && p > 0)
+                        })
+                    }
+                    _ => 0,
+                };
+                count = count.saturating_add(add).min(MAX_SCENE3D_DRAWS_PER_FRAME);
+            }
+            count
+        };
         let mut contact_shadow_quad_reserved = false;
         let mut entity_deform_fallbacks: Vec<(usize, Vec<usize>)> = Vec::new();
 
@@ -9887,98 +9984,160 @@ impl Scene3dTable {
                                     });
                                     // 1. Preferred GPU vertex-shader skinning + morphing path
                                     //    (zero per-frame CPU vertex baking or VB re-uploads).
+                                    //    Always admit & initialize THIS `draw.mesh_index` variant's
+                                    //    GPU buffers before sharing a cached pose UBO slot so
+                                    //    distinct rest-weight variants never fall back to rest.
                                     let mut gpu_res: Option<(
                                         usize,
                                         [f32; 3],
                                         ([f32; 3], [f32; 3]),
                                     )> = None;
-                                    if mat_allows_gpu_deform && skin_mats_gpu_compatible(mats) {
-                                        if let Some(ref key) = cache_key
-                                            && let Some(&cached) = gpu_deformed_cache.get(key)
-                                        {
-                                            gpu_res = Some(cached);
-                                        } else if let Some(est) =
+                                    if mat_allows_gpu_deform
+                                        && skin_mats_gpu_compatible(mats)
+                                        && let Some(est) =
                                             estimate_gpu_primitive_deform_bytes(&asset.model, bm)
-                                            && draw_deform_static_budget.additional_gpu_bytes(
-                                                asset_id,
-                                                bm,
-                                                draw.mesh_index,
-                                                est,
-                                            ) <= draw_deform_static_budget.remaining_gpu_bytes
-                                        {
-                                            let needed_dummy = if est.skin_vb_bytes == 0 {
-                                                u64::from(est.vertex_count)
-                                                    .saturating_mul(u64::from(SCENE3D_SKIN_STRIDE))
+                                        && draw_deform_static_budget.additional_gpu_bytes(
+                                            asset_id,
+                                            bm,
+                                            draw.mesh_index,
+                                            est,
+                                        ) <= draw_deform_static_budget.remaining_gpu_bytes
+                                    {
+                                        let cache_hit = cache_key
+                                            .as_ref()
+                                            .and_then(|key| gpu_deformed_cache.get(key).copied());
+                                        let needed_dummy = if est.skin_vb_bytes == 0 {
+                                            u64::from(est.vertex_count)
+                                                .saturating_mul(u64::from(SCENE3D_SKIN_STRIDE))
+                                        } else {
+                                            0
+                                        };
+                                        let dummy_delta =
+                                            needed_dummy.saturating_sub(reserved_dummy_skin_bytes);
+                                        let ubo_cost = if cache_hit.is_some() {
+                                            0
+                                        } else {
+                                            deform_ubo_stride
+                                        };
+                                        let total_cost = ubo_cost.saturating_add(dummy_delta);
+                                        let cpu_vb_cost = u64::from(est.vertex_count)
+                                            .saturating_mul(PbrVertex::STRIDE_BYTES as u64);
+                                        let remaining_draws_after = total_planned_draws
+                                            .saturating_sub(owned_draws.len().saturating_add(1))
+                                            as u64;
+                                        let per_draw_base_reserve = main_ubo_stride
+                                            .saturating_add(if use_directional_shadow {
+                                                shadow_ubo_stride
                                             } else {
                                                 0
-                                            };
-                                            let dummy_delta = needed_dummy
-                                                .saturating_sub(reserved_dummy_skin_bytes);
-                                            let total_cost =
-                                                deform_ubo_stride.saturating_add(dummy_delta);
-                                            let reg_cpu_rem = MAX_REGISTRY_GPU_DEFORM_CPU_BYTES
-                                                .saturating_sub(reg.total_gpu_deform_cpu_bytes());
-                                            if total_cost <= remaining_extra_bytes
-                                                && let Some(gd) =
-                                                    asset.baked_bytes.get(draw.mesh_index).and_then(
-                                                        |b| {
-                                                            b.gpu_deform_or_init_bounded(
-                                                                &asset.model,
-                                                                bm,
-                                                                &asset.gpu_deform_cache,
-                                                                reg_cpu_rem,
-                                                            )
-                                                        },
-                                                    )
-                                                && let Some(deform_ubo) = pack_gpu_deform_ubo(
-                                                    gd,
-                                                    prim_morphs,
-                                                    Some(mats.as_slice()),
-                                                )
-                                                && draw_deform_static_budget.try_reserve(
-                                                    asset_id,
-                                                    bm,
-                                                    draw.mesh_index,
-                                                    est,
-                                                )
+                                            })
+                                            .saturating_add(cpu_vb_cost);
+                                        let future_reserve = remaining_draws_after
+                                            .saturating_mul(per_draw_base_reserve);
+                                        let fits_without_crowding = total_cost
+                                            <= remaining_extra_bytes
+                                            && (cache_hit.is_some()
+                                                || total_cost <= cpu_vb_cost
+                                                || remaining_extra_bytes.saturating_sub(total_cost)
+                                                    >= future_reserve);
+                                        if fits_without_crowding
+                                            && let Some(prim_bytes) =
+                                                asset.baked_bytes.get(draw.mesh_index)
+                                        {
+                                            let gd_opt = if let Some(cached) =
+                                                prim_bytes.gpu_deform_cached()
                                             {
-                                                remaining_extra_bytes =
-                                                    remaining_extra_bytes.saturating_sub(total_cost);
-                                                remaining_dynamic_vertices = (remaining_extra_bytes
-                                                    / (PbrVertex::STRIDE_BYTES as u64))
-                                                    as usize;
-                                                reserved_dummy_skin_bytes =
-                                                    reserved_dummy_skin_bytes.max(needed_dummy);
-                                                let slot = deform_ubos.len();
-                                                deform_ubos.push(deform_ubo);
-                                                let rest_bounds = reg
-                                                    .model_prim_bounds
-                                                    .get(&asset_id)
-                                                    .and_then(|v| v.get(draw.mesh_index))
-                                                    .copied()
-                                                    .unwrap_or(([-0.5; 3], [0.5; 3]));
-                                                let morph_info = reg
-                                                    .model_prim_morph_bounds
-                                                    .get(&asset_id)
-                                                    .and_then(|v| v.get(draw.mesh_index))
-                                                    .and_then(Option::as_ref);
-                                                let joint_bounds = reg
-                                                    .model_prim_joint_bounds
-                                                    .get(&asset_id)
-                                                    .and_then(|v| v.get(draw.mesh_index))
-                                                    .and_then(Option::as_ref);
-                                                let (center, dbounds) = compute_gpu_deformed_bounds(
-                                                    rest_bounds,
-                                                    morph_info,
-                                                    joint_bounds,
-                                                    prim_morphs,
-                                                    Some(mats.as_slice()),
+                                                Some(cached)
+                                            } else {
+                                                let before =
+                                                    asset.gpu_deform_cache.allocated_bytes();
+                                                let init = prim_bytes.gpu_deform_or_init_bounded(
+                                                    &asset.model,
+                                                    bm,
+                                                    &asset.gpu_deform_cache,
+                                                    reg_cpu_deform_remaining,
                                                 );
-                                                if let Some(ref key) = cache_key {
-                                                    gpu_deformed_cache
-                                                        .insert(key.clone(), (slot, center, dbounds));
+                                                let after =
+                                                    asset.gpu_deform_cache.allocated_bytes();
+                                                reg_cpu_deform_remaining = reg_cpu_deform_remaining
+                                                    .saturating_sub(after.saturating_sub(before));
+                                                init
+                                            };
+                                            if let Some(gd) = gd_opt {
+                                                if let Some(cached) = cache_hit {
+                                                    if draw_deform_static_budget.try_reserve(
+                                                        asset_id,
+                                                        bm,
+                                                        draw.mesh_index,
+                                                        est,
+                                                    ) {
+                                                        remaining_extra_bytes =
+                                                            remaining_extra_bytes
+                                                                .saturating_sub(total_cost);
+                                                        remaining_dynamic_vertices =
+                                                            (remaining_extra_bytes
+                                                                / (PbrVertex::STRIDE_BYTES as u64))
+                                                                as usize;
+                                                        reserved_dummy_skin_bytes =
+                                                            reserved_dummy_skin_bytes
+                                                                .max(needed_dummy);
+                                                        gpu_res = Some(cached);
+                                                    }
+                                                } else if let Some(deform_ubo) =
+                                                    pack_gpu_deform_ubo(
+                                                        gd,
+                                                        prim_morphs,
+                                                        Some(mats.as_slice()),
+                                                    )
+                                                    && draw_deform_static_budget.try_reserve(
+                                                        asset_id,
+                                                        bm,
+                                                        draw.mesh_index,
+                                                        est,
+                                                    )
+                                                {
+                                                    remaining_extra_bytes = remaining_extra_bytes
+                                                        .saturating_sub(total_cost);
+                                                    remaining_dynamic_vertices =
+                                                        (remaining_extra_bytes
+                                                            / (PbrVertex::STRIDE_BYTES as u64))
+                                                            as usize;
+                                                    reserved_dummy_skin_bytes =
+                                                        reserved_dummy_skin_bytes.max(needed_dummy);
+                                                    let slot = deform_ubos.len();
+                                                    deform_ubos.push(deform_ubo);
+                                                    let rest_bounds = reg
+                                                        .model_prim_bounds
+                                                        .get(&asset_id)
+                                                        .and_then(|v| v.get(draw.mesh_index))
+                                                        .copied()
+                                                        .unwrap_or(([-0.5; 3], [0.5; 3]));
+                                                    let morph_info = reg
+                                                        .model_prim_morph_bounds
+                                                        .get(&asset_id)
+                                                        .and_then(|v| v.get(draw.mesh_index))
+                                                        .and_then(|o| o.as_deref());
+                                                    let joint_bounds = reg
+                                                        .model_prim_joint_bounds
+                                                        .get(&asset_id)
+                                                        .and_then(|v| v.get(draw.mesh_index))
+                                                        .and_then(|o| o.as_deref());
+                                                    let (center, dbounds) =
+                                                        compute_gpu_deformed_bounds(
+                                                            rest_bounds,
+                                                            morph_info,
+                                                            joint_bounds,
+                                                            prim_morphs,
+                                                            Some(mats.as_slice()),
+                                                        );
+                                                    if let Some(ref key) = cache_key {
+                                                        gpu_deformed_cache.insert(
+                                                            key.clone(),
+                                                            (slot, center, dbounds),
+                                                        );
+                                                    }
+                                                    gpu_res = Some((slot, center, dbounds));
                                                 }
-                                                gpu_res = Some((slot, center, dbounds));
                                             }
                                         }
                                     }
@@ -10118,86 +10277,145 @@ impl Scene3dTable {
                                     );
                                     // 1. Preferred GPU vertex-shader morph blending path
                                     //    (zero per-frame CPU vertex baking or VB re-uploads).
+                                    //    Always admit & initialize THIS `draw.mesh_index` variant's
+                                    //    GPU buffers before sharing a cached pose UBO slot.
                                     let mut gpu_res: Option<(
                                         usize,
                                         [f32; 3],
                                         ([f32; 3], [f32; 3]),
                                     )> = None;
-                                    if mat_allows_gpu_deform {
-                                        if let Some(&cached) = gpu_deformed_cache.get(&key) {
-                                            gpu_res = Some(cached);
-                                        } else if let Some(est) =
+                                    if mat_allows_gpu_deform
+                                        && let Some(est) =
                                             estimate_gpu_primitive_deform_bytes(&asset.model, bm)
-                                            && draw_deform_static_budget.additional_gpu_bytes(
-                                                asset_id,
-                                                bm,
-                                                draw.mesh_index,
-                                                est,
-                                            ) <= draw_deform_static_budget.remaining_gpu_bytes
-                                        {
-                                            let needed_dummy = if est.skin_vb_bytes == 0 {
-                                                u64::from(est.vertex_count)
-                                                    .saturating_mul(u64::from(SCENE3D_SKIN_STRIDE))
+                                        && draw_deform_static_budget.additional_gpu_bytes(
+                                            asset_id,
+                                            bm,
+                                            draw.mesh_index,
+                                            est,
+                                        ) <= draw_deform_static_budget.remaining_gpu_bytes
+                                    {
+                                        let cache_hit = gpu_deformed_cache.get(&key).copied();
+                                        let needed_dummy = if est.skin_vb_bytes == 0 {
+                                            u64::from(est.vertex_count)
+                                                .saturating_mul(u64::from(SCENE3D_SKIN_STRIDE))
+                                        } else {
+                                            0
+                                        };
+                                        let dummy_delta =
+                                            needed_dummy.saturating_sub(reserved_dummy_skin_bytes);
+                                        let ubo_cost = if cache_hit.is_some() {
+                                            0
+                                        } else {
+                                            deform_ubo_stride
+                                        };
+                                        let total_cost = ubo_cost.saturating_add(dummy_delta);
+                                        let cpu_vb_cost = u64::from(est.vertex_count)
+                                            .saturating_mul(PbrVertex::STRIDE_BYTES as u64);
+                                        let remaining_draws_after = total_planned_draws
+                                            .saturating_sub(owned_draws.len().saturating_add(1))
+                                            as u64;
+                                        let per_draw_base_reserve = main_ubo_stride
+                                            .saturating_add(if use_directional_shadow {
+                                                shadow_ubo_stride
                                             } else {
                                                 0
-                                            };
-                                            let dummy_delta = needed_dummy
-                                                .saturating_sub(reserved_dummy_skin_bytes);
-                                            let total_cost =
-                                                deform_ubo_stride.saturating_add(dummy_delta);
-                                            let reg_cpu_rem = MAX_REGISTRY_GPU_DEFORM_CPU_BYTES
-                                                .saturating_sub(reg.total_gpu_deform_cpu_bytes());
-                                            if total_cost <= remaining_extra_bytes
-                                                && let Some(gd) =
-                                                    asset.baked_bytes.get(draw.mesh_index).and_then(
-                                                        |b| {
-                                                            b.gpu_deform_or_init_bounded(
-                                                                &asset.model,
-                                                                bm,
-                                                                &asset.gpu_deform_cache,
-                                                                reg_cpu_rem,
-                                                            )
-                                                        },
-                                                    )
-                                                && let Some(deform_ubo) =
-                                                    pack_gpu_deform_ubo(gd, prim_morphs, None)
-                                                && draw_deform_static_budget.try_reserve(
-                                                    asset_id,
-                                                    bm,
-                                                    draw.mesh_index,
-                                                    est,
-                                                )
+                                            })
+                                            .saturating_add(cpu_vb_cost);
+                                        let future_reserve = remaining_draws_after
+                                            .saturating_mul(per_draw_base_reserve);
+                                        let fits_without_crowding = total_cost
+                                            <= remaining_extra_bytes
+                                            && (cache_hit.is_some()
+                                                || total_cost <= cpu_vb_cost
+                                                || remaining_extra_bytes.saturating_sub(total_cost)
+                                                    >= future_reserve);
+                                        if fits_without_crowding
+                                            && let Some(prim_bytes) =
+                                                asset.baked_bytes.get(draw.mesh_index)
+                                        {
+                                            let gd_opt = if let Some(cached) =
+                                                prim_bytes.gpu_deform_cached()
                                             {
-                                                remaining_extra_bytes =
-                                                    remaining_extra_bytes.saturating_sub(total_cost);
-                                                remaining_dynamic_vertices = (remaining_extra_bytes
-                                                    / (PbrVertex::STRIDE_BYTES as u64))
-                                                    as usize;
-                                                reserved_dummy_skin_bytes =
-                                                    reserved_dummy_skin_bytes.max(needed_dummy);
-                                                let slot = deform_ubos.len();
-                                                deform_ubos.push(deform_ubo);
-                                                let rest_bounds = reg
-                                                    .model_prim_bounds
-                                                    .get(&asset_id)
-                                                    .and_then(|v| v.get(draw.mesh_index))
-                                                    .copied()
-                                                    .unwrap_or(([-0.5; 3], [0.5; 3]));
-                                                let morph_info = reg
-                                                    .model_prim_morph_bounds
-                                                    .get(&asset_id)
-                                                    .and_then(|v| v.get(draw.mesh_index))
-                                                    .and_then(Option::as_ref);
-                                                let (center, dbounds) = compute_gpu_deformed_bounds(
-                                                    rest_bounds,
-                                                    morph_info,
-                                                    None,
-                                                    prim_morphs,
-                                                    None,
+                                                Some(cached)
+                                            } else {
+                                                let before =
+                                                    asset.gpu_deform_cache.allocated_bytes();
+                                                let init = prim_bytes.gpu_deform_or_init_bounded(
+                                                    &asset.model,
+                                                    bm,
+                                                    &asset.gpu_deform_cache,
+                                                    reg_cpu_deform_remaining,
                                                 );
-                                                gpu_deformed_cache
-                                                    .insert(key.clone(), (slot, center, dbounds));
-                                                gpu_res = Some((slot, center, dbounds));
+                                                let after =
+                                                    asset.gpu_deform_cache.allocated_bytes();
+                                                reg_cpu_deform_remaining = reg_cpu_deform_remaining
+                                                    .saturating_sub(after.saturating_sub(before));
+                                                init
+                                            };
+                                            if let Some(gd) = gd_opt {
+                                                if let Some(cached) = cache_hit {
+                                                    if draw_deform_static_budget.try_reserve(
+                                                        asset_id,
+                                                        bm,
+                                                        draw.mesh_index,
+                                                        est,
+                                                    ) {
+                                                        remaining_extra_bytes =
+                                                            remaining_extra_bytes
+                                                                .saturating_sub(total_cost);
+                                                        remaining_dynamic_vertices =
+                                                            (remaining_extra_bytes
+                                                                / (PbrVertex::STRIDE_BYTES as u64))
+                                                                as usize;
+                                                        reserved_dummy_skin_bytes =
+                                                            reserved_dummy_skin_bytes
+                                                                .max(needed_dummy);
+                                                        gpu_res = Some(cached);
+                                                    }
+                                                } else if let Some(deform_ubo) =
+                                                    pack_gpu_deform_ubo(gd, prim_morphs, None)
+                                                    && draw_deform_static_budget.try_reserve(
+                                                        asset_id,
+                                                        bm,
+                                                        draw.mesh_index,
+                                                        est,
+                                                    )
+                                                {
+                                                    remaining_extra_bytes = remaining_extra_bytes
+                                                        .saturating_sub(total_cost);
+                                                    remaining_dynamic_vertices =
+                                                        (remaining_extra_bytes
+                                                            / (PbrVertex::STRIDE_BYTES as u64))
+                                                            as usize;
+                                                    reserved_dummy_skin_bytes =
+                                                        reserved_dummy_skin_bytes.max(needed_dummy);
+                                                    let slot = deform_ubos.len();
+                                                    deform_ubos.push(deform_ubo);
+                                                    let rest_bounds = reg
+                                                        .model_prim_bounds
+                                                        .get(&asset_id)
+                                                        .and_then(|v| v.get(draw.mesh_index))
+                                                        .copied()
+                                                        .unwrap_or(([-0.5; 3], [0.5; 3]));
+                                                    let morph_info = reg
+                                                        .model_prim_morph_bounds
+                                                        .get(&asset_id)
+                                                        .and_then(|v| v.get(draw.mesh_index))
+                                                        .and_then(|o| o.as_deref());
+                                                    let (center, dbounds) =
+                                                        compute_gpu_deformed_bounds(
+                                                            rest_bounds,
+                                                            morph_info,
+                                                            None,
+                                                            prim_morphs,
+                                                            None,
+                                                        );
+                                                    gpu_deformed_cache.insert(
+                                                        key.clone(),
+                                                        (slot, center, dbounds),
+                                                    );
+                                                    gpu_res = Some((slot, center, dbounds));
+                                                }
                                             }
                                         }
                                     }
@@ -13170,27 +13388,25 @@ fn compute_gpu_deformed_bounds(
         0.5 * (bounds.0[1] + bounds.1[1]),
         0.5 * (bounds.0[2] + bounds.1[2]),
     ];
-    // Derive a weight-averaged representative centroid in O(active_joints + active_morphs)
-    // so transparent draw sorting (`sort_scene3d_draw_indices`) places skinned meshes
-    // accurately even when a tiny influence weight touches a distant joint, while
-    // retaining conservative joint AABB union bounds for shadow-frustum coverage.
+    // Derive an exact vertex-averaged centroid in O(active_joints + active_morphs)
+    // using per-joint base AND per-joint morph contributions so transparent draw
+    // sorting (`sort_scene3d_draw_indices`) places skinned + localized-morphed
+    // meshes accurately while retaining conservative joint AABB union bounds for
+    // shadow-frustum coverage.
     let center = if let Some(mats) = skin_mats
         && let Some(jb) = joint_bounds
         && jb.centroid_vertex_count > 0
     {
         let mut sum = [
-            f64::from(jb.centroid_unskinned_pos_sum[0])
-                + f64::from(jb.centroid_unskinned_count) * f64::from(morph_mean_delta[0]),
-            f64::from(jb.centroid_unskinned_pos_sum[1])
-                + f64::from(jb.centroid_unskinned_count) * f64::from(morph_mean_delta[1]),
-            f64::from(jb.centroid_unskinned_pos_sum[2])
-                + f64::from(jb.centroid_unskinned_count) * f64::from(morph_mean_delta[2]),
+            f64::from(jb.centroid_unskinned_pos_sum[0]),
+            f64::from(jb.centroid_unskinned_pos_sum[1]),
+            f64::from(jb.centroid_unskinned_pos_sum[2]),
         ];
         for &(ji, wpos, wsum) in &jb.centroid_joints {
             if let Some(m) = mats.get(usize::from(ji)) {
-                let lx = f64::from(wpos[0]) + f64::from(wsum) * f64::from(morph_mean_delta[0]);
-                let ly = f64::from(wpos[1]) + f64::from(wsum) * f64::from(morph_mean_delta[1]);
-                let lz = f64::from(wpos[2]) + f64::from(wsum) * f64::from(morph_mean_delta[2]);
+                let lx = f64::from(wpos[0]);
+                let ly = f64::from(wpos[1]);
+                let lz = f64::from(wpos[2]);
                 let ws = f64::from(wsum);
                 sum[0] +=
                     f64::from(m[0]) * lx + f64::from(m[4]) * ly + f64::from(m[8]) * lz + f64::from(m[12]) * ws;
@@ -13198,6 +13414,31 @@ fn compute_gpu_deformed_bounds(
                     f64::from(m[1]) * lx + f64::from(m[5]) * ly + f64::from(m[9]) * lz + f64::from(m[13]) * ws;
                 sum[2] +=
                     f64::from(m[2]) * lx + f64::from(m[6]) * ly + f64::from(m[10]) * lz + f64::from(m[14]) * ws;
+            }
+        }
+        // Transform each active morph target's sparse per-joint displacement through
+        // that specific joint's upper-left 3x3 matrix (no global-average assumption).
+        for (ti, &wt) in prim_morphs.iter().enumerate() {
+            if !wt.is_finite() || wt == 0.0 {
+                continue;
+            }
+            let w64 = f64::from(wt);
+            if let Some(per_joint) = jb.centroid_morph_joints.get(ti) {
+                for &(ji, dsum) in per_joint {
+                    if let Some(m) = mats.get(usize::from(ji)) {
+                        let dx = f64::from(dsum[0]) * w64;
+                        let dy = f64::from(dsum[1]) * w64;
+                        let dz = f64::from(dsum[2]) * w64;
+                        sum[0] += f64::from(m[0]) * dx + f64::from(m[4]) * dy + f64::from(m[8]) * dz;
+                        sum[1] += f64::from(m[1]) * dx + f64::from(m[5]) * dy + f64::from(m[9]) * dz;
+                        sum[2] += f64::from(m[2]) * dx + f64::from(m[6]) * dy + f64::from(m[10]) * dz;
+                    }
+                }
+            }
+            if let Some(&du) = jb.centroid_morph_unskinned.get(ti) {
+                sum[0] += f64::from(du[0]) * w64;
+                sum[1] += f64::from(du[1]) * w64;
+                sum[2] += f64::from(du[2]) * w64;
             }
         }
         let inv_n = (jb.centroid_vertex_count as f64).recip();
@@ -26897,5 +27138,165 @@ end
             tbl.entry(sid).unwrap().cpu_deform_cache.is_empty(),
             "failed pass must clear cpu_deform_cache so retry re-uploads fresh vertices"
         );
+
+        // 4. Multi-rest-weight shared-mesh variants receiving IDENTICAL sampled
+        //    morph overrides MUST initialize `gpu_deform_cached()` for BOTH
+        //    `mesh_index`es (not skip the second variant on `gpu_deformed_cache` hit)!
+        let mut mv_tbl = Scene3dTable::new();
+        mv_tbl.sync_model_asset(RegisteredModel3dAsset {
+            asset_id: 305,
+            name: "multi_rest.glb".to_owned(),
+            revision: 1,
+            model: Arc::clone(&multi_baked.model),
+            baked: Arc::clone(&multi_baked.baked),
+            baked_bytes: Arc::clone(&multi_baked.baked_bytes),
+            gpu_deform_cache: Arc::clone(&multi_baked.gpu_deform_cache),
+            base_gpu_bytes: multi_baked.base_gpu_bytes,
+            shadow_prim: Arc::clone(&multi_baked.shadow_prim),
+            shadow_image: Arc::clone(&multi_baked.shadow_image),
+            shadow_center: multi_baked.shadow_center,
+        });
+        let fresh_mv_baked = BakedModel3d::from_glb(&multi_glb).expect("fresh multi glb");
+        mv_tbl.sync_model_asset(RegisteredModel3dAsset {
+            asset_id: 306,
+            name: "multi_rest_fresh.glb".to_owned(),
+            revision: 1,
+            model: Arc::clone(&fresh_mv_baked.model),
+            baked: Arc::clone(&fresh_mv_baked.baked),
+            baked_bytes: Arc::clone(&fresh_mv_baked.baked_bytes),
+            gpu_deform_cache: Arc::clone(&fresh_mv_baked.gpu_deform_cache),
+            base_gpu_bytes: fresh_mv_baked.base_gpu_bytes,
+            shadow_prim: Arc::clone(&fresh_mv_baked.shadow_prim),
+            shadow_image: Arc::clone(&fresh_mv_baked.shadow_image),
+            shadow_center: fresh_mv_baked.shadow_center,
+        });
+        let mv_sid = mv_tbl.alloc_scene3d(NodeIdx(931), None);
+        mv_tbl.entries[mv_sid.as_usize()].initialized = true;
+        {
+            let mut w = mv_tbl.entry(mv_sid).unwrap().world.borrow_mut();
+            let e = w
+                .spawn_entity(EntityGeometrySource::Model {
+                    asset_id: 306,
+                    normalize: false,
+                })
+                .unwrap();
+            w.anim_state[e.slot as usize]
+                .get_or_insert_with(EntityAnimState::default)
+                .morph_overrides
+                .push(nux_model3d::MorphWeightOverride::Index(0, 0.99));
+            w.dirty_render = true;
+        }
+        let _ =
+            mv_tbl.render_scene3d_to_canvas(mv_sid, 64.0, 64.0, &models, &shaders, &videos, &mut fac);
+        for mi in 0..12usize {
+            assert!(
+                mv_tbl.debug_model_prim_gpu_deform_cached(306, mi),
+                "every baked rest-weight variant (mesh_index={mi}) must initialize gpu_deform_cached()"
+            );
+        }
+
+        // 5. Over-limit 130-joint rig MUST skip `compute_prim_joint_bounds` at
+        //    registration time (zero wasted preprocessing for CPU-only rigs)!
+        let over_130_glb = build_synthetic_deform_glb(8, 0, MAX_GPU_SKIN_JOINTS + 2, true);
+        let over_130_baked = BakedModel3d::from_glb(&over_130_glb).expect("bake 130-joint");
+        mv_tbl.sync_model_asset(RegisteredModel3dAsset {
+            asset_id: 307,
+            name: "over130.glb".to_owned(),
+            revision: 1,
+            model: Arc::clone(&over_130_baked.model),
+            baked: Arc::clone(&over_130_baked.baked),
+            baked_bytes: Arc::clone(&over_130_baked.baked_bytes),
+            gpu_deform_cache: Arc::clone(&over_130_baked.gpu_deform_cache),
+            base_gpu_bytes: over_130_baked.base_gpu_bytes,
+            shadow_prim: Arc::clone(&over_130_baked.shadow_prim),
+            shadow_image: Arc::clone(&over_130_baked.shadow_image),
+            shadow_center: over_130_baked.shadow_center,
+        });
+        assert!(
+            mv_tbl
+                .registry
+                .borrow()
+                .model_prim_joint_bounds
+                .get(&307)
+                .and_then(|v| v.first())
+                .and_then(Option::as_ref)
+                .is_none(),
+            "GPU-ineligible >128-joint rig must skip compute_prim_joint_bounds at registration"
+        );
+
+        // 6. Disjoint index buffers sharing one position accessor AND localized
+        //    morph on a rotated joint produce exact referenced-vertex sorting centers!
+        {
+            use nux_model3d::{Influences, MorphTarget, Primitive};
+            // 6 vertices in one shared position accessor:
+            // - verts 0..3 at z=0 (referenced by prim, weighted 100% to joint 0 & joint 1)
+            // - verts 3..6 at z=100 (UNREFERENCED by prim — must be ignored!)
+            // Localized morph target 0 moves ONLY vertex 2 (attached to joint 1) by +X=+12.
+            // Joint 1 rotates +X -> +Z (90 deg around Y) while joint 0 is identity.
+            let prim = Primitive {
+                index_in_file: 0,
+                positions: Arc::from(vec![
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 100.0],
+                    [0.0, 0.0, 100.0],
+                    [0.0, 0.0, 100.0],
+                ]),
+                normals: Some(Arc::from(vec![[0.0, 0.0, 1.0]; 6])),
+                tangents: None,
+                tex_coords: Vec::new(),
+                colors: None,
+                influences: vec![Influences {
+                    joints: Arc::from(vec![
+                        [0, 0, 0, 0],
+                        [0, 0, 0, 0],
+                        [1, 0, 0, 0],
+                        [0, 0, 0, 0],
+                        [0, 0, 0, 0],
+                        [0, 0, 0, 0],
+                    ]),
+                    weights: Arc::from(vec![[1.0, 0.0, 0.0, 0.0]; 6]),
+                }],
+                indices: Arc::from(vec![0, 1, 2]),
+                material: None,
+                bounds: Bounds::EMPTY,
+                morph_targets: vec![MorphTarget {
+                    positions: Some(Arc::from(vec![
+                        [0.0, 0.0, 0.0],
+                        [0.0, 0.0, 0.0],
+                        [12.0, 0.0, 0.0], // localized to joint 1 ONLY!
+                        [0.0, 0.0, 900.0], // unreferenced!
+                        [0.0, 0.0, 900.0],
+                        [0.0, 0.0, 900.0],
+                    ])),
+                    normals: None,
+                    tangents: None,
+                }],
+            };
+            let jb = compute_prim_joint_bounds(&prim, 2);
+            assert_eq!(jb.centroid_vertex_count, 3, "must ignore unreferenced vertices 3..6");
+            // Joint 0 = identity; Joint 1 maps +X -> +Z ([0,0,1,0], [0,1,0,0], [-1,0,0,0], [0,0,0,1])
+            let m0 = model_math::IDENTITY;
+            let m1 = [
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                -1.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ];
+            let (center, _) = compute_gpu_deformed_bounds(
+                ([0.0; 3], [0.0; 3]),
+                None,
+                Some(&jb),
+                &[1.0],
+                Some(&[m0, m1]),
+            );
+            // Vertex 0 -> (0,0,0), Vertex 1 -> (0,0,0), Vertex 2 -> m1*(12,0,0) = (0,0,12).
+            // Exact centroid = (0, 0, 4.0) (whereas global-mean assumption would give (8/3, 0, 4/3)!)
+            assert!(
+                center[0].abs() < 1e-4 && center[1].abs() < 1e-4 && (center[2] - 4.0).abs() < 1e-4,
+                "per-joint localized morph centroid must be exact (0, 0, 4.0), got {center:?}"
+            );
+        }
     }
 }

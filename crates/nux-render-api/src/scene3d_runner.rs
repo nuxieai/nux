@@ -1250,6 +1250,14 @@ impl Model3dAssetEvictionObserver for SurfaceModelBindGroupCacheCell {
     }
 }
 
+struct DynamicVertexSlot {
+    buffer: AnyResourceHandle,
+    capacity: u32,
+    revision: Option<u64>,
+    alloc_commit_token: Option<Arc<AtomicBool>>,
+    update_commit_token: Option<Arc<AtomicBool>>,
+}
+
 /// Per-`<scene3d>` instance retained GPU targets and per-draw buffer pools.
 #[derive(Default)]
 pub struct Scene3dSurfaceState {
@@ -1260,12 +1268,12 @@ pub struct Scene3dSurfaceState {
     shadow_depth: Option<RetainedDepthTarget>,
     procedural_meshes: CompactU64HashMap<u64, UploadedProceduralMesh>,
     ubo_slab_ring: Scene3dUboSlabRing,
-    dynamic_vbs: Vec<Option<(AnyResourceHandle, u32, Option<u64>)>>,
+    dynamic_vbs: Vec<Option<DynamicVertexSlot>>,
     instance_vbs: Vec<Option<(AnyResourceHandle, u32)>>,
     cached_instance_vbs: CompactU64HashMap<u64, (AnyResourceHandle, u32, u64)>,
     /// Shared zero-filled `SkinIn` (24 B/vert) vertex buffer bound to Slot 1 for
     /// morph-only GPU-deformed draws that carry no `JOINTS_0`/`WEIGHTS_0` stream.
-    dummy_skin_vb: Option<(AnyResourceHandle, u32)>,
+    dummy_skin_vb: Option<(AnyResourceHandle, u32, Option<Arc<AtomicBool>>)>,
     bg_cache_ore: Option<WeakOreContextHandle>,
     bg_cache_generation: u64,
     bg_cache_assets_generation: u64,
@@ -1353,6 +1361,28 @@ impl Scene3dSurfaceState {
                 }
                 drop(drained);
             }
+        }
+        // Invalidate dynamic VBs whose allocation or latest update was recorded
+        // in an abandoned deferred frame so stale revisions are never reused.
+        for slot in &mut self.dynamic_vbs {
+            if let Some(entry) = slot.as_mut() {
+                if is_deferred_token_uncommitted(entry.alloc_commit_token.as_ref(), current_token) {
+                    *slot = None;
+                } else if is_deferred_token_uncommitted(
+                    entry.update_commit_token.as_ref(),
+                    current_token,
+                ) {
+                    entry.revision = None;
+                    entry.update_commit_token = None;
+                }
+            }
+        }
+        if self
+            .dummy_skin_vb
+            .as_ref()
+            .is_some_and(|(_, _, tok)| is_deferred_token_uncommitted(tok.as_ref(), current_token))
+        {
+            self.dummy_skin_vb = None;
         }
     }
 
@@ -1442,7 +1472,7 @@ pub struct Scene3dGpuCache {
     uploaded_assets: SharedModel3dAssetCache,
     fallback_white_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
     fallback_normal_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
-    fallback_morph_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
+    fallback_morph_tex: Option<(AnyResourceHandle, AnyResourceHandle, Option<Arc<AtomicBool>>)>,
     contact_shadow_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
     contact_shadow_sampler: Option<AnyResourceHandle>,
     fallback_sampler: Option<AnyResourceHandle>,
@@ -2040,10 +2070,36 @@ impl Scene3dGpuCache {
             state.ubo_slab_ring.clear();
             state.bg_cache_ore = None;
         }
-        // Evict any UBO slab chunks and cached BindGroups created in prior
-        // abandoned/uncommitted deferred recording frames BEFORE budget
-        // projection or slab reuse so unresolved handles are rebuilt cleanly.
+        // Evict any UBO slab chunks, cached BindGroups, dynamic VB revisions/handles,
+        // and lazily-uploaded deformation buffers/textures created in prior abandoned
+        // deferred recording frames BEFORE budget projection or cache reuse.
         state.evict_uncommitted_deferred_resources(deferred_commit_token.as_ref());
+        if self
+            .fallback_morph_tex
+            .as_ref()
+            .is_some_and(|(_, _, tok)| {
+                is_deferred_token_uncommitted(tok.as_ref(), deferred_commit_token.as_ref())
+            })
+        {
+            self.fallback_morph_tex = None;
+        }
+        {
+            let mut uploaded_assets = self.uploaded_assets.0.borrow_mut();
+            let asset_ids: Vec<u32> = uploaded_assets.keys().collect();
+            let mut freed_uncommitted = 0u64;
+            for aid in asset_ids {
+                if let Some(asset_entry) = uploaded_assets.get_mut(&aid) {
+                    freed_uncommitted = freed_uncommitted.saturating_add(
+                        asset_entry
+                            .evict_uncommitted_deform_resources(deferred_commit_token.as_ref()),
+                    );
+                }
+            }
+            drop(uploaded_assets);
+            if freed_uncommitted > 0 {
+                self.uploaded_assets.bump_eviction_generation();
+            }
+        }
 
         let deferred_frame_ordinal = state
             .ubo_slab_ring
@@ -2257,12 +2313,14 @@ impl Scene3dGpuCache {
                                 && let Some(base) =
                                     uploaded_opt.and_then(|u| u.shared_deform_bases.get(&share_key))
                             {
-                                if let Some((_, b)) = base.undeformed_vertex_buffer
+                                if existing_deform.needs_undeformed_vb
+                                    && let Some((_, b, _)) = base.undeformed_vertex_buffer
                                     && counted_shared_undef.insert((aid, share_key))
                                 {
                                     bytes = bytes.saturating_add(b);
                                 }
-                                if let Some((_, _, b)) = base.morph_texture
+                                if existing_deform.needs_morph_tex
+                                    && let Some((_, _, b, _)) = base.morph_texture
                                     && counted_shared_morph.insert((aid, share_key))
                                 {
                                     bytes = bytes.saturating_add(b);
@@ -2745,7 +2803,7 @@ impl Scene3dGpuCache {
                     state
                         .dummy_skin_vb
                         .as_ref()
-                        .map_or(0u64, |(_, cap)| u64::from(*cap))
+                        .map_or(0u64, |(_, cap, _)| u64::from(*cap))
                         .max(needed_dummy_skin_bytes),
                 );
             for (batch_id, (_, cap, _)) in state.cached_instance_vbs.iter() {
@@ -2772,7 +2830,7 @@ impl Scene3dGpuCache {
                     &mut excess,
                 );
                 if excess > 0
-                    && let Some((_, cap)) = state.dummy_skin_vb.as_ref()
+                    && let Some((_, cap, _)) = state.dummy_skin_vb.as_ref()
                 {
                     let cap_u64 = u64::from(*cap);
                     if needed_dummy_skin_bytes == 0 {
@@ -2997,11 +3055,17 @@ impl Scene3dGpuCache {
                 "nux.scene3d.fallback_white",
                 "nux.scene3d.fallback_normal",
             )?;
+            let deform_upload_commit_token = if ctx.isRecording() {
+                deferred_commit_token.clone()
+            } else {
+                None
+            };
             if !needed_deform_prims.is_empty() && self.fallback_morph_tex.is_none() {
-                self.fallback_morph_tex = Some(make_zero_rgba32f_fallback_texture(
+                let (tex, view) = make_zero_rgba32f_fallback_texture(
                     &mut *ctx,
                     "nux.scene3d.fallback_morph",
-                )?);
+                )?;
+                self.fallback_morph_tex = Some((tex, view, deform_upload_commit_token.clone()));
             }
             if self.shadow_nearest_sampler.is_none() {
                 // CRITICAL: linear filtering corrupts 24-bit base-255 RGB packed depth!
@@ -3180,6 +3244,7 @@ impl Scene3dGpuCache {
                             asset_entry,
                             pi,
                             deform_data,
+                            deform_upload_commit_token.clone(),
                         )?;
                         cache_bytes = cache_bytes.saturating_add(added);
                     }
@@ -3223,6 +3288,11 @@ impl Scene3dGpuCache {
         // Upload dynamic vertex buffers and instance buffers for this frame.
         {
             let mut ctx = ore.borrow_mut();
+            let dyn_commit_token = if ctx.isRecording() {
+                deferred_commit_token.clone()
+            } else {
+                None
+            };
             if state.dynamic_vbs.len() < unique_dyn_streams.len() {
                 state
                     .dynamic_vbs
@@ -3234,6 +3304,7 @@ impl Scene3dGpuCache {
                     &mut state.dynamic_vbs[vb_slot],
                     dyn_bytes,
                     dyn_rev,
+                    dyn_commit_token.as_ref(),
                     &mut bucket_headroom,
                     "nux.scene3d.dyn_vb",
                 )?;
@@ -3244,7 +3315,7 @@ impl Scene3dGpuCache {
                 if state
                     .dummy_skin_vb
                     .as_ref()
-                    .is_none_or(|(_, cap)| *cap < needed_u32)
+                    .is_none_or(|(_, cap, _)| *cap < needed_u32)
                 {
                     let is_growth = state.dummy_skin_vb.is_some();
                     state.dummy_skin_vb = None;
@@ -3262,7 +3333,7 @@ impl Scene3dGpuCache {
                         "nux.scene3d.dummy_skin_vb",
                         "scene3d dummy skin vertex buffer",
                     )?;
-                    state.dummy_skin_vb = Some((vb, cap));
+                    state.dummy_skin_vb = Some((vb, cap, dyn_commit_token));
                 }
             }
 
@@ -3491,7 +3562,7 @@ impl Scene3dGpuCache {
                 let fallback_morph_view = self
                     .fallback_morph_tex
                     .as_ref()
-                    .map(|(_, v)| v)
+                    .map(|(_, v, _)| v)
                     .unwrap_or(fallback_white_view);
                 let mut model_bgs = state.model_bg_cache.0.borrow_mut();
                 let mut bgs = Vec::with_capacity(shadow_casters.len());
@@ -3635,7 +3706,7 @@ impl Scene3dGpuCache {
                         mode == Scene3dVertexMode::Deformed,
                         draw_dyn_vb_slots.get(slot_idx).copied().flatten(),
                         &state.dynamic_vbs,
-                        state.dummy_skin_vb.as_ref().map(|(b, _)| b),
+                        state.dummy_skin_vb.as_ref().map(|(b, _, _)| b),
                         &state.procedural_meshes,
                     ) else {
                         continue;
@@ -3724,7 +3795,7 @@ impl Scene3dGpuCache {
             let fallback_morph_view = self
                 .fallback_morph_tex
                 .as_ref()
-                .map(|(_, v)| v)
+                .map(|(_, v, _)| v)
                 .unwrap_or(fallback_white_view);
             let shadow_view = if want_shadow && let Some(ref sc) = state.shadow_color {
                 &sc.view
@@ -4258,7 +4329,7 @@ impl Scene3dGpuCache {
                     prepared.mode == Scene3dVertexMode::Deformed,
                     draw_dyn_vb_slots.get(slot_idx).copied().flatten(),
                     &state.dynamic_vbs,
-                    state.dummy_skin_vb.as_ref().map(|(b, _)| b),
+                    state.dummy_skin_vb.as_ref().map(|(b, _, _)| b),
                     &state.procedural_meshes,
                 ) else {
                     continue;
@@ -4460,7 +4531,7 @@ fn resolve_draw_buffers<'a>(
     draw: &Scene3dPassDraw<'_>,
     use_gpu_deform: bool,
     dyn_vb_slot: Option<usize>,
-    dynamic_vbs: &'a [Option<(AnyResourceHandle, u32, Option<u64>)>],
+    dynamic_vbs: &'a [Option<DynamicVertexSlot>],
     dummy_skin_vb: Option<&'a AnyResourceHandle>,
     procedural_meshes: &'a CompactU64HashMap<u64, UploadedProceduralMesh>,
 ) -> Option<(
@@ -4485,9 +4556,9 @@ fn resolve_draw_buffers<'a>(
                 return Some((vb, skin_vb, &prim.index_buffer, prim.index_count));
             }
             let vb = if let Some(slot) = dyn_vb_slot
-                && let Some((dyn_vb, _, _)) = dynamic_vbs.get(slot).and_then(|o| o.as_ref())
+                && let Some(dyn_slot) = dynamic_vbs.get(slot).and_then(|o| o.as_ref())
             {
-                dyn_vb
+                &dyn_slot.buffer
             } else {
                 &prim.vertex_buffer
             };
@@ -4790,7 +4861,7 @@ fn ubo_slab_chunk_capacity(needed: u32, headroom: &mut u64) -> u32 {
 }
 
 fn dyn_slice_pool_retained_bytes(
-    slots: &[Option<(AnyResourceHandle, u32, Option<u64>)>],
+    slots: &[Option<DynamicVertexSlot>],
     streams: &[(&[u8], Option<u64>)],
 ) -> u64 {
     let mut total = 0u64;
@@ -4799,31 +4870,31 @@ fn dyn_slice_pool_retained_bytes(
         let cap = slots
             .get(i)
             .and_then(|o| o.as_ref())
-            .map_or(0u64, |(_, c, _)| u64::from(*c));
+            .map_or(0u64, |entry| u64::from(entry.capacity));
         total = total.saturating_add(cap.max(needed));
     }
     for slot in slots.iter().skip(streams.len()) {
-        if let Some((_, c, _)) = slot.as_ref() {
-            total = total.saturating_add(u64::from(*c));
+        if let Some(entry) = slot.as_ref() {
+            total = total.saturating_add(u64::from(entry.capacity));
         }
     }
     total
 }
 
 fn trim_dyn_sized_pool_tail(
-    slots: &mut Vec<Option<(AnyResourceHandle, u32, Option<u64>)>>,
+    slots: &mut Vec<Option<DynamicVertexSlot>>,
     active_len: usize,
     excess: &mut u64,
 ) {
     while slots.len() > active_len && *excess > 0 {
-        if let Some(Some((_, cap, _))) = slots.pop() {
-            *excess = excess.saturating_sub(u64::from(cap));
+        if let Some(Some(entry)) = slots.pop() {
+            *excess = excess.saturating_sub(u64::from(entry.capacity));
         }
     }
 }
 
 fn shrink_dyn_slice_pool(
-    slots: &mut [Option<(AnyResourceHandle, u32, Option<u64>)>],
+    slots: &mut [Option<DynamicVertexSlot>],
     streams: &[(&[u8], Option<u64>)],
     excess: &mut u64,
 ) {
@@ -4832,8 +4903,8 @@ fn shrink_dyn_slice_pool(
             break;
         }
         let needed = s.len() as u64;
-        if let Some((_, cap, _)) = slot.as_ref() {
-            let cap_u64 = u64::from(*cap);
+        if let Some(entry) = slot.as_ref() {
+            let cap_u64 = u64::from(entry.capacity);
             if cap_u64 > needed {
                 *slot = None;
                 *excess = excess.saturating_sub(cap_u64 - needed);
@@ -4844,23 +4915,36 @@ fn shrink_dyn_slice_pool(
 
 fn ensure_dynamic_vertex_buffer_with_revision(
     ctx: &mut dyn ContextApi,
-    slot: &mut Option<(AnyResourceHandle, u32, Option<u64>)>,
+    slot: &mut Option<DynamicVertexSlot>,
     bytes: &[u8],
     revision: Option<u64>,
+    commit_token: Option<&Arc<AtomicBool>>,
     headroom: &mut u64,
     label: &str,
 ) -> Result<(), String> {
     let byte_len = bytes.len() as u32;
-    if let Some((_, cap, cached_rev)) = slot.as_ref()
-        && *cap >= byte_len
+    if let Some(entry) = slot.as_ref()
+        && entry.capacity >= byte_len
         && revision.is_some()
-        && *cached_rev == revision
+        && entry.revision == revision
     {
         return Ok(());
     }
-    let mut inner = slot.take().map(|(b, c, _)| (b, c));
+    let prev_had_sufficient_cap = slot.as_ref().is_some_and(|e| e.capacity >= byte_len);
+    let prev_alloc_token = slot.as_ref().and_then(|e| e.alloc_commit_token.clone());
+    let mut inner = slot.take().map(|e| (e.buffer, e.capacity));
     ensure_dynamic_vertex_buffer_with_headroom(ctx, &mut inner, bytes, headroom, label)?;
-    *slot = inner.map(|(b, c)| (b, c, revision));
+    *slot = inner.map(|(buffer, capacity)| DynamicVertexSlot {
+        buffer,
+        capacity,
+        revision,
+        alloc_commit_token: if prev_had_sufficient_cap {
+            prev_alloc_token
+        } else {
+            commit_token.cloned()
+        },
+        update_commit_token: commit_token.cloned(),
+    });
     Ok(())
 }
 
@@ -16071,7 +16155,7 @@ mod tests {
             let e902 = uploaded.get_mut(&902).expect("asset 902");
             let extra = MAX_SHARED_MODEL3D_GPU_CACHE_BYTES - 1024;
             if let Some(base) = e902.shared_deform_bases.get_mut(&42)
-                && let Some((_, _, ref mut b)) = base.morph_texture
+                && let Some((_, _, ref mut b, _)) = base.morph_texture
             {
                 *b += extra;
             }
@@ -16184,5 +16268,455 @@ mod tests {
             );
             assert!(uploaded.contains_key(&903), "asset 903 uploaded cleanly");
         }
+
+        // Phase 4: Independent shared bind-pose VB reclamation while shared morph
+        // texture remains active for a zero-rest-weight variant!
+        let mixed_rest_prims = [
+            // Prim 0: zero-rest variant (needs morph_tex ONLY; uses static VB!)
+            Model3dMeshPrimitiveData {
+                vertex_bytes: &verts,
+                index_bytes: &indices,
+                index_count: 3,
+                deform: Some(Model3dPrimitiveDeformData {
+                    vertex_count: 3,
+                    prim_share_key: Some(77),
+                    undeformed_vertex_bytes: None,
+                    skin_vertex_bytes: None,
+                    morph_tex_width: 16,
+                    morph_tex_height: 1,
+                    morph_tex_rgba32f_bytes: &morph_tex_bytes,
+                }),
+            },
+            // Prim 1: non-zero-rest variant (needs BOTH undeformed_vb AND morph_tex!)
+            Model3dMeshPrimitiveData {
+                vertex_bytes: &verts,
+                index_bytes: &indices,
+                index_count: 3,
+                deform: Some(Model3dPrimitiveDeformData {
+                    vertex_count: 3,
+                    prim_share_key: Some(77),
+                    undeformed_vertex_bytes: Some(&verts),
+                    skin_vertex_bytes: None,
+                    morph_tex_width: 16,
+                    morph_tex_height: 1,
+                    morph_tex_rgba32f_bytes: &morph_tex_bytes,
+                }),
+            },
+        ];
+        let mixed_assets = [Scene3dAssetUpload {
+            asset_id: 904,
+            primitives: &mixed_rest_prims,
+            images: &[],
+            textures: &[],
+        }];
+        let mixed_both_draws = [
+            Scene3dPassDraw {
+                geometry: Scene3dGeometryRef::ModelPrimitive {
+                    asset_id: 904,
+                    primitive_index: 0,
+                    dynamic_vertex_bytes: None,
+                    dynamic_vertex_revision: None,
+                    deform_ubo_bytes: Some(&shared_deform_ubo),
+                },
+                ubo_bytes: &ubo,
+                shadow_ubo_bytes: &shadow_ubo,
+                blend_mode: Scene3dBlendMode::Opaque,
+                double_sided: false,
+                mirrored: false,
+                cast_shadow: false,
+                sort_depth: 1.0,
+                instance_bytes: None,
+                instance_cache_key: None,
+                instance_count: 1,
+                texture_asset_id: None,
+                base_color_texture: None,
+                metallic_roughness_texture: None,
+                emissive_texture: None,
+                normal_texture: None,
+                occlusion_texture: None,
+                custom_material: None,
+                use_contact_shadow_texture: false,
+            },
+            Scene3dPassDraw {
+                geometry: Scene3dGeometryRef::ModelPrimitive {
+                    asset_id: 904,
+                    primitive_index: 1,
+                    dynamic_vertex_bytes: None,
+                    dynamic_vertex_revision: None,
+                    deform_ubo_bytes: Some(&shared_deform_ubo),
+                },
+                ubo_bytes: &ubo,
+                shadow_ubo_bytes: &shadow_ubo,
+                blend_mode: Scene3dBlendMode::Opaque,
+                double_sided: false,
+                mirrored: false,
+                cast_shadow: false,
+                sort_depth: 1.0,
+                instance_bytes: None,
+                instance_cache_key: None,
+                instance_count: 1,
+                texture_asset_id: None,
+                base_color_texture: None,
+                metallic_roughness_texture: None,
+                emissive_texture: None,
+                normal_texture: None,
+                occlusion_texture: None,
+                custom_material: None,
+                use_contact_shadow_texture: false,
+            },
+        ];
+        cache
+            .execute_pass(
+                &mut factory,
+                &mut surface,
+                &Scene3dPassParams {
+                    pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                    shadow_shader_rstb: &[],
+                    assets: &mixed_assets,
+                    draws: &mixed_both_draws,
+                    width: 64,
+                    height: 64,
+                    clear_color: [0.0, 0.0, 0.0, 1.0],
+                    directional_shadow: false,
+                    contact_shadow_image: None,
+                    sample_count: 1,
+                },
+            )
+            .expect("mixed zero/nonzero rest variants upload cleanly");
+        // Inflate ONLY the shared undeformed VB accounting so a second frame animating
+        // ONLY Prim 0 (zero-rest) + Asset 905 must reclaim the stale undeformed VB
+        // independently while keeping Prim 0's shared morph texture alive!
+        {
+            let mut uploaded = cache.uploaded_assets.0.borrow_mut();
+            let e904 = uploaded.get_mut(&904).expect("asset 904");
+            let extra = MAX_SHARED_MODEL3D_GPU_CACHE_BYTES - 1024;
+            let base = e904.shared_deform_bases.get_mut(&77).expect("shared 77");
+            assert_eq!(base.undef_ref_count, 1);
+            assert_eq!(base.morph_ref_count, 2);
+            if let Some((_, ref mut b, _)) = base.undeformed_vertex_buffer {
+                *b += extra;
+            }
+            e904.gpu_bytes += extra;
+        }
+        let mixed_plus_905_assets = [
+            Scene3dAssetUpload {
+                asset_id: 904,
+                primitives: &mixed_rest_prims,
+                images: &[],
+                textures: &[],
+            },
+            Scene3dAssetUpload {
+                asset_id: 905,
+                primitives: &asset_903_prims,
+                images: &[],
+                textures: &[],
+            },
+        ];
+        let [mixed_draw_0, _] = mixed_both_draws;
+        let mixed_only_zero_rest_draws = [
+            mixed_draw_0,
+            Scene3dPassDraw {
+                geometry: Scene3dGeometryRef::ModelPrimitive {
+                    asset_id: 905,
+                    primitive_index: 0,
+                    dynamic_vertex_bytes: None,
+                    dynamic_vertex_revision: None,
+                    deform_ubo_bytes: None,
+                },
+                ubo_bytes: &ubo,
+                shadow_ubo_bytes: &shadow_ubo,
+                blend_mode: Scene3dBlendMode::Opaque,
+                double_sided: false,
+                mirrored: false,
+                cast_shadow: false,
+                sort_depth: 1.0,
+                instance_bytes: None,
+                instance_cache_key: None,
+                instance_count: 1,
+                texture_asset_id: None,
+                base_color_texture: None,
+                metallic_roughness_texture: None,
+                emissive_texture: None,
+                normal_texture: None,
+                occlusion_texture: None,
+                custom_material: None,
+                use_contact_shadow_texture: false,
+            },
+        ];
+        cache
+            .execute_pass(
+                &mut factory,
+                &mut surface,
+                &Scene3dPassParams {
+                    pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                    shadow_shader_rstb: &[],
+                    assets: &mixed_plus_905_assets,
+                    draws: &mixed_only_zero_rest_draws,
+                    width: 64,
+                    height: 64,
+                    clear_color: [0.0, 0.0, 0.0, 1.0],
+                    directional_shadow: false,
+                    contact_shadow_image: None,
+                    sample_count: 1,
+                },
+            )
+            .expect("zero-rest variant must succeed by reclaiming stale shared undeformed VB independently");
+        {
+            let uploaded = cache.uploaded_assets.0.borrow();
+            let e904 = uploaded.get(&904).expect("asset 904 kept");
+            let base = e904.shared_deform_bases.get(&77).expect("morph texture still alive");
+            assert!(
+                base.undeformed_vertex_buffer.is_none() && base.undef_ref_count == 0,
+                "stale undeformed VB must be reclaimed independently"
+            );
+            assert!(
+                base.morph_texture.is_some() && base.morph_ref_count == 1,
+                "active zero-rest variant's shared morph texture must remain uploaded"
+            );
+        }
+
+        // Phase 5: Abandoned deferred recording frame MUST invalidate uncommitted
+        // dynamic VB update revisions AND uncommitted immutable deform uploads!
+        use crate::{DeferredCanvasHost, DeferredCanvasHostHandle};
+        struct DeferredDeformHost {
+            token: Option<Arc<AtomicBool>>,
+        }
+        impl DeferredCanvasHost for DeferredDeformHost {
+            fn make_content_canvas(&mut self, _: u32, _: u32) -> Option<RenderCanvasHandle> {
+                None
+            }
+            fn content_canvas_image(
+                &mut self,
+                _: &RenderCanvasHandle,
+            ) -> Option<Rc<dyn crate::RenderImage>> {
+                None
+            }
+            fn begin_canvas_content(
+                &mut self,
+                _: RenderCanvasHandle,
+                _: ColorInt,
+            ) -> Option<Box<dyn crate::Renderer>> {
+                None
+            }
+            fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {}
+            fn deferred_frame_commit_token(&self) -> Option<Arc<AtomicBool>> {
+                self.token.clone()
+            }
+        }
+        struct DeferredDeformSpyFactory {
+            inner: NullFactory,
+            ore: OreContextHandle,
+            host: DeferredCanvasHostHandle,
+        }
+        impl Factory for DeferredDeformSpyFactory {
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                Some(Rc::clone(&self.ore))
+            }
+            fn canvas_content_host(&mut self) -> Option<DeferredCanvasHostHandle> {
+                Some(Rc::clone(&self.host))
+            }
+            fn make_render_canvas(
+                &mut self,
+                w: u32,
+                h: u32,
+            ) -> Result<Box<dyn RenderCanvas>, RenderCanvasError> {
+                let img: Rc<dyn RenderImage> =
+                    Rc::new(StubImg(RenderImageSizeState::default(), Rc::new(()), w, h));
+                Ok(Box::new(StubCvs(w, h, img)))
+            }
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, c, st)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, c, st)
+            }
+            fn make_render_path(&mut self, p: crate::RawPath, fr: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(p, fr)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn crate::RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                b: &[u8],
+            ) -> Result<Box<dyn crate::RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(b)
+            }
+        }
+
+        let def_tel = Rc::new(RefCell::new(DeformTelemetry::default()));
+        let def_host = Rc::new(RefCell::new(DeferredDeformHost { token: None }));
+        let def_ore: OreContextHandle = Rc::new(RefCell::new(DeformSpyOre {
+            base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+            telemetry: Rc::clone(&def_tel),
+            next_id: 1,
+        }));
+        let mut def_factory = DeferredDeformSpyFactory {
+            inner: NullFactory,
+            ore: def_ore,
+            host: def_host.clone(),
+        };
+        let mut def_cache = Scene3dGpuCache::new();
+        let mut def_surface = Scene3dSurfaceState::default();
+
+        // Deferred Frame 1 (COMMITTED): uploads CPU-fallback dynamic VB pose A (rev 10).
+        let tok1 = Arc::new(AtomicBool::new(false));
+        def_host.borrow_mut().token = Some(Arc::clone(&tok1));
+        let run_def_cpu = |cache: &mut Scene3dGpuCache,
+                           factory: &mut DeferredDeformSpyFactory,
+                           surface: &mut Scene3dSurfaceState,
+                           rev: u64,
+                           also_gpu_prim1: bool| {
+            let mut draws_vec = vec![Scene3dPassDraw {
+                geometry: Scene3dGeometryRef::ModelPrimitive {
+                    asset_id: 901,
+                    primitive_index: 0,
+                    dynamic_vertex_bytes: Some(&dyn_vb_bytes),
+                    dynamic_vertex_revision: Some(rev),
+                    deform_ubo_bytes: None,
+                },
+                ubo_bytes: &ubo,
+                shadow_ubo_bytes: &shadow_ubo,
+                blend_mode: Scene3dBlendMode::Opaque,
+                double_sided: false,
+                mirrored: false,
+                cast_shadow: false,
+                sort_depth: 1.0,
+                instance_bytes: None,
+                instance_cache_key: None,
+                instance_count: 1,
+                texture_asset_id: None,
+                base_color_texture: None,
+                metallic_roughness_texture: None,
+                emissive_texture: None,
+                normal_texture: None,
+                occlusion_texture: None,
+                custom_material: None,
+                use_contact_shadow_texture: false,
+            }];
+            if also_gpu_prim1 {
+                draws_vec.push(Scene3dPassDraw {
+                    geometry: Scene3dGeometryRef::ModelPrimitive {
+                        asset_id: 901,
+                        primitive_index: 1,
+                        dynamic_vertex_bytes: None,
+                        dynamic_vertex_revision: None,
+                        deform_ubo_bytes: Some(&shared_deform_ubo),
+                    },
+                    ubo_bytes: &ubo,
+                    shadow_ubo_bytes: &shadow_ubo,
+                    blend_mode: Scene3dBlendMode::Opaque,
+                    double_sided: false,
+                    mirrored: false,
+                    cast_shadow: false,
+                    sort_depth: 1.0,
+                    instance_bytes: None,
+                    instance_cache_key: None,
+                    instance_count: 1,
+                    texture_asset_id: None,
+                    base_color_texture: None,
+                    metallic_roughness_texture: None,
+                    emissive_texture: None,
+                    normal_texture: None,
+                    occlusion_texture: None,
+                    custom_material: None,
+                    use_contact_shadow_texture: false,
+                });
+            }
+            cache
+                .execute_pass(
+                    factory,
+                    surface,
+                    &Scene3dPassParams {
+                        pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                        shadow_shader_rstb: &[],
+                        assets: &assets,
+                        draws: &draws_vec,
+                        width: 64,
+                        height: 64,
+                        clear_color: [0.0, 0.0, 0.0, 1.0],
+                        directional_shadow: false,
+                        contact_shadow_image: None,
+                        sample_count: 1,
+                    },
+                )
+                .expect("deferred frame succeeds");
+        };
+        run_def_cpu(&mut def_cache, &mut def_factory, &mut def_surface, 10, false);
+        tok1.store(true, AtomicOrdering::Release);
+
+        // Deferred Frame 2 (ABANDONED — tok2 stays false!): updates dynamic VB to
+        // pose B (rev 11) AND uploads prim 1's immutable deform resources.
+        let tok2 = Arc::new(AtomicBool::new(false));
+        def_host.borrow_mut().token = Some(Arc::clone(&tok2));
+        run_def_cpu(&mut def_cache, &mut def_factory, &mut def_surface, 11, true);
+        // tok2 intentionally NOT committed!
+
+        // Deferred Frame 3 (COMMITTED): requests pose B (rev 11) + prim 1 deform!
+        // Because Frame 2 was abandoned, MUST re-upload pose B via `vb.update`
+        // AND re-upload prim 1's morph texture/skin VB instead of reusing stale handles!
+        let tok3 = Arc::new(AtomicBool::new(false));
+        def_host.borrow_mut().token = Some(Arc::clone(&tok3));
+        def_tel.borrow_mut().buf_updates.clear();
+        def_tel.borrow_mut().tex_allocs.clear();
+        def_tel.borrow_mut().buf_allocs.clear();
+        run_def_cpu(&mut def_cache, &mut def_factory, &mut def_surface, 11, true);
+        tok3.store(true, AtomicOrdering::Release);
+        assert_eq!(
+            def_tel
+                .borrow()
+                .buf_updates
+                .iter()
+                .filter(|l| *l == "nux.scene3d.dyn_vb")
+                .count(),
+            1,
+            "abandoned deferred frame MUST invalidate uncommitted dynamic VB revision so pose B re-uploads"
+        );
+        assert_eq!(
+            def_tel
+                .borrow()
+                .tex_allocs
+                .iter()
+                .filter(|l| *l == "nux.scene3d.morph_tex")
+                .count(),
+            1,
+            "abandoned deferred frame MUST evict uncommitted immutable morph texture so Frame 3 re-uploads it"
+        );
+        assert_eq!(
+            def_tel
+                .borrow()
+                .buf_allocs
+                .iter()
+                .filter(|l| *l == "nux.scene3d.skin_vb")
+                .count(),
+            1,
+            "abandoned deferred frame MUST evict uncommitted immutable skin VB so Frame 3 re-uploads it"
+        );
     }
 }
