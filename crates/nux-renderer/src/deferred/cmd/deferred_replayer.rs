@@ -120,7 +120,7 @@ pub struct DeferredFrame {
     /// cleanly, and transitions to abandoned on failed replay, failed backend
     /// submission/async completion, or when dropped without replay.
     pub frame_commit_token: Arc<DeferredFrameCommitToken>,
-    _frame_commit_guard: DeferredFrameProducerGuard,
+    pub(crate) frame_commit_guard: DeferredFrameProducerGuard,
 }
 impl Default for DeferredFrame {
     fn default() -> Self {
@@ -140,7 +140,7 @@ impl Default for DeferredFrame {
             ore_caps: ReplayCaps::default(),
             ore_target_size: 0,
             frame_commit_token: token,
-            _frame_commit_guard: guard,
+            frame_commit_guard: guard,
         }
     }
 }
@@ -170,7 +170,7 @@ pub fn snapshot_frame(session: &mut DeferredSession) -> DeferredFrame {
         ore_caps,
         ore_target_size: ore.drawnTargetSize(),
         frame_commit_token,
-        _frame_commit_guard: frame_commit_guard,
+        frame_commit_guard,
     }
 }
 pub fn take_frame(session: &mut DeferredSession) -> DeferredFrame {

@@ -5723,13 +5723,9 @@ mod tests {
                     &mut self,
                     canvas: RenderCanvasHandle,
                     _domain: Option<&crate::CanvasDomainTag>,
-                    commit_token: Option<std::sync::Weak<DeferredFrameCommitToken>>,
+                    deferred_leases: crate::DeferredFrameLeases,
                 ) {
-                    let in_flight = commit_token
-                        .as_ref()
-                        .and_then(std::sync::Weak::upgrade)
-                        .is_some_and(|t| t.is_in_flight());
-                    if Rc::strong_count(&canvas) == 1 && !in_flight {
+                    if Rc::strong_count(&canvas) == 1 && !deferred_leases.is_in_flight() {
                         self.available.push(canvas);
                     } else {
                         self.in_use.push(canvas);
@@ -6308,7 +6304,7 @@ mod tests {
                         &mut self,
                         _: RenderCanvasHandle,
                         _: Option<&crate::CanvasDomainTag>,
-                        _: Option<std::sync::Weak<DeferredFrameCommitToken>>,
+                        _: crate::DeferredFrameLeases,
                     ) {
                     }
                 }

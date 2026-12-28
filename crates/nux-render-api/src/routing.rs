@@ -169,6 +169,129 @@ impl Drop for DeferredFrameProducerGuard {
     }
 }
 
+/// Set of non-owning [`DeferredFrameCommitToken`] leases tracking every open
+/// deferred frame that wrote or sampled a canvas.
+///
+/// Uses a single inline slot for the common non-overlapping case (zero heap
+/// allocation) and spills to a small `Vec` only when two or more distinct
+/// deferred frames simultaneously overlap on the same canvas (e.g. pipelined
+/// frames A and B both reading a warm static cache, where abandoning B first
+/// must NOT release the canvas while A is still awaiting replay).
+#[derive(Default, Clone)]
+pub struct DeferredFrameLeases {
+    first: Option<SyncWeak<DeferredFrameCommitToken>>,
+    extra: Vec<SyncWeak<DeferredFrameCommitToken>>,
+}
+
+impl DeferredFrameLeases {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn from_arc(token: Option<&Arc<DeferredFrameCommitToken>>) -> Self {
+        Self {
+            first: token.filter(|t| t.is_in_flight()).map(Arc::downgrade),
+            extra: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn from_weak(token: Option<SyncWeak<DeferredFrameCommitToken>>) -> Self {
+        let first = token.filter(|w| w.upgrade().is_some_and(|t| t.is_in_flight()));
+        Self {
+            first,
+            extra: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn weak_is_in_flight(weak: &SyncWeak<DeferredFrameCommitToken>) -> bool {
+        weak.upgrade().is_some_and(|tok| tok.is_in_flight())
+    }
+
+    /// Removes any leases whose deferred frame has already committed, been
+    /// abandoned, or been dropped.
+    pub fn prune_finished(&mut self) {
+        if self.first.as_ref().is_some_and(|w| !Self::weak_is_in_flight(w)) {
+            self.first = None;
+        }
+        if !self.extra.is_empty() {
+            self.extra.retain(Self::weak_is_in_flight);
+            if self.first.is_none() && !self.extra.is_empty() {
+                self.first = Some(self.extra.swap_remove(0));
+            }
+        }
+    }
+
+    #[inline]
+    fn contains_arc(&self, token: &Arc<DeferredFrameCommitToken>) -> bool {
+        let ptr = Arc::as_ptr(token);
+        if self
+            .first
+            .as_ref()
+            .is_some_and(|w| w.strong_count() > 0 && std::ptr::eq(w.as_ptr(), ptr))
+        {
+            return true;
+        }
+        self.extra
+            .iter()
+            .any(|w| w.strong_count() > 0 && std::ptr::eq(w.as_ptr(), ptr))
+    }
+
+    /// Records that open deferred frame `token` wrote or sampled this canvas,
+    /// preserving any earlier overlapping in-flight leases.
+    pub fn record(&mut self, token: &Arc<DeferredFrameCommitToken>) {
+        if !token.is_in_flight() {
+            self.prune_finished();
+            return;
+        }
+        if self.contains_arc(token) {
+            return;
+        }
+        self.prune_finished();
+        let weak = Arc::downgrade(token);
+        if self.first.is_none() {
+            self.first = Some(weak);
+        } else {
+            self.extra.push(weak);
+        }
+    }
+
+    /// Merges all still-in-flight leases from `other` into `self`.
+    pub fn merge_from(&mut self, other: Self) {
+        self.prune_finished();
+        if let Some(w) = other.first
+            && let Some(tok) = w.upgrade()
+            && tok.is_in_flight()
+        {
+            self.record(&tok);
+        }
+        for w in other.extra {
+            if let Some(tok) = w.upgrade()
+                && tok.is_in_flight()
+            {
+                self.record(&tok);
+            }
+        }
+    }
+
+    /// Returns `true` if ANY recorded deferred frame is still open/in-flight.
+    #[inline]
+    pub fn is_in_flight(&self) -> bool {
+        self.first.as_ref().is_some_and(Self::weak_is_in_flight)
+            || self.extra.iter().any(Self::weak_is_in_flight)
+    }
+
+    /// Clears all recorded leases.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.first = None;
+        self.extra.clear();
+    }
+}
+
 pub type OreContextHandle = Rc<RefCell<dyn nux_ore_metal::context::ContextApi>>;
 pub type WeakOreContextHandle = Weak<RefCell<dyn nux_ore_metal::context::ContextApi>>;
 pub type RenderCanvasHandle = Rc<RefCell<Box<dyn RenderCanvas>>>;
@@ -460,14 +583,15 @@ pub trait RenderCanvasPool {
     /// domain), implementations MUST discard canvases whose originating domain
     /// does not match the pool's active render domain.
     ///
-    /// When `commit_token` refers to an open/in-flight deferred frame that read
-    /// or wrote `canvas`, implementations MUST retain the canvas in `in_use`
-    /// (never `available`) until that deferred frame commits or is abandoned.
+    /// When `deferred_leases` contains any open/in-flight deferred frame that
+    /// read or wrote `canvas`, implementations MUST retain the canvas in
+    /// `in_use` (never `available`) until ALL such deferred frames have
+    /// committed or been abandoned.
     fn recycle_retained_canvas(
         &mut self,
         canvas: RenderCanvasHandle,
         domain: Option<&CanvasDomainTag>,
-        commit_token: Option<SyncWeak<DeferredFrameCommitToken>>,
+        deferred_leases: DeferredFrameLeases,
     );
 }
 
