@@ -355,6 +355,10 @@
         {
           "name": "placeable",
           "offset": 88
+        },
+        {
+          "name": "covered_by_overlay",
+          "offset": 92
         }
       ]
     },
