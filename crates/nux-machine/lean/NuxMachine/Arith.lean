@@ -155,6 +155,94 @@ def numberText (x : Float) : String :=
       else "0." ++ zeros (point - s.length) ++ s
   (if negative then "-" else "") ++ body
 
+/-- Whether a character is an ASCII decimal digit `'0'..'9'`. -/
+def isAsciiDigit (c : Char) : Bool :=
+  '0' ≤ c && c ≤ '9'
+
+/-- `parse_digits(text, width) -> option<number>`: exact `width` (integer in
+`1..=15`) ASCII digits parsed as a non-negative integer. -/
+def parseDigits (s : String) (w : Float) : Option Float :=
+  if w.isNaN || w.isInf || w < 1.0 || w > 15.0 then none
+  else
+    let wi := w.toUInt64.toNat
+    if wi < 1 || wi > 15 || wi.toFloat != w then none
+    else
+      let cs := s.toList
+      if cs.length != wi || !cs.all isAsciiDigit then none
+      else
+        let acc := cs.foldl (fun a c => a * 10 + (c.toNat - '0'.toNat)) 0
+        some acc.toFloat
+
+/-- `parse_int(text) -> option<number>`: optional leading `-` + 1+ ASCII digits
+within IEEE-754 safe integer bounds (`-9007199254740991..=9007199254740991`),
+normalizing `"-0"` to `0`. -/
+def parseInt (s : String) : Option Float :=
+  let maxSafeInt : Nat := 9007199254740991
+  let (neg, cs) := match s.toList with
+    | '-' :: rest => (true, rest)
+    | rest => (false, rest)
+  if cs.isEmpty || !cs.all isAsciiDigit then none
+  else
+    let rec go (acc : Nat) : List Char → Option Nat
+      | [] => some acc
+      | c :: rest =>
+        let next := acc * 10 + (c.toNat - '0'.toNat)
+        if next > maxSafeInt then none else go next rest
+    match go 0 cs with
+    | none => none
+    | some acc =>
+      if acc == 0 then some 0.0
+      else some (if neg then -acc.toFloat else acc.toFloat)
+
+/-- `parse_number(text) -> option<number>`: optional leading `-` + strict ASCII
+decimal (`-?[0-9]+(\.[0-9]+)?`) rounded via exact IEEE-754 round-to-nearest-even
+(`nearestDouble` + `compose`), rejecting non-finite overflow and normalizing
+`"-0"` / `"-0.0"` to `0`. -/
+def parseNumber (s : String) : Option Float :=
+  let (neg, cs) := match s.toList with
+    | '-' :: rest => (true, rest)
+    | rest => (false, rest)
+  let rec splitDot (acc : List Char) : List Char → Option (List Char × List Char)
+    | [] => some (acc.reverse, [])
+    | '.' :: rest =>
+      if rest.isEmpty || !rest.all isAsciiDigit then none
+      else some (acc.reverse, rest)
+    | c :: rest =>
+      if isAsciiDigit c then splitDot (c :: acc) rest else none
+  match splitDot [] cs with
+  | none => none
+  | some (intPart, fracPart) =>
+    if intPart.isEmpty then none
+    else
+      -- Trim trailing zeros from fracPart so `1.000000...` stays compact.
+      let fracTrim := (fracPart.reverse.dropWhile (· == '0')).reverse
+      let allDigits := intPart ++ fracTrim
+      let sig := allDigits.dropWhile (· == '0')
+      if sig.isEmpty then some 0.0
+      else
+        let fracLen : Int := (fracTrim.length : Int)
+        let decExp : Int := (sig.length : Int) - 1 - fracLen
+        if decExp > 309 then none
+        else if decExp < -325 then some 0.0
+        else
+          -- Cap significant digits at 770 with a sticky digit for subnormal exactness.
+          let (kept, dropped) :=
+            if sig.length > 770 then
+              let head := sig.take 769
+              let tail := sig.drop 769
+              let sticky := if tail.any (· != '0') then ['1'] else ['0']
+              (head ++ sticky, sig.length - 770)
+            else (sig, 0)
+          let scale : Int := (dropped : Int) - fracLen
+          let n := kept.foldl (fun a c => a * 10 + (c.toNat - '0'.toNat)) 0
+          let res :=
+            if scale ≥ 0 then nearestDouble (n * 10 ^ scale.toNat) 1
+            else nearestDouble n (10 ^ (-scale).toNat)
+          match res with
+          | none => none
+          | some (q, e) =>
+            if q == 0 then some 0.0 else some (compose neg q e)
+
 namespace Arith
 
 abbrev Result := Except String Value

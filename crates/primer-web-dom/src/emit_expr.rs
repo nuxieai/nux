@@ -975,15 +975,40 @@ fn apply_pure_instr(
             stack.push(ExprVal::dyn_val(format!("{sym}({})", a.code)));
         }
         Instr::Call(num) => {
-            let arg = stack.pop()?;
             let val = match Builtin::from_number(num) {
-                Some(Builtin::Length) => ExprVal::prim(format!("({}).length", arg.code)),
-                Some(Builtin::Abs) => ExprVal::prim(format!("Math.abs({})", arg.code)),
+                Some(Builtin::ParseDigits) => {
+                    let width = stack.pop()?;
+                    let text = stack.pop()?;
+                    let sym = ctx.use_rt("parseDigits");
+                    ExprVal::dyn_val(format!("{sym}({}, {})", text.code, width.code))
+                }
+                Some(Builtin::Length) => {
+                    let arg = stack.pop()?;
+                    ExprVal::prim(format!("({}).length", arg.code))
+                }
+                Some(Builtin::Abs) => {
+                    let arg = stack.pop()?;
+                    ExprVal::prim(format!("Math.abs({})", arg.code))
+                }
                 Some(Builtin::NumberText) => {
+                    let arg = stack.pop()?;
                     let sym = ctx.use_rt("numText");
                     ExprVal::prim(format!("{sym}({})", arg.code))
                 }
-                None => ExprVal::dyn_val("undefined".to_owned()),
+                Some(Builtin::ParseInt) => {
+                    let arg = stack.pop()?;
+                    let sym = ctx.use_rt("parseInt");
+                    ExprVal::dyn_val(format!("{sym}({})", arg.code))
+                }
+                Some(Builtin::ParseNumber) => {
+                    let arg = stack.pop()?;
+                    let sym = ctx.use_rt("parseNumber");
+                    ExprVal::dyn_val(format!("{sym}({})", arg.code))
+                }
+                None => {
+                    let _ = stack.pop()?;
+                    ExprVal::dyn_val("undefined".to_owned())
+                }
             };
             stack.push(val);
         }

@@ -385,8 +385,8 @@ impl ComponentDecl {
     }
 }
 
-/// `mutation name: Answer [queue | parallel] [then action]`: where the
-/// answers of the sends made into it land.
+/// `mutation name: Answer [queue | parallel] [refreshes …] [then action] [else action]`:
+/// where the answers of the sends made into it land.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MutationDecl {
     pub span: Span,
@@ -397,6 +397,13 @@ pub struct MutationDecl {
     pub mode: Option<Mode>,
     /// The root action, by position, run once each time an answer lands.
     pub then: Option<usize>,
+    /// Whether `then` accepts 1 parameter (the unwrapped answer of type `ty`).
+    pub then_takes_value: bool,
+    /// The root action, by position, run once each time a send fails at
+    /// transport.
+    pub else_action: Option<usize>,
+    /// Whether `else_action` accepts 1 parameter (the `Failure` record).
+    pub else_takes_failure: bool,
     /// The root's resources that ask a source, by position, asked again
     /// each time an answer lands: ascending, each once.
     pub refreshes: Vec<usize>,

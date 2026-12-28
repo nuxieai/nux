@@ -172,7 +172,7 @@
 //! | `entry_wait_reads` | `entry`, an entry row; `read`, a read row |
 //! | `goal` (optional) | `event`, a string; `within_ms`, an `i64` of milliseconds |
 //! | `externs` | `name`, a string; `params`, a type row; `place`, a case of [place](#place); `answer`, an optional type row; `source`, a yes or no; `by`, a case of [answered by](#answered-by) |
-//! | `mutations` | `name`, a string; `ty`, a type row; `mode`, a case of [mode](#mode); `then`, an optional action row; `refreshes`, rows |
+//! | `mutations` | `name`, a string; `ty`, a type row; `mode`, a case of [mode](#mode); `then`, an optional action row; `then_takes_value`, a yes or no; `else_action`, an optional action row; `else_takes_failure`, a yes or no; `refreshes`, rows |
 //! | `refreshes` | `mutation`, a mutation row; `read`, a read row |
 //! | `reads` | `name`, a string; `source`, an extern row; `arguments`, code; `when`, optional code; `position`, a `u32`; `transient`, a yes or no; `answer`, an optional type row |
 //! | `prepared` | `read`, a read row |
@@ -419,7 +419,7 @@
 //! | 78 | `haptic` | `has_intensity`, a yes or no |
 //!
 //! A built-in, by the number `call` carries: 0 `length`, 1 `abs`,
-//! 2 `number_text`. The form carries the number as it is; a number no
+//! 2 `number_text`, 3 `parse_digits`, 4 `parse_int`, 5 `parse_number`. The form carries the number as it is; a number no
 //! built-in has is the loader's to refuse.
 //!
 //! The router's functions: 1 `router_new`; 2 `path`: a stack route row,
@@ -534,8 +534,10 @@ pub use write::Writer;
 /// version 37 renames `Instr::Here`/`FactRef::Here` to `AppOpen` and adds
 /// `TaskRow.{within, else_}` for finite owed task delivery; version 38 adds
 /// `AnsweredBy::Function { tool, function }` (tag 4) for `W54`
-/// `needs cloud, functions.<tool>.<fn>` externs.
-pub const PLAN_FORMAT_VERSION: u16 = 38;
+/// `needs cloud, functions.<tool>.<fn>` externs; version 39 extends
+/// `MutationRow` with `then_takes_value`, `else_action`, and
+/// `else_takes_failure`, and adds `Builtin::{ParseDigits, ParseInt, ParseNumber}`.
+pub const PLAN_FORMAT_VERSION: u16 = 39;
 
 /// The first four bytes of a plan.
 pub const PLAN_MAGIC: [u8; 4] = *b"PRMP";

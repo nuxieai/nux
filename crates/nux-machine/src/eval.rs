@@ -1681,24 +1681,82 @@ impl Machine<'_, '_> {
                 let Some(builtin) = Builtin::from_number(number) else {
                     return self.fail_bad_index(pc, "functions");
                 };
-                let argument = self.pop_value(pc, floor)?;
-                match (builtin, &argument) {
-                    (Builtin::Length, Value::List(items)) => {
-                        self.push_leaf(Value::Number(Number::saturate(items.len() as f64)), pc)?;
+                match builtin {
+                    Builtin::ParseDigits => {
+                        let width = self.pop_value(pc, floor)?;
+                        let text = self.pop_value(pc, floor)?;
+                        match (&text, &width) {
+                            (Value::Text(s), Value::Number(w)) => {
+                                self.spend(u32::try_from(s.len()).unwrap_or(u32::MAX), pc)?;
+                                match parse_digits(s, w.get()) {
+                                    Some(n) => self.push(
+                                        Value::some(Value::Number(n)),
+                                        Measure::holding([Measure::LEAF]),
+                                        pc,
+                                    )?,
+                                    None => self.push_leaf(Value::None, pc)?,
+                                }
+                            }
+                            (Value::Text(_), other) => return self.fail_wrong(pc, "number", other),
+                            (other, _) => return self.fail_wrong(pc, "text", other),
+                        }
                     }
-                    (Builtin::Abs, Value::Number(n)) => {
-                        self.push_leaf(Value::Number(Number::saturate(n.get().abs())), pc)?;
+                    Builtin::ParseInt => {
+                        let text = self.pop_value(pc, floor)?;
+                        match &text {
+                            Value::Text(s) => {
+                                self.spend(u32::try_from(s.len()).unwrap_or(u32::MAX), pc)?;
+                                match parse_int(s) {
+                                    Some(n) => self.push(
+                                        Value::some(Value::Number(n)),
+                                        Measure::holding([Measure::LEAF]),
+                                        pc,
+                                    )?,
+                                    None => self.push_leaf(Value::None, pc)?,
+                                }
+                            }
+                            other => return self.fail_wrong(pc, "text", other),
+                        }
                     }
-                    // The number's text, made by the one rule and measured
-                    // and paid for as `Concat`'s text is. The longest a
-                    // number makes is a few hundred bytes.
-                    (Builtin::NumberText, Value::Number(n)) => {
-                        let text = n.text();
-                        let measure = self.check_and_spend_text(text.len(), pc)?;
-                        self.push(Value::Text(text), measure, pc)?;
+                    Builtin::ParseNumber => {
+                        let text = self.pop_value(pc, floor)?;
+                        match &text {
+                            Value::Text(s) => {
+                                self.spend(u32::try_from(s.len()).unwrap_or(u32::MAX), pc)?;
+                                match parse_number(s) {
+                                    Some(n) => self.push(
+                                        Value::some(Value::Number(n)),
+                                        Measure::holding([Measure::LEAF]),
+                                        pc,
+                                    )?,
+                                    None => self.push_leaf(Value::None, pc)?,
+                                }
+                            }
+                            other => return self.fail_wrong(pc, "text", other),
+                        }
                     }
-                    (Builtin::Length, other) => return self.fail_wrong(pc, "list", other),
-                    (Builtin::Abs | Builtin::NumberText, other) => return self.fail_wrong(pc, "number", other),
+                    Builtin::Length | Builtin::Abs | Builtin::NumberText => {
+                        let argument = self.pop_value(pc, floor)?;
+                        match (builtin, &argument) {
+                            (Builtin::Length, Value::List(items)) => {
+                                self.push_leaf(Value::Number(Number::saturate(items.len() as f64)), pc)?;
+                            }
+                            (Builtin::Abs, Value::Number(n)) => {
+                                self.push_leaf(Value::Number(Number::saturate(n.get().abs())), pc)?;
+                            }
+                            // The number's text, made by the one rule and measured
+                            // and paid for as `Concat`'s text is. The longest a
+                            // number makes is a few hundred bytes.
+                            (Builtin::NumberText, Value::Number(n)) => {
+                                let text = n.text();
+                                let measure = self.check_and_spend_text(text.len(), pc)?;
+                                self.push(Value::Text(text), measure, pc)?;
+                            }
+                            (Builtin::Length, other) => return self.fail_wrong(pc, "list", other),
+                            (Builtin::Abs | Builtin::NumberText, other) => return self.fail_wrong(pc, "number", other),
+                            _ => unreachable!(),
+                        }
+                    }
                 }
             }
             Instr::StoreSlot(slot) => {
@@ -2163,4 +2221,79 @@ impl Machine<'_, '_> {
             },
         }
     }
+}
+
+/// `parse_digits(text, width) -> option<number>`: exact `width` (integer in
+/// `1..=15`) ASCII digits parsed as a non-negative integer.
+pub fn parse_digits(text: &str, width: f64) -> Option<Number> {
+    if !width.is_finite() || !(1.0..=15.0).contains(&width) || width.fract() != 0.0 {
+        return None;
+    }
+    let w = width as usize;
+    if text.len() != w || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for b in text.bytes() {
+        acc = acc * 10 + u64::from(b - b'0');
+    }
+    Number::new(acc as f64)
+}
+
+/// `parse_int(text) -> option<number>`: optional leading `-` + 1+ ASCII digits
+/// within IEEE-754 safe integer bounds (`-9007199254740991..=9007199254740991`),
+/// normalizing `"-0"` to `0`.
+pub fn parse_int(text: &str) -> Option<Number> {
+    const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
+    let (neg, rest) = match text.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, text),
+    };
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for b in rest.bytes() {
+        acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+        if acc > MAX_SAFE_INT {
+            return None;
+        }
+    }
+    let val = if acc == 0 {
+        0.0
+    } else if neg {
+        -(acc as f64)
+    } else {
+        acc as f64
+    };
+    Number::new(val)
+}
+
+/// `parse_number(text) -> option<number>`: optional leading `-` + strict ASCII
+/// decimal (`-?[0-9]+(\.[0-9]+)?`) parsed as finite IEEE-754 double,
+/// normalizing `"-0"` / `"-0.0"` to `0`.
+pub fn parse_number(text: &str) -> Option<Number> {
+    let rest = text.strip_prefix('-').unwrap_or(text);
+    match rest.split_once('.') {
+        None => {
+            if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        Some((int_part, frac_part)) => {
+            if int_part.is_empty()
+                || frac_part.is_empty()
+                || !int_part.bytes().all(|b| b.is_ascii_digit())
+                || !frac_part.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+        }
+    }
+    let parsed: f64 = text.parse().ok()?;
+    if !parsed.is_finite() {
+        return None;
+    }
+    let val = if parsed == 0.0 { 0.0 } else { parsed };
+    Number::new(val)
 }

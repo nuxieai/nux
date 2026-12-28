@@ -838,6 +838,19 @@ impl<'p> Emit<'p> {
                 self.expr(code, cx, num)?;
                 code.i(Instr::Call(Builtin::Abs.number()));
             }
+            Call::BuiltinParseDigits { text, width } => {
+                self.expr(code, cx, text)?;
+                self.expr(code, cx, width)?;
+                code.i(Instr::Call(Builtin::ParseDigits.number()));
+            }
+            Call::BuiltinParseInt(text) => {
+                self.expr(code, cx, text)?;
+                code.i(Instr::Call(Builtin::ParseInt.number()));
+            }
+            Call::BuiltinParseNumber(text) => {
+                self.expr(code, cx, text)?;
+                code.i(Instr::Call(Builtin::ParseNumber.number()));
+            }
             Call::BuiltinMap { list, item_id, body } => {
                 self.expr(code, cx, list)?;
                 let local = self.within(code.local())?;

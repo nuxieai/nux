@@ -2590,7 +2590,11 @@ impl<'p, 'o> Stepping<'p, 'o> {
             }
             failure => failure,
         };
-        let then = self.t.mutations.get(mutation).and_then(|row| row.then);
+        let mutation_row = self.t.mutations.get(mutation);
+        let then = mutation_row.and_then(|row| row.then);
+        let then_takes_value = mutation_row.is_some_and(|row| row.then_takes_value);
+        let else_action = mutation_row.and_then(|row| row.else_action);
+        let else_takes_failure = mutation_row.is_some_and(|row| row.else_takes_failure);
         let landed = failure.is_none();
         // An answer owes each read the mutation refreshes a newer answer,
         // so the look asks again.
@@ -2606,6 +2610,8 @@ impl<'p, 'o> Stepping<'p, 'o> {
                 self.refresh(refresh.read);
             }
         }
+        let mut landed_value: Option<Value> = None;
+        let mut landed_failure: Option<Failure> = None;
         if let Some(record) = self.record.state.mutations.get_mut(mutation) {
             if position < record.out.len() {
                 record.out.remove(position);
@@ -2614,22 +2620,55 @@ impl<'p, 'o> Stepping<'p, 'o> {
                 None => {
                     // Step 1 admitted the values as the parts of the
                     // mutation's type.
-                    record.value = self.t.mutations.get(mutation).and_then(|row| self.t.answer_parts(row.ty)).and_then(|parts| parts.value(values));
+                    let val = self.t.mutations.get(mutation).and_then(|row| self.t.answer_parts(row.ty)).and_then(|parts| parts.value(values));
+                    landed_value = val.clone();
+                    record.value = val;
                     record.failure = None;
                 }
-                Some(failure) => record.failure = Some(failure),
+                Some(failure) => {
+                    landed_failure = Some(failure.clone());
+                    record.failure = Some(failure);
+                }
             }
             self.changed.mutations = true;
         }
         if self.rework(budget) {
             return true;
         }
-        let ended = match then.filter(|_| landed) {
-            Some(action) => match verdict(self.situation(Source::Reply, action, None)) {
-                Verdict::Run => self.run(action, Args::Values(Vec::new()), budget),
-                _ => self.exit_now(budget),
-            },
-            None => self.exit_now(budget),
+        let ended = if landed {
+            match then {
+                Some(action) => match verdict(self.situation(Source::Reply, action, None)) {
+                    Verdict::Run => {
+                        let args = if then_takes_value {
+                            landed_value.into_iter().collect()
+                        } else {
+                            Vec::new()
+                        };
+                        self.run(action, Args::Values(args), budget)
+                    }
+                    _ => self.exit_now(budget),
+                },
+                None => self.exit_now(budget),
+            }
+        } else {
+            match else_action {
+                Some(action) => match verdict(self.situation(Source::Reply, action, None)) {
+                    Verdict::Run => {
+                        let args = if else_takes_failure {
+                            let param_ty = self.t.params(action).and_then(|p| p.first()).map(|f| f.ty);
+                            match (landed_failure.as_ref(), param_ty) {
+                                (Some(f), Some(ty)) => f.value(self.t, ty).into_iter().collect(),
+                                _ => Vec::new(),
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        self.run(action, Args::Values(args), budget)
+                    }
+                    _ => self.exit_now(budget),
+                },
+                None => self.exit_now(budget),
+            }
         };
         if ended {
             return true;

@@ -674,6 +674,9 @@ mod tests {
             Builtin::Length => 0,
             Builtin::Abs => 1,
             Builtin::NumberText => 2,
+            Builtin::ParseDigits => 3,
+            Builtin::ParseInt => 4,
+            Builtin::ParseNumber => 5,
         }
     }
 

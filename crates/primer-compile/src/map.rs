@@ -6114,13 +6114,20 @@ mod flow {
                         branches = self.compose_deltas(branches, &callee_deltas);
                     }
                     Step::SendInto { span, mutation, ext, .. } => {
-                        if let Some(decl) = self.root.mutations.get(*mutation)
-                            && let Some(then_action) = decl.then
-                        {
+                        if let Some(decl) = self.root.mutations.get(*mutation) {
                             let send_at = at(root_file, *span);
-                            for branch in self.meter.each(&mut branches) {
-                                if !branch.exited {
-                                    branch.sends.push((*mutation, then_action, *ext, send_at));
+                            if let Some(then_action) = decl.then {
+                                for branch in self.meter.each(&mut branches) {
+                                    if !branch.exited {
+                                        branch.sends.push((*mutation, then_action, *ext, send_at));
+                                    }
+                                }
+                            }
+                            if let Some(else_action) = decl.else_action {
+                                for branch in self.meter.each(&mut branches) {
+                                    if !branch.exited {
+                                        branch.sends.push((*mutation, else_action, *ext, send_at));
+                                    }
                                 }
                             }
                         }

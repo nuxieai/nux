@@ -893,7 +893,7 @@ event client upgrade_tapped()
 component Upgrade
   resource yearly = product(ios=\"app.pro.yearly\", android=\"pro:yearly\")
 
-  mutation bought: Purchase  then after_purchase
+  mutation bought: Purchase  then after_purchase  else after_purchase_failed
   state declined = false
 
   on upgrade_tapped
@@ -906,15 +906,15 @@ component Upgrade
     declined = false
     send bought = purchase(yearly)
 
-  action after_purchase
-    match bought
-      case some(bought)
-        let status = bought.status
-        if status == \"completed\"
-          nav = replace(nav, path(\"done\"))
-        else if status == \"failed\"
-          declined = true
-      case none
+  action after_purchase(result: Purchase)
+    let status = result.status
+    if status == \"completed\"
+      nav = replace(nav, path(\"done\"))
+    else if status == \"failed\"
+      declined = true
+
+  action after_purchase_failed
+    declined = true
 
   action close
     exit
@@ -3807,6 +3807,35 @@ test \"runs with provided capabilities\"
   provide ui, client
   event started
   expect state ok == true
+",
+        },
+    ],
+    root: "main",
+    assets: &[],
+    drawings: &[],
+};
+
+pub(super) const PARSE_NUMBERS: Program = Program {
+    files: &[
+        File {
+            path: "main.pr",
+            text: "\
+component App
+  state month = \"04\"
+  state count = \"-42\"
+  state ratio = \"3.5\"
+  derive mm = parse_digits(month, 2) ?? 0
+  derive n = parse_int(count) ?? 0
+  derive r = parse_number(ratio) ?? 0
+",
+        },
+        File {
+            path: "main.test.pr",
+            text: "\
+test \"parses numbers\"
+  expect state mm == 4
+  expect state n == -42
+  expect state r == 3.5
 ",
         },
     ],

@@ -1233,6 +1233,15 @@ fn write_dump(out: &mut dyn Write, t: &Tables) -> fmt::Result {
         w.su(" type=t", m.ty.0);
         w.ss(" mode=", m.mode.name());
         w.opt_action(" then=", m.then);
+        if m.then_takes_value {
+            w.s(" then_takes_value=yes");
+        }
+        if m.else_action.is_some() {
+            w.opt_action(" else=", m.else_action);
+        }
+        if m.else_takes_failure {
+            w.s(" else_takes_failure=yes");
+        }
         // Written only for a mutation that refreshes reads, so a plan with
         // none keeps its name.
         if m.refreshes.len > 0 {

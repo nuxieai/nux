@@ -568,6 +568,9 @@ fn every_case() -> Tables {
             ty: TypeId(6),
             mode,
             then: (mode != Mode::Parallel).then_some(ActionId(2)),
+            then_takes_value: mode == Mode::Queue,
+            else_action: (mode != Mode::Parallel).then_some(ActionId(3)),
+            else_takes_failure: mode == Mode::Newest,
             refreshes: Rows::new(0, 1),
         })
         .collect();

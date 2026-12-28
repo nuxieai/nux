@@ -2451,3 +2451,138 @@ fn client_told_send_emits_unawaited_client_call_while_server_told_send_does_not(
     assert_eq!(after_server.record.sends()[1].send, log_server);
     assert!(!after_server.effects.iter().any(|e| matches!(e, Effect::Call { .. })));
 }
+
+#[test]
+fn mutation_then_and_else_pass_unwrapped_payloads_and_drain_queue() {
+    let mut b = Builder::new("app", "handlers", 1);
+    let text = b.text();
+    let num_ty = b.number();
+    let answer_ty = b.shape(&[("label", text)]);
+    let failure_ty = b.failure_type();
+    let save = b.declare_answered("save", &[("tag", text)], Place::Client, answer_ty);
+
+    let last_ok = b.slot("last_ok", text, |e| {
+        e.text("");
+    });
+    let last_err_code = b.slot("last_err_code", text, |e| {
+        e.text("");
+    });
+    let last_err_msg = b.slot("last_err_msg", text, |e| {
+        e.text("");
+    });
+    let fail_count = b.slot("fail_count", num_ty, |e| {
+        e.number(0.0);
+    });
+
+    // 1-arg `then(res: Answer)` writes `res.label` directly without matching the mutation.
+    let on_ok = b.action("on_ok", &[("res", answer_ty)], &[last_ok], |e| {
+        e.param(0).field(0).store(last_ok);
+    });
+    // 1-arg `else(err: Failure)` writes `err.code`, `err.message`, and increments `fail_count`.
+    let on_err = b.action("on_err", &[("err", failure_ty)], &[last_err_code, last_err_msg, fail_count], |e| {
+        e.param(0).field(0).store(last_err_code)
+            .param(0).field(2).store(last_err_msg)
+            .slot(fail_count).number(1.0).add().store(fail_count);
+    });
+
+    let saved = b.mutation_with_handlers("saved", answer_ty, Mode::Queue, Some(on_ok), true, Some(on_err), true);
+    let main = b.component("Main");
+    let home = b.route("home", main, Presentation::Push);
+    let open = b.action("open", &[], &[], |e| {
+        e.go(home, false);
+    });
+    let send_one = b.action("send_one", &[("tag", text)], &[], |e| {
+        e.param(0).send_into(save, saved, 1);
+    });
+    let send_a = b.handler(main, "a", &[], send_one, &[&|e| { e.text("first"); }]);
+    let send_b = b.handler(main, "b", &[], send_one, &[&|e| { e.text("second"); }]);
+    b.entry(open, &[]);
+
+    let provides = Provides::nothing().performing([("save", Place::Client)]);
+    let plan = Plan::load(b.finish(), &provides).unwrap();
+    let started = step(&plan, Record::new(&plan, RecordId(42)).unwrap(), View::default(), start_event(&plan));
+    let instance = started.record.presented()[0].instance;
+
+    // Queue two sends: first goes out immediately, second queues.
+    let gen1 = started.record.generation();
+    let s1 = step(
+        &plan,
+        started.record,
+        started.view,
+        Event {
+            now: Moment(10),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: gen1,
+            kind: EventKind::Scene { instance, path: vec![], heard: Heard::Handler(send_a), values: vec![] },
+        },
+    );
+    let first_call_id = s1.effects.iter().find_map(|e| match e {
+        Effect::Call { id, .. } => Some(*id),
+        _ => None,
+    }).unwrap();
+    let gen2 = s1.record.generation();
+    let s2 = step(
+        &plan,
+        s1.record,
+        s1.view,
+        Event {
+            now: Moment(20),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: gen2,
+            kind: EventKind::Scene { instance, path: vec![], heard: Heard::Handler(send_b), values: vec![] },
+        },
+    );
+    assert_eq!(s2.record.mutations()[0].waiting.len(), 1);
+
+    // Fail the first call -> `on_err(err)` runs with Failure record AND queued second send dispatches!
+    let gen3 = s2.record.generation();
+    let s3 = step(
+        &plan,
+        s2.record,
+        s2.view,
+        Event {
+            now: Moment(30),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: gen3,
+            kind: EventKind::Reply {
+                call: first_call_id,
+                reply: Reply::Failure(Failure {
+                    code: FailureCode::Offline,
+                    reason: "net".into(),
+                    message: "no signal".into(),
+                }),
+            },
+        },
+    );
+    assert_eq!(s3.record.slot(last_err_code), Some(&Value::text("offline")));
+    assert_eq!(s3.record.slot(last_err_msg), Some(&Value::text("no signal")));
+    assert_eq!(s3.record.slot(fail_count), Some(&Value::number(1.0).unwrap()));
+    assert_eq!(s3.record.mutations()[0].waiting.len(), 0);
+    let second_call_id = s3.effects.iter().find_map(|e| match e {
+        Effect::Call { id, .. } => Some(*id),
+        _ => None,
+    }).expect("queued call must dispatch after else_action settles");
+
+    // Answer the second call -> `on_ok(res)` runs with unwrapped Answer record!
+    let gen4 = s3.record.generation();
+    let s4 = step(
+        &plan,
+        s3.record,
+        s3.view,
+        Event {
+            now: Moment(40),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: gen4,
+            kind: EventKind::Reply {
+                call: second_call_id,
+                reply: Reply::Value(vec![Value::text("done!")]),
+            },
+        },
+    );
+    assert_eq!(s4.record.slot(last_ok), Some(&Value::text("done!")));
+    assert_eq!(Record::load(&plan, s4.record.save()).unwrap(), s4.record);
+}

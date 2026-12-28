@@ -358,9 +358,15 @@ impl Expr {
                 | Call::Problem { of, .. }
                 | Call::BuiltinLength(of)
                 | Call::BuiltinAbs(of)
+                | Call::BuiltinParseInt(of)
+                | Call::BuiltinParseNumber(of)
                 | Call::BuiltinRound { value: of, .. }
                 | Call::BuiltinSum { list: of, .. }
                 | Call::BuiltinSortBy { list: of, .. } => visit(of),
+                Call::BuiltinParseDigits { text, width } => {
+                    visit(text);
+                    visit(width);
+                }
                 Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. } => {
                     visit(list);
                     visit(body);
@@ -465,6 +471,12 @@ pub enum Call {
     BuiltinLength(Box<Expr>),
     /// `abs(x)` (`profile = "app"`): numeric absolute value via `Builtin::Abs`.
     BuiltinAbs(Box<Expr>),
+    /// `parse_digits(text, width)` -> `option<number>` via `Builtin::ParseDigits`.
+    BuiltinParseDigits { text: Box<Expr>, width: Box<Expr> },
+    /// `parse_int(text)` -> `option<number>` via `Builtin::ParseInt`.
+    BuiltinParseInt(Box<Expr>),
+    /// `parse_number(text)` -> `option<number>` via `Builtin::ParseNumber`.
+    BuiltinParseNumber(Box<Expr>),
     /// `map(xs, x => body)` (`profile = "app"`): list map via `Instr::Map`.
     BuiltinMap { list: Box<Expr>, item_id: usize, body: Box<Expr> },
     /// `filter(xs, x => pred)` (`profile = "app"`): list filter via `Instr::Filter`.

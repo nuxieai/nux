@@ -63,7 +63,7 @@ From the repository root, with [elan](https://github.com/leanprover/elan)
 installed:
 
 ```sh
-bash tools/nuxie-editor/crates/nux-machine/lean/difftest.sh [walks] [seed] [plans]
+bash tools/nuxie-editor/scripts/lean-difftest.sh [walks] [seed] [plans]
 ```
 
 It builds and runs the case writer through the repository's Bazel entry

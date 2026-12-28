@@ -281,10 +281,17 @@ fn collect_purchased_reads(
                             collect_reads_from_expr(program, root, &arg.value, &locals, &params, state_reads, meter, out);
                         }
                     }
-                    if let Some(then_action) = root.mutations.get(*mutation).and_then(|m| m.then)
-                        && !visited.get(then_action).copied().unwrap_or(true)
-                    {
-                        worklist.push(then_action);
+                    if let Some(m) = root.mutations.get(*mutation) {
+                        if let Some(then_action) = m.then
+                            && !visited.get(then_action).copied().unwrap_or(true)
+                        {
+                            worklist.push(then_action);
+                        }
+                        if let Some(else_action) = m.else_action
+                            && !visited.get(else_action).copied().unwrap_or(true)
+                        {
+                            worklist.push(else_action);
+                        }
                     }
                 }
                 Step::If { condition, then, otherwise, .. } => {

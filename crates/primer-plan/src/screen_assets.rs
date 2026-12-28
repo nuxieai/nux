@@ -1754,6 +1754,9 @@ impl EntryDepScan<'_> {
                         if let Some(then_action) = mut_row.then {
                             self.enqueue_action(then_action)?;
                         }
+                        if let Some(else_action) = mut_row.else_action {
+                            self.enqueue_action(else_action)?;
+                        }
                     }
                     Instr::Mutation(mutation)
                     | Instr::MutationPending(mutation)

@@ -416,9 +416,18 @@ pub struct MutationRow {
     /// A shape type: the answer type of every declaration sent into it.
     pub ty: TypeId,
     pub mode: Mode,
-    /// An action that takes nothing, run once each time an answer lands.
+    /// An action run once each time an answer lands (taking 0 params when
+    /// `then_takes_value` is `false`, or 1 param of type `ty` when `true`).
     /// A `parallel` mutation has none.
     pub then: Option<ActionId>,
+    /// Whether `then` receives the unwrapped landed answer as parameter 0.
+    pub then_takes_value: bool,
+    /// An action run once each time a send fails at the transport level
+    /// (taking 0 params when `else_takes_failure` is `false`, or 1 param of
+    /// type `Failure` when `true`). A `parallel` mutation has none.
+    pub else_action: Option<ActionId>,
+    /// Whether `else_action` receives the unwrapped `Failure` record as parameter 0.
+    pub else_takes_failure: bool,
     /// The reads asked again each time an answer lands: rows of
     /// `refreshes` that are its own, each naming a read, in strictly
     /// ascending read order.
@@ -1012,9 +1021,14 @@ impl Tables {
                                 || self
                                     .mutations
                                     .get(mutation.index())
-                                    .and_then(|m| m.then)
-                                    .and_then(|then_action| action_targets_web.get(then_action.index()).copied())
-                                    .unwrap_or(false)
+                                    .is_some_and(|m| {
+                                        m.then
+                                            .and_then(|a| action_targets_web.get(a.index()).copied())
+                                            .unwrap_or(false)
+                                            || m.else_action
+                                                .and_then(|a| action_targets_web.get(a.index()).copied())
+                                                .unwrap_or(false)
+                                    })
                         }
                         Instr::ClearMutation(mutation) => {
                             web_trigger_mutations.get(mutation.index()).copied().unwrap_or(false)

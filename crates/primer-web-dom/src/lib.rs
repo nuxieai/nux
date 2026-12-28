@@ -1640,7 +1640,13 @@ fn emit_mutations(tables: &Tables, ctx: &mut EmitCtx, out: &mut String) {
             Mode::Parallel => "parallel",
         };
         let then_prop = match m.then {
+            Some(aid) if m.then_takes_value => format!(", then: (v) => actions[{}](v)", aid.index()),
             Some(aid) => format!(", then: () => actions[{}]()", aid.index()),
+            None => String::new(),
+        };
+        let else_prop = match m.else_action {
+            Some(aid) if m.else_takes_failure => format!(", onFail: (e) => actions[{}](e)", aid.index()),
+            Some(aid) => format!(", onFail: () => actions[{}]()", aid.index()),
             None => String::new(),
         };
         let refreshes: Vec<String> = tables
@@ -1657,7 +1663,7 @@ fn emit_mutations(tables: &Tables, ctx: &mut EmitCtx, out: &mut String) {
         let mut_sym = ctx.use_rt("mut");
         let _ = writeln!(
             out,
-            "  muts[{m_idx}] = {mut_sym}({{ name: {}, mode: {}{then_prop}{ref_prop}, onSend: host.onRequest }});",
+            "  muts[{m_idx}] = {mut_sym}({{ name: {}, mode: {}{then_prop}{else_prop}{ref_prop}, onSend: host.onRequest }});",
             js_string(name),
             js_string(mode),
         );

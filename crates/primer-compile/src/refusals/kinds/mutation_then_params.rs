@@ -5,13 +5,13 @@ use super::super::helpers::*;
 
 pub(crate) const ORDER: u32 = 87;
 
-/// PROPOSED: a mutation's `then` action that takes values. It runs with
-/// nothing, and reads the mutation.
+/// A mutation's `then` action declares >1 parameter or 1 parameter whose type
+/// differs from the mutation's declared shape.
 pub const MUTATION_THEN_PARAMS: Kind = Kind {
     id: "mutation.then_params",
     unit: Unit::Place,
-    rule: "A mutation's `then` names an action of the root that takes nothing: it runs once each time an answer lands, and reads the answer from the mutation by its name.",
-    fix: "Declare the action with no values, and read the answer from the mutation in it.",
+    rule: "A mutation's `then` names a root action taking 0 parameters or 1 parameter of the mutation's answer shape.",
+    fix: "Declare the action with 0 parameters or 1 parameter matching the mutation's shape.",
     wrong: wrong(main!("\
 shape Pong
   ok: boolean
@@ -33,7 +33,7 @@ send ping(): Pong  needs client
 component App
   state good = false
   mutation pong: Pong  then done
-  action done
-    good = match pong { case some(pong) => pong.ok, case none => false }
+  action done(res: Pong)
+    good = res.ok
 "),
 };

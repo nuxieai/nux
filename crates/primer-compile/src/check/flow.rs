@@ -1471,6 +1471,7 @@ impl<'a> Checker<'a> {
         let held = root.and_then(|info| info.mutations.get(mutation_index));
         let ty = held.map_or_else(poison, |held| held.ty.clone());
         let then = held.and_then(|held| held.then);
+        let else_action = held.and_then(|held| held.else_action);
         if !is_poison(&ty) && !is_poison(&answer) && fits(&ty, &answer) != Fit::Yes {
             let message = format!("`{name}` answers {}, and `{}` holds {}", self.show(&answer), mutation.text, self.show(&ty));
             self.refuse(cx.file(), call.span, ids::MUTATION_TYPE, message, ids::MUTATION_TYPE.remedy());
@@ -1478,6 +1479,10 @@ impl<'a> Checker<'a> {
         if let Some(then) = then {
             work.edges.push(Edge { to: then, at: span });
             work.binds.push(BindAt { action: then });
+        }
+        if let Some(else_action) = else_action {
+            work.edges.push(Edge { to: else_action, at: span });
+            work.binds.push(BindAt { action: else_action });
         }
         Some(Step::SendInto { span, mutation: mutation_index, ext: ExternId(declared), arguments: bound.arguments })
     }
@@ -2609,9 +2614,15 @@ impl<'a> Checker<'a> {
                     | out::Call::Problem { of, .. }
                     | out::Call::BuiltinLength(of)
                     | out::Call::BuiltinAbs(of)
+                    | out::Call::BuiltinParseInt(of)
+                    | out::Call::BuiltinParseNumber(of)
                     | out::Call::BuiltinRound { value: of, .. }
                     | out::Call::BuiltinSum { list: of, .. }
                     | out::Call::BuiltinSortBy { list: of, .. } => work.push(of),
+                    out::Call::BuiltinParseDigits { text, width } => {
+                        work.push(text);
+                        work.push(width);
+                    }
                     out::Call::BuiltinMap { list, body, .. } | out::Call::BuiltinFilter { list, body, .. } => {
                         work.push(list);
                         work.push(body);
@@ -3842,9 +3853,14 @@ impl<'a> Checker<'a> {
                 | out::Call::Problem { of, .. }
                 | out::Call::BuiltinLength(of)
                 | out::Call::BuiltinAbs(of)
+                | out::Call::BuiltinParseInt(of)
+                | out::Call::BuiltinParseNumber(of)
                 | out::Call::BuiltinRound { value: of, .. }
                 | out::Call::BuiltinSum { list: of, .. }
                 | out::Call::BuiltinSortBy { list: of, .. } => self.clock_read(root, of, walk),
+                out::Call::BuiltinParseDigits { text, width } => {
+                    Clock(self.clock_read(root, text, walk).0 || self.clock_read(root, width, walk).0)
+                }
                 out::Call::BuiltinMap { list, body, .. } | out::Call::BuiltinFilter { list, body, .. } => {
                     Clock(self.clock_read(root, list, walk).0 || self.clock_read(root, body, walk).0)
                 }
@@ -4065,9 +4081,15 @@ impl<'a> Checker<'a> {
                 | out::Call::Problem { of, .. }
                 | out::Call::BuiltinLength(of)
                 | out::Call::BuiltinAbs(of)
+                | out::Call::BuiltinParseInt(of)
+                | out::Call::BuiltinParseNumber(of)
                 | out::Call::BuiltinRound { value: of, .. }
                 | out::Call::BuiltinSum { list: of, .. }
                 | out::Call::BuiltinSortBy { list: of, .. } => self.calls_into(root, of, walk, found),
+                out::Call::BuiltinParseDigits { text, width } => {
+                    self.calls_into(root, text, walk, found);
+                    self.calls_into(root, width, walk, found);
+                }
                 out::Call::BuiltinMap { list, body, .. } | out::Call::BuiltinFilter { list, body, .. } => {
                     self.calls_into(root, list, walk, found);
                     self.calls_into(root, body, walk, found);

@@ -574,6 +574,9 @@ fn write_mutation(w: &mut W, row: &MutationRow) -> Result<(), BytesError> {
         ty,
         mode,
         then,
+        then_takes_value,
+        else_action,
+        else_takes_failure,
         refreshes,
     } = row;
     write_id(w, *name);
@@ -582,6 +585,11 @@ fn write_mutation(w: &mut W, row: &MutationRow) -> Result<(), BytesError> {
     if let Some(then) = w.mark(*then) {
         write_id(w, then);
     }
+    w.flag(*then_takes_value);
+    if let Some(else_action) = w.mark(*else_action) {
+        write_id(w, else_action);
+    }
+    w.flag(*else_takes_failure);
     write_rows(w, *refreshes);
     Ok(())
 }
@@ -591,12 +599,18 @@ fn read_mutation(r: &mut R<'_>) -> ReadResult<MutationRow> {
     let ty = read_id(r)?;
     let mode = r.tag(TagTable::Mode, codes::mode_of)?;
     let then = read_opt_id(r)?;
+    let then_takes_value = r.flag()?;
+    let else_action = read_opt_id(r)?;
+    let else_takes_failure = r.flag()?;
     let refreshes = read_rows(r)?;
     Ok(MutationRow {
         name,
         ty,
         mode,
         then,
+        then_takes_value,
+        else_action,
+        else_takes_failure,
         refreshes,
     })
 }

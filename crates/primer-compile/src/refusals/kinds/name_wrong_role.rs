@@ -5,7 +5,7 @@ use super::super::helpers::*;
 
 pub(crate) const ORDER: u32 = 243;
 pub(crate) const AT_EACH_PLACE: bool = true;
-pub(crate) const WRITTEN: &[&str] = &["PendingAlone", "SinceAlone", "WordNotValue", "ActionRead", "TaskRead", "ExternRead", "SendRead", "SourceReadShape", "SourceReadNamed", "SourceReadHeld", "ComponentRead", "StyleRead", "EventRead", "RequestAsValue", "RunsCalled", "NotCallable", "LineWord", "LineNotAction", "PropNotAction", "RunnableTask", "RunnableFill", "RunnablePress", "TagRead", "RunnableUse", "SendNotAnswered", "NotMutation", "MutationThenRole", "ReadNotSource", "NotAsked", "CountCalled", "CountGiven", "StepNotExtern", "ExpectOwedRole", "ExpectStateRole", "ExpectStateRoute", "ExpectSentRole", "ExpectSentCall", "ExpectSentAnswered", "ExpectCalledRole", "ExpectCalledSend"];
+pub(crate) const WRITTEN: &[&str] = &["PendingAlone", "SinceAlone", "WordNotValue", "ActionRead", "TaskRead", "ExternRead", "SendRead", "SourceReadShape", "SourceReadNamed", "SourceReadHeld", "ComponentRead", "StyleRead", "EventRead", "RequestAsValue", "RunsCalled", "NotCallable", "LineWord", "LineNotAction", "PropNotAction", "RunnableTask", "RunnableFill", "RunnablePress", "TagRead", "RunnableUse", "SendNotAnswered", "NotMutation", "MutationThenRole", "MutationElseRole", "ReadNotSource", "NotAsked", "CountCalled", "CountGiven", "StepNotExtern", "ExpectOwedRole", "ExpectStateRole", "ExpectStateRoute", "ExpectSentRole", "ExpectSentCall", "ExpectSentAnswered", "ExpectCalledRole", "ExpectCalledSend"];
 
 /// PROPOSED: a name written where another kind of thing goes: an action
 /// read as a value, a component written as a line, a value run as a line.

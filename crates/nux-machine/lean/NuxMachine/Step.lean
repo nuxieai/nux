@@ -209,7 +209,7 @@ def maxTasks : Nat := 64
 /-- The event's action, one for the owed action settled (the entry's `do`
 or its `else`, of which a record owes at most one), and one per task
 firing. -/
-def maxStepActions : Nat := 1 + 1 + maxTasks
+def maxStepActions : Nat := 1 + 1 + 2 * maxTasks
 /-- At most one ask per read, in the one look a step makes. -/
 def maxReads : Nat := 32
 /-- `nux-plan`'s `MAX_SENDS`, the most told sends a record holds. -/
@@ -1388,9 +1388,11 @@ def apply (p : Plan) (s : Stepping side) : (r : Ready) → r.allowedOn side = tr
   | .exit, _ => s
   -- An answer ends the record after the others (`runAction`).
   | .answer _, _ => s
-  | .send send _ fields, _ =>
+  | .send send place fields, h =>
     let cause := s.firing.map fun (task, armed, due) => ({ task, armed, due, index := s.told } : Cause)
     let s := { s with told := s.told + 1 }
+    let emitClientCall (id : Id) (s : Stepping side) : Stepping side :=
+      if side.isClient && !place.isServer then s.emit (.call id send place fields false) h else s
     match exposedExperiment p send fields >>= assignedReadFor p with
     | some read =>
       if (s.record.reads[read]?.map (·.value.isNone)).getD false then
@@ -1398,9 +1400,11 @@ def apply (p : Plan) (s : Stepping side) : (r : Ready) → r.allowedOn side = tr
           heldExposures := s.record.heldExposures ++ [({ read, send, fields, cause } : HeldExposure)] } }
       else
         let (id, s) := s.nextId
+        let s := emitClientCall id s
         { s with record := { s.record with sends := s.record.sends ++ [({ id, send, fields, cause } : Sent)] } }
     | none =>
       let (id, s) := s.nextId
+      let s := emitClientCall id s
       { s with record := { s.record with sends := s.record.sends ++ [({ id, send, fields, cause } : Sent)] } }
   | .sendInto ext m mode place args, h =>
     match s.record.mutations[m]? with
@@ -1894,30 +1898,46 @@ when the record ended. -/
 def replied (p : Plan) (s : Stepping side) (m position : Nat) (reply : Reply) : Stepping side × Bool :=
     -- The send leaves what is out; its value lands (the failure cleared),
     -- or its failure does (the value kept).
-    let thenAction := p.mutations[m]? >>= (·.«then»)
+    let mutRow := p.mutations[m]?
+    let landedVal := match reply with
+      | .value fields => mutRow.bind fun row => p.answerValue? row.ty fields
+      | .failure _ => none
     let land := fun (x : MutationRecord) =>
       let x := { x with out := x.out.eraseIdx position }
       match reply with
-      | .value fields => { x with value := (p.mutations[m]?).bind fun row => p.answerValue? row.ty fields, failure := none }
+      | .value _ => { x with value := landedVal, failure := none }
       | .failure f => { x with failure := some f }
     -- A value owes each read the mutation refreshes a newer answer.
     let s := match reply with
-      | .value _ => ((p.mutations[m]?.map MutationRow.refreshes).getD []).foldl refreshRead s
+      | .value _ => ((mutRow.map MutationRow.refreshes).getD []).foldl refreshRead s
       | .failure _ => s
     let s := { s with record := { s.record with mutations := s.record.mutations.modify m land } }
     match rework p s with
     | (s, true) => (s, true)
     | (s, false) =>
-      -- A value runs the mutation's `then` once, which skips run or owe
-      -- unless nothing is presented and it presents: then, with no
-      -- deadline, it runs or is dropped, and dropped, exit is checked. A
-      -- failure runs nothing.
-      let (s, ended) := match reply, thenAction with
-        | .value _, some action =>
-          match verdict (s.situation p .reply action none) with
-          | .run => runAction p s action (.values [])
-          | _ => exitNow p s
-        | _, _ => exitNow p s
+      -- A value runs the mutation's `then` once (passing the unwrapped value
+      -- when `thenTakesValue` is set); a failure runs `elseAction` once
+      -- (passing the unwrapped `Failure` record when `elseTakesFailure` is set).
+      let (s, ended) := match reply, mutRow with
+        | .value _, some row =>
+          match row.«then» with
+          | some action =>
+            let args := if row.thenTakesValue then landedVal.toList else []
+            match verdict (s.situation p .reply action none) with
+            | .run => runAction p s action (.values args)
+            | _ => exitNow p s
+          | none => exitNow p s
+        | .failure f, some row =>
+          match row.elseAction with
+          | some action =>
+            let args : List Value := if row.elseTakesFailure then
+              [Value.record [.text f.code, .text f.reason, .text f.message]]
+            else []
+            match verdict (s.situation p .reply action none) with
+            | .run => runAction p s action (.values args)
+            | _ => exitNow p s
+          | none => exitNow p s
+        | _, none => exitNow p s
       if ended then (s, true) else (s.advance p m, false)
 
 /-- Steps 3 to 6 for the event's action. `true` when the record ended. -/

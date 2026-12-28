@@ -1939,6 +1939,9 @@ impl<'a> Checker<'a> {
             // called so is in reach ([`super::rules`]).
             Found::Nothing if text == words::VALID => self.valid(cx, span, arguments),
             Found::Nothing if text == words::PROBLEM => self.problem(cx, span, arguments),
+            Found::Nothing if matches!(text, words::PARSE_DIGITS | words::PARSE_INT | words::PARSE_NUMBER) => {
+                self.parse_builtin_call(cx, span, text, arguments)
+            }
             Found::Nothing if text == words::LIGHT_DARK => {
                 let message = format!(
                     "`{text}()` is a color of the look, written in quotes as the whole of a color's value in a style, on a tag or as a token's: it gives no value here"
@@ -2377,6 +2380,65 @@ impl<'a> Checker<'a> {
         Expr { span, ty, kind: ExprKind::Call(Call::Since(Box::new(value))) }
     }
 
+    /// Global pure ASCII number-parsing builtins: `parse_digits(text, width)`,
+    /// `parse_int(text)`, and `parse_number(text)`, each returning `option<number>`.
+    fn parse_builtin_call(&mut self, cx: &mut Cx<'a>, span: Span, name: &str, arguments: &'a [syn::Argument]) -> Expr {
+        let opt_num = optional(Ty::Number);
+        match name {
+            words::PARSE_DIGITS => {
+                let [syn::Argument { name: None, value: text_arg, .. }, syn::Argument { name: None, value: width_arg, .. }] = arguments else {
+                    let message = format!("`{name}` takes two arguments: `{name}(text, width)`");
+                    return self.refused_with(cx, span, ids::SYNTAX_EXPECTED, message, ids::SYNTAX_EXPECTED.remedy());
+                };
+                let text = self.part(cx, text_arg, None);
+                let width = self.part(cx, width_arg, None);
+                if is_poison(&text.ty) || is_poison(&width.ty) {
+                    return super::poisoned(span);
+                }
+                if text.ty != Ty::Text {
+                    let shown = self.show(&text.ty);
+                    let message = format!("`{name}` takes a `string` first, and this is `{shown}`");
+                    return self.refused_with(cx, text_arg.span, ids::TYPE_MISMATCH, message, ids::TYPE_MISMATCH.remedy());
+                }
+                if width.ty != Ty::Number {
+                    let shown = self.show(&width.ty);
+                    let message = format!("`{name}` takes a `number` width second, and this is `{shown}`");
+                    return self.refused_with(cx, width_arg.span, ids::TYPE_MISMATCH, message, ids::TYPE_MISMATCH.remedy());
+                }
+                Expr {
+                    span,
+                    ty: opt_num,
+                    kind: ExprKind::Call(Call::BuiltinParseDigits {
+                        text: Box::new(text),
+                        width: Box::new(width),
+                    }),
+                }
+            }
+            words::PARSE_INT | words::PARSE_NUMBER => {
+                let [syn::Argument { name: None, value: text_arg, .. }] = arguments else {
+                    let message = format!("`{name}` takes one string argument: `{name}(text)`");
+                    return self.refused_with(cx, span, ids::SYNTAX_EXPECTED, message, ids::SYNTAX_EXPECTED.remedy());
+                };
+                let text = self.part(cx, text_arg, None);
+                if is_poison(&text.ty) {
+                    return super::poisoned(span);
+                }
+                if text.ty != Ty::Text {
+                    let shown = self.show(&text.ty);
+                    let message = format!("`{name}` takes a `string`, and this is `{shown}`");
+                    return self.refused_with(cx, text_arg.span, ids::TYPE_MISMATCH, message, ids::TYPE_MISMATCH.remedy());
+                }
+                let call = if name == words::PARSE_INT {
+                    Call::BuiltinParseInt(Box::new(text))
+                } else {
+                    Call::BuiltinParseNumber(Box::new(text))
+                };
+                Expr { span, ty: opt_num, kind: ExprKind::Call(call) }
+            }
+            _ => super::poisoned(span),
+        }
+    }
+
     /// Pure built-in helpers admitted only under `profile = "app"`:
     /// `length(list)`, `abs(number)`, `map(list, x => expr)`, and
     /// `filter(list, x => pred)`.
@@ -2784,10 +2846,16 @@ impl<'a> Checker<'a> {
                     | Call::Problem { of, .. }
                     | Call::BuiltinLength(of)
                     | Call::BuiltinAbs(of)
+                    | Call::BuiltinParseInt(of)
+                    | Call::BuiltinParseNumber(of)
                     | Call::BuiltinRound { value: of, .. }
                     | Call::BuiltinSum { list: of, .. }
                     | Call::BuiltinSortBy { list: of, .. },
                 ) => work.push((of, outer_span)),
+                ExprKind::Call(Call::BuiltinParseDigits { text, width }) => {
+                    work.push((width, outer_span));
+                    work.push((text, outer_span));
+                }
                 ExprKind::Call(Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. }) => {
                     work.push((body, outer_span));
                     work.push((list, outer_span));
@@ -5473,6 +5541,9 @@ pub(super) fn origin(kind: &ExprKind) -> Origin {
             Call::Problem { shape: _, field: _, of: _ } => Origin::Never,
             Call::BuiltinLength(_) => Origin::Never,
             Call::BuiltinAbs(_) => Origin::Never,
+            Call::BuiltinParseDigits { text: _, width: _ } => Origin::Never,
+            Call::BuiltinParseInt(_) => Origin::Never,
+            Call::BuiltinParseNumber(_) => Origin::Never,
             Call::BuiltinMap { list: _, item_id: _, body: _ } => Origin::May,
             Call::BuiltinFilter { list: _, item_id: _, body: _ } => Origin::May,
             Call::BuiltinRound { value: _, digits: _ } => Origin::Never,
