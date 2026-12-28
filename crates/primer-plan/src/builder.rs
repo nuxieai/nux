@@ -3060,6 +3060,11 @@ impl Emitter<'_> {
         self.raw(Instr::Router(RouterOp::EntryParam(position)))
     }
 
+    /// Whether the entry's presentation has settled (`e.presented`).
+    pub fn entry_presented(&mut self) -> &mut Self {
+        self.raw(Instr::Router(RouterOp::EntryPresented))
+    }
+
     /// `query(entry, name)`: the first value of `name` in the entry's
     /// query, decoded.
     pub fn router_query(&mut self, name: &str) -> &mut Self {

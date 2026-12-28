@@ -501,6 +501,7 @@ pub fn scene_reach(plan: &Plan, record: &Record, view: View, event: &Event) -> R
         top: &top,
         nested: instance.map_or(&[], |view| view.nested.as_slice()),
         environment: Some((&view.environment, &place)),
+        settled_presentations: record.settled_presentations(),
     };
     match reach(plan, &held, node, heard, values, &mut budget) {
         Ok(Reached { root: Some((action, args)), .. }) => Reach::Root { action, args },
@@ -612,8 +613,9 @@ enum Found {
     /// value it brings is of its read's answer type, as for a reply to an
     /// ask (`Found::Asked`).
     Refreshed { fits: Vec<bool> },
-    /// A `custom` or `fade` presentation presenting a stack route landed (`presentationend=`).
-    PresentationEnd { action: ActionId },
+    /// A stack route's presentation settled on screen: marks `e.presented = true`
+    /// and runs `presentationend=` if declared.
+    PresentationEnd { instance: Instance, action: Option<ActionId> },
     /// A hosted `surface="web"` session completed and returned updated
     /// persisted state and a target native stack route.
     WebSurfaceResume {
@@ -729,7 +731,13 @@ fn check(plan: &Plan, record: &Record, view: &View, event: &Event, budget: &mut 
         EventKind::PresentationEnd { instance } => {
             let at = position(*instance).filter(|_| client)?;
             match stack.get(at)?.shown {
-                Shown::Entry(route) => t.stack_routes.get(route.index())?.presentationend.map(|action| Found::PresentationEnd { action }),
+                Shown::Entry(route) => {
+                    if record.is_presentation_settled(*instance) {
+                        return None;
+                    }
+                    let action = t.stack_routes.get(route.index())?.presentationend;
+                    Some(Found::PresentationEnd { instance: *instance, action })
+                }
                 Shown::Route(_) => None,
             }
         }
@@ -825,7 +833,7 @@ fn check(plan: &Plan, record: &Record, view: &View, event: &Event, budget: &mut 
             if !client {
                 return None;
             }
-            carry_found(plan, &stack, view, (*into, into_path), (*from, from_path), budget).map(Found::Carried)
+            carry_found(plan, &stack, view, record.settled_presentations(), (*into, into_path), (*from, from_path), budget).map(Found::Carried)
         }
         // Working choice 18 lives here: an `opened` does not ask that
         // anything is owed. The mark does not hang on what was owed: a
@@ -1753,7 +1761,12 @@ impl<'p, 'o> Stepping<'p, 'o> {
     fn emit_stack(&mut self, after: Vec<router::Entry>) {
         let (left, came) = router::compare(self.t, &self.before, &after);
         for instance in left {
+            self.record.state.remove_settled_presentation(instance);
             self.effects.push(Effect::Pop { instance });
+        }
+        let live: Vec<Instance> = after.iter().map(|entry| entry.instance).collect();
+        if self.record.state.retain_settled_presentations(&live) {
+            self.changed.presented = true;
         }
         for (entry, presentation) in came {
             self.effects.push(Effect::Present {
@@ -1897,6 +1910,11 @@ impl<'p, 'o> Stepping<'p, 'o> {
         {
             self.changed.place = Some((held.instance, place.changed(&held.place)));
             held.place = place;
+        }
+        if let Found::PresentationEnd { instance, .. } = found
+            && self.record.state.mark_presentation_settled(instance)
+        {
+            self.changed.presented = true;
         }
         // A record that has not ended holds at most `MAX_OPEN_COUNTER`
         // (`Record::load`). A step takes at most `MAX_STEP_NUMBERS`; one with
@@ -2306,6 +2324,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
             top,
             nested: instance.map_or(&[], |view| view.nested.as_slice()),
             environment: Some((&self.view.environment, &place)),
+            settled_presentations: self.record.settled_presentations(),
         };
         let reached = reach(self.plan, &held, node, heard, &values, budget);
         let Reached { ran, root } = match reached {
@@ -2435,6 +2454,9 @@ impl<'p, 'o> Stepping<'p, 'o> {
             return false;
         };
         self.record.state.change_router(slot, self.plan.limits().max_value_size, |value| router::closed_at(value, instance));
+        if self.record.state.prune_settled_presentations(slot) {
+            self.changed.presented = true;
+        }
         if let Some(mark) = self.changed.slots.get_mut(slot.index()) {
             *mark = true;
         }
@@ -2488,7 +2510,10 @@ impl<'p, 'o> Stepping<'p, 'o> {
             // action with the location, as a press runs a handler's: it
             // skips run or owe.
             Found::Navigate { action, location } => self.run(action, Args::Values(vec![location]), budget),
-            Found::PresentationEnd { action } => self.run(action, Args::Values(Vec::new()), budget),
+            Found::PresentationEnd { action, .. } => match action {
+                Some(action) => self.run(action, Args::Values(Vec::new()), budget),
+                None => false,
+            },
             Found::WebSurfaceResume {
                 new_router,
                 router_measure,
@@ -2516,6 +2541,9 @@ impl<'p, 'o> Stepping<'p, 'o> {
                 }
                 if let Some(router_slot) = self.record.router {
                     self.record.state.set_slot(router_slot, new_router, router_measure);
+                    if self.record.state.prune_settled_presentations(router_slot) {
+                        self.changed.presented = true;
+                    }
                     if let Some(mark) = self.changed.slots.get_mut(router_slot.index()) {
                         *mark = true;
                     }
@@ -3121,6 +3149,8 @@ impl<'p, 'o> Stepping<'p, 'o> {
             writes,
             saved_before,
             mut before_writes,
+            prev_settled,
+            presented_pruned,
             ready,
             haptics,
             exits,
@@ -3162,6 +3192,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
                         && let Some(restored) = router::restore_with_watermark(prev_val, curr_router)
                     {
                         self.record.state.set_slot(router_slot, restored, *prev_measure);
+                        self.record.state.settled_presentations = prev_settled.clone();
                     }
                 } else {
                     let top_web = after.last().copied().filter(|entry| is_web(entry.route));
@@ -3169,6 +3200,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
                         // A `surface="web"` route beneath a `surface="default"` top
                         // cannot be mounted natively; abort before presenting.
                         self.restore_before_writes(before_writes);
+                        self.record.state.settled_presentations = prev_settled;
                         let _ = self.rework(budget);
                         self.end(Ending::Fault(FaultCode::ActionCheck));
                         return true;
@@ -3178,6 +3210,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
                         // already active, retaining the original wait and rollback
                         // snapshot.
                         self.restore_before_writes(before_writes);
+                        self.record.state.settled_presentations = prev_settled;
                         self.leave_owed(settling);
                         return self.rework(budget);
                     }
@@ -3186,6 +3219,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
                     let Ok((before_writes, _)) = self.restore_held_router(router_slot, before_writes, budget) else {
                         return true;
                     };
+                    self.record.state.settled_presentations = prev_settled;
                     for (slot, old, _) in before_writes {
                         if slot != router_slot {
                             let _ = self.step_writes.get_or_insert(slot, old);
@@ -3231,7 +3265,13 @@ impl<'p, 'o> Stepping<'p, 'o> {
                 };
                 before_writes = kept;
                 restored_held_router = restored;
+                if restored {
+                    self.record.state.settled_presentations = prev_settled;
+                }
             }
+        }
+        if presented_pruned && !restored_held_router {
+            self.changed.presented = true;
         }
         // The commit point: nothing from here on can fail. The owed action
         // this settles leaves the list; step 5 applies every request in
@@ -3663,6 +3703,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
         }
         self.effects.push(Effect::End { reason: reason.clone() });
         self.record.ended = Some(reason);
+        self.record.state.settled_presentations.clear();
         // Its sends into mutations are let go too, and every read's ask
         // out; what landed stays.
         for record in &mut self.record.state.mutations {

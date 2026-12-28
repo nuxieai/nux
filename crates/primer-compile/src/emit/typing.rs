@@ -473,14 +473,18 @@ fn router(op: &RouterOp, stack: &mut Vec<Ty>) -> Result<Option<Ty>, Untyped> {
                 _ => Ty::Router,
             }
         }
-        RouterOp::EntryId | RouterOp::EntryRoute | RouterOp::EntryParam(_) | RouterOp::Query(_) => {
+        RouterOp::EntryId | RouterOp::EntryRoute | RouterOp::EntryParam(_) | RouterOp::EntryPresented | RouterOp::Query(_) => {
             // An entry's `params` is the entry, as the plan holds it.
             let entry = match pop(stack, name)? {
                 Ty::Params => Ty::Entry,
                 other => other,
             };
             each_is(&[entry], &[&Ty::Entry], name)?;
-            if matches!(op, RouterOp::EntryId) { Ty::Number } else { Ty::Text }
+            match op {
+                RouterOp::EntryId => Ty::Number,
+                RouterOp::EntryPresented => Ty::Boolean,
+                _ => Ty::Text,
+            }
         }
     }))
 }

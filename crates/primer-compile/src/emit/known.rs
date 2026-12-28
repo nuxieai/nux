@@ -755,6 +755,7 @@ impl<'p> Emit<'p> {
                         EntryField::Id => words::ENTRY_ID,
                         EntryField::Name => words::ENTRY_NAME,
                         EntryField::Params => words::ENTRY_PARAMS,
+                        EntryField::Presented => words::ENTRY_PRESENTED,
                         EntryField::Param { name, .. } => name,
                     }),
                 }

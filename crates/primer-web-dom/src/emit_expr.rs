@@ -1083,6 +1083,11 @@ fn apply_pure_instr(
                 let sym = ctx.use_rt("routerEntryParam");
                 stack.push(ExprVal::dyn_val(format!("{sym}({}, {idx})", entry.code)));
             }
+            RouterOp::EntryPresented => {
+                let entry = stack.pop()?;
+                let peek = if is_action { "true" } else { "false" };
+                stack.push(ExprVal::prim(format!("isEntryPresented({}, {peek})", entry.code)));
+            }
             RouterOp::Query(key_id) => {
                 let entry = stack.pop()?;
                 let key = tables.string(key_id).unwrap_or("");

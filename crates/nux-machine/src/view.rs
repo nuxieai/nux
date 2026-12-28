@@ -2511,6 +2511,7 @@ pub(crate) fn carry_found(
     plan: &Plan,
     stack: &[OnStack],
     view: &View,
+    settled_presentations: &[Instance],
     (into, into_path): (Instance, &[Step]),
     (from, from_path): (Instance, &[Step]),
     budget: &mut Budget,
@@ -2602,7 +2603,7 @@ pub(crate) fn carry_found(
     let max_val = budget.max_value_size();
     let size = props.iter().map(|value| value.measure_with(max_val).map_or(u32::MAX, |measure| measure.size)).fold(0u32, u32::saturating_add);
     budget.take_opt(size)?;
-    let fresh = start_from(t, from_component, props.clone(), &[], Some((&view.environment, &from_view.place)), budget).ok()?;
+    let fresh = start_from(t, from_component, props.clone(), &[], Some((&view.environment, &from_view.place)), settled_presentations, budget).ok()?;
     Some(Carry { into: (at, into_node), from: (holder, from_node), fresh, placed, timing })
 }
 
@@ -3108,6 +3109,7 @@ struct Above<'a> {
     item: &'a [Value],
     measures: &'a [Measure],
     environment: Option<(&'a Environment, &'a Place)>,
+    settled_presentations: &'a [Instance],
 }
 
 /// Shared evaluation for arm prop fills and slot prop fills over `above`.
@@ -3136,6 +3138,7 @@ fn eval_above_prop(
         params: above.item,
         param_measures: above.measures,
         environment: above.environment,
+        settled_presentations: above.settled_presentations,
         ..Reads::NOTHING
     };
     let out = evaluate_body_and_spend(t, code, &reads, fail_body, budget)?;
@@ -3218,6 +3221,7 @@ fn start_from(
     values: Vec<Value>,
     given_own: &[Option<Value>],
     environment: Option<(&Environment, &Place)>,
+    settled_presentations: &[Instance],
     budget: &mut Budget,
 ) -> RunResult<ComponentView> {
     let (Some(slots), Some(bindings), Some(inputs), Some(regions), Some(row)) = (
@@ -3243,6 +3247,7 @@ fn start_from(
         let reads = Reads {
             props: &values,
             environment,
+            settled_presentations,
             ..Reads::NOTHING
         };
         let out = evaluate_body_and_spend(t, slot.start, &reads, fail_body, budget)?;
@@ -3307,7 +3312,7 @@ fn start_inner(
     for position in 0..props.len() {
         values.push(prop_value(t, route, position, root, budget)?);
     }
-    start_from(t, component, values, &[], environment, budget)
+    start_from(t, component, values, &[], environment, root.record.settled_presentations(), budget)
 }
 
 /// What a `scene` reaches once its arguments are worked out and the
@@ -3336,6 +3341,7 @@ pub(crate) struct Held<'a> {
     pub top: &'a ComponentView,
     pub nested: &'a [Nested],
     pub environment: Option<(&'a Environment, &'a Place)>,
+    pub settled_presentations: &'a [Instance],
 }
 
 /// Resolve a nested instance `node` in `nested` by walking its ancestor chain
@@ -3568,6 +3574,7 @@ fn reach_inner(
             params: values,
             param_measures: &value_measures,
             environment: held.environment,
+            settled_presentations: held.settled_presentations,
             ..Reads::NOTHING
         };
         for (code, body) in row.bodies.iter() {
@@ -3604,6 +3611,7 @@ fn reach_inner(
                     params: &args,
                     param_measures: &measures,
                     environment: held.environment,
+                    settled_presentations: held.settled_presentations,
                     ..Reads::NOTHING
                 };
                 evaluate_own(t, action.body, &reads, &mut own, budget).map_err(|t| budget.fail_check(fail_body, t))?;
@@ -3708,6 +3716,7 @@ fn reach_inner(
                         params,
                         param_measures,
                         environment: held.environment,
+                        settled_presentations: held.settled_presentations,
                         ..Reads::NOTHING
                     };
                     for id in handed.iter() {
@@ -3864,6 +3873,8 @@ pub(crate) struct Changed {
     /// The presented instance a `place` event told, and each field of its
     /// place that changed, by [`EnvField::index`].
     pub place: Option<(Instance, [bool; EnvField::ALL.len()])>,
+    /// Whether any stack entry's `e.presented` transitioned to `true` in this step.
+    pub presented: bool,
     derives: Vec<bool>,
     /// Per read, whether its `when` or arguments read something that
     /// changed, so what it is may have.
@@ -3883,6 +3894,7 @@ impl Default for Changed {
             reads: false,
             env: [false; EnvField::ALL.len()],
             place: None,
+            presented: false,
             derives: Vec::new(),
             asked: Vec::new(),
         }
@@ -3916,6 +3928,7 @@ impl Changed {
             // The root's code never reads the environment (the loader
             // refuses it), so only the session's marks are asked here.
             Read::Env(field) => self.env.get(field.index()).copied().unwrap_or(true),
+            Read::EntryPresented => self.presented,
             // The root's code reads neither.
             Read::Own(_) | Read::Prop(_) => false,
         }
@@ -3977,6 +3990,7 @@ pub(crate) struct Marks {
     props: Vec<bool>,
     env: [bool; EnvField::ALL.len()],
     row_item_changed: bool,
+    presented: bool,
 }
 
 // A worked-out instance is charged at least three units and allocates its
@@ -4006,6 +4020,7 @@ impl Marks {
             Read::Own(position) => self.own.get(*position as usize).copied().unwrap_or(true),
             Read::Prop(position) => self.props.get(*position as usize).copied().unwrap_or(true),
             Read::Env(field) => self.env.get(field.index()).copied().unwrap_or(true),
+            Read::EntryPresented => self.presented,
             _ => false,
         }))
     }
@@ -5279,6 +5294,7 @@ impl Bindings<'_> {
                         item: item_values,
                         measures,
                         environment: Some((&self.environment, &view.place)),
+                        settled_presentations: self.root.record.settled_presentations(),
                     },
                 ),
                 (Filled::Slot { arm, .. }, Some(state)) => From::Slot(
@@ -5288,6 +5304,7 @@ impl Bindings<'_> {
                         item: item_values,
                         measures,
                         environment: Some((&self.environment, &view.place)),
+                        settled_presentations: self.root.record.settled_presentations(),
                     },
                 ),
                 (Filled::Arm(_) | Filled::Slot { .. }, None) => return Err(budget.fail_mismatch()),
@@ -5350,7 +5367,7 @@ impl Bindings<'_> {
                         Filled::Given => given.own,
                         Filled::Route(_) | Filled::Arm(_) | Filled::Slot { .. } => &[],
                     };
-                    (start_from(t, component, values, own_overrides, Some((&self.environment, &view.place)), budget)?, vec![true; props.len()])
+                    (start_from(t, component, values, own_overrides, Some((&self.environment, &view.place)), self.root.record.settled_presentations(), budget)?, vec![true; props.len()])
                 }
                 Some(old) => {
                     let mut state = old.clone_charged(budget)?;
@@ -5430,7 +5447,7 @@ impl Bindings<'_> {
                             Filled::Route(_) | Filled::Arm(_) | Filled::Slot { .. } => &[],
                         };
                         let current_props = core::mem::take(&mut state.props);
-                        let fresh = start_from(t, component, current_props, own_overrides, Some((&self.environment, &view.place)), budget)?;
+                        let fresh = start_from(t, component, current_props, own_overrides, Some((&self.environment, &view.place)), self.root.record.settled_presentations(), budget)?;
                         state.props = fresh.props;
                         state.slots = fresh.slots;
                     }
@@ -5466,6 +5483,7 @@ impl Bindings<'_> {
             props: prop_marks,
             env: self.changed.env_of(view.instance),
             row_item_changed,
+            presented: self.changed.presented,
         };
         let new = mode == Mode::New || old_state.is_none();
         let follow_mode = if mode == Mode::Follow { Mode::Follow } else { Mode::Whole };
@@ -5526,6 +5544,7 @@ impl Bindings<'_> {
                             own: &state.slots,
                             props: &state.props,
                             environment: Some((&self.environment, &view.place)),
+                            settled_presentations: self.root.record.settled_presentations(),
                             ..Reads::NOTHING
                         };
                         let out_value = evaluate_body_and_spend(t, subject_code, &reads, fail_body, budget)?;
@@ -5649,6 +5668,7 @@ impl Bindings<'_> {
                     own: &state.slots,
                     props: &state.props,
                     environment: Some((&self.environment, &view.place)),
+                    settled_presentations: self.root.record.settled_presentations(),
                     ..Reads::NOTHING
                 };
                 Some(evaluate_body(t, subject_code, &reads, fail_body, budget)?)
@@ -6345,6 +6365,7 @@ impl Bindings<'_> {
                     // presented instance this one is under (its own, for the
                     // presented instance).
                     environment: Some((&self.environment, &view.place)),
+                    settled_presentations: self.root.record.settled_presentations(),
                     ..Reads::NOTHING
                 };
                 evaluate_body(t, binding.value, &reads, fail_body, budget)?
@@ -6652,6 +6673,7 @@ impl Bindings<'_> {
                         own: &state.slots,
                         props: &state.props,
                         environment: Some((&self.environment, &view.place)),
+                        settled_presentations: self.root.record.settled_presentations(),
                         ..Reads::NOTHING
                     };
                     evaluate_body_and_spend(t, input.value, &reads, fail_body, budget)?
@@ -7027,6 +7049,7 @@ impl Bindings<'_> {
             let reads = Reads {
                 params,
                 param_measures: &measures,
+                settled_presentations: self.root.record.settled_presentations(),
                 ..Reads::NOTHING
             };
             let out = evaluate_body_and_spend(t, key_code, &reads, key_body, budget)?;
@@ -7394,6 +7417,7 @@ impl Tree {
             props: Vec::new(),
             env: [false; EnvField::ALL.len()],
             row_item_changed: false,
+            presented: false,
         }));
         Ok(Some(index))
     }
@@ -8741,7 +8765,7 @@ pub fn component_initial_slots_and_props(
     let mut budget = Budget::with_limits(MAX_VIEW_STEPS, plan.limits());
     let resolved_props = resolve_given_props(t, prop_rows, props, &mut budget).map_err(|Failed| budget.take_fault())?;
     let resolved_own = resolve_given_own(t, slot_rows, own, &mut budget).map_err(|Failed| budget.take_fault())?;
-    let cv = start_from(t, component, resolved_props, &resolved_own, Some((&environment, &place)), &mut budget).map_err(|Failed| budget.take_fault())?;
+    let cv = start_from(t, component, resolved_props, &resolved_own, Some((&environment, &place)), &[], &mut budget).map_err(|Failed| budget.take_fault())?;
     Ok((cv.slots, cv.props))
 }
 
@@ -8869,6 +8893,7 @@ fn nested_placement_props_inner<'a>(
                 item: item_values,
                 measures,
                 environment: Some((environment, &place)),
+                settled_presentations: &[],
             },
         ),
         Filled::Slot { arm, .. } => From::Slot(
@@ -8878,6 +8903,7 @@ fn nested_placement_props_inner<'a>(
                 item: item_values,
                 measures,
                 environment: Some((environment, &place)),
+                settled_presentations: &[],
             },
         ),
         Filled::Route(_) | Filled::Given => return Err(budget.fail_mismatch()),

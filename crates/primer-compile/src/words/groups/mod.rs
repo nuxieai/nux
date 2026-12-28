@@ -121,6 +121,7 @@ pub(crate) mod internal {
     pub(crate) use super::builtins::ENTRY_ID;
     pub(crate) use super::builtins::ENTRY_NAME;
     pub(crate) use super::builtins::ENTRY_PARAMS;
+    pub(crate) use super::builtins::ENTRY_PRESENTED;
     pub(crate) use super::builtins::ENTRY_TYPE;
     pub(crate) use super::builtins::EXIT;
     pub(crate) use super::builtins::FADE;

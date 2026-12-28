@@ -715,15 +715,33 @@ impl<'a> Checker<'a> {
         let Some(info) = self.components.get(root) else { return };
         let file = info.file;
         let mut walk = Prepared::default();
+        let mut presented_walk = Prepared::default();
         let mut found = Vec::new();
+        let mut presented_found = Vec::new();
         let tasks = info.tasks.iter().flat_map(|task| std::iter::once(&task.when).chain(task.key.iter()));
         for condition in self.meter.each(tasks) {
             if let Some(read) = self.reads_unsaved(root, condition, &mut walk) {
                 found.push(read);
             }
+            if let Some(read) = self.reads_presented(root, condition, &mut presented_walk) {
+                presented_found.push(read);
+            }
         }
         for read in self.meter.each(found) {
             self.condition_refused(root, file, read);
+        }
+        for read in self.meter.each(presented_found) {
+            let message = format!(
+                "a task's `{}` and `{}` are judged from what is saved, and `{}` is not saved",
+                words::WHEN,
+                words::KEY,
+                words::ENTRY_PRESENTED,
+            );
+            let fix = Remedy::here(
+                Written::EntryValueSaved,
+                "Keep a state updated from `presentationend=` instead of reading `presented` in a task condition.",
+            );
+            self.refuse(file, read.at, ids::ENTRY_VALUE, message, fix);
         }
     }
 
@@ -1361,12 +1379,13 @@ impl<'a> Checker<'a> {
         Some(Expr { span, ty: Ty::Place, kind: ExprKind::Call(out::Call::Router(RouterCall::Path { route, values: checked })) })
     }
 
-    /// A field of an entry of the stack: `id`, `name` and `params`.
+    /// A field of an entry of the stack: `id`, `name`, `params` and `presented`.
     pub(super) fn entry_field(&mut self, cx: &Cx<'a>, name: &'a syn::Name) -> Option<(out::Field, Ty)> {
         let field = match name.text.as_str() {
             words::ENTRY_ID => (out::Field::Entry(EntryField::Id), Ty::Number),
             words::ENTRY_NAME => (out::Field::Entry(EntryField::Name), Ty::Text),
             words::ENTRY_PARAMS => (out::Field::Entry(EntryField::Params), Ty::Params),
+            words::ENTRY_PRESENTED => (out::Field::Entry(EntryField::Presented), Ty::Boolean),
             _ => {
                 self.ruled(cx.file(), name.span, ids::SHAPE_UNKNOWN_FIELD, ids::SHAPE_UNKNOWN_FIELD.remedy());
                 return None;
@@ -2074,20 +2093,8 @@ impl<'a> Checker<'a> {
             }
         }
         let mut presentationend = None;
-        if let Some((name, value, _)) = row_words.presentationend {
-            if !is_in_scene_timed {
-                let pres_word = presentation.plan().name();
-                let message = format!(
-                    "`{}=` goes on a route with `{}=\"{}\"` or `\"{}\"`, not `{}`",
-                    words::PRESENTATIONEND,
-                    words::PRESENTATION,
-                    words::CUSTOM,
-                    words::FADE,
-                    pres_word
-                );
-                self.refuse(file, name.span, ids::VIEW_EVENT, message, ids::VIEW_EVENT.remedy());
-                refused = true;
-            } else if let Some(press) = self.press(root, value) {
+        if let Some((_, value, _)) = row_words.presentationend {
+            if let Some(press) = self.press(root, value) {
                 match press {
                     Press::Action { action, arguments, .. } if arguments.is_empty() => {
                         presentationend = Some(action);

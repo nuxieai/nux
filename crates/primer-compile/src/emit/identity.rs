@@ -320,6 +320,7 @@ impl<'p> Emit<'p> {
                                 put(out, 3);
                                 text(out, name);
                             }
+                            EntryField::Presented => put(out, 4),
                         }
                     }
                 }

@@ -953,6 +953,7 @@ impl<'p> Emit<'p> {
             }
             EntryField::Id => (RouterOp::EntryId, Ty::Number),
             EntryField::Name => (RouterOp::EntryRoute, Ty::Text),
+            EntryField::Presented => (RouterOp::EntryPresented, Ty::Boolean),
             EntryField::Param { at, .. } => match at.as_slice() {
                 [(_, position), rest @ ..] if rest.iter().all(|(_, other)| other == position) => (RouterOp::EntryParam(*position), Ty::Text), // unmetered: at most a route each
                 _ => return self.param_by_route(code, cx, of, at, ty),

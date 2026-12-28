@@ -1804,6 +1804,7 @@ impl Shower<'_> {
                     Field::Entry(EntryField::Id) => "id".to_string(),
                     Field::Entry(EntryField::Name) => "name".to_string(),
                     Field::Entry(EntryField::Params) => "params".to_string(),
+                    Field::Entry(EntryField::Presented) => "presented".to_string(),
                     Field::Entry(EntryField::Param { name, .. }) => name.clone(),
                 };
                 format!("{}.{name}", self.expr(of))

@@ -104,12 +104,14 @@ pub(crate) const QUERY: &str = "query";
 /// taken to: `notfound "/notfound"`.
 pub(crate) const NOTFOUND: &str = "notfound";
 
-/// What an entry of the stack holds: `e.id`, `e.name`, `e.params`.
+/// What an entry of the stack holds: `e.id`, `e.name`, `e.params`, `e.presented`.
 pub(crate) const ENTRY_ID: &str = "id";
 
 pub(crate) const ENTRY_NAME: &str = "name";
 
 pub(crate) const ENTRY_PARAMS: &str = "params";
+
+pub(crate) const ENTRY_PRESENTED: &str = "presented";
 
 /// `presentation="sheet"`, on a row of the stack.
 pub(crate) const PRESENTATION: &str = "presentation";

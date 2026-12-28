@@ -29,7 +29,7 @@ use crate::arith;
 use crate::effect::{HapticPreset, MAX_HAPTICS_PER_STEP};
 use crate::fault::{Body, Fault};
 use crate::router;
-use crate::event::Moment;
+use crate::event::{Instance, Moment};
 use crate::known::{Known, ResourceKnown, ResourceState};
 use crate::state::{MutationRecord, ReadRecord, ReadStatus};
 use crate::time::{Cmp, Mark, TimeOp, earliest, flip_of, marks};
@@ -606,6 +606,9 @@ pub(crate) struct Reads<'a> {
     /// place of the presented instance the binding is under; `None` for
     /// every other body, which the loader keeps from reading either.
     pub environment: Option<(&'a Environment, &'a Place)>,
+    /// Live router stack instances whose presentation has settled on screen
+    /// (sorted ascending), powering `RouterOp::EntryPresented` (`e.presented`).
+    pub settled_presentations: &'a [Instance],
 }
 
 impl Reads<'_> {
@@ -628,6 +631,7 @@ impl Reads<'_> {
         props: &[],
         world: None,
         environment: None,
+        settled_presentations: &[],
     };
 }
 
@@ -2042,6 +2046,14 @@ impl Machine<'_, '_> {
                 let entry = self.pop(pc, floor)?;
                 self.spend(entry.measure.size, pc)?;
                 match router::read(self.t, op, &entry.value) {
+                    Ok(v) => v,
+                    Err(kind) => return self.fail(pc, kind),
+                }
+            }
+            RouterOp::EntryPresented => {
+                let entry = self.pop(pc, floor)?;
+                self.spend(entry.measure.size, pc)?;
+                match router::entry_presented(&entry.value, self.reads.settled_presentations) {
                     Ok(v) => v,
                     Err(kind) => return self.fail(pc, kind),
                 }

@@ -46,7 +46,7 @@ pub const ANIMATIONEND: &str = "animationend";
 /// finishes settling.
 pub const TRANSITIONEND: &str = primer_plan::property::words::TRANSITIONEND;
 
-/// `presentationend=landed`: the action run when a `custom` or `fade` presentation finishes landing.
+/// `presentationend=landed`: the action run when a route's presentation settles.
 pub const PRESENTATIONEND: &str = primer_plan::property::words::PRESENTATIONEND;
 
 /// `presentation-timing="380ms -primer-spring(0.2)"`: enter/exit timing on `custom` or `fade` routes.

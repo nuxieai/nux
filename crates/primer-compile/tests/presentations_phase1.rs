@@ -401,3 +401,119 @@ component Detail
     let bad_points = valid_src.replace("animation-range=\"0% 45%\"", "animation-range=\"0 120\"");
     assert_eq!(compile_err_ids(&bad_points), vec!["animation-range.value"]);
 }
+
+#[test]
+fn presentationend_generalized_across_all_six_modes_and_entry_presented_compiles() {
+    let src = r##"routes nav
+  cover_route "/"
+  push_route "/push"
+  sheet_route "/sheet"
+  fade_route "/fade"
+  custom_route "/custom"
+  none_route "/none"
+
+event client opened()
+
+component App
+  state settled_count = 0
+  state reduced = false
+  derive top_ready = top(nav)?.presented ?? false
+
+  on opened
+    begin
+
+  action begin
+    nav = push(nav, path("cover_route"))
+
+  action on_settled
+    if top(nav)?.presented ?? false
+      settled_count = settled_count + 1
+
+  action with_arg(n: number)
+    settled_count = settled_count + n
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "cover_route"
+        Screen(presented=e.presented, active=(e.presented and not reduced)) presentation="cover" presentationend=on_settled
+      if e.name == "push_route"
+        Screen(presented=e.presented, active=top_ready) presentation="push" presentationend=on_settled
+      if e.name == "sheet_route"
+        Screen(presented=e.presented, active=e.presented) presentation="sheet" swipe=none presentationend=on_settled
+      if e.name == "fade_route"
+        Screen(presented=e.presented, active=e.presented) presentation="fade" presentationend=on_settled
+      if e.name == "custom_route"
+        Screen(presented=e.presented, active=e.presented) presentation="custom" presentationend=on_settled
+      if e.name == "none_route"
+        Screen(presented=e.presented, active=e.presented) presentation="none" presentationend=on_settled
+
+component Screen
+  props
+    presented: boolean
+    active: boolean
+  view
+    column
+      if presented
+        text "live"
+      else
+        text "rising"
+      if active
+        text "active"
+"##;
+    let plan = compile_ok(src);
+    let t = plan.tables();
+    assert_eq!(t.stack_routes.len(), 6);
+    for (idx, route) in t.stack_routes.iter().enumerate() {
+        assert!(route.presentationend.is_some(), "route {idx} ({:?}) must emit presentationend", route.presentation);
+    }
+    assert!(
+        t.code.contains(&primer_plan::Instr::Router(primer_plan::RouterOp::EntryPresented)),
+        "e.presented must lower to Instr::Router(RouterOp::EntryPresented)"
+    );
+    // `stack_prop_reads` and `derive_reads` must record `Read::EntryPresented`.
+    assert!(
+        plan.derive_reads(primer_plan::DeriveId(0)).contains(&primer_plan::Read::EntryPresented),
+        "derive reading top(nav)?.presented must record Read::EntryPresented"
+    );
+    let cover_prop0 = primer_plan::StackPropId(t.stack_routes[0].props.start);
+    assert!(
+        plan.stack_prop_reads(cover_prop0).contains(&primer_plan::Read::EntryPresented),
+        "stack prop `presented=e.presented` must record Read::EntryPresented"
+    );
+    let cover_prop1 = primer_plan::StackPropId(t.stack_routes[0].props.start + 1);
+    assert!(
+        plan.stack_prop_reads(cover_prop1).contains(&primer_plan::Read::EntryPresented),
+        "compound stack prop `active=(e.presented and not reduced)` must record Read::EntryPresented"
+    );
+
+    // Non-zero-arg action on `presentationend=` is still refused (missing args -> call.arguments, bound args -> view.event).
+    let bad_arg = src.replace("presentation=\"cover\" presentationend=on_settled", "presentation=\"cover\" presentationend=with_arg");
+    assert_eq!(compile_err_ids(&bad_arg), vec!["call.arguments"]);
+    let bad_bound_arg = src.replace("presentation=\"cover\" presentationend=on_settled", "presentation=\"cover\" presentationend=with_arg(1)");
+    assert_eq!(compile_err_ids(&bad_bound_arg), vec!["view.event"]);
+
+    // `presentation-timing=` remains refused on non-custom/fade routes.
+    let bad_timing = src.replace(
+        "presentation=\"cover\" presentationend=on_settled",
+        "presentation=\"cover\" presentation-timing=\"200ms ease\" presentationend=on_settled",
+    );
+    assert_eq!(compile_err_ids(&bad_timing), vec!["presentation.timing_place"]);
+
+    // `presentationend=` outside stack rows is still refused.
+    let bad_place = src.replace("text \"live\"", "box width=10 height=10 presentationend=on_settled");
+    assert_eq!(compile_err_ids(&bad_place), vec!["view.event"]);
+
+    // Ephemeral `e.presented` is refused in task `when` conditions (direct and transitive via derive)
+    // because task conditions are judged from saved checkpoints.
+    let bad_task_direct = src.replace(
+        "  on opened",
+        "  task watch  when (top(nav)?.presented ?? false)\n    change(on_settled)\n\n  on opened",
+    );
+    assert_eq!(compile_err_ids(&bad_task_direct), vec!["entry.value"]);
+
+    let bad_task_derive = src.replace(
+        "  on opened",
+        "  task watch  when top_ready\n    change(on_settled)\n\n  on opened",
+    );
+    assert_eq!(compile_err_ids(&bad_task_derive), vec!["entry.value"]);
+}

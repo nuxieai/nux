@@ -275,8 +275,8 @@ pub enum Read {
 pub enum Field {
     /// A field of a shape, by position.
     Shape { shape: ShapeId, index: usize },
-    /// What an entry of the stack holds: `e.id`, `e.name`, `e.params`, and
-    /// a parameter read from `e.params`.
+    /// What an entry of the stack holds: `e.id`, `e.name`, `e.params`,
+    /// `e.presented`, and a parameter read from `e.params`.
     Entry(EntryField),
 }
 
@@ -286,6 +286,7 @@ pub enum EntryField {
     Id,
     Name,
     Params,
+    Presented,
     /// A parameter, read from `e.params`: for each route the entry may be,
     /// the route and the parameter's position in its path.
     Param { name: String, at: Vec<(usize, u16)> },

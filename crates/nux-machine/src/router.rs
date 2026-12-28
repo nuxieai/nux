@@ -202,6 +202,7 @@ pub(crate) fn change(op: RouterOp, router: Value, place_value: Option<&Value>) -
         | RouterOp::EntryId
         | RouterOp::EntryRoute
         | RouterOp::EntryParam(_)
+        | RouterOp::EntryPresented
         | RouterOp::Query(_) => return Err(TripKind::BadCode),
     }
     Ok(Value::Record(vec![Value::List(entries), number(next)]))
@@ -446,6 +447,16 @@ pub(crate) fn read(t: &Tables, op: RouterOp, value: &Value) -> Result<Value, Tri
         }
         _ => Err(TripKind::BadCode),
     }
+}
+
+/// Whether `value` (a stack entry) has settled its presentation (`e.presented`),
+/// checked against `settled` (sorted ascending by [`Instance`]).
+pub(crate) fn entry_presented(value: &Value, settled: &[Instance]) -> Result<Value, TripKind> {
+    let (id, _, _, _) = entry(value).ok_or(TripKind::WrongKind {
+        expected: "entry",
+        found: value.kind(),
+    })?;
+    Ok(Value::Bool(settled.binary_search(&Instance(id)).is_ok()))
 }
 
 /// One entry of the stack as the step reads it: its id as its instance,

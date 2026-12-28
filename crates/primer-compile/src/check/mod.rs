@@ -2336,6 +2336,22 @@ pub(super) struct UnsavedRead {
     pub field: Option<usize>,
 }
 
+/// The first read of ephemeral entry presentation state (`e.presented`) that a
+/// saved condition reads (`Checker::reads_presented`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PresentedRead {
+    pub at: Span,
+}
+
+impl Settles for Option<PresentedRead> {
+    const LOOPING: Self = None;
+    const BODILESS: Self = None;
+    const NOTHING: Self = None;
+    fn found(&self) -> bool {
+        self.is_some()
+    }
+}
+
 /// Something only the person's device knows, which the server is never
 /// told: a `resource client`, or a
 /// read of a component (`resource annual = product(…)`) that asks a
@@ -7386,6 +7402,56 @@ impl<'a> Checker<'a> {
                 expr.each_part(&mut |part| {
                     if found.is_none() {
                         found = self.unsaved_read(component, part, walk);
+                    }
+                });
+                found
+            }
+        }
+    }
+
+    /// The first read of ephemeral `e.presented` reachable from `expr` through
+    /// derives, facts, functions, resources, or `match` case bindings.
+    pub(super) fn reads_presented(&self, component: usize, expr: &out::Expr, walk: &mut Prepared<Option<PresentedRead>>) -> Option<PresentedRead> {
+        self.settled_by(component, expr, walk, Self::presented_read)
+    }
+
+    fn presented_read(&self, component: usize, expr: &out::Expr, walk: &mut Prepared<Option<PresentedRead>>) -> Option<PresentedRead> {
+        if !self.meter.charge(1) {
+            return None;
+        }
+        let at = expr.span;
+        let through = |found: Option<PresentedRead>| found.map(|_| PresentedRead { at });
+        match &expr.kind {
+            out::ExprKind::Field {
+                field: out::Field::Entry(out::EntryField::Presented),
+                ..
+            } => Some(PresentedRead { at }),
+            out::ExprKind::Read(read) => match read {
+                out::Read::Derive(index) => through(Self::walked(Walked::Derive(*index), walk)),
+                out::Read::Fact(fact) => through(Self::walked(Walked::Fact(fact.0), walk)),
+                out::Read::Asked(index) => through(Self::walked(Walked::Read(*index), walk)),
+                out::Read::Matched(id) => through(self.walked_matched(*id, walk)),
+                out::Read::State(_)
+                | out::Read::Prop(_)
+                | out::Read::Parameter(_)
+                | out::Read::Value { .. }
+                | out::Read::AppOpen
+                | out::Read::Mutation(_)
+                | out::Read::Let(_)
+                | out::Read::Resource(_) => None,
+            },
+            out::ExprKind::Call(out::Call::Function { function, arguments }) => {
+                let body = through(Self::walked(Walked::Function(function.0), walk));
+                body.or_else(|| self.meter.each(arguments.iter()).find_map(|argument| self.presented_read(component, &argument.value, walk)))
+            }
+            out::ExprKind::Call(
+                out::Call::ReadPending(index) | out::Call::ReadFailed(index) | out::Call::ReadFailure(index) | out::Call::Current(index),
+            ) => through(Self::walked(Walked::Read(*index), walk)),
+            _ => {
+                let mut found = None;
+                expr.each_part(&mut |part| {
+                    if found.is_none() {
+                        found = self.presented_read(component, part, walk);
                     }
                 });
                 found

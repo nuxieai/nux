@@ -1262,6 +1262,42 @@ impl Record {
         &self.state
     }
 
+    /// Whether `instance`'s presentation has settled (`e.presented == true`).
+    pub fn is_presentation_settled(&self, instance: Instance) -> bool {
+        self.state.is_presentation_settled(instance)
+    }
+
+    /// Live stack instances whose presentations have settled (sorted ascending).
+    pub fn settled_presentations(&self) -> &[Instance] {
+        &self.state.settled_presentations
+    }
+
+    /// Restore ephemeral presentation-settled marks for surviving live stack
+    /// instances (e.g. during hot-reload `Adopt`), filtering to instances
+    /// currently present on [`Record::stack`], and recomputing derives so
+    /// presentation-dependent root derives reflect the restored marks before
+    /// view/component reconciliation consumes them.
+    pub fn restore_settled_presentations(&mut self, plan: &Plan, instances: &[Instance]) -> Result<(), Fault> {
+        let live: Vec<Instance> = self.stack().into_iter().map(|on| on.instance).collect();
+        let before = core::mem::take(&mut self.state.settled_presentations);
+        for &inst in instances {
+            if live.contains(&inst) {
+                self.state.mark_presentation_settled(inst);
+            }
+        }
+        if self.ended.is_none() && self.state.settled_presentations != before {
+            let env = Env {
+                now: Record::clock_of(self.now),
+                known: &self.known,
+            };
+            let mut budget = Budget::for_load_with_limits(plan.limits());
+            self.state
+                .rework(plan.tables(), Some(env), false, &mut budget)
+                .map_err(|Failed| budget.take_fault())?;
+        }
+        Ok(())
+    }
+
     pub fn slot(&self, slot: SlotId) -> Option<&Value> {
         self.state.slot(slot)
     }
