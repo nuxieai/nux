@@ -1475,12 +1475,54 @@ fn verify_failing_repro(
 }
 
 fn canonical_causal_prefix(prefix_lines: &[String]) -> String {
-    prefix_lines
-        .iter()
-        .filter(|line| !line.starts_with("expect "))
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut normalized: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(raw) = prefix_lines.get(idx) {
+        let trimmed = raw.trim();
+        idx = idx.saturating_add(1);
+        if trimmed.is_empty() || trimmed.starts_with("expect ") {
+            continue;
+        }
+        if let Some((head, _)) = trimmed.split_once(" answers") {
+            let mut combined = trimmed.to_owned();
+            // Fold multiline `field=value` continuations of an `answers` step.
+            while let Some(next_raw) = prefix_lines.get(idx) {
+                let next = next_raw.trim();
+                let is_continuation = !next.is_empty()
+                    && !next.starts_with("expect ")
+                    && !next.starts_with("given ")
+                    && !next.contains(" answers")
+                    && !next.contains(" fails ")
+                    && next
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|tok| tok.contains('=') || next.starts_with(|c: char| c.is_ascii_alphanumeric()) && next.contains('='));
+                // Only treat lines as continuations when the first token is `<ident>=...`
+                // or `<ident> = ...` (not a step verb like `event`, `tap`, `type`, etc.).
+                let first_word = next.split_whitespace().next().unwrap_or("");
+                let looks_like_field_assign = is_continuation
+                    && (first_word.contains('=')
+                        || next
+                            .strip_prefix(first_word)
+                            .is_some_and(|rest| rest.trim_start().starts_with('=')));
+                if !looks_like_field_assign {
+                    break;
+                }
+                combined.push(' ');
+                combined.push_str(next);
+                idx = idx.saturating_add(1);
+            }
+            let fields = parse_answer_field_literals(&combined);
+            let canonical_args: Vec<String> = fields
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            normalized.push(format!("{} answers {}", head.trim(), canonical_args.join(" ")));
+        } else {
+            normalized.push(trimmed.to_owned());
+        }
+    }
+    normalized.join("\n")
 }
 
 struct StoryExplorer<'a> {
