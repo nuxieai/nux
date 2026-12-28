@@ -2896,20 +2896,38 @@ fn ensure_hook_depth_target(
 #[derive(Default)]
 struct SharedScene3dBuiltinPrewarmState {
     prewarmed_keys: Vec<(TextureFormat, u32)>,
+    shadow_prewarmed: bool,
     eviction_gen: u64,
 }
 
 /// Enqueues asynchronous off-thread compilation of the built-in `scene3d_pbr.rstb`
-/// and `scene3d_shadow.rstb` shader libraries and their canonical Opaque + shadow
+/// and `scene3d_shadow.rstb` shader libraries and their canonical PBR + shadow
 /// PSOs once per `(OreContext, TextureFormat, msaa_samples)` on backends that
 /// support background shader prewarming (e.g. Apple Metal `ContextMetal`).
 ///
-/// Eliminates the synchronous 100–250 ms main-thread compile freeze when a
-/// conditional or secondary-route `<scene3d>` mounts on a warm frame.
+/// Uses the device's default MSAA sample count (`4` when `maxSamples >= 4`, else `1`).
 pub fn prewarm_builtin_scene3d_shaders(
     factory: &mut dyn Factory,
     pbr_rstb: &[u8],
     shadow_rstb: &[u8],
+) -> bool {
+    prewarm_builtin_scene3d_shaders_for_samples(factory, pbr_rstb, shadow_rstb, 4)
+}
+
+/// Enqueues asynchronous off-thread compilation of the built-in `scene3d_pbr.rstb`
+/// (Opaque, AlphaBlend, Instanced Opaque, Instanced AlphaBlend) and
+/// `scene3d_shadow.rstb` (Single, Instanced) shader libraries and PSOs for
+/// `requested_samples` (clamped to `4` if `maxSamples >= 4 && requested_samples >= 4`,
+/// else `1`).
+///
+/// Eliminates the synchronous 100–250 ms main-thread compile freeze when a
+/// conditional or secondary-route `<scene3d>` mounts on a warm frame or falls
+/// back to `1x` MSAA under the 64 MiB Scene3D GPU budget.
+pub fn prewarm_builtin_scene3d_shaders_for_samples(
+    factory: &mut dyn Factory,
+    pbr_rstb: &[u8],
+    shadow_rstb: &[u8],
+    requested_samples: u32,
 ) -> bool {
     let Some(prewarm_ore) = crate::scene3d_runner::resolve_prewarm_ore(factory) else {
         return false;
@@ -2933,22 +2951,28 @@ pub fn prewarm_builtin_scene3d_shaders(
     if !supports {
         return false;
     }
-    let msaa_samples = if max_samples >= 4 { 4u32 } else { 1u32 };
+    let msaa_samples = if max_samples >= 4 && requested_samples >= 4 {
+        4u32
+    } else {
+        1u32
+    };
     let key = (target_format, msaa_samples);
     let state = prewarm_ore
         .borrow()
         .contextBase()
         .sharedCache::<SharedScene3dBuiltinPrewarmState>();
-    {
+    let shadow_already_warmed = {
         let mut st = state.borrow_mut();
         if st.eviction_gen != eviction_gen {
             st.prewarmed_keys.clear();
+            st.shadow_prewarmed = false;
             st.eviction_gen = eviction_gen;
         }
         if st.prewarmed_keys.contains(&key) {
             return true;
         }
-    }
+        st.shadow_prewarmed
+    };
     if !has_capacity {
         return false;
     }
@@ -2970,10 +2994,18 @@ pub fn prewarm_builtin_scene3d_shaders(
                 .or_else(|| artifact.entries().iter().find(|e| e.stage == stage))
                 .map(|e| e.physical_entry_point.clone())
         };
+    let alpha_blend_state = BlendState {
+        srcColor: BlendFactor::srcAlpha,
+        dstColor: BlendFactor::oneMinusSrcAlpha,
+        colorOp: BlendOp::add,
+        srcAlpha: BlendFactor::one,
+        dstAlpha: BlendFactor::oneMinusSrcAlpha,
+        alphaOp: BlendOp::add,
+    };
 
     let mut all_admitted = true;
     let mut pbr_ready = false;
-    let mut shadow_ready = false;
+    let mut shadow_ready = shadow_already_warmed;
     if let Ok(pbr_art) =
         crate::scene3d_runner::decode_builtin_scene3d_pbr_artifact(pbr_rstb, profile)
         && let Some(src) = extract_source(&pbr_art)
@@ -3011,9 +3043,10 @@ pub fn prewarm_builtin_scene3d_shaders(
         {
             all_admitted = false;
         }
-        // Also warm AlphaBlend non-instanced + Opaque instanced PBR variants on
-        // the same already-admitted `scene3d_pbr.rstb` library so transparent
-        // PBR meshes and instanced batches incur zero warm PSO compiles.
+        // Also warm AlphaBlend non-instanced + Opaque/AlphaBlend instanced PBR
+        // variants on the same already-admitted `scene3d_pbr.rstb` library so
+        // transparent PBR meshes, instanced batches, and instanced contact
+        // shadows incur zero warm PSO compiles.
         if all_admitted {
             let alpha_blend_hint = ShaderPrewarmPipelineHint {
                 vertex_entry: vs_entry,
@@ -3022,14 +3055,7 @@ pub fn prewarm_builtin_scene3d_shaders(
                 color_targets: vec![ColorTargetState {
                     format: target_format,
                     blendEnabled: true,
-                    blend: BlendState {
-                        srcColor: BlendFactor::srcAlpha,
-                        dstColor: BlendFactor::oneMinusSrcAlpha,
-                        colorOp: BlendOp::add,
-                        srcAlpha: BlendFactor::one,
-                        dstAlpha: BlendFactor::oneMinusSrcAlpha,
-                        alphaOp: BlendOp::add,
-                    },
+                    blend: alpha_blend_state,
                     writeMask: ColorWriteMask::all,
                 }],
                 depth_format: TextureFormat::depth32float,
@@ -3065,9 +3091,9 @@ pub fn prewarm_builtin_scene3d_shaders(
                 attributes: inst_attrs,
             };
             let inst_hint = ShaderPrewarmPipelineHint {
-                vertex_entry: vs_inst_entry,
-                fragment_entry: fs_entry,
-                vertex_buffers: vec![vb_hint, inst_vb_hint],
+                vertex_entry: vs_inst_entry.clone(),
+                fragment_entry: fs_entry.clone(),
+                vertex_buffers: vec![vb_hint.clone(), inst_vb_hint.clone()],
                 color_targets: vec![ColorTargetState {
                     format: target_format,
                     blendEnabled: false,
@@ -3085,16 +3111,42 @@ pub fn prewarm_builtin_scene3d_shaders(
             {
                 all_admitted = false;
             }
+            if all_admitted {
+                let inst_alpha_hint = ShaderPrewarmPipelineHint {
+                    vertex_entry: vs_inst_entry,
+                    fragment_entry: fs_entry,
+                    vertex_buffers: vec![vb_hint, inst_vb_hint],
+                    color_targets: vec![ColorTargetState {
+                        format: target_format,
+                        blendEnabled: true,
+                        blend: alpha_blend_state,
+                        writeMask: ColorWriteMask::all,
+                    }],
+                    depth_format: TextureFormat::depth32float,
+                    sample_count: msaa_samples,
+                    label: Some("nuxie.scene3d.pbr".to_owned()),
+                    speculative: false,
+                };
+                if !prewarm_ore
+                    .borrow_mut()
+                    .prewarmShaderSource(src, Some(&inst_alpha_hint))
+                {
+                    all_admitted = false;
+                }
+            }
         }
     }
 
+    let mut admitted_shadow = false;
     if all_admitted
+        && !shadow_already_warmed
         && let Ok(shadow_art) =
             crate::scene3d_runner::decode_builtin_scene3d_shadow_artifact(shadow_rstb, profile)
         && let Some(src) = extract_source(&shadow_art)
         && let Some(vs_entry) = pick_entry(&shadow_art, GpuCanvasShaderStage::Vertex, "vs_main")
     {
         shadow_ready = true;
+        admitted_shadow = true;
         let fs_entry = pick_entry(&shadow_art, GpuCanvasShaderStage::Fragment, "fs_main");
         let shadow_vb_hint = ShaderPrewarmVertexBufferHint {
             stride: crate::SCENE3D_VERTEX_STRIDE,
@@ -3180,7 +3232,12 @@ pub fn prewarm_builtin_scene3d_shaders(
         let mut st = state.borrow_mut();
         if st.eviction_gen != final_eviction_gen {
             st.prewarmed_keys.clear();
+            // If an eviction occurred during a PBR-only pass (shadow was not
+            // re-admitted in this call), re-verify shadow on next eviction check.
+            st.shadow_prewarmed = admitted_shadow;
             st.eviction_gen = final_eviction_gen;
+        } else {
+            st.shadow_prewarmed = true;
         }
         if !st.prewarmed_keys.contains(&key) {
             st.prewarmed_keys.push(key);

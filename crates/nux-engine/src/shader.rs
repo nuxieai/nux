@@ -275,6 +275,13 @@ pub struct ShaderEntry {
 }
 
 const MAX_SHADER_PASSES: usize = 8;
+/// Maximum combined mounted + deferred 2D shader variants prewarmed by a single
+/// `ShaderTable` on an async prewarm backend. Kept strictly below Metal's
+/// `MAX_PREWARMED_METAL_LIBRARIES` (128) with headroom for built-in Scene3D,
+/// `Scene3dTable` deferred materials (capped at 48), and CSS filters so
+/// deferred-route prewarming of an oversized scene can never wrap the backend
+/// LRU and evict live mounted shaders.
+const MAX_DEFERRED_SHADER_PREWARM_WORKING_SET: usize = 64;
 pub(crate) const MAX_SHADER_AGGREGATE_TARGET_BYTES: u64 = RENDER_MAX_SHADER_AGGREGATE_TARGET_BYTES;
 
 /// Statistics returned by [`ShaderTable::advance`].
@@ -299,6 +306,7 @@ pub struct ShaderTable {
     node_to_shader: CompactFastU64U32Map<NodeIdx, ShaderId>,
     gpu_cache: ShaderHookGpuCache,
     prewarmed_assets: CompactFastU64HashSet<u64>,
+    deferred_prewarm_done: bool,
     last_prewarm_ore: Option<WeakOreContextHandle>,
     last_prewarm_eviction_gen: u64,
     pixel_ratio: f32,
@@ -327,6 +335,7 @@ impl ShaderTable {
             node_to_shader: CompactFastU64U32Map::new(),
             gpu_cache: ShaderHookGpuCache::new(),
             prewarmed_assets: CompactFastU64HashSet::new(),
+            deferred_prewarm_done: false,
             last_prewarm_ore: None,
             last_prewarm_eviction_gen: 0,
             pixel_ratio: 1.0,
@@ -360,17 +369,6 @@ impl ShaderTable {
                     .prewarmed_assets
                     .contains(&Self::prewarm_key(asset_id, geom_tag, true))
         })
-    }
-
-    #[inline]
-    fn is_asset_mounted(&self, asset_id: u32) -> bool {
-        self.shaders
-            .iter()
-            .any(|s| s.alive && s.asset_id == Some(asset_id))
-            || self
-                .passes
-                .iter()
-                .any(|p| p.alive && p.asset_id == Some(asset_id))
     }
 
     fn prepare_prewarm_context(
@@ -409,10 +407,12 @@ impl ShaderTable {
                 self.gpu_cache.clear();
             }
             self.prewarmed_assets.clear();
+            self.deferred_prewarm_done = false;
             self.last_prewarm_ore = Some(identity_ore);
             self.last_prewarm_eviction_gen = eviction_gen;
         } else if supports_async && eviction_gen != self.last_prewarm_eviction_gen {
             self.prewarmed_assets.clear();
+            self.deferred_prewarm_done = false;
             self.last_prewarm_eviction_gen = eviction_gen;
         }
         if supports_async && !target_ore.borrow().hasShaderPrewarmCapacity() {
@@ -428,12 +428,14 @@ impl ShaderTable {
         supports_async: bool,
         eviction_gen: u64,
         candidates: Vec<(u32, Option<ShaderGeometryKind>, u8, bool)>,
-    ) {
+    ) -> (bool, bool) {
         if candidates.is_empty() {
-            return;
+            return (true, false);
         }
         if supports_async {
-            let mut newly_admitted: Vec<u64> = Vec::with_capacity(candidates.len());
+            let mut current_gen = eviction_gen;
+            let mut all_admitted = true;
+            let mut any_eviction = false;
             for (asset_id, geom_override, geom_tag, depth) in candidates {
                 let admitted = if let Some(asset) = self.assets.get(&asset_id) {
                     ShaderHookGpuCache::prewarm_asset_async(
@@ -449,23 +451,27 @@ impl ShaderTable {
                 } else {
                     true
                 };
-                if admitted {
-                    newly_admitted.push(Self::prewarm_key(asset_id, geom_tag, depth));
-                } else {
+                if !admitted {
                     // Bounded background prewarm queue is temporarily full; retry remaining
                     // assets on the next frame instead of dropping them permanently.
+                    all_admitted = false;
                     break;
                 }
+                let after_gen = target_ore.borrow().shaderPrewarmEvictionGeneration();
+                if after_gen != current_gen {
+                    // An eviction occurred while admitting this item: earlier entries
+                    // (from prior frames OR earlier in this batch) may have been evicted,
+                    // so drop them before recording only this just-admitted MRU item.
+                    self.prewarmed_assets.clear();
+                    self.deferred_prewarm_done = false;
+                    current_gen = after_gen;
+                    self.last_prewarm_eviction_gen = current_gen;
+                    any_eviction = true;
+                }
+                self.prewarmed_assets
+                    .insert(Self::prewarm_key(asset_id, geom_tag, depth));
             }
-            let final_eviction_gen = target_ore.borrow().shaderPrewarmEvictionGeneration();
-            if final_eviction_gen != eviction_gen {
-                self.prewarmed_assets.clear();
-                self.last_prewarm_eviction_gen = final_eviction_gen;
-            }
-            for key in newly_admitted {
-                self.prewarmed_assets.insert(key);
-            }
-            return;
+            return (all_admitted, any_eviction);
         }
 
         for (asset_id, geom_override, geom_tag, depth) in candidates {
@@ -483,6 +489,7 @@ impl ShaderTable {
             self.prewarmed_assets
                 .insert(Self::prewarm_key(asset_id, geom_tag, depth));
         }
+        (true, false)
     }
 
     /// Pre-compiles or asynchronously prewarms ORE pipelines for live mounted
@@ -495,6 +502,7 @@ impl ShaderTable {
             return;
         };
         let mut mounted: Vec<(u32, Option<ShaderGeometryKind>, u8, bool)> = Vec::new();
+        let mut seen_keys: CompactFastU64HashSet<u64> = CompactFastU64HashSet::new();
         for s in &self.shaders {
             if !s.alive {
                 continue;
@@ -514,43 +522,65 @@ impl ShaderTable {
                 .then_some(s.geometry_kind);
             let geom_tag = Self::effective_geom_tag(&asset.interface, geom_override);
             let key = Self::prewarm_key(aid, geom_tag, depth);
-            if self.prewarmed_assets.contains(&key) {
-                continue;
-            }
-            if !mounted
-                .iter()
-                .any(|&(id, _, gt, d)| id == aid && gt == geom_tag && d == depth)
-            {
+            if !self.prewarmed_assets.contains(&key) && seen_keys.insert(key) {
                 mounted.push((aid, geom_override, geom_tag, depth));
             }
         }
-        for p in &self.passes {
-            if !p.alive {
-                continue;
+        if !self.passes.is_empty() {
+            // Mirror `draw_shader_inner`'s `(pass_order, pass_idx)` ordering:
+            // the first ordered child pass of a depth-enabled `Surface` inherits
+            // `depth = true` while using its own interface geometry (`None`).
+            let mut first_pass_by_owner: CompactU64HashMap<u32, (u32, usize)> =
+                CompactU64HashMap::new();
+            for (pass_idx, p) in self.passes.iter().enumerate() {
+                if !p.alive || p.asset_id.is_none() {
+                    continue;
+                }
+                let owner_key = p.owner.0;
+                let ord = (p.pass_order, pass_idx);
+                match first_pass_by_owner.get_mut(&owner_key) {
+                    Some(cur) => {
+                        if ord < *cur {
+                            *cur = ord;
+                        }
+                    }
+                    None => {
+                        first_pass_by_owner.insert(owner_key, ord);
+                    }
+                }
             }
-            let Some(aid) = p.asset_id else {
-                continue;
-            };
-            let Some(asset) = self.assets.get(&aid) else {
-                continue;
-            };
-            if asset.interface.hook_kind == ShaderHookKind::Material3d {
-                continue;
-            }
-            let geom_tag = Self::effective_geom_tag(&asset.interface, None);
-            let key = Self::prewarm_key(aid, geom_tag, false);
-            if self.prewarmed_assets.contains(&key) {
-                continue;
-            }
-            if !mounted
-                .iter()
-                .any(|&(id, _, gt, d)| id == aid && gt == geom_tag && !d)
-            {
-                mounted.push((aid, None, geom_tag, false));
+            for (pass_idx, p) in self.passes.iter().enumerate() {
+                if !p.alive {
+                    continue;
+                }
+                let Some(aid) = p.asset_id else {
+                    continue;
+                };
+                let Some(asset) = self.assets.get(&aid) else {
+                    continue;
+                };
+                if asset.interface.hook_kind == ShaderHookKind::Material3d {
+                    continue;
+                }
+                let is_first_pass = first_pass_by_owner
+                    .get(&p.owner.0)
+                    .is_some_and(|&(_, first_idx)| first_idx == pass_idx);
+                let owner_wants_depth = is_first_pass
+                    && self
+                        .shader(p.owner)
+                        .is_some_and(|owner| owner.role == ShaderNodeRole::Surface && owner.depth);
+                let child_depth =
+                    owner_wants_depth && asset.interface.hook_kind != ShaderHookKind::Paint;
+                let geom_tag = Self::effective_geom_tag(&asset.interface, None);
+                let key = Self::prewarm_key(aid, geom_tag, child_depth);
+                if !self.prewarmed_assets.contains(&key) && seen_keys.insert(key) {
+                    mounted.push((aid, None, geom_tag, child_depth));
+                }
             }
         }
         mounted.sort_unstable_by_key(|&(aid, _, geom_tag, depth)| (aid, geom_tag, depth));
-        self.run_prewarm_candidates(factory, &target_ore, supports_async, eviction_gen, mounted);
+        let _ =
+            self.run_prewarm_candidates(factory, &target_ore, supports_async, eviction_gen, mounted);
     }
 
     /// Pre-compiles or asynchronously prewarms ORE pipelines for unmounted
@@ -562,19 +592,68 @@ impl ShaderTable {
         else {
             return;
         };
+        if self.deferred_prewarm_done {
+            return;
+        }
+        let async_budget = if supports_async {
+            let rem = MAX_DEFERRED_SHADER_PREWARM_WORKING_SET
+                .saturating_sub(self.prewarmed_assets.len());
+            if rem == 0 {
+                self.deferred_prewarm_done = true;
+                return;
+            }
+            Some(rem)
+        } else {
+            None
+        };
+        let mut mounted_ids: Option<CompactFastU64HashSet<u64>> = None;
         let mut deferred: Vec<(u32, Option<ShaderGeometryKind>, u8, bool)> = Vec::new();
         for (aid, asset) in self.assets.iter() {
             if asset.interface.hook_kind == ShaderHookKind::Material3d {
                 continue;
             }
-            if self.is_asset_mounted(aid) || self.has_any_prewarmed_variant(aid) {
+            // Fast O(1) check before lazily building the mounted-ID hash set.
+            if self.has_any_prewarmed_variant(aid) {
+                continue;
+            }
+            let mounted = mounted_ids.get_or_insert_with(|| {
+                let mut set = CompactFastU64HashSet::new();
+                for s in &self.shaders {
+                    if s.alive
+                        && let Some(id) = s.asset_id
+                    {
+                        set.insert(u64::from(id));
+                    }
+                }
+                for p in &self.passes {
+                    if p.alive
+                        && let Some(id) = p.asset_id
+                    {
+                        set.insert(u64::from(id));
+                    }
+                }
+                set
+            });
+            if mounted.contains(&u64::from(aid)) {
                 continue;
             }
             let geom_tag = Self::effective_geom_tag(&asset.interface, None);
             deferred.push((aid, None, geom_tag, false));
         }
         deferred.sort_unstable_by_key(|&(aid, _, _, _)| aid);
-        self.run_prewarm_candidates(factory, &target_ore, supports_async, eviction_gen, deferred);
+        if let Some(budget) = async_budget {
+            deferred.truncate(budget);
+        }
+        let (all_admitted, any_eviction) = self.run_prewarm_candidates(
+            factory,
+            &target_ore,
+            supports_async,
+            eviction_gen,
+            deferred,
+        );
+        if all_admitted && !any_eviction {
+            self.deferred_prewarm_done = true;
+        }
     }
 
     /// Pre-compiles or asynchronously prewarms ORE pipelines for registered
@@ -699,6 +778,7 @@ impl ShaderTable {
             self.prewarmed_assets
                 .remove(&Self::prewarm_key(asset_id, geom_tag, true));
         }
+        self.deferred_prewarm_done = false;
         if !name.is_empty() {
             self.asset_names.insert(name.clone(), asset_id);
         }
@@ -867,6 +947,7 @@ impl ShaderTable {
         entry.glyph_states.clear();
         entry.last_cached_render = None;
         entry.last_rendered_size = None;
+        self.deferred_prewarm_done = false;
         self.free_shaders.push(id);
     }
 
@@ -1118,6 +1199,7 @@ impl ShaderTable {
         }
         pass.alive = false;
         let owner = pass.owner;
+        self.deferred_prewarm_done = false;
         self.free_passes.push(pass_id);
         if let Some(s) = self.shaders.get_mut(owner.as_usize()) {
             s.pass_states.remove(&pass_id);
@@ -4517,5 +4599,380 @@ mod tests {
             "Route 2 switch must incur 0 synchronous Metal PSO compiles"
         );
         assert_eq!(ShaderHookGpuCache::shared_cache_len(&ore_handle), 1);
+    }
+
+    #[test]
+    fn prewarm_handles_first_child_pass_depth_mid_batch_eviction_and_deferred_working_set_cap() {
+        use nux_ore_metal::context::{
+            Context, ContextApi, FrameDescriptor, ShaderPrewarmPipelineHint, ShaderTarget,
+        };
+        use nux_ore_metal::gpu_resource::AnyResourceHandle;
+        use nux_ore_metal::render_pass::RenderPassApi;
+        use nux_ore_metal::types::{
+            BindGroupDesc, BindGroupLayoutDesc, BufferDesc, Features, PipelineDesc,
+            RenderPassDesc, SamplerDesc, ShaderModuleDesc, TextureDesc, TextureFormat,
+            TextureViewDesc,
+        };
+        use nux_render_api::shader_asset::{
+            RSTB_VERSION, WGSL_BINDING_MAP_TARGET, WGSL_SOURCE_TARGET,
+        };
+        use nux_render_api::{
+            ColorInt, FillRule, Material3dFlags, NUX_INTERFACE_SECTION, NullFactory, RenderBuffer,
+            RenderBufferFlags, RenderBufferType, RenderPath, RenderShader, ShaderReadFlags,
+            encode_shader_interface,
+        };
+        use std::cell::{Cell, RefCell};
+        use std::ffi::c_void;
+
+        struct SpyOre {
+            base: Context,
+            eviction_gen: Rc<Cell<u64>>,
+            evict_on_tag: Rc<RefCell<Option<String>>>,
+            admitted: Rc<RefCell<Vec<(String, usize, bool)>>>,
+        }
+        #[allow(non_snake_case)]
+        impl ContextApi for SpyOre {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn features(&self) -> Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, message: &str) {
+                self.base.setLastError(message);
+            }
+            fn makeBuffer(&mut self, _: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTexture(&mut self, _: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTextureViewImpl(&mut self, _: &TextureViewDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeShaderModule(&mut self, _: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                _: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makePipeline(
+                &mut self,
+                _: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroup(&mut self, _: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                None
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            #[allow(unsafe_code)]
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                None
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                ShaderTarget::wgsl
+            }
+            fn supportsShaderPrewarm(&self) -> bool {
+                true
+            }
+            fn hasShaderPrewarmCapacity(&self) -> bool {
+                true
+            }
+            fn shaderPrewarmEvictionGeneration(&self) -> u64 {
+                self.eviction_gen.get()
+            }
+            fn prewarmShaderSource(
+                &mut self,
+                code: &[u8],
+                hint: Option<&ShaderPrewarmPipelineHint>,
+            ) -> bool {
+                let tag = std::str::from_utf8(code)
+                    .unwrap_or("")
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                if self.evict_on_tag.borrow().as_deref() == Some(tag.as_str()) {
+                    self.eviction_gen.set(self.eviction_gen.get() + 1);
+                    *self.evict_on_tag.borrow_mut() = None;
+                }
+                let (vbs, has_depth) = hint.map_or((0, false), |h| {
+                    (
+                        h.vertex_buffers.len(),
+                        h.depth_format == TextureFormat::depth32float,
+                    )
+                });
+                self.admitted.borrow_mut().push((tag, vbs, has_depth));
+                true
+            }
+        }
+
+        struct OreFactory {
+            inner: NullFactory,
+            ore: OreContextHandle,
+        }
+        impl Factory for OreFactory {
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                Some(Rc::clone(&self.ore))
+            }
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, c, st)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, c, st)
+            }
+            fn make_render_path(
+                &mut self,
+                p: nux_render_api::RawPath,
+                fr: FillRule,
+            ) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(p, fr)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn nux_render_api::RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                b: &[u8],
+            ) -> Result<Box<dyn RenderImage>, nux_render_api::ImageDecodeError> {
+                self.inner.decode_image(b)
+            }
+        }
+
+        let build_envelope = |tag: &str| -> Vec<u8> {
+            let iface = ShaderInterface {
+                hook_kind: ShaderHookKind::Surface,
+                geometry: ShaderGeometryKind::Quad,
+                reads: ShaderReadFlags::default(),
+                ubo_size: 0,
+                fields: Vec::new(),
+                textures: Vec::new(),
+                passes: Vec::new(),
+                material_flags: Material3dFlags::default(),
+            };
+            let nxif = encode_shader_interface(&iface).unwrap();
+            let src = format!("// {tag}\n@vertex fn vs_main() {{}} @fragment fn fs_main() {{}}");
+            let mut wgsl_container = Vec::new();
+            wgsl_container.push(2u8);
+            for (stage, name) in [(0u8, b"vs_main" as &[u8]), (1u8, b"fs_main" as &[u8])] {
+                wgsl_container.push(stage);
+                wgsl_container.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                wgsl_container.extend_from_slice(name);
+                wgsl_container.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                wgsl_container.extend_from_slice(name);
+            }
+            wgsl_container.extend_from_slice(&(src.len() as u32).to_le_bytes());
+            wgsl_container.extend_from_slice(src.as_bytes());
+            let binding_map: [u8; 12] = [3, 2, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let variants: &[(u8, &[u8])] = &[
+                (WGSL_SOURCE_TARGET, wgsl_container.as_slice()),
+                (WGSL_BINDING_MAP_TARGET, binding_map.as_slice()),
+            ];
+            let sections: &[(u8, &[u8])] = &[(NUX_INTERFACE_SECTION, nxif.as_slice())];
+            let mut out = vec![0u8];
+            out.extend_from_slice(&RSTB_MAGIC.to_le_bytes());
+            out.extend_from_slice(&RSTB_VERSION.to_le_bytes());
+            out.push(variants.len() as u8);
+            out.push(sections.len() as u8);
+            let mut offset = 0u32;
+            for &(target, blob) in variants {
+                out.push(target);
+                out.extend_from_slice(&offset.to_le_bytes());
+                out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+                offset = offset.saturating_add(blob.len() as u32);
+            }
+            for &(sect_tag, payload) in sections {
+                out.push(sect_tag);
+                out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+                out.extend_from_slice(payload);
+            }
+            for &(_, blob) in variants {
+                out.extend_from_slice(blob);
+            }
+            out
+        };
+
+        // 1. First ordered child pass of a depth=true Surface must warm WITH depth=true
+        //    and its interface geometry (Quad, 0 VBs) even when the parent shares the same
+        //    asset with a Grid override (1 VB); second ordered pass must warm depth=false.
+        let mut table = ShaderTable::new();
+        table
+            .register_shader_asset(1, "shared.wgsl", build_envelope("shared"))
+            .unwrap();
+        table
+            .register_shader_asset(2, "post.wgsl", build_envelope("post"))
+            .unwrap();
+        let owner = table.alloc_shader(NodeIdx(10), NodeIdx::NONE, ShaderNodeRole::Surface);
+        table.set_shader_property(owner, PROP_SHADER_DRAWABLE_ASSET_ID, BorrowedValue::Unsigned(1));
+        table.set_shader_property(owner, PROP_SHADER_DRAWABLE_DEPTH, BorrowedValue::Bool(true));
+        table.set_shader_property(
+            owner,
+            PROP_SHADER_DRAWABLE_GEOMETRY_KIND,
+            BorrowedValue::Unsigned(ShaderGeometryKind::Grid as u32),
+        );
+        // Allocate higher pass_order FIRST to verify ordering by `(pass_order, pass_idx)`.
+        let p_second = table.alloc_pass(NodeIdx(11), owner);
+        table.set_pass_property(p_second, PROP_SHADER_PASS_ASSET_ID, BorrowedValue::Unsigned(2));
+        table.set_pass_property(p_second, PROP_SHADER_PASS_ORDER, BorrowedValue::Unsigned(20));
+        let p_first = table.alloc_pass(NodeIdx(12), owner);
+        table.set_pass_property(p_first, PROP_SHADER_PASS_ASSET_ID, BorrowedValue::Unsigned(1));
+        table.set_pass_property(p_first, PROP_SHADER_PASS_ORDER, BorrowedValue::Unsigned(5));
+
+        let ev_gen = Rc::new(Cell::new(0u64));
+        let evict_on = Rc::new(RefCell::new(None));
+        let admitted = Rc::new(RefCell::new(Vec::new()));
+        let ore: OreContextHandle = Rc::new(RefCell::new(SpyOre {
+            base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+            eviction_gen: Rc::clone(&ev_gen),
+            evict_on_tag: Rc::clone(&evict_on),
+            admitted: Rc::clone(&admitted),
+        }));
+        let mut fac = OreFactory {
+            inner: NullFactory,
+            ore,
+        };
+
+        table.prewarm_mounted_assets(&mut fac);
+        assert_eq!(
+            *admitted.borrow(),
+            vec![
+                ("// shared".to_owned(), 0, true), // first ordered child pass: Quad + depth=true
+                ("// shared".to_owned(), 1, true), // parent Surface: Grid + depth=true
+                ("// post".to_owned(), 0, false),  // second ordered child pass: Quad + depth=false
+            ],
+            "first ordered child pass must warm with depth=true and interface Quad geometry alongside parent Grid+depth"
+        );
+
+        // 2. Mid-batch eviction must NOT retain items admitted earlier in the SAME batch!
+        let mut ev_table = ShaderTable::new();
+        ev_table
+            .register_shader_asset(1, "a.wgsl", build_envelope("a"))
+            .unwrap();
+        ev_table
+            .register_shader_asset(2, "b.wgsl", build_envelope("b"))
+            .unwrap();
+        let sa = ev_table.alloc_shader(NodeIdx(1), NodeIdx::NONE, ShaderNodeRole::Surface);
+        ev_table.set_shader_property(sa, PROP_SHADER_DRAWABLE_ASSET_ID, BorrowedValue::Unsigned(1));
+        let sb = ev_table.alloc_shader(NodeIdx(2), NodeIdx::NONE, ShaderNodeRole::Surface);
+        ev_table.set_shader_property(sb, PROP_SHADER_DRAWABLE_ASSET_ID, BorrowedValue::Unsigned(2));
+
+        admitted.borrow_mut().clear();
+        *evict_on.borrow_mut() = Some("// b".to_owned());
+        ev_table.prewarm_mounted_assets(&mut fac);
+        assert!(
+            !ev_table
+                .prewarmed_assets
+                .contains(&ShaderTable::prewarm_key(1, 0, false)),
+            "earlier batch item A must not stay marked warm when later item B triggered an eviction"
+        );
+        assert!(
+            ev_table
+                .prewarmed_assets
+                .contains(&ShaderTable::prewarm_key(2, 0, false)),
+            "just-admitted MRU item B must stay marked warm at the new eviction generation"
+        );
+        // Next frame re-validates A cleanly without re-submitting B!
+        admitted.borrow_mut().clear();
+        ev_table.prewarm_mounted_assets(&mut fac);
+        assert_eq!(*admitted.borrow(), vec![("// a".to_owned(), 0, false)]);
+
+        // 3. Oversized deferred shader roster is capped at MAX_DEFERRED_SHADER_PREWARM_WORKING_SET
+        //    so deferred routes cannot wrap Metal's 128-library LRU and evict mounted shaders.
+        let mut big_table = ShaderTable::new();
+        for id in 1u32..=90u32 {
+            big_table
+                .register_shader_asset(id, format!("s{id}.wgsl"), build_envelope(&format!("s{id}")))
+                .unwrap();
+        }
+        for mounted_id in [89u32, 90u32] {
+            let sid = big_table.alloc_shader(
+                NodeIdx(mounted_id),
+                NodeIdx::NONE,
+                ShaderNodeRole::Surface,
+            );
+            big_table.set_shader_property(
+                sid,
+                PROP_SHADER_DRAWABLE_ASSET_ID,
+                BorrowedValue::Unsigned(mounted_id),
+            );
+        }
+        admitted.borrow_mut().clear();
+        big_table.prewarm_registered_assets(&mut fac);
+        assert_eq!(
+            admitted.borrow().len(),
+            MAX_DEFERRED_SHADER_PREWARM_WORKING_SET,
+            "mounted + deferred prewarms must be capped at MAX_DEFERRED_SHADER_PREWARM_WORKING_SET"
+        );
+        assert!(
+            big_table
+                .prewarmed_assets
+                .contains(&ShaderTable::prewarm_key(89, 0, false))
+                && big_table
+                    .prewarmed_assets
+                    .contains(&ShaderTable::prewarm_key(90, 0, false)),
+            "all mounted shaders must be admitted ahead of capped deferred shaders"
+        );
+        assert!(big_table.deferred_prewarm_done);
+        // Next frame is O(1) zero-work no-op (zero thrash!).
+        big_table.prewarm_registered_assets(&mut fac);
+        assert_eq!(admitted.borrow().len(), MAX_DEFERRED_SHADER_PREWARM_WORKING_SET);
     }
 }
