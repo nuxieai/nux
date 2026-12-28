@@ -2406,8 +2406,13 @@ impl ShaderTable {
                 let c = canvas.borrow();
                 (c.width().max(1), c.height().max(1))
             };
-            let (aw, ah) = layer_active_px.unwrap_or((bw, bh));
-            frame.set_layer_subrect(aw, ah, bw, bh);
+            if let Some((aw, ah)) = layer_active_px
+                && (aw < bw || ah < bh)
+            {
+                frame.set_layer_subrect(aw, ah, bw, bh);
+            } else {
+                frame.reset_layer_subrect();
+            }
         }
         let (
             asset_id,

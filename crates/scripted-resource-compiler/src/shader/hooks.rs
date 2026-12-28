@@ -2408,6 +2408,16 @@ fn rewrite_layer_subrect_samples(authored_body: &str) -> Option<String> {
     {
         return None;
     }
+    // Bail out if the shader defines a user function shadowing any WGSL texture
+    // sampling built-in so we never rewrite user helper calls.
+    for line in stripped.lines() {
+        if matches!(
+            extract_fn_decl_name(line),
+            Some("textureSample" | "textureSampleLevel" | "textureSampleBias" | "textureSampleGrad")
+        ) {
+            return None;
+        }
+    }
 
     let bytes = authored_body.as_bytes();
     let len = bytes.len();

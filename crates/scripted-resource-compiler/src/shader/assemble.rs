@@ -679,6 +679,31 @@ fn parse_and_reflect_hook(
         &prepared.passes,
         prepared.material_directive,
     )?;
+    if prepared.rewrote_layer_subrect && !interface.reads.supports_layer_subrect {
+        // IR verification rejected sub-rect safety (e.g. a user function shadowed
+        // `textureSample` and passed `nux_layer` as an argument). Discard the
+        // textual rewrite so the published shader preserves 100% unmodified authored
+        // coordinates and the original 8-field `NuxFrame` struct.
+        let fallback = prepare_hook_wgsl_without_layer_subrect(authored, hook, geometry)?;
+        let (fb_module, fb_info) = parse_and_validate_prepared_hook(authored, &fallback)?;
+        if fb_module.entry_points.is_empty() {
+            return Err(ShaderAssemblyError(
+                "WGSL hook module does not declare an entry point".into(),
+            ));
+        }
+        validate_hook_stage_interface(&fb_module, geometry, &fallback.passes)?;
+        let fb_interface = reflect_shader_interface(
+            &fb_module,
+            &fb_info,
+            hook,
+            geometry,
+            fallback.has_inputs_struct,
+            &fallback.annotations,
+            &fallback.passes,
+            fallback.material_directive,
+        )?;
+        return Ok((fallback.wgsl, fb_module, fb_info, fb_interface));
+    }
     Ok((prepared.wgsl, module, info, interface))
 }
 
@@ -715,7 +740,7 @@ pub(crate) fn reassemble_validated_hook_rstb(
     } else {
         crate::shader::hooks::ParsedMaterial3dDirective::default()
     };
-    let derived = reflect_shader_interface(
+    let mut derived = reflect_shader_interface(
         &module,
         &info,
         claimed_interface.hook_kind,
@@ -725,6 +750,14 @@ pub(crate) fn reassemble_validated_hook_rstb(
         &declared_passes,
         material_directive,
     )?;
+    // Legacy artifacts compiled before `supports_layer_subrect` (bit 6) existed
+    // leave bit 6 clear even for layer-independent `LayerEffect` shaders. Lowering
+    // `derived` to `false` when `claimed` is `false` preserves canonical validation
+    // of legacy artifacts (strictly safer exact-size capture at runtime), while
+    // claiming `true` still requires full compiler IR proof (`derived == true`).
+    if !claimed_interface.reads.supports_layer_subrect && derived.reads.supports_layer_subrect {
+        derived.reads.supports_layer_subrect = false;
+    }
     if &derived != claimed_interface {
         return Err(ShaderAssemblyError(
             "NXIF shader interface section does not match the embedded hook WGSL".into(),

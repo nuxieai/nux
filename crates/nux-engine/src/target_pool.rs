@@ -181,6 +181,28 @@ impl OffscreenTargetPool {
             }
         }
         self.available = bounded;
+        // If a prior-frame exact-rescue temporarily pushed retained bytes above
+        // `self.max_bytes` by that frame's voluntary bucket slack, immediately
+        // trim evictable idle entries (oldest first, breaking ties by largest
+        // backing bytes so oversized bucketed targets drop before exact ones).
+        while self.total_bytes > self.max_bytes {
+            let victim = self
+                .available
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| Rc::strong_count(&e.canvas) == 1)
+                .min_by(|(_, a), (_, b)| {
+                    a.last_used_frame
+                        .cmp(&b.last_used_frame)
+                        .then_with(|| b.bytes.cmp(&a.bytes))
+                })
+                .map(|(i, _)| i);
+            let Some(pos) = victim else {
+                break;
+            };
+            let evicted = self.available.swap_remove(pos);
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+        }
     }
 
     /// Leases an offscreen canvas of exact dimensions `(width, height)` for the
@@ -199,7 +221,7 @@ impl OffscreenTargetPool {
         let exact_bytes = u64::from(width)
             .checked_mul(u64::from(height))
             .and_then(|px| px.checked_mul(4))?;
-        let handle = self.acquire_inner(host, width, height, exact_bytes)?;
+        let handle = self.acquire_inner(host, width, height, exact_bytes, true)?;
         self.curr_frame_exact_bytes = self.curr_frame_exact_bytes.saturating_add(exact_bytes);
         Some(handle)
     }
@@ -229,6 +251,7 @@ impl OffscreenTargetPool {
         width: u32,
         height: u32,
         exact_bytes: u64,
+        allow_slack_rescue: bool,
     ) -> Option<RenderCanvasHandle> {
         if width == 0 || height == 0 {
             return None;
@@ -258,14 +281,23 @@ impl OffscreenTargetPool {
                 .available
                 .iter()
                 .enumerate()
+                .filter(|(_, e)| Rc::strong_count(&e.canvas) == 1)
                 .min_by_key(|(_, e)| e.last_used_frame)
                 .map(|(i, _)| i);
             let Some(pos) = oldest_pos else {
-                // Active leases in the current frame already fill the budget.
-                // If earlier leases in this frame took bucket slack, switch to
-                // exact-only mode on the next frame so no capture is permanently starved.
+                // Active leases in the current frame already fill `self.max_bytes`.
+                // If earlier leases in this frame took voluntary bucket slack, arm
+                // exact-only recovery for upcoming frames AND rescue this exact
+                // request whenever active exact demand itself fits strictly within
+                // `self.max_bytes` so bucket slack can NEVER displace an exact capture.
                 if self.curr_frame_slack_bytes > 0 {
                     self.pressure_exact_only_frames = 2;
+                    let exact_in_use = self.total_bytes.saturating_sub(self.curr_frame_slack_bytes);
+                    if allow_slack_rescue
+                        && exact_in_use.saturating_add(needed_bytes) <= self.max_bytes
+                    {
+                        break;
+                    }
                 }
                 return None;
             };
@@ -335,9 +367,10 @@ impl OffscreenTargetPool {
             .and_then(|px| px.checked_mul(4))?;
         let bucket_cap = max_bucket_bytes.min(self.max_bytes);
         // Reserve 1/8 of the pool budget (8 MiB of 64 MiB) as a simultaneous-growth
-        // safety margin before granting bucketed slack so sibling captures growing
-        // together near the pool limit cannot starve later siblings on the same frame.
-        let slack_ceiling = self.max_bytes.saturating_sub(self.max_bytes / 8);
+        // safety margin and cap total per-frame voluntary slack to at most 1/8 of
+        // `self.max_bytes` so temporary exact-rescue headroom stays strictly bounded.
+        let max_frame_slack = self.max_bytes / 8;
+        let slack_ceiling = self.max_bytes.saturating_sub(max_frame_slack);
         let projected_exact = self
             .prev_frame_exact_bytes
             .max(self.curr_frame_exact_bytes.saturating_add(exact_bytes));
@@ -346,6 +379,7 @@ impl OffscreenTargetPool {
         } else {
             slack_ceiling
                 .saturating_sub(projected_exact)
+                .min(max_frame_slack)
                 .saturating_sub(self.curr_frame_slack_bytes)
         };
 
@@ -491,7 +525,10 @@ impl OffscreenTargetPool {
             (width, height)
         };
 
-        if let Some(handle) = self.acquire_inner(host, alloc_w, alloc_h, exact_bytes) {
+        let is_exact_alloc = alloc_w == width && alloc_h == height;
+        if let Some(handle) =
+            self.acquire_inner(host, alloc_w, alloc_h, exact_bytes, is_exact_alloc)
+        {
             let actual_bytes = u64::from(alloc_w)
                 .saturating_mul(u64::from(alloc_h))
                 .saturating_mul(4);
@@ -501,8 +538,8 @@ impl OffscreenTargetPool {
                 .saturating_add(actual_bytes.saturating_sub(exact_bytes));
             return Some((handle, alloc_w, alloc_h));
         }
-        if alloc_w != width || alloc_h != height {
-            let handle = self.acquire_inner(host, width, height, exact_bytes)?;
+        if !is_exact_alloc {
+            let handle = self.acquire_inner(host, width, height, exact_bytes, true)?;
             self.curr_frame_exact_bytes = self.curr_frame_exact_bytes.saturating_add(exact_bytes);
             return Some((handle, width, height));
         }
@@ -871,6 +908,35 @@ mod tests {
             drop(active);
         }
         assert_eq!(host.allocations, 3, "steady-state frames must reuse all 3 exact targets");
+
+        // Codex Round-2 P1 regression: six captures simultaneously growing by +128px
+        // from 1544x1544 (57.21 MB) to 1672x1672 (67,094,016 bytes <= 64 MiB) must
+        // NEVER drop the 6th capture on the growth frame even if capture #1 took
+        // bucket slack, and must immediately settle strictly <= 64 MiB on the next frame.
+        let mut grow6_pool = OffscreenTargetPool::new();
+        let mut grow6_host = CountingHost { allocations: 0 };
+        for (frame, side) in [(0usize, 1544u32), (1, 1672), (2, 1672), (3, 1672)] {
+            grow6_pool.begin_frame();
+            let per_cap = MAX_POOL_TARGET_BYTES - 4 * u64::from(side) * u64::from(side);
+            let mut active = Vec::new();
+            for idx in 0..6 {
+                let (c, w, h) = grow6_pool
+                    .acquire_bucketed_with_cap(&mut grow6_host, side, side, 4096, per_cap)
+                    .unwrap_or_else(|| {
+                        panic!("frame {frame} sibling #{idx} ({side}x{side}) must NEVER be dropped")
+                    });
+                assert!(w >= side && h >= side);
+                active.push(c);
+            }
+            if frame >= 2 {
+                assert!(
+                    grow6_pool.total_bytes() <= MAX_POOL_TARGET_BYTES,
+                    "post-rescue frame {frame} must settle within 64 MiB (got {})",
+                    grow6_pool.total_bytes()
+                );
+            }
+            drop(active);
+        }
     }
 
     #[test]
