@@ -969,6 +969,9 @@ pub(crate) struct StandaloneSession<'a> {
     autofocus_seen: Vec<(Instance, Vec<Step>, ComponentId, ObjectId)>,
     /// Live mounted `overlay` instances with saved trigger focus for Escape/close restoration.
     mounted_overlays: Vec<MountedOverlay>,
+    /// Whether the most recent `sync_focus_and_overlays` call applied an explicit declarative
+    /// `focus=` or `autofocus=true` decision.
+    last_focus_explicitly_set: bool,
     /// Re-entrancy guard while settling overlay unmount dismissals.
     syncing_overlays: bool,
 }
@@ -1021,6 +1024,7 @@ impl<'a> StandaloneSession<'a> {
             focus_bindings_seen: Vec::new(),
             autofocus_seen: Vec::new(),
             mounted_overlays: Vec::new(),
+            last_focus_explicitly_set: false,
             syncing_overlays: false,
         })
     }
@@ -1656,6 +1660,15 @@ impl<'a> StandaloneSession<'a> {
         region.component == ov.component && self.object_is_descendant_of(ov.component, region.object, ov.object)
     }
 
+    fn control_under_hidden_overlay(
+        &self,
+        control: &(Instance, Vec<Step>, ComponentId, ObjectId),
+    ) -> bool {
+        self.mounted_overlays
+            .iter()
+            .any(|m| !m.anchor_live && self.control_within_overlay(control, m))
+    }
+
     fn first_focusable_in_overlay(
         &self,
         instance: Instance,
@@ -1702,6 +1715,7 @@ impl<'a> StandaloneSession<'a> {
                     }
                     let candidate = (instance, path.clone(), *comp, oid);
                     if self.control_within_overlay(&candidate, ov)
+                        && !self.control_under_hidden_overlay(&candidate)
                         && self.control_is_focusable(*comp, oid)
                         && self.object_live_in(instance, path, *comp, oid)
                         && !self.control_is_disabled(instance, path, *comp, oid)
@@ -1713,6 +1727,7 @@ impl<'a> StandaloneSession<'a> {
             for island in t.islands.iter().filter(|i| i.component == *comp) {
                 let candidate = (instance, path.clone(), *comp, island.object);
                 if self.control_within_overlay(&candidate, ov)
+                    && !self.control_under_hidden_overlay(&candidate)
                     && self.object_live_in(instance, path, *comp, island.object)
                     && !self.control_is_disabled(instance, path, *comp, island.object)
                 {
@@ -1733,6 +1748,7 @@ impl<'a> StandaloneSession<'a> {
         let eligible = |cand: &(Instance, Vec<Step>, ComponentId, ObjectId)| {
             cand.0 == instance
                 && live_comps.iter().any(|(p, c)| *p == cand.1 && *c == cand.2)
+                && !self.control_under_hidden_overlay(cand)
                 && self.object_live_in(cand.0, &cand.1, cand.2, cand.3)
                 && !self.control_is_disabled(cand.0, &cand.1, cand.2, cand.3)
                 && active_trap.is_none_or(|trap| self.control_within_overlay(cand, trap))
@@ -1749,6 +1765,7 @@ impl<'a> StandaloneSession<'a> {
     fn sync_focus_and_overlays_inner(&mut self, effects: &mut Vec<Effect>) -> Result<(), Vec<String>> {
         const MAX_OVERLAY_SETTLE_ITERS: usize = 8;
         let mut focus_explicitly_set = false;
+        self.last_focus_explicitly_set = false;
         for _ in 0..MAX_OVERLAY_SETTLE_ITERS {
             let Some((instance, live_comps)) = self.live_top_components() else {
                 self.focused = None;
@@ -1916,11 +1933,11 @@ impl<'a> StandaloneSession<'a> {
                         .focused
                         .as_ref()
                         .is_none_or(|f| !self.control_within_overlay(f, trap))
-                    && let Some(fallback) = self.first_focusable_in_overlay(instance, &live_comps, trap)
                 {
-                    self.focused = Some(fallback);
+                    self.focused = self.first_focusable_in_overlay(instance, &live_comps, trap);
                 }
             }
+            self.last_focus_explicitly_set = focus_explicitly_set;
 
             if pending_unmount_dismiss.is_empty() {
                 break;
@@ -4505,7 +4522,7 @@ impl<'a> StepDriver<'a> {
             Act::PressKey(key) => {
                 if key == "Escape" {
                     if let Some(ov) = session.mounted_overlays.iter().rev().find(|m| m.anchor_live).cloned() {
-                        let focus_before = session.focused.clone();
+                        session.last_focus_explicitly_set = false;
                         let delivered = if let Some(h) = ov.dismiss
                             && let Some(event) = session.event_envelope(EventKind::Scene {
                                 instance: ov.instance,
@@ -4526,7 +4543,7 @@ impl<'a> StepDriver<'a> {
                         });
                         if delivered.is_ok()
                             && still_mounted
-                            && (session.focused.is_none() || session.focused == focus_before)
+                            && !session.last_focus_explicitly_set
                             && let Some((top_instance, live_comps)) = session.live_top_components()
                         {
                             let other_active_trap = session
@@ -4555,10 +4572,9 @@ impl<'a> StepDriver<'a> {
                                     .focused
                                     .as_ref()
                                     .is_none_or(|f| !session.control_within_overlay(f, trap))
-                                && let Some(fallback) =
-                                    session.first_focusable_in_overlay(top_instance, &live_comps, trap)
                             {
-                                session.focused = Some(fallback);
+                                session.focused =
+                                    session.first_focusable_in_overlay(top_instance, &live_comps, trap);
                             }
                         }
                         delivered
