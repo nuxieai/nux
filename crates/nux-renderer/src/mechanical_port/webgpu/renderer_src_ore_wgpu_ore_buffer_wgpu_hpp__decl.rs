@@ -37,6 +37,17 @@ pub(crate) struct BufferWGPUState {
 }
 
 impl BufferWGPUState {
+    pub(super) fn try_context(&self) -> Option<&ContextWGPU> {
+        if !self
+            .m_contextLifetime
+            .upgrade()
+            .is_some_and(|lifetime| lifetime.isLive())
+        {
+            return None;
+        }
+        unsafe { self.m_ctx.as_ref() }
+    }
+
     pub(super) fn context(&self) -> &ContextWGPU {
         assert!(
             self.m_contextLifetime

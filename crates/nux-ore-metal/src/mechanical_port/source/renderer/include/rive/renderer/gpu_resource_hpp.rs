@@ -630,6 +630,10 @@ pub unsafe trait GpuResourcePayload: Any {
 pub(crate) struct BufferInfo {
     size: u32,
     usage: BufferUsage,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BufferBackingInfo {
     native_backing_count: usize,
     projected_backing_count_after_update: usize,
 }
@@ -649,6 +653,7 @@ pub(crate) struct TextureInfo {
 
 type DestroyResource = unsafe fn(NonNull<GPUResource>);
 type BufferInfoDispatch = unsafe fn(NonNull<GPUResource>) -> BufferInfo;
+type BufferBackingInfoDispatch = unsafe fn(NonNull<GPUResource>) -> BufferBackingInfo;
 type BufferUpdateDispatch =
     unsafe fn(NonNull<GPUResource>, &[u8], u32, u32) -> Result<(), BufferUpdateError>;
 type TextureInfoDispatch = unsafe fn(NonNull<GPUResource>) -> TextureInfo;
@@ -667,6 +672,7 @@ pub(crate) struct ResourceVTable {
     type_id: fn() -> TypeId,
     destroy: DestroyResource,
     buffer_info: Option<BufferInfoDispatch>,
+    buffer_backing_info: Option<BufferBackingInfoDispatch>,
     buffer_update: Option<BufferUpdateDispatch>,
     texture_info: Option<TextureInfoDispatch>,
     texture_upload: Option<TextureUploadDispatch>,
@@ -736,6 +742,14 @@ unsafe fn buffer_info<T: GpuResourcePayload + BufferApi>(base: NonNull<GPUResour
     BufferInfo {
         size: payload.size(),
         usage: payload.usage(),
+    }
+}
+
+unsafe fn buffer_backing_info<T: GpuResourcePayload + BufferApi>(
+    base: NonNull<GPUResource>,
+) -> BufferBackingInfo {
+    let payload = unsafe { base.cast::<T>().as_ref() };
+    BufferBackingInfo {
         native_backing_count: payload.nativeBackingCount().max(1),
         projected_backing_count_after_update: payload.projectedBackingCountAfterUpdate().max(1),
     }
@@ -784,6 +798,7 @@ fn plain_vtable<T: GpuResourcePayload>() -> ResourceVTable {
         type_id: type_id::<T>,
         destroy: destroy_resource::<T>,
         buffer_info: None,
+        buffer_backing_info: None,
         buffer_update: None,
         texture_info: None,
         texture_upload: None,
@@ -798,6 +813,7 @@ fn plain_vtable<T: GpuResourcePayload>() -> ResourceVTable {
 fn buffer_vtable<T: GpuResourcePayload + BufferApi>() -> ResourceVTable {
     ResourceVTable {
         buffer_info: Some(buffer_info::<T>),
+        buffer_backing_info: Some(buffer_backing_info::<T>),
         buffer_update: Some(dispatch_buffer_update::<T>),
         ..plain_vtable::<T>()
     }
@@ -1176,12 +1192,12 @@ impl AnyResourceHandle {
     }
 
     pub fn nativeBackingCount(&self) -> usize {
-        self.bufferInfo()
+        self.bufferBackingInfo()
             .map_or(1, |info| info.native_backing_count)
     }
 
     pub fn projectedBackingCountAfterUpdate(&self) -> usize {
-        self.bufferInfo()
+        self.bufferBackingInfo()
             .map_or(1, |info| info.projected_backing_count_after_update)
     }
 
@@ -1312,6 +1328,17 @@ impl AnyResourceHandle {
         pointer
             .vtable
             .buffer_info
+            .map(|dispatch| unsafe { dispatch(pointer.base) })
+    }
+
+    fn bufferBackingInfo(&self) -> Option<BufferBackingInfo> {
+        let pointer = self.pointer();
+        if !pointer.is_recording_thread() {
+            return None;
+        }
+        pointer
+            .vtable
+            .buffer_backing_info
             .map(|dispatch| unsafe { dispatch(pointer.base) })
     }
 

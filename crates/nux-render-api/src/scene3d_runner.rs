@@ -570,10 +570,13 @@ struct RetainedShadowColorTarget {
 const MAX_CACHED_BG0_ENTRIES: usize = 512;
 const MAX_CACHED_SHADOW_BG_ENTRIES: usize = 256;
 const MAX_CACHED_BG1_ENTRIES: usize = 128;
-/// Maximum cached slab-bound Group 1 `BindGroup` variants retained per distinct
-/// `(layout, fallback, user_textures)` material key (covers all 3 UBO ring slots
-/// across multi-chunk slabs without rewrapping user textures).
-const MAX_CACHED_BG1_SLABS_PER_MATERIAL: usize = SCENE3D_UBO_RING_SLOTS * 2;
+/// Upper bound on cached slab-bound Group 1 `BindGroup` variants per material
+/// key (handles up to 16 MiB / 16 chunks per frame across all 3 UBO ring slots).
+const MAX_CACHED_BG1_SLABS_PER_MATERIAL_CAP: usize = SCENE3D_UBO_RING_SLOTS * 16;
+/// Surface-wide upper bound on total retained Group 1 slab `BindGroup`s across
+/// all materials and UBO ring slots (comfortably covers 128 distinct 1-chunk
+/// materials x 3 slots = 384, or large multi-chunk materials spanning 3+ chunks).
+const MAX_CACHED_BG1_TOTAL_SLABS: usize = 512;
 /// Retain idle image-bearing Group 1 entries for 3 full UBO ring cycles so
 /// brief 1–2 frame visibility toggles or texture swaps do not evict sibling
 /// ring slots, while unmounted materials still release images promptly.
@@ -636,18 +639,30 @@ fn is_deferred_token_uncommitted(
 }
 
 #[inline]
-const fn ubo_slab_budget_bytes_with_mult(logical_bytes: u64, min_mult: u64) -> u64 {
-    logical_bytes.saturating_mul(min_mult)
+const fn ubo_slab_budget_bytes(logical_bytes: u64) -> u64 {
+    logical_bytes.saturating_mul(SCENE3D_UBO_NATIVE_BACKING_MULTIPLIER)
 }
 
 #[inline]
-fn ubo_slab_chunk_budget_bytes(chunk: &UboSlabChunk, will_update: bool, min_mult: u64) -> u64 {
+fn ubo_slab_chunk_budget_bytes(
+    chunk: &UboSlabChunk,
+    will_update: bool,
+    deferred_frame_ordinal: u64,
+) -> u64 {
     let backend_mult = if will_update {
         chunk.buffer.projectedBackingCountAfterUpdate() as u64
     } else {
         chunk.buffer.nativeBackingCount() as u64
     };
-    u64::from(chunk.capacity).saturating_mul(backend_mult.max(min_mult))
+    let deferred_mult = if will_update {
+        chunk.projected_deferred_backings_after_update(deferred_frame_ordinal) as u64
+    } else {
+        chunk.live_deferred_backings() as u64
+    };
+    let mult = backend_mult
+        .max(deferred_mult)
+        .max(SCENE3D_UBO_NATIVE_BACKING_MULTIPLIER);
+    u64::from(chunk.capacity).saturating_mul(mult)
 }
 
 #[inline]
@@ -665,6 +680,83 @@ struct UboSlabChunk {
     buffer: AnyResourceHandle,
     capacity: u32,
     deferred_commit_token: Option<Arc<AtomicBool>>,
+    /// Monotonic per-chunk model of native backing pool growth (`m_pool`) on
+    /// deferred recording contexts where `DeferredBuffer` cannot inspect the
+    /// replay GPU directly. Never shrinks until this chunk is replaced/dropped.
+    deferred_backing_frames: Vec<u64>,
+    deferred_current_backing: usize,
+    deferred_bound_since_update: bool,
+}
+
+impl UboSlabChunk {
+    fn new(
+        buffer: AnyResourceHandle,
+        capacity: u32,
+        deferred_commit_token: Option<Arc<AtomicBool>>,
+        track_deferred_backings: bool,
+    ) -> Self {
+        Self {
+            buffer,
+            capacity,
+            deferred_commit_token,
+            deferred_backing_frames: if track_deferred_backings {
+                vec![0]
+            } else {
+                Vec::new()
+            },
+            deferred_current_backing: 0,
+            deferred_bound_since_update: false,
+        }
+    }
+
+    #[inline]
+    fn live_deferred_backings(&self) -> usize {
+        self.deferred_backing_frames.len().max(1)
+    }
+
+    fn projected_deferred_backings_after_update(&self, cur_frame_ordinal: u64) -> usize {
+        let len = self.deferred_backing_frames.len().max(1);
+        if self.deferred_backing_frames.is_empty() || !self.deferred_bound_since_update {
+            return len;
+        }
+        let can_reuse = self
+            .deferred_backing_frames
+            .iter()
+            .enumerate()
+            .any(|(i, &bound_ord)| {
+                i != self.deferred_current_backing
+                    && cur_frame_ordinal.saturating_sub(bound_ord) >= (SCENE3D_UBO_RING_SLOTS as u64)
+            });
+        if can_reuse { len } else { len + 1 }
+    }
+
+    fn record_deferred_update_and_bind(&mut self, cur_frame_ordinal: u64) {
+        if self.deferred_backing_frames.is_empty() {
+            return;
+        }
+        if self.deferred_bound_since_update {
+            let mut fresh = self.deferred_backing_frames.len();
+            for (i, &bound_ord) in self.deferred_backing_frames.iter().enumerate() {
+                if i != self.deferred_current_backing
+                    && cur_frame_ordinal.saturating_sub(bound_ord) >= (SCENE3D_UBO_RING_SLOTS as u64)
+                {
+                    fresh = i;
+                    break;
+                }
+            }
+            if fresh == self.deferred_backing_frames.len() {
+                self.deferred_backing_frames.push(0);
+            }
+            self.deferred_current_backing = fresh;
+        }
+        if let Some(slot) = self
+            .deferred_backing_frames
+            .get_mut(self.deferred_current_backing)
+        {
+            *slot = cur_frame_ordinal;
+        }
+        self.deferred_bound_since_update = true;
+    }
 }
 
 #[derive(Default)]
@@ -673,9 +765,9 @@ struct UboSlabFrame {
 }
 
 impl UboSlabFrame {
-    fn retained_bytes_with_mult(&self, min_mult: u64) -> u64 {
+    fn retained_bytes(&self) -> u64 {
         self.chunks.iter().fold(0u64, |acc, c| {
-            acc.saturating_add(ubo_slab_chunk_budget_bytes(c, false, min_mult))
+            acc.saturating_add(ubo_slab_chunk_budget_bytes(c, false, 0))
         })
     }
 }
@@ -686,9 +778,7 @@ struct Scene3dUboSlabRing {
     next_frame_index: usize,
     staging: Vec<Vec<u8>>,
     last_frame_token: Option<SyncWeak<AtomicBool>>,
-    passes_in_current_token: u32,
-    peak_passes_per_token: u32,
-    consecutive_single_pass_frames: u32,
+    deferred_frame_ordinal: u64,
 }
 
 impl Scene3dUboSlabRing {
@@ -700,66 +790,25 @@ impl Scene3dUboSlabRing {
         self.staging.clear();
         self.staging.shrink_to_fit();
         self.last_frame_token = None;
-        self.passes_in_current_token = 0;
-        self.peak_passes_per_token = 0;
-        self.consecutive_single_pass_frames = 0;
+        self.deferred_frame_ordinal = 0;
     }
 
-    /// Computes `(next_passes_in_token, next_peak_passes, next_single_pass_streak)`
-    /// without mutating ring state so rejected preflight passes never poison budget tracking.
-    fn projected_token_pass_state(
-        &self,
-        current_token: Option<&Arc<AtomicBool>>,
-    ) -> (u32, u32, u32) {
-        let Some(cur) = current_token else {
-            return (
-                self.passes_in_current_token,
-                self.peak_passes_per_token.max(1),
-                self.consecutive_single_pass_frames,
-            );
-        };
-        let same_token = self
-            .last_frame_token
-            .as_ref()
-            .and_then(SyncWeak::upgrade)
-            .is_some_and(|prev| Arc::ptr_eq(&prev, cur));
-        if same_token {
-            let passes = self.passes_in_current_token.saturating_add(1).max(2);
-            let peak = self.peak_passes_per_token.max(passes);
-            (passes, peak, 0)
-        } else {
-            let streak = if self.passes_in_current_token <= 1 {
-                self.consecutive_single_pass_frames.saturating_add(1)
-            } else {
-                0
-            };
-            let peak = if streak >= SCENE3D_UBO_RING_SLOTS as u32 {
-                1
-            } else {
-                self.peak_passes_per_token.max(1)
-            };
-            (1, peak, streak)
-        }
-    }
-
-    fn commit_token_pass_state(
-        &mut self,
-        current_token: Option<&Arc<AtomicBool>>,
-        passes: u32,
-        peak: u32,
-        streak: u32,
-    ) {
+    /// Advances the monotonic deferred frame ordinal whenever a new
+    /// `deferred_commit_token` arrives, independently of whether the frame
+    /// succeeds preflight, so token progression can never stall after a rejection.
+    fn observe_deferred_token(&mut self, current_token: Option<&Arc<AtomicBool>>) -> u64 {
         if let Some(cur) = current_token {
-            self.last_frame_token = Some(Arc::downgrade(cur));
-            self.passes_in_current_token = passes;
-            self.peak_passes_per_token = peak;
-            self.consecutive_single_pass_frames = streak;
+            let same_token = self
+                .last_frame_token
+                .as_ref()
+                .and_then(SyncWeak::upgrade)
+                .is_some_and(|prev| Arc::ptr_eq(&prev, cur));
+            if !same_token {
+                self.deferred_frame_ordinal = self.deferred_frame_ordinal.saturating_add(1);
+                self.last_frame_token = Some(Arc::downgrade(cur));
+            }
         }
-    }
-
-    #[inline]
-    fn min_backing_multiplier_for_peak(peak_passes: u32) -> u64 {
-        u64::from(peak_passes).max(SCENE3D_UBO_NATIVE_BACKING_MULTIPLIER)
+        self.deferred_frame_ordinal
     }
 
     #[inline]
@@ -779,10 +828,9 @@ impl Scene3dUboSlabRing {
 
     #[cfg(test)]
     fn retained_bytes(&self) -> u64 {
-        let min_mult = Self::min_backing_multiplier_for_peak(self.peak_passes_per_token);
         self.frames
             .iter()
-            .fold(0u64, |acc, f| acc.saturating_add(f.retained_bytes_with_mult(min_mult)))
+            .fold(0u64, |acc, f| acc.saturating_add(f.retained_bytes()))
     }
 }
 
@@ -1025,51 +1073,89 @@ fn insert_bg_map<K: Eq + std::hash::Hash + Copy>(
 fn upsert_cached_bg1_slab(
     slab_bgs: &mut Vec<CachedBg1SlabBindGroup>,
     slab_bg: CachedBg1SlabBindGroup,
+    per_material_slab_cap: usize,
 ) {
     if let Some(existing) = slab_bgs.iter_mut().find(|s| s.mat_ubo == slab_bg.mat_ubo) {
         *existing = slab_bg;
         return;
     }
-    if slab_bgs.len() >= MAX_CACHED_BG1_SLABS_PER_MATERIAL
-        && let Some((oldest_idx, _)) = slab_bgs
+    let cap = per_material_slab_cap.max(1);
+    while slab_bgs.len() >= cap {
+        let Some((oldest_idx, _)) = slab_bgs
             .iter()
             .enumerate()
             .min_by_key(|(_, s)| s.last_used_frame)
-    {
+        else {
+            break;
+        };
         slab_bgs.swap_remove(oldest_idx);
     }
     slab_bgs.push(slab_bg);
 }
 
-fn insert_cached_bg1(entries: &mut Vec<CachedBg1Entry>, entry: CachedBg1Entry) {
+fn enforce_bg1_total_slab_budget(entries: &mut Vec<CachedBg1Entry>, max_total: usize) {
+    let mut total: usize = entries.iter().map(|e| e.slab_bgs.len()).sum();
+    while total > max_total {
+        let victim = entries
+            .iter()
+            .enumerate()
+            .flat_map(|(ei, e)| {
+                e.slab_bgs
+                    .iter()
+                    .enumerate()
+                    .map(move |(si, sb)| (sb.last_used_frame, e.last_used_frame, ei, si))
+            })
+            .min_by_key(|&(sb_frame, mat_frame, ei, _)| {
+                (sb_frame, mat_frame, std::cmp::Reverse(ei))
+            });
+        let Some((_, _, ei, si)) = victim else {
+            break;
+        };
+        entries[ei].slab_bgs.swap_remove(si);
+        if entries[ei].slab_bgs.is_empty() {
+            entries.remove(ei);
+        }
+        total = total.saturating_sub(1);
+    }
+}
+
+fn insert_cached_bg1(
+    entries: &mut Vec<CachedBg1Entry>,
+    entry: CachedBg1Entry,
+    per_material_slab_cap: usize,
+) {
     if let Some(pos) = entries.iter().position(|e| e.key == entry.key) {
         entries[pos].last_used_frame = entry.last_used_frame;
         for sb in entry.slab_bgs {
-            upsert_cached_bg1_slab(&mut entries[pos].slab_bgs, sb);
+            upsert_cached_bg1_slab(&mut entries[pos].slab_bgs, sb, per_material_slab_cap);
         }
         if pos != 0 {
             entries[..=pos].rotate_right(1);
         }
+        enforce_bg1_total_slab_budget(entries, MAX_CACHED_BG1_TOTAL_SLABS);
         return;
     }
     while entries.len() >= MAX_CACHED_BG1_ENTRIES {
         entries.pop();
     }
     entries.insert(0, entry);
+    enforce_bg1_total_slab_budget(entries, MAX_CACHED_BG1_TOTAL_SLABS);
 }
 
 fn attach_cached_bg1_slab(
-    entries: &mut [CachedBg1Entry],
+    entries: &mut Vec<CachedBg1Entry>,
     mat_key: CachedBg1MaterialKey,
     slab_bg: CachedBg1SlabBindGroup,
     frame_seq: u64,
+    per_material_slab_cap: usize,
 ) {
     if let Some(pos) = entries.iter().position(|e| e.key == mat_key) {
         entries[pos].last_used_frame = frame_seq;
-        upsert_cached_bg1_slab(&mut entries[pos].slab_bgs, slab_bg);
+        upsert_cached_bg1_slab(&mut entries[pos].slab_bgs, slab_bg, per_material_slab_cap);
         if pos != 0 {
             entries[..=pos].rotate_right(1);
         }
+        enforce_bg1_total_slab_budget(entries, MAX_CACHED_BG1_TOTAL_SLABS);
     }
 }
 
@@ -1823,11 +1909,9 @@ impl Scene3dGpuCache {
         // projection or slab reuse so unresolved handles are rebuilt cleanly.
         state.evict_uncommitted_deferred_resources(deferred_commit_token.as_ref());
 
-        let (next_token_passes, next_token_peak, next_token_streak) = state
+        let deferred_frame_ordinal = state
             .ubo_slab_ring
-            .projected_token_pass_state(deferred_commit_token.as_ref());
-        let ubo_min_backing_mult =
-            Scene3dUboSlabRing::min_backing_multiplier_for_peak(next_token_peak);
+            .observe_deferred_token(deferred_commit_token.as_ref());
 
         let (confirmed_max_samples, memoryless_targets, ubo_alignment) = {
             let ctx = ore.borrow();
@@ -1908,8 +1992,7 @@ impl Scene3dGpuCache {
                 preflight_plan.push_slice(bound)?;
             }
         }
-        let frame_ubo_bytes =
-            ubo_slab_budget_bytes_with_mult(preflight_plan.total_bytes(), ubo_min_backing_mult);
+        let frame_ubo_bytes = ubo_slab_budget_bytes(preflight_plan.total_bytes());
         let dynamic_and_instance_bytes: u64 = unique_dyn_streams
             .iter()
             .chain(unique_inst_streams.iter())
@@ -2241,8 +2324,7 @@ impl Scene3dGpuCache {
             )
         };
 
-        let actual_ubo_bytes =
-            ubo_slab_budget_bytes_with_mult(actual_plan.total_bytes(), ubo_min_backing_mult);
+        let actual_ubo_bytes = ubo_slab_budget_bytes(actual_plan.total_bytes());
         let actual_aggregate_bytes = target_bytes
             .saturating_add(actual_ubo_bytes)
             .saturating_add(dynamic_and_instance_bytes)
@@ -2257,8 +2339,8 @@ impl Scene3dGpuCache {
         // destroy+recreate thrash when draw or instance counts fluctuate) and reconcile
         // projected retained GPU memory against the exact resolved `actual_plan`
         // (including live & post-update native backing pools for Metal/Vulkan/WebGPU
-        // buffer orphaning and multi-pass-per-frame uploads) BEFORE allocating targets
-        // or uploading geometry/VBs/slabs.
+        // buffer orphaning and per-chunk deferred backing estimates) BEFORE allocating
+        // targets or uploading geometry/VBs/slabs.
         let mut bucket_headroom: u64 = {
             let mut ubo_slab_retained = 0u64;
             for (slot, frame) in state.ubo_slab_ring.frames.iter().enumerate() {
@@ -2267,23 +2349,19 @@ impl Scene3dGpuCache {
                         let chunk_cost = if let Some(c) = frame.chunks.get(ci)
                             && c.capacity >= needed
                         {
-                            ubo_slab_chunk_budget_bytes(c, true, ubo_min_backing_mult)
+                            ubo_slab_chunk_budget_bytes(c, true, deferred_frame_ordinal)
                         } else {
-                            ubo_slab_budget_bytes_with_mult(
-                                u64::from(needed),
-                                ubo_min_backing_mult,
-                            )
+                            ubo_slab_budget_bytes(u64::from(needed))
                         };
                         ubo_slab_retained = ubo_slab_retained.saturating_add(chunk_cost);
                     }
                     for idle in frame.chunks.iter().skip(actual_plan.chunk_sizes.len()) {
                         ubo_slab_retained = ubo_slab_retained.saturating_add(
-                            ubo_slab_chunk_budget_bytes(idle, false, ubo_min_backing_mult),
+                            ubo_slab_chunk_budget_bytes(idle, false, deferred_frame_ordinal),
                         );
                     }
                 } else {
-                    ubo_slab_retained = ubo_slab_retained
-                        .saturating_add(frame.retained_bytes_with_mult(ubo_min_backing_mult));
+                    ubo_slab_retained = ubo_slab_retained.saturating_add(frame.retained_bytes());
                 }
             }
             let mut projected_retained = target_bytes.saturating_add(ubo_slab_retained);
@@ -2349,7 +2427,8 @@ impl Scene3dGpuCache {
                     && excess > 0
                 {
                     if let Some(chunk) = state.ubo_slab_ring.frames[ring_idx].chunks.pop() {
-                        let cap = ubo_slab_chunk_budget_bytes(&chunk, false, ubo_min_backing_mult);
+                        let cap =
+                            ubo_slab_chunk_budget_bytes(&chunk, false, deferred_frame_ordinal);
                         let dead_key = ore_resource_key(&chunk.buffer);
                         state.prune_bind_groups_for_ubo(dead_key);
                         drop(chunk);
@@ -2447,7 +2526,8 @@ impl Scene3dGpuCache {
                     }
                     let slot = (ring_idx + step) % SCENE3D_UBO_RING_SLOTS;
                     while let Some(chunk) = state.ubo_slab_ring.frames[slot].chunks.pop() {
-                        let cap = ubo_slab_chunk_budget_bytes(&chunk, false, ubo_min_backing_mult);
+                        let cap =
+                            ubo_slab_chunk_budget_bytes(&chunk, false, deferred_frame_ordinal);
                         let dead_key = ore_resource_key(&chunk.buffer);
                         state.prune_bind_groups_for_ubo(dead_key);
                         drop(chunk);
@@ -2457,7 +2537,9 @@ impl Scene3dGpuCache {
                         }
                     }
                 }
-                // Finally shrink oversized active chunks in the current ring slot down to exact need.
+                // Finally reclaim active chunks whose projected cost exceeds a fresh
+                // exact-sized replacement (covers BOTH logically oversized chunks AND
+                // exact-sized chunks that accumulated 3+ native backings).
                 if excess > 0 {
                     let active_chunks = &mut state.ubo_slab_ring.frames[ring_idx].chunks;
                     let mut first_shrunk: Option<usize> = None;
@@ -2466,23 +2548,21 @@ impl Scene3dGpuCache {
                             break;
                         }
                         if let Some(chunk) = active_chunks.get(ci)
-                            && chunk.capacity > needed
+                            && chunk.capacity >= needed
                         {
-                            if first_shrunk.is_none() {
-                                first_shrunk = Some(ci);
-                            }
                             let old_cost =
-                                ubo_slab_chunk_budget_bytes(chunk, true, ubo_min_backing_mult);
-                            let new_cost = ubo_slab_budget_bytes_with_mult(
-                                u64::from(needed),
-                                ubo_min_backing_mult,
-                            );
-                            let saved = old_cost.saturating_sub(new_cost);
-                            excess = excess.saturating_sub(saved);
+                                ubo_slab_chunk_budget_bytes(chunk, true, deferred_frame_ordinal);
+                            let new_cost = ubo_slab_budget_bytes(u64::from(needed));
+                            if old_cost > new_cost {
+                                if first_shrunk.is_none() {
+                                    first_shrunk = Some(ci);
+                                }
+                                excess = excess.saturating_sub(old_cost - new_cost);
+                            }
                         }
                     }
                     if let Some(start_ci) = first_shrunk {
-                        // Drop from the first shrunk chunk onward to keep chunk indices contiguous
+                        // Drop from the first reclaimed chunk onward to keep chunk indices contiguous
                         // and release consumer BindGroups before dropping slab buffers.
                         let drained: Vec<UboSlabChunk> = active_chunks.drain(start_ci..).collect();
                         for chunk in &drained {
@@ -2838,11 +2918,7 @@ impl Scene3dGpuCache {
                         state.prune_bind_groups_for_ubo(dead_key);
                         drop(old);
                     }
-                    let cap = ubo_slab_chunk_capacity(
-                        chunk_used,
-                        ubo_min_backing_mult,
-                        &mut bucket_headroom,
-                    );
+                    let cap = ubo_slab_chunk_capacity(chunk_used, &mut bucket_headroom);
                     ctx.clearLastError();
                     let buffer = ctx
                         .makeBuffer(&BufferDesc {
@@ -2855,17 +2931,15 @@ impl Scene3dGpuCache {
                         .ok_or_else(|| {
                             format!("scene3d UBO slab allocation failed: {}", ctx.lastError())
                         })?;
+                    let chunk_commit_token = if is_recording {
+                        deferred_commit_token.clone()
+                    } else {
+                        None
+                    };
+                    let track_deferred = is_recording && deferred_commit_token.is_some();
                     state.ubo_slab_ring.frames[ring_idx].chunks.insert(
                         ci,
-                        UboSlabChunk {
-                            buffer,
-                            capacity: cap,
-                            deferred_commit_token: if is_recording {
-                                deferred_commit_token.clone()
-                            } else {
-                                None
-                            },
-                        },
+                        UboSlabChunk::new(buffer, cap, chunk_commit_token, track_deferred),
                     );
                 }
                 let staging_bytes = &state.ubo_slab_ring.staging[ci][..chunk_used as usize];
@@ -2873,16 +2947,12 @@ impl Scene3dGpuCache {
                     .buffer
                     .update(staging_bytes, chunk_used, 0)
                     .map_err(|e| format!("scene3d UBO slab upload failed: {e:?}"))?;
+                state.ubo_slab_ring.frames[ring_idx].chunks[ci]
+                    .record_deferred_update_and_bind(deferred_frame_ordinal);
             }
             // Rotate the ring so the next frame writes into a distinct slab slot while
             // the GPU is still reading `frames[ring_idx]`.
             state.ubo_slab_ring.advance_ring();
-            state.ubo_slab_ring.commit_token_pass_state(
-                deferred_commit_token.as_ref(),
-                next_token_passes,
-                next_token_peak,
-                next_token_streak,
-            );
         }
 
         state.frame_seq = state.frame_seq.wrapping_add(1);
@@ -3605,9 +3675,19 @@ impl Scene3dGpuCache {
                     if let Some(pidx) = prepared.pending_bg1_idx
                         && let Some(pending) = pending_bg1_entries[pidx].take()
                     {
+                        let per_material_slab_cap = actual_plan
+                            .chunk_sizes
+                            .len()
+                            .max(2)
+                            .saturating_mul(SCENE3D_UBO_RING_SLOTS)
+                            .min(MAX_CACHED_BG1_SLABS_PER_MATERIAL_CAP);
                         match pending {
                             PendingBg1Insert::NewMaterial(entry) => {
-                                insert_cached_bg1(&mut state.cached_bg1, entry);
+                                insert_cached_bg1(
+                                    &mut state.cached_bg1,
+                                    entry,
+                                    per_material_slab_cap,
+                                );
                             }
                             PendingBg1Insert::AttachSlab {
                                 mat_key,
@@ -3619,6 +3699,7 @@ impl Scene3dGpuCache {
                                     mat_key,
                                     slab_bg,
                                     frame_seq,
+                                    per_material_slab_cap,
                                 );
                             }
                         }
@@ -3914,7 +3995,7 @@ fn mat_ubo_needed_bytes(draw: &Scene3dPassDraw<'_>) -> u64 {
     })
 }
 
-fn ubo_slab_chunk_capacity(needed: u32, min_mult: u64, headroom: &mut u64) -> u32 {
+fn ubo_slab_chunk_capacity(needed: u32, headroom: &mut u64) -> u32 {
     if needed == 0 {
         return 0;
     }
@@ -3925,7 +4006,7 @@ fn ubo_slab_chunk_capacity(needed: u32, min_mult: u64, headroom: &mut u64) -> u3
         .unwrap_or(max_bucket)
         .min(max_bucket);
     let extra_logical = u64::from(target.saturating_sub(needed));
-    let extra_budget = ubo_slab_budget_bytes_with_mult(extra_logical, min_mult);
+    let extra_budget = ubo_slab_budget_bytes(extra_logical);
     if *headroom >= extra_budget {
         *headroom -= extra_budget;
         target
@@ -11541,6 +11622,219 @@ mod tests {
                 "3-passes-per-serial pass {pass_idx}: live native GPU memory ({live_total}) exceeded 64 MiB cap!"
             );
         }
+
+        // Phase D: Exact-sized active chunk (`capacity == needed`) that accumulated 3 native
+        // backings MUST be reclaimed & replaced down to a fresh 2x chunk when memory tightens
+        // so the frame succeeds instead of wedging permanently!
+        state.release_targets();
+        bg_ubos.borrow_mut().clear();
+        let exact_chunk_bytes = 1365 * 768usize;
+        let mesh_tight_len = (MAX_SCENE3D_AGGREGATE_GPU_BYTES as usize)
+            - (target_bytes as usize)
+            - indices.len()
+            - (exact_chunk_bytes * (SCENE3D_UBO_NATIVE_BACKING_MULTIPLIER as usize))
+            - 128;
+        let mesh_tight_exact = vec![0u8; mesh_tight_len];
+        let mesh_50m = vec![0u8; 50 * 1024 * 1024];
+        let exact_1365_tight: Vec<Scene3dPassDraw<'_>> = (0..1365)
+            .map(|i| Scene3dPassDraw {
+                geometry: Scene3dGeometryRef::ProceduralMesh {
+                    mesh_id: 4,
+                    revision: 1,
+                    vertex_bytes: &mesh_tight_exact,
+                    index_bytes: &indices,
+                    index_count: 3,
+                },
+                ubo_bytes: &ubo,
+                shadow_ubo_bytes: &shadow_ubo,
+                blend_mode: Scene3dBlendMode::Opaque,
+                double_sided: false,
+                mirrored: false,
+                cast_shadow: false,
+                sort_depth: i as f32,
+                instance_bytes: None,
+                instance_cache_key: None,
+                instance_count: 1,
+                custom_material: None,
+                texture_asset_id: None,
+                base_color_texture: None,
+                metallic_roughness_texture: None,
+                emissive_texture: None,
+                normal_texture: None,
+                occlusion_texture: None,
+                use_contact_shadow_texture: false,
+            })
+            .collect();
+        // Step 1: Allocate exact-sized chunk (`1365 * 768 = 1,048,320 B`, headroom < 512 B so
+        // `capacity == needed == 1,048,320`) on ring slot 0!
+        tracker.borrow_mut().frame_serial = 30;
+        cache
+            .execute_pass(
+                &mut factory,
+                &mut state,
+                &Scene3dPassParams {
+                    pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                    shadow_shader_rstb: &[],
+                    assets: &[],
+                    draws: &exact_1365_tight,
+                    width: 64,
+                    height: 64,
+                    clear_color: [0.0, 0.0, 0.0, 1.0],
+                    directional_shadow: false,
+                    contact_shadow_image: None,
+                    sample_count: 1,
+                },
+            )
+            .expect("exact-sized chunk initial allocation");
+        assert_eq!(state.ubo_slab_ring.frames[0].chunks[0].capacity, 1365 * 768);
+
+        // Step 2: Drive that exact-sized slot 0 chunk to 3 native backings (`projected == 3`)
+        // using a smaller mesh across passes sharing serial 30.
+        let exact_1365_50m: Vec<Scene3dPassDraw<'_>> = (0..1365)
+            .map(|i| Scene3dPassDraw {
+                geometry: Scene3dGeometryRef::ProceduralMesh {
+                    mesh_id: 4,
+                    revision: 2,
+                    vertex_bytes: &mesh_50m,
+                    index_bytes: &indices,
+                    index_count: 3,
+                },
+                ubo_bytes: &ubo,
+                shadow_ubo_bytes: &shadow_ubo,
+                blend_mode: Scene3dBlendMode::Opaque,
+                double_sided: false,
+                mirrored: false,
+                cast_shadow: false,
+                sort_depth: i as f32,
+                instance_bytes: None,
+                instance_cache_key: None,
+                instance_count: 1,
+                custom_material: None,
+                texture_asset_id: None,
+                base_color_texture: None,
+                metallic_roughness_texture: None,
+                emissive_texture: None,
+                normal_texture: None,
+                occlusion_texture: None,
+                use_contact_shadow_texture: false,
+            })
+            .collect();
+        for _ in 0..5 {
+            cache
+                .execute_pass(
+                    &mut factory,
+                    &mut state,
+                    &Scene3dPassParams {
+                        pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                        shadow_shader_rstb: &[],
+                        assets: &[],
+                        draws: &exact_1365_50m,
+                        width: 64,
+                        height: 64,
+                        clear_color: [0.0, 0.0, 0.0, 1.0],
+                        directional_shadow: false,
+                        contact_shadow_image: None,
+                        sample_count: 1,
+                    },
+                )
+                .expect("warm multi-pass on serial 30");
+        }
+        assert_eq!(state.ubo_slab_ring.current_ring_index(), 0);
+        assert!(
+            state.ubo_slab_ring.frames[0].chunks[0]
+                .buffer
+                .projectedBackingCountAfterUpdate()
+                >= 3,
+            "slot 0 exact-sized chunk must project >= 3 backings before reclamation"
+        );
+
+        // Step 3: Return to the tight 64,950,000 B mesh (`64,950,000 + 2 * 1,048,320 <= 64 MiB`,
+        // `64,950,000 + 3 * 1,048,320 > 64 MiB`): Step 9 MUST reclaim the exact-sized 3-backing
+        // chunk down to a fresh 2x chunk so the pass succeeds instead of failing permanently!
+        cache
+            .execute_pass(
+                &mut factory,
+                &mut state,
+                &Scene3dPassParams {
+                    pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                    shadow_shader_rstb: &[],
+                    assets: &[],
+                    draws: &exact_1365_tight,
+                    width: 64,
+                    height: 64,
+                    clear_color: [0.0, 0.0, 0.0, 1.0],
+                    directional_shadow: false,
+                    contact_shadow_image: None,
+                    sample_count: 1,
+                },
+            )
+            .expect("exact-sized 3-backing chunk must be reclaimed down to fresh 2x replacement");
+        let mut live_bgs = std::collections::HashSet::new();
+        for entry in state.model_bg_cache.0.borrow().cached_bg0.values() {
+            live_bgs.insert(entry.bind_group.allocation_identity());
+        }
+        bg_ubos.borrow_mut().retain(|id, _| live_bgs.contains(id));
+        let live_total = target_bytes + tracker.borrow().live_native_bytes;
+        assert!(
+            live_total <= MAX_SCENE3D_AGGREGATE_GPU_BYTES,
+            "after exact-sized 3-backing reclamation, live GPU memory ({live_total}) must stay <= 64 MiB"
+        );
+
+        // Verify `AnyResourceHandle::size()` and `usage()` do NOT invoke backing-count queries!
+        #[repr(C)]
+        struct NoBackingQueryOnMetadataBuf {
+            base: Buffer,
+            backing_queries: Rc<RefCell<usize>>,
+        }
+        unsafe impl GpuResourcePayload for NoBackingQueryOnMetadataBuf {
+            fn gpu_resource(&self) -> &GPUResource {
+                self.base.gpu_resource()
+            }
+            fn gpu_resource_mut(&mut self) -> &mut GPUResource {
+                self.base.gpu_resource_mut()
+            }
+        }
+        impl BufferApi for NoBackingQueryOnMetadataBuf {
+            fn size(&self) -> u32 {
+                self.base.size()
+            }
+            fn usage(&self) -> BufferUsage {
+                self.base.usage()
+            }
+            fn update(&self, _: &[u8], _: u32, _: u32) -> Result<(), BufferUpdateError> {
+                Ok(())
+            }
+            fn nativeBackingCount(&self) -> usize {
+                *self.backing_queries.borrow_mut() += 1;
+                2
+            }
+            fn projectedBackingCountAfterUpdate(&self) -> usize {
+                *self.backing_queries.borrow_mut() += 1;
+                3
+            }
+        }
+        let queries = Rc::new(RefCell::new(0usize));
+        let handle = ResourceHandle::new_buffer(
+            None,
+            NoBackingQueryOnMetadataBuf {
+                base: nux_ore_metal::new_buffer_backend_base_without_manager(
+                    256,
+                    BufferUsage::uniform,
+                ),
+                backing_queries: Rc::clone(&queries),
+            },
+        )
+        .erase();
+        assert_eq!(handle.size(), Some(256));
+        assert_eq!(handle.usage(), Some(BufferUsage::uniform));
+        assert_eq!(
+            *queries.borrow(),
+            0,
+            "size() and usage() metadata queries must never invoke backing-count projections"
+        );
+        assert_eq!(handle.nativeBackingCount(), 2);
+        assert_eq!(handle.projectedBackingCountAfterUpdate(), 3);
+        assert!(*queries.borrow() > 0);
     }
 
     #[test]
@@ -12787,6 +13081,248 @@ mod tests {
             MAX_CACHED_BG1_ENTRIES,
             "surface-wide cached_bg1 must cap cleanly at MAX_CACHED_BG1_ENTRIES"
         );
+
+        // Phase 3: Large single material spanning 3 bounded <=1 MiB chunks per frame
+        // (`3,072` draws * `(768 + 256)` = `3.0 MiB` -> 3 chunks/frame -> 9 Group 1
+        // BindGroups across the 3-slot ring!). Must stay 100% cached after ring warmup
+        // with 0 warm image wraps (frames 1+) and 0 warm bg1 allocs (frames 3+)!
+        surface.release_targets();
+        let big_img = ImmImg::new(7777, true);
+        let big_tex = [ShaderHookTextureBinding {
+            binding: 1,
+            image: &big_img,
+        }];
+        const THREE_CHUNK_DRAWS: usize = 3072;
+        let big_draws: Vec<Scene3dPassDraw<'_>> = (0..THREE_CHUNK_DRAWS)
+            .map(|i| Scene3dPassDraw {
+                geometry: Scene3dGeometryRef::ProceduralMesh {
+                    mesh_id: 1,
+                    revision: 1,
+                    vertex_bytes: &verts,
+                    index_bytes: &indices,
+                    index_count: 3,
+                },
+                ubo_bytes: &ubo,
+                shadow_ubo_bytes: &shadow_ubo,
+                blend_mode: Scene3dBlendMode::Opaque,
+                double_sided: false,
+                mirrored: false,
+                cast_shadow: false,
+                sort_depth: i as f32,
+                instance_bytes: None,
+                instance_cache_key: None,
+                instance_count: 1,
+                custom_material: Some(Scene3dMaterialShader {
+                    asset_id: 88,
+                    artifact_bytes: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                    provenance: None,
+                    interface: &iface,
+                    inputs_ubo: &mat_ubo,
+                    user_textures: &big_tex,
+                    allow_user_texture_cache: true,
+                }),
+                texture_asset_id: None,
+                base_color_texture: None,
+                metallic_roughness_texture: None,
+                emissive_texture: None,
+                normal_texture: None,
+                occlusion_texture: None,
+                use_contact_shadow_texture: false,
+            })
+            .collect();
+        for frame in 0..(SCENE3D_UBO_RING_SLOTS + 3) {
+            let tok = Arc::new(AtomicBool::new(false));
+            host.borrow_mut().0 = Some(Arc::clone(&tok));
+            let wraps_before = counts.borrow().wraps;
+            let bg1_before = counts.borrow().bg1_allocs;
+            cache
+                .execute_pass(
+                    &mut factory,
+                    &mut surface,
+                    &Scene3dPassParams {
+                        pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                        shadow_shader_rstb: &[],
+                        assets: &[],
+                        draws: &big_draws,
+                        width: 32,
+                        height: 32,
+                        clear_color: [0.0, 0.0, 0.0, 1.0],
+                        directional_shadow: false,
+                        contact_shadow_image: None,
+                        sample_count: 1,
+                    },
+                )
+                .expect("3-chunk material frame");
+            tok.store(true, AtomicOrdering::Release);
+            if frame >= 1 {
+                assert_eq!(
+                    counts.borrow().wraps - wraps_before,
+                    0,
+                    "frame {frame}: 3-chunk material must reuse wrapped view across all chunks & ring slots"
+                );
+            }
+            if frame >= SCENE3D_UBO_RING_SLOTS {
+                assert_eq!(
+                    counts.borrow().bg1_allocs - bg1_before,
+                    0,
+                    "frame {frame}: 3-chunk material must retain all 9 slab BindGroups across 3 ring slots (0 warm bg1 allocs)"
+                );
+            }
+        }
+        assert_eq!(surface.cached_bg1.len(), 1);
+        assert_eq!(
+            surface.cached_bg1[0].slab_bgs.len(),
+            3 * SCENE3D_UBO_RING_SLOTS,
+            "3-chunk material must retain all 9 slab BindGroups (3 chunks x 3 ring slots)"
+        );
+
+        // Phase 4: Deferred per-chunk backing retention & recovery (Findings 2 & 3).
+        // 9 small passes sharing ONE deferred commit token grow every ring chunk's
+        // deferred backing estimate to 3x, which MUST persist across later single-pass
+        // frames until the chunk is replaced — yet switching immediately to a large
+        // single-pass scene that fits at 2x (not 3x) MUST succeed cleanly!
+        surface.release_targets();
+        let small_draw = [Scene3dPassDraw {
+            geometry: Scene3dGeometryRef::ProceduralMesh {
+                mesh_id: 2,
+                revision: 1,
+                vertex_bytes: &verts,
+                index_bytes: &indices,
+                index_count: 3,
+            },
+            ubo_bytes: &ubo,
+            shadow_ubo_bytes: &shadow_ubo,
+            blend_mode: Scene3dBlendMode::Opaque,
+            double_sided: false,
+            mirrored: false,
+            cast_shadow: false,
+            sort_depth: 1.0,
+            instance_bytes: None,
+            instance_cache_key: None,
+            instance_count: 1,
+            custom_material: None,
+            texture_asset_id: None,
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            emissive_texture: None,
+            normal_texture: None,
+            occlusion_texture: None,
+            use_contact_shadow_texture: false,
+        }];
+        let tok_multi = Arc::new(AtomicBool::new(false));
+        host.borrow_mut().0 = Some(Arc::clone(&tok_multi));
+        for _ in 0..9 {
+            cache
+                .execute_pass(
+                    &mut factory,
+                    &mut surface,
+                    &Scene3dPassParams {
+                        pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                        shadow_shader_rstb: &[],
+                        assets: &[],
+                        draws: &small_draw,
+                        width: 32,
+                        height: 32,
+                        clear_color: [0.0, 0.0, 0.0, 1.0],
+                        directional_shadow: false,
+                        contact_shadow_image: None,
+                        sample_count: 1,
+                    },
+                )
+                .expect("9 same-token deferred passes");
+        }
+        tok_multi.store(true, AtomicOrdering::Release);
+        for slot in 0..SCENE3D_UBO_RING_SLOTS {
+            assert_eq!(
+                surface.ubo_slab_ring.frames[slot].chunks[0].live_deferred_backings(),
+                3,
+                "slot {slot} must record 3 deferred native backings after 9 same-token passes"
+            );
+        }
+        // Advance 5 single-pass frames: retained chunks MUST keep charging >= 3x (never reset to 2x)!
+        for _ in 0..5 {
+            let tok_single = Arc::new(AtomicBool::new(false));
+            host.borrow_mut().0 = Some(Arc::clone(&tok_single));
+            cache
+                .execute_pass(
+                    &mut factory,
+                    &mut surface,
+                    &Scene3dPassParams {
+                        pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                        shadow_shader_rstb: &[],
+                        assets: &[],
+                        draws: &small_draw,
+                        width: 32,
+                        height: 32,
+                        clear_color: [0.0, 0.0, 0.0, 1.0],
+                        directional_shadow: false,
+                        contact_shadow_image: None,
+                        sample_count: 1,
+                    },
+                )
+                .expect("subsequent single-pass deferred frame");
+            tok_single.store(true, AtomicOrdering::Release);
+        }
+        for slot in 0..SCENE3D_UBO_RING_SLOTS {
+            assert!(
+                surface.ubo_slab_ring.frames[slot].chunks[0].live_deferred_backings() >= 3,
+                "retained deferred chunk in slot {slot} must keep >= 3x backing estimate until replaced"
+            );
+        }
+        // Immediately switch to a large single-pass scene fitting at 2x (NOT 3x):
+        // 61 MiB mesh + 1,500 draws (`1.10 MiB` logical -> `2.20 MiB` at 2x <= 3 MiB remaining,
+        // whereas `3.30 MiB` at 3x would overflow 64 MiB!). Must succeed on the very first try!
+        let mesh_61m = vec![0u8; 61 * 1024 * 1024];
+        let large_2x_draws: Vec<Scene3dPassDraw<'_>> = (0..1500)
+            .map(|i| Scene3dPassDraw {
+                geometry: Scene3dGeometryRef::ProceduralMesh {
+                    mesh_id: 99,
+                    revision: 1,
+                    vertex_bytes: &mesh_61m,
+                    index_bytes: &indices,
+                    index_count: 3,
+                },
+                ubo_bytes: &ubo,
+                shadow_ubo_bytes: &shadow_ubo,
+                blend_mode: Scene3dBlendMode::Opaque,
+                double_sided: false,
+                mirrored: false,
+                cast_shadow: false,
+                sort_depth: i as f32,
+                instance_bytes: None,
+                instance_cache_key: None,
+                instance_count: 1,
+                custom_material: None,
+                texture_asset_id: None,
+                base_color_texture: None,
+                metallic_roughness_texture: None,
+                emissive_texture: None,
+                normal_texture: None,
+                occlusion_texture: None,
+                use_contact_shadow_texture: false,
+            })
+            .collect();
+        let tok_big = Arc::new(AtomicBool::new(false));
+        host.borrow_mut().0 = Some(Arc::clone(&tok_big));
+        cache
+            .execute_pass(
+                &mut factory,
+                &mut surface,
+                &Scene3dPassParams {
+                    pbr_shader_rstb: nux_model3d::RAW_SCENE3D_PBR_RSTB,
+                    shadow_shader_rstb: &[],
+                    assets: &[],
+                    draws: &large_2x_draws,
+                    width: 32,
+                    height: 32,
+                    clear_color: [0.0, 0.0, 0.0, 1.0],
+                    directional_shadow: false,
+                    contact_shadow_image: None,
+                    sample_count: 1,
+                },
+            )
+            .expect("fresh large single-pass scene fitting at 2x must not be rejected by prior small multi-pass frames");
+        tok_big.store(true, AtomicOrdering::Release);
     }
 
     #[test]
