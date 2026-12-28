@@ -1836,20 +1836,20 @@ test "first runs fallback"
         .findings
         .iter()
         .filter(|f| {
-            f.depth == 1
-                && matches!(
-                    &f.kind,
-                    ExploreFindingKind::SilentTransportFailure { extern_name, .. }
-                    if extern_name == "fallback"
-                )
+            matches!(
+                &f.kind,
+                ExploreFindingKind::SilentTransportFailure { extern_name, .. }
+                if extern_name == "fallback"
+            )
         })
         .collect();
     assert_eq!(
         fallback_findings.len(),
         2,
-        "both causal enum branches (`status=\"a\"` and `status=\"b\"`) must produce distinct findings: {:#?}",
+        "both causal enum branches (`status=\"a\"` and `status=\"b\"`) must produce exactly 2 total findings (deduplicating story replay of `status=\"a\"`): {:#?}",
         fallback_findings
     );
+    assert_eq!(report.findings.len(), 2, "must not duplicate `status=\"a\"` during story replay: {:#?}", report.findings);
     assert!(fallback_findings.iter().any(|f| f.repro_test.contains("first answers status=\"a\"")));
     assert!(fallback_findings.iter().any(|f| f.repro_test.contains("first answers status=\"b\"")));
 }
@@ -1928,5 +1928,295 @@ test "buy yearly"
     assert_eq!(report.findings.len(), 1, "only mutation finding expected: {:#?}", report.findings);
     assert_eq!(report.findings[0].category, ExploreCategory::SilentMutationFailure);
     assert_eq!(report.findings[0].severity, ExploreSeverity::Error);
+}
+
+/// Regression (Round 1 P2 #1 & #2):
+/// 1. `visibility="hidden"` text and hidden enabled buttons must NOT mask a blank
+///    or all-disabled screen on read failure.
+/// 2. A visible `<input>` populated with non-empty `value=` (`TextInputBase::textPropertyKey`)
+///    counts as visible fallback content (so a background read emits `info`, not `warning`).
+#[test]
+fn blocking_read_excludes_hidden_elements_and_counts_visible_input_values() {
+    // (a) Hidden text must NOT prevent `blocking_read_failure` on an otherwise blank screen.
+    let hidden_text_pr = r#"
+shape Profile
+  name: string
+
+source load_profile(): Profile  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource profile = load_profile()
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(name=profile.name)
+
+component Home
+  props
+    name: string
+
+  view
+    column
+      text "Loaded" visibility="hidden"
+      text name id="name"
+"#;
+    let route_only_test = r#"
+test "opens home"
+  event opened
+  expect route home
+"#;
+    let files_a = [("main.pr", hidden_text_pr), ("main.test.pr", route_only_test)];
+    let built_a = compile_and_assert_passing(&files_a);
+    let report_a = explore_folder(&built_a, &files_a, ROOT, None, ExploreOptions::default());
+    assert_eq!(
+        report_a.findings.len(),
+        1,
+        "hidden text must not mask blank screen: {:#?}",
+        report_a.findings
+    );
+    assert_eq!(report_a.findings[0].severity, ExploreSeverity::Warning);
+    assert_eq!(report_a.findings[0].category, ExploreCategory::BlockingReadFailure);
+
+    // (b) Hidden enabled button must NOT mask an otherwise all-disabled screen.
+    let hidden_btn_pr = r#"
+use product from "nux/store"
+
+routes nav
+  offer "/"
+
+event client opened()
+
+component App
+  resource yearly = product(ios="app.yearly")
+  state tapped = false
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("offer"))
+
+  action buy
+    tapped = true
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "offer"
+        Offer(ready=yearly.price != "", buy=buy)
+
+component Offer
+  props
+    ready: boolean
+    buy: action
+
+  view
+    column
+      text "Choose a plan"
+      button id="buy" disabled=(not ready) press=buy
+        text "Subscribe"
+      button id="ghost" visibility="hidden" press=buy
+        text "Ghost"
+"#;
+    let offer_test = r#"
+test "opens offer"
+  event opened
+  expect route offer
+"#;
+    let files_b = [("main.pr", hidden_btn_pr), ("main.test.pr", offer_test)];
+    let built_b = compile_and_assert_passing(&files_b);
+    let report_b = explore_folder(&built_b, &files_b, ROOT, None, ExploreOptions::default());
+    assert_eq!(
+        report_b.findings.len(),
+        1,
+        "hidden enabled button must not mask disabled controls: {:#?}",
+        report_b.findings
+    );
+    assert_eq!(report_b.findings[0].severity, ExploreSeverity::Warning);
+    assert_eq!(report_b.findings[0].category, ExploreCategory::BlockingReadFailure);
+
+    // (c) Visible populated `<input>` with non-empty value counts as visible fallback
+    //     content, so a quiet background read emits `info` instead of `warning`.
+    let input_value_pr = r#"
+shape Feed
+  headline: string
+
+source load_feed(q: string): Feed  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state query = "top"
+  resource feed = load_feed(q=query)
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action search(next: string)
+    query = next
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(query=query, headline=feed.headline, search=search)
+
+component Home
+  props
+    query: string
+    headline: string
+    search: action(string)
+
+  view
+    column
+      input id="query" label="Search" value=query change=search
+      text headline id="headline"
+"#;
+    let input_test = r#"
+test "opens search"
+  event opened
+  load_feed answers headline="Breaking"
+  expect text "headline" == "Breaking"
+"#;
+    let files_c = [("main.pr", input_value_pr), ("main.test.pr", input_test)];
+    let built_c = compile_and_assert_passing(&files_c);
+    let report_c = explore_folder(&built_c, &files_c, ROOT, None, ExploreOptions::default());
+    assert_eq!(
+        report_c.findings.len(),
+        1,
+        "populated visible input should classify initial read as info advisory: {:#?}",
+        report_c.findings
+    );
+    assert_eq!(report_c.findings[0].severity, ExploreSeverity::Info);
+    assert_eq!(report_c.findings[0].category, ExploreCategory::QuietBackgroundRead);
+}
+
+/// Regression (Round 1 P2 #4): `StuckAfterFailure` must attribute and key by the
+/// failing recovery extern (not the original `expect_ext`), so two distinct sends
+/// dispatched into the same parallel recovery mutation both produce distinct stuck
+/// findings naming their own failing externs while still asserting retry of the
+/// triggering extern.
+#[test]
+fn stuck_after_failure_attributes_and_keys_by_failing_recovery_extern() {
+    let main_pr = r#"
+shape StepResult
+  ok: boolean
+
+send primary(): StepResult  needs client
+send recover_a(): StepResult  needs client
+send recover_b(): StepResult  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  mutation m1: StepResult then done1 else on_fail1
+  mutation recovery: StepResult parallel
+  state busy = false
+  state msg = ""
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action start
+    if not busy
+      busy = true
+      send m1 = primary()
+
+  action done1(r: StepResult)
+    busy = false
+    msg = "done"
+
+  action on_fail1(err: Failure)
+    // Dispatches two distinct recovery externs into the same parallel mutation
+    // while leaving `busy = true`.
+    send recovery = recover_a()
+    send recovery = recover_b()
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(msg=msg, go=start)
+
+component Home
+  props
+    msg: string
+    go: action
+
+  view
+    column
+      text msg id="msg"
+      button id="go" press=go
+        text "Go"
+"#;
+    let test_pr = r#"
+test "primary completes"
+  event opened
+  tap "go"
+  primary answers ok=true
+  expect state busy == false
+"#;
+    let files = [("main.pr", main_pr), ("main.test.pr", test_pr)];
+    let built = compile_and_assert_passing(&files);
+    // Run with depth 3 and generous branches so recovery branch settles both
+    // `recover_a` and `recover_b` (when the first settles, the second is in-flight,
+    // and when the second settles, the control is stuck!).
+    let report = explore_folder(
+        &built,
+        &files,
+        ROOT,
+        None,
+        ExploreOptions {
+            max_depth: 3,
+            max_branches: 128,
+            ..ExploreOptions::default()
+        },
+    );
+
+    let stuck_externs: Vec<&str> = report
+        .findings
+        .iter()
+        .filter_map(|f| match &f.kind {
+            ExploreFindingKind::StuckAfterFailure { extern_name, .. } => Some(extern_name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        stuck_externs.contains(&"recover_a") && stuck_externs.contains(&"recover_b"),
+        "stuck findings must attribute the actual failing recovery externs (`recover_a`, `recover_b`), not `primary`: {:#?}",
+        report.findings
+    );
+    for f in report
+        .findings
+        .iter()
+        .filter(|f| f.category == ExploreCategory::StuckAfterFailure)
+    {
+        assert!(
+            f.repro_test.contains("expect called primary"),
+            "retry repro must still assert re-issuing `primary`:\n{}",
+            f.repro_test
+        );
+    }
 }
 
