@@ -1846,6 +1846,10 @@ component Screen
   state show_modal = false
   state show_inner_tip = false
   state show_sticky_modal = false
+  state show_clearing_tip = false
+  state show_disabled_modal = false
+  state show_nested_anchor = true
+  state show_sticky_nested_tip = false
   state active: option<enum<"email", "code">> = some("email")
   state email = ""
   state code = ""
@@ -1873,6 +1877,19 @@ component Screen
 
   action open_sticky_modal
     show_sticky_modal = true
+
+  action open_clearing_tip
+    show_clearing_tip = true
+
+  action open_disabled_modal
+    show_disabled_modal = true
+
+  action open_sticky_nested_tip
+    show_sticky_nested_tip = true
+
+  action hide_both_anchors
+    show_anchor = false
+    show_nested_anchor = false
 
   action hide_anchor
     show_anchor = false
@@ -1916,6 +1933,12 @@ component Screen
         text "Open Modal"
       button id="open_sticky_modal" anchor="--sticky-modal" press=open_sticky_modal
         text "Open Sticky Modal"
+      button id="open_clearing_tip" anchor="--clearing-tip" press=open_clearing_tip
+        text "Open Clearing Tip"
+      button id="open_disabled_modal" anchor="--disabled-modal" press=open_disabled_modal
+        text "Open Disabled Modal"
+      button id="hide_both_anchors" press=hide_both_anchors
+        text "Hide Both Anchors"
       button id="to_step2" press=on_next
         text "Step 2"
       if show_anchor
@@ -1933,6 +1956,14 @@ component Screen
         overlay anchor="--modal" placement="bottom" trap-focus=true dismiss=close_modal
           box id="modal_box"
             text "Modal open" id="modal_text"
+            if show_sticky_nested_tip
+              overlay anchor="--nested-anchor" placement="bottom" dismiss=on_dismiss
+                box id="sticky_nested_box"
+                  button id="sticky_nested_btn" press=on_dismiss
+                    text "Nested Hidden"
+            if show_nested_anchor
+              button id="nested_anchor_btn" anchor="--nested-anchor" press=open_sticky_nested_tip
+                text "Nested Anchor"
             button id="close_tip_from_modal" press=close_tip
               text "Close Tip"
             button id="modal_tip_anchor" anchor="--modal-tip" press=toggle_inner_tip
@@ -1951,6 +1982,15 @@ component Screen
             text "Sticky modal" id="sticky_modal_text"
             button id="sticky_modal_btn" press=on_dismiss
               text "Stay"
+      if show_clearing_tip
+        overlay anchor="--clearing-tip" placement="bottom" dismiss=clear_active
+          box id="clearing_tip_box"
+            text "Clearing tip" id="clearing_tip_text"
+      if show_disabled_modal
+        overlay anchor="--disabled-modal" placement="bottom" trap-focus=true dismiss=on_dismiss
+          box id="disabled_modal_box"
+            button id="only_disabled_modal_btn" disabled=true press=on_dismiss
+              text "Disabled Only"
 "#;
 
     let test_pr = r#"test "declarative focus transitions, manual focus/blur, and Escape dismiss with focus restore"
@@ -2095,7 +2135,7 @@ test "focus restoration enforces active trap containment and fallback"
   tap "close_inside"
   expect missing "tip_text"
   expect has "modal_text"
-  expect focused "close_tip_from_modal"
+  expect focused "nested_anchor_btn"
   // 3. Tooltip anchored INSIDE the modal still restores its in-trap anchor even when another modal button is focused.
   tap "modal_tip_anchor"
   expect has "inner_tip_text"
@@ -2119,6 +2159,38 @@ test "Escape on a trapping overlay whose dismiss does not unmount it still resto
   expect has "sticky_modal_text"
   expect state dismissed == 1
   expect focused "open_sticky_modal"
+
+test "Escape preserves explicit declarative focus clear even when overlay stays mounted"
+  event opened
+  expect route home
+  expect focused "email"
+  tap "open_sticky_modal"
+  tap "open_clearing_tip"
+  expect has "clearing_tip_text"
+  press key "Escape"
+  expect has "clearing_tip_text"
+  expect focused none
+
+test "empty or all-disabled remaining focus trap clears external focus instead of leaving it outside"
+  event opened
+  expect route home
+  expect focused "email"
+  tap "info"
+  tap "open_disabled_modal"
+  tap "close_inside"
+  expect missing "tip_text"
+  expect focused none
+
+test "fallback skips controls under overlays hidden by unmounted anchors"
+  event opened
+  expect route home
+  expect focused "email"
+  tap "info"
+  tap "open_modal"
+  tap "nested_anchor_btn"
+  tap "hide_both_anchors"
+  expect missing "tip_text"
+  expect focused "close_tip_from_modal"
 "#;
 
     let files = [("main.pr", main), ("main.test.pr", test_pr)];
@@ -2135,7 +2207,7 @@ test "Escape on a trapping overlay whose dismiss does not unmount it still resto
     let tested = test_folder(&built, &files, "overlay-focus");
     let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
     assert!(passed(&tested), "overlay/focus failures:\n{}", failures.join("\n\n"));
-    assert_eq!(tested.len(), 7);
+    assert_eq!(tested.len(), 10);
 
     // Focusing a disabled control fails cleanly.
     let disabled_test = r#"test "disabled control cannot take focus"
