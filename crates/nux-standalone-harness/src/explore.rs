@@ -756,19 +756,6 @@ fn primer_literal(plan: &Plan, ty: TypeId, value: &Value) -> Option<String> {
             }
             Some(format!("[{}]", parts.join(", ")))
         }
-        (TypeKind::Map { key, value: val_ty }, Value::Record(vals)) => {
-            let keys = t.map_keys(*key)?;
-            if keys.len() != vals.len() {
-                return None;
-            }
-            let mut parts = Vec::with_capacity(keys.len());
-            for (k, v) in keys.iter().zip(vals.iter()) {
-                let k_str = primer_compile::words::quoted(k)?;
-                let v_str = primer_literal(plan, *val_ty, v)?;
-                parts.push(format!("{k_str}: {v_str}"));
-            }
-            Some(format!("{{{}}}", parts.join(", ")))
-        }
         _ => None,
     }
 }
@@ -787,10 +774,18 @@ fn enum_variant_values(
     Some(out)
 }
 
-fn default_value_for_type(plan: &Plan, ty: TypeId, depth: usize) -> Option<Value> {
-    if depth > 8 {
+const MAX_DEFAULT_VALUE_NODES: usize = 512;
+
+fn default_value_for_type(
+    plan: &Plan,
+    ty: TypeId,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<Value> {
+    if depth > 8 || *budget == 0 {
         return None;
     }
+    *budget = budget.saturating_sub(1);
     let t = plan.tables();
     match t.types.get(ty.index())? {
         TypeKind::Boolean => Some(Value::Bool(false)),
@@ -806,29 +801,46 @@ fn default_value_for_type(plan: &Plan, ty: TypeId, depth: usize) -> Option<Value
             Some(Value::Text(name.to_owned()))
         }
         TypeKind::Shape { fields, .. } => {
+            if (fields.len as usize) > *budget {
+                return None;
+            }
             let mut vals = Vec::with_capacity(fields.len as usize);
             for fid in fields.iter() {
                 let field = t.fields.get(fid.index())?;
-                vals.push(default_value_for_type(plan, field.ty, depth.saturating_add(1))?);
+                vals.push(default_value_for_type(
+                    plan,
+                    field.ty,
+                    depth.saturating_add(1),
+                    budget,
+                )?);
             }
             Some(Value::Record(vals))
         }
         TypeKind::Map { key, value } => {
             let keys = t.map_keys(*key)?;
+            if keys.len() > *budget {
+                return None;
+            }
             let mut vals = Vec::with_capacity(keys.len());
             for _ in keys {
-                vals.push(default_value_for_type(plan, *value, depth.saturating_add(1))?);
+                vals.push(default_value_for_type(
+                    plan,
+                    *value,
+                    depth.saturating_add(1),
+                    budget,
+                )?);
             }
             Some(Value::Record(vals))
         }
     }
 }
 
-/// Parses `field=<expr>` assignments from a source `answers` line while
-/// respecting quoted strings and nested `(...)`, `[...]`, `{...}` delimiters.
-fn parse_answer_field_literals(source_line: &str) -> BTreeMap<String, String> {
+/// Parses `field = <expr>` assignments from a (possibly multiline) `answers`
+/// step span while respecting quoted strings, whitespace around `=`, and nested
+/// `(...)`, `[...]`, `{...}` delimiters.
+fn parse_answer_field_literals(source_span_text: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
-    let Some((_, rest)) = source_line.split_once("answers") else {
+    let Some((_, rest)) = source_span_text.split_once("answers") else {
         return map;
     };
     let bytes = rest.as_bytes();
@@ -845,11 +857,20 @@ fn parse_answer_field_literals(source_line: &str) -> BTreeMap<String, String> {
         {
             i = i.saturating_add(1);
         }
-        if i >= bytes.len() || bytes.get(i) != Some(&b'=') || i == name_start {
+        if i == name_start {
             break;
         }
         let name = rest.get(name_start..i).unwrap_or("").to_owned();
+        while i < bytes.len() && bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i = i.saturating_add(1);
+        }
+        if i >= bytes.len() || bytes.get(i) != Some(&b'=') {
+            break;
+        }
         i = i.saturating_add(1); // skip '='
+        while i < bytes.len() && bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i = i.saturating_add(1);
+        }
         let val_start = i;
         let mut depth: usize = 0;
         let mut in_quote = false;
@@ -875,10 +896,45 @@ fn parse_answer_field_literals(source_line: &str) -> BTreeMap<String, String> {
             }
             i = i.saturating_add(1);
         }
-        if let Some(val_str) = rest.get(val_start..i)
-            && !val_str.is_empty()
+        if let Some(raw_val) = rest.get(val_start..i)
+            && !raw_val.is_empty()
         {
-            map.insert(name, val_str.to_owned());
+            // Collapse multiline constructors into a single line while preserving
+            // quoted string contents verbatim.
+            let mut single_line = String::with_capacity(raw_val.len());
+            let mut q = false;
+            let mut esc = false;
+            let mut prev_ws = false;
+            for ch in raw_val.chars() {
+                if q {
+                    single_line.push(ch);
+                    if esc {
+                        esc = false;
+                    } else if ch == '\\' {
+                        esc = true;
+                    } else if ch == '"' {
+                        q = false;
+                    }
+                } else if ch == '"' {
+                    q = true;
+                    prev_ws = false;
+                    single_line.push(ch);
+                } else if ch == '\n' || ch == '\r' {
+                    if !prev_ws {
+                        single_line.push(' ');
+                        prev_ws = true;
+                    }
+                } else if ch.is_ascii_whitespace() {
+                    if !prev_ws {
+                        single_line.push(' ');
+                        prev_ws = true;
+                    }
+                } else {
+                    prev_ws = false;
+                    single_line.push(ch);
+                }
+            }
+            map.insert(name, single_line.trim().to_owned());
         }
     }
     map
@@ -932,6 +988,7 @@ fn build_enum_outcomes(
     let mut base_values = Vec::with_capacity(field_specs.len());
     let mut base_literals: Vec<Option<String>> = Vec::with_capacity(field_specs.len());
     let mut enum_positions: Vec<(String, usize, Vec<Value>)> = Vec::new();
+    let mut default_budget = MAX_DEFAULT_VALUE_NODES;
     for (pos, (name, ty)) in field_specs.iter().enumerate() {
         let sample_val = sample
             .and_then(|s| s.values.get(pos))
@@ -939,9 +996,15 @@ fn build_enum_outcomes(
             .cloned();
         let val = match sample_val {
             Some(v) => v,
-            None => match default_value_for_type(plan, *ty, 0) {
+            None => match default_value_for_type(plan, *ty, 0, &mut default_budget) {
                 Some(v) => v,
-                None => return empty,
+                None => {
+                    return EnumBuildResult {
+                        outcomes: Vec::new(),
+                        enum_cap_truncated: false,
+                        unrepresentable: true,
+                    };
+                }
             },
         };
         let literal = primer_literal(plan, *ty, &val).or_else(|| {
@@ -1291,6 +1354,7 @@ impl<'a> StoryExplorer<'a> {
         &mut self,
         dispatched: &StandaloneSession<'_>,
         settled: &StandaloneSession<'_>,
+        before_ids: &BTreeSet<u64>,
         call: PendingCall,
         depth: usize,
         step_line: u32,
@@ -1304,6 +1368,15 @@ impl<'a> StoryExplorer<'a> {
             || settled.stack_routes() != dispatched.stack_routes()
             || !settled.has_element(el)
         {
+            return;
+        }
+        // If settling the failure/outcome dispatched a recovery/fallback host
+        // call that is still in-flight, do not falsely classify the control as
+        // stuck while recovery is actively pending.
+        let recovery_in_flight = collect_pending_calls(settled)
+            .iter()
+            .any(|c| !before_ids.contains(&c.id.counter));
+        if recovery_in_flight {
             return;
         }
         if !self.try_consume_branch() {
@@ -1630,6 +1703,7 @@ impl<'a> StoryExplorer<'a> {
                 self.probe_retry_after_outcome(
                     dispatched,
                     settled,
+                    &before_ids,
                     call,
                     depth,
                     step_line,
@@ -1697,6 +1771,7 @@ impl<'a> StoryExplorer<'a> {
                     self.probe_retry_after_outcome(
                         dispatched,
                         &enum_branch,
+                        &before_ids,
                         call,
                         depth,
                         step_line,
@@ -1750,13 +1825,17 @@ fn explore_story(
                 if let ReplyParts::Fields(values) = reply
                     && !story_answer_samples.contains_key(ext)
                 {
-                    let line_idx = step.span.start.line.saturating_sub(1) as usize;
-                    let raw_line = source_lines.get(line_idx).copied().unwrap_or("");
+                    let start_idx = step.span.start.line.saturating_sub(1) as usize;
+                    let end_idx = step.span.end.line.saturating_sub(1) as usize;
+                    let span_text = source_lines
+                        .get(start_idx..=end_idx.min(source_lines.len().saturating_sub(1)))
+                        .map(|slice| slice.join("\n"))
+                        .unwrap_or_default();
                     story_answer_samples.insert(
                         *ext,
                         StoryAnswerSample {
                             values: values.clone(),
-                            field_literals: parse_answer_field_literals(raw_line),
+                            field_literals: parse_answer_field_literals(&span_text),
                         },
                     );
                 }
