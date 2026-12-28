@@ -1501,7 +1501,9 @@ impl<'a> StandaloneSession<'a> {
     /// controls disabled.
     pub(crate) fn blocking_read_reason(&self) -> Option<&'static str> {
         const PROP_OPACITY: u16 = 18; // WorldTransformComponentBase::opacityPropertyKey
+        const PROP_COLOR_VALUE: u16 = 37; // SolidColorBase::colorValuePropertyKey
         const PROP_TEXT_RUN_TEXT: u16 = 268; // TextValueRunBase::textPropertyKey
+        const PROP_TEXT_RUN_STYLE_ID: u16 = 272; // TextValueRunBase::styleIdPropertyKey
         const PROP_TEXT_INPUT_TEXT: u16 = 817; // TextInputBase::textPropertyKey
         const PROP_DISPLAY: u16 = 61000; // LayoutCssStyleBase::displayPropertyKey
         const PROP_VISIBILITY: u16 = 61109; // LayoutCssStyleBase::visibilityPropertyKey
@@ -1520,7 +1522,15 @@ impl<'a> StandaloneSession<'a> {
             return None;
         }
         let Some((top_instance, components)) = self.live_top_components() else {
-            return Some("no active screen on the stack");
+            // An empty navigation stack while other startup reads/mutations are
+            // still pending (e.g. waiting on `photosStatus()` before routing
+            // while an unrelated `product()` read fails) is a transient startup
+            // wait, not a stranded blocking failure.
+            let has_other_pending = !self.asks.is_empty()
+                || self
+                    .record()
+                    .is_some_and(|rec| rec.mutations().iter().any(|m| !m.out.is_empty()));
+            return (!has_other_pending).then_some("no active screen on the stack");
         };
         let Some(scene) = self.engine.scene(top_instance) else {
             return Some("no visible text on the active screen");
@@ -1686,6 +1696,49 @@ impl<'a> StandaloneSession<'a> {
                 .any(|hidden| at.len() >= hidden.len() && at.get(..hidden.len()) == Some(hidden.as_slice()))
         };
 
+        // Returns `false` when a `TextValueRun` references a style whose solid
+        // paint fill is fully transparent (`alpha == 0`, e.g. `color=#00000000`).
+        let text_paint_is_visible = |at: &[Step], made: &crate::Made| -> bool {
+            let style_id = made.properties.iter().find_map(|(prop, val)| {
+                if *prop != PROP_TEXT_RUN_STYLE_ID {
+                    return None;
+                }
+                match val {
+                    CommandValue::Id(id) => Some(*id),
+                    CommandValue::Unsigned(id) => Some(u64::from(*id)),
+                    _ => None,
+                }
+            });
+            let Some(style_id) = style_id else {
+                return true;
+            };
+            let Some((_, by_id, _)) = artboards.iter().find(|(p, _, _)| *p == at) else {
+                return true;
+            };
+            let mut found_color = false;
+            let mut any_opaque = false;
+            for node in by_id.values() {
+                let under_style = node
+                    .parent
+                    .and_then(|fill_id| by_id.get(&fill_id))
+                    .is_some_and(|fill| fill.parent == Some(style_id));
+                if !under_style {
+                    continue;
+                }
+                for &(prop, ref val) in &node.properties {
+                    if prop == PROP_COLOR_VALUE
+                        && let CommandValue::Color(argb) = val
+                    {
+                        found_color = true;
+                        if (argb >> 24) & 0xff != 0 {
+                            any_opaque = true;
+                        }
+                    }
+                }
+            }
+            !found_color || any_opaque
+        };
+
         let has_visible_text = scene.made.iter().any(|made| {
             self.engine.live(top_instance, &made.at)
                 && artboard_is_visible(&made.at)
@@ -1694,6 +1747,7 @@ impl<'a> StandaloneSession<'a> {
                         && matches!(val, CommandValue::Text(s) if !s.trim().is_empty())
                 })
                 && is_made_visible(&made.at, made.id)
+                && text_paint_is_visible(&made.at, made)
         });
         if !has_visible_text {
             return Some("no visible text on the active screen");
