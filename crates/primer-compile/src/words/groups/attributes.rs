@@ -278,7 +278,7 @@ pub(crate) const WORDS: &[Word] = &[
     word(VIDEO_TIMEUPDATE, Place::Attribute, "On a `video`, the action receiving the current time in seconds (`number`), throttled around 4 Hz.", VIDEO_PLAYBACK),
     word(VIDEO_DURATIONCHANGE, Place::Attribute, "On a `video`, the action receiving the media duration in seconds (`number`).", VIDEO_PLAYBACK),
     word(ANCHOR, Place::Attribute, "Declares a component-/row-scoped dashed anchor (`anchor=\"--info\"`) on an element, or targets that anchor on an `overlay`.", OVERLAY_AND_FOCUS),
-    word(PLACEMENT, Place::Attribute, "On an `overlay`, preferred side and alignment relative to its anchor (`\"top\"`, `\"bottom-start\"`, `\"left\"`, `\"right-end\"`, etc.; default `\"bottom\"`).", OVERLAY_AND_FOCUS),
+    word(PLACEMENT, Place::Attribute, "On an `overlay`, side and alignment relative to its anchor (`\"top\"`, `\"bottom-start\"`, `\"left\"`, `\"right-end\"`; default `\"bottom\"`).", OVERLAY_AND_FOCUS),
     word(OFFSET, Place::Attribute, "On an `overlay`, fixed gap in points between the anchor edge and overlay edge (default `8`).", OVERLAY_AND_FOCUS),
     word(FLIP, Place::Attribute, "On an `overlay`, fixed boolean controlling auto-flip and safe-area clamping when clipped (default `true`).", OVERLAY_AND_FOCUS),
     word(DISMISS_ATTR, Place::Attribute, "On an `overlay`, 0-arg action run on outside tap/click, Escape key, or anchor unmount.", OVERLAY_AND_FOCUS),
