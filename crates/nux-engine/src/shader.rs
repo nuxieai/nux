@@ -17,10 +17,11 @@ use nux_render_api::{
     BlendMode, ColorInt, Factory, GpuCanvasShaderProvenance, ImageSampler,
     MAX_SHADER_AGGREGATE_TARGET_BYTES as RENDER_MAX_SHADER_AGGREGATE_TARGET_BYTES,
     Mat2D as RenderMat2D, NuxFrameUniforms, OreContextHandle, PaintGlyphMeta, PaintVertex,
-    RenderCanvasHandle, RenderImage, Renderer, ShaderGeometryKind, ShaderHookDrawGeometry,
-    ShaderHookGpuCache, ShaderHookKind, ShaderHookPassParams, ShaderHookSurfaceState,
-    ShaderHookTextureBinding, ShaderInterface, ShaderUniformValue, WeakOreContextHandle,
-    estimate_multipass_target_bytes, geometry_from_params, resolve_prewarm_ore, weak_ore_matches,
+    RenderCanvasHandle, RenderCanvasPool, RenderImage, Renderer, ShaderGeometryKind,
+    ShaderHookDrawGeometry, ShaderHookGpuCache, ShaderHookKind, ShaderHookPassParams,
+    ShaderHookSurfaceState, ShaderHookTextureBinding, ShaderInterface, ShaderUniformValue,
+    WeakOreContextHandle, estimate_multipass_target_bytes, geometry_from_params,
+    resolve_prewarm_ore, weak_ore_matches,
 };
 
 use crate::compact_map::{
@@ -969,6 +970,14 @@ impl ShaderTable {
     }
 
     pub fn retire_shader(&mut self, id: ShaderId) {
+        self.retire_shader_into_pool(id, None);
+    }
+
+    pub fn retire_shader_into_pool<'p>(
+        &mut self,
+        id: ShaderId,
+        mut pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+    ) {
         let Some(entry) = self.shaders.get_mut(id.as_usize()) else {
             return;
         };
@@ -987,6 +996,15 @@ impl ShaderTable {
         {
             self.owner_to_paint.remove(&entry.owner_node);
         }
+        if let Some(p) = pool {
+            entry.surface_state.release_targets_into_pool(p);
+            entry.pass_states.for_each_mut(|_, ps| {
+                ps.release_targets_into_pool(p);
+            });
+            for gs in &mut entry.glyph_states {
+                gs.release_targets_into_pool(p);
+            }
+        }
         entry.surface_state = ShaderHookSurfaceState::default();
         entry.pass_states.clear();
         entry.glyph_states.clear();
@@ -994,6 +1012,18 @@ impl ShaderTable {
         entry.last_rendered_size = None;
         self.deferred_prewarm_done = false;
         self.free_shaders.push(id);
+    }
+
+    /// Returns `true` if any alive shader node (and its owner) is currently awake in `tree`.
+    pub fn has_any_awake_shader(&self, tree: &TreeTable) -> bool {
+        if self.shaders.is_empty() {
+            return false;
+        }
+        self.shaders.iter().any(|entry| {
+            entry.alive
+                && tree.node_is_awake_in_tree(entry.node)
+                && (entry.owner_node.is_none() || tree.node_is_awake_in_tree(entry.owner_node))
+        })
     }
 
     pub fn shader(&self, id: ShaderId) -> Option<&ShaderEntry> {
@@ -1782,6 +1812,17 @@ impl ShaderTable {
     /// Releases cached GPU render targets for every live shader currently asleep
     /// in `tree` (called when `Sleep` puts a box or shader subtree to sleep).
     pub fn release_asleep_targets(&mut self, tree: &TreeTable) -> usize {
+        self.release_asleep_targets_into_pool(tree, None)
+    }
+
+    /// Releases cached GPU render targets for every live shader currently asleep
+    /// in `tree`, recycling retained [`RenderCanvasHandle`]s back into `pool`
+    /// so waking or sibling shaders reuse existing GPU textures with zero allocs.
+    pub fn release_asleep_targets_into_pool<'p>(
+        &mut self,
+        tree: &TreeTable,
+        mut pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+    ) -> usize {
         if self.shaders.is_empty() {
             return 0;
         }
@@ -1794,7 +1835,17 @@ impl ShaderTable {
                 || !entry.pass_states.is_empty()
                 || !entry.glyph_states.is_empty();
             if had_targets {
-                entry.surface_state.release_targets();
+                if let Some(p) = pool.as_deref_mut() {
+                    entry.surface_state.release_targets_into_pool(p);
+                    entry.pass_states.for_each_mut(|_, ps| {
+                        ps.release_targets_into_pool(p);
+                    });
+                    for gs in &mut entry.glyph_states {
+                        gs.release_targets_into_pool(p);
+                    }
+                } else {
+                    entry.surface_state.release_targets();
+                }
                 entry.pass_states.clear();
                 entry.glyph_states.clear();
                 entry.last_cached_render = None;
@@ -2327,13 +2378,48 @@ impl ShaderTable {
             media,
             videos,
             renderer,
+            None,
             factory,
         )
         .is_some()
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draw_shader_returning_output(
+    pub(crate) fn draw_shader_with_pool(
+        &mut self,
+        id: ShaderId,
+        width: f32,
+        height: f32,
+        world: Mat2D,
+        opacity: f32,
+        layer_canvas: Option<&RenderCanvasHandle>,
+        media: &MediaTable,
+        videos: &VideoTable,
+        renderer: &mut dyn Renderer,
+        pool: &mut dyn RenderCanvasPool,
+        factory: &mut dyn Factory,
+    ) -> bool {
+        self.draw_shader_inner(
+            id,
+            width,
+            height,
+            world,
+            opacity,
+            layer_canvas,
+            None,
+            None,
+            None,
+            media,
+            videos,
+            renderer,
+            Some(pool),
+            factory,
+        )
+        .is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_shader_returning_output<'p>(
         &mut self,
         id: ShaderId,
         width: f32,
@@ -2345,6 +2431,7 @@ impl ShaderTable {
         media: &MediaTable,
         videos: &VideoTable,
         renderer: &mut dyn Renderer,
+        pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
         factory: &mut dyn Factory,
     ) -> Option<RenderedOreCanvas> {
         self.draw_shader_inner(
@@ -2360,6 +2447,7 @@ impl ShaderTable {
             media,
             videos,
             renderer,
+            pool,
             factory,
         )
     }
@@ -2394,13 +2482,14 @@ impl ShaderTable {
             media,
             videos,
             renderer,
+            None,
             factory,
         )
         .is_some()
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draw_shader_with_viewport_bounds_returning_output(
+    pub(crate) fn draw_shader_with_viewport_bounds_returning_output<'p>(
         &mut self,
         id: ShaderId,
         width: f32,
@@ -2411,6 +2500,7 @@ impl ShaderTable {
         media: &MediaTable,
         videos: &VideoTable,
         renderer: &mut dyn Renderer,
+        pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
         factory: &mut dyn Factory,
     ) -> Option<RenderedOreCanvas> {
         self.draw_shader_inner(
@@ -2426,6 +2516,7 @@ impl ShaderTable {
             media,
             videos,
             renderer,
+            pool,
             factory,
         )
     }
@@ -2459,6 +2550,41 @@ impl ShaderTable {
             media,
             videos,
             renderer,
+            None,
+            factory,
+        )
+        .is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_shader_paint_vertices_with_pool(
+        &mut self,
+        id: ShaderId,
+        width: f32,
+        height: f32,
+        paint_vertices: &[PaintVertex],
+        world: Mat2D,
+        opacity: f32,
+        media: &MediaTable,
+        videos: &VideoTable,
+        renderer: &mut dyn Renderer,
+        pool: &mut dyn RenderCanvasPool,
+        factory: &mut dyn Factory,
+    ) -> bool {
+        self.draw_shader_inner(
+            id,
+            width,
+            height,
+            world,
+            opacity,
+            None,
+            None,
+            Some(paint_vertices),
+            None,
+            media,
+            videos,
+            renderer,
+            Some(pool),
             factory,
         )
         .is_some()
@@ -2468,7 +2594,7 @@ impl ShaderTable {
     /// [`PaintGlyphMeta`] (`glyph_box`, `glyph_index`, `glyph_count`, `line_index`,
     /// `index_in_line`, `run_index`) and glyph-normalized `glyph_uv`.
     ///
-    /// Uses a dedicated per-glyph retained [`ShaderHookSurfaceState`] (`glyph_slot`)
+    /// Uses a dedicated per-glyph [`ShaderHookSurfaceState`] (`glyph_slot`)
     /// sized to the glyph's bounding box so multiple glyphs rendered in the same
     /// deferred frame never alias or overwrite each other's render canvas.
     #[allow(clippy::too_many_arguments)]
@@ -2485,6 +2611,40 @@ impl ShaderTable {
         media: &MediaTable,
         videos: &VideoTable,
         renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+    ) -> bool {
+        self.draw_shader_paint_glyph_with_pool(
+            id,
+            glyph_slot,
+            text_width,
+            text_height,
+            glyph_meta,
+            world,
+            opacity,
+            count_draw,
+            media,
+            videos,
+            renderer,
+            None,
+            factory,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_shader_paint_glyph_with_pool<'p>(
+        &mut self,
+        id: ShaderId,
+        glyph_slot: usize,
+        text_width: f32,
+        text_height: f32,
+        glyph_meta: PaintGlyphMeta,
+        world: Mat2D,
+        opacity: f32,
+        count_draw: bool,
+        media: &MediaTable,
+        videos: &VideoTable,
+        renderer: &mut dyn Renderer,
+        pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
         factory: &mut dyn Factory,
     ) -> bool {
         let [gx, gy, gw, gh] = glyph_meta.glyph_box;
@@ -2612,18 +2772,21 @@ impl ShaderTable {
                 allow_capacity_reuse: false,
                 allow_user_texture_cache: !has_video_input,
             };
+            let retain_glyph = has_feedback || asset.interface.effective_uses_prev();
             if let Some(entry) = self.shaders.get_mut(id.as_usize()) {
                 if entry.glyph_states.len() <= glyph_slot {
                     entry
                         .glyph_states
                         .resize_with(glyph_slot + 1, ShaderHookSurfaceState::default);
                 }
-                match self.gpu_cache.execute_pass(
+                match self.gpu_cache.execute_pass_with_pool(
                     factory,
                     &mut entry.glyph_states[glyph_slot],
                     &params,
+                    pool,
+                    retain_glyph,
                 ) {
-                    Ok(canvas) => final_canvas = canvas,
+                    Ok(out) => final_canvas = out.map(|o| o.canvas),
                     Err(e) => err = Some(e),
                 }
             }
@@ -2671,7 +2834,7 @@ impl ShaderTable {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_shader_inner(
+    fn draw_shader_inner<'p>(
         &mut self,
         id: ShaderId,
         width: f32,
@@ -2685,6 +2848,7 @@ impl ShaderTable {
         media: &MediaTable,
         videos: &VideoTable,
         renderer: &mut dyn Renderer,
+        mut output_pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
         factory: &mut dyn Factory,
     ) -> Option<RenderedOreCanvas> {
         if width <= 0.0 || height <= 0.0 || opacity <= 0.0 {
@@ -2916,12 +3080,15 @@ impl ShaderTable {
                     layer_canvas
                 };
                 let ore_opt = factory.ore();
+                let is_time_animated = asset.interface.reads.uses_time && !paused;
                 let can_cache_static = ore_opt.is_some()
                     && pass_layer.is_none()
                     && paint_vertices.is_none()
                     && !is_stateful_feedback
                     && !has_video_input
-                    && scissor_rect.is_none();
+                    && scissor_rect.is_none()
+                    && !is_time_animated;
+                let retain_output = is_stateful_feedback || can_cache_static;
                 let candidate_key = if let (true, Some(ore)) = (can_cache_static, ore_opt.as_ref())
                 {
                     let (geom_tag, geom_a, geom_b) = match effective_geometry {
@@ -3031,16 +3198,20 @@ impl ShaderTable {
                         allow_user_texture_cache: !has_video_input,
                     };
                     if let Some(entry) = self.shaders.get_mut(id.as_usize()) {
-                        match self
-                            .gpu_cache
-                            .execute_pass(factory, &mut entry.surface_state, &params)
-                        {
-                            Ok(canvas) => {
-                                active_dims = entry.surface_state.active_dimensions();
-                                if canvas.is_some() {
-                                    new_cache_entry = candidate_key;
-                                }
-                                final_canvas = canvas;
+                        match self.gpu_cache.execute_pass_with_pool(
+                            factory,
+                            &mut entry.surface_state,
+                            &params,
+                            output_pool.as_deref_mut(),
+                            retain_output,
+                        ) {
+                            Ok(Some(out)) => {
+                                active_dims = Some((out.active_width, out.active_height));
+                                new_cache_entry = candidate_key;
+                                final_canvas = Some(out.canvas);
+                            }
+                            Ok(None) => {
+                                final_canvas = None;
                             }
                             Err(e) => err = Some(e),
                         }
@@ -3138,12 +3309,20 @@ impl ShaderTable {
                             allow_capacity_reuse: false,
                             allow_user_texture_cache: !has_video_input,
                         };
+                        let pass_retain =
+                            pass_feedback || pass_asset.interface.effective_uses_prev();
                         if let Some(entry) = self.shaders.get_mut(id.as_usize())
                             && let Some(pass_state) = entry.pass_states.get_or_default(pass_id)
                         {
-                            match self.gpu_cache.execute_pass(factory, pass_state, &params) {
-                                Ok(Some(canvas)) => {
-                                    prev_pass_canvas = Some(canvas);
+                            match self.gpu_cache.execute_pass_with_pool(
+                                factory,
+                                pass_state,
+                                &params,
+                                output_pool.as_deref_mut(),
+                                pass_retain,
+                            ) {
+                                Ok(Some(out)) => {
+                                    prev_pass_canvas = Some(out.canvas);
                                     prev_is_layer_capture = false;
                                     produced_any = true;
                                 }

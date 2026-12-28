@@ -52,8 +52,8 @@ pub mod shader_hook_runner;
 pub use aabb::{AABBi16, AABBu16, Aabb, AabbInteger, AabbScalarBounds, IntegerAabb, TypedAabb};
 pub use filter_runner::{
     BUILTIN_CSS_FILTER_SHA256, BackdropFilterSpec, ColorMatrix5x4, CssFilterSpec, DropShadowSpec,
-    FILTER_UBO_BYTE_SIZE, FilterGpuCache, FilterPassOutput, FilterSurfaceState,
-    GaussianTapSchedule, MAX_FILTER_BLUR_RADIUS_PT, builtin_css_filter_rstb,
+    FILTER_SCRATCH_IDLE_EVICT_FRAMES, FILTER_UBO_BYTE_SIZE, FilterGpuCache, FilterPassOutput,
+    FilterSurfaceState, GaussianTapSchedule, MAX_FILTER_BLUR_RADIUS_PT, builtin_css_filter_rstb,
     decode_builtin_filter_artifact, estimate_element_filter_retained_bytes, plan_gaussian_schedule,
 };
 pub use model3d_runner::{
@@ -73,8 +73,8 @@ pub use nxif::{
 };
 pub use routing::{
     DeferredCanvasHost, DeferredCanvasHostHandle, OreContextHandle, RenderCanvasHandle,
-    WeakOreContextHandle, canvas_texture_info, canvas_texture_owner, stable_ore_weak,
-    weak_ore_matches,
+    RenderCanvasPool, WeakOreContextHandle, canvas_texture_info, canvas_texture_owner,
+    stable_ore_weak, weak_ore_matches,
 };
 pub use scene3d_runner::{
     CustomMaterialPrepareSpec, CustomMaterialVariantSpec, MAX_SCENE3D_AGGREGATE_GPU_BYTES,
@@ -95,11 +95,11 @@ pub use shader_asset::{RstbTargetProfile, ShaderAssetError, slice_enveloped_rstb
 pub use shader_hook_runner::{
     DEFAULT_SHARED_SHADER_HOOK_CACHE_CAPACITY, MAX_SHADER_AGGREGATE_TARGET_BYTES,
     PAINT_META_BYTE_SIZE, PAINT_VERTEX_STRIDE, PaintGlyphMeta, PaintVertex, ShaderHookDrawGeometry,
-    ShaderHookGpuCache, ShaderHookPassParams, ShaderHookSurfaceState, ShaderHookTextureBinding,
-    build_paint_quad_vertices, compute_glyph_uv, estimate_multipass_target_bytes,
-    geometry_from_params, hook_pipeline_depth_stencil, hook_render_pass_depth_attachment,
-    multipass_target_dimensions, notify_pooled_canvas_evicted, pack_paint_meta_ubo,
-    pooled_canvas_eviction_epoch, prewarm_builtin_scene3d_shaders,
+    ShaderHookGpuCache, ShaderHookPassOutput, ShaderHookPassParams, ShaderHookSurfaceState,
+    ShaderHookTextureBinding, build_paint_quad_vertices, compute_glyph_uv,
+    estimate_multipass_target_bytes, geometry_from_params, hook_pipeline_depth_stencil,
+    hook_render_pass_depth_attachment, multipass_target_dimensions, notify_pooled_canvas_evicted,
+    pack_paint_meta_ubo, pooled_canvas_eviction_epoch, prewarm_builtin_scene3d_shaders,
     prewarm_builtin_scene3d_shaders_for_samples, sweep_dead_canvas_bind_groups,
     sweep_dead_canvas_bind_groups_if_evicted,
 };

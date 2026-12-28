@@ -2891,7 +2891,7 @@ fn bucketed_filter_runner_eliminates_per_frame_texture_thrash_and_reclaims_unuse
         "every sub-viewport filter pass must pair setViewport ({total_vp}) with setScissorRect ({total_scissor})"
     );
     // Switching to color-matrix-only reclaims unused blur scratch textures cleanly.
-    let bytes_with_blur = elem_state.retained_bytes();
+    let bytes_with_blur = elem_state.retained_bytes() + cache.scratch_retained_bytes();
     let cm_only = CssFilterSpec {
         blur_px: 0.0,
         color_matrix: ColorMatrix5x4::saturate(0.9),
@@ -2908,7 +2908,7 @@ fn bucketed_filter_runner_eliminates_per_frame_texture_thrash_and_reclaims_unuse
         )
         .expect("cm-only pass");
     assert!(
-        elem_state.retained_bytes() < bytes_with_blur,
+        elem_state.retained_bytes() + cache.scratch_retained_bytes() < bytes_with_blur,
         "switching from blur to color-matrix-only must reclaim unused downsample/ping scratch textures"
     );
 
@@ -3054,9 +3054,9 @@ fn bucketed_filter_runner_eliminates_per_frame_texture_thrash_and_reclaims_unuse
         "combined filter output must shrink from 1600x1600 to 100x100 after settling"
     );
     assert!(
-        combined_state.retained_bytes() < 256 * 1024,
+        combined_state.retained_bytes() + cache.scratch_retained_bytes() < 256 * 1024,
         "combined filter shared ping_a/scratch must shrink after settling, still retaining {} bytes",
-        combined_state.retained_bytes()
+        combined_state.retained_bytes() + cache.scratch_retained_bytes()
     );
 }
 
@@ -3100,20 +3100,20 @@ fn filter_surface_state_static_cache_helpers_reclaim_scratch_and_detect_settled_
         .expect("blur+shadow output");
     assert!(state.matches_ore_context(&ore));
     assert!(state.output_canvas().is_some_and(|c| Rc::ptr_eq(c, &out.canvas)));
-    assert!(state.has_scratch(), "blur+shadow must allocate intermediate scratch");
+    assert!(cache.has_scratch(), "blur+shadow must allocate shared intermediate scratch");
     assert!(
         !state.should_shrink_settled_output(100),
         "exact-sized backing must never request settle shrink"
     );
-    let bytes_with_scratch = state.retained_bytes();
-    state.release_scratch();
-    assert!(!state.has_scratch(), "release_scratch must drop intermediate scratch");
+    let bytes_with_scratch = state.retained_bytes() + cache.scratch_retained_bytes();
+    cache.release_scratch();
+    assert!(!cache.has_scratch(), "release_scratch must drop shared intermediate scratch");
     assert!(
         state.output_canvas().is_some_and(|c| Rc::ptr_eq(c, &out.canvas)),
         "release_scratch must keep retained output canvas intact"
     );
     assert_eq!(
-        state.retained_bytes(),
+        state.retained_bytes() + cache.scratch_retained_bytes(),
         320u64 * 240 * 4,
         "output-only retained bytes must drop from {bytes_with_scratch} to exact output bytes"
     );

@@ -46,7 +46,8 @@ use crate::{
     Factory, GpuCanvasAppleMetalShader, GpuCanvasShaderArtifact, GpuCanvasShaderEntrySelection,
     GpuCanvasShaderProfile, GpuCanvasShaderProvenance, GpuCanvasShaderStage,
     GpuCanvasVulkanSpirVShader, GpuCanvasWebGl2Shader, OreContextHandle, RenderCanvasHandle,
-    RenderImage, WeakOreContextHandle, canvas_texture_info, stable_ore_weak, weak_ore_matches,
+    RenderCanvasPool, RenderImage, WeakOreContextHandle, canvas_texture_info, stable_ore_weak,
+    weak_ore_matches,
 };
 
 const HOOK_LABEL: &str = "nuxie.shader.hook";
@@ -730,6 +731,135 @@ pub(crate) fn insert_cached_canvas_view(
     );
 }
 
+pub(crate) const MAX_CACHED_SHARED_CANVAS_VIEWS: usize = 32;
+
+/// Weak-keyed cache of wrapped ORE canvas sample and color-attachment views
+/// shared across surfaces in a scene GPU cache (`FilterGpuCache` or
+/// `ShaderHookGpuCache`). Stores only `WeakRenderCanvas` so `OffscreenTargetPool`
+/// still sees `Rc::strong_count == 1` on frame start and reuses canvases without
+/// pinning them, while `DeadCanvasCacheSweeper` immediately releases native views
+/// whenever a pooled canvas is evicted or dropped.
+#[derive(Default)]
+pub(crate) struct SharedCanvasViewCache {
+    pub(crate) sample_views: Vec<CachedCanvasSampleView>,
+    pub(crate) color_views: Vec<CachedCanvasSampleView>,
+}
+
+impl SharedCanvasViewCache {
+    pub(crate) fn clear(&mut self) {
+        self.sample_views.clear();
+        self.color_views.clear();
+    }
+
+    pub(crate) fn prune(
+        &mut self,
+        is_recording: bool,
+        can_cache_views: bool,
+        current_token: Option<&Arc<AtomicBool>>,
+    ) {
+        if !can_cache_views {
+            self.clear();
+            return;
+        }
+        prune_cached_canvas_views(&mut self.sample_views, is_recording, current_token);
+        prune_cached_canvas_views(&mut self.color_views, is_recording, current_token);
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.sample_views.is_empty() && self.color_views.is_empty()
+    }
+}
+
+impl DeadCanvasCacheSweeper for RefCell<SharedCanvasViewCache> {
+    fn sweep_dead_canvases(&self) {
+        if let Ok(mut cache) = self.try_borrow_mut() {
+            cache
+                .sample_views
+                .retain(|entry| entry.canvas.strong_count() > 0);
+            cache
+                .color_views
+                .retain(|entry| entry.canvas.strong_count() > 0);
+        }
+    }
+}
+
+/// Resolves (or caches) an ORE color-attachment view (`wrapCanvasTextureInfo`)
+/// for a pooled [`RenderCanvasHandle`]. Disabled on Vulkan (`ShaderTarget::spirv`)
+/// via `can_cache_views` so cross-role Rive↔ORE pooled canvases always wrap with
+/// fresh `vk::ImageLayout::UNDEFINED` tracking.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_cached_canvas_color_view(
+    factory: &mut dyn Factory,
+    ore: &OreContextHandle,
+    view_cache: &Rc<RefCell<SharedCanvasViewCache>>,
+    sweeper_registry: &mut Option<Weak<RefCell<SharedCanvasBindGroupRegistry>>>,
+    canvas: &RenderCanvasHandle,
+    is_recording: bool,
+    can_cache_views: bool,
+    commit_token: Option<&Arc<AtomicBool>>,
+    err_msg: &str,
+) -> Result<AnyResourceHandle, String> {
+    factory.ensure_canvas_backing(canvas);
+    if can_cache_views
+        && let Some(hit) =
+            lookup_cached_canvas_view(&mut view_cache.borrow_mut().color_views, canvas, is_recording)
+    {
+        if !sweeper_registry
+            .as_ref()
+            .is_some_and(|w| w.strong_count() > 0)
+        {
+            let weak: Weak<dyn DeadCanvasCacheSweeper> = Rc::downgrade(view_cache) as _;
+            *sweeper_registry = Some(register_canvas_bg_sweeper(ore, weak));
+        }
+        return Ok(hit);
+    }
+    let info = canvas_texture_info(canvas);
+    let view = unsafe { ore.borrow_mut().wrapCanvasTextureInfo(info) }
+        .ok_or_else(|| err_msg.to_owned())?;
+    if can_cache_views {
+        insert_cached_canvas_view(
+            &mut view_cache.borrow_mut().color_views,
+            MAX_CACHED_SHARED_CANVAS_VIEWS,
+            canvas,
+            view.clone(),
+            commit_token.cloned(),
+        );
+        if !sweeper_registry
+            .as_ref()
+            .is_some_and(|w| w.strong_count() > 0)
+        {
+            let weak: Weak<dyn DeadCanvasCacheSweeper> = Rc::downgrade(view_cache) as _;
+            *sweeper_registry = Some(register_canvas_bg_sweeper(ore, weak));
+        }
+    }
+    Ok(view)
+}
+
+pub(crate) fn recycle_retained_target<'p>(
+    target: RetainedTarget,
+    pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+) {
+    // Drop ORE view BEFORE recycling or dropping the underlying canvas.
+    let RetainedTarget { view, canvas, .. } = target;
+    drop(view);
+    if let Some(p) = pool {
+        p.recycle_retained_canvas(canvas);
+    }
+}
+
+/// Output of a declarative shader hook pass (`execute_pass_with_pool`).
+///
+/// When bucketed capacity reuse is active, `canvas` may have backing dimensions
+/// larger than `(active_width, active_height)`; callers MUST composite strictly
+/// the top-left `[0..active_width, 0..active_height]` sub-rectangle.
+#[derive(Clone)]
+pub struct ShaderHookPassOutput {
+    pub canvas: RenderCanvasHandle,
+    pub active_width: u32,
+    pub active_height: u32,
+}
+
 pub(crate) struct RetainedTarget {
     // Drop consumer-before-producer: ORE target view drops before underlying canvas.
     pub(crate) view: AnyResourceHandle,
@@ -1025,6 +1155,32 @@ impl ShaderHookSurfaceState {
         self.named_pass_depths.clear();
     }
 
+    /// Releases all retained offscreen targets like [`Self::release_targets`],
+    /// recycling their underlying [`RenderCanvasHandle`]s back into `pool`
+    /// (after dropping dependent bind groups and ORE target views) so waking
+    /// or newly mounted shaders reuse existing GPU textures with zero allocs.
+    pub fn release_targets_into_pool(&mut self, pool: &mut dyn RenderCanvasPool) {
+        self.last_asset_id = None;
+        self.clear_bind_group_caches();
+        if let Some(front) = self.front.take() {
+            recycle_retained_target(front, Some(pool));
+        }
+        if let Some(prev) = self.prev.take() {
+            recycle_retained_target(prev, Some(pool));
+        }
+        self.prev_valid = false;
+        self.last_rendered_in_prev = false;
+        self.depth = None;
+        for (_, target) in self.named_pass_targets.drain_pairs() {
+            recycle_retained_target(target, Some(pool));
+        }
+        for (_, target) in self.named_pass_prev_targets.drain_pairs() {
+            recycle_retained_target(target, Some(pool));
+        }
+        self.named_pass_prev_valid.clear();
+        self.named_pass_depths.clear();
+    }
+
     /// Returns `true` if any offscreen render target or depth buffer is currently retained.
     pub fn has_retained_targets(&self) -> bool {
         self.front.is_some()
@@ -1292,6 +1448,8 @@ impl AssetPipelines {
 #[derive(Default)]
 pub struct ShaderHookGpuCache {
     ore: Option<WeakOreContextHandle>,
+    view_sweeper_registry: Option<Weak<RefCell<SharedCanvasBindGroupRegistry>>>,
+    view_cache: Rc<RefCell<SharedCanvasViewCache>>,
     pipelines: CompactU64HashMap<u64, AssetPipelines>,
     linear_sampler: Option<CachedSamplerEntry>,
     fallback_tex: Option<CachedFallbackTexEntry>,
@@ -1383,6 +1541,8 @@ impl ShaderHookGpuCache {
     /// scene teardown). Committed pipelines cached on `OreContext` remain
     /// available to sibling scenes sharing that context.
     pub fn clear(&mut self) {
+        self.view_cache.borrow_mut().clear();
+        self.view_sweeper_registry = None;
         self.ore = None;
         self.pipelines.clear();
         self.linear_sampler = None;
@@ -1768,6 +1928,26 @@ impl ShaderHookGpuCache {
         state: &mut ShaderHookSurfaceState,
         params: &ShaderHookPassParams<'_>,
     ) -> Result<Option<RenderCanvasHandle>, String> {
+        self.execute_pass_with_pool(factory, state, params, None, true)
+            .map(|opt| opt.map(|out| out.canvas))
+    }
+
+    /// Executes a declarative shader hook pass using `output_pool` for transient
+    /// per-frame output canvases (when `!retain_output` and the shader has no
+    /// temporal feedback) and for non-feedback multi-pass `@pass` intermediate
+    /// targets, as well as adopting/recycling canvases on retained targets.
+    ///
+    /// Falls back cleanly to per-surface [`RetainedTarget`]s whenever `output_pool`
+    /// is `None`, has no `canvas_content_host()`, or is at its live same-frame
+    /// byte ceiling so visible shader effects are never dropped.
+    pub fn execute_pass_with_pool<'p>(
+        &mut self,
+        factory: &mut dyn Factory,
+        state: &mut ShaderHookSurfaceState,
+        params: &ShaderHookPassParams<'_>,
+        mut output_pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+        retain_output: bool,
+    ) -> Result<Option<ShaderHookPassOutput>, String> {
         if params.width == 0 || params.height == 0 {
             return Ok(None);
         }
@@ -1808,7 +1988,11 @@ impl ShaderHookGpuCache {
         )?;
         let total_estimated_bytes = estimated_bytes.saturating_add(layer_capture_bytes);
         if total_estimated_bytes > MAX_SHADER_AGGREGATE_TARGET_BYTES {
-            state.release_targets();
+            if let Some(pool) = output_pool.as_deref_mut() {
+                state.release_targets_into_pool(pool);
+            } else {
+                state.release_targets();
+            }
             return Err(format!(
                 "shader target allocation ({total_estimated_bytes} bytes) exceeds per-instance budget of {MAX_SHADER_AGGREGATE_TARGET_BYTES} bytes"
             ));
@@ -1911,8 +2095,12 @@ impl ShaderHookGpuCache {
             for ptr in dead_ptrs {
                 state.evict_canvas_ptr(ptr);
             }
-            state.named_pass_targets.clear();
-            state.named_pass_prev_targets.clear();
+            for (_, target) in state.named_pass_targets.drain_pairs() {
+                recycle_retained_target(target, output_pool.as_deref_mut());
+            }
+            for (_, target) in state.named_pass_prev_targets.drain_pairs() {
+                recycle_retained_target(target, output_pool.as_deref_mut());
+            }
             state.named_pass_prev_valid.clear();
             state.named_pass_depths.clear();
             let uses_fb = params.has_feedback || params.interface.reads.uses_prev;
@@ -1983,28 +2171,30 @@ impl ShaderHookGpuCache {
             }
             // Drop targets belonging to pruned or removed passes immediately,
             // evicting dependent cached bind groups / wrapped views first.
-            let dead_ptrs: Vec<_> = state
+            let dead_named_keys: Vec<String> = state
                 .named_pass_targets
-                .iter()
-                .filter(|(name, _)| !active_intermediates.contains(&name.as_str()))
-                .map(|(_, t)| Rc::as_ptr(&t.canvas))
-                .chain(
-                    state
-                        .named_pass_prev_targets
-                        .iter()
-                        .filter(|(name, _)| !active_fb_intermediates.contains(&name.as_str()))
-                        .map(|(_, t)| Rc::as_ptr(&t.canvas)),
-                )
+                .keys()
+                .filter(|name| !active_intermediates.contains(&name.as_str()))
+                .cloned()
                 .collect();
-            for ptr in dead_ptrs {
-                state.evict_canvas_ptr(ptr);
-            }
-            state
-                .named_pass_targets
-                .retain(|name, _| active_intermediates.contains(&name));
-            state
+            let dead_prev_keys: Vec<String> = state
                 .named_pass_prev_targets
-                .retain(|name, _| active_fb_intermediates.contains(&name));
+                .keys()
+                .filter(|name| !active_fb_intermediates.contains(&name.as_str()))
+                .cloned()
+                .collect();
+            for name in dead_named_keys {
+                if let Some(target) = state.named_pass_targets.remove(&name) {
+                    state.evict_canvas_ptr(Rc::as_ptr(&target.canvas));
+                    recycle_retained_target(target, output_pool.as_deref_mut());
+                }
+            }
+            for name in dead_prev_keys {
+                if let Some(target) = state.named_pass_prev_targets.remove(&name) {
+                    state.evict_canvas_ptr(Rc::as_ptr(&target.canvas));
+                    recycle_retained_target(target, output_pool.as_deref_mut());
+                }
+            }
             state
                 .named_pass_prev_valid
                 .retain(|name| active_fb_intermediates.contains(&name));
@@ -2073,102 +2263,229 @@ impl ShaderHookGpuCache {
 
         let mut allocated_surface_resource = false;
 
+        self.view_cache
+            .borrow_mut()
+            .prune(is_recording, can_cache_canvas_views, current_token.as_ref());
+
+        struct TransientHookTarget {
+            // Drop ORE color view BEFORE the underlying canvas handle.
+            view: AnyResourceHandle,
+            canvas: RenderCanvasHandle,
+            width: u32,
+            height: u32,
+        }
+
         // Ensure final front (and optional prev feedback) render canvases match final pass size.
-        // For single-pass non-feedback non-depth shaders, allow sub-viewport backing reuse so
-        // resizing animations (e.g. shared-element transitions or sliding containers) do not
-        // destroy and reallocate large Metal textures every frame.
+        // Transient non-feedback outputs (ShaderEffect, time-animated ShaderDrawable/ShaderPaint,
+        // per-glyph Paint, video/scissored passes) lease directly from `output_pool` so sibling
+        // and mount/unmount shaders share pooled canvases with zero standalone `MTLTexture` churn.
         let reuse_front_capacity = params.allow_capacity_reuse
             && !uses_final_feedback
             && params.interface.passes.is_empty()
             && !final_depth;
         let remaining_front_budget =
             MAX_SHADER_AGGREGATE_TARGET_BYTES.saturating_sub(layer_capture_bytes);
-        let old_front_ptr = state.front.as_ref().map(|t| Rc::as_ptr(&t.canvas));
-        let front_reallocated = ensure_retained_target_with_policy_and_budget(
-            factory,
-            &ore,
-            &mut state.front,
-            final_w,
-            final_h,
-            reuse_front_capacity.then_some(CapacityReusePolicy::SHADER_HOOK),
-            remaining_front_budget,
-        )?;
-        if front_reallocated {
-            allocated_surface_resource = true;
-            if let Some(ptr) = old_front_ptr {
-                state.evict_canvas_ptr(ptr);
+        let use_transient_front = !uses_final_feedback && !retain_output && output_pool.is_some();
+        let mut transient_front: Option<TransientHookTarget> = None;
+
+        if use_transient_front {
+            if let Some(old_prev) = state.prev.take() {
+                state.evict_canvas_ptr(Rc::as_ptr(&old_prev.canvas));
+                recycle_retained_target(old_prev, output_pool.as_deref_mut());
+            }
+            state.prev_valid = false;
+            if let Some(pool) = output_pool.as_deref_mut()
+                && let Some(host) = factory.canvas_content_host()
+            {
+                let max_dim = host.borrow().max_canvas_dim().max(1);
+                let leased = if reuse_front_capacity {
+                    pool.acquire_bucketed_canvas(
+                        &mut *host.borrow_mut(),
+                        final_w,
+                        final_h,
+                        max_dim,
+                        remaining_front_budget,
+                    )
+                } else {
+                    pool.acquire_exact_canvas(&mut *host.borrow_mut(), final_w, final_h)
+                        .map(|c| (c, final_w, final_h))
+                };
+                if let Some((canvas, bw, bh)) = leased {
+                    if let Some(old_front) = state.front.take() {
+                        state.evict_canvas_ptr(Rc::as_ptr(&old_front.canvas));
+                        recycle_retained_target(old_front, Some(pool));
+                    }
+                    let view = match resolve_cached_canvas_color_view(
+                        factory,
+                        &ore,
+                        &self.view_cache,
+                        &mut self.view_sweeper_registry,
+                        &canvas,
+                        is_recording,
+                        can_cache_canvas_views,
+                        effective_token,
+                        "shader hook pooled render canvas could not be wrapped",
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            pool.release_unused_canvas(&canvas);
+                            return Err(e);
+                        }
+                    };
+                    transient_front = Some(TransientHookTarget {
+                        view,
+                        canvas,
+                        width: bw,
+                        height: bh,
+                    });
+                }
             }
         }
-        if uses_final_feedback {
-            let old_prev_ptr = state.prev.as_ref().map(|t| Rc::as_ptr(&t.canvas));
-            let prev_reallocated =
-                ensure_retained_target(factory, &ore, &mut state.prev, final_w, final_h)?;
-            if prev_reallocated {
+
+        if transient_front.is_none() {
+            let old_front_ptr = state.front.as_ref().map(|t| Rc::as_ptr(&t.canvas));
+            let front_reallocated = ensure_retained_target_with_policy_and_budget_and_pool(
+                factory,
+                &ore,
+                &mut state.front,
+                final_w,
+                final_h,
+                reuse_front_capacity.then_some(CapacityReusePolicy::SHADER_HOOK),
+                remaining_front_budget,
+                output_pool.as_deref_mut(),
+            )?;
+            if front_reallocated {
                 allocated_surface_resource = true;
-                if let Some(ptr) = old_prev_ptr {
+                if let Some(ptr) = old_front_ptr {
                     state.evict_canvas_ptr(ptr);
                 }
             }
-            if front_reallocated || prev_reallocated {
+            if uses_final_feedback {
+                let old_prev_ptr = state.prev.as_ref().map(|t| Rc::as_ptr(&t.canvas));
+                let prev_reallocated = ensure_retained_target_with_policy_and_budget_and_pool(
+                    factory,
+                    &ore,
+                    &mut state.prev,
+                    final_w,
+                    final_h,
+                    None,
+                    MAX_SHADER_AGGREGATE_TARGET_BYTES,
+                    output_pool.as_deref_mut(),
+                )?;
+                if prev_reallocated {
+                    allocated_surface_resource = true;
+                    if let Some(ptr) = old_prev_ptr {
+                        state.evict_canvas_ptr(ptr);
+                    }
+                }
+                if front_reallocated || prev_reallocated {
+                    state.prev_valid = false;
+                }
+            } else {
+                if let Some(old_prev) = state.prev.take() {
+                    state.evict_canvas_ptr(Rc::as_ptr(&old_prev.canvas));
+                    recycle_retained_target(old_prev, output_pool.as_deref_mut());
+                }
                 state.prev_valid = false;
             }
-        } else {
-            if let Some(ptr) = state.prev.as_ref().map(|t| Rc::as_ptr(&t.canvas)) {
-                state.evict_canvas_ptr(ptr);
-            }
-            state.prev = None;
-            state.prev_valid = false;
         }
         if !final_depth {
             state.depth = None;
         }
 
-        // Ensure cached intermediate render canvases (and per-pass ping-pong prev canvases)
-        // for reachable non-final passes.
+        // Ensure intermediate render canvases (and per-pass ping-pong prev canvases)
+        // for reachable non-final passes, leasing non-feedback intermediates from
+        // `output_pool` when available.
+        let mut transient_named_targets: CompactStringHashMap<TransientHookTarget> =
+            CompactStringHashMap::new();
         for step in &steps {
             if step.is_final {
                 continue;
             }
             if let Some(pass_name) = step.name {
-                let old_named_ptr = state
-                    .named_pass_targets
-                    .get(pass_name)
-                    .map(|t| Rc::as_ptr(&t.canvas));
-                let front_reallocated = ensure_named_pass_target(
-                    factory,
-                    &ore,
-                    &mut state.named_pass_targets,
-                    pass_name,
-                    step.width,
-                    step.height,
-                )?;
-                if front_reallocated {
-                    allocated_surface_resource = true;
-                    if let Some(ptr) = old_named_ptr {
-                        state.evict_canvas_ptr(ptr);
+                let is_fb_intermediate = active_feedback_intermediates.contains(&pass_name);
+                let mut leased_transient = false;
+                if !is_fb_intermediate
+                    && let Some(pool) = output_pool.as_deref_mut()
+                    && let Some(host) = factory.canvas_content_host()
+                    && let Some(canvas) =
+                        pool.acquire_exact_canvas(&mut *host.borrow_mut(), step.width, step.height)
+                {
+                    if let Some(old_named) = state.named_pass_targets.remove(pass_name) {
+                        state.evict_canvas_ptr(Rc::as_ptr(&old_named.canvas));
+                        recycle_retained_target(old_named, Some(pool));
                     }
-                }
-                if active_feedback_intermediates.contains(&pass_name) {
-                    let old_named_prev_ptr = state
-                        .named_pass_prev_targets
-                        .get(pass_name)
-                        .map(|t| Rc::as_ptr(&t.canvas));
-                    let prev_reallocated = ensure_named_pass_target(
+                    let view = match resolve_cached_canvas_color_view(
                         factory,
                         &ore,
-                        &mut state.named_pass_prev_targets,
+                        &self.view_cache,
+                        &mut self.view_sweeper_registry,
+                        &canvas,
+                        is_recording,
+                        can_cache_canvas_views,
+                        effective_token,
+                        "shader hook pooled intermediate canvas could not be wrapped",
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            pool.release_unused_canvas(&canvas);
+                            return Err(e);
+                        }
+                    };
+                    transient_named_targets.insert(
+                        pass_name.to_owned(),
+                        TransientHookTarget {
+                            view,
+                            canvas,
+                            width: step.width,
+                            height: step.height,
+                        },
+                    );
+                    leased_transient = true;
+                }
+                if !leased_transient {
+                    let old_named_ptr = state
+                        .named_pass_targets
+                        .get(pass_name)
+                        .map(|t| Rc::as_ptr(&t.canvas));
+                    let front_reallocated = ensure_named_pass_target_with_pool(
+                        factory,
+                        &ore,
+                        &mut state.named_pass_targets,
                         pass_name,
                         step.width,
                         step.height,
+                        output_pool.as_deref_mut(),
                     )?;
-                    if prev_reallocated {
+                    if front_reallocated {
                         allocated_surface_resource = true;
-                        if let Some(ptr) = old_named_prev_ptr {
+                        if let Some(ptr) = old_named_ptr {
                             state.evict_canvas_ptr(ptr);
                         }
                     }
-                    if front_reallocated || prev_reallocated {
-                        state.named_pass_prev_valid.remove(pass_name);
+                    if is_fb_intermediate {
+                        let old_named_prev_ptr = state
+                            .named_pass_prev_targets
+                            .get(pass_name)
+                            .map(|t| Rc::as_ptr(&t.canvas));
+                        let prev_reallocated = ensure_named_pass_target_with_pool(
+                            factory,
+                            &ore,
+                            &mut state.named_pass_prev_targets,
+                            pass_name,
+                            step.width,
+                            step.height,
+                            output_pool.as_deref_mut(),
+                        )?;
+                        if prev_reallocated {
+                            allocated_surface_resource = true;
+                            if let Some(ptr) = old_named_prev_ptr {
+                                state.evict_canvas_ptr(ptr);
+                            }
+                        }
+                        if front_reallocated || prev_reallocated {
+                            state.named_pass_prev_valid.remove(pass_name);
+                        }
                     }
                 }
                 if !step.depth {
@@ -2543,12 +2860,22 @@ impl ShaderHookGpuCache {
                                     };
                                     target.map(|t| &t.canvas)
                                 } else {
-                                    let target = if final_pass_name == Some(read_name.as_str()) {
-                                        state.front.as_ref()
+                                    if final_pass_name == Some(read_name.as_str()) {
+                                        transient_front
+                                            .as_ref()
+                                            .map(|t| &t.canvas)
+                                            .or_else(|| state.front.as_ref().map(|t| &t.canvas))
                                     } else {
-                                        state.named_pass_targets.get(read_name.as_str())
-                                    };
-                                    target.map(|t| &t.canvas)
+                                        transient_named_targets
+                                            .get(read_name.as_str())
+                                            .map(|t| &t.canvas)
+                                            .or_else(|| {
+                                                state
+                                                    .named_pass_targets
+                                                    .get(read_name.as_str())
+                                                    .map(|t| &t.canvas)
+                                            })
+                                    }
                                 };
                                 read_views_owned.push(resolve_read_canvas(
                                     canvas_opt,
@@ -2804,13 +3131,25 @@ impl ShaderHookGpuCache {
                 (group0, group1)
             };
 
-            let target = if step.is_final {
-                state.front.as_ref()
+            let target_info: Option<(&AnyResourceHandle, u32, u32)> = if step.is_final {
+                transient_front
+                    .as_ref()
+                    .map(|t| (&t.view, t.width, t.height))
+                    .or_else(|| state.front.as_ref().map(|t| (&t.view, t.width, t.height)))
             } else {
-                step.name
-                    .and_then(|name| state.named_pass_targets.get(name))
+                step.name.and_then(|name| {
+                    transient_named_targets
+                        .get(name)
+                        .map(|t| (&t.view, t.width, t.height))
+                        .or_else(|| {
+                            state
+                                .named_pass_targets
+                                .get(name)
+                                .map(|t| (&t.view, t.width, t.height))
+                        })
+                })
             };
-            let Some(color_target) = target else {
+            let Some((color_target_view, color_target_w, color_target_h)) = target_info else {
                 return Ok(None);
             };
             let depth_view = if step.depth {
@@ -2832,7 +3171,7 @@ impl ShaderHookGpuCache {
                 ..RenderPassDesc::default()
             };
             pass_desc.colorAttachments[0] = ColorAttachment {
-                view: Some(&color_target.view),
+                view: Some(color_target_view),
                 resolveTarget: None,
                 loadOp: LoadOp::clear,
                 storeOp: StoreOp::store,
@@ -2846,7 +3185,7 @@ impl ShaderHookGpuCache {
 
             if let Some(mut pass) = beginRecordedRenderPass(ore.clone(), &pass_desc) {
                 let is_sub_viewport =
-                    step.width < color_target.width || step.height < color_target.height;
+                    step.width < color_target_w || step.height < color_target_h;
                 let mut skip_draw = false;
                 if is_sub_viewport {
                     pass.setViewport(0.0, 0.0, step.width as f32, step.height as f32, 0.0, 1.0);
@@ -2952,7 +3291,10 @@ impl ShaderHookGpuCache {
 
         // Swap ping-pong buffers after all passes finish so next frame samples
         // this frame's outputs via `nux_prev` and per-pass `<pass>.prev`.
-        let rendered_canvas = state.front.as_ref().map(|t| t.canvas.clone());
+        let rendered_canvas = transient_front
+            .as_ref()
+            .map(|t| t.canvas.clone())
+            .or_else(|| state.front.as_ref().map(|t| t.canvas.clone()));
         if uses_final_feedback {
             std::mem::swap(&mut state.front, &mut state.prev);
             state.prev_valid = true;
@@ -2969,9 +3311,15 @@ impl ShaderHookGpuCache {
                 state.named_pass_prev_valid.insert(pass_name.to_owned());
             }
         }
+        drop(transient_named_targets);
+        drop(transient_front);
 
         factory.scrub_state_after_ore();
-        Ok(rendered_canvas)
+        Ok(rendered_canvas.map(|canvas| ShaderHookPassOutput {
+            canvas,
+            active_width: final_w,
+            active_height: final_h,
+        }))
     }
 }
 
@@ -3272,16 +3620,26 @@ pub(crate) fn make_render_target_texture_and_view(
     Ok((tex, view))
 }
 
-fn ensure_named_pass_target(
+fn ensure_named_pass_target_with_pool<'p>(
     factory: &mut dyn Factory,
     ore: &OreContextHandle,
     map: &mut CompactStringHashMap<RetainedTarget>,
     pass_name: &str,
     width: u32,
     height: u32,
+    pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
 ) -> Result<bool, String> {
     let mut existing = map.remove(pass_name);
-    let reallocated = ensure_retained_target(factory, ore, &mut existing, width, height)?;
+    let reallocated = ensure_retained_target_with_policy_and_budget_and_pool(
+        factory,
+        ore,
+        &mut existing,
+        width,
+        height,
+        None,
+        MAX_SHADER_AGGREGATE_TARGET_BYTES,
+        pool,
+    )?;
     if let Some(target) = existing {
         map.insert(pass_name.to_owned(), target);
     }
@@ -3600,6 +3958,22 @@ pub(crate) fn ensure_retained_target_with_policy_and_budget(
     policy: Option<CapacityReusePolicy>,
     max_bytes: u64,
 ) -> Result<bool, String> {
+    ensure_retained_target_with_policy_and_budget_and_pool(
+        factory, ore, slot, width, height, policy, max_bytes, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ensure_retained_target_with_policy_and_budget_and_pool<'p>(
+    factory: &mut dyn Factory,
+    ore: &OreContextHandle,
+    slot: &mut Option<RetainedTarget>,
+    width: u32,
+    height: u32,
+    policy: Option<CapacityReusePolicy>,
+    max_bytes: u64,
+    pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+) -> Result<bool, String> {
     let max_dim = factory
         .canvas_content_host()
         .map_or(4096, |h| h.borrow().max_canvas_dim())
@@ -3608,10 +3982,11 @@ pub(crate) fn ensure_retained_target_with_policy_and_budget(
         .as_ref()
         .map(|t| (t.width, t.height, t.active_width, t.active_height, t.shrink_streak));
     let decision = plan_bucketed_target(prev, width, height, max_dim, max_bytes, policy);
-    apply_retained_target_decision(factory, ore, slot, width, height, decision)
+    apply_retained_target_decision_with_pool(factory, ore, slot, width, height, decision, pool)
 }
 
 /// Applies a previously planned [`BucketedTargetDecision`] to `slot`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn apply_retained_target_decision(
     factory: &mut dyn Factory,
     ore: &OreContextHandle,
@@ -3619,6 +3994,21 @@ pub(crate) fn apply_retained_target_decision(
     width: u32,
     height: u32,
     decision: BucketedTargetDecision,
+) -> Result<bool, String> {
+    apply_retained_target_decision_with_pool(factory, ore, slot, width, height, decision, None)
+}
+
+/// Applies a previously planned [`BucketedTargetDecision`] to `slot`, adopting
+/// matching idle canvases from `pool` when available and recycling replaced
+/// canvases back into `pool` (after dropping their ORE target views).
+pub(crate) fn apply_retained_target_decision_with_pool<'p>(
+    factory: &mut dyn Factory,
+    ore: &OreContextHandle,
+    slot: &mut Option<RetainedTarget>,
+    width: u32,
+    height: u32,
+    decision: BucketedTargetDecision,
+    mut pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
 ) -> Result<bool, String> {
     match decision {
         BucketedTargetDecision::Reuse { new_shrink_streak } => {
@@ -3634,28 +4024,42 @@ pub(crate) fn apply_retained_target_decision(
             backing_w,
             backing_h,
         } => {
-            let make_canvas = |f: &mut dyn Factory, cw: u32, ch: u32| {
-                if f.deferred_canvas_host().is_some() {
-                    f.make_deferred_render_canvas(cw, ch)
-                } else {
-                    f.make_render_canvas(cw, ch)
-                }
+            let adopted = pool.as_deref_mut().and_then(|p| {
+                let target_bytes = u64::from(backing_w)
+                    .saturating_mul(u64::from(backing_h))
+                    .saturating_mul(4);
+                p.take_retained_canvas(backing_w, backing_h, false, target_bytes)
+            });
+            let (final_bw, final_bh, canvas) = if let Some((c, cw, ch)) = adopted {
+                (cw, ch, c)
+            } else {
+                let make_canvas = |f: &mut dyn Factory, cw: u32, ch: u32| {
+                    if f.deferred_canvas_host().is_some() {
+                        f.make_deferred_render_canvas(cw, ch)
+                    } else {
+                        f.make_render_canvas(cw, ch)
+                    }
+                };
+                let (bw, bh, boxed) = match make_canvas(factory, backing_w, backing_h) {
+                    Ok(c) => (backing_w, backing_h, c),
+                    Err(_) if backing_w != width || backing_h != height => {
+                        let c = make_canvas(factory, width, height)
+                            .map_err(|e| format!("shader hook render canvas failed: {e}"))?;
+                        (width, height, c)
+                    }
+                    Err(e) => return Err(format!("shader hook render canvas failed: {e}")),
+                };
+                (bw, bh, Rc::new(RefCell::new(boxed)))
             };
-            let (final_bw, final_bh, canvas) = match make_canvas(factory, backing_w, backing_h) {
-                Ok(c) => (backing_w, backing_h, c),
-                Err(_) if backing_w != width || backing_h != height => {
-                    let c = make_canvas(factory, width, height)
-                        .map_err(|e| format!("shader hook render canvas failed: {e}"))?;
-                    (width, height, c)
-                }
-                Err(e) => return Err(format!("shader hook render canvas failed: {e}")),
-            };
-            let canvas: RenderCanvasHandle = Rc::new(RefCell::new(canvas));
             factory.ensure_canvas_backing(&canvas);
             let info = canvas_texture_info(&canvas);
-            let view = unsafe { ore.borrow_mut().wrapCanvasTextureInfo(info) }
-                .ok_or_else(|| "shader hook render canvas could not be wrapped".to_owned())?;
-            *slot = Some(RetainedTarget {
+            let Some(view) = (unsafe { ore.borrow_mut().wrapCanvasTextureInfo(info) }) else {
+                if let Some(p) = pool.as_deref_mut() {
+                    p.recycle_retained_canvas(canvas);
+                }
+                return Err("shader hook render canvas could not be wrapped".to_owned());
+            };
+            if let Some(old) = slot.replace(RetainedTarget {
                 canvas,
                 view,
                 width: final_bw,
@@ -3663,7 +4067,9 @@ pub(crate) fn apply_retained_target_decision(
                 active_width: width,
                 active_height: height,
                 shrink_streak: 0,
-            });
+            }) {
+                recycle_retained_target(old, pool);
+            }
             return Ok(true);
         }
     }
@@ -6198,6 +6604,7 @@ mod tests {
             bg0_allocs: usize,
             bg1_allocs: usize,
             wrap_canvas: usize,
+            wrap_canvas_color: usize,
             wrap_image: usize,
             wrap_foreign: usize,
             draws: Rc<Cell<usize>>,
@@ -6442,6 +6849,7 @@ mod tests {
                 &mut self,
                 info: CanvasTextureInfo,
             ) -> Option<AnyResourceHandle> {
+                self.stats.borrow_mut().wrap_canvas_color += 1;
                 self.make_dummy_view(info.width, info.height, false)
             }
             #[allow(unsafe_code)]
@@ -7629,6 +8037,255 @@ mod tests {
                 && swept_after_reset.contains(&r_view)
                 && swept_after_reset.contains(&r_tex),
             "surface must re-register after Context::clearSharedCaches() and sweep on eviction notification"
+        );
+
+        // 10. Pooled transient ShaderHook outputs + non-feedback @pass intermediates reuse
+        //     RenderCanvasPool with 0 warm allocs & 0 warm color-view wraps across mount/unmount,
+        //     while retained `nux_prev` feedback preserves history and recycles cleanly on retire!
+        struct HookTestPool {
+            available: Vec<RenderCanvasHandle>,
+            in_use: Vec<RenderCanvasHandle>,
+            allocs: usize,
+            next_id: usize,
+        }
+        impl HookTestPool {
+            fn new() -> Self {
+                Self {
+                    available: Vec::new(),
+                    in_use: Vec::new(),
+                    allocs: 0,
+                    next_id: 80_000,
+                }
+            }
+            fn begin_frame(&mut self) {
+                let mut still = Vec::new();
+                for c in self.in_use.drain(..) {
+                    if Rc::strong_count(&c) == 1 {
+                        self.available.push(c);
+                    } else {
+                        still.push(c);
+                    }
+                }
+                self.in_use = still;
+            }
+        }
+        impl crate::RenderCanvasPool for HookTestPool {
+            fn acquire_bucketed_canvas(
+                &mut self,
+                _host: &mut dyn crate::DeferredCanvasHost,
+                width: u32,
+                height: u32,
+                _max_dim: u32,
+                _max_bucket_bytes: u64,
+            ) -> Option<(RenderCanvasHandle, u32, u32)> {
+                if let Some(pos) = self.available.iter().position(|c| {
+                    let b = c.borrow();
+                    b.width() >= width && b.height() >= height && Rc::strong_count(c) == 1
+                }) {
+                    let c = self.available.remove(pos);
+                    let (w, h) = {
+                        let b = c.borrow();
+                        (b.width(), b.height())
+                    };
+                    let out = Rc::clone(&c);
+                    self.in_use.push(c);
+                    return Some((out, w, h));
+                }
+                self.allocs += 1;
+                self.next_id += 1;
+                let c = make_canvas(width, height, self.next_id);
+                let out = Rc::clone(&c);
+                self.in_use.push(c);
+                Some((out, width, height))
+            }
+            fn acquire_exact_canvas(
+                &mut self,
+                host: &mut dyn crate::DeferredCanvasHost,
+                width: u32,
+                height: u32,
+            ) -> Option<RenderCanvasHandle> {
+                self.acquire_bucketed_canvas(host, width, height, 4096, u64::MAX)
+                    .map(|(c, _, _)| c)
+            }
+            fn release_unused_canvas(&mut self, canvas: &RenderCanvasHandle) {
+                if let Some(pos) = self.in_use.iter().position(|c| Rc::ptr_eq(c, canvas)) {
+                    let c = self.in_use.remove(pos);
+                    self.available.push(c);
+                }
+            }
+            fn take_retained_canvas(
+                &mut self,
+                width: u32,
+                height: u32,
+                _allow_oversized: bool,
+                _max_bucket_bytes: u64,
+            ) -> Option<(RenderCanvasHandle, u32, u32)> {
+                let pos = self.available.iter().position(|c| {
+                    let b = c.borrow();
+                    b.width() == width && b.height() == height && Rc::strong_count(c) == 1
+                })?;
+                let c = self.available.remove(pos);
+                Some((c, width, height))
+            }
+            fn recycle_retained_canvas(&mut self, canvas: RenderCanvasHandle) {
+                if Rc::strong_count(&canvas) == 1 {
+                    self.available.push(canvas);
+                } else {
+                    self.in_use.push(canvas);
+                }
+            }
+        }
+
+        let mut hook_pool = HookTestPool::new();
+        let pooled_layers: Vec<RenderCanvasHandle> = (0..4)
+            .map(|i| make_canvas(128, 128, 8800 + i))
+            .collect();
+        let mut pooled_states: Vec<ShaderHookSurfaceState> =
+            (0..4).map(|_| ShaderHookSurfaceState::default()).collect();
+        let user_tex = [ShaderHookTextureBinding {
+            binding: 1,
+            image: &imm_img,
+        }];
+
+        // Frame 0: warm 4 transient pooled ShaderEffect passes.
+        hook_pool.begin_frame();
+        let tok_p0 = Arc::new(AtomicBool::new(false));
+        *token_slot.borrow_mut() = Some(Arc::clone(&tok_p0));
+        let mut f0_ptrs = Vec::new();
+        {
+            let mut outs = Vec::new();
+            for (st, lc) in pooled_states.iter_mut().zip(pooled_layers.iter()) {
+                let params = ShaderHookPassParams {
+                    asset_id: 1,
+                    artifact_bytes: &layer_rstb,
+                    provenance: None,
+                    interface: &layer_iface,
+                    frame: NuxFrameUniforms::default(),
+                    inputs_ubo: &ubo_bytes,
+                    geometry: ShaderHookDrawGeometry::Quad,
+                    paint_vertices: None,
+                    width: 128,
+                    height: 128,
+                    has_feedback: false,
+                    depth: false,
+                    layer_canvas: Some(lc),
+                    user_textures: &user_tex,
+                    scissor_rect: None,
+                    allow_capacity_reuse: true,
+                    allow_user_texture_cache: true,
+                };
+                let out = cache
+                    .execute_pass_with_pool(&mut factory, st, &params, Some(&mut hook_pool), false)
+                    .expect("pooled hook f0")
+                    .expect("pooled hook f0 output");
+                assert!(!st.has_retained_targets(), "transient pooled shader must retain 0 private canvases");
+                f0_ptrs.push(Rc::as_ptr(&out.canvas));
+                outs.push(out.canvas);
+            }
+            tok_p0.store(true, Ordering::Release);
+            drop(outs);
+        }
+        assert_eq!(hook_pool.allocs, 4);
+        let color_wraps_after_f0 = stats.borrow().wrap_canvas_color;
+
+        // Frames 1..=3 (including mount/unmount: fresh ShaderHookSurfaceState every frame!):
+        // MUST incur 0 new canvas allocs and 0 new color-view wraps!
+        for _ in 1..=3 {
+            hook_pool.begin_frame();
+            let tok = Arc::new(AtomicBool::new(false));
+            *token_slot.borrow_mut() = Some(Arc::clone(&tok));
+            let mut outs = Vec::new();
+            let mut ptrs = Vec::new();
+            for lc in &pooled_layers {
+                let mut fresh_state = ShaderHookSurfaceState::default();
+                let params = ShaderHookPassParams {
+                    asset_id: 1,
+                    artifact_bytes: &layer_rstb,
+                    provenance: None,
+                    interface: &layer_iface,
+                    frame: NuxFrameUniforms::default(),
+                    inputs_ubo: &ubo_bytes,
+                    geometry: ShaderHookDrawGeometry::Quad,
+                    paint_vertices: None,
+                    width: 128,
+                    height: 128,
+                    has_feedback: false,
+                    depth: false,
+                    layer_canvas: Some(lc),
+                    user_textures: &user_tex,
+                    scissor_rect: None,
+                    allow_capacity_reuse: true,
+                    allow_user_texture_cache: true,
+                };
+                let out = cache
+                    .execute_pass_with_pool(
+                        &mut factory,
+                        &mut fresh_state,
+                        &params,
+                        Some(&mut hook_pool),
+                        false,
+                    )
+                    .expect("pooled hook mount/unmount")
+                    .expect("pooled hook output");
+                ptrs.push(Rc::as_ptr(&out.canvas));
+                outs.push(out.canvas);
+            }
+            tok.store(true, Ordering::Release);
+            assert_eq!(ptrs, f0_ptrs, "mounted siblings must reuse exact pooled canvases");
+            drop(outs);
+        }
+        assert_eq!(hook_pool.allocs, 4, "0 warm canvas allocs across mount/unmount");
+        assert_eq!(
+            stats.borrow().wrap_canvas_color,
+            color_wraps_after_f0,
+            "0 warm color-view wraps across mount/unmount"
+        );
+
+        // Retained `nux_prev` feedback shader adopts from pool, preserves ping-pong history,
+        // and recycles BOTH `front` and `prev` back into pool on `release_targets_into_pool`!
+        let mut fb_state = ShaderHookSurfaceState::default();
+        hook_pool.begin_frame();
+        let allocs_before_fb = hook_pool.allocs;
+        for frame_i in 0..2 {
+            let tok = Arc::new(AtomicBool::new(false));
+            *token_slot.borrow_mut() = Some(Arc::clone(&tok));
+            let params = ShaderHookPassParams {
+                asset_id: 1,
+                artifact_bytes: &layer_rstb,
+                provenance: None,
+                interface: &layer_iface,
+                frame: NuxFrameUniforms::default(),
+                inputs_ubo: &ubo_bytes,
+                geometry: ShaderHookDrawGeometry::Quad,
+                paint_vertices: None,
+                width: 128,
+                height: 128,
+                has_feedback: true,
+                depth: false,
+                layer_canvas: Some(&pooled_layers[0]),
+                user_textures: &user_tex,
+                scissor_rect: None,
+                allow_capacity_reuse: false,
+                allow_user_texture_cache: true,
+            };
+            let _ = cache
+                .execute_pass_with_pool(&mut factory, &mut fb_state, &params, Some(&mut hook_pool), true)
+                .expect("feedback pass")
+                .expect("feedback output");
+            tok.store(true, Ordering::Release);
+            assert!(fb_state.prev_valid, "frame {frame_i}: nux_prev feedback must stay valid");
+        }
+        assert_eq!(
+            hook_pool.allocs, allocs_before_fb,
+            "feedback shader must adopt existing idle 128x128 canvases from pool (0 new allocs)"
+        );
+        let avail_before_retire = hook_pool.available.len();
+        fb_state.release_targets_into_pool(&mut hook_pool);
+        assert!(!fb_state.has_retained_targets());
+        assert_eq!(
+            hook_pool.available.len(),
+            avail_before_retire + 2,
+            "retiring feedback shader must recycle both front and prev canvases back into pool"
         );
     }
 }

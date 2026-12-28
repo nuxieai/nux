@@ -13,7 +13,7 @@
 
 use std::rc::Rc;
 
-use nux_render_api::{DeferredCanvasHost, RenderCanvasHandle};
+use nux_render_api::{DeferredCanvasHost, RenderCanvasHandle, RenderCanvasPool};
 
 /// Maximum aggregate RGBA8 backing bytes retained by the offscreen target pool
 /// (`64 MiB`, matching `MAX_SHADER_AGGREGATE_TARGET_BYTES`).
@@ -27,14 +27,17 @@ pub const MAX_POOL_ENTRIES_PER_BUCKET: usize = 16;
 
 /// Steady-state maximum idle canvases retained per `(width, height)` bucket once
 /// surplus burst entries have gone unused for at least [`BURST_TRIM_IDLE_FRAMES`].
-pub const MAX_IDLE_ENTRIES_PER_BUCKET: usize = 4;
+pub const MAX_IDLE_ENTRIES_PER_BUCKET: usize = 8;
 
 /// Unused frame threshold before trimming per-bucket surplus down to
 /// [`MAX_IDLE_ENTRIES_PER_BUCKET`].
-const BURST_TRIM_IDLE_FRAMES: u64 = 2;
+const BURST_TRIM_IDLE_FRAMES: u64 = 30;
 
-/// Number of unused frames before an idle pooled canvas is evicted.
-pub const IDLE_EVICT_FRAMES: u64 = 60;
+/// Number of unused frames before an idle pooled canvas is evicted
+/// (`5.0s` at 60 Hz / `2.5s` at 120 Hz ProMotion), keeping periodic pulse,
+/// spring, and staggered animations warm while strict byte-cap pressure
+/// eviction and scene teardown prevent unbounded VRAM retention.
+pub const IDLE_EVICT_FRAMES: u64 = 300;
 
 /// Rounds `dim` up to the next [`BUCKET_GRANULARITY_PX`] (`64px`) bucket,
 /// clamped to `max_dim.max(dim)`.
@@ -205,7 +208,7 @@ impl OffscreenTargetPool {
             let Some(pos) = victim else {
                 break;
             };
-            let evicted = self.available.swap_remove(pos);
+            let evicted = self.available.remove(pos);
             self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
             drop(evicted);
             evicted_any = true;
@@ -293,10 +296,12 @@ impl OffscreenTargetPool {
         }
 
         // Fast path: reuse an unreferenced available canvas with exact matching dimensions.
+        // Order-preserving `remove(pos)` keeps pooled canvas assignment deterministic across
+        // frames so multi-element grids retain 100% BindGroup and view cache affinity.
         if let Some(pos) = self.available.iter().position(|e| {
             e.width == width && e.height == height && Rc::strong_count(&e.canvas) == 1
         }) {
-            let mut entry = self.available.swap_remove(pos);
+            let mut entry = self.available.remove(pos);
             entry.last_used_frame = self.frame_counter;
             entry.last_exact_bytes = exact_bytes;
             let handle = Rc::clone(&entry.canvas);
@@ -335,7 +340,7 @@ impl OffscreenTargetPool {
                 }
                 return None;
             };
-            let evicted = self.available.swap_remove(pos);
+            let evicted = self.available.remove(pos);
             self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
             drop(evicted);
             evicted_any = true;
@@ -432,7 +437,7 @@ impl OffscreenTargetPool {
         if let Some(pos) = self.available.iter().position(|e| {
             e.width == width && e.height == height && Rc::strong_count(&e.canvas) == 1
         }) {
-            let mut entry = self.available.swap_remove(pos);
+            let mut entry = self.available.remove(pos);
             entry.last_used_frame = self.frame_counter;
             entry.last_exact_bytes = exact_bytes;
             let handle = Rc::clone(&entry.canvas);
@@ -442,7 +447,7 @@ impl OffscreenTargetPool {
             return Some((handle, ew, eh));
         }
 
-        // 2. Canonical 64px bucket hit.
+        // 2. Canonical 64px bucket hit (zero extra VRAM, zero new GPU allocs).
         if (bucket_w != width || bucket_h != height)
             && let Some(pos) = self.available.iter().position(|e| {
                 let slack = e.bytes.saturating_sub(exact_bytes);
@@ -453,7 +458,7 @@ impl OffscreenTargetPool {
                     && slack <= remaining_pool_slack
             })
         {
-            let mut entry = self.available.swap_remove(pos);
+            let mut entry = self.available.remove(pos);
             entry.last_used_frame = self.frame_counter;
             entry.last_exact_bytes = exact_bytes;
             let slack = entry.bytes.saturating_sub(exact_bytes);
@@ -465,11 +470,15 @@ impl OffscreenTargetPool {
             return Some((handle, ew, eh));
         }
 
-        // 3. Reuse smallest available canvas that covers `(width, height)` within 128px slack,
-        //    within `bucket_cap`, and within the remaining pool-wide slack budget.
+        // 3. Reuse smallest available canvas that covers `(width, height)` within
+        //    either `+128px` slack on each axis OR `<= 2x` pixel area (so `@3x`
+        //    cards/pills share idle canvases with 0 new allocs without letting tiny
+        //    icons hijack full-screen targets), bounded by `bucket_cap` and
+        //    `remaining_pool_slack`.
         const MAX_SLACK: u32 = 128;
         let max_w = width.saturating_add(MAX_SLACK);
         let max_h = height.saturating_add(MAX_SLACK);
+        let max_area_bytes = exact_bytes.saturating_mul(2);
         if remaining_pool_slack > 0
             && let Some(pos) = self
                 .available
@@ -480,15 +489,14 @@ impl OffscreenTargetPool {
                     Rc::strong_count(&e.canvas) == 1
                         && e.width >= width
                         && e.height >= height
-                        && e.width <= max_w
-                        && e.height <= max_h
+                        && ((e.width <= max_w && e.height <= max_h) || e.bytes <= max_area_bytes)
                         && e.bytes <= bucket_cap
                         && slack <= remaining_pool_slack
                 })
                 .min_by_key(|(_, e)| e.bytes)
                 .map(|(i, _)| i)
         {
-            let mut entry = self.available.swap_remove(pos);
+            let mut entry = self.available.remove(pos);
             entry.last_used_frame = self.frame_counter;
             entry.last_exact_bytes = exact_bytes;
             let slack = entry.bytes.saturating_sub(exact_bytes);
@@ -506,7 +514,7 @@ impl OffscreenTargetPool {
         //    Cold mounts (no recent nearby canvas) allocate exact `(width, height)`
         //    so sibling captures near the 64 MiB limit are never starved on Frame 0
         //    and static non-animating elements waste zero padding VRAM.
-        const RESIZE_HISTORY_FRAMES: u64 = 4;
+        const RESIZE_HISTORY_FRAMES: u64 = 30;
         const GROW_MIN_HEADROOM_PX: u32 = 32;
         let prior_resize = if remaining_pool_slack > 0 {
             self.available
@@ -614,6 +622,113 @@ impl OffscreenTargetPool {
         self.acquire_bucketed_with_cap(host, width, height, max_dim, max_bucket_bytes)
     }
 
+    /// Detaches an idle pooled canvas covering `(width, height)` for cross-frame
+    /// retention (removing it from pool byte accounting so the caller manages its
+    /// lifetime and later recycles it via [`Self::recycle_retained`]).
+    pub fn take_retained(
+        &mut self,
+        width: u32,
+        height: u32,
+        allow_oversized: bool,
+        max_bucket_bytes: u64,
+    ) -> Option<(RenderCanvasHandle, u32, u32)> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let exact_bytes = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|px| px.checked_mul(4))?;
+        if let Some(pos) = self.available.iter().position(|e| {
+            e.width == width && e.height == height && Rc::strong_count(&e.canvas) == 1
+        }) {
+            let entry = self.available.remove(pos);
+            self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+            return Some((entry.canvas, entry.width, entry.height));
+        }
+        if allow_oversized {
+            const MAX_SLACK: u32 = 128;
+            let max_w = width.saturating_add(MAX_SLACK);
+            let max_h = height.saturating_add(MAX_SLACK);
+            let max_area_bytes = exact_bytes.saturating_mul(2);
+            let cap = max_bucket_bytes.min(self.max_bytes);
+            if let Some(pos) = self
+                .available
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    Rc::strong_count(&e.canvas) == 1
+                        && e.width >= width
+                        && e.height >= height
+                        && ((e.width <= max_w && e.height <= max_h) || e.bytes <= max_area_bytes)
+                        && e.bytes <= cap
+                })
+                .min_by_key(|(_, e)| e.bytes)
+                .map(|(i, _)| i)
+            {
+                let entry = self.available.remove(pos);
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+                return Some((entry.canvas, entry.width, entry.height));
+            }
+        }
+        None
+    }
+
+    /// Recycles a retired, resized, or evicted retained canvas back into the pool
+    /// (bounded by `self.max_bytes` and `MAX_POOL_ENTRIES_PER_BUCKET`), dropping
+    /// it cleanly with an eviction notification if the pool is already full.
+    pub fn recycle_retained(&mut self, canvas: RenderCanvasHandle) {
+        let (width, height) = {
+            let c = canvas.borrow();
+            (c.width(), c.height())
+        };
+        if width == 0 || height == 0 {
+            drop(canvas);
+            nux_render_api::notify_pooled_canvas_evicted();
+            return;
+        }
+        if self.available.iter().any(|e| Rc::ptr_eq(&e.canvas, &canvas))
+            || self.in_use.iter().any(|e| Rc::ptr_eq(&e.canvas, &canvas))
+        {
+            return;
+        }
+        let Some(bytes) = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|px| px.checked_mul(4))
+        else {
+            drop(canvas);
+            nux_render_api::notify_pooled_canvas_evicted();
+            return;
+        };
+        let bucket_count = self
+            .available
+            .iter()
+            .chain(self.in_use.iter())
+            .filter(|e| e.width == width && e.height == height)
+            .count();
+        if bytes > self.max_bytes
+            || self.total_bytes.saturating_add(bytes) > self.max_bytes
+            || bucket_count >= MAX_POOL_ENTRIES_PER_BUCKET
+        {
+            drop(canvas);
+            nux_render_api::notify_pooled_canvas_evicted();
+            return;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        let entry = PooledCanvas {
+            canvas,
+            width,
+            height,
+            bytes,
+            last_exact_bytes: bytes,
+            last_used_frame: self.frame_counter,
+        };
+        if Rc::strong_count(&entry.canvas) == 1 {
+            self.available.push(entry);
+        } else {
+            self.in_use.push(entry);
+        }
+    }
+
     /// Releases all pooled canvases (called on `Sleep` or scene reset).
     pub fn clear(&mut self) {
         let had_entries = !self.available.is_empty() || !self.in_use.is_empty();
@@ -645,6 +760,46 @@ impl OffscreenTargetPool {
     #[inline]
     pub fn total_bytes(&self) -> u64 {
         self.total_bytes
+    }
+}
+
+impl RenderCanvasPool for OffscreenTargetPool {
+    fn acquire_bucketed_canvas(
+        &mut self,
+        host: &mut dyn DeferredCanvasHost,
+        width: u32,
+        height: u32,
+        max_dim: u32,
+        max_bucket_bytes: u64,
+    ) -> Option<(RenderCanvasHandle, u32, u32)> {
+        self.acquire_bucketed_with_cap(host, width, height, max_dim, max_bucket_bytes)
+    }
+
+    fn acquire_exact_canvas(
+        &mut self,
+        host: &mut dyn DeferredCanvasHost,
+        width: u32,
+        height: u32,
+    ) -> Option<RenderCanvasHandle> {
+        self.acquire(host, width, height)
+    }
+
+    fn release_unused_canvas(&mut self, canvas: &RenderCanvasHandle) {
+        self.release_unused(canvas);
+    }
+
+    fn take_retained_canvas(
+        &mut self,
+        width: u32,
+        height: u32,
+        allow_oversized: bool,
+        max_bucket_bytes: u64,
+    ) -> Option<(RenderCanvasHandle, u32, u32)> {
+        self.take_retained(width, height, allow_oversized, max_bucket_bytes)
+    }
+
+    fn recycle_retained_canvas(&mut self, canvas: RenderCanvasHandle) {
+        self.recycle_retained(canvas);
     }
 }
 
@@ -1060,15 +1215,17 @@ mod tests {
         assert_eq!(host.allocations, 20, "sustained reuse must allocate 0 new targets");
         drop(sustained);
 
-        // Frame 3: only 2 used; on Frame 4 (`age >= 2`) unused surplus trims down to
-        // MAX_IDLE_ENTRIES_PER_BUCKET (4).
+        // Frame 3: only 2 used; after `BURST_TRIM_IDLE_FRAMES` idle frames unused
+        // surplus trims down to MAX_IDLE_ENTRIES_PER_BUCKET (8).
         pool.begin_frame();
         let mut pair = Vec::new();
         for _ in 0..2 {
             pair.push(pool.acquire_bucketed(&mut host, 140, 90, 4096).unwrap().0);
         }
         drop(pair);
-        pool.begin_frame();
+        for _ in 0..BURST_TRIM_IDLE_FRAMES.saturating_sub(1) {
+            pool.begin_frame();
+        }
         assert_eq!(
             pool.retained_count(),
             MAX_IDLE_ENTRIES_PER_BUCKET,
@@ -1313,5 +1470,201 @@ mod tests {
             b2.push(c);
         }
         drop(b2);
+    }
+
+    #[test]
+    fn pulsing_animation_across_240_idle_frames_reuses_target_and_evicts_at_idle_threshold() {
+        let mut pool = OffscreenTargetPool::new();
+        let mut host = CountingHost { allocations: 0 };
+
+        // Frame 0: acquire offscreen target for pulsing opacity/blur animation.
+        pool.begin_frame();
+        let (c0, w0, h0) = pool
+            .acquire_for_isolation(&mut host, 320, 180, 4096)
+            .expect("initial pulse target");
+        let ptr0 = Rc::as_ptr(&c0);
+        assert_eq!((w0, h0), (320, 180));
+        assert_eq!(host.allocations, 1);
+        drop(c0);
+
+        // Pause > 60 frames (120 frames = 1.0s @ 120 Hz, 240 frames = 2.0s @ 120 Hz):
+        // must reuse the exact same target with ZERO reallocations.
+        for pause in [120u64, 240u64] {
+            for _ in 0..pause {
+                pool.begin_frame();
+            }
+            assert_eq!(
+                pool.retained_count(),
+                1,
+                "target must stay warm across {pause} idle frames"
+            );
+            let (c, w, h) = pool
+                .acquire_for_isolation(&mut host, 320, 180, 4096)
+                .expect("post-pause reuse");
+            assert_eq!((w, h), (320, 180));
+            assert_eq!(Rc::as_ptr(&c), ptr0);
+            assert_eq!(host.allocations, 1, "expected 0 reallocs after {pause} idle frames");
+            drop(c);
+        }
+
+        // Remaining idle for full IDLE_EVICT_FRAMES (300) still evicts cleanly.
+        for _ in 0..IDLE_EVICT_FRAMES {
+            pool.begin_frame();
+        }
+        assert_eq!(pool.retained_count(), 0);
+        assert_eq!(pool.total_bytes(), 0);
+    }
+
+    #[test]
+    fn cold_exact_and_near_area_requests_reuse_idle_bucketed_targets_without_tiny_hijack() {
+        let mut pool = OffscreenTargetPool::new();
+        let mut host = CountingHost { allocations: 0 };
+
+        // 1. Seed pool with an idle 64px-bucketed 384x384 target (e.g. from a retired card).
+        pool.begin_frame();
+        let (seed, _, _) = pool.acquire_bucketed(&mut host, 384, 384, 4096).unwrap();
+        let seed_ptr = Rc::as_ptr(&seed);
+        assert_eq!(host.allocations, 1);
+        drop(seed);
+
+        // Cold exact request 339x339 (same 384x384 bucket) reuses idle bucketed target: 0 allocs!
+        pool.begin_frame();
+        let (c_card, cw, ch) = pool.acquire_bucketed(&mut host, 339, 339, 4096).unwrap();
+        assert_eq!((cw, ch), (384, 384));
+        assert_eq!(Rc::as_ptr(&c_card), seed_ptr);
+        assert_eq!(host.allocations, 1);
+        drop(c_card);
+
+        // 2. `@3x` stepped widths (845x204 -> 675x204 -> 475x204): 845/475 = 1.78 <= 2x area
+        //    so all three reuse the idle 845x204 target with ZERO extra allocations.
+        let mut pill_pool = OffscreenTargetPool::new();
+        let mut pill_host = CountingHost { allocations: 0 };
+        pill_pool.begin_frame();
+        let (p0, pw0, ph0) = pill_pool
+            .acquire_bucketed(&mut pill_host, 845, 204, 4096)
+            .unwrap();
+        let pill_ptr = Rc::as_ptr(&p0);
+        assert_eq!((pw0, ph0), (845, 204));
+        drop(p0);
+        for &(rw, rh) in &[(675u32, 204u32), (475, 204), (675, 204), (845, 204)] {
+            pill_pool.begin_frame();
+            let (c, aw, ah) = pill_pool
+                .acquire_bucketed(&mut pill_host, rw, rh, 4096)
+                .unwrap();
+            assert_eq!((aw, ah), (845, 204));
+            assert_eq!(Rc::as_ptr(&c), pill_ptr);
+            assert_eq!(pill_host.allocations, 1);
+            drop(c);
+        }
+
+        // 3. Tiny 32x32 icon MUST NOT hijack a huge idle 1280x800 fullscreen target.
+        let mut screen_pool = OffscreenTargetPool::new();
+        let mut screen_host = CountingHost { allocations: 0 };
+        screen_pool.begin_frame();
+        let (big, _, _) = screen_pool
+            .acquire_bucketed(&mut screen_host, 1280, 800, 4096)
+            .unwrap();
+        let big_ptr = Rc::as_ptr(&big);
+        drop(big);
+        screen_pool.begin_frame();
+        let (tiny, tw, th) = screen_pool
+            .acquire_bucketed(&mut screen_host, 32, 32, 4096)
+            .unwrap();
+        assert_eq!((tw, th), (32, 32));
+        assert_ne!(Rc::as_ptr(&tiny), big_ptr);
+        assert_eq!(screen_host.allocations, 2);
+        drop(tiny);
+    }
+
+    #[test]
+    fn fifo_reuse_order_preserves_deterministic_canvas_affinity_across_8_same_size_cards() {
+        let mut pool = OffscreenTargetPool::new();
+        let mut host = CountingHost { allocations: 0 };
+
+        // Frame 0: acquire 8 identical 339x339 cards (matching multi-card grids).
+        pool.begin_frame();
+        let f0: Vec<_> = (0..8)
+            .map(|_| pool.acquire_bucketed(&mut host, 339, 339, 4096).unwrap().0)
+            .collect();
+        let expected_ptrs: Vec<_> = f0.iter().map(Rc::as_ptr).collect();
+        assert_eq!(host.allocations, 8);
+        drop(f0);
+
+        // Frames 1..10: every card index must receive the exact same canvas pointer
+        // (zero swap_remove permutation -> 100% BindGroup & view cache hit rate).
+        for frame in 1..=10 {
+            pool.begin_frame();
+            let leased: Vec<_> = (0..8)
+                .map(|_| pool.acquire_bucketed(&mut host, 339, 339, 4096).unwrap().0)
+                .collect();
+            let ptrs: Vec<_> = leased.iter().map(Rc::as_ptr).collect();
+            assert_eq!(
+                ptrs, expected_ptrs,
+                "frame {frame}: FIFO order must keep per-card canvas affinity identical"
+            );
+            assert_eq!(host.allocations, 8);
+            drop(leased);
+        }
+    }
+
+    #[test]
+    fn take_retained_and_recycle_retained_handle_in_flight_dedup_caps_and_teardown() {
+        let mut pool = OffscreenTargetPool::with_max_bytes(4 * 64 * 64 * 4);
+        let mut host = CountingHost { allocations: 0 };
+
+        // 1. Seed a 64x64 target and adopt it via `take_retained` (0 allocs).
+        pool.begin_frame();
+        let c0 = pool.acquire(&mut host, 64, 64).unwrap();
+        let c0_ptr = Rc::as_ptr(&c0);
+        drop(c0);
+        pool.begin_frame();
+        let (adopted, aw, ah) = pool
+            .take_retained(64, 64, false, 64 * 64 * 4)
+            .expect("should adopt idle 64x64 canvas");
+        assert_eq!((aw, ah), (64, 64));
+        assert_eq!(Rc::as_ptr(&adopted), c0_ptr);
+        assert_eq!(pool.retained_count(), 0);
+        assert_eq!(pool.total_bytes(), 0);
+
+        // 2. Recycling while another strong ref is still in-flight routes into `in_use`
+        //    (preventing same-frame aliasing) and deduplicates repeat recycles.
+        let external_ref = Rc::clone(&adopted);
+        pool.recycle_retained(Rc::clone(&adopted));
+        pool.recycle_retained(adopted);
+        assert_eq!(pool.in_use_count(), 1);
+        assert_eq!(pool.available.len(), 0);
+        assert_eq!(pool.total_bytes(), 64 * 64 * 4);
+        // Another acquire on the same frame must allocate a distinct canvas.
+        let other = pool.acquire(&mut host, 64, 64).unwrap();
+        assert_ne!(Rc::as_ptr(&other), c0_ptr);
+        drop(other);
+        drop(external_ref);
+
+        // Next frame moves the recycled canvas to available -> reusable with 0 allocs.
+        pool.begin_frame();
+        assert_eq!(pool.available.len(), 2);
+        let reused = pool.acquire(&mut host, 64, 64).unwrap();
+        assert_eq!(Rc::as_ptr(&reused), c0_ptr);
+        assert_eq!(host.allocations, 2);
+        drop(reused);
+
+        // 3. Recycling past budget evicts older idle entries and stays within max_bytes.
+        for _ in 0..6 {
+            let extra = host.make_content_canvas(64, 64).unwrap();
+            pool.recycle_retained(extra);
+        }
+        assert!(pool.total_bytes() <= 4 * 64 * 64 * 4);
+        assert!(pool.retained_count() <= 4);
+
+        // 4. Explicit clear and Drop release 100% of retained targets.
+        let probe = {
+            let c = pool.acquire(&mut host, 64, 64).unwrap();
+            let w = Rc::downgrade(&c);
+            drop(c);
+            w
+        };
+        assert!(probe.strong_count() > 0);
+        drop(pool);
+        assert_eq!(probe.strong_count(), 0, "Drop must release all pooled canvases");
     }
 }

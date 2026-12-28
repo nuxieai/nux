@@ -3354,8 +3354,7 @@ impl DrawOrder {
         &self.target_pool
     }
 
-    /// Mutable access to the offscreen target pool (for tests/diagnostics).
-    #[cfg(test)]
+    /// Mutable access to the offscreen target pool for recycling/retiring targets.
     #[inline]
     pub(crate) fn target_pool_mut(&mut self) -> &mut OffscreenTargetPool {
         &mut self.target_pool
@@ -5364,7 +5363,7 @@ impl DrawOrder {
     ) -> DrawStats {
         self.target_pool.begin_frame();
         self.static_path_cache.begin_draw_pass(factory);
-        filters.begin_frame();
+        filters.begin_frame_with_pool(Some(&mut self.target_pool));
         shaders.prewarm_mounted_assets(factory);
         scene3d.prewarm_builtin_shaders(factory);
         scene3d.prewarm_registered_materials(factory);
@@ -5595,7 +5594,7 @@ impl DrawOrder {
 
         self.target_pool.begin_frame();
         self.static_path_cache.begin_draw_pass(factory);
-        filters.begin_frame();
+        filters.begin_frame_with_pool(Some(&mut self.target_pool));
         shaders.prewarm_mounted_assets(factory);
         scene3d.prewarm_builtin_shaders(factory);
         scene3d.prewarm_registered_materials(factory);
@@ -5823,6 +5822,7 @@ impl DrawOrder {
                     input,
                     flights,
                     effect_stack,
+                    Some(&mut self.target_pool),
                     factory,
                 ) {
                     StaticLeafImageCacheOutcome::Hit(hit) => {
@@ -6027,7 +6027,7 @@ impl DrawOrder {
 
         let mut produced: Vec<(NodeIdx, CoalescedBackdrop)> = Vec::with_capacity(jobs.len());
         for (bnode, bfid, px_rect, roi_uv, out_w, out_h, flight_bb) in jobs {
-            if let Some(blur_out) = filters.execute_backdrop_filter(
+            if let Some(blur_out) = filters.execute_backdrop_filter_with_pool(
                 bfid,
                 &root_canvas,
                 out_w,
@@ -6036,6 +6036,7 @@ impl DrawOrder {
                 root_scale,
                 min_decimation_k,
                 flight_bb,
+                Some(&mut self.target_pool),
                 factory,
             ) {
                 produced.push((
@@ -6437,6 +6438,7 @@ impl DrawOrder {
                         input,
                         flights,
                         effect_stack,
+                        Some(&mut self.target_pool),
                         factory,
                     );
                     Some((pop_idx, outcome))
@@ -6707,6 +6709,7 @@ impl DrawOrder {
             plan.geom.sx,
             plan.geom.sy,
             plan.flight_blur,
+            Some(&mut self.target_pool),
             factory,
         ) {
             filters.store_static_image_filter(
@@ -6715,6 +6718,7 @@ impl DrawOrder {
                 filtered.active_width,
                 filtered.active_height,
                 commit_token,
+                Some(&mut self.target_pool),
             );
             if let Some(outer_host) = outer_capture_host {
                 // Flush the ORE filter segment before compositing into the
@@ -7324,6 +7328,7 @@ impl DrawOrder {
                             media,
                             videos,
                             renderer,
+                            Some(&mut self.target_pool),
                             factory,
                         )
                     {
@@ -7624,13 +7629,14 @@ impl DrawOrder {
                         top_active_capture(effect_stack).and_then(|c| c.host.clone());
                     let renderer = active_renderer(effect_stack, root_renderer);
                     let flight_blur = flights.render_override(node).and_then(|o| o.filter_blur);
-                    if let Some(filtered) = filters.execute_element_filter(
+                    if let Some(filtered) = filters.execute_element_filter_with_pool(
                         filter_id,
                         source_canvas,
                         capture.bucket_clip_px,
                         capture.capture_scale_x,
                         capture.capture_scale_y,
                         flight_blur,
+                        &mut self.target_pool,
                         factory,
                     ) {
                         if let Some(outer_host) = outer_capture_host {
@@ -8081,7 +8087,7 @@ impl DrawOrder {
                         } else {
                             None
                         };
-                        if let Some(blur_out) = filters.execute_backdrop_filter(
+                        if let Some(blur_out) = filters.execute_backdrop_filter_with_pool(
                             bf_id,
                             &rendered.canvas,
                             job.out_w,
@@ -8090,6 +8096,7 @@ impl DrawOrder {
                             db.scene_scale,
                             db.min_decimation_k,
                             flight_bb,
+                            Some(&mut self.target_pool),
                             factory,
                         ) {
                             if in_capture
@@ -8314,6 +8321,7 @@ impl DrawOrder {
                             media,
                             videos,
                             renderer,
+                            &mut self.target_pool,
                             factory,
                             stats,
                         ) {
@@ -8539,6 +8547,7 @@ impl DrawOrder {
                         media,
                         videos,
                         renderer,
+                        &mut self.target_pool,
                         factory,
                         stats,
                     )
@@ -8655,7 +8664,7 @@ impl DrawOrder {
                                         stroke_bounds.min_x,
                                         stroke_bounds.min_y,
                                     );
-                                if shaders.draw_shader_paint_vertices(
+                                if shaders.draw_shader_paint_vertices_with_pool(
                                     sp_id,
                                     w,
                                     h,
@@ -8665,6 +8674,7 @@ impl DrawOrder {
                                     media,
                                     videos,
                                     renderer,
+                                    &mut self.target_pool,
                                     factory,
                                 ) {
                                     stats.shaders_drawn = stats.shaders_drawn.saturating_add(1);
@@ -8691,6 +8701,7 @@ impl DrawOrder {
                                 media,
                                 videos,
                                 renderer,
+                                &mut self.target_pool,
                                 factory,
                                 stats,
                             ) {
@@ -8740,7 +8751,7 @@ impl DrawOrder {
                                 renderer.transform(RenderMat2D(*world.values()));
                                 renderer.clip_path(clip_rp.as_ref());
                                 renderer.transform(RenderMat2D(*inv.values()));
-                                let ok = shaders.draw_shader_paint_glyph(
+                                let ok = shaders.draw_shader_paint_glyph_with_pool(
                                     sp_id,
                                     slot_idx,
                                     text_w,
@@ -8752,6 +8763,7 @@ impl DrawOrder {
                                     media,
                                     videos,
                                     renderer,
+                                    Some(&mut self.target_pool),
                                     factory,
                                 );
                                 renderer.restore();
@@ -9068,6 +9080,7 @@ impl DrawOrder {
                     media,
                     videos,
                     renderer,
+                    Some(&mut self.target_pool),
                     factory,
                 ) {
                     if at_root_effect_depth
@@ -9283,6 +9296,7 @@ fn draw_clipped_shader_paint(
     media: &MediaTable,
     videos: &VideoTable,
     renderer: &mut dyn Renderer,
+    pool: &mut dyn nux_render_api::RenderCanvasPool,
     factory: &mut dyn Factory,
     stats: &mut DrawStats,
 ) -> bool {
@@ -9294,7 +9308,7 @@ fn draw_clipped_shader_paint(
     renderer.transform(RenderMat2D(*clip_world.values()));
     renderer.clip_path(clip_path);
     renderer.transform(RenderMat2D(*inv.values()));
-    let drew = shaders.draw_shader(
+    let drew = shaders.draw_shader_with_pool(
         sp_id,
         width,
         height,
@@ -9304,6 +9318,7 @@ fn draw_clipped_shader_paint(
         media,
         videos,
         renderer,
+        pool,
         factory,
     );
     if drew {
@@ -12097,7 +12112,7 @@ enum StaticLeafImageCacheOutcome {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_resolve_static_leaf_image_filter(
+fn try_resolve_static_leaf_image_filter<'p>(
     pixel_ratio: f32,
     node: NodeIdx,
     filter_id: FilterId,
@@ -12112,6 +12127,7 @@ fn try_resolve_static_leaf_image_filter(
     input: &InputTable,
     flights: &FlightTable,
     effect_stack: &[ActiveOffscreenCapture],
+    pool: Option<&mut (dyn nux_render_api::RenderCanvasPool + 'p)>,
     factory: &mut dyn Factory,
 ) -> StaticLeafImageCacheOutcome {
     let flags = tree.flags(node);
@@ -12317,7 +12333,7 @@ fn try_resolve_static_leaf_image_filter(
     };
 
     if let Some(output) =
-        filters.try_hit_static_image_filter(filter_id, &ore, &asset_rc, &key, factory)
+        filters.try_hit_static_image_filter(filter_id, &ore, &asset_rc, &key, pool, factory)
     {
         return StaticLeafImageCacheOutcome::Hit(CachedStaticImageHit {
             output,

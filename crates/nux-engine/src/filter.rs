@@ -16,7 +16,7 @@ use nux_render_api::{
     BackdropFilterSpec, BlendMode, ColorInt, ColorMatrix5x4, CssFilterSpec, DropShadowSpec,
     Factory, FilterGpuCache, FilterPassOutput, FilterSurfaceState, ImageSampler,
     MAX_FILTER_BLUR_RADIUS_PT, MAX_SHADER_AGGREGATE_TARGET_BYTES, OreContextHandle,
-    RenderCanvasHandle, RenderImage, WeakOreContextHandle, weak_ore_matches,
+    RenderCanvasHandle, RenderCanvasPool, RenderImage, WeakOreContextHandle, weak_ore_matches,
 };
 
 use crate::flight::FlightTable;
@@ -31,7 +31,7 @@ pub const MAX_STATIC_IMAGE_FILTER_CACHE_BYTES: u64 = MAX_SHADER_AGGREGATE_TARGET
 
 /// Number of unused frames before an idle cached static leaf-image filter output
 /// is evicted (matching `OffscreenTargetPool::IDLE_EVICT_FRAMES`).
-pub const STATIC_IMAGE_FILTER_IDLE_EVICT_FRAMES: u64 = 60;
+pub const STATIC_IMAGE_FILTER_IDLE_EVICT_FRAMES: u64 = 300;
 
 /// Consecutive cache hits before releasing intermediate blur/shadow scratch
 /// textures on a settled static leaf-image filter entry.
@@ -554,9 +554,22 @@ impl FilterTable {
 
     #[inline]
     fn clear_element_surface_at(&mut self, idx: usize) {
+        self.clear_element_surface_at_with_pool(idx, None);
+    }
+
+    #[inline]
+    fn clear_element_surface_at_with_pool<'p>(
+        &mut self,
+        idx: usize,
+        pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+    ) {
         if let Some(entry) = self.entries.get_mut(idx) {
             entry.static_image_cache = None;
-            entry.element_surface.clear();
+            if let Some(p) = pool {
+                entry.element_surface.clear_into_pool(p);
+            } else {
+                entry.element_surface.clear();
+            }
             entry.element_surface_commit_token = None;
             entry.element_surface_stale = false;
         }
@@ -565,6 +578,15 @@ impl FilterTable {
 
     #[inline]
     fn invalidate_static_cache_and_mark_stale_at(&mut self, idx: usize) {
+        self.invalidate_static_cache_and_mark_stale_at_with_pool(idx, None);
+    }
+
+    #[inline]
+    fn invalidate_static_cache_and_mark_stale_at_with_pool<'p>(
+        &mut self,
+        idx: usize,
+        pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+    ) {
         let uncommitted = self.entries.get(idx).is_some_and(|entry| {
             entry.alive
                 && entry
@@ -573,7 +595,7 @@ impl FilterTable {
                     .is_some_and(|tok| !tok.load(Ordering::Acquire))
         });
         if uncommitted {
-            self.clear_element_surface_at(idx);
+            self.clear_element_surface_at_with_pool(idx, pool);
             return;
         }
         if let Some(entry) = self.entries.get_mut(idx)
@@ -600,7 +622,14 @@ impl FilterTable {
     /// surfaces (cached or stale/idle) unused for at least
     /// [`STATIC_IMAGE_FILTER_IDLE_EVICT_FRAMES`].
     pub fn begin_frame(&mut self) {
+        self.begin_frame_with_pool(None);
+    }
+
+    /// Advances the filter cache and shared scratch pool frame clock, recycling
+    /// idle-evicted retained outputs into `pool` when provided.
+    pub fn begin_frame_with_pool<'p>(&mut self, mut pool: Option<&mut (dyn RenderCanvasPool + 'p)>) {
         self.frame_counter = self.frame_counter.saturating_add(1);
+        self.gpu_cache.begin_frame();
         self.gpu_cache.sweep_dead_canvas_caches_if_evicted();
         if self.element_surface_count == 0 {
             return;
@@ -614,9 +643,15 @@ impl FilterTable {
                         >= STATIC_IMAGE_FILTER_IDLE_EVICT_FRAMES
             });
             if should_evict {
-                self.clear_element_surface_at(idx);
+                self.clear_element_surface_at_with_pool(idx, pool.as_deref_mut());
             }
         }
+    }
+
+    /// Releases shared intermediate blur/drop-shadow scratch textures held by
+    /// `FilterGpuCache`.
+    pub fn release_scratch(&mut self) {
+        self.gpu_cache.release_scratch();
     }
 
     /// Configures the aggregate GPU byte cap enforced across cached static
@@ -624,7 +659,7 @@ impl FilterTable {
     /// immediately evicting stale and LRU entries if the new cap is lower.
     pub fn set_max_cache_bytes(&mut self, max_bytes: u64) {
         self.max_cache_bytes = max_bytes;
-        self.enforce_cache_budget(None);
+        self.enforce_cache_budget(None, None);
     }
 
     #[inline]
@@ -646,10 +681,11 @@ impl FilterTable {
     }
 
     /// Total GPU backing bytes currently retained across all alive `BoxFilter`
-    /// element and backdrop surfaces.
+    /// element and backdrop surfaces plus the shared intermediate scratch pool.
     #[inline]
     pub fn total_retained_gpu_bytes(&self) -> u64 {
         self.total_retained_bytes
+            .saturating_add(self.gpu_cache.scratch_retained_bytes())
     }
 
     /// Drops the static leaf-image cache metadata for `id`, marking any
@@ -684,12 +720,14 @@ impl FilterTable {
     /// backing and advancing LRU/scratch-release state), or `None` on miss,
     /// uncommitted deferred frame, or when a post-resize oversized backing has
     /// settled and should shrink once.
-    pub(crate) fn try_hit_static_image_filter(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_hit_static_image_filter<'p>(
         &mut self,
         id: FilterId,
         ore: &OreContextHandle,
         current_image: &Rc<dyn RenderImage>,
         candidate: &StaticLeafImageFilterKey,
+        pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
         factory: &mut dyn Factory,
     ) -> Option<FilterPassOutput> {
         let current_token = factory
@@ -711,7 +749,7 @@ impl FilterTable {
                     }))
         });
         if uncommitted {
-            self.clear_element_surface_at(idx);
+            self.clear_element_surface_at_with_pool(idx, pool);
             return None;
         }
         let (active_width, active_height, hit_streak) = {
@@ -734,7 +772,7 @@ impl FilterTable {
             .get(idx)
             .is_some_and(|e| e.element_surface.should_shrink_settled_output(hit_streak));
         if should_shrink {
-            self.clear_element_surface_at(idx);
+            self.clear_element_surface_at_with_pool(idx, pool);
             return None;
         }
         let canvas = {
@@ -761,13 +799,14 @@ impl FilterTable {
     /// Associates a freshly rendered static leaf-image filter output in
     /// `entry.element_surface` with `key` and enforces `self.max_cache_bytes`
     /// via LRU eviction.
-    pub(crate) fn store_static_image_filter(
+    pub(crate) fn store_static_image_filter<'p>(
         &mut self,
         id: FilterId,
         key: StaticLeafImageFilterKey,
         active_width: u32,
         active_height: u32,
         commit_token: Option<Arc<AtomicBool>>,
+        pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
     ) {
         let idx = id.as_usize();
         {
@@ -795,35 +834,37 @@ impl FilterTable {
             });
         }
         self.sync_entry_accounting(idx);
-        self.enforce_cache_budget(Some(id));
+        self.enforce_cache_budget(Some(id), pool);
     }
 
     #[inline]
     fn within_cache_budget(&self) -> bool {
-        self.total_retained_bytes <= self.max_cache_bytes
+        self.total_retained_gpu_bytes() <= self.max_cache_bytes
             && self.cached_static_image_bytes <= self.max_cache_bytes
     }
 
-    fn enforce_cache_budget(&mut self, protected: Option<FilterId>) {
+    fn enforce_cache_budget<'p>(
+        &mut self,
+        protected: Option<FilterId>,
+        mut pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+    ) {
         // O(1) fast path: skip scanning when within budget or nothing evictable exists.
         if self.within_cache_budget()
-            || (self.cached_static_image_count == 0 && self.stale_element_surface_count == 0)
+            || (self.cached_static_image_count == 0
+                && self.stale_element_surface_count == 0
+                && !self.gpu_cache.has_scratch())
         {
             return;
         }
 
         // Single O(N) collection + O(K log K) sort:
         // 1. Evict stale invalidated surfaces first.
-        // 2. Release intermediate blur/shadow scratch on prior-frame cached
-        //    entries, then current-frame cached entries, then `protected`.
-        // 3. Evict prior-frame cached outputs in LRU order.
+        // 2. Release shared intermediate blur/shadow scratch before evicting any
+        //    live cached static output.
+        // 3. Evict prior-frame cached outputs in LRU order (recycling canvases
+        //    into `pool`).
         // 4. Never evict another current-frame cached output to admit
-        //    `protected` (which causes cascading eviction and alternating
-        //    filtered/unfiltered flicker under tight pool budgets); instead
-        //    decline caching `protected` while still letting the caller
-        //    composite `filtered.canvas` for this frame. Only evict
-        //    current-frame outputs when `protected` is `None` (explicit cap
-        //    reduction via `set_max_cache_bytes`).
+        //    `protected`; instead decline caching `protected`.
         let now = self.frame_counter;
         let mut stale_victims: Vec<(usize, u64, u64)> = Vec::new();
         let mut prior_cached_victims: Vec<(usize, u64, u64)> = Vec::new();
@@ -854,7 +895,14 @@ impl FilterTable {
 
         stale_victims.sort_unstable_by_key(|&(_, f, seq)| (f, seq));
         for (idx, _, _) in stale_victims {
-            self.clear_element_surface_at(idx);
+            self.clear_element_surface_at_with_pool(idx, pool.as_deref_mut());
+            if self.within_cache_budget() {
+                return;
+            }
+        }
+
+        if self.gpu_cache.has_scratch() {
+            self.gpu_cache.release_scratch();
             if self.within_cache_budget() {
                 return;
             }
@@ -862,52 +910,9 @@ impl FilterTable {
 
         prior_cached_victims.sort_unstable_by_key(|&(_, f, seq)| (f, seq));
         current_cached_victims.sort_unstable_by_key(|&(_, f, seq)| (f, seq));
-        for &(idx, _, _) in prior_cached_victims
-            .iter()
-            .chain(current_cached_victims.iter())
-        {
-            let released = self.entries.get_mut(idx).is_some_and(|entry| {
-                if entry.element_surface.has_scratch() {
-                    entry.element_surface.release_scratch();
-                    true
-                } else {
-                    false
-                }
-            });
-            if released {
-                self.sync_entry_accounting(idx);
-                if self.within_cache_budget() {
-                    return;
-                }
-            }
-        }
-
-        // Release intermediate blur/shadow scratch on the newly stored protected
-        // entry BEFORE evicting any live cached output (its final filtered output
-        // texture is already rendered and remains cached).
-        if let Some(pid) = protected {
-            let idx = pid.as_usize();
-            let released = self.entries.get_mut(idx).is_some_and(|entry| {
-                if entry.alive
-                    && (entry.accounted_cached || entry.accounted_stale_element)
-                    && entry.element_surface.has_scratch()
-                {
-                    entry.element_surface.release_scratch();
-                    true
-                } else {
-                    false
-                }
-            });
-            if released {
-                self.sync_entry_accounting(idx);
-                if self.within_cache_budget() {
-                    return;
-                }
-            }
-        }
 
         for (idx, _, _) in prior_cached_victims {
-            self.clear_element_surface_at(idx);
+            self.clear_element_surface_at_with_pool(idx, pool.as_deref_mut());
             if self.within_cache_budget() {
                 return;
             }
@@ -920,11 +925,11 @@ impl FilterTable {
                 .get(idx)
                 .is_some_and(|e| e.alive && (e.accounted_cached || e.accounted_stale_element));
             if evictable {
-                self.clear_element_surface_at(idx);
+                self.clear_element_surface_at_with_pool(idx, pool.as_deref_mut());
             }
         } else {
             for (idx, _, _) in current_cached_victims {
-                self.clear_element_surface_at(idx);
+                self.clear_element_surface_at_with_pool(idx, pool.as_deref_mut());
                 if self.within_cache_budget() {
                     return;
                 }
@@ -1012,6 +1017,14 @@ impl FilterTable {
     }
 
     pub fn retire_filter(&mut self, id: FilterId) {
+        self.retire_filter_into_pool(id, None);
+    }
+
+    pub fn retire_filter_into_pool<'p>(
+        &mut self,
+        id: FilterId,
+        mut pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+    ) {
         let idx = id.as_usize();
         let owner_node = {
             let Some(entry) = self.entries.get_mut(idx) else {
@@ -1021,8 +1034,13 @@ impl FilterTable {
                 return;
             }
             entry.alive = false;
-            entry.element_surface.clear();
-            entry.backdrop_surface.clear();
+            if let Some(p) = pool {
+                entry.element_surface.clear_into_pool(p);
+                entry.backdrop_surface.clear_into_pool(p);
+            } else {
+                entry.element_surface.clear();
+                entry.backdrop_surface.clear();
+            }
             entry.static_image_cache = None;
             entry.element_surface_commit_token = None;
             entry.backdrop_surface_commit_token = None;
@@ -1034,6 +1052,22 @@ impl FilterTable {
             self.owner_to_filter.remove(&owner_node);
         }
         self.free_ids.push(id);
+        if self.owner_to_filter.is_empty() {
+            self.gpu_cache.release_scratch();
+        }
+    }
+
+    /// Returns `true` if any alive `BoxFilter` node (and its owner) is currently
+    /// awake in `tree`.
+    pub fn has_any_awake_filter(&self, tree: &TreeTable) -> bool {
+        if self.owner_to_filter.is_empty() {
+            return false;
+        }
+        self.entries.iter().any(|entry| {
+            entry.alive
+                && tree.node_is_awake_in_tree(entry.node)
+                && (entry.owner_node.is_none() || tree.node_is_awake_in_tree(entry.owner_node))
+        })
     }
 
     #[inline]
@@ -1221,6 +1255,18 @@ impl FilterTable {
 
     /// Updates a `BoxFilter` property, returning `true` when the value changed.
     pub fn set_property(&mut self, id: FilterId, property: u16, value: BorrowedValue<'_>) -> bool {
+        self.set_property_with_pool(id, property, value, None)
+    }
+
+    /// Updates a `BoxFilter` property, recycling any deactivated retained output
+    /// canvas back into `pool` when provided.
+    pub fn set_property_with_pool<'p>(
+        &mut self,
+        id: FilterId,
+        property: u16,
+        value: BorrowedValue<'_>,
+        pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+    ) -> bool {
         let Some(entry) = self.entries.get_mut(id.as_usize()) else {
             return false;
         };
@@ -1303,9 +1349,9 @@ impl FilterTable {
                 .get(idx)
                 .is_some_and(|e| !e.has_active_element_filter());
             if now_inactive {
-                self.clear_element_surface_at(idx);
+                self.clear_element_surface_at_with_pool(idx, pool);
             } else {
-                self.invalidate_static_cache_and_mark_stale_at(idx);
+                self.invalidate_static_cache_and_mark_stale_at_with_pool(idx, pool);
             }
         } else if changed
             && (PROP_BACKDROP_BLUR..=PROP_BACKDROP_SATURATE).contains(&property)
@@ -1314,7 +1360,11 @@ impl FilterTable {
             if let Some(entry) = self.entries.get_mut(idx)
                 && !entry.has_active_backdrop_filter()
             {
-                entry.backdrop_surface.clear();
+                if let Some(p) = pool {
+                    entry.backdrop_surface.clear_into_pool(p);
+                } else {
+                    entry.backdrop_surface.clear();
+                }
                 entry.backdrop_surface_commit_token = None;
             }
             self.sync_entry_accounting(idx);
@@ -1405,15 +1455,18 @@ impl FilterTable {
             capture_scale_x,
             capture_scale_y,
             flight_blur_override,
+            None,
+            false,
             factory,
             true,
         )
     }
 
-    /// Internal variant for static leaf-image cache misses that defers the
-    /// single budget check to [`Self::store_static_image_filter`] on success.
+    /// Pooled transient element `filter:` pass called by `DrawOrder::PopFilter`:
+    /// leases its output canvas from `pool` (reused on next frame) and shares
+    /// intermediate blur/shadow scratch textures on `FilterGpuCache`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn execute_element_filter_for_static_cache(
+    pub(crate) fn execute_element_filter_with_pool(
         &mut self,
         id: FilterId,
         source_canvas: &RenderCanvasHandle,
@@ -1421,6 +1474,36 @@ impl FilterTable {
         capture_scale_x: f32,
         capture_scale_y: f32,
         flight_blur_override: Option<f32>,
+        pool: &mut dyn RenderCanvasPool,
+        factory: &mut dyn Factory,
+    ) -> Option<FilterPassOutput> {
+        self.execute_element_filter_inner(
+            id,
+            source_canvas,
+            source_active_size,
+            capture_scale_x,
+            capture_scale_y,
+            flight_blur_override,
+            Some(pool),
+            false,
+            factory,
+            true,
+        )
+    }
+
+    /// Internal variant for static leaf-image cache misses that retains the
+    /// output canvas in `entry.element_surface` (adopting/recycling via `pool`)
+    /// and defers the single budget check to [`Self::store_static_image_filter`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_element_filter_for_static_cache<'p>(
+        &mut self,
+        id: FilterId,
+        source_canvas: &RenderCanvasHandle,
+        source_active_size: Option<(u32, u32)>,
+        capture_scale_x: f32,
+        capture_scale_y: f32,
+        flight_blur_override: Option<f32>,
+        mut pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
         factory: &mut dyn Factory,
     ) -> Option<FilterPassOutput> {
         let out = self.execute_element_filter_inner(
@@ -1430,17 +1513,19 @@ impl FilterTable {
             capture_scale_x,
             capture_scale_y,
             flight_blur_override,
+            pool.as_deref_mut(),
+            true,
             factory,
             false,
         );
         if out.is_none() {
-            self.enforce_cache_budget(None);
+            self.enforce_cache_budget(None, pool);
         }
         out
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn execute_element_filter_inner(
+    fn execute_element_filter_inner<'p>(
         &mut self,
         id: FilterId,
         source_canvas: &RenderCanvasHandle,
@@ -1448,6 +1533,8 @@ impl FilterTable {
         capture_scale_x: f32,
         capture_scale_y: f32,
         flight_blur_override: Option<f32>,
+        mut pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+        retain_output: bool,
         factory: &mut dyn Factory,
         enforce_budget: bool,
     ) -> Option<FilterPassOutput> {
@@ -1478,14 +1565,18 @@ impl FilterTable {
                     })
         });
         if surface_abandoned {
-            self.clear_element_surface_at(idx);
+            self.clear_element_surface_at_with_pool(idx, pool.as_deref_mut());
         }
         let prev_pipeline_gen = self.gpu_cache.pipeline_generation();
         let out = {
             let entry = self.entries.get_mut(idx).filter(|e| e.alive)?;
             entry.static_image_cache = None;
             let Some(spec) = entry.build_element_spec(sx, sy, flight_blur_override) else {
-                entry.element_surface.clear();
+                if let Some(p) = pool.as_deref_mut() {
+                    entry.element_surface.clear_into_pool(p);
+                } else {
+                    entry.element_surface.clear();
+                }
                 entry.element_surface_commit_token = None;
                 entry.element_surface_stale = false;
                 self.sync_entry_accounting(idx);
@@ -1495,14 +1586,17 @@ impl FilterTable {
             entry.element_surface_last_used_frame = self.frame_counter;
             entry.element_surface_last_used_seq = self.cache_use_seq;
             entry.element_surface_stale = false;
+            let retain = retain_output || pool.is_none();
             let res = self
                 .gpu_cache
-                .execute_element_filter(
+                .execute_element_filter_with_pool(
                     factory,
                     &mut entry.element_surface,
                     source_canvas,
                     source_active_size,
                     &spec,
+                    pool.as_deref_mut(),
+                    retain,
                 )
                 .unwrap_or_default();
             if res.is_some() || entry.element_surface.retained_bytes() > 0 {
@@ -1517,7 +1611,7 @@ impl FilterTable {
         }
         self.sync_entry_accounting(idx);
         if enforce_budget {
-            self.enforce_cache_budget(Some(id));
+            self.enforce_cache_budget(Some(id), pool);
         }
         out
     }
@@ -1535,6 +1629,37 @@ impl FilterTable {
         capture_scale: f32,
         min_decimation_k: u32,
         flight_blur_override: Option<f32>,
+        factory: &mut dyn Factory,
+    ) -> Option<FilterPassOutput> {
+        self.execute_backdrop_filter_with_pool(
+            id,
+            scene_canvas,
+            out_w,
+            out_h,
+            roi_uv,
+            capture_scale,
+            min_decimation_k,
+            flight_blur_override,
+            None,
+            factory,
+        )
+    }
+
+    /// Pooled variant of [`Self::execute_backdrop_filter`] leasing transient
+    /// output canvases from `pool` and sharing intermediate scratch textures on
+    /// `FilterGpuCache`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_backdrop_filter_with_pool<'p>(
+        &mut self,
+        id: FilterId,
+        scene_canvas: &RenderCanvasHandle,
+        out_w: u32,
+        out_h: u32,
+        roi_uv: [f32; 4],
+        capture_scale: f32,
+        min_decimation_k: u32,
+        flight_blur_override: Option<f32>,
+        mut pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
         factory: &mut dyn Factory,
     ) -> Option<FilterPassOutput> {
         if self.reduce_transparency {
@@ -1570,7 +1695,11 @@ impl FilterTable {
         });
         if backdrop_abandoned {
             if let Some(entry) = self.entries.get_mut(idx) {
-                entry.backdrop_surface.clear();
+                if let Some(p) = pool.as_deref_mut() {
+                    entry.backdrop_surface.clear_into_pool(p);
+                } else {
+                    entry.backdrop_surface.clear();
+                }
                 entry.backdrop_surface_commit_token = None;
             }
             self.sync_entry_accounting(idx);
@@ -1582,13 +1711,14 @@ impl FilterTable {
                 entry.build_backdrop_spec(scale, roi_uv, effective_min_k, flight_blur_override)?;
             let res = self
                 .gpu_cache
-                .execute_backdrop_filter(
+                .execute_backdrop_filter_with_pool(
                     factory,
                     &mut entry.backdrop_surface,
                     scene_canvas,
                     out_w,
                     out_h,
                     &spec,
+                    pool.as_deref_mut(),
                 )
                 .unwrap_or_default();
             if res.is_some() || entry.backdrop_surface.retained_bytes() > 0 {
@@ -1602,13 +1732,24 @@ impl FilterTable {
             self.pipelines_commit_token = self.gpu_cache.pipelines_commit_token();
         }
         self.sync_entry_accounting(idx);
-        self.enforce_cache_budget(Some(id));
+        self.enforce_cache_budget(Some(id), pool);
         out
     }
 
     /// Releases retained GPU filter surfaces for sleeping or collapsed `BoxFilter` nodes
     /// (including nodes asleep via any ancestor).
     pub fn release_asleep_targets(&mut self, tree: &TreeTable) {
+        self.release_asleep_targets_into_pool(tree, None);
+    }
+
+    /// Releases retained GPU filter surfaces for sleeping or collapsed `BoxFilter`
+    /// nodes, recycling any retained output canvases back into `pool` so waking
+    /// or sibling filters reuse them with zero reallocations.
+    pub fn release_asleep_targets_into_pool<'p>(
+        &mut self,
+        tree: &TreeTable,
+        mut pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+    ) {
         if self.total_retained_bytes == 0 {
             return;
         }
@@ -1621,8 +1762,13 @@ impl FilterTable {
             });
             if asleep {
                 if let Some(entry) = self.entries.get_mut(idx) {
-                    entry.element_surface.clear();
-                    entry.backdrop_surface.clear();
+                    if let Some(p) = pool.as_deref_mut() {
+                        entry.element_surface.clear_into_pool(p);
+                        entry.backdrop_surface.clear_into_pool(p);
+                    } else {
+                        entry.element_surface.clear();
+                        entry.backdrop_surface.clear();
+                    }
                     entry.static_image_cache = None;
                     entry.element_surface_commit_token = None;
                     entry.backdrop_surface_commit_token = None;
