@@ -1319,6 +1319,45 @@ fn v41_anchors_and_overlays_round_trip_and_validate() {
         Err(LoadError::Malformed(m)) if m.table == Table::Overlays && m.field == "dismiss" && m.problem == Problem::NotOwned
     ));
 
+    // Valid: dismiss handler with bound authored action argument (0 event payload values)
+    let mut b_bound = Builder::new("app", "v41_bound", 1);
+    let comp2 = b_bound.component("Card");
+    let trigger2 = b_bound.object(comp2, "trigger");
+    let tip2 = b_bound.object(comp2, "tip");
+    let str_ty = b_bound.text();
+    let close_with_id = b_bound.component_action(comp2, "close_id", &[("id", str_ty)], |_| {});
+    let dismiss_h2 = b_bound.on(
+        comp2,
+        tip2,
+        DISMISS_EVENT,
+        &[],
+        Does::Action(close_with_id),
+        &[&|e: &mut primer_plan::Emitter| {
+            e.text("row-1");
+        }],
+    );
+    b_bound.anchor(comp2, trigger2, "--info");
+    b_bound.overlay(comp2, tip2, trigger2, "--info", OverlayPlacement::Bottom, 8.0, true, false, Some(dismiss_h2));
+    assert!(
+        Plan::load(b_bound.finish(), &Provides::nothing()).is_ok(),
+        "dismiss handler with authored action arguments and 0 event payload values must load"
+    );
+
+    // Malformed: overlay dismiss handler declaring a non-empty event payload shape
+    let mut b_payload = Builder::new("app", "v41_payload", 1);
+    let comp3 = b_payload.component("Card");
+    let trigger3 = b_payload.object(comp3, "trigger");
+    let tip3 = b_payload.object(comp3, "tip");
+    let bool_ty3 = b_payload.boolean();
+    let close3 = b_payload.component_action(comp3, "close", &[], |_| {});
+    let bad_h3 = b_payload.on(comp3, tip3, DISMISS_EVENT, &[("extra", bool_ty3)], Does::Action(close3), &[]);
+    b_payload.anchor(comp3, trigger3, "--info");
+    b_payload.overlay(comp3, tip3, trigger3, "--info", OverlayPlacement::Bottom, 8.0, true, false, Some(bad_h3));
+    assert!(matches!(
+        Plan::load(b_payload.finish(), &Provides::nothing()),
+        Err(LoadError::Malformed(m)) if m.table == Table::Overlays && m.field == "dismiss" && m.problem == Problem::WrongKind
+    ));
+
     // Malformed: duplicate overlay on same object
     let mut dup_overlay = tables.clone();
     let copy_row: OverlayRow = dup_overlay.overlays[0];

@@ -920,6 +920,7 @@ struct MountedOverlay {
     anchor: ObjectId,
     dismiss: Option<HandlerId>,
     trigger_focus: Option<(Instance, Vec<Step>, ComponentId, ObjectId)>,
+    anchor_live: bool,
     unmount_dismissed: bool,
 }
 
@@ -1433,7 +1434,7 @@ impl<'a> StandaloneSession<'a> {
         component: ComponentId,
         object: ObjectId,
     ) -> bool {
-        matches!(
+        if matches!(
             self.written_binding_in(instance, path, component, object, primer_plan::DISABLED_KEY),
             Some(Value::Bool(true))
         ) || matches!(
@@ -1445,7 +1446,36 @@ impl<'a> StandaloneSession<'a> {
                 primer_plan::property::words::CONTROL_DISABLED,
             ),
             Some(Value::Bool(true))
-        )
+        ) {
+            return true;
+        }
+        // Static `disabled=true` on custom controls (such as default `button`) is stored
+        // in the element's `SemanticData` (`kind == 668`, `isDisabled == 1002`) constants.
+        const TYPE_SEMANTIC_DATA: u16 = 668;
+        const PROP_SEMANTIC_IS_DISABLED: u16 = 1002;
+        let t = self.plan.tables();
+        if let Some((el_id, _)) = self.plan.made_object(component, object)
+            && let Some(objs) = t.element_objects_of(el_id)
+        {
+            for (pos, obj) in objs.iter().enumerate() {
+                if obj.kind != TYPE_SEMANTIC_DATA {
+                    continue;
+                }
+                let Some(el) = t.elements.get(el_id.index()) else {
+                    break;
+                };
+                if let Ok(off) = u32::try_from(pos)
+                    && let Some(consts) = t.constants_of(el.objects.start.saturating_add(off))
+                    && consts.iter().any(|c| {
+                        c.property == PROP_SEMANTIC_IS_DISABLED
+                            && matches!(c.value, primer_plan::EngineValue::Bool(true))
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn fire_object_handler(
@@ -1513,7 +1543,10 @@ impl<'a> StandaloneSession<'a> {
                     if let Some(existing) = self.mounted_overlays.iter_mut().find(|m| {
                         m.instance == instance && m.path == *path && m.component == *comp && m.object == ov.object
                     }) {
-                        if !anchor_live && !existing.unmount_dismissed {
+                        existing.anchor_live = anchor_live;
+                        if anchor_live {
+                            existing.unmount_dismissed = false;
+                        } else if !existing.unmount_dismissed {
                             existing.unmount_dismissed = true;
                             if let Some(h) = existing.dismiss {
                                 pending_unmount_dismiss.push((instance, path.clone(), h));
@@ -1536,6 +1569,7 @@ impl<'a> StandaloneSession<'a> {
                             anchor: ov.anchor,
                             dismiss: ov.dismiss,
                             trigger_focus,
+                            anchor_live,
                             unmount_dismissed,
                         });
                     }
@@ -1552,6 +1586,9 @@ impl<'a> StandaloneSession<'a> {
                 if let Some(bindings) = t.bindings_of(*comp) {
                     for row in bindings {
                         if t.string(row.key) != Some(primer_plan::FOCUS_KEY) {
+                            continue;
+                        }
+                        if !self.control_is_focusable(*comp, row.object) {
                             continue;
                         }
                         if !self.object_live_in(instance, path, *comp, row.object) {
@@ -4198,7 +4235,7 @@ impl<'a> StepDriver<'a> {
             },
             Act::PressKey(key) => {
                 if key == "Escape" {
-                    if let Some(ov) = session.mounted_overlays.last().cloned() {
+                    if let Some(ov) = session.mounted_overlays.iter().rev().find(|m| m.anchor_live).cloned() {
                         let restore = ov.trigger_focus.clone().or_else(|| {
                             session
                                 .control_is_focusable(ov.component, ov.anchor)

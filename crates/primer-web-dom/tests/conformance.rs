@@ -4977,7 +4977,7 @@ component Screen
       button id="info" anchor="--info" press=toggle_tip focus=(active == some("btn")) blur=clear_focus
         text "Info"
       if show_tip
-        overlay id="tip" anchor="--info" placement="bottom-start" offset=12 flip=true trap-focus=true dismiss=close_tip
+        overlay id="tip" anchor="--info" placement="bottom-start" offset=12 flip=true trap-focus=true press=toggle_tip dismiss=close_tip
           box
             text "Billed annually"
       for row in rows key=row.id
@@ -5011,6 +5011,7 @@ component Screen
             && bundle.module_js.contains("offset: 12")
             && bundle.module_js.contains("flip: true")
             && bundle.module_js.contains("trapFocus: true")
+            && bundle.module_js.contains("onClick:")
             && bundle.module_js.contains("onDismiss:"),
         "expected overlay() runtime call with all attributes:\n{}",
         bundle.module_js

@@ -1169,8 +1169,9 @@ impl InputTable {
         tree: &TreeTable,
         semantics: &SemanticsTable,
         reverse: bool,
+        hidden_overlays: &[NodeIdx],
     ) -> Option<NodeIdx> {
-        self.advance_focus_in_scope(tree, semantics, NodeIdx::ROOT, reverse)
+        self.advance_focus_in_scope(tree, semantics, NodeIdx::ROOT, reverse, hidden_overlays)
     }
 
     pub fn advance_focus_in_scope(
@@ -1179,9 +1180,10 @@ impl InputTable {
         semantics: &SemanticsTable,
         scope_root: NodeIdx,
         reverse: bool,
+        hidden_overlays: &[NodeIdx],
     ) -> Option<NodeIdx> {
         let mut focusables = Vec::new();
-        collect_focusables(tree, semantics, scope_root, &mut focusables);
+        collect_focusables(tree, semantics, scope_root, hidden_overlays, &mut focusables);
         if focusables.is_empty() {
             return self.set_focus(tree, None);
         }
@@ -3460,6 +3462,9 @@ fn collect_hits_in_flow(
     point: Vec2D,
     out: &mut Vec<(NodeIdx, Aabb)>,
 ) {
+    if tree.kind(node) == NodeKind::Box && layout.is_box_overlay(BoxId(tree.payload(node))) {
+        return;
+    }
     let flags = tree.flags(node);
     if flags.intersects(NodeFlags(
         NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0,
@@ -3897,15 +3902,22 @@ fn collect_focusables(
     tree: &TreeTable,
     semantics: &SemanticsTable,
     node: NodeIdx,
+    hidden_overlays: &[NodeIdx],
     out: &mut Vec<NodeIdx>,
 ) {
+    if hidden_overlays.contains(&node) {
+        return;
+    }
     let flags = tree.flags(node);
     if flags.intersects(NodeFlags(
         NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0,
     )) {
         return;
     }
-    if flags.contains(NodeFlags::HAS_FOCUS)
+    let is_input_wrapper =
+        tree.kind(node) == NodeKind::Box && find_input_box_text_input(tree, node).is_some();
+    if !is_input_wrapper
+        && flags.contains(NodeFlags::HAS_FOCUS)
         && tree.node_is_css_visible(node)
         && !semantics.nearest_disabled(tree, node)
     {
@@ -3913,7 +3925,7 @@ fn collect_focusables(
     }
     let mut child = tree.first_child(node);
     while child.is_some() {
-        collect_focusables(tree, semantics, child, out);
+        collect_focusables(tree, semantics, child, hidden_overlays, out);
         child = tree.next_sibling(child);
     }
 }

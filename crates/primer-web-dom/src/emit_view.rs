@@ -3169,6 +3169,9 @@ fn emit_overlay_element(
     props.push(format!("offset: {}", js_number(f64::from(ov.offset))));
     props.push(format!("flip: {}", ov.flip));
     props.push(format!("trapFocus: {}", ov.trap_focus));
+    if let Some(tap_cb) = emit_handler_callback(tables, handlers, primer_plan::TAP_EVENT, "[]", ctx) {
+        props.push(format!("onClick: (e) => ({tap_cb})(e)"));
+    }
     if let Some(dismiss_cb) = emit_handler_callback(tables, handlers, primer_plan::DISMISS_EVENT, "[]", ctx) {
         props.push(format!("onDismiss: (e) => ({dismiss_cb})(e)"));
     }

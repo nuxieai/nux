@@ -654,11 +654,45 @@ impl<'a> Checker<'a> {
             syn::Does::Tap { id, twice: true } => self.tapped_twice(file, presented, id),
             syn::Does::Press(id) => self.pressed(file, presented, id),
             syn::Does::PressKey(key) => {
+                if is_take {
+                    self.refuse(
+                        file,
+                        step.span,
+                        ids::TEST_PLACE,
+                        "`press key` is supported in `test` blocks, not in `take` recordings".to_owned(),
+                        ids::TEST_PLACE.remedy(),
+                    );
+                    return None;
+                }
                 self.meter.charge(key.text.len());
                 Some(TestDoes::PressKey(key.text.clone()))
             }
-            syn::Does::Focus(id) => self.focused_step(file, presented, id, true),
-            syn::Does::Blur(id) => self.focused_step(file, presented, id, false),
+            syn::Does::Focus(id) => {
+                if is_take {
+                    self.refuse(
+                        file,
+                        step.span,
+                        ids::TEST_PLACE,
+                        "`focus` is supported in `test` blocks, not in `take` recordings".to_owned(),
+                        ids::TEST_PLACE.remedy(),
+                    );
+                    return None;
+                }
+                self.focused_step(file, presented, id, true)
+            }
+            syn::Does::Blur(id) => {
+                if is_take {
+                    self.refuse(
+                        file,
+                        step.span,
+                        ids::TEST_PLACE,
+                        "`blur` is supported in `test` blocks, not in `take` recordings".to_owned(),
+                        ids::TEST_PLACE.remedy(),
+                    );
+                    return None;
+                }
+                self.focused_step(file, presented, id, false)
+            }
             syn::Does::Type { id, typed } => self.typed_step(file, presented, id, typed),
             syn::Does::Slide { id, value } => self.slide_step(file, presented, id, *value),
             syn::Does::Select { id, value } => self.select_step(file, presented, id, value),
