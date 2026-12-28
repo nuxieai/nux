@@ -901,6 +901,7 @@ component App
     match pong
       case some(res)
       // aligned with case header
+      \t// tab-indented comment
         good = res.ok
       case none
 ";
@@ -925,6 +926,7 @@ component App
     if flag
       flag = false
     // aligned with case header
+    // tab-indented comment
     good = res.ok
 "
         );
