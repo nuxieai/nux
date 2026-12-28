@@ -4,7 +4,7 @@
 use super::render_replay::RendererOwner;
 use super::{
     deferred_render_factory::*, deferred_render_resource::SharedRenderCommandBuffer,
-    foreign_image_registry::ForeignImageRegistry, image_decode_pool::PredecodeBatch,
+    foreign_image_registry::ForeignImageRegistry, image_decode_pool::PredecodeSnapshot,
     render_commands::*, render_handle::*,
 };
 use crate::authored_ore_shader::{ExactGpuCanvasShaderOccurrence, profile_for_target};
@@ -912,8 +912,8 @@ impl DeferredSession {
             .set_predecode_enabled(predecode_enabled);
         *self.render_context.borrow_mut() = real;
     }
-    pub fn clone_predecoded_images(&self) -> Option<Arc<PredecodeBatch>> {
-        self.factory.borrow().clone_predecoded_images()
+    pub fn snapshot_predecoded_images(&self) -> Option<PredecodeSnapshot> {
+        self.factory.borrow().snapshot_predecoded_images()
     }
     pub fn pending_predecode_len(&self) -> usize {
         self.factory.borrow().pending_predecode_len()

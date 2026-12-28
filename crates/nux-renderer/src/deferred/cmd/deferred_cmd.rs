@@ -2,8 +2,8 @@
 use super::{
     command_stream::{CommandReader, WirePod},
     image_decode_pool::{
-        BatchDecodeDescriptor, BatchImagePredecoder, PredecodeBatch, TakePredecoded,
-        has_background_decode_workers, is_ktx2_bytes, reserve_inline_decoded_budget,
+        BatchDecodeDescriptor, BatchImagePredecoder, PredecodeSnapshot, TakePredecoded,
+        has_background_decode_workers, is_ktx2_bytes, prepare_inline_decoded_budget,
     },
     render_commands::*,
     render_handle::*,
@@ -247,7 +247,7 @@ fn collect_remaining_batch_decode_descriptors<'a>(
     commands: &'a [u8],
     start_pos: usize,
     blobs: &'a [u8],
-    predecoded: Option<&PredecodeBatch>,
+    predecoded: Option<&PredecodeSnapshot>,
     next_ordinal: usize,
 ) -> Vec<BatchDecodeDescriptor<'a>> {
     let Some(remaining) = commands.get(start_pos..) else {
@@ -469,11 +469,17 @@ pub(crate) fn replay_render_commands_with_optional_factory(
                         TakePredecoded::Unavailable => {
                             if !batch_initialized && has_background_decode_workers() {
                                 batch_initialized = true;
-                                // Reserve the current image's decoded footprint
-                                // before admitting remaining batch jobs so two
-                                // budget-sized images cannot decode concurrently.
-                                inline_lease =
-                                    reserve_inline_decoded_budget(c.width, c.height, encoded);
+                                // Enforce the unified decoded-byte ceiling for
+                                // this inline fallback (evicting conflicting
+                                // future jobs if needed) BEFORE admitting
+                                // remaining batch work.
+                                inline_lease = prepare_inline_decoded_budget(
+                                    c.width,
+                                    c.height,
+                                    encoded,
+                                    hooks.predecoded_images,
+                                    None,
+                                );
                                 let descriptors = collect_remaining_batch_decode_descriptors(
                                     commands,
                                     reader.position(),
@@ -505,6 +511,18 @@ pub(crate) fn replay_render_commands_with_optional_factory(
                         }
                         TakePredecoded::DecodeFailed => None,
                         TakePredecoded::Unavailable => {
+                            // Ensure EVERY inline fallback (first or
+                            // subsequent) enforces the unified 64 MiB ceiling
+                            // against any remaining speculative or rolling jobs.
+                            if inline_lease.is_none() {
+                                inline_lease = prepare_inline_decoded_budget(
+                                    c.width,
+                                    c.height,
+                                    encoded,
+                                    hooks.predecoded_images,
+                                    batch_predecoder.as_mut(),
+                                );
+                            }
                             replay_factory.decode_image(encoded).ok().map(Rc::from)
                         }
                     };

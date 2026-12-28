@@ -3,12 +3,14 @@
 //! Two complementary paths share a single bounded worker pool (`<= 4` threads)
 //! and a single unified in-flight memory budget (`64 MiB` decoded RGBA8,
 //! `24 MiB` encoded payload copies):
-//! 1. **Speculative pre-decode (`PredecodeBatch`)**: When `DeferredSession` is
-//!    bound to a real GPU backend (`Factory::supports_decoded_rgba8_upload`),
-//!    `DeferredFactory::decode_image` kicks off background CPU decoding as soon
-//!    as image bytes are registered (up to the unified budget), overlapping
-//!    decoding with app open, font/script/shader setup, and initial layout/draw
-//!    recording.
+//! 1. **Speculative pre-decode (`PredecodeBatch` / `PredecodeSnapshot`)**: When
+//!    `DeferredSession` is bound to a real GPU backend
+//!    (`Factory::supports_decoded_rgba8_upload`), `DeferredFactory::decode_image`
+//!    kicks off background CPU decoding as soon as image bytes are registered
+//!    (in FIFO order up to the unified budget), overlapping decoding with app
+//!    open, font/script/shader setup, and initial layout/draw recording.
+//!    Taking a frame snapshot freezes the active batch so later registrations on
+//!    an un-reset session never become owned by an earlier snapshot.
 //! 2. **Bounded-window batch decode (`BatchImagePredecoder`)**: Lazily
 //!    initialized only when `replay_render_commands` actually encounters an
 //!    un-predecoded `RenderCmd::DecodeImage` (zero scan cost on steady-state
@@ -17,9 +19,12 @@
 //!    replay thread in exact command-stream order.
 //!
 //! Decoded-byte budget leases stay held until GPU upload completes and the
-//! returned [`TakenDecodedImage`] is dropped, and teardown (`Drop` on
-//! `PredecodeBatch` / `BatchImagePredecoder`) cancels queued work and waits for
-//! any actively running decode in that batch to finish and release its buffers.
+//! returned [`TakenDecodedImage`] (or inline [`DecodedLease`]) is dropped.
+//! Before any inline fallback decode runs, conflicting future queued jobs are
+//! evicted synchronously so peak decoded memory stays within the 64 MiB ceiling
+//! even for mixed-size sequences. Teardown (`Drop` on `PredecodeBatch` /
+//! `BatchImagePredecoder`) cancels queued work and waits for any actively
+//! running decode in that batch to finish and release its buffers and leases.
 
 use nux_image_codec::DecodedImageRgba;
 #[cfg(not(target_arch = "wasm32"))]
@@ -45,9 +50,9 @@ const MAX_DECODE_WORKERS: usize = 4;
 #[cfg(not(target_arch = "wasm32"))]
 const BATCH_PREDECODE_WINDOW: usize = MAX_DECODE_WORKERS + 2;
 
-/// Unified decoded RGBA8 in-flight byte ceiling across speculative pre-decode
-/// and rolling-window replay batches (64 MiB = 16 × 1024×1024 RGBA8 or
-/// 4 × 2048×2048 RGBA8 or 1 × 4096×4096 RGBA8).
+/// Unified decoded RGBA8 in-flight byte ceiling across speculative pre-decode,
+/// rolling-window replay batches, and inline fallback decodes (64 MiB =
+/// 16 × 1024×1024 RGBA8 or 4 × 2048×2048 RGBA8 or 1 × 4096×4096 RGBA8).
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_IN_FLIGHT_DECODED_BYTES: usize = 64 * 1024 * 1024;
 
@@ -72,6 +77,7 @@ pub(crate) fn is_ktx2_bytes(encoded: &[u8]) -> bool {
 
 /// Pure-Rust PNG decoder matching `ExactBitmapDecoder` on non-Apple targets.
 #[cfg(all(feature = "software-decoders", not(target_vendor = "apple")))]
+#[allow(dead_code)]
 pub(crate) fn decode_source_png_rgba(encoded: &[u8]) -> Option<DecodedImageRgba> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(encoded));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -129,6 +135,7 @@ pub(crate) fn decode_source_png_rgba(encoded: &[u8]) -> Option<DecodedImageRgba>
 
 /// Canonical CPU image decode matching the backend's `BitmapDecoderContract`
 /// implementation on every platform.
+#[allow(dead_code)]
 pub(crate) fn decode_deferred_image_rgba(encoded: &[u8]) -> Option<DecodedImageRgba> {
     #[cfg(all(feature = "software-decoders", not(target_vendor = "apple")))]
     if encoded.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -204,27 +211,44 @@ pub(crate) fn has_background_decode_workers() -> bool {
     }
 }
 
-/// Account for an inline decode on the replay thread in the unified decoded
-/// byte budget so concurrent rolling-window workers cannot exceed the ceiling
-/// while the replay thread is decoding and uploading an image inline.
+/// Enforce the unified 64 MiB decoded-byte ceiling before any inline fallback
+/// decode on the replay thread: evict (cancel + drain) conflicting future
+/// rolling-window and speculative jobs until `in_flight_decoded + needed` fits
+/// within the ceiling, then hold an RAII [`DecodedLease`] through the inline
+/// decode and GPU upload.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn reserve_inline_decoded_budget(
+pub(crate) fn prepare_inline_decoded_budget(
     width: u32,
     height: u32,
     encoded: &[u8],
+    predecoded: Option<&PredecodeSnapshot>,
+    batch_predecoder: Option<&mut BatchImagePredecoder<'_>>,
 ) -> Option<DecodedLease> {
-    let bytes = estimated_decoded_bytes(width, height, encoded)?;
-    Some(ImageDecodePool::global().reserve_inline_decoded(bytes))
+    let needed = estimated_decoded_bytes(width, height, encoded)?;
+    let pool = ImageDecodePool::global();
+    if pool.in_flight_decoded().saturating_add(needed) > MAX_IN_FLIGHT_DECODED_BYTES {
+        if let Some(batch) = batch_predecoder {
+            batch.evict_until_budget_fits(needed);
+        }
+    }
+    if pool.in_flight_decoded().saturating_add(needed) > MAX_IN_FLIGHT_DECODED_BYTES {
+        if let Some(snapshot) = predecoded {
+            snapshot.evict_until_budget_fits(needed);
+        }
+    }
+    Some(pool.reserve_inline_decoded(needed))
 }
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) struct DecodedLease;
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn reserve_inline_decoded_budget(
+pub(crate) fn prepare_inline_decoded_budget(
     _width: u32,
     _height: u32,
     _encoded: &[u8],
+    _predecoded: Option<&PredecodeSnapshot>,
+    _batch_predecoder: Option<&mut BatchImagePredecoder<'_>>,
 ) -> Option<DecodedLease> {
     None
 }
@@ -328,17 +352,18 @@ impl DecodeJob {
     }
 
     fn run(&self) {
+        // Declare the panic guard *before* moving out encoded/lease ownership
+        // so that on unwind, `encoded`, `encoded_lease`, and `decoded_lease`
+        // drop BEFORE `RunningResetGuard::drop` publishes `Cancelled` and wakes
+        // any teardown `wait_if_running` barrier.
+        let mut running_guard = RunningResetGuard::new(self);
         let (encoded, encoded_lease, decoded_lease) = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if self.cancelled.load(Ordering::Acquire) {
-                let dropped = if matches!(*guard, JobState::Pending { .. }) {
-                    Some(std::mem::replace(&mut *guard, JobState::Cancelled))
-                } else {
-                    None
-                };
-                drop(guard);
-                drop(dropped);
-                self.ready.notify_all();
+                // Leave `Pending` cleanup exclusively to `cancel()` so teardown
+                // never observes `Cancelled` while a worker still holds buffers
+                // or budget leases to drop outside the lock.
+                running_guard.defuse();
                 return;
             }
             match std::mem::replace(&mut *guard, JobState::Running) {
@@ -349,12 +374,12 @@ impl DecodeJob {
                 } => (encoded, encoded_lease, decoded_lease),
                 other => {
                     *guard = other;
+                    running_guard.defuse();
                     return;
                 }
             }
         };
 
-        let mut running_guard = RunningResetGuard::new(self);
         let decoded = decode_deferred_image_rgba(&encoded);
         drop(encoded);
         drop(encoded_lease);
@@ -396,41 +421,49 @@ impl DecodeJob {
     }
 
     fn take_or_decode_inline(&self) -> TakePredecoded {
+        let mut running_guard = RunningResetGuard::new(self);
         let pending = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
+                match *guard {
+                    JobState::Pending { .. } if self.cancelled.load(Ordering::Acquire) => {
+                        // Leave `Pending` cleanup exclusively to `cancel()`.
+                        running_guard.defuse();
+                        return TakePredecoded::Unavailable;
+                    }
+                    JobState::Running => {
+                        guard = self
+                            .ready
+                            .wait(guard)
+                            .unwrap_or_else(PoisonError::into_inner);
+                        continue;
+                    }
+                    JobState::Cancelled | JobState::Consumed => {
+                        running_guard.defuse();
+                        return TakePredecoded::Unavailable;
+                    }
+                    JobState::Ready(_) | JobState::Pending { .. } => {}
+                }
                 match std::mem::replace(&mut *guard, JobState::Consumed) {
-                    JobState::Ready(Some(taken)) => return TakePredecoded::Decoded(taken),
-                    JobState::Ready(None) => return TakePredecoded::DecodeFailed,
+                    JobState::Ready(Some(taken)) => {
+                        running_guard.defuse();
+                        return TakePredecoded::Decoded(taken);
+                    }
+                    JobState::Ready(None) => {
+                        running_guard.defuse();
+                        return TakePredecoded::DecodeFailed;
+                    }
                     JobState::Pending {
                         encoded,
                         encoded_lease,
                         decoded_lease,
                     } => {
-                        if self.cancelled.load(Ordering::Acquire) {
-                            *guard = JobState::Cancelled;
-                            drop(guard);
-                            drop(encoded);
-                            drop(encoded_lease);
-                            drop(decoded_lease);
-                            return TakePredecoded::Unavailable;
-                        }
                         *guard = JobState::Running;
                         break Some((encoded, encoded_lease, decoded_lease));
                     }
-                    JobState::Running => {
-                        *guard = JobState::Running;
-                        guard = self
-                            .ready
-                            .wait(guard)
-                            .unwrap_or_else(PoisonError::into_inner);
-                    }
-                    JobState::Cancelled => {
-                        *guard = JobState::Cancelled;
-                        return TakePredecoded::Unavailable;
-                    }
-                    JobState::Consumed => {
-                        *guard = JobState::Consumed;
+                    other => {
+                        *guard = other;
+                        running_guard.defuse();
                         return TakePredecoded::Unavailable;
                     }
                 }
@@ -438,9 +471,9 @@ impl DecodeJob {
         };
 
         let Some((encoded, encoded_lease, decoded_lease)) = pending else {
+            running_guard.defuse();
             return TakePredecoded::Unavailable;
         };
-        let mut running_guard = RunningResetGuard::new(self);
         let decoded = decode_deferred_image_rgba(&encoded);
         drop(encoded);
         drop(encoded_lease);
@@ -616,6 +649,13 @@ impl ImageDecodePool {
         }
     }
 
+    fn in_flight_decoded(&self) -> usize {
+        self.budget
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .in_flight_decoded
+    }
+
     fn release_decoded(&'static self, bytes: usize) {
         let mut budget = self.budget.lock().unwrap_or_else(PoisonError::into_inner);
         budget.in_flight_decoded = budget.in_flight_decoded.saturating_sub(bytes);
@@ -649,15 +689,20 @@ pub(crate) fn pool_in_flight_bytes_for_test() -> (usize, usize) {
     ImageDecodePool::global().in_flight_bytes()
 }
 
-/// Per-frame speculative pre-decode batch owned via `Arc` by `DeferredFactory`
-/// and shared into `DeferredFrame` on snapshot. When the last `Arc` drops
-/// (after replay, frame discard, or factory teardown), all unconsumed jobs are
-/// cancelled and any actively running decode in this batch finishes and drops
-/// its buffers and budget leases before `Drop` returns.
+/// Per-segment speculative pre-decode batch owned via `Arc` by
+/// `DeferredFactory` and frozen at `snapshot_frame` time so subsequent
+/// registrations on an un-reset session never mutate an earlier snapshot.
+/// When the last `Arc` drops (after replay, frame discard, or factory
+/// teardown), all unconsumed jobs are cancelled and any actively running decode
+/// in this batch finishes and drops its buffers and budget leases before `Drop`
+/// returns.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct PredecodeBatchState {
     jobs: HashMap<(u32, u32), Arc<DecodeJob>>,
+    order: Vec<(u32, u32)>,
+    frozen: bool,
+    budget_saturated: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -672,10 +717,31 @@ impl PredecodeBatch {
         Self::default()
     }
 
+    pub(crate) fn freeze(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .frozen = true;
+    }
+
+    pub(crate) fn is_frozen(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .frozen
+    }
+
+    pub(crate) fn is_budget_saturated(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .budget_saturated
+    }
+
     /// Attempt to enqueue speculative background CPU decoding for an image
     /// recorded in the current frame. Returns `true` if queued, or `false` if
-    /// skipped (KTX2, unknown size, no background workers, or unified pool
-    /// budget reached).
+    /// skipped (batch frozen, KTX2, unknown size, no background workers, or
+    /// FIFO budget already saturated).
     pub(crate) fn enqueue(
         &self,
         id: u32,
@@ -687,6 +753,12 @@ impl PredecodeBatch {
         if encoded.is_empty() || is_ktx2_bytes(encoded) {
             return false;
         }
+        {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.frozen || state.budget_saturated {
+                return false;
+            }
+        }
         let pool = ImageDecodePool::global();
         if !pool.try_ensure_workers_started() {
             return false;
@@ -697,15 +769,29 @@ impl PredecodeBatch {
         let Some((decoded_lease, encoded_lease)) =
             pool.try_reserve_job_budget(expected_decoded, encoded.len())
         else {
+            // Preserve FIFO admission order: once an image cannot fit the
+            // unified budget, stop admitting later speculative images behind it
+            // so replay can reclaim earlier images cleanly without overshoot.
+            self.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .budget_saturated = true;
             return false;
         };
         let job = DecodeJob::new(encoded.to_vec(), encoded_lease, decoded_lease);
-        if !pool.submit(Arc::clone(&job)) {
-            job.cancel();
-            return false;
-        }
         let replaced = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.frozen || state.budget_saturated {
+                drop(state);
+                job.cancel();
+                return false;
+            }
+            if !pool.submit(Arc::clone(&job)) {
+                drop(state);
+                job.cancel();
+                return false;
+            }
+            state.order.push((id, generation));
             state.jobs.insert((id, generation), job)
         };
         if let Some(prev) = replaced {
@@ -731,6 +817,32 @@ impl PredecodeBatch {
         match job {
             Some(job) => job.take_or_decode_inline(),
             None => TakePredecoded::Unavailable,
+        }
+    }
+
+    /// Evict unconsumed jobs (newest/farthest first) synchronously until
+    /// `pool.in_flight_decoded() + needed_decoded <= MAX_IN_FLIGHT_DECODED_BYTES`
+    /// or no jobs remain in this batch.
+    fn evict_until_budget_fits(&self, needed_decoded: usize) {
+        let pool = ImageDecodePool::global();
+        while pool.in_flight_decoded().saturating_add(needed_decoded) > MAX_IN_FLIGHT_DECODED_BYTES
+        {
+            let next_job = {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut found = None;
+                while let Some(key) = state.order.pop() {
+                    if let Some(job) = state.jobs.remove(&key) {
+                        found = Some(job);
+                        break;
+                    }
+                }
+                found
+            };
+            let Some(job) = next_job else {
+                break;
+            };
+            job.cancel();
+            job.wait_if_running();
         }
     }
 
@@ -769,6 +881,7 @@ impl Drop for PredecodeBatch {
     fn drop(&mut self) {
         let jobs: Vec<Arc<DecodeJob>> = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.order.clear();
             state.jobs.drain().map(|(_, job)| job).collect()
         };
         for job in &jobs {
@@ -780,7 +893,79 @@ impl Drop for PredecodeBatch {
     }
 }
 
-/// Zero-overhead no-op placeholder on `wasm32` where `std::thread` is unavailable.
+/// Immutable snapshot of frozen [`PredecodeBatch`] segments belonging to a
+/// single captured `DeferredFrame`. Subsequent registrations on the originating
+/// `DeferredSession` allocate a fresh batch and can never mutate or leak into
+/// this snapshot.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default)]
+pub struct PredecodeSnapshot {
+    batches: Vec<Arc<PredecodeBatch>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PredecodeSnapshot {
+    pub(crate) fn from_batches(batches: Vec<Arc<PredecodeBatch>>) -> Option<Self> {
+        if batches.is_empty() {
+            None
+        } else {
+            Some(Self { batches })
+        }
+    }
+
+    pub(crate) fn has_active(&self, id: u32, generation: u32) -> bool {
+        self.batches
+            .iter()
+            .any(|batch| batch.has_active(id, generation))
+    }
+
+    pub(crate) fn take(&self, id: u32, generation: u32) -> TakePredecoded {
+        for batch in &self.batches {
+            match batch.take(id, generation) {
+                TakePredecoded::Unavailable => continue,
+                other => return other,
+            }
+        }
+        TakePredecoded::Unavailable
+    }
+
+    fn evict_until_budget_fits(&self, needed_decoded: usize) {
+        for batch in self.batches.iter().rev() {
+            batch.evict_until_budget_fits(needed_decoded);
+            if ImageDecodePool::global()
+                .in_flight_decoded()
+                .saturating_add(needed_decoded)
+                <= MAX_IN_FLIGHT_DECODED_BYTES
+            {
+                break;
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.batches
+            .iter()
+            .fold(0usize, |acc, batch| acc.saturating_add(batch.len()))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.batches.iter().all(|batch| batch.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_all_finished_for_test(&self) {
+        for batch in &self.batches {
+            batch.wait_all_finished_for_test();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn weak_batches_for_test(&self) -> Vec<std::sync::Weak<PredecodeBatch>> {
+        self.batches.iter().map(Arc::downgrade).collect()
+    }
+}
+
+/// Zero-overhead no-op placeholders on `wasm32` where `std::thread` is unavailable.
 #[cfg(target_arch = "wasm32")]
 #[derive(Default)]
 pub struct PredecodeBatch;
@@ -789,6 +974,16 @@ pub struct PredecodeBatch;
 impl PredecodeBatch {
     pub fn new() -> Self {
         Self
+    }
+
+    pub(crate) fn freeze(&self) {}
+
+    pub(crate) fn is_frozen(&self) -> bool {
+        true
+    }
+
+    pub(crate) fn is_budget_saturated(&self) -> bool {
+        false
     }
 
     pub(crate) fn enqueue(
@@ -800,6 +995,25 @@ impl PredecodeBatch {
         _encoded: &[u8],
     ) -> bool {
         false
+    }
+
+    pub fn len(&self) -> usize {
+        0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Default)]
+pub struct PredecodeSnapshot;
+
+#[cfg(target_arch = "wasm32")]
+impl PredecodeSnapshot {
+    pub(crate) fn from_batches(_batches: Vec<std::sync::Arc<PredecodeBatch>>) -> Option<Self> {
+        None
     }
 
     pub(crate) fn has_active(&self, _id: u32, _generation: u32) -> bool {
@@ -831,6 +1045,7 @@ pub(crate) struct BatchDecodeDescriptor<'a> {
 #[cfg(not(target_arch = "wasm32"))]
 struct ActiveBatchJob {
     ordinal: usize,
+    desc_idx: usize,
     job: Arc<DecodeJob>,
 }
 
@@ -866,7 +1081,8 @@ impl<'a> BatchImagePredecoder<'a> {
         while self.active.len() < BATCH_PREDECODE_WINDOW
             && self.next_to_submit < self.descriptors.len()
         {
-            let Some(desc) = self.descriptors.get(self.next_to_submit) else {
+            let desc_idx = self.next_to_submit;
+            let Some(desc) = self.descriptors.get(desc_idx) else {
                 break;
             };
             let Some(decoded_bytes) = estimated_decoded_bytes(desc.width, desc.height, desc.encoded)
@@ -900,9 +1116,26 @@ impl<'a> BatchImagePredecoder<'a> {
             }
             self.active.push_back(ActiveBatchJob {
                 ordinal: desc.ordinal,
+                desc_idx,
                 job,
             });
             self.next_to_submit = self.next_to_submit.saturating_add(1);
+        }
+    }
+
+    /// Evict farthest-future active batch jobs (and rewind `next_to_submit` so
+    /// they can be re-queued after the inline decode drops its lease) until
+    /// `pool.in_flight_decoded() + needed_decoded <= MAX_IN_FLIGHT_DECODED_BYTES`.
+    fn evict_until_budget_fits(&mut self, needed_decoded: usize) {
+        let pool = ImageDecodePool::global();
+        while pool.in_flight_decoded().saturating_add(needed_decoded) > MAX_IN_FLIGHT_DECODED_BYTES
+        {
+            let Some(entry) = self.active.pop_back() else {
+                break;
+            };
+            entry.job.cancel();
+            entry.job.wait_if_running();
+            self.next_to_submit = self.next_to_submit.min(entry.desc_idx);
         }
     }
 
