@@ -23,10 +23,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
 };
 
 pub trait DeferredFrameSink {
@@ -102,7 +99,6 @@ pub trait DeferredFrameSink {
         Some(image)
     }
 }
-#[derive(Default)]
 pub struct DeferredFrame {
     // Rust drops fields in declaration order, so keep the retained resources
     // in C++ reverse-member destruction order. Carried retirements drop before
@@ -119,11 +115,34 @@ pub struct DeferredFrame {
     pub ore_blobs: Vec<u8>,
     pub ore_caps: ReplayCaps,
     pub ore_target_size: u32,
-    /// Shared completion token for deferred-filter cache validation: starts
-    /// `false`, transitions to `true` only once this frame replays cleanly,
-    /// and is reset back to `false` by the backend host if final GPU
-    /// submission or async completion fails.
-    pub frame_commit_token: Arc<AtomicBool>,
+    /// Shared completion & lease token for deferred-filter/pool validation:
+    /// starts pending, transitions to committed only once this frame replays
+    /// cleanly, and transitions to abandoned on failed replay, failed backend
+    /// submission/async completion, or when dropped without replay.
+    pub frame_commit_token: Arc<DeferredFrameCommitToken>,
+    _frame_commit_guard: DeferredFrameProducerGuard,
+}
+impl Default for DeferredFrame {
+    fn default() -> Self {
+        let guard = DeferredFrameProducerGuard::new();
+        let token = guard.token();
+        Self {
+            segments: Vec::new(),
+            ore_reals: Vec::new(),
+            retired_canvas_backings: Vec::new(),
+            content_canvases: HashMap::new(),
+            canvas_images: Vec::new(),
+            predecoded_images: None,
+            commands: Vec::new(),
+            blobs: Vec::new(),
+            ore_commands: Vec::new(),
+            ore_blobs: Vec::new(),
+            ore_caps: ReplayCaps::default(),
+            ore_target_size: 0,
+            frame_commit_token: token,
+            _frame_commit_guard: guard,
+        }
+    }
 }
 pub fn snapshot_frame(session: &mut DeferredSession) -> DeferredFrame {
     session.close_open_range();
@@ -135,7 +154,8 @@ pub fn snapshot_frame(session: &mut DeferredSession) -> DeferredFrame {
     let stream = stream.borrow();
     let ore_reals = ore.realResources().to_vec();
     let ore_caps = *ore.caps();
-    let frame_commit_token = session.frame_commit_token();
+    let frame_commit_guard = session.frame_commit_guard();
+    let frame_commit_token = frame_commit_guard.token();
     DeferredFrame {
         commands: buffer.command_bytes().to_vec(),
         blobs: buffer.blob_bytes().to_vec(),
@@ -150,6 +170,7 @@ pub fn snapshot_frame(session: &mut DeferredSession) -> DeferredFrame {
         ore_caps,
         ore_target_size: ore.drawnTargetSize(),
         frame_commit_token,
+        _frame_commit_guard: frame_commit_guard,
     }
 }
 pub fn take_frame(session: &mut DeferredSession) -> DeferredFrame {
@@ -236,7 +257,7 @@ impl DeferredReplayer {
             ore.drawnTargetSize(),
             predecoded_images.as_ref(),
         );
-        commit_token.store(ok, Ordering::Release);
+        commit_token.finish(ok);
     }
     pub fn replay_frame(&mut self, frame: &DeferredFrame, sink: &mut dyn DeferredFrameSink) {
         let ok = self.replay(
@@ -253,7 +274,7 @@ impl DeferredReplayer {
             frame.ore_target_size,
             frame.predecoded_images.as_ref(),
         );
-        frame.frame_commit_token.store(ok, Ordering::Release);
+        frame.frame_commit_token.finish(ok);
     }
     #[allow(clippy::too_many_arguments)]
     fn replay(

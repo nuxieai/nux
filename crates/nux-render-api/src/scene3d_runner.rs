@@ -17,7 +17,6 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Weak as SyncWeak};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use crate::compact_hash_map::{CompactU64HashMap, CompactU64HashSet, SliceSlotInterner};
 
@@ -55,9 +54,9 @@ use crate::shader_hook_runner::{
     wrap_image_for_sampling,
 };
 use crate::{
-    Factory, GpuCanvasShaderArtifact, GpuCanvasShaderEntrySelection, GpuCanvasShaderProfile,
-    GpuCanvasShaderProvenance, GpuCanvasShaderStage, OreContextHandle, RenderCanvasHandle,
-    RenderImage, WeakOreContextHandle, weak_ore_matches,
+    DeferredFrameCommitToken, Factory, GpuCanvasShaderArtifact, GpuCanvasShaderEntrySelection,
+    GpuCanvasShaderProfile, GpuCanvasShaderProvenance, GpuCanvasShaderStage, OreContextHandle,
+    RenderCanvasHandle, RenderImage, WeakOreContextHandle, weak_ore_matches,
 };
 
 const SCENE3D_LABEL: &str = "nuxie.scene3d.pbr";
@@ -693,14 +692,14 @@ pub fn scene3d_aligned_ubo_stride(byte_size: usize, alignment: u32) -> Option<u6
 
 #[inline]
 fn is_deferred_token_uncommitted(
-    prev: Option<&Arc<AtomicBool>>,
-    current_token: Option<&Arc<AtomicBool>>,
+    prev: Option<&Arc<DeferredFrameCommitToken>>,
+    current_token: Option<&Arc<DeferredFrameCommitToken>>,
 ) -> bool {
     let Some(prev) = prev else {
         return false;
     };
     let same_frame = current_token.is_some_and(|cur| Arc::ptr_eq(prev, cur));
-    !same_frame && !prev.load(AtomicOrdering::Acquire)
+    !same_frame && !prev.is_committed()
 }
 
 #[inline]
@@ -744,7 +743,7 @@ fn align_up_16(size: usize) -> Option<u32> {
 struct UboSlabChunk {
     buffer: AnyResourceHandle,
     capacity: u32,
-    deferred_commit_token: Option<Arc<AtomicBool>>,
+    deferred_commit_token: Option<Arc<DeferredFrameCommitToken>>,
     /// Monotonic per-chunk model of native backing pool growth (`m_pool`) on
     /// deferred recording contexts where `DeferredBuffer` cannot inspect the
     /// replay GPU directly. Never shrinks until this chunk is replaced/dropped.
@@ -757,7 +756,7 @@ impl UboSlabChunk {
     fn new(
         buffer: AnyResourceHandle,
         capacity: u32,
-        deferred_commit_token: Option<Arc<AtomicBool>>,
+        deferred_commit_token: Option<Arc<DeferredFrameCommitToken>>,
         track_deferred_backings: bool,
     ) -> Self {
         Self {
@@ -842,7 +841,7 @@ struct Scene3dUboSlabRing {
     frames: [UboSlabFrame; SCENE3D_UBO_RING_SLOTS],
     next_frame_index: usize,
     staging: Vec<Vec<u8>>,
-    last_frame_token: Option<SyncWeak<AtomicBool>>,
+    last_frame_token: Option<SyncWeak<DeferredFrameCommitToken>>,
     deferred_frame_ordinal: u64,
 }
 
@@ -861,7 +860,10 @@ impl Scene3dUboSlabRing {
     /// Advances the monotonic deferred frame ordinal whenever a new
     /// `deferred_commit_token` arrives, independently of whether the frame
     /// succeeds preflight, so token progression can never stall after a rejection.
-    fn observe_deferred_token(&mut self, current_token: Option<&Arc<AtomicBool>>) -> u64 {
+    fn observe_deferred_token(
+        &mut self,
+        current_token: Option<&Arc<DeferredFrameCommitToken>>,
+    ) -> u64 {
         if let Some(cur) = current_token {
             let same_token = self
                 .last_frame_token
@@ -1024,7 +1026,7 @@ type CachedBg1UboKey = Option<(OreResourceKey, u32, u32)>;
 struct CachedBg1SlabBindGroup {
     mat_ubo: CachedBg1UboKey,
     bind_group: AnyResourceHandle,
-    deferred_commit_token: Option<Arc<AtomicBool>>,
+    deferred_commit_token: Option<Arc<DeferredFrameCommitToken>>,
     last_used_frame: u64,
 }
 
@@ -1039,17 +1041,17 @@ struct CachedBg1Entry {
     /// Frame commit token of the deferred recording frame that emitted
     /// `WrapCanvasView` / `WrapImageView` for `wrapped_views` (`None` on immediate
     /// contexts or sessionless recorders without a commit token). On later
-    /// frames, entries whose view-creation frame never committed (`false`) are
+    /// frames, entries whose view-creation frame never committed are
     /// evicted so unbacked replay textures, skipped frames, or abandoned
     /// frames re-record cleanly instead of pinning unresolved handles.
-    views_commit_token: Option<Arc<AtomicBool>>,
+    views_commit_token: Option<Arc<DeferredFrameCommitToken>>,
     last_used_frame: u64,
 }
 
 struct CachedBgMapEntry {
     bind_group: AnyResourceHandle,
     last_used_frame: u64,
-    deferred_commit_token: Option<Arc<AtomicBool>>,
+    deferred_commit_token: Option<Arc<DeferredFrameCommitToken>>,
 }
 
 enum PendingBg1Insert {
@@ -1121,7 +1123,7 @@ fn insert_bg_map<K: Eq + std::hash::Hash + Copy>(
     key: K,
     bg: AnyResourceHandle,
     frame_seq: u64,
-    deferred_commit_token: Option<Arc<AtomicBool>>,
+    deferred_commit_token: Option<Arc<DeferredFrameCommitToken>>,
     max_entries: usize,
 ) {
     if map.len() >= max_entries
@@ -1254,8 +1256,8 @@ struct DynamicVertexSlot {
     buffer: AnyResourceHandle,
     capacity: u32,
     revision: Option<u64>,
-    alloc_commit_token: Option<Arc<AtomicBool>>,
-    update_commit_token: Option<Arc<AtomicBool>>,
+    alloc_commit_token: Option<Arc<DeferredFrameCommitToken>>,
+    update_commit_token: Option<Arc<DeferredFrameCommitToken>>,
 }
 
 /// Per-`<scene3d>` instance retained GPU targets and per-draw buffer pools.
@@ -1273,7 +1275,11 @@ pub struct Scene3dSurfaceState {
     cached_instance_vbs: CompactU64HashMap<u64, (AnyResourceHandle, u32, u64)>,
     /// Shared zero-filled `SkinIn` (24 B/vert) vertex buffer bound to Slot 1 for
     /// morph-only GPU-deformed draws that carry no `JOINTS_0`/`WEIGHTS_0` stream.
-    dummy_skin_vb: Option<(AnyResourceHandle, u32, Option<Arc<AtomicBool>>)>,
+    dummy_skin_vb: Option<(
+        AnyResourceHandle,
+        u32,
+        Option<Arc<DeferredFrameCommitToken>>,
+    )>,
     bg_cache_ore: Option<WeakOreContextHandle>,
     bg_cache_generation: u64,
     bg_cache_assets_generation: u64,
@@ -1318,7 +1324,7 @@ impl Scene3dSurfaceState {
     /// consumer BindGroups before dropping slab buffers.
     fn evict_uncommitted_deferred_resources(
         &mut self,
-        current_token: Option<&Arc<AtomicBool>>,
+        current_token: Option<&Arc<DeferredFrameCommitToken>>,
     ) {
         {
             let mut model_bgs = self.model_bg_cache.0.borrow_mut();
@@ -1472,7 +1478,11 @@ pub struct Scene3dGpuCache {
     uploaded_assets: SharedModel3dAssetCache,
     fallback_white_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
     fallback_normal_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
-    fallback_morph_tex: Option<(AnyResourceHandle, AnyResourceHandle, Option<Arc<AtomicBool>>)>,
+    fallback_morph_tex: Option<(
+        AnyResourceHandle,
+        AnyResourceHandle,
+        Option<Arc<DeferredFrameCommitToken>>,
+    )>,
     contact_shadow_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
     contact_shadow_sampler: Option<AnyResourceHandle>,
     fallback_sampler: Option<AnyResourceHandle>,
@@ -4956,7 +4966,7 @@ fn ensure_dynamic_vertex_buffer_with_revision(
     slot: &mut Option<DynamicVertexSlot>,
     bytes: &[u8],
     revision: Option<u64>,
-    commit_token: Option<&Arc<AtomicBool>>,
+    commit_token: Option<&Arc<DeferredFrameCommitToken>>,
     headroom: &mut u64,
     label: &str,
 ) -> Result<(), String> {
@@ -10003,7 +10013,7 @@ mod tests {
         }
 
         struct TokenHost {
-            token: Option<Arc<AtomicBool>>,
+            token: Option<Arc<DeferredFrameCommitToken>>,
         }
         impl DeferredCanvasHost for TokenHost {
             fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
@@ -10027,7 +10037,7 @@ mod tests {
                 None
             }
             fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {}
-            fn deferred_frame_commit_token(&self) -> Option<Arc<AtomicBool>> {
+            fn deferred_frame_commit_token(&self) -> Option<Arc<DeferredFrameCommitToken>> {
                 self.token.clone()
             }
         }
@@ -10521,10 +10531,10 @@ mod tests {
 
         // 1. Skipped draw (unresolved geometry) never poisons `cached_bg1`, even
         //    if the frame commits (`token = true`), because `setBindGroup(1)` never ran!
-        let tok_skip = Arc::new(AtomicBool::new(false));
+        let tok_skip = Arc::new(DeferredFrameCommitToken::new_pending());
         host.borrow_mut().token = Some(Arc::clone(&tok_skip));
         run_draw(&mut cache, &mut factory, &mut surface, &img_a, false);
-        tok_skip.store(true, AtomicOrdering::Release);
+        tok_skip.mark_committed();
         assert_eq!(*binds.borrow(), 0);
         assert!(
             surface.cached_bg1.is_empty(),
@@ -10535,7 +10545,7 @@ mod tests {
         //    and reuses it within the same recording frame before commit.
         spy.borrow_mut().wrap_image_calls = 0;
         spy.borrow_mut().bg1_allocs = 0;
-        let tok_f0 = Arc::new(AtomicBool::new(false));
+        let tok_f0 = Arc::new(DeferredFrameCommitToken::new_pending());
         host.borrow_mut().token = Some(Arc::clone(&tok_f0));
         run_draw(&mut cache, &mut factory, &mut surface, &img_a, true);
         assert_eq!(spy.borrow().wrap_image_calls, 1);
@@ -10548,7 +10558,7 @@ mod tests {
 
         // 3. Uncommitted Frame 0 (e.g. unbacked texture at replay time or abandoned frame):
         //    next frame MUST evict the uncommitted entry and re-record cleanly!
-        let tok_f1 = Arc::new(AtomicBool::new(false));
+        let tok_f1 = Arc::new(DeferredFrameCommitToken::new_pending());
         host.borrow_mut().token = Some(Arc::clone(&tok_f1));
         run_draw(&mut cache, &mut factory, &mut surface, &img_a, true);
         assert_eq!(
@@ -10564,12 +10574,12 @@ mod tests {
 
         // 4. Commit Frame 1 (`tok_f1 = true`) -> warm Frames 2 & 3 hit `cached_bg1` with
         //    ZERO wrap calls and ZERO BindGroup allocations!
-        tok_f1.store(true, AtomicOrdering::Release);
+        tok_f1.mark_committed();
         for _ in 0..3 {
-            let tok_warm = Arc::new(AtomicBool::new(false));
+            let tok_warm = Arc::new(DeferredFrameCommitToken::new_pending());
             host.borrow_mut().token = Some(Arc::clone(&tok_warm));
             run_draw(&mut cache, &mut factory, &mut surface, &img_a, true);
-            tok_warm.store(true, AtomicOrdering::Release);
+            tok_warm.mark_committed();
         }
         assert_eq!(
             spy.borrow().wrap_image_calls,
@@ -10583,20 +10593,20 @@ mod tests {
         );
 
         // 5. Async failure flipping creation token back to `false` invalidates cleanly!
-        tok_f1.store(false, AtomicOrdering::Release);
-        let tok_f5 = Arc::new(AtomicBool::new(false));
+        tok_f1.mark_abandoned();
+        let tok_f5 = Arc::new(DeferredFrameCommitToken::new_pending());
         host.borrow_mut().token = Some(Arc::clone(&tok_f5));
         run_draw(&mut cache, &mut factory, &mut surface, &img_a, true);
-        tok_f5.store(true, AtomicOrdering::Release);
+        tok_f5.mark_committed();
         assert_eq!(spy.borrow().wrap_image_calls, 3);
         assert_eq!(spy.borrow().bg1_allocs, 3);
 
         // 6. Generation bump on same `(image_identity, deferred_id)` misses cleanly (zero ABA)!
         let img_a_gen2 = img_a.with_same_identity_bumped_gen(2);
-        let tok_gen2 = Arc::new(AtomicBool::new(false));
+        let tok_gen2 = Arc::new(DeferredFrameCommitToken::new_pending());
         host.borrow_mut().token = Some(Arc::clone(&tok_gen2));
         run_draw(&mut cache, &mut factory, &mut surface, &img_a_gen2, true);
-        tok_gen2.store(true, AtomicOrdering::Release);
+        tok_gen2.mark_committed();
         assert_eq!(
             spy.borrow().wrap_image_calls,
             4,
@@ -10607,7 +10617,7 @@ mod tests {
         // 7. Mutable (`!has_immutable_content()`) texture on deferred context is NEVER cached!
         let mutable_canvas_img = DeferredStubImg::mutable_canvas();
         for _ in 0..2 {
-            let tok_mut = Arc::new(AtomicBool::new(false));
+            let tok_mut = Arc::new(DeferredFrameCommitToken::new_pending());
             host.borrow_mut().token = Some(Arc::clone(&tok_mut));
             run_draw(
                 &mut cache,
@@ -10616,7 +10626,7 @@ mod tests {
                 &mutable_canvas_img,
                 true,
             );
-            tok_mut.store(true, AtomicOrdering::Release);
+            tok_mut.mark_committed();
         }
         assert_eq!(
             spy.borrow().wrap_foreign_calls,
@@ -10635,10 +10645,10 @@ mod tests {
         // 8. Bounded surface-wide LRU (`MAX_CACHED_BG1_ENTRIES`) and session-change invalidation!
         for i in 0..(MAX_CACHED_BG1_ENTRIES as u32 + 4) {
             let img = DeferredStubImg::deferred_immutable(100 + i, 1);
-            let tok = Arc::new(AtomicBool::new(false));
+            let tok = Arc::new(DeferredFrameCommitToken::new_pending());
             host.borrow_mut().token = Some(Arc::clone(&tok));
             run_draw(&mut cache, &mut factory, &mut surface, &img, true);
-            tok.store(true, AtomicOrdering::Release);
+            tok.mark_committed();
             assert!(
                 surface.cached_bg1.len() <= MAX_CACHED_BG1_ENTRIES,
                 "cached_bg1 must remain bounded by MAX_CACHED_BG1_ENTRIES"
@@ -10658,10 +10668,10 @@ mod tests {
         cache.clear();
         install_custom_mat(&mut cache, &new_ore);
         factory.ore = Rc::clone(&new_ore);
-        let tok_new = Arc::new(AtomicBool::new(false));
+        let tok_new = Arc::new(DeferredFrameCommitToken::new_pending());
         host.borrow_mut().token = Some(Arc::clone(&tok_new));
         run_draw(&mut cache, &mut factory, &mut surface, &img_a, true);
-        tok_new.store(true, AtomicOrdering::Release);
+        tok_new.mark_committed();
         assert_eq!(
             surface.cached_bg1.len(),
             1,
@@ -13702,7 +13712,7 @@ mod tests {
                 Err(RenderCanvasError::unsupported())
             }
         }
-        struct TokenHost(Option<Arc<AtomicBool>>);
+        struct TokenHost(Option<Arc<DeferredFrameCommitToken>>);
         impl DeferredCanvasHost for TokenHost {
             fn make_content_canvas(&mut self, _: u32, _: u32) -> Option<RenderCanvasHandle> {
                 None
@@ -13721,7 +13731,7 @@ mod tests {
                 None
             }
             fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {}
-            fn deferred_frame_commit_token(&self) -> Option<Arc<AtomicBool>> {
+            fn deferred_frame_commit_token(&self) -> Option<Arc<DeferredFrameCommitToken>> {
                 self.0.clone()
             }
         }
@@ -14136,7 +14146,7 @@ mod tests {
             .collect();
 
         for frame in 0..(SCENE3D_UBO_RING_SLOTS + 4) {
-            let tok = Arc::new(AtomicBool::new(false));
+            let tok = Arc::new(DeferredFrameCommitToken::new_pending());
             host.borrow_mut().0 = Some(Arc::clone(&tok));
             let wraps_before = counts.borrow().wraps;
             let bg1_before = counts.borrow().bg1_allocs;
@@ -14158,7 +14168,7 @@ mod tests {
                     },
                 )
                 .expect("64-texture shared layout frame");
-            tok.store(true, AtomicOrdering::Release);
+            tok.mark_committed();
             if frame >= 1 {
                 assert_eq!(
                     counts.borrow().wraps - wraps_before,
@@ -14230,7 +14240,7 @@ mod tests {
                 use_contact_shadow_texture: false,
             })
             .collect();
-        let tok = Arc::new(AtomicBool::new(false));
+        let tok = Arc::new(DeferredFrameCommitToken::new_pending());
         host.borrow_mut().0 = Some(Arc::clone(&tok));
         cache
             .execute_pass(
@@ -14250,7 +14260,7 @@ mod tests {
                 },
             )
             .expect("many-texture cap frame");
-        tok.store(true, AtomicOrdering::Release);
+        tok.mark_committed();
         assert_eq!(
             surface.cached_bg1.len(),
             MAX_CACHED_BG1_ENTRIES,
@@ -14306,7 +14316,7 @@ mod tests {
             })
             .collect();
         for frame in 0..(SCENE3D_UBO_RING_SLOTS + 3) {
-            let tok = Arc::new(AtomicBool::new(false));
+            let tok = Arc::new(DeferredFrameCommitToken::new_pending());
             host.borrow_mut().0 = Some(Arc::clone(&tok));
             let wraps_before = counts.borrow().wraps;
             let bg1_before = counts.borrow().bg1_allocs;
@@ -14328,7 +14338,7 @@ mod tests {
                     },
                 )
                 .expect("3-chunk material frame");
-            tok.store(true, AtomicOrdering::Release);
+            tok.mark_committed();
             if frame >= 1 {
                 assert_eq!(
                     counts.borrow().wraps - wraps_before,
@@ -14384,7 +14394,7 @@ mod tests {
             occlusion_texture: None,
             use_contact_shadow_texture: false,
         }];
-        let tok_multi = Arc::new(AtomicBool::new(false));
+        let tok_multi = Arc::new(DeferredFrameCommitToken::new_pending());
         host.borrow_mut().0 = Some(Arc::clone(&tok_multi));
         for _ in 0..9 {
             cache
@@ -14406,7 +14416,7 @@ mod tests {
                 )
                 .expect("9 same-token deferred passes");
         }
-        tok_multi.store(true, AtomicOrdering::Release);
+        tok_multi.mark_committed();
         for slot in 0..SCENE3D_UBO_RING_SLOTS {
             assert_eq!(
                 surface.ubo_slab_ring.frames[slot].chunks[0].live_deferred_backings(),
@@ -14416,7 +14426,7 @@ mod tests {
         }
         // Advance 5 single-pass frames: retained chunks MUST keep charging >= 3x (never reset to 2x)!
         for _ in 0..5 {
-            let tok_single = Arc::new(AtomicBool::new(false));
+            let tok_single = Arc::new(DeferredFrameCommitToken::new_pending());
             host.borrow_mut().0 = Some(Arc::clone(&tok_single));
             cache
                 .execute_pass(
@@ -14436,7 +14446,7 @@ mod tests {
                     },
                 )
                 .expect("subsequent single-pass deferred frame");
-            tok_single.store(true, AtomicOrdering::Release);
+            tok_single.mark_committed();
         }
         for slot in 0..SCENE3D_UBO_RING_SLOTS {
             assert!(
@@ -14477,7 +14487,7 @@ mod tests {
                 use_contact_shadow_texture: false,
             })
             .collect();
-        let tok_big = Arc::new(AtomicBool::new(false));
+        let tok_big = Arc::new(DeferredFrameCommitToken::new_pending());
         host.borrow_mut().0 = Some(Arc::clone(&tok_big));
         cache
             .execute_pass(
@@ -14497,7 +14507,7 @@ mod tests {
                 },
             )
             .expect("fresh large single-pass scene fitting at 2x must not be rejected by prior small multi-pass frames");
-        tok_big.store(true, AtomicOrdering::Release);
+        tok_big.mark_committed();
     }
 
     #[test]
@@ -14634,7 +14644,7 @@ mod tests {
                 Err(RenderCanvasError::unsupported())
             }
         }
-        struct TokenHost(Option<Arc<AtomicBool>>);
+        struct TokenHost(Option<Arc<DeferredFrameCommitToken>>);
         impl DeferredCanvasHost for TokenHost {
             fn make_content_canvas(&mut self, _: u32, _: u32) -> Option<RenderCanvasHandle> {
                 None
@@ -14653,7 +14663,7 @@ mod tests {
                 None
             }
             fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {}
-            fn deferred_frame_commit_token(&self) -> Option<Arc<AtomicBool>> {
+            fn deferred_frame_commit_token(&self) -> Option<Arc<DeferredFrameCommitToken>> {
                 self.0.clone()
             }
         }
@@ -15112,7 +15122,7 @@ mod tests {
             let expected_noncache_id = if use_mutable { 900 } else { 99 };
 
             for frame in 0..(SCENE3D_UBO_RING_SLOTS + 4) {
-                let tok = Arc::new(AtomicBool::new(false));
+                let tok = Arc::new(DeferredFrameCommitToken::new_pending());
                 host.borrow_mut().0 = Some(Arc::clone(&tok));
                 counts.borrow_mut().wrapped_ids.clear();
                 let bg1_before = counts.borrow().bg1_allocs;
@@ -15134,7 +15144,7 @@ mod tests {
                         },
                     )
                     .expect("mixed static+video frame");
-                tok.store(true, AtomicOrdering::Release);
+                tok.mark_committed();
                 if frame >= SCENE3D_UBO_RING_SLOTS {
                     assert_eq!(
                         counts.borrow().wrapped_ids.as_slice(),
@@ -15296,7 +15306,7 @@ mod tests {
             },
         ];
         for frame in 0..(SCENE3D_UBO_RING_SLOTS + 4) {
-            let tok = Arc::new(AtomicBool::new(false));
+            let tok = Arc::new(DeferredFrameCommitToken::new_pending());
             host.borrow_mut().0 = Some(Arc::clone(&tok));
             counts.borrow_mut().wrapped_ids.clear();
             let bg1_before = counts.borrow().bg1_allocs;
@@ -15318,7 +15328,7 @@ mod tests {
                     },
                 )
                 .expect("shared immutable mask + video material frame");
-            tok.store(true, AtomicOrdering::Release);
+            tok.mark_committed();
             if frame >= SCENE3D_UBO_RING_SLOTS {
                 // Only the video draw wraps its 2 bindings (`[900, 420]`); the sibling
                 // cacheable draw on layout 88 MUST NOT be evicted or re-wrap `420`!
@@ -16575,7 +16585,7 @@ mod tests {
         // dynamic VB update revisions AND uncommitted immutable deform uploads!
         use crate::{DeferredCanvasHost, DeferredCanvasHostHandle};
         struct DeferredDeformHost {
-            token: Option<Arc<AtomicBool>>,
+            token: Option<Arc<DeferredFrameCommitToken>>,
         }
         impl DeferredCanvasHost for DeferredDeformHost {
             fn make_content_canvas(&mut self, _: u32, _: u32) -> Option<RenderCanvasHandle> {
@@ -16595,7 +16605,7 @@ mod tests {
                 None
             }
             fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {}
-            fn deferred_frame_commit_token(&self) -> Option<Arc<AtomicBool>> {
+            fn deferred_frame_commit_token(&self) -> Option<Arc<DeferredFrameCommitToken>> {
                 self.token.clone()
             }
         }
@@ -16682,7 +16692,7 @@ mod tests {
         let mut def_surface = Scene3dSurfaceState::default();
 
         // Deferred Frame 1 (COMMITTED): uploads CPU-fallback dynamic VB pose A (rev 10).
-        let tok1 = Arc::new(AtomicBool::new(false));
+        let tok1 = Arc::new(DeferredFrameCommitToken::new_pending());
         def_host.borrow_mut().token = Some(Arc::clone(&tok1));
         let run_def_cpu = |cache: &mut Scene3dGpuCache,
                            factory: &mut DeferredDeformSpyFactory,
@@ -16765,11 +16775,11 @@ mod tests {
                 .expect("deferred frame succeeds");
         };
         run_def_cpu(&mut def_cache, &mut def_factory, &mut def_surface, 10, false);
-        tok1.store(true, AtomicOrdering::Release);
+        tok1.mark_committed();
 
         // Deferred Frame 2 (ABANDONED — tok2 stays false!): updates dynamic VB to
         // pose B (rev 11) AND uploads prim 1's immutable deform resources.
-        let tok2 = Arc::new(AtomicBool::new(false));
+        let tok2 = Arc::new(DeferredFrameCommitToken::new_pending());
         def_host.borrow_mut().token = Some(Arc::clone(&tok2));
         run_def_cpu(&mut def_cache, &mut def_factory, &mut def_surface, 11, true);
         // tok2 intentionally NOT committed!
@@ -16777,13 +16787,13 @@ mod tests {
         // Deferred Frame 3 (COMMITTED): requests pose B (rev 11) + prim 1 deform!
         // Because Frame 2 was abandoned, MUST re-upload pose B via `vb.update`
         // AND re-upload prim 1's morph texture/skin VB instead of reusing stale handles!
-        let tok3 = Arc::new(AtomicBool::new(false));
+        let tok3 = Arc::new(DeferredFrameCommitToken::new_pending());
         def_host.borrow_mut().token = Some(Arc::clone(&tok3));
         def_tel.borrow_mut().buf_updates.clear();
         def_tel.borrow_mut().tex_allocs.clear();
         def_tel.borrow_mut().buf_allocs.clear();
         run_def_cpu(&mut def_cache, &mut def_factory, &mut def_surface, 11, true);
-        tok3.store(true, AtomicOrdering::Release);
+        tok3.mark_committed();
         assert_eq!(
             def_tel
                 .borrow()

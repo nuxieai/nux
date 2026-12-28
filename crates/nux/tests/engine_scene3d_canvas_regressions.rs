@@ -2093,7 +2093,9 @@ fn deferred_session_scene3d_cached_bg1_reuses_backed_images_and_recovers_cleanly
         fn is_recording_canvas_content(&self) -> Option<bool> {
             self.session.is_recording_canvas_content()
         }
-        fn deferred_frame_commit_token(&self) -> Option<Arc<AtomicBool>> {
+        fn deferred_frame_commit_token(
+            &self,
+        ) -> Option<Arc<nux_render_api::DeferredFrameCommitToken>> {
             self.session.deferred_frame_commit_token()
         }
         fn resume_canvas_content(
@@ -2303,7 +2305,7 @@ fn deferred_session_scene3d_cached_bg1_reuses_backed_images_and_recovers_cleanly
         if replay {
             replayer.replay_frame(&frame, sink);
         }
-        frame.frame_commit_token.load(Ordering::Acquire)
+        frame.frame_commit_token.is_committed()
     };
 
     // 1. Unbacked replay failure on Frame 0: `decode_image` fails during replay so
@@ -3010,7 +3012,9 @@ fn scene3d_deferred_replay_multi_draw_dynamic_ubo_slab_zero_warm_allocs_and_dist
         fn is_recording_canvas_content(&self) -> Option<bool> {
             self.session.is_recording_canvas_content()
         }
-        fn deferred_frame_commit_token(&self) -> Option<Arc<AtomicBool>> {
+        fn deferred_frame_commit_token(
+            &self,
+        ) -> Option<Arc<nux_render_api::DeferredFrameCommitToken>> {
             self.session.deferred_frame_commit_token()
         }
         fn resume_canvas_content(
@@ -3221,7 +3225,7 @@ fn scene3d_deferred_replay_multi_draw_dynamic_ubo_slab_zero_warm_allocs_and_dist
         let out_frame = take_frame(&mut session);
         replayer.replay_frame(&out_frame, &mut sink);
         assert!(
-            out_frame.frame_commit_token.load(Ordering::Acquire),
+            out_frame.frame_commit_token.is_committed(),
             "frame {frame} must commit cleanly"
         );
 
@@ -3382,14 +3386,14 @@ fn scene3d_deferred_replay_multi_draw_dynamic_ubo_slab_zero_warm_allocs_and_dist
         if frame == 1 {
             // Abandon Frame 1 during ring warmup: never replay it (commit token stays `false`).
             assert!(
-                !out_frame.frame_commit_token.load(Ordering::Acquire),
+                !out_frame.frame_commit_token.is_committed(),
                 "abandoned frame 1 commit token must remain false"
             );
             continue;
         }
         replayer2.replay_frame(&out_frame, &mut sink2);
         assert!(
-            out_frame.frame_commit_token.load(Ordering::Acquire),
+            out_frame.frame_commit_token.is_committed(),
             "replayed frame {frame} must commit cleanly"
         );
         let frame_draws = draws2.borrow();

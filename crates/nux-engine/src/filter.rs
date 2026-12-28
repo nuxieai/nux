@@ -5,18 +5,16 @@
 //! Zero per-frame cost when no box in the scene carries an active filter.
 
 use std::rc::{Rc, Weak};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 
 use crate::compact_map::CompactU64U32Map;
 
 use nux_render_api::{
-    BackdropFilterSpec, BlendMode, ColorInt, ColorMatrix5x4, CssFilterSpec, DropShadowSpec,
-    Factory, FilterGpuCache, FilterPassOutput, FilterSurfaceState, ImageSampler,
-    MAX_FILTER_BLUR_RADIUS_PT, MAX_SHADER_AGGREGATE_TARGET_BYTES, OreContextHandle,
-    RenderCanvasHandle, RenderCanvasPool, RenderImage, WeakOreContextHandle, weak_ore_matches,
+    BackdropFilterSpec, BlendMode, ColorInt, ColorMatrix5x4, CssFilterSpec,
+    DeferredFrameCommitToken, DropShadowSpec, Factory, FilterGpuCache, FilterPassOutput,
+    FilterSurfaceState, ImageSampler, MAX_FILTER_BLUR_RADIUS_PT, MAX_SHADER_AGGREGATE_TARGET_BYTES,
+    OreContextHandle, RenderCanvasHandle, RenderCanvasPool, RenderImage, WeakOreContextHandle,
+    weak_ore_matches,
 };
 
 use crate::flight::FlightTable;
@@ -159,7 +157,7 @@ struct CachedLeafImageFilter {
     active_width: u32,
     active_height: u32,
     hit_streak: u16,
-    commit_token: Option<Arc<AtomicBool>>,
+    commit_token: Option<Arc<DeferredFrameCommitToken>>,
 }
 
 /// Schema type key for `BoxFilter`.
@@ -213,11 +211,13 @@ pub struct BoxFilterEntry {
     pub backdrop_surface: FilterSurfaceState,
     static_image_cache: Option<CachedLeafImageFilter>,
     /// Deferred frame completion token for the most recent ORE pass that
-    /// allocated or updated `element_surface` / `backdrop_surface`, tracked
-    /// independently of `static_image_cache` so uncommitted GPU views/UBOs are
-    /// never reused after an abandoned frame even if filter params or DPR change.
-    element_surface_commit_token: Option<Arc<AtomicBool>>,
-    backdrop_surface_commit_token: Option<Arc<AtomicBool>>,
+    /// retained a surface target on `element_surface` / `backdrop_surface`
+    /// (`retained_bytes() > 0`), tracked independently of `static_image_cache`
+    /// so uncommitted GPU views/outputs are never reused after an abandoned
+    /// frame even if filter params or DPR change. Transient pooled outputs
+    /// (`retained_bytes() == 0`) clear this field to `None`.
+    element_surface_commit_token: Option<Arc<DeferredFrameCommitToken>>,
+    backdrop_surface_commit_token: Option<Arc<DeferredFrameCommitToken>>,
     /// Independent LRU & idle-TTL tracking for `element_surface` so surfaces
     /// invalidated without an immediate redraw remain eligible for eviction.
     element_surface_last_used_frame: u64,
@@ -430,7 +430,7 @@ pub struct FilterTable {
     /// pipeline/layout/sampler creation commands. If that cold frame is
     /// abandoned or fails ORE replay, clearing `gpu_cache` on the next frame
     /// ensures self-contained pipeline recreation.
-    pipelines_commit_token: Option<Arc<AtomicBool>>,
+    pipelines_commit_token: Option<Arc<DeferredFrameCommitToken>>,
 }
 
 impl Default for FilterTable {
@@ -476,12 +476,12 @@ impl FilterTable {
     /// emits self-contained ORE creation commands.
     fn reconcile_deferred_pipelines(
         &mut self,
-        current_token: Option<&Arc<AtomicBool>>,
+        current_token: Option<&Arc<DeferredFrameCommitToken>>,
         factory: &mut dyn Factory,
     ) {
         let abandoned = self.pipelines_commit_token.as_ref().is_some_and(|prev| {
             let same_frame = current_token.is_some_and(|cur| Arc::ptr_eq(prev, cur));
-            !same_frame && !prev.load(Ordering::Acquire)
+            !same_frame && !prev.is_committed()
         });
         if abandoned {
             self.clear_gpu_cache();
@@ -592,7 +592,7 @@ impl FilterTable {
                 && entry
                     .element_surface_commit_token
                     .as_ref()
-                    .is_some_and(|tok| !tok.load(Ordering::Acquire))
+                    .is_some_and(|tok| !tok.is_committed())
         });
         if uncommitted {
             self.clear_element_surface_at_with_pool(idx, pool);
@@ -740,12 +740,12 @@ impl FilterTable {
                 && (entry
                     .element_surface_commit_token
                     .as_ref()
-                    .is_some_and(|tok| !tok.load(Ordering::Acquire))
+                    .is_some_and(|tok| !tok.is_committed())
                     || entry.static_image_cache.as_ref().is_some_and(|cached| {
                         cached
                             .commit_token
                             .as_ref()
-                            .is_some_and(|tok| !tok.load(Ordering::Acquire))
+                            .is_some_and(|tok| !tok.is_committed())
                     }))
         });
         if uncommitted {
@@ -780,6 +780,9 @@ impl FilterTable {
             if hit_streak >= STATIC_IMAGE_SCRATCH_RELEASE_HITS {
                 entry.element_surface.release_scratch();
             }
+            entry
+                .element_surface
+                .record_deferred_use(current_token.as_ref());
             let canvas = entry.element_surface.output_canvas()?.clone();
             self.cache_use_seq = self.cache_use_seq.saturating_add(1);
             entry.element_surface_last_used_frame = self.frame_counter;
@@ -805,7 +808,7 @@ impl FilterTable {
         key: StaticLeafImageFilterKey,
         active_width: u32,
         active_height: u32,
-        commit_token: Option<Arc<AtomicBool>>,
+        commit_token: Option<Arc<DeferredFrameCommitToken>>,
         pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
     ) {
         let idx = id.as_usize();
@@ -1561,7 +1564,7 @@ impl FilterTable {
                     .is_some_and(|prev| {
                         let same_frame =
                             current_token.as_ref().is_some_and(|cur| Arc::ptr_eq(prev, cur));
-                        !same_frame && !prev.load(Ordering::Acquire)
+                        !same_frame && !prev.is_committed()
                     })
         });
         if surface_abandoned {
@@ -1599,8 +1602,10 @@ impl FilterTable {
                     retain,
                 )
                 .unwrap_or_default();
-            if res.is_some() || entry.element_surface.retained_bytes() > 0 {
+            if entry.element_surface.retained_bytes() > 0 {
                 entry.element_surface_commit_token = current_token.clone();
+            } else {
+                entry.element_surface_commit_token = None;
             }
             res
         };
@@ -1690,7 +1695,7 @@ impl FilterTable {
                     .is_some_and(|prev| {
                         let same_frame =
                             current_token.as_ref().is_some_and(|cur| Arc::ptr_eq(prev, cur));
-                        !same_frame && !prev.load(Ordering::Acquire)
+                        !same_frame && !prev.is_committed()
                     })
         });
         if backdrop_abandoned {
@@ -1721,8 +1726,10 @@ impl FilterTable {
                     pool.as_deref_mut(),
                 )
                 .unwrap_or_default();
-            if res.is_some() || entry.backdrop_surface.retained_bytes() > 0 {
+            if entry.backdrop_surface.retained_bytes() > 0 {
                 entry.backdrop_surface_commit_token = current_token.clone();
+            } else {
+                entry.backdrop_surface_commit_token = None;
             }
             res
         };
@@ -1821,6 +1828,15 @@ impl FilterTable {
             e.alive
                 && (e.element_surface.has_gpu_resources()
                     || e.backdrop_surface.has_gpu_resources())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_has_surface_commit_token(&self, id: FilterId) -> bool {
+        self.entries.get(id.as_usize()).is_some_and(|e| {
+            e.alive
+                && (e.element_surface_commit_token.is_some()
+                    || e.backdrop_surface_commit_token.is_some())
         })
     }
 

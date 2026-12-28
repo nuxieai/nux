@@ -24,7 +24,6 @@
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use nux_ore_metal::bind_group_layout::{bindingMapForEntries, makeBindGroupLayoutFromBindingMap};
 use nux_ore_metal::context::{ContextApi, ShaderPrewarmPipelineHint};
@@ -53,9 +52,9 @@ use crate::shader_hook_runner::{
     sweep_dead_canvas_bind_groups_if_evicted, wrap_canvas_for_sampling,
 };
 use crate::{
-    ColorInt, Factory, GpuCanvasShaderArtifact, GpuCanvasShaderEntrySelection,
-    GpuCanvasShaderProfile, GpuCanvasShaderStage, OreContextHandle, RenderCanvasHandle,
-    RenderCanvasPool, WeakOreContextHandle, stable_ore_weak, weak_ore_matches,
+    ColorInt, DeferredFrameCommitToken, Factory, GpuCanvasShaderArtifact,
+    GpuCanvasShaderEntrySelection, GpuCanvasShaderProfile, GpuCanvasShaderStage, OreContextHandle,
+    RenderCanvasHandle, RenderCanvasPool, WeakOreContextHandle, stable_ore_weak, weak_ore_matches,
 };
 
 const FILTER_LABEL: &str = "nuxie.css_filter";
@@ -663,7 +662,7 @@ struct CachedFilterBgEntry {
     _wrapped_views: [Option<AnyResourceHandle>; 2],
     canvas_weaks: [Option<WeakRenderCanvas>; 2],
     scratch_weaks: [Option<Weak<()>>; 2],
-    commit_token: Option<Arc<AtomicBool>>,
+    commit_token: Option<Arc<DeferredFrameCommitToken>>,
 }
 
 impl CachedFilterBgEntry {
@@ -718,7 +717,7 @@ struct FilterBgCacheCtx<'a> {
     is_recording: bool,
     can_cache_bg: bool,
     can_cache_canvas_views: bool,
-    commit_token: Option<&'a Arc<AtomicBool>>,
+    commit_token: Option<&'a Arc<DeferredFrameCommitToken>>,
 }
 
 struct ScratchTex {
@@ -744,7 +743,7 @@ struct ScratchTex {
     used_this_frame: bool,
     created_frame: u64,
     last_used_frame: u64,
-    commit_token: Option<Arc<AtomicBool>>,
+    commit_token: Option<Arc<DeferredFrameCommitToken>>,
 }
 
 fn retire_scratch_entries(ore: Option<&OreContextHandle>, retired: Vec<ScratchTex>) {
@@ -973,7 +972,7 @@ impl FilterScratchPool {
     fn prune_abandoned(
         &mut self,
         is_recording: bool,
-        effective_token: Option<&Arc<AtomicBool>>,
+        effective_token: Option<&Arc<DeferredFrameCommitToken>>,
         ore: &OreContextHandle,
     ) {
         if !is_recording {
@@ -1088,6 +1087,43 @@ impl FilterScratchPool {
         retire_scratch_entries(ore, retired);
     }
 
+    /// Aggregate backing bytes of existing scratch lanes that are NOT selected
+    /// by the current filter invocation AND cannot be evicted by
+    /// [`Self::trim_unneeded_this_frame_for_budget`] (in managed mode: lanes
+    /// already used by earlier siblings this frame; in unmanaged mode: any
+    /// surviving unselected lane).
+    fn non_evictable_unneeded_bytes(
+        &self,
+        need_shadow: Option<u8>,
+        need_ds_lanes: &[u8],
+        need_ping_a: Option<u8>,
+        need_ping_b: Option<u8>,
+    ) -> u64 {
+        let managed = self.managed_frames;
+        let mut bytes = 0u64;
+        let mut add_slot = |slot: &ScratchSlot, protected: Option<u8>| {
+            if protected != Some(0)
+                && let Some(s) = &slot.primary
+                && (!managed || s.used_this_frame)
+            {
+                bytes = bytes.saturating_add(rgba_bytes(s.width, s.height));
+            }
+            if protected != Some(1)
+                && let Some(s) = &slot.alt
+                && (!managed || s.used_this_frame)
+            {
+                bytes = bytes.saturating_add(rgba_bytes(s.width, s.height));
+            }
+        };
+        add_slot(&self.shadow_tmp, need_shadow);
+        add_slot(&self.ping_a, need_ping_a);
+        add_slot(&self.ping_b, need_ping_b);
+        for (level, slot) in self.downsample_chain.iter().enumerate() {
+            add_slot(slot, need_ds_lanes.get(level).copied());
+        }
+        bytes
+    }
+
     /// Trims only lanes that are BOTH unused so far this frame AND not required
     /// by the current filter invocation so aggregate live scratch stays within
     /// `max_unneeded_bytes` without ever invalidating planned `Reuse` lanes.
@@ -1186,7 +1222,7 @@ impl DeadCanvasCacheSweeper for RefCell<FilterCanvasBgCache> {
 pub struct FilterSurfaceState {
     ore: Option<WeakOreContextHandle>,
     ore_format: Option<TextureFormat>,
-    resources_commit_token: Option<Arc<AtomicBool>>,
+    resources_commit_token: Option<Arc<DeferredFrameCommitToken>>,
     bg_sweeper_registry: Option<Weak<RefCell<SharedCanvasBindGroupRegistry>>>,
     // Consumer-before-producer drop order:
     // 1. Cached bind groups (weakly registered on OreContext)
@@ -1250,7 +1286,7 @@ impl FilterSurfaceState {
     fn reconcile_deferred_caches(
         &mut self,
         is_recording: bool,
-        current_token: Option<&Arc<AtomicBool>>,
+        current_token: Option<&Arc<DeferredFrameCommitToken>>,
         sampler_key: OreResourceKey,
     ) {
         let effective_token = if is_recording { current_token } else { None };
@@ -1303,6 +1339,16 @@ impl FilterSurfaceState {
     /// Returns the retained filtered output canvas, if allocated.
     pub fn output_canvas(&self) -> Option<&RenderCanvasHandle> {
         self.output.as_ref().map(|out| &out.canvas)
+    }
+
+    /// Records that the currently open deferred frame sampled this surface's
+    /// retained output canvas (e.g. a warm static leaf-image filter cache hit),
+    /// keeping it pinned in `in_use` if later evicted, slept, or retired in the
+    /// same deferred frame.
+    pub fn record_deferred_use(&mut self, token: Option<&Arc<DeferredFrameCommitToken>>) {
+        if let (Some(out), Some(tok)) = (self.output.as_mut(), token) {
+            out.record_deferred_use(tok);
+        }
     }
 
     /// Returns `true` when this surface's retained output belongs to `ore` and
@@ -1380,7 +1426,7 @@ struct CompiledFilterPipelines {
 struct SharedFilterPipelineEntry {
     target_format: TextureFormat,
     pipelines: Rc<CompiledFilterPipelines>,
-    commit_token: Option<Arc<AtomicBool>>,
+    commit_token: Option<Arc<DeferredFrameCommitToken>>,
 }
 
 /// Bounded per-`OreContext` shared cache for the built-in 4-pass `css_filter.rstb`
@@ -1391,7 +1437,7 @@ struct SharedFilterPipelineCache {
 }
 
 impl SharedFilterPipelineCache {
-    fn prune_abandoned(&mut self, current_token: Option<&Arc<AtomicBool>>) -> bool {
+    fn prune_abandoned(&mut self, current_token: Option<&Arc<DeferredFrameCommitToken>>) -> bool {
         let before = self.entries.len();
         self.entries
             .retain(|e| deferred_token_live(e.commit_token.as_ref(), current_token));
@@ -1401,8 +1447,11 @@ impl SharedFilterPipelineCache {
     fn get(
         &self,
         format: TextureFormat,
-        current_token: Option<&Arc<AtomicBool>>,
-    ) -> Option<(Rc<CompiledFilterPipelines>, Option<Arc<AtomicBool>>)> {
+        current_token: Option<&Arc<DeferredFrameCommitToken>>,
+    ) -> Option<(
+        Rc<CompiledFilterPipelines>,
+        Option<Arc<DeferredFrameCommitToken>>,
+    )> {
         self.entries
             .iter()
             .find(|e| {
@@ -1416,7 +1465,7 @@ impl SharedFilterPipelineCache {
         &mut self,
         target_format: TextureFormat,
         pipelines: Rc<CompiledFilterPipelines>,
-        commit_token: Option<Arc<AtomicBool>>,
+        commit_token: Option<Arc<DeferredFrameCommitToken>>,
     ) {
         if let Some(existing) = self
             .entries
@@ -1463,7 +1512,7 @@ pub struct FilterGpuCache {
     scratch_pool: FilterScratchPool,
     // 3. Compiled filter pipelines
     pipelines: Option<Rc<CompiledFilterPipelines>>,
-    pipelines_commit_token: Option<Arc<AtomicBool>>,
+    pipelines_commit_token: Option<Arc<DeferredFrameCommitToken>>,
     pipeline_generation: u64,
 }
 
@@ -1562,7 +1611,7 @@ impl FilterGpuCache {
 
     /// Deferred frame commit token associated with the active cached pipelines, if any.
     #[inline]
-    pub fn pipelines_commit_token(&self) -> Option<Arc<AtomicBool>> {
+    pub fn pipelines_commit_token(&self) -> Option<Arc<DeferredFrameCommitToken>> {
         self.pipelines_commit_token.clone()
     }
 
@@ -1679,7 +1728,7 @@ impl FilterGpuCache {
     fn ensure_pipelines(
         &mut self,
         ore: &OreContextHandle,
-        current_token: Option<&Arc<AtomicBool>>,
+        current_token: Option<&Arc<DeferredFrameCommitToken>>,
     ) -> Result<(usize, TextureFormat), String> {
         let stable_weak = stable_ore_weak(ore);
         let ore_ptr = stable_weak.as_ptr() as *const () as usize;
@@ -3267,13 +3316,24 @@ fn prepare_filter_targets<'p>(
         (out_dec, shadow_dec, ds_decs, ping_a_dec, ping_b_dec, total_bytes)
     };
 
+    let protected_sibling_scratch_bytes =
+        scratch.non_evictable_unneeded_bytes(shadow_lane, &ds_lanes, ping_a_lane, ping_b_lane);
     let mut plan = plan_set(Some(CapacityReusePolicy::FILTER_TARGET));
-    if plan.5 > retained_budget {
-        // Bucketed headroom or oversized reused backings would push live GPU
-        // memory over the unified 64 MiB budget; fall back cleanly to exact sizes.
+    if plan.5.saturating_add(protected_sibling_scratch_bytes) > retained_budget {
+        // Bucketed headroom or oversized reused backings plus non-evictable live
+        // sibling scratch would push live GPU memory over the unified 64 MiB
+        // budget; fall back cleanly to exact sizes before allocating scratch.
         plan = plan_set(None);
     }
     let (out_dec, shadow_dec, ds_decs, ping_a_dec, ping_b_dec, planned_total_bytes) = plan;
+    let total_with_protected = planned_total_bytes.saturating_add(protected_sibling_scratch_bytes);
+    if total_with_protected > retained_budget {
+        let exact_output_bytes = rgba_bytes(output_req.0, output_req.1);
+        let required_scratch_bytes = total_with_protected.saturating_sub(exact_output_bytes);
+        return Err(format!(
+            "css_filter output ({exact_output_bytes} bytes) + live scratch ({required_scratch_bytes} bytes) exceeds {retained_budget} byte budget"
+        ));
+    }
 
     if managed {
         let max_unneeded_bytes = retained_budget.saturating_sub(planned_total_bytes);
@@ -3484,7 +3544,7 @@ fn apply_scratch_decision(
     decision: BucketedTargetDecision,
     format: TextureFormat,
     now_frame: u64,
-    commit_token: Option<&Arc<AtomicBool>>,
+    commit_token: Option<&Arc<DeferredFrameCommitToken>>,
     retired: &mut Vec<ScratchTex>,
 ) -> Result<bool, String> {
     let req_w = width.max(1);
@@ -3547,7 +3607,7 @@ fn make_scratch_tex(
     active_h: u32,
     format: TextureFormat,
     now_frame: u64,
-    commit_token: Option<Arc<AtomicBool>>,
+    commit_token: Option<Arc<DeferredFrameCommitToken>>,
 ) -> Result<ScratchTex, String> {
     let bw = backing_w.max(1);
     let bh = backing_h.max(1);
@@ -4235,7 +4295,6 @@ mod tests {
         };
         use std::cell::{Cell, RefCell};
         use std::ffi::c_void;
-        use std::sync::atomic::Ordering;
 
         struct FilterSpyOre {
             base: Context,
@@ -4521,19 +4580,19 @@ mod tests {
 
         // 5. Deferred commit-token abandonment safety: abandoned cold frame recreates on retry,
         //    while committed frame is shared across routes with 0 compiles!
-        let tok0 = Arc::new(AtomicBool::new(false));
+        let tok0 = Arc::new(DeferredFrameCommitToken::new_pending());
         let _ = route1_cache.ensure_pipelines(&ore, Some(&tok0)).expect("tok0");
         let pipes_after_tok0 = pipes.get();
         assert_eq!(pipes_after_tok0, 8, "switching to deferred token compiles deferred handles");
 
         // Abandon tok0 (stays false); retry with tok1 MUST recompile!
-        let tok1 = Arc::new(AtomicBool::new(false));
+        let tok1 = Arc::new(DeferredFrameCommitToken::new_pending());
         let _ = route1_cache.ensure_pipelines(&ore, Some(&tok1)).expect("tok1");
         assert_eq!(pipes.get(), 12, "abandoned deferred frame must recompile filter pipelines");
 
         // Commit tok1 -> Route 2 on Frame 2 (tok2) hits shared cache with 0 compiles!
-        tok1.store(true, Ordering::Release);
-        let tok2 = Arc::new(AtomicBool::new(false));
+        tok1.mark_committed();
+        let tok2 = Arc::new(DeferredFrameCommitToken::new_pending());
         let mut route3_cache = FilterGpuCache::new();
         let _ = route3_cache.ensure_pipelines(&ore, Some(&tok2)).expect("tok2");
         assert_eq!(
@@ -4561,7 +4620,6 @@ mod tests {
         };
         use std::cell::{Cell, RefCell};
         use std::ffi::c_void;
-        use std::sync::atomic::Ordering;
 
         struct NoopActivePass;
         #[allow(non_snake_case)]
@@ -4938,7 +4996,7 @@ mod tests {
         }
 
         struct TokenHost {
-            token: Rc<RefCell<Option<Arc<AtomicBool>>>>,
+            token: Rc<RefCell<Option<Arc<DeferredFrameCommitToken>>>>,
         }
         impl crate::DeferredCanvasHost for TokenHost {
             fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
@@ -4958,7 +5016,7 @@ mod tests {
                 None
             }
             fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {}
-            fn deferred_frame_commit_token(&self) -> Option<Arc<AtomicBool>> {
+            fn deferred_frame_commit_token(&self) -> Option<Arc<DeferredFrameCommitToken>> {
                 self.token.borrow().clone()
             }
         }
@@ -5183,7 +5241,8 @@ mod tests {
             GpuCanvasShaderProfile::WebGl2 => Some(ShaderTarget::glsl),
             GpuCanvasShaderProfile::TrustedVulkanSpirV => None,
         });
-        let token_slot: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::new(RefCell::new(None));
+        let token_slot: Rc<RefCell<Option<Arc<DeferredFrameCommitToken>>>> =
+            Rc::new(RefCell::new(None));
         let host: crate::DeferredCanvasHostHandle = Rc::new(RefCell::new(TokenHost {
             token: Rc::clone(&token_slot),
         }));
@@ -5229,7 +5288,7 @@ mod tests {
             assert!(cache.view_cache.borrow().sample_views.is_empty());
 
             // 2. Cold Frame 0 with commit token: wraps src_a once and creates pass BGs.
-            let tok0 = Arc::new(AtomicBool::new(false));
+            let tok0 = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok0));
             let _ = cache
                 .execute_element_filter(&mut factory, &mut state, &src_a, None, &blur_shadow_spec)
@@ -5246,7 +5305,7 @@ mod tests {
             assert!(draws_after_f0 > 0);
 
             // 3. Abandon Frame 0 (tok0 stays false) -> Frame 1 MUST evict & rebuild all BGs and views!
-            let tok1 = Arc::new(AtomicBool::new(false));
+            let tok1 = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok1));
             let _ = cache
                 .execute_element_filter(&mut factory, &mut state, &src_a, None, &blur_shadow_spec)
@@ -5261,17 +5320,17 @@ mod tests {
             );
 
             // 4. Commit Frame 1 (`tok1 = true`) -> warm Frames 2..5 hit cache with ZERO BGs and ZERO wraps!
-            tok1.store(true, Ordering::Release);
+            tok1.mark_committed();
             let bgs_warm_base = stats.borrow().bind_groups;
             let wraps_warm_base = stats.borrow().wrap_canvas_sample;
             let draws_warm_base = stats.borrow().draws.get();
             for _ in 0..4 {
-                let tok_w = Arc::new(AtomicBool::new(false));
+                let tok_w = Arc::new(DeferredFrameCommitToken::new_pending());
                 *token_slot.borrow_mut() = Some(Arc::clone(&tok_w));
                 let _ = cache
                     .execute_element_filter(&mut factory, &mut state, &src_a, None, &blur_shadow_spec)
                     .expect("warm frame");
-                tok_w.store(true, Ordering::Release);
+                tok_w.mark_committed();
                 assert_eq!(
                     Rc::strong_count(&src_a),
                     1,
@@ -5295,24 +5354,24 @@ mod tests {
 
             // 5. Replacing/dropping source canvas and resizing scratch targets invalidates cleanly!
             let src_b = make_canvas(256, 256, 1002);
-            let tok_resize = Arc::new(AtomicBool::new(false));
+            let tok_resize = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok_resize));
             let _ = cache
                 .execute_element_filter(&mut factory, &mut state, &src_b, None, &blur_shadow_spec)
                 .expect("resized f");
-            tok_resize.store(true, Ordering::Release);
+            tok_resize.mark_committed();
             assert!(
                 stats.borrow().bind_groups > bgs_warm_base,
                 "resized/replaced source canvas must rebuild BindGroups cleanly"
             );
             drop(src_a);
-            let tok_after_drop = Arc::new(AtomicBool::new(false));
+            let tok_after_drop = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok_after_drop));
             let bgs_before_b_warm = stats.borrow().bind_groups;
             let _ = cache
                 .execute_element_filter(&mut factory, &mut state, &src_b, None, &blur_shadow_spec)
                 .expect("warm src_b");
-            tok_after_drop.store(true, Ordering::Release);
+            tok_after_drop.mark_committed();
             assert_eq!(
                 stats.borrow().bind_groups,
                 bgs_before_b_warm,
@@ -5335,12 +5394,12 @@ mod tests {
             };
             let mut culled_state = FilterSurfaceState::default();
             let culled_src = make_canvas(96, 96, 1501);
-            let tok_c0 = Arc::new(AtomicBool::new(false));
+            let tok_c0 = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok_c0));
             let _ = cache
                 .execute_element_filter(&mut factory, &mut culled_state, &culled_src, None, &cm_only)
                 .expect("culled filter f0");
-            tok_c0.store(true, Ordering::Release);
+            tok_c0.mark_committed();
             let (culled_bg_id, culled_view_id, culled_tex_id) = {
                 let s = stats.borrow();
                 (s.last_bg_id, s.last_canvas_view_id, s.last_canvas_tex_id)
@@ -5372,24 +5431,24 @@ mod tests {
 
             // Also verify auto-sweep when a sibling filter executes on the next frame!
             let culled_src2 = make_canvas(96, 96, 1502);
-            let tok_c1 = Arc::new(AtomicBool::new(false));
+            let tok_c1 = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok_c1));
             let _ = cache
                 .execute_element_filter(&mut factory, &mut culled_state, &culled_src2, None, &cm_only)
                 .expect("culled filter f1");
-            tok_c1.store(true, Ordering::Release);
+            tok_c1.mark_committed();
             let (culled_bg_id2, culled_view_id2, culled_tex_id2) = {
                 let s = stats.borrow();
                 (s.last_bg_id, s.last_canvas_view_id, s.last_canvas_tex_id)
             };
             let _ = drop_stream.take_destroyed_handles();
             drop(culled_src2);
-            let tok_sib = Arc::new(AtomicBool::new(false));
+            let tok_sib = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok_sib));
             let _ = cache
                 .execute_element_filter(&mut factory, &mut state, &src_b, None, &blur_shadow_spec)
                 .expect("sibling filter");
-            tok_sib.store(true, Ordering::Release);
+            tok_sib.mark_committed();
             let destroyed2 = drop_stream.take_destroyed_handles();
             assert!(
                 destroyed2.contains(&culled_bg_id2)
@@ -5402,12 +5461,12 @@ mod tests {
             let mut live_canvases = Vec::new();
             for i in 0..40usize {
                 let c = make_canvas(64, 64, 2000 + i);
-                let tok = Arc::new(AtomicBool::new(false));
+                let tok = Arc::new(DeferredFrameCommitToken::new_pending());
                 *token_slot.borrow_mut() = Some(Arc::clone(&tok));
                 let _ = cache
                     .execute_element_filter(&mut factory, &mut state, &c, None, &cm_only)
                     .expect("churn");
-                tok.store(true, Ordering::Release);
+                tok.mark_committed();
                 live_canvases.push(c);
                 assert!(
                     cache.view_cache.borrow().sample_views.len() <= MAX_CACHED_SHARED_CANVAS_VIEWS
@@ -5543,23 +5602,23 @@ mod tests {
                 min_decimation_k: 0,
             };
             let vk_src = make_canvas(128, 128, 3001);
-            let tok_vk0 = Arc::new(AtomicBool::new(false));
+            let tok_vk0 = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok_vk0));
             let _ = vk_cache
                 .execute_element_filter(&mut factory, &mut vk_state, &vk_src, None, &blur_only)
                 .expect("vk f0");
-            tok_vk0.store(true, Ordering::Release);
+            tok_vk0.mark_committed();
             let vk_bgs_f0 = vk_stats.borrow().bind_groups;
             let vk_wraps_f0 = vk_stats.borrow().wrap_canvas_sample;
             assert!(vk_bgs_f0 >= 3, "blur k>=1 uses >=3 passes");
             assert!(vk_cache.view_cache.borrow().sample_views.is_empty());
 
-            let tok_vk1 = Arc::new(AtomicBool::new(false));
+            let tok_vk1 = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok_vk1));
             let _ = vk_cache
                 .execute_element_filter(&mut factory, &mut vk_state, &vk_src, None, &blur_only)
                 .expect("vk f1");
-            tok_vk1.store(true, Ordering::Release);
+            tok_vk1.mark_committed();
             assert_eq!(
                 vk_stats.borrow().wrap_canvas_sample,
                 vk_wraps_f0 + 1,
@@ -5664,8 +5723,13 @@ mod tests {
                     &mut self,
                     canvas: RenderCanvasHandle,
                     _domain: Option<&crate::CanvasDomainTag>,
+                    commit_token: Option<std::sync::Weak<DeferredFrameCommitToken>>,
                 ) {
-                    if Rc::strong_count(&canvas) == 1 {
+                    let in_flight = commit_token
+                        .as_ref()
+                        .and_then(std::sync::Weak::upgrade)
+                        .is_some_and(|t| t.is_in_flight());
+                    if Rc::strong_count(&canvas) == 1 && !in_flight {
                         self.available.push(canvas);
                     } else {
                         self.in_use.push(canvas);
@@ -5712,7 +5776,7 @@ mod tests {
             // Frame 0: warm 8 sibling blurred+shadowed filters sharing ONE scratch pyramid!
             pool.begin_frame();
             cache.begin_frame();
-            let tok0 = Arc::new(AtomicBool::new(false));
+            let tok0 = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok0));
             let mut f0_outputs = Vec::new();
             for (st, src) in states.iter_mut().zip(sources.iter()) {
@@ -5731,7 +5795,7 @@ mod tests {
                 assert_eq!(st.retained_bytes(), 0, "transient pooled filter retains 0 private output bytes");
                 f0_outputs.push(out.canvas);
             }
-            tok0.store(true, Ordering::Release);
+            tok0.mark_committed();
             drop(f0_outputs);
             assert_eq!(pool.allocs, 8, "8 simultaneous sibling outputs leased on Frame 0");
             assert!(cache.has_scratch() && cache.scratch_retained_bytes() > 0);
@@ -5745,7 +5809,7 @@ mod tests {
             for _ in 1..=3 {
                 pool.begin_frame();
                 cache.begin_frame();
-                let tok = Arc::new(AtomicBool::new(false));
+                let tok = Arc::new(DeferredFrameCommitToken::new_pending());
                 *token_slot.borrow_mut() = Some(Arc::clone(&tok));
                 let mut outs = Vec::new();
                 for (st, src) in states.iter_mut().zip(sources.iter()) {
@@ -5763,7 +5827,7 @@ mod tests {
                         .expect("pooled warm output");
                     outs.push(out.canvas);
                 }
-                tok.store(true, Ordering::Release);
+                tok.mark_committed();
                 drop(outs);
             }
             assert_eq!(pool.allocs, 8, "0 warm output canvas allocs across steady 8-sibling frames");
@@ -5787,7 +5851,7 @@ mod tests {
             }
             pool.begin_frame();
             cache.begin_frame();
-            let tok4 = Arc::new(AtomicBool::new(false));
+            let tok4 = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok4));
             let mut f4_outs = Vec::new();
             for (st, src) in states.iter_mut().zip(sources.iter()) {
@@ -5805,7 +5869,7 @@ mod tests {
                     .expect("pooled mount/unmount output");
                 f4_outs.push(out.canvas);
             }
-            tok4.store(true, Ordering::Release);
+            tok4.mark_committed();
             drop(f4_outs);
             assert_eq!(pool.allocs, 8, "mount/unmount must reuse pooled output canvases (0 allocs)");
             assert_eq!(
@@ -5821,7 +5885,7 @@ mod tests {
             let big_src = make_canvas(256, 256, 7999);
             pool.begin_frame();
             cache.begin_frame();
-            let tok5 = Arc::new(AtomicBool::new(false));
+            let tok5 = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok5));
             let _ = cache
                 .execute_element_filter_with_pool(
@@ -5834,7 +5898,7 @@ mod tests {
                     false,
                 )
                 .expect("grow scratch");
-            tok5.store(true, Ordering::Release);
+            tok5.mark_committed();
             assert!(
                 states[1]
                     .bg_cache
@@ -5884,7 +5948,7 @@ mod tests {
             // Frame 0: 2300x2300 (k=0) allocates ping_a, then 2048x2048 (k=1) adds downsample[0].
             trim_pool.begin_frame();
             trim_cache.begin_frame();
-            let tok_t0 = Arc::new(AtomicBool::new(false));
+            let tok_t0 = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok_t0));
             let o_full_0 = trim_cache
                 .execute_element_filter_with_pool(
@@ -5910,7 +5974,7 @@ mod tests {
                 )
                 .expect("frame 0 2048x2048 k=1 must succeed")
                 .expect("output");
-            tok_t0.store(true, Ordering::Release);
+            tok_t0.mark_committed();
             drop((o_full_0, o_half_0));
             assert!(trim_cache.scratch_pool.ping_a.primary.is_some());
             assert!(
@@ -5936,7 +6000,7 @@ mod tests {
             // Must trim unneeded downsample[0] and REUSE ping_a cleanly!
             trim_pool.begin_frame();
             trim_cache.begin_frame();
-            let tok_t1 = Arc::new(AtomicBool::new(false));
+            let tok_t1 = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok_t1));
             let o_full_1 = trim_cache
                 .execute_element_filter_with_pool(
@@ -5950,7 +6014,7 @@ mod tests {
                 )
                 .expect("frame 1 2300x2300 k=0 must NOT fail by trimming needed ping_a")
                 .expect("output");
-            tok_t1.store(true, Ordering::Release);
+            tok_t1.mark_committed();
             drop(o_full_1);
             assert!(
                 trim_cache.scratch_pool.downsample_chain.is_empty(),
@@ -5990,7 +6054,7 @@ mod tests {
             let src_sml = make_canvas(100, 100, 8202);
             shrink_pool.begin_frame();
             shrink_cache.begin_frame();
-            let tok_s0 = Arc::new(AtomicBool::new(false));
+            let tok_s0 = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok_s0));
             let o_big = shrink_cache
                 .execute_element_filter_with_pool(
@@ -6004,7 +6068,7 @@ mod tests {
                 )
                 .expect("big f0")
                 .expect("big out");
-            tok_s0.store(true, Ordering::Release);
+            tok_s0.mark_committed();
             drop(o_big);
             assert_eq!(
                 shrink_cache
@@ -6020,7 +6084,7 @@ mod tests {
             for _ in 0..5 {
                 shrink_pool.begin_frame();
                 shrink_cache.begin_frame();
-                let tok = Arc::new(AtomicBool::new(false));
+                let tok = Arc::new(DeferredFrameCommitToken::new_pending());
                 *token_slot.borrow_mut() = Some(Arc::clone(&tok));
                 let om = shrink_cache
                     .execute_element_filter_with_pool(
@@ -6046,7 +6110,7 @@ mod tests {
                     )
                     .expect("sml")
                     .expect("sml out");
-                tok.store(true, Ordering::Release);
+                tok.mark_committed();
                 drop((om, os));
             }
             // One more begin_frame triggers fast_shrink (4 steady frames at 400x400),
@@ -6057,7 +6121,7 @@ mod tests {
                 shrink_cache.scratch_pool.ping_a.is_empty(),
                 "steady multi-sibling frames must advance shrink_streak and reclaim oversized 1280x960 scratch"
             );
-            let tok_s_after = Arc::new(AtomicBool::new(false));
+            let tok_s_after = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok_s_after));
             let om_after = shrink_cache
                 .execute_element_filter_with_pool(
@@ -6071,7 +6135,7 @@ mod tests {
                 )
                 .expect("med after shrink")
                 .expect("out");
-            tok_s_after.store(true, Ordering::Release);
+            tok_s_after.mark_committed();
             drop(om_after);
             assert_eq!(
                 shrink_cache
@@ -6090,7 +6154,7 @@ mod tests {
             let mut st_anim = FilterSurfaceState::default();
             anim_pool.begin_frame();
             anim_cache.begin_frame();
-            let tok_a0 = Arc::new(AtomicBool::new(false));
+            let tok_a0 = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok_a0));
             let o_a0 = anim_cache
                 .execute_element_filter_with_pool(
@@ -6104,7 +6168,7 @@ mod tests {
                 )
                 .expect("anim f0")
                 .expect("out");
-            tok_a0.store(true, Ordering::Release);
+            tok_a0.mark_committed();
             drop(o_a0);
             let anim_ping_key = ore_resource_key(
                 &anim_cache
@@ -6130,7 +6194,7 @@ mod tests {
                     Some(anim_ping_key),
                     "continuously resizing filter at step {step} ({dim}px) must NOT shrink mid-animation"
                 );
-                let tok = Arc::new(AtomicBool::new(false));
+                let tok = Arc::new(DeferredFrameCommitToken::new_pending());
                 *token_slot.borrow_mut() = Some(Arc::clone(&tok));
                 let oa = anim_cache
                     .execute_element_filter_with_pool(
@@ -6144,7 +6208,7 @@ mod tests {
                     )
                     .expect("anim step")
                     .expect("out");
-                tok.store(true, Ordering::Release);
+                tok.mark_committed();
                 drop(oa);
             }
             // Once settled at 256x256 for 4 consecutive frames, oversized 1280x960 reclaims cleanly.
@@ -6152,7 +6216,7 @@ mod tests {
             for _ in 0..4 {
                 anim_pool.begin_frame();
                 anim_cache.begin_frame();
-                let tok = Arc::new(AtomicBool::new(false));
+                let tok = Arc::new(DeferredFrameCommitToken::new_pending());
                 *token_slot.borrow_mut() = Some(Arc::clone(&tok));
                 let oa = anim_cache
                     .execute_element_filter_with_pool(
@@ -6166,7 +6230,7 @@ mod tests {
                     )
                     .expect("settled")
                     .expect("out");
-                tok.store(true, Ordering::Release);
+                tok.mark_committed();
                 drop(oa);
             }
             anim_pool.begin_frame();
@@ -6244,6 +6308,7 @@ mod tests {
                         &mut self,
                         _: RenderCanvasHandle,
                         _: Option<&crate::CanvasDomainTag>,
+                        _: Option<std::sync::Weak<DeferredFrameCommitToken>>,
                     ) {
                     }
                 }
@@ -6265,7 +6330,7 @@ mod tests {
                 };
                 // Frame 0: seed a 1024x1024 (4 MiB) ping_a scratch texture.
                 bud_cache.begin_frame();
-                let tok_b0 = Arc::new(AtomicBool::new(false));
+                let tok_b0 = Arc::new(DeferredFrameCommitToken::new_pending());
                 *token_slot.borrow_mut() = Some(Arc::clone(&tok_b0));
                 let _ = bud_cache
                     .execute_element_filter_with_pool(
@@ -6278,12 +6343,12 @@ mod tests {
                         false,
                     )
                     .expect("seed 1024 scratch");
-                tok_b0.store(true, Ordering::Release);
+                tok_b0.mark_committed();
                 // Frame 1: 2800x2800 color-matrix filter (31.36 MB src + 31.36 MB exact out +
                 // 4.19 MB idle ping_a <= 64 MiB). Must NOT lease the 2816x2816 canvas (which
                 // would push total over 64 MiB)!
                 bud_cache.begin_frame();
-                let tok_b1 = Arc::new(AtomicBool::new(false));
+                let tok_b1 = Arc::new(DeferredFrameCommitToken::new_pending());
                 *token_slot.borrow_mut() = Some(Arc::clone(&tok_b1));
                 let out_cm = bud_cache
                     .execute_element_filter_with_pool(
@@ -6297,7 +6362,7 @@ mod tests {
                     )
                     .expect("2800x2800 cm")
                     .expect("out");
-                tok_b1.store(true, Ordering::Release);
+                tok_b1.mark_committed();
                 let (out_bw, out_bh) = {
                     let b = out_cm.canvas.borrow();
                     (b.width(), b.height())
@@ -6329,7 +6394,7 @@ mod tests {
                 let src_tall = make_canvas(32, 3000, 8501);
                 aspect_pool.begin_frame();
                 aspect_cache.begin_frame();
-                let tok_ar0 = Arc::new(AtomicBool::new(false));
+                let tok_ar0 = Arc::new(DeferredFrameCommitToken::new_pending());
                 *token_slot.borrow_mut() = Some(Arc::clone(&tok_ar0));
                 let ow0 = aspect_cache
                     .execute_element_filter_with_pool(
@@ -6355,7 +6420,7 @@ mod tests {
                     )
                     .expect("tall")
                     .expect("tall out");
-                tok_ar0.store(true, Ordering::Release);
+                tok_ar0.mark_committed();
                 drop((ow0, ot0));
                 assert_eq!(
                     aspect_cache
@@ -6385,7 +6450,7 @@ mod tests {
                 for _ in 0..3 {
                     aspect_pool.begin_frame();
                     aspect_cache.begin_frame();
-                    let tok = Arc::new(AtomicBool::new(false));
+                    let tok = Arc::new(DeferredFrameCommitToken::new_pending());
                     *token_slot.borrow_mut() = Some(Arc::clone(&tok));
                     let ow = aspect_cache
                         .execute_element_filter_with_pool(
@@ -6411,7 +6476,7 @@ mod tests {
                         )
                         .expect("tall warm")
                         .expect("out");
-                    tok.store(true, Ordering::Release);
+                    tok.mark_committed();
                     drop((ow, ot));
                 }
                 assert_eq!(pool_stats.borrow().textures, ar_tex_base);
@@ -6434,7 +6499,7 @@ mod tests {
                 let src_grow = make_canvas(256, 256, 8601);
                 err_pool.begin_frame();
                 err_cache.begin_frame();
-                let tok_e0 = Arc::new(AtomicBool::new(false));
+                let tok_e0 = Arc::new(DeferredFrameCommitToken::new_pending());
                 *token_slot.borrow_mut() = Some(Arc::clone(&tok_e0));
                 let _ = err_cache
                     .execute_element_filter_with_pool(
@@ -6447,7 +6512,7 @@ mod tests {
                         false,
                     )
                     .expect("seed k=1 filter");
-                tok_e0.store(true, Ordering::Release);
+                tok_e0.mark_committed();
                 assert!(
                     st_culled
                         .bg_cache
@@ -6461,7 +6526,7 @@ mod tests {
                 // and then tries to replace ping_a (texture #2). Force texture #2 to fail!
                 err_pool.begin_frame();
                 err_cache.begin_frame();
-                let tok_e1 = Arc::new(AtomicBool::new(false));
+                let tok_e1 = Arc::new(DeferredFrameCommitToken::new_pending());
                 *token_slot.borrow_mut() = Some(Arc::clone(&tok_e1));
                 let cur_tex_count = pool_stats.borrow().textures;
                 pool_stats.borrow_mut().fail_textures_from = Some(cur_tex_count + 2);
@@ -6511,7 +6576,7 @@ mod tests {
                 };
                 cap_pool.begin_frame();
                 cap_cache.begin_frame();
-                let tok_c0 = Arc::new(AtomicBool::new(false));
+                let tok_c0 = Arc::new(DeferredFrameCommitToken::new_pending());
                 *token_slot.borrow_mut() = Some(Arc::clone(&tok_c0));
                 // Sibling 1: 2048x2048 full-res blur -> 16 MiB ping_a live this frame!
                 let o1 = cap_cache
@@ -6541,9 +6606,147 @@ mod tests {
                     res2.is_err(),
                     "exact output exceeding remaining budget after live same-frame scratch must be rejected"
                 );
-                tok_c0.store(true, Ordering::Release);
+                tok_c0.mark_committed();
                 drop(o1);
                 cap_cache.clear();
+            }
+
+            // -----------------------------------------------------------------
+            // 16. Regression (Bug #2 P1): Exact-size fallback planning MUST
+            //     include non-evictable live sibling scratch bytes (`used_this_frame`).
+            //     Repro: warm a 1900x1900 full-res drop shadow, then on the next
+            //     frame draw the 1900x1900 drop shadow followed by a 2050x2050
+            //     full-res blur. Without accounting for live sibling `ping_b`
+            //     (14,440,000 B), `plan_set(FILTER_TARGET)` grows `ping_a` to
+            //     2624x2624 (27,541,504 B) and then rejects the blur even though
+            //     exact backings total 64,870,000 B (< 64 MiB)!
+            // -----------------------------------------------------------------
+            {
+                let mut sib_cache = FilterGpuCache::new();
+                let mut sib_pool = SimpleTestPool::new();
+                let mut st_ds = FilterSurfaceState::default();
+                let mut st_blur = FilterSurfaceState::default();
+                let src_1900 = make_canvas(1900, 1900, 8800);
+                let src_2050 = make_canvas(2050, 2050, 8801);
+                let spec_ds = CssFilterSpec {
+                    blur_px: 0.0,
+                    color_matrix: ColorMatrix5x4::IDENTITY,
+                    drop_shadow: Some(DropShadowSpec {
+                        offset_x_px: 2.0,
+                        offset_y_px: 2.0,
+                        blur_px: 4.0,
+                        color: 0xFF00_0000,
+                    }),
+                    min_decimation_k: 0,
+                };
+                let spec_blur = CssFilterSpec {
+                    blur_px: 4.0,
+                    color_matrix: ColorMatrix5x4::IDENTITY,
+                    drop_shadow: None,
+                    min_decimation_k: 0,
+                };
+
+                // Frame 0: warm the 1900x1900 full-res drop shadow (allocates
+                // exact 1900x1900 `ping_a` and `ping_b`).
+                sib_pool.begin_frame();
+                sib_cache.begin_frame();
+                let tok_s0 = Arc::new(DeferredFrameCommitToken::new_pending());
+                *token_slot.borrow_mut() = Some(Arc::clone(&tok_s0));
+                let warm_ds = sib_cache
+                    .execute_element_filter_with_pool(
+                        &mut factory,
+                        &mut st_ds,
+                        &src_1900,
+                        None,
+                        &spec_ds,
+                        Some(&mut sib_pool),
+                        false,
+                    )
+                    .expect("warm 1900x1900 drop-shadow must succeed")
+                    .expect("warm drop-shadow output");
+                tok_s0.mark_committed();
+                drop(warm_ds);
+                assert_eq!(
+                    sib_cache
+                        .scratch_pool
+                        .ping_a
+                        .primary
+                        .as_ref()
+                        .map(|s| (s.width, s.height)),
+                    Some((1900, 1900))
+                );
+                assert_eq!(
+                    sib_cache
+                        .scratch_pool
+                        .ping_b
+                        .primary
+                        .as_ref()
+                        .map(|s| (s.width, s.height)),
+                    Some((1900, 1900))
+                );
+
+                // Frame 1: draw 1900x1900 drop shadow (marks `ping_b` live this frame)
+                // followed by 2050x2050 full-res blur. Exact-size fallback MUST trigger
+                // so `ping_a` allocates exact 2050x2050 (NOT 2624x2624), keeping total
+                // backings at 64,870,000 B (< 64 MiB), and BOTH filters succeed!
+                sib_pool.begin_frame();
+                sib_cache.begin_frame();
+                let tok_s1 = Arc::new(DeferredFrameCommitToken::new_pending());
+                *token_slot.borrow_mut() = Some(Arc::clone(&tok_s1));
+                let out_ds = sib_cache
+                    .execute_element_filter_with_pool(
+                        &mut factory,
+                        &mut st_ds,
+                        &src_1900,
+                        None,
+                        &spec_ds,
+                        Some(&mut sib_pool),
+                        false,
+                    )
+                    .expect("frame 1 1900x1900 drop-shadow must succeed")
+                    .expect("frame 1 drop-shadow output");
+                let out_blur = sib_cache
+                    .execute_element_filter_with_pool(
+                        &mut factory,
+                        &mut st_blur,
+                        &src_2050,
+                        None,
+                        &spec_blur,
+                        Some(&mut sib_pool),
+                        false,
+                    )
+                    .expect("2050x2050 blur after 1900x1900 drop-shadow must fall back to exact scratch and succeed under 64 MiB")
+                    .expect("frame 1 blur output");
+                assert_eq!(
+                    sib_cache
+                        .scratch_pool
+                        .ping_a
+                        .primary
+                        .as_ref()
+                        .map(|s| (s.width, s.height)),
+                    Some((2050, 2050)),
+                    "exact-size fallback must allocate exact 2050x2050 ping_a instead of oversized 2624x2624"
+                );
+                assert_eq!(
+                    sib_cache
+                        .scratch_pool
+                        .ping_b
+                        .primary
+                        .as_ref()
+                        .map(|s| (s.width, s.height)),
+                    Some((1900, 1900)),
+                    "live sibling ping_b must remain intact"
+                );
+                let total_live_bytes = rgba_bytes(2050, 2050)
+                    + rgba_bytes(out_blur.active_width, out_blur.active_height)
+                    + sib_cache.scratch_retained_bytes();
+                assert_eq!(total_live_bytes, 64_870_000);
+                assert!(
+                    total_live_bytes < crate::shader_hook_runner::MAX_SHADER_AGGREGATE_TARGET_BYTES
+                );
+                tok_s1.mark_committed();
+                drop((out_ds, out_blur));
+                sib_cache.clear();
             }
         }
     }

@@ -772,7 +772,7 @@ fn with_rendered_player<T>(
     let (output, delivered) = match complete(sink, &state) {
         Ok(result) => result,
         Err(error) => {
-            frame_commit_token.store(false, Ordering::Release);
+            frame_commit_token.mark_abandoned();
             return Err(error);
         }
     };

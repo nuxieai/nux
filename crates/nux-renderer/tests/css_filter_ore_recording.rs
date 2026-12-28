@@ -3181,7 +3181,6 @@ fn deferred_frame_commit_token_tracks_ore_replay_success_and_failure() {
         DeferredFrameSink, DeferredReplayer, take_frame,
     };
     use nux_renderer::deferred::cmd::render_replay::RendererOwner;
-    use std::sync::atomic::Ordering;
 
     struct ToggleOreSink {
         factory: PersistentFactory<NullFactory>,
@@ -3224,8 +3223,12 @@ fn deferred_frame_commit_token_tracks_ore_replay_success_and_failure() {
             .deferred_frame_commit_token()
             .expect("DeferredSession must expose frame commit token");
         assert!(
-            !tok.load(Ordering::Acquire),
+            !tok.is_committed(),
             "token must start uncommitted before replay"
+        );
+        assert!(
+            tok.is_in_flight(),
+            "token must start in-flight before replay"
         );
         // Record a minimal non-empty ORE pass and a screen segment.
         let mut r = session.make_screen_renderer(0);
@@ -3243,11 +3246,19 @@ fn deferred_frame_commit_token_tracks_ore_replay_success_and_failure() {
     let mut replayer = DeferredReplayer::default();
     let replay_ore = DeferredSession::with_caps(caps).ore().expect("replay ore");
 
-    // 1. Abandoned frame (never replayed) stays uncommitted (`false`).
+    // 1. Abandoned frame (never replayed) stays uncommitted (`false`) and
+    //    transitions to abandoned (`!is_in_flight()`) as soon as `DeferredFrame` drops.
     let abandoned = record_pixel_filter(&mut session);
-    assert!(!abandoned.frame_commit_token.load(Ordering::Acquire));
+    assert!(!abandoned.frame_commit_token.is_committed());
+    assert!(abandoned.frame_commit_token.is_in_flight());
+    let abandoned_tok = std::sync::Arc::clone(&abandoned.frame_commit_token);
+    drop(abandoned);
+    assert!(
+        abandoned_tok.is_abandoned() && !abandoned_tok.is_in_flight() && !abandoned_tok.is_committed(),
+        "dropping an unreplayed DeferredFrame must immediately mark token abandoned even with external strong refs"
+    );
 
-    // 2. Failed ORE frame acquisition (`ore_frame_ready() == false`) stays uncommitted (`false`).
+    // 2. Failed ORE frame acquisition (`ore_frame_ready() == false`) stays uncommitted and unpins.
     let failed_ore = record_pixel_filter(&mut session);
     let mut bad_ore_sink = ToggleOreSink {
         factory: PersistentFactory::new(NullFactory::new()),
@@ -3257,11 +3268,12 @@ fn deferred_frame_commit_token_tracks_ore_replay_success_and_failure() {
     };
     replayer.replay_frame(&failed_ore, &mut bad_ore_sink);
     assert!(
-        !failed_ore.frame_commit_token.load(Ordering::Acquire),
-        "skipped ORE replay must leave frame_commit_token false"
+        !failed_ore.frame_commit_token.is_committed()
+            && !failed_ore.frame_commit_token.is_in_flight(),
+        "skipped ORE replay must leave frame_commit_token uncommitted and not in-flight"
     );
 
-    // 3. Sink reporting replay error (`replay_ok() == false`) stays uncommitted (`false`).
+    // 3. Sink reporting replay error (`replay_ok() == false`) stays uncommitted and unpins.
     let failed_sink = record_pixel_filter(&mut session);
     let mut bad_sink = ToggleOreSink {
         factory: PersistentFactory::new(NullFactory::new()),
@@ -3271,11 +3283,12 @@ fn deferred_frame_commit_token_tracks_ore_replay_success_and_failure() {
     };
     replayer.replay_frame(&failed_sink, &mut bad_sink);
     assert!(
-        !failed_sink.frame_commit_token.load(Ordering::Acquire),
-        "sink failure must leave frame_commit_token false"
+        !failed_sink.frame_commit_token.is_committed()
+            && !failed_sink.frame_commit_token.is_in_flight(),
+        "sink failure must leave frame_commit_token uncommitted and not in-flight"
     );
 
-    // 4. Clean replay transitions `frame_commit_token` to `true`!
+    // 4. Clean replay transitions `frame_commit_token` to committed (`!is_in_flight()`)!
     let good = record_pixel_filter(&mut session);
     let mut ok_sink = ToggleOreSink {
         factory: PersistentFactory::new(NullFactory::new()),
@@ -3285,7 +3298,7 @@ fn deferred_frame_commit_token_tracks_ore_replay_success_and_failure() {
     };
     replayer.replay_frame(&good, &mut ok_sink);
     assert!(
-        good.frame_commit_token.load(Ordering::Acquire),
+        good.frame_commit_token.is_committed() && !good.frame_commit_token.is_in_flight(),
         "clean replay must commit frame_commit_token"
     );
 
@@ -3305,10 +3318,20 @@ fn deferred_frame_commit_token_tracks_ore_replay_success_and_failure() {
     session.flush_interleaved_ore();
     replayer.replay_session(&mut session, &mut ok_sink);
     assert!(
-        inline_tok.load(Ordering::Acquire),
+        inline_tok.is_committed() && !inline_tok.is_in_flight(),
         "inline replay_session must commit session frame_commit_token"
     );
     session.reset_frame();
+    // Resetting an uncommitted session frame without `take_frame` must also mark it abandoned.
+    let reset_tok = session
+        .deferred_frame_commit_token()
+        .expect("DeferredSession commit token");
+    assert!(reset_tok.is_in_flight());
+    session.reset_frame();
+    assert!(
+        reset_tok.is_abandoned() && !reset_tok.is_in_flight() && !reset_tok.is_committed(),
+        "reset_frame without snapshot_frame must mark the prior frame token abandoned"
+    );
 
     // 6. Real FilterGpuCache + DeferredSession + DeferredReplayer:
     //    - Abandoning cold Frame 0 leaves `frame_commit_token == false`.
@@ -3752,7 +3775,7 @@ fn deferred_frame_commit_token_tracks_ore_replay_success_and_failure() {
         .expect("cold f0 out");
     filter_factory.session.flush_interleaved_ore();
     let abandoned_cold = take_frame(&mut filter_factory.session);
-    assert!(!abandoned_cold.frame_commit_token.load(Ordering::Acquire));
+    assert!(!abandoned_cold.frame_commit_token.is_committed());
 
     // Without clearing `cache` + interned layouts, Frame 1 references pipelines/layouts
     // from the abandoned cold frame -> `replayOreStream` drops pass draws and leaves
@@ -3777,7 +3800,7 @@ fn deferred_frame_commit_token_tracks_ore_replay_success_and_failure() {
     broken_replayer.replay_frame(&broken_f1, &mut broken_sink);
     assert_eq!(broken_draws.get(), 0, "missing pipeline must drop ORE draw");
     assert!(
-        !broken_f1.frame_commit_token.load(Ordering::Acquire),
+        !broken_f1.frame_commit_token.is_committed(),
         "dropped ORE pass draw from missing pipeline must NOT commit frame_commit_token"
     );
 
@@ -3812,7 +3835,7 @@ fn deferred_frame_commit_token_tracks_ore_replay_success_and_failure() {
     ok_replayer.replay_frame(&recovered_f2, &mut recovered_sink);
     assert!(ok_draws.get() > 0, "recovered frame must execute ORE draw");
     assert!(
-        recovered_f2.frame_commit_token.load(Ordering::Acquire),
+        recovered_f2.frame_commit_token.is_committed(),
         "recovered self-contained frame must commit frame_commit_token"
     );
 
@@ -3849,7 +3872,7 @@ fn deferred_frame_commit_token_tracks_ore_replay_success_and_failure() {
         r.clip_path(kept.as_ref());
         drop(r);
         let abandoned_clips = take_frame(&mut clip_session);
-        assert!(!abandoned_clips.frame_commit_token.load(Ordering::Acquire));
+        assert!(!abandoned_clips.frame_commit_token.is_committed());
         kept
     };
     // Frame B: references `persistent_abandoned_path` (whose MakePath was in abandoned Frame A)
@@ -3865,7 +3888,7 @@ fn deferred_frame_commit_token_tracks_ore_replay_success_and_failure() {
             "unresolved ClipPath must increment dropped_draws"
         );
         assert!(
-            !unresolved_clip.frame_commit_token.load(Ordering::Acquire),
+            !unresolved_clip.frame_commit_token.is_committed(),
             "frame with unresolved ClipPath must NOT commit frame_commit_token"
         );
     }
@@ -3885,7 +3908,7 @@ fn deferred_frame_commit_token_tracks_ore_replay_success_and_failure() {
             "sparse LIFO-recycled clip path must resolve cleanly"
         );
         assert!(
-            sparse_clip_ok.frame_commit_token.load(Ordering::Acquire),
+            sparse_clip_ok.frame_commit_token.is_committed(),
             "retry with sparse recycled clip path must commit frame_commit_token"
         );
     }
@@ -4253,7 +4276,9 @@ fn deferred_session_filter_and_shader_hook_bind_groups_cache_and_recover() {
         fn end_canvas_content(&mut self, canvas: &RenderCanvasHandle) {
             self.0.end_canvas_content(canvas);
         }
-        fn deferred_frame_commit_token(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        fn deferred_frame_commit_token(
+            &self,
+        ) -> Option<std::sync::Arc<nux_render_api::DeferredFrameCommitToken>> {
             self.0.deferred_frame_commit_token()
         }
     }
@@ -4423,7 +4448,7 @@ fn deferred_session_filter_and_shader_hook_bind_groups_cache_and_recover() {
     assert!(wire_bgs_f0 >= 4);
     assert!(wire_wraps_f0 >= 2);
     replayer.replay_frame(&f0, &mut sink);
-    assert!(f0.frame_commit_token.load(Ordering::Acquire));
+    assert!(f0.frame_commit_token.is_committed());
     drop(f0);
     assert_eq!(
         Rc::strong_count(&src_pooled),
@@ -4447,7 +4472,7 @@ fn deferred_session_filter_and_shader_hook_bind_groups_cache_and_recover() {
         assert_eq!(wb, 0, "warm deferred FilterRunner frame must emit 0 MakeBindGroup");
         assert_eq!(ww, 0, "warm deferred FilterRunner frame must emit 0 WrapCanvasView");
         replayer.replay_frame(&fw, &mut sink);
-        assert!(fw.frame_commit_token.load(Ordering::Acquire));
+        assert!(fw.frame_commit_token.is_committed());
         assert!(replay_counts.borrow().draws.get() > draws_before);
         drop(fw);
         assert_eq!(Rc::strong_count(&src_pooled), 1);
@@ -4469,7 +4494,7 @@ fn deferred_session_filter_and_shader_hook_bind_groups_cache_and_recover() {
         .expect("out");
     factory.session.flush_interleaved_ore();
     let abandoned = take_frame(&mut factory.session);
-    assert!(!abandoned.frame_commit_token.load(Ordering::Acquire));
+    assert!(!abandoned.frame_commit_token.is_committed());
     drop(abandoned);
 
     let draws_before_recover = replay_counts.borrow().draws.get();
@@ -4484,7 +4509,7 @@ fn deferred_session_filter_and_shader_hook_bind_groups_cache_and_recover() {
     assert!(ww_rec >= 2, "recovery after abandoned resize must re-emit WrapCanvasView");
     replayer.replay_frame(&recovered, &mut sink);
     assert!(
-        recovered.frame_commit_token.load(Ordering::Acquire),
+        recovered.frame_commit_token.is_committed(),
         "recovered deferred filter frame must commit cleanly with 0 unresolved handles"
     );
     assert!(replay_counts.borrow().draws.get() > draws_before_recover);
@@ -4503,7 +4528,7 @@ fn deferred_session_filter_and_shader_hook_bind_groups_cache_and_recover() {
     assert_eq!(wb2, 0);
     assert_eq!(ww2, 0);
     replayer.replay_frame(&f_warm2, &mut sink);
-    assert!(f_warm2.frame_commit_token.load(Ordering::Acquire));
+    assert!(f_warm2.frame_commit_token.is_committed());
     drop(f_warm2);
 
     // --- Part B: Real DeferredSession + DeferredReplayer ShaderHookGpuCache ---
@@ -4630,7 +4655,7 @@ fn deferred_session_filter_and_shader_hook_bind_groups_cache_and_recover() {
     factory.session.flush_interleaved_ore();
     let hf0 = take_frame(&mut factory.session);
     replayer.replay_frame(&hf0, &mut sink);
-    assert!(hf0.frame_commit_token.load(Ordering::Acquire));
+    assert!(hf0.frame_commit_token.is_committed());
     drop(hf0);
     assert_eq!(Rc::strong_count(&layer_pooled), 1);
 
@@ -4649,7 +4674,7 @@ fn deferred_session_filter_and_shader_hook_bind_groups_cache_and_recover() {
         assert_eq!(wb, 0, "warm deferred ShaderHook LayerEffect must emit 0 MakeBindGroup");
         assert_eq!(ww, 0, "warm deferred ShaderHook LayerEffect must emit 0 WrapCanvasView");
         replayer.replay_frame(&hfw, &mut sink);
-        assert!(hfw.frame_commit_token.load(Ordering::Acquire));
+        assert!(hfw.frame_commit_token.is_committed());
         assert!(replay_counts.borrow().draws.get() > draws_before);
         drop(hfw);
         assert_eq!(Rc::strong_count(&layer_pooled), 1);

@@ -6,12 +6,168 @@
 use std::{
     cell::RefCell,
     rc::{Rc, Weak},
+    sync::{
+        Arc, Weak as SyncWeak,
+        atomic::{AtomicU8, AtomicUsize, Ordering},
+    },
 };
 
 use crate::{
     ColorInt, Factory, GUARANTEED_TEXTURE_SIZE, PersistentFactoryWeak, RenderCanvas, RenderImage,
     Renderer,
 };
+
+/// Tri-state deferred frame completion and in-flight lease token.
+///
+/// Separates two distinct lifecycle questions that an `AtomicBool` conflates:
+/// - **Committed** (`is_committed()`): whether the deferred frame's ORE work
+///   replayed and submitted cleanly, so GPU pipelines, views, BindGroups, and
+///   static filter caches created in that frame may be trusted on later frames.
+/// - **In-flight** (`is_in_flight()`): whether the deferred frame is still open
+///   for recording or awaiting replay, so `OffscreenTargetPool` must keep any
+///   canvas written or sampled during that frame pinned against reuse/aliasing.
+///
+/// External caches may hold strong `Arc<DeferredFrameCommitToken>` references
+/// to inspect `is_committed()` across frames without ever pinning pooled
+/// canvases after frame completion or abandonment, because the deferred frame
+/// producer (`DeferredSession` / `DeferredFrame`) holds a
+/// [`DeferredFrameProducerGuard`] that transitions `PENDING -> ABANDONED` on
+/// drop if the frame never commits.
+#[derive(Debug)]
+pub struct DeferredFrameCommitToken {
+    state: AtomicU8,
+    active_producers: AtomicUsize,
+}
+
+impl DeferredFrameCommitToken {
+    const STATE_PENDING: u8 = 0;
+    const STATE_COMMITTED: u8 = 1;
+    const STATE_ABANDONED: u8 = 2;
+
+    /// Creates a new pending (in-flight, uncommitted) deferred frame token.
+    #[inline]
+    pub fn new_pending() -> Self {
+        Self {
+            state: AtomicU8::new(Self::STATE_PENDING),
+            active_producers: AtomicUsize::new(0),
+        }
+    }
+
+    /// Creates an already-committed deferred frame token (primarily for tests).
+    #[inline]
+    pub fn new_committed() -> Self {
+        Self {
+            state: AtomicU8::new(Self::STATE_COMMITTED),
+            active_producers: AtomicUsize::new(0),
+        }
+    }
+
+    /// Returns `true` only once the deferred frame replayed and submitted cleanly.
+    #[inline]
+    pub fn is_committed(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::STATE_COMMITTED
+    }
+
+    /// Returns `true` while the deferred frame is still open for recording or
+    /// awaiting replay (neither committed nor abandoned).
+    #[inline]
+    pub fn is_in_flight(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::STATE_PENDING
+    }
+
+    /// Returns `true` when the deferred frame was abandoned or failed replay/submission.
+    #[inline]
+    pub fn is_abandoned(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::STATE_ABANDONED
+    }
+
+    /// Marks the deferred frame as cleanly committed (`is_committed() == true`,
+    /// `is_in_flight() == false`).
+    #[inline]
+    pub fn mark_committed(&self) {
+        self.state.store(Self::STATE_COMMITTED, Ordering::Release);
+    }
+
+    /// Marks the deferred frame as abandoned/failed (`is_committed() == false`,
+    /// `is_in_flight() == false`), immediately unpinning any pooled canvases
+    /// regardless of external strong references held by caches.
+    #[inline]
+    pub fn mark_abandoned(&self) {
+        self.state.store(Self::STATE_ABANDONED, Ordering::Release);
+    }
+
+    /// Completes replay of the deferred frame, marking it committed on `true`
+    /// and abandoned on `false`.
+    #[inline]
+    pub fn finish(&self, committed: bool) {
+        if committed {
+            self.mark_committed();
+        } else {
+            self.mark_abandoned();
+        }
+    }
+}
+
+impl Default for DeferredFrameCommitToken {
+    fn default() -> Self {
+        Self::new_pending()
+    }
+}
+
+/// RAII producer guard owning the in-flight lifetime of a
+/// [`DeferredFrameCommitToken`].
+///
+/// Held by the active recording `DeferredSession` and cloned into any
+/// snapshotted `DeferredFrame`. When the last producer guard for a frame drops
+/// while the token is still `PENDING`, it transitions the token to `ABANDONED`
+/// (without ever overwriting `COMMITTED`) so pooled canvases release on the
+/// next frame even when culled caches retain strong token references.
+pub struct DeferredFrameProducerGuard {
+    token: Arc<DeferredFrameCommitToken>,
+}
+
+impl DeferredFrameProducerGuard {
+    pub fn new() -> Self {
+        let token = Arc::new(DeferredFrameCommitToken {
+            state: AtomicU8::new(DeferredFrameCommitToken::STATE_PENDING),
+            active_producers: AtomicUsize::new(1),
+        });
+        Self { token }
+    }
+
+    #[inline]
+    pub fn token(&self) -> Arc<DeferredFrameCommitToken> {
+        Arc::clone(&self.token)
+    }
+}
+
+impl Default for DeferredFrameProducerGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for DeferredFrameProducerGuard {
+    fn clone(&self) -> Self {
+        self.token.active_producers.fetch_add(1, Ordering::Relaxed);
+        Self {
+            token: Arc::clone(&self.token),
+        }
+    }
+}
+
+impl Drop for DeferredFrameProducerGuard {
+    fn drop(&mut self) {
+        if self.token.active_producers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _ = self.token.state.compare_exchange(
+                DeferredFrameCommitToken::STATE_PENDING,
+                DeferredFrameCommitToken::STATE_ABANDONED,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
+    }
+}
 
 pub type OreContextHandle = Rc<RefCell<dyn nux_ore_metal::context::ContextApi>>;
 pub type WeakOreContextHandle = Weak<RefCell<dyn nux_ore_metal::context::ContextApi>>;
@@ -138,17 +294,17 @@ pub trait DeferredCanvasHost {
         None
     }
 
-    /// Returns a shared completion token for the currently recording deferred
-    /// frame when recorded GPU work executes later during replay (`None` for
-    /// immediate backends whose GPU work has already executed inline).
+    /// Returns a shared completion & lease token for the currently recording
+    /// deferred frame when recorded GPU work executes later during replay
+    /// (`None` for immediate backends whose GPU work has already executed inline).
     ///
-    /// The token starts `false` and transitions to `true` only once the
-    /// recorded frame's ORE work has replayed and submitted cleanly. Abandoned
-    /// or failed frames leave (or reset) the token `false`, so cached filter
-    /// outputs never trust unrendered textures on subsequent frames.
-    fn deferred_frame_commit_token(
-        &self,
-    ) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    /// The token starts pending (`is_in_flight() == true`, `is_committed() == false`),
+    /// transitions to committed (`is_committed() == true`, `is_in_flight() == false`)
+    /// only once the recorded frame's ORE work replays and submits cleanly, and
+    /// transitions to abandoned (`is_committed() == false`, `is_in_flight() == false`)
+    /// on frame drop/reset/replay failure/submission failure so pooled canvases
+    /// never stay pinned across abandoned frames.
+    fn deferred_frame_commit_token(&self) -> Option<Arc<DeferredFrameCommitToken>> {
         None
     }
 
@@ -303,10 +459,15 @@ pub trait RenderCanvasPool {
     /// When `domain` is supplied (or the pool is bound to a concrete render
     /// domain), implementations MUST discard canvases whose originating domain
     /// does not match the pool's active render domain.
+    ///
+    /// When `commit_token` refers to an open/in-flight deferred frame that read
+    /// or wrote `canvas`, implementations MUST retain the canvas in `in_use`
+    /// (never `available`) until that deferred frame commits or is abandoned.
     fn recycle_retained_canvas(
         &mut self,
         canvas: RenderCanvasHandle,
         domain: Option<&CanvasDomainTag>,
+        commit_token: Option<SyncWeak<DeferredFrameCommitToken>>,
     );
 }
 

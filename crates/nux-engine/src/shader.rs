@@ -3176,17 +3176,23 @@ impl ShaderTable {
                 if !entry_dirty
                     && let Some(ref ore) = ore_opt
                     && let Some(ref key) = candidate_key
-                    && let Some(entry) = self.shaders.get(id.as_usize())
+                    && let Some(entry) = self.shaders.get_mut(id.as_usize())
                     && entry
                         .last_cached_render
                         .as_ref()
                         .is_some_and(|cached| cached.matches(ore, key))
                     && entry.surface_state.active_dimensions() == Some((pixel_w, pixel_h))
                     && entry.surface_state.backing_dimensions() == Some((pixel_w, pixel_h))
-                    && let Some(canvas) = entry.surface_state.current_canvas()
+                    && let Some(canvas) = entry.surface_state.current_canvas().cloned()
                 {
-                    factory.ensure_canvas_backing(canvas);
-                    final_canvas = Some(canvas.clone());
+                    let current_token = factory
+                        .canvas_content_host()
+                        .and_then(|h| h.borrow().deferred_frame_commit_token());
+                    entry
+                        .surface_state
+                        .record_deferred_use(current_token.as_ref());
+                    factory.ensure_canvas_backing(&canvas);
+                    final_canvas = Some(canvas);
                     active_dims = Some((pixel_w, pixel_h));
                     used_cached_render = true;
                     new_cache_entry = candidate_key;
