@@ -499,6 +499,9 @@ pub enum Pattern {
     NotGiven,
     /// `case some(v)`, the case where the value is there.
     Else,
+    /// `case "a"` or `case "a", "b"` on a closed `enum<…>`: the enum id and
+    /// each matched member's position in its set ([`Checked::sets`]).
+    Enum { of: EnumId, values: Vec<usize> },
 }
 
 /// Whether lines of steps hold a `let` that waits for an answer, at any

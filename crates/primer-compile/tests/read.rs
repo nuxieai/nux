@@ -60,17 +60,22 @@ fn a_length_in_rem_is_one_value() {
 #[test]
 fn otherwise_is_the_loosest_operator() {
     assert_eq!(tree(&expr("a or b ?? c and d")), "(?? (or a b) (and c d))");
+    assert_eq!(tree(&expr("a ?? b ?? c")), "(?? a (?? b c))");
     assert_eq!(tree(&expr("not (device.onLine ?? false)")), "(not (?? (. device onLine) false))");
 }
 
-/// `c ? a : b` is the loosest form, looser than `??`, and the values on
-/// each side of `:` are whole values, so a choice after `:` chooses again
-/// and one between `?` and `:` is read whole.
+/// `c ? a : b` is the loosest form, looser than `??` (which requires explicit
+/// parentheses when mixed directly with `? :`), and the values on each side
+/// of `:` are whole values, so a choice after `:` chooses again and one
+/// between `?` and `:` is read whole.
 #[test]
 fn a_choice_is_looser_than_otherwise_and_nests_to_the_right() {
-    let value = expr("a ?? b ? c : d");
+    let value = expr("(a ?? b) ? c : d");
     assert_eq!(tree(&value), "(if (?? a b) c d)");
-    assert_eq!(value.span, span(1, 12, 1, 26));
+    assert_eq!(value.span, span(1, 12, 1, 28));
+    assert!(common::read_placed("component Root\n  derive x = a ?? b ? c : d\n").refusals.iter().any(|r| r.id == "syntax.expected"));
+    assert!(common::read_placed("component Root\n  derive x = c ? a : b ?? d\n").refusals.iter().any(|r| r.id == "syntax.expected"));
+    assert_eq!(tree(&expr("c ? a : (b ?? d)")), "(if c a (?? b d))");
     assert_eq!(tree(&expr("a ? b : c ? d : e")), "(if a b (if c d e))");
     assert_eq!(tree(&expr("a ? b ? c : d : e")), "(if a (if b c d) e)");
     assert_eq!(tree(&expr("a or b ? n + 1 : n * 2")), "(if (or a b) (+ n 1) (* n 2))");

@@ -896,6 +896,17 @@ impl<'p> Emit<'p> {
                             out.push_str(words::REST);
                             out.push_str(words::CLOSE);
                         }
+                        Pattern::Enum { of, values } => {
+                            let members = self.program.members(*of);
+                            for (vi, &v) in self.m().each(values.iter().enumerate()) {
+                                if vi > 0 {
+                                    out.push_str(words::COMMA);
+                                    out.push(' ');
+                                }
+                                let shown = members.get(v).and_then(|m| words::quoted(m)).unwrap_or_else(|| words::REST.to_string());
+                                out.push_str(&shown);
+                            }
+                        }
                     }
                     out.push(' ');
                     out.push_str(words::LAMBDA);

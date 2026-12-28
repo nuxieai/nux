@@ -8,7 +8,7 @@ pub(crate) const ORDER: u32 = 14;
 pub const MATCH_NOT_EXHAUSTIVE: Kind = Kind {
     id: "match.not_exhaustive",
     unit: Unit::Place,
-    rule: "A `match` covers both cases of an `option<T>`: `case some(v)` and `case none`.",
+    rule: "A `match` covers every case: both `case some(v)` and `case none` for an `option<T>`, or every declared value of a closed `enum<…>`.",
     fix: "Add the missing case.",
     wrong: wrong(main!("\
 component App

@@ -3,11 +3,11 @@
 main.pr:53:5 event.away
   53 |     start
      |     ^^^^^
-  `gift_received` is an `event server`, which can arrive while she is away, and what `on gift_received` runs needs `ui` or `device` without a `within <duration>` window
+  `gift_received` is an `event server`, which can arrive while she is away, and what `on gift_received` runs needs `ui` or `client` without a `within <duration>` window
   fix: Add `needs ui  within <dur>` (and optional `else <fallback>`) on the `on` line, or set state and present from a `change(...)` task.
-  main.pr:55:10 `start` needs `ui` or `device`
+  main.pr:55:10 `start` needs `ui` or `client`
 
-event.away: An `event server` can arrive while the person is away, so its action cannot need `ui` or `device` unless the `on` line declares a finite `within <dur>` delivery window.
+event.away: An `event server` can arrive while the person is away, so its action cannot need `ui` or `client` unless the `on` line declares a finite `within <dur>` delivery window.
 
 1 refusal. Read and checked; the plan is written once this is fixed.
 `nux explain event.away` shows a program refused with that id and the same program corrected.

@@ -232,6 +232,7 @@ fn shipped(site: Site, kind: Kind) -> Option<(Kind, String)> {
             let (name, declared) = match declaration {
                 Declaration::Component(declared) => (&declared.name, Kind::Component),
                 Declaration::Shape(declared) => (&declared.name, Kind::Shape),
+                Declaration::TypeAlias(declared) => (&declared.name, Kind::Shape),
                 Declaration::Resource(declared) => (&declared.name, Kind::Resource),
                 Declaration::Send(declared) => (&declared.name, if declared.answer.is_some() { Kind::Answered } else { Kind::Told }),
                 Declaration::Function(declared) => (&declared.name, Kind::Function),

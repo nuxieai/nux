@@ -4,6 +4,37 @@ use crate::refusals::File;
 
 use super::Program;
 
+/// Structural `type` aliases, exhaustive enum `match`, and `?.` / `??`.
+pub(super) const TYPE_ALIASES_AND_COALESCE: Program = Program {
+    files: &[File {
+        path: "main.pr",
+        text: "\
+type Status = enum<\"draft\", \"running\", \"paused\">
+
+shape Detail
+  note: option<string>
+
+event client opened()
+
+component App
+  state status: Status = \"draft\"
+  state detail: option<Detail> = none
+  derive label =
+    match status
+      case \"draft\" => \"Draft\"
+      case \"running\", \"paused\" => \"Active\"
+  derive summary = detail?.note ?? label
+  on opened
+    done
+  action done
+    exit
+",
+    }],
+    root: "main",
+    assets: &[],
+    drawings: &[],
+};
+
 /// Explicit `export`, `export use`, and `use ... as ...` aliases across files.
 pub(super) const EXPORTS_AND_ALIASES: Program = Program {
     files: &[

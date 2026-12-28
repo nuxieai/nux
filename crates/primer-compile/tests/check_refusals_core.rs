@@ -311,6 +311,13 @@ fn every_edit_given_checks_clean_in_every_shape() {
         vec![],
         Given::None,
     );
+    view(
+        "view.match",
+        "the value an element shows on an enum",
+        "    text id=\"feeling\"\n      match mood\n        case \"calm\" => \"Calm\"\n        case \"busy\" => \"Busy\"".to_string(),
+        vec![],
+        Given::None,
+    );
     // A case of a `match` on an option written as it once was, beside one
     // written as it is now: in an action, in a value and in a view, with
     // `:`, `->` or its lines beneath it, with `case` and without. A case
@@ -330,6 +337,14 @@ fn every_edit_given_checks_clean_in_every_shape() {
     case_form("in a view", ACTION, "    column\n      match picked\n        none -> text \"None\"\n        case some(p) => text \"Some\"", Given::Edit);
     case_form("in a view, its element beneath a `:`", ACTION, "    column\n      match picked\n        case none:\n          text \"None\"\n        case some(p) => text \"Some\"", Given::Edit);
     case_form("a case that names a value", "    match maybe\n      case none => n = 1\n      1 -> n = 2", VIEW, Given::None);
+    case_form("an enum's elements", ACTION, "    column\n      match mood\n        \"calm\" -> text \"Calm\"\n        case \"busy\" => text \"Busy\"", Given::Edit);
+    case_form("an enum's elements, one beneath each case", ACTION, "    column\n      match mood\n        \"calm\"\n          text \"Calm\"\n        case \"busy\"\n          text \"Busy\"", Given::Edit);
+    case_form(
+        "an enum's case of an element holding another",
+        ACTION,
+        "    column\n      match mood\n        \"calm\"\n          column\n            text \"Calm\"\n        case \"busy\" => text \"Busy\"",
+        Given::Edit,
+    );
     // A `match` on a value that is never `none`: in an action, in a value
     // and in a view, its edit given only where it is written simply (its
     // value matched a name or fields of one, not a boolean, every case one
@@ -379,18 +394,6 @@ fn every_edit_given_checks_clean_in_every_shape() {
     );
     by_value("a number's value with `else`", "    let x =\n      match n\n        1 -> 10\n        2 -> 20\n        else -> 0\n    n = x", VIEW, Given::Edit);
     by_value("a number's value with no `else`", "    let x =\n      match n\n        1 -> 10\n        2 -> 20\n    n = x", VIEW, Given::None);
-    by_value("an enum's elements", ACTION, "    column\n      match mood\n        \"calm\" -> text \"Calm\"\n        \"busy\" -> text \"Busy\"", Given::Edit);
-    by_value("an enum's elements with `else`", ACTION, "    column\n      match mood\n        \"calm\" -> text \"Calm\"\n        else -> text \"Other\"", Given::Edit);
-    by_value("an enum's elements, one beneath each case", ACTION, "    column\n      match mood\n        \"calm\"\n          text \"Calm\"\n        \"busy\"\n          text \"Busy\"", Given::Edit);
-    by_value(
-        "an enum's case of an element holding another",
-        ACTION,
-        "    column\n      match mood\n        \"calm\"\n          column\n            text \"Calm\"\n        \"busy\" -> text \"Busy\"",
-        Given::None,
-    );
-    by_value("an enum's one element", ACTION, "    column\n      match mood\n        \"calm\" -> text \"Calm\"", Given::None);
-    by_value("an enum's case of two elements", ACTION, "    column\n      match mood\n        \"calm\"\n          text \"Calm\"\n          text \"Still\"\n        \"busy\" -> text \"Busy\"", Given::None);
-    by_value("the value an element shows", ACTION, "    text id=\"feeling\"\n      match mood\n        \"calm\" -> \"Calm\"\n        \"busy\" -> \"Busy\"", Given::None);
     let mut failures = Vec::new();
     for (id, what, source, others, given) in &shapes {
         let refusals = match support::checked(&[("main.pr", source.as_str())], "main") {
@@ -441,45 +444,42 @@ fn with_status(members: &str) -> String {
     format!("{BASE}  state wanted: enum<\"completed\", \"failed\"> = \"completed\"\n{members}")
 }
 
-/// A `match` on an enum value is refused for choosing by a value, as a
-/// value, as lines, as elements and as the value an element shows. Its
-/// cases are compared as quoted text, so a state named like a case,
-/// `failed`, hides nothing: the program with that state and the program
-/// with it named apart are each given the fix that writes the comparison,
-/// `wanted == "failed"`, and, but for the value shown, the edit, which
-/// checks clean.
+/// A `match` on an enum value with bare member names is refused with
+/// `match.case_form` and given an edit that writes `case "…"` (quoted),
+/// even when a state shares a case's name (`failed`), and applying every
+/// offered edit checks clean.
 #[test]
 fn a_case_word_a_state_names_is_compared_quoted() {
     let forms = [
-        ("a value", "  derive d =\n    match wanted\n      failed -> 1\n      completed -> 2\n", true),
-        ("lines", "  state n = 0\n  action pick\n    match wanted\n      failed -> n = 1\n      completed -> n = 2\n", true),
-        ("elements", "  view\n    column\n      match wanted\n        failed -> text \"Failed\"\n        completed -> text \"Done\"\n", true),
-        ("the value an element shows", "  view\n    text id=\"said\"\n      match wanted\n        failed -> \"Failed\"\n        completed -> \"Done\"\n", false),
+        ("a value", "  derive d =\n    match wanted\n      failed -> 1\n      completed -> 2\n"),
+        ("lines", "  state n = 0\n  action pick\n    match wanted\n      failed -> n = 1\n      completed -> n = 2\n"),
+        ("elements", "  view\n    column\n      match wanted\n        failed -> text \"Failed\"\n        completed -> text \"Done\"\n"),
     ];
-    for (what, members, edited) in forms {
+    for (what, members) in forms {
         for state in ["failed", "went_wrong"] {
             let source = with_status(&format!("  state {state} = false\n{members}"));
             let refusals = refusals_of(&[("main.pr", &source)]);
-            let [refusal] = refusals.as_slice() else { panic!("{what}, {state}: one refusal, not {refusals:#?}") };
-            assert_eq!(refusal.id, "match.subject", "{what}, {state}");
-            assert!(refusal.fix.contains("wanted == \"failed\""), "{what}, {state}: {refusal:#?}");
-            match (&refusal.write, edited) {
-                (Some(edit), true) => clean(&[("main.pr", &applied(&source, &edit.at, &edit.text))]),
-                (None, false) => {}
-                (write, _) => panic!("{what}, {state}: {write:?}"),
-            }
+            assert_eq!(refusals.len(), 2, "{what}, {state}: two case_form refusals, not {refusals:#?}");
+            assert!(refusals.iter().all(|r| r.id == "match.case_form"), "{what}, {state}: {refusals:#?}");
+            assert!(refusals[0].fix.contains("case \"failed\" =>"), "{what}, {state}: {refusals:#?}");
+            let mut edits: Vec<_> = refusals.iter().filter_map(|r| r.write.clone()).collect();
+            assert_eq!(edits.len(), 2, "{what}, {state}: expected edits for both cases");
+            edits.sort_by_key(|e| (e.at.start.line, e.at.start.column));
+            let fixed = edits.iter().rev().fold(source, |text, edit| applied(&text, &edit.at, &edit.text));
+            clean(&[("main.pr", &fixed)]);
         }
     }
 }
 
-/// A `match` of four cases, as a value and as lines: the fix writes every
-/// case, the value's whole choice and the lines' `else if` for each case
-/// between the next and the last, and the edit, put in place, checks clean.
+/// A `match` of four cases on a non-enum value (`string`), as a value and
+/// as lines: the fix writes every case, the value's whole choice and the
+/// lines' `else if` for each case between the next and the last, and the
+/// edit, put in place, checks clean.
 #[test]
 fn a_match_of_four_cases_is_written_whole() {
-    let size = "  state size: enum<\"tiny\", \"small\", \"medium\", \"large\"> = \"tiny\"\n";
-    let value = format!("{BASE}{size}  derive d =\n    match size\n      \"tiny\" -> 1\n      \"small\" -> 2\n      \"medium\" -> 3\n      \"large\" -> 4\n");
-    let lines = format!("{BASE}{size}  state n = 0\n  action pick\n    match size\n      tiny -> n = 1\n      small -> n = 2\n      medium -> n = 3\n      large -> n = 4\n");
+    let size = "  state size: string = \"tiny\"\n";
+    let value = format!("{BASE}{size}  derive d =\n    match size\n      \"tiny\" -> 1\n      \"small\" -> 2\n      \"medium\" -> 3\n      else -> 4\n");
+    let lines = format!("{BASE}{size}  state n = 0\n  action pick\n    match size\n      \"tiny\" -> n = 1\n      \"small\" -> n = 2\n      \"medium\" -> n = 3\n      else -> n = 4\n");
     let fixes = [
         (value, "Choose with `?` and `:`: `size == \"tiny\" ? 1 : size == \"small\" ? 2 : size == \"medium\" ? 3 : 4`."),
         (
@@ -502,26 +502,26 @@ fn a_match_of_four_cases_is_written_whole() {
 /// so it is given no edit; nor is one with a comment inside the brackets.
 #[test]
 fn a_match_in_brackets_over_two_lines_is_read_where_it_stands() {
-    let value_fix ="Choose with `?` and `:`: `size == \"tiny\" ? 1 : 2`.";
+    let value_fix = "Choose with `?` and `:`: `size == \"tiny\" ? 1 : 2`.";
     let lines_fix = "Write `if size == \"tiny\"` in place of `match size`, and `else` in place of the next case, each with its lines beneath it.";
     // What is written, the fix, and whether an edit is offered (`None`:
     // either, so long as one offered checks clean).
     let forms = [
-        ("a value, its value matched", "  derive d =\n    match (\n      size)\n      tiny -> 1\n      small -> 2\n", value_fix, Some(false)),
-        ("a value, a case's value", "  derive d =\n    match size\n      tiny -> (\n        1)\n      small -> 2\n", value_fix, Some(false)),
-        ("lines, their value matched", "  state n = 0\n  action pick\n    match (\n      size)\n      tiny -> n = 1\n      small -> n = 2\n", lines_fix, Some(false)),
-        ("lines, a case's line", "  state n = 0\n  action pick\n    match size\n      tiny -> n = (\n        1)\n      small -> n = 2\n", lines_fix, Some(false)),
+        ("a value, its value matched", "  derive d =\n    match (\n      size)\n      \"tiny\" -> 1\n      else -> 2\n", value_fix, Some(false)),
+        ("a value, a case's value", "  derive d =\n    match size\n      \"tiny\" -> (\n        1)\n      else -> 2\n", value_fix, Some(false)),
+        ("lines, their value matched", "  state n = 0\n  action pick\n    match (\n      size)\n      \"tiny\" -> n = 1\n      else -> n = 2\n", lines_fix, Some(false)),
+        ("lines, a case's line", "  state n = 0\n  action pick\n    match size\n      \"tiny\" -> n = (\n        1)\n      else -> n = 2\n", lines_fix, Some(false)),
         // A comment inside the brackets, which an edit would lose: none.
-        ("a value, a comment by its value matched", "  derive d =\n    match (\n      // the size chosen\n      size)\n      tiny -> 1\n      small -> 2\n", value_fix, Some(false)),
-        ("lines, a comment by their value matched", "  state n = 0\n  action pick\n    match (\n      // the size chosen\n      size)\n      tiny -> n = 1\n      small -> n = 2\n", lines_fix, Some(false)),
+        ("a value, a comment by its value matched", "  derive d =\n    match (\n      // the size chosen\n      size)\n      \"tiny\" -> 1\n      else -> 2\n", value_fix, Some(false)),
+        ("lines, a comment by their value matched", "  state n = 0\n  action pick\n    match (\n      // the size chosen\n      size)\n      \"tiny\" -> n = 1\n      else -> n = 2\n", lines_fix, Some(false)),
     ];
     for (what, members, fix, edited) in forms {
-        let source = format!("{BASE}  state size: enum<\"tiny\", \"small\"> = \"tiny\"\n{members}");
+        let source = format!("{BASE}  state size: string = \"tiny\"\n{members}");
         let refusals = refusals_of(&[("main.pr", &source)]);
         let [refusal] = refusals.as_slice() else { panic!("{what}: one refusal, not {refusals:#?}") };
         assert_eq!(
             (refusal.id, refusal.message.as_str(), refusal.fix.as_str()),
-            ("match.subject", "a `match` takes a value that may be `none`, and `size` is an `enum<\"tiny\", \"small\">`", fix),
+            ("match.subject", "a `match` takes an `option<T>` or closed `enum<…>`, and `size` is a `string`", fix),
             "{what}"
         );
         if let Some(edited) = edited {

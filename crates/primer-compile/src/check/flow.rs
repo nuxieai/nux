@@ -955,23 +955,8 @@ impl<'a> Checker<'a> {
                     self.sets(cx, name, *span);
                 }
                 syn::Step::If { span, condition, then, otherwise, comments: _ } => {
-                    let condition_expr = self.condition(cx, condition, Condition::Step);
-                    let mut checked = Vec::new();
-                    checks(condition, &condition_expr, &mut checked);
-                    let outer = cx.checked.len();
-                    // The two arms never both run, so each starts from what
-                    // was set above this `if`, and a path either arm sets is
-                    // set for the lines after it.
-                    let above: Vec<Option<(Span, Span)>> = self.meter.each(&cx.checked).map(|checked| checked.set).collect();
-                    cx.checked.extend(self.meter.each(checked).map(|path| Checked { path, set: None }));
-                    let then = self.steps(cx, then, work);
-                    cx.checked.truncate(outer);
-                    let in_then: Vec<Option<(Span, Span)>> = self.meter.each(cx.checked.iter_mut().zip(above)).map(|(checked, above)| std::mem::replace(&mut checked.set, above)).collect();
-                    let otherwise = otherwise.as_ref().map(|otherwise| self.steps(cx, &otherwise.steps, work));
-                    for (checked, in_then) in self.meter.each(cx.checked.iter_mut().zip(in_then)) {
-                        checked.set = in_then.or(checked.set);
-                    }
-                    out.push(Step::If { span: *span, condition: condition_expr, then, otherwise });
+                    let step = self.if_step(cx, *span, condition, then, otherwise.as_ref(), work);
+                    out.push(step);
                 }
                 syn::Step::Match { span, value, cases, broken, chooser, comments: _ } => {
                     if let Some(step) = self.step_match(cx, *span, value, cases, *broken, chooser, work) {
@@ -1022,7 +1007,38 @@ impl<'a> Checker<'a> {
         (out, lets)
     }
 
+    /// `if <condition>` inside an action or send steps.
+    #[inline(never)]
+    fn if_step(
+        &mut self,
+        cx: &mut Cx<'a>,
+        span: Span,
+        condition: &'a syn::Expr,
+        then: &'a [syn::Step],
+        otherwise: Option<&'a syn::Steps>,
+        work: &mut ActionWork,
+    ) -> Step {
+        let condition_expr = self.condition(cx, condition, Condition::Step);
+        let mut checked = Vec::new();
+        checks(condition, &condition_expr, &mut checked);
+        let outer = cx.checked.len();
+        // The two arms never both run, so each starts from what
+        // was set above this `if`, and a path either arm sets is
+        // set for the lines after it.
+        let above: Vec<Option<(Span, Span)>> = self.meter.each(&cx.checked).map(|checked| checked.set).collect();
+        cx.checked.extend(self.meter.each(checked).map(|path| Checked { path, set: None }));
+        let then = self.steps(cx, then, work);
+        cx.checked.truncate(outer);
+        let in_then: Vec<Option<(Span, Span)>> = self.meter.each(cx.checked.iter_mut().zip(above)).map(|(checked, above)| std::mem::replace(&mut checked.set, above)).collect();
+        let otherwise = otherwise.map(|otherwise| self.steps(cx, &otherwise.steps, work));
+        for (checked, in_then) in self.meter.each(cx.checked.iter_mut().zip(in_then)) {
+            checked.set = in_then.or(checked.set);
+        }
+        Step::If { span, condition: condition_expr, then, otherwise }
+    }
+
     /// `haptic <preset-expr> [intensity=<number-expr>]` inside an action.
+    #[inline(never)]
     fn haptic_step(
         &mut self,
         cx: &mut Cx<'a>,
@@ -1217,6 +1233,7 @@ impl<'a> Checker<'a> {
     /// cases the reader refused (`broken`) is not refused for a case left
     /// out. A `match` on a value that is never `none` is refused once its
     /// cases' lines are checked ([`Checker::by_value`]).
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn step_match(
         &mut self,

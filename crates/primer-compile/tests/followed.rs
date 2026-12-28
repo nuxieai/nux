@@ -696,20 +696,18 @@ fn place(by: Written) -> Case {
         W::SomeOfOption => derive_row("option.nested", "some(maybe)", &["maybe".into()]).into(),
         W::FirstNotList => derive_row("type.mismatch", "first(n)", &["first(names)".into()]).into(),
         W::MapNoAt => derive_row("map.no_at", "price_of.at(size)", &["price_of[size]".into()]).into(),
-        W::Fallback => Case::Rows(vec![
-            derive_row("option.fallback", "maybe ?? 0", &["match maybe { case some(maybe) => maybe, case none => 0 }".into()]).what("of a name"),
-            maybe_row("option.fallback", "of a field read with `?.`", "offer?.amount ?? 0", &["match offer { case some(offer) => offer.amount, case none => 0 }".into()]),
-        ]),
         W::FallbackNever => Case::Rows(vec![
-            derive_row("option.fallback", "n ?? 0", &["n".into()]).what("of a plain value"),
-            derive_row("option.fallback", "n ?? maybe", &["some(n)".into()]).what("of a plain value with an option right"),
-            derive_row("option.fallback", "n ?? seen", &["n".into()]).what("of a plain value with a mismatched option right"),
-            derive_row("option.fallback", "price?.amount ?? 0", &["price.amount".into()]).what("of a plain field read with `?.`"),
-            derive_row("option.fallback", "price?.amount ?? maybe", &["some(price.amount)".into()]).what("of a plain field read with `?.` and an option right"),
-            derive_row("option.fallback", "price?.amount ?? seen", &["price.amount".into()]).what("of a plain field read with `?.` and a mismatched option right"),
+            derive_row("optional.coalesce_subject", "n ?? 0", &["n".into()]).what("of a plain value"),
+            derive_row("optional.coalesce_subject", "n ?? maybe", &["some(n)".into()]).what("of a plain value with an option right"),
+            derive_row("optional.coalesce_subject", "n ?? seen", &["n".into()]).what("of a plain value with a mismatched option right"),
         ]),
-        W::QuestionDot => maybe_row("option.question_dot", "a field", "offer?.amount", &["match offer { case some(offer) => some(offer.amount), case none => none }".into()]).into(),
         W::QuestionDotNever => derive_row("option.question_dot", "price?.amount", &["price.amount".into()]).into(),
+        W::MatchUnknownCase => derive_row(
+            "match.unknown_case",
+            "match size { case \"smal\" => 1, case \"large\" => 2 }",
+            &["match size { case \"small\" => 1, case \"large\" => 2 }".into()],
+        )
+        .into(),
         W::ValueNeeded => Row::main("option.value_needed", line("maybe = 2")).or(&[("maybe = 2", "maybe = some(2)")]).into(),
         W::ComparedNeedsSome => derive_row("option.value_needed", "maybe == 2", &["maybe == some(2)".into()]).into(),
         W::ListIndex => Case::Rows(vec![
@@ -2897,7 +2895,6 @@ fn case_forms() -> Vec<Row> {
 fn subject_rows() -> Vec<Row> {
     let mut rows = Vec::new();
     let values: &[(&str, &str, &str)] = &[
-        ("an enum's value", "match size\n      \"small\" -> 1\n      \"large\" -> 2", "size == \"small\" ? 1 : 2"),
         ("text", "match note\n      \"a\" -> 1\n      else -> 2", "note == \"a\" ? 1 : 2"),
         ("a number", "match n\n      1 -> 1\n      else -> 2", "n == 1 ? 1 : 2"),
         ("a boolean", "match flag\n      true -> 1\n      false -> 2", "flag ? 1 : 2"),
@@ -2913,7 +2910,6 @@ fn subject_rows() -> Vec<Row> {
         );
     }
     let lines: &[(&str, &str, &str)] = &[
-        ("an enum's value", "match size\n      \"small\" -> n = 1\n      \"large\" -> n = 2", "if size == \"small\"\n      n = 1\n    else\n      n = 2"),
         ("a boolean", "match flag\n      true -> n = 1\n      false -> n = 2", "if flag\n      n = 1\n    else\n      n = 2"),
         ("a boolean, `true` alone", "match flag\n      true -> n = 1", "if flag\n      n = 1"),
         ("a boolean, `false` alone", "match flag\n      false -> n = 2", "if not flag\n      n = 2"),
@@ -2937,21 +2933,21 @@ fn subject_rows() -> Vec<Row> {
                 .or(&[(&format!("    {wrong}\n"), &format!("    {way}\n"))]),
         );
     }
-    let sized = ("  action pick\n", "  state size: enum<\"small\", \"large\"> = \"small\"\n  action pick\n");
+    let noted = ("  action pick\n", "  state note = \"a\"\n  action pick\n");
     rows.push(
-        Row::main("match.subject", base(&[sized, (CARD_VIEW, "  view\n    match size\n      \"small\" -> text \"Small\"\n      \"large\" -> text \"Large\"\n")]))
-            .what("elements chosen by an enum's value")
+        Row::main("match.subject", base(&[noted, (CARD_VIEW, "  view\n    match note\n      \"a\" -> text \"A\"\n      else -> text \"Other\"\n")]))
+            .what("elements chosen by text")
             .or(&[(
-                "    match size\n      \"small\" -> text \"Small\"\n      \"large\" -> text \"Large\"\n",
-                "    if size == \"small\"\n      text \"Small\"\n    else\n      text \"Large\"\n",
+                "    match note\n      \"a\" -> text \"A\"\n      else -> text \"Other\"\n",
+                "    if note == \"a\"\n      text \"A\"\n    else\n      text \"Other\"\n",
             )]),
     );
     rows.push(
-        Row::main("match.subject", base(&[sized, ("      text title\n", "      text id=\"sized\"\n        match size\n          \"small\" -> \"Small\"\n          \"large\" -> \"Large\"\n")]))
-            .what("values a view's cases give, chosen by an enum's value")
+        Row::main("match.subject", base(&[noted, ("      text title\n", "      text id=\"sized\"\n        match note\n          \"a\" -> \"A\"\n          else -> \"Other\"\n")]))
+            .what("values a view's cases give, chosen by text")
             .or(&[(
-                "      text id=\"sized\"\n        match size\n          \"small\" -> \"Small\"\n          \"large\" -> \"Large\"\n",
-                "      text (size == \"small\" ? \"Small\" : \"Large\") id=\"sized\"\n",
+                "      text id=\"sized\"\n        match note\n          \"a\" -> \"A\"\n          else -> \"Other\"\n",
+                "      text (note == \"a\" ? \"A\" : \"Other\") id=\"sized\"\n",
             )]),
     );
     rows

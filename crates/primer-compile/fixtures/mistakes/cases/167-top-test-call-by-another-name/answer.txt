@@ -11,7 +11,7 @@ main.test.pr:81:22 test.call
      |                      ^^^^^^^
   `finish_signup` has no parameter `address`; the one parameter of `finish_signup` is `email`
   fix: Give only the parameters `finish_signup` declares, by their names.
-  main.pr:20:13 `finish_signup` is declared here
+  main.pr:20:6 `finish_signup` is declared here
 
 test.call: `call` names a send with steps beneath it and gives each parameter it takes that is not optional, by its name and once, with a value written out: `call book_call email="ana@example.com"`.
 

@@ -3,11 +3,11 @@
 main.pr:60:10 option.question_dot
   60 |       if annual_product?.owned or monthly_product.owned
      |          ^^^^^^^^^^^^^^^^^^^^^
-  `?.` is not read, and `annual_product` is never `none`: read its field with `.`
+  `annual_product` is never `none`: read its field with `.` instead of `?.`
   write: if annual_product.owned or monthly_product.owned
   fix: Write `annual_product.owned` in place of `annual_product?.owned`: `annual_product` is never `none`.
 
-option.question_dot: A field of an `option<T>` is read inside a `match`, in `case some(x)`, where `x` is the value it holds: `match who { case some(who) => who.plan, case none => "free" }`. `?.` is not read.
+option.question_dot: `?.` reads a field of an `option<Shape>`, giving `none` when the option is `none`. A field of a value that is never `none` is read with `.`.
 
 1 refusal. Read and checked; the plan is written once this is fixed.
 `nux explain option.question_dot` shows a program refused with that id and the same program corrected.

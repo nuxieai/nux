@@ -598,6 +598,9 @@ fn resolve_index_match<'a>(
     ex: ExprCtx<'a, '_>, mut subject: &'a Expr, cases: &'a [Case],
     env: &Rc<EvalEnv<'a>>, site: TextSite, depth: usize,
 ) -> Option<Vec<MatchedArm<'a>>> {
+    if !matches!(subject.ty, Ty::Optional(_)) {
+        return None;
+    }
     let (mut cur_env, mut cur_site, mut steps) = (Rc::clone(env), site, depth);
     let (of, index) = loop {
         // unmetered: capped at MAX_EXPR_DEPTH (16)

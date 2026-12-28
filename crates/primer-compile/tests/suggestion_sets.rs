@@ -609,6 +609,7 @@ fn shipped_names() -> (Vec<(&'static str, String)>, usize) {
             let name = match declaration {
                 Declaration::Component(declared) => &declared.name,
                 Declaration::Shape(declared) => &declared.name,
+                Declaration::TypeAlias(declared) => &declared.name,
                 Declaration::Resource(declared) => &declared.name,
                 Declaration::Send(declared) => &declared.name,
                 Declaration::Function(declared) => &declared.name,

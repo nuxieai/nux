@@ -155,9 +155,7 @@ fn each_list_has_its_rows() {
     for text in ROUTER_TYPES {
         want("ROUTER_TYPES", text, Place::Type);
     }
-    // `??` is read only to be refused (`option.fallback`), and has no
-    // row.
-    for (text, _) in OPERATORS.iter().filter(|(_, operator)| *operator != Operator::Otherwise) {
+    for (text, _) in OPERATORS {
         want("OPERATORS", text, Place::Operator);
     }
     for (text, _) in UNITS {
@@ -461,12 +459,22 @@ impl Found {
                 self.value(value);
                 self.case_heads(chooser, Place::Value);
                 for case in cases {
-                    match &case.pattern {
-                        syn::Pattern::Name(_) | syn::Pattern::Text(_) | syn::Pattern::Number(_) | syn::Pattern::Some(_) => {}
-                        syn::Pattern::None => self.at(NONE, Place::Value),
-                        syn::Pattern::Else => self.at(ELSE, Place::Value),
-                    }
+                    self.pattern(&case.pattern, Place::Value);
                     self.value(&case.value);
+                }
+            }
+        }
+    }
+
+    fn pattern(&mut self, pattern: &syn::Pattern, else_place: Place) {
+        match pattern {
+            syn::Pattern::Name(_) | syn::Pattern::Text(_) | syn::Pattern::Number(_) | syn::Pattern::Some(_) => {}
+            syn::Pattern::None => self.at(NONE, Place::Value),
+            syn::Pattern::Else => self.at(ELSE, else_place),
+            syn::Pattern::Or(items) => {
+                self.at(COMMA, Place::Mark);
+                for (_, item) in items {
+                    self.pattern(item, else_place);
                 }
             }
         }
@@ -534,11 +542,7 @@ impl Found {
                     self.value(value);
                     self.case_heads(chooser, Place::Action);
                     for case in cases {
-                        match &case.pattern {
-                            syn::Pattern::Name(_) | syn::Pattern::Text(_) | syn::Pattern::Number(_) | syn::Pattern::Some(_) => {}
-                            syn::Pattern::None => self.at(NONE, Place::Value),
-                            syn::Pattern::Else => self.at(ELSE, Place::Action),
-                        }
+                        self.pattern(&case.pattern, Place::Action);
                         self.steps(&case.steps);
                     }
                 }
@@ -572,11 +576,7 @@ impl Found {
                     self.value(subject);
                     for case in cases {
                         self.at(CASE, Place::Action);
-                        match &case.pattern {
-                            syn::Pattern::Name(_) | syn::Pattern::Text(_) | syn::Pattern::Number(_) | syn::Pattern::Some(_) => {}
-                            syn::Pattern::None => self.at(NONE, Place::Value),
-                            syn::Pattern::Else => self.at(ELSE, Place::Action),
-                        }
+                        self.pattern(&case.pattern, Place::Action);
                         self.operation_steps(&case.steps);
                     }
                 }
@@ -642,11 +642,7 @@ impl Found {
                     self.value(value);
                     self.case_heads(chooser, Place::View);
                     for case in cases {
-                        match &case.pattern {
-                            syn::Pattern::Name(_) | syn::Pattern::Text(_) | syn::Pattern::Number(_) | syn::Pattern::Some(_) => {}
-                            syn::Pattern::None => self.at(NONE, Place::Value),
-                            syn::Pattern::Else => self.at(ELSE, Place::View),
-                        }
+                        self.pattern(&case.pattern, Place::View);
                         self.nodes(&case.nodes);
                     }
                 }
@@ -863,6 +859,11 @@ impl Found {
                 self.at(SHAPE, place);
                 self.rules(&shape.rules);
                 self.fields(&shape.fields);
+            }
+            syn::Declaration::TypeAlias(alias) => {
+                self.at(TYPE, place);
+                self.at(EQUALS, Place::Mark);
+                self.ty(&alias.is);
             }
             syn::Declaration::Resource(resource) => {
                 self.at(RESOURCE, place);

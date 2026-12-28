@@ -741,7 +741,7 @@ impl<'a> Checker<'a> {
                 return Found::Item(Item::Broken);
             }
             return match file.and_then(|info| info.scope.get(name)) {
-                Some(item @ (Item::Shape(_) | Item::Broken)) => Found::Item(*item),
+                Some(item @ (Item::Shape(_) | Item::TypeAlias(_) | Item::Broken)) => Found::Item(*item),
                 Some(_) => Found::Nothing,
                 None if file_lost => Found::Item(Item::Broken),
                 None => Found::Nothing,
@@ -1177,6 +1177,7 @@ impl<'a> Checker<'a> {
                 Item::Broken
                 | Item::Function(_)
                 | Item::Shape(_)
+                | Item::TypeAlias(_)
                 | Item::Extern(_)
                 | Item::Send(_)
                 | Item::Event(_)
@@ -1392,24 +1393,6 @@ impl<'a> Checker<'a> {
         self.shapes.get(shape).and_then(|info| info.by_name.get(field)).copied()
     }
 
-    /// The type of the field `field` of a value of type `of`, its option
-    /// left out: of a shape's field as declared, or of an entry's `id` or
-    /// `name`. None for anything else.
-    fn field_ty(&self, of: &Ty, field: &str) -> Option<Ty> {
-        match bare(of) {
-            Ty::Shape(shape) => {
-                let index = self.shape_field(shape.0, field)?;
-                self.shapes.get(shape.0).and_then(|info| info.fields.get(index)).map(|field| field.ty.clone())
-            }
-            Ty::Entry => match field {
-                words::ENTRY_ID => Some(Ty::Number),
-                words::ENTRY_NAME => Some(Ty::Text),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
     /// The name an edit gives the value inside `case some(…)` for a value
     /// matched written `subject`, where `cx` reads. It is [`case_name`]'s,
     /// the last name of its path or `value`, and else that name with
@@ -1464,6 +1447,7 @@ impl<'a> Checker<'a> {
         }
     }
 
+    #[inline(never)]
     fn field(
         &mut self,
         cx: &mut Cx<'a>,
@@ -1476,19 +1460,25 @@ impl<'a> Checker<'a> {
         let written = of;
         let of = self.part(cx, of, Some(name.text.as_str()));
         if optional_dot {
-            self.question_dot(cx, span, written, name, &of.ty);
-            return super::poisoned(span);
+            if is_poison(&of.ty) {
+                return super::poisoned(span);
+            }
+            if !matches!(of.ty, Ty::Optional(_)) {
+                self.question_dot_never(cx, span, written, name);
+                return super::poisoned(span);
+            }
         }
         // `app.open` from `nux/app` lowers directly to the built-in `AppOpen`
         // presence fact (`Read::AppOpen`), readable on both client and server
         // and accepted by `since(app.open)`.
-        if matches!(of.kind, ExprKind::Read(Read::Resource(res)) if self.is_app_resource(res.0))
+        if !optional_dot
+            && matches!(of.kind, ExprKind::Read(Read::Resource(res)) if self.is_app_resource(res.0))
             && name.text == crate::library::APP_OPEN_FIELD
         {
             return Expr { span, ty: Ty::Boolean, kind: ExprKind::Read(Read::AppOpen) };
         }
         let maybe = matches!(of.ty, Ty::Optional(_));
-        if maybe {
+        if maybe && !optional_dot {
             let subject = super::expected::spelled(written).unwrap_or_else(|| "…".to_string());
             let message = format!("this may be `{}`: take it apart with `{}` before reading `.{}`", words::NONE, words::MATCH, name.text);
             let case = case_name(&subject);
@@ -1525,6 +1515,10 @@ impl<'a> Checker<'a> {
                 (out::Field::Shape { shape: *shape, index }, ty)
             }
             Ty::Entry => match self.entry_field(cx, name) {
+                Some((out::Field::Entry(out::EntryField::Params), _)) if optional_dot => {
+                    let message = format!("`?.{field_name}` cannot produce an optional route `params`; take the entry apart with `{}` first", words::MATCH);
+                    return self.refused_with(cx, span, ids::TYPE_MISMATCH, message, ids::TYPE_MISMATCH.remedy());
+                }
                 Some(found) => found,
                 None => return super::poisoned(span),
             },
@@ -1575,6 +1569,36 @@ impl<'a> Checker<'a> {
                 return self.refused_with(cx, span, ids::TYPE_MISMATCH, message, fix);
             }
         };
+        if optional_dot {
+            let id = self.matched.len();
+            self.matched.push(None);
+            let inner_ty = bare(&of.ty).clone();
+            let matched_read = Expr { span: of.span, ty: inner_ty, kind: ExprKind::Read(Read::Matched(id)) };
+            let field_read = Expr { span, ty: ty.clone(), kind: ExprKind::Field { of: Box::new(matched_read), field } };
+            let result_ty = optional(ty.clone());
+            let some_value = if matches!(ty, Ty::Optional(_)) {
+                field_read
+            } else {
+                Expr { span, ty: result_ty.clone(), kind: ExprKind::As(Box::new(field_read)) }
+            };
+            let none_pattern = if !is_poison(&of.ty) && self.asked_given(&of.ty) {
+                out::Pattern::NotGiven
+            } else {
+                out::Pattern::None
+            };
+            let none_value = Expr { span, ty: result_ty.clone(), kind: ExprKind::None };
+            return Expr {
+                span,
+                ty: result_ty,
+                kind: ExprKind::Match {
+                    value: Box::new(of),
+                    cases: vec![
+                        out::Case { span, pattern: none_pattern, value: none_value, declares: None },
+                        out::Case { span, pattern: out::Pattern::Else, value: some_value, declares: Some(id) },
+                    ],
+                },
+            };
+        }
         let ty = if maybe { optional(ty) } else { ty };
         Expr { span, ty, kind: ExprKind::Field { of: Box::new(of), field } }
     }
@@ -1587,59 +1611,30 @@ impl<'a> Checker<'a> {
         Some(if is_atomic(expr) { text.to_string() } else { format!("({text})") })
     }
 
-    /// Refuses `x?.f`, written at `span` with `x` written `of`, of type
-    /// `ty`, and `f` the field `name` (`option.question_dot`): a field of an
-    /// option is read inside `case some(x)`, and a field of a value that is
-    /// never `none` is read with `.`. For an option on one line, the edit
-    /// writes the `match` in its place, giving `some(x.f)`, or `x.f` itself
-    /// when the field is an option already, and `none`, with
-    /// [`Self::case_name_in`]'s name; for a known value that is never
-    /// `none`, the edit writes `x.f` through [`Self::lifted_expr`].
-    fn question_dot(&mut self, cx: &Cx<'a>, span: Span, of: &'a syn::Expr, name: &'a syn::Name, ty: &Ty) {
-        use words::{CASE, LAMBDA, MATCH, NONE, SOME};
+    /// Refuses `x?.f` when `x` is never `none` (`option.question_dot`),
+    /// offering the `.f` edit when on one line.
+    fn question_dot_never(&mut self, cx: &Cx<'a>, span: Span, of: &'a syn::Expr, name: &'a syn::Name) {
+        use words::NONE;
         let file = cx.file();
         let line = |checker: &Self, at: Span| checker.written_at(file, at).filter(|text| !text.contains('\n'));
-        let never = !matches!(ty, Ty::Optional(_)) && !is_poison(ty);
-        let (read, subject_shown) = match (line(self, of.span), self.lifted_expr(file, of), ty) {
-            (Some(raw), Some(subject), Ty::Optional(_)) => (
-                self.case_name_in(cx, raw, None).map(|case| {
-                    let field = format!("{case}.{}", name.text);
-                    let value = if self.field_ty(ty, &name.text).is_some_and(|field| matches!(field, Ty::Optional(_))) { field } else { format!("{SOME}({field})") };
-                    format!("{MATCH} {subject} {{ {CASE} {SOME}({case}) {LAMBDA} {value}, {CASE} {NONE} {LAMBDA} {NONE} }}")
-                }),
-                None,
-            ),
-            (_, Some(subject), _) if never => {
-                let read = format!("{subject}.{}", name.text);
-                (Some(read), Some(subject))
-            }
-            _ => (None, None),
-        };
+        let subject_shown = self.lifted_expr(file, of);
+        let read = subject_shown.as_ref().map(|subject| format!("{subject}.{}", name.text));
         let was = line(self, span);
-        let (message, fix) = if never {
-            let (message, fix) = match (&read, was, &subject_shown) {
-                (Some(read), Some(was), Some(subject)) => (
-                    format!("`?.` is not read, and `{subject}` is never `{NONE}`: read its field with `.`"),
-                    format!("Write `{read}` in place of `{was}`: `{subject}` is never `{NONE}`."),
-                ),
-                (_, _, Some(subject)) => (
-                    format!("`?.` is not read, and `{subject}` is never `{NONE}`: read its field with `.`"),
-                    format!("Read the field with `.`: `{subject}` is never `{NONE}`."),
-                ),
-                _ => (
-                    format!("`?.` is not read, and this value is never `{NONE}`: read its field with `.`"),
-                    format!("Read the field with `.`: this value is never `{NONE}`."),
-                ),
-            };
-            (message, Remedy::written(Written::QuestionDotNever, fix))
-        } else {
-            let message = format!("a field of an option is read inside `{CASE} {SOME}(…)` of a `{MATCH}`, and `?.` is not read");
-            let fix = match (&read, was) {
-                (Some(read), Some(was)) => Remedy::written(Written::QuestionDot, format!("Write `{read}` in place of `{was}`, or give a value in place of `{NONE}` after `{CASE} {NONE} {LAMBDA}`.")),
-                _ => ids::OPTION_QUESTION_DOT.remedy(),
-            };
-            (message, fix)
+        let (message, fix) = match (&read, was, &subject_shown) {
+            (Some(read), Some(was), Some(subject)) => (
+                format!("`{subject}` is never `{NONE}`: read its field with `.` instead of `?.`"),
+                format!("Write `{read}` in place of `{was}`: `{subject}` is never `{NONE}`."),
+            ),
+            (_, _, Some(subject)) => (
+                format!("`{subject}` is never `{NONE}`: read its field with `.` instead of `?.`"),
+                format!("Read the field with `.`: `{subject}` is never `{NONE}`."),
+            ),
+            _ => (
+                format!("this value is never `{NONE}`: read its field with `.` instead of `?.`"),
+                format!("Read the field with `.`: this value is never `{NONE}`."),
+            ),
         };
+        let fix = Remedy::written(Written::QuestionDotNever, fix);
         let write = read.filter(|_| was.is_some()).map(|text| ids::Edit { at: span, text });
         self.raise(Raised { write, ..Raised::new(file, span, ids::OPTION_QUESTION_DOT, message, fix) });
     }
@@ -2576,7 +2571,7 @@ impl<'a> Checker<'a> {
         match self.find(cx, name, Space::Value) {
             Found::Item(Item::Fact(fact)) => Some(Read::Fact(out::FactId(fact))),
             Found::Item(Item::Resource(resource)) => Some(Read::Resource(out::ResourceId(resource))),
-            Found::Item(Item::Shape(_) | Item::Extern(_) | Item::Send(_) | Item::Function(_) | Item::Component(_) | Item::Style(_) | Item::Event(_) | Item::Tag(_) | Item::Broken) => None,
+            Found::Item(Item::Shape(_) | Item::TypeAlias(_) | Item::Extern(_) | Item::Send(_) | Item::Function(_) | Item::Component(_) | Item::Style(_) | Item::Event(_) | Item::Tag(_) | Item::Broken) => None,
             Found::Local(_) | Found::Member(_) | Found::Nothing => None,
         }
     }
@@ -3636,161 +3631,115 @@ impl<'a> Checker<'a> {
         (typed, fits)
     }
 
-    /// Refuses `left ?? right`, written at `span` (`option.fallback`):
-    /// an option is taken apart with `match`. Each side is checked, and
-    /// for `x?.f ?? d` the `x` alone, so the one refusal covers both
-    /// marks; the right side as the place wants, or else as what the left
-    /// holds, so `[]` or `none` there is typed. The edit writes the
-    /// `match` in its place, when both sides are on one line and neither
-    /// is a `??` itself: `match x { case some(x) => x, case none => d }`;
-    /// for `x?.f ?? d`, `x.f` read in `case some(x)`, taken apart again
-    /// when the field is an option; with an option on the right, the case
-    /// gives `some(x)`, so the `match` gives the option. The name in `case
-    /// some(…)` is [`Self::case_name_in`]'s. A left side that is never
-    /// `none` is said to be so, and the edit writes it alone. Each edit is
-    /// offered only where the program with it in place checks
-    /// ([`super::edits_hold`]).
-    fn fallback(&mut self, cx: &mut Cx<'a>, span: Span, left: &'a syn::Expr, right: &'a syn::Expr, want: Option<Want<'_, 'a>>) {
-        use words::{CASE, LAMBDA, MATCH, NONE, SOME};
-        enum Never {
-            /// The left value itself (or `x.f` of a plain field) is never
-            /// `none`: holds its one-line spelling when available.
-            Value(Option<String>),
-            /// `x?.f ?? d` where `x` is never `none` and `f` is not a known
-            /// field of `x`: holds `x`'s one-line spelling when available.
-            Subject(Option<String>),
-        }
+    /// Type-checks `left ?? right`: requires `left: option<T>` (otherwise
+    /// refuses `optional.coalesce_subject`), accepts `right: T` (yielding `T`)
+    /// or `right: option<T>` (yielding `option<T>`), and lowers to a
+    /// short-circuiting `match`.
+    #[inline(never)]
+    fn coalesce(&mut self, cx: &mut Cx<'a>, span: Span, left: &'a syn::Expr, right: &'a syn::Expr, want: Option<Want<'_, 'a>>) -> Expr {
+        use words::{NONE, SOME};
         let file = cx.file();
-        let (subject, field) = match &left.kind {
-            syn::ExprKind::Field { of, name, optional: true } => (&**of, Some(name.text.as_str())),
-            _ => (left, None),
-        };
-        let matched = self.expr(cx, subject, None);
-        // What the left side holds when it is there: the value itself, or
-        // its field, its option left out.
-        let field_ty = field.and_then(|field| self.field_ty(&matched.ty, field));
-        let held = match (field, &field_ty) {
-            (None, _) => Some(bare(&matched.ty).clone()),
-            (Some(_), Some(ty)) => Some(bare(ty).clone()),
-            (Some(_), None) => None,
-        };
-        let hint = want.map(|want| want.ty().clone()).or(held).filter(|ty| !is_poison(ty));
-        let otherwise = self.expr(cx, right, hint.as_ref().map(Want::Hint));
-        let cx: &Cx<'a> = cx;
-        let line = |checker: &Self, at: Span| checker.written_at(file, at).filter(|text| !text.contains('\n'));
-        let written = line(self, span);
-        let chained = |expr: &syn::Expr| matches!(expr.kind, syn::ExprKind::Binary { operator: Operator::Otherwise, .. });
-        let left_typed = !is_poison(&matched.ty);
-        let typed = left_typed && !is_poison(&otherwise.ty);
-        let maybe = matches!(matched.ty, Ty::Optional(_));
-        let right_maybe = matches!(otherwise.ty, Ty::Optional(_));
-        let subject_raw = line(self, subject.span);
-        let subject_lifted = self.lifted_expr(file, subject);
-        let right_line = line(self, right.span);
-        // Whether the left side is known to be never `none`, independent of
-        // whether the right side joins or can be edited.
-        let never = if left_typed && !maybe {
-            match (field, &field_ty) {
-                (None, _) => Some(Never::Value(subject_lifted.clone())),
-                (Some(_), Some(Ty::Optional(_))) => None,
-                (Some(field), Some(_)) => Some(Never::Value(subject_lifted.as_ref().map(|lifted| format!("{lifted}.{field}")))),
-                (Some(_), None) => Some(Never::Subject(subject_lifted.clone())),
-            }
+        let left_rank = self.rank(cx, left);
+        let right_rank = self.rank(cx, right);
+        let (left_expr, right_expr) = if left_rank > right_rank && want.is_none() {
+            let right_expr = self.expr(cx, right, None);
+            let left_hint = (!is_poison(&right_expr.ty)).then(|| optional(right_expr.ty.clone()));
+            let left_expr = self.expr(cx, left, left_hint.as_ref().map(Want::Hint));
+            (left_expr, right_expr)
         } else {
-            None
+            let left_hint = want.map(|w| optional(w.ty().clone()));
+            let left_expr = self.expr(cx, left, left_hint.as_ref().map(Want::Hint));
+            let right_hint_ty = match &left_expr.ty {
+                Ty::Optional(inner) if !is_poison(inner) => Some((**inner).clone()),
+                _ => want.map(|w| w.ty().clone()).filter(|ty| !is_poison(ty)),
+            };
+            let right_expr = self.expr(cx, right, right_hint_ty.as_ref().map(Want::Hint));
+            (left_expr, right_expr)
         };
-        let edit = match (subject_raw, subject_lifted, right_line) {
-            _ if !typed || chained(left) || chained(right) => None,
-            // A plain value written alone before `??`: never `none`. Only
-            // offer the edit when the two sides' types join, wrapping in
-            // `some(…)` when the right side is an option so the edited
-            // expression keeps its option type and value.
-            (Some(raw), Some(lifted), Some(_)) if !maybe && field.is_none() => {
-                self.join_value(&matched.ty, &otherwise.ty).map(|_| if right_maybe { format!("{SOME}({raw})") } else { lifted })
-            }
-            // `x?.f ?? d` where `x` is never `none`: read `x.f` directly when
-            // the field is plain, or take `x.f` apart with `match` when the
-            // field is an option.
-            (Some(_), Some(lifted), Some(otherwise_text)) if !maybe => match (field, &field_ty) {
-                (Some(field), Some(Ty::Optional(_))) => {
-                    let read = format!("{lifted}.{field}");
-                    self.case_name_in(cx, &read, None).map(|name| {
-                        let given = if right_maybe { format!("{SOME}({name})") } else { name.clone() };
-                        format!("{MATCH} {read} {{ {CASE} {SOME}({name}) {LAMBDA} {given}, {CASE} {NONE} {LAMBDA} {otherwise_text} }}")
-                    })
-                }
-                (Some(field), Some(ty)) => {
-                    self.join_value(ty, &otherwise.ty).map(|_| {
-                        let read = format!("{lifted}.{field}");
-                        if right_maybe { format!("{SOME}({read})") } else { read }
-                    })
+        if is_poison(&left_expr.ty) {
+            return super::poisoned(span);
+        }
+        let Ty::Optional(inner) = &left_expr.ty else {
+            let line = |checker: &Self, at: Span| checker.written_at(file, at).filter(|text| !text.contains('\n'));
+            let written = line(self, span);
+            let left_raw = line(self, left.span);
+            let left_lifted = self.lifted_expr(file, left);
+            let right_maybe = matches!(right_expr.ty, Ty::Optional(_));
+            let edit = match (left_raw, left_lifted.as_deref()) {
+                (Some(raw), Some(lifted)) if !is_poison(&right_expr.ty) => {
+                    self.join_value(&left_expr.ty, &right_expr.ty)
+                        .map(|_| if right_maybe { format!("{SOME}({raw})") } else { lifted.to_string() })
                 }
                 _ => None,
+            };
+            let (message, fix) = match (left_lifted.as_deref(), edit.as_deref(), written) {
+                (Some(plain), Some(edit), Some(written)) if edit != plain => (
+                    format!("`{plain}` is never `{NONE}`: write `{edit}` for the option"),
+                    format!("Write `{edit}` in place of `{written}`: `{plain}` is never `{NONE}`."),
+                ),
+                (Some(plain), _, Some(written)) => (
+                    format!("`{plain}` is never `{NONE}`: `??` only applies to an `option<T>`"),
+                    format!("Write `{plain}` in place of `{written}`: `{plain}` is never `{NONE}`."),
+                ),
+                (Some(plain), _, None) => (
+                    format!("`{plain}` is never `{NONE}`: `??` only applies to an `option<T>`"),
+                    format!("Write `{plain}` without `??`: `{plain}` is never `{NONE}`."),
+                ),
+                _ => (
+                    format!("the left side of `??` is never `{NONE}`: `??` only applies to an `option<T>`"),
+                    format!("Use the value on the left without `??`: it is never `{NONE}`."),
+                ),
+            };
+            let write = edit.filter(|_| written.is_some()).map(|text| ids::Edit { at: span, text });
+            self.raise(Raised {
+                write,
+                ..Raised::new(file, span, ids::OPTIONAL_COALESCE_SUBJECT, message, Remedy::written(Written::FallbackNever, fix))
+            });
+            return super::poisoned(span);
+        };
+        if is_poison(&right_expr.ty) {
+            return super::poisoned(span);
+        }
+        let inner = (**inner).clone();
+        let right_is_opt = matches!(right_expr.ty, Ty::Optional(_));
+        let right_bare = bare(&right_expr.ty).clone();
+        let Some(joined_inner) = self.join_value(&inner, &right_bare) else {
+            let (left_shown, right_shown) = (self.show(&inner), self.show(&right_expr.ty));
+            let (a_left, a_right) = (super::article(&left_shown), super::article(&right_shown));
+            let message = format!("`??` requires compatible types, and the left holds {a_left} `{left_shown}` while the right is {a_right} `{right_shown}`");
+            self.refuse(file, right_expr.span, ids::TYPE_MISMATCH, message, ids::TYPE_MISMATCH.remedy());
+            return super::poisoned(span);
+        };
+        let result_ty = if right_is_opt { optional(joined_inner) } else { joined_inner };
+        let id = self.matched.len();
+        self.matched.push(None);
+        let matched_read = Expr { span: left_expr.span, ty: inner, kind: ExprKind::Read(Read::Matched(id)) };
+        let some_value = if matched_read.ty == result_ty {
+            matched_read
+        } else {
+            Expr { span: left_expr.span, ty: result_ty.clone(), kind: ExprKind::As(Box::new(matched_read)) }
+        };
+        let none_value = if right_expr.ty == result_ty {
+            right_expr
+        } else {
+            Expr { span: right_expr.span, ty: result_ty.clone(), kind: ExprKind::As(Box::new(right_expr)) }
+        };
+        let none_pattern = if !is_poison(&left_expr.ty) && self.asked_given(&left_expr.ty) {
+            out::Pattern::NotGiven
+        } else {
+            out::Pattern::None
+        };
+        Expr {
+            span,
+            ty: result_ty,
+            kind: ExprKind::Match {
+                value: Box::new(left_expr),
+                cases: vec![
+                    out::Case { span: none_value.span, pattern: none_pattern, value: none_value, declares: None },
+                    out::Case { span: some_value.span, pattern: out::Pattern::Else, value: some_value, declares: Some(id) },
+                ],
             },
-            (Some(raw), Some(matched), Some(otherwise_text)) if maybe => {
-                self.case_name_in(cx, raw, None).and_then(|name| {
-                    let given = match (field, &field_ty) {
-                        (None, _) if right_maybe => format!("{SOME}({name})"),
-                        (None, _) => name.clone(),
-                        // The field is an option too: taken apart in turn,
-                        // its `none` given the right side as well, whether
-                        // the right side is plain or an option.
-                        (Some(field), Some(Ty::Optional(_))) => {
-                            let read = format!("{name}.{field}");
-                            let inner = self.case_name_in(cx, &read, Some(&name))?;
-                            let some_val = if right_maybe { format!("{SOME}({inner})") } else { inner.clone() };
-                            format!("{MATCH} {read} {{ {CASE} {SOME}({inner}) {LAMBDA} {some_val}, {CASE} {NONE} {LAMBDA} {otherwise_text} }}")
-                        }
-                        (Some(field), Some(_)) if right_maybe => format!("{SOME}({name}.{field})"),
-                        (Some(field), Some(_)) => format!("{name}.{field}"),
-                        (Some(_), None) => return None,
-                    };
-                    Some(format!("{MATCH} {matched} {{ {CASE} {SOME}({name}) {LAMBDA} {given}, {CASE} {NONE} {LAMBDA} {otherwise_text} }}"))
-                })
-            }
-            _ => None,
-        };
-        let (message, fix) = match (&never, &edit, written) {
-            (Some(never), edit, written) => {
-                let (message, fix) = match (never, edit, written) {
-                    (Never::Value(Some(plain)), Some(edit), Some(written)) if edit != plain => (
-                        format!("`??` is not read, and `{plain}` is never `{NONE}`: write `{edit}` for the option"),
-                        format!("Write `{edit}` in place of `{written}`: `{plain}` is never `{NONE}`."),
-                    ),
-                    (Never::Value(Some(plain)), _, Some(written)) => (
-                        format!("`??` is not read, and `{plain}` is never `{NONE}`: it is used as it is"),
-                        format!("Write `{plain}` in place of `{written}`: `{plain}` is never `{NONE}`."),
-                    ),
-                    (Never::Value(Some(plain)), _, None) => (
-                        format!("`??` is not read, and `{plain}` is never `{NONE}`: it is used as it is"),
-                        format!("Write `{plain}` without `??`: `{plain}` is never `{NONE}`."),
-                    ),
-                    (Never::Value(None), _, _) => (
-                        format!("`??` is not read, and this value is never `{NONE}`: it is used as it is"),
-                        format!("Use the value on the left without `??`: it is never `{NONE}`."),
-                    ),
-                    (Never::Subject(Some(subject)), _, _) => (
-                        format!("`??` is not read, and `{subject}` is never `{NONE}`: read its field with `.`"),
-                        format!("Read the field of `{subject}` with `.` instead of `?.`: `{subject}` is never `{NONE}`."),
-                    ),
-                    (Never::Subject(None), _, _) => (
-                        format!("`??` is not read, and this value is never `{NONE}`: read its field with `.`"),
-                        format!("Read the field with `.` instead of `?.`: this value is never `{NONE}`."),
-                    ),
-                };
-                (message, Remedy::written(Written::FallbackNever, fix))
-            }
-            (None, Some(edit), Some(written)) => (
-                format!("an option is taken apart with `{MATCH}`, which says what to use when it is `{NONE}`, and `??` is not read"),
-                Remedy::written(Written::Fallback, format!("Write `{edit}` in place of `{written}`.")),
-            ),
-            _ => (
-                format!("an option is taken apart with `{MATCH}`, which says what to use when it is `{NONE}`, and `??` is not read"),
-                ids::OPTION_FALLBACK.remedy(),
-            ),
-        };
-        let write = edit.filter(|_| written.is_some()).map(|text| ids::Edit { at: span, text });
-        self.raise(Raised { write, ..Raised::new(file, span, ids::OPTION_FALLBACK, message, fix) });
+        }
     }
 
     fn binary(
@@ -3814,10 +3763,7 @@ impl<'a> Checker<'a> {
                 }
             }
             Operator::Equal | Operator::NotEqual => self.binary_equality(cx, span, operator, left, right),
-            Operator::Otherwise => {
-                self.fallback(cx, span, left, right, want);
-                super::poisoned(span)
-            }
+            Operator::Otherwise => self.coalesce(cx, span, left, right, want),
             Operator::Less | Operator::AtMost | Operator::Greater | Operator::AtLeast => {
                 self.binary_order(cx, span, operator, left, right)
             }
@@ -4126,6 +4072,7 @@ impl<'a> Checker<'a> {
             syn::ExprKind::If { then, otherwise, .. } => self.written_none(then) && self.written_none(otherwise),
             // unmetered: the cases were typed and charged just before
             syn::ExprKind::Match { cases, .. } => !cases.is_empty() && cases.iter().all(|case| self.written_none(&case.value)),
+            syn::ExprKind::Binary { operator: Operator::Otherwise, left, right } => self.written_none(left) && self.written_none(right),
             _ => false,
         }
     }
@@ -4151,6 +4098,7 @@ impl<'a> Checker<'a> {
         expr.ty.clone()
     }
 
+    #[inline(never)]
     fn matching(&mut self, cx: &mut Cx<'a>, span: Span, value: &'a syn::Expr, cases: &'a [syn::Case], chooser: &'a syn::Chooser, want: Option<Want<'_, 'a>>) -> Expr {
         // unmetered: one for each case, which `cases` charges as it decides it
         let heads: Vec<CaseAt<'a>> = cases.iter().enumerate().map(|(index, case)| CaseAt { at: chooser.cases.get(index).map_or(case.span, |written| written.at), pattern: &case.pattern, sets: None, asks: Some(&case.value) }).collect();
@@ -4251,8 +4199,12 @@ impl<'a> Checker<'a> {
     /// of its cases: whether each names a value of the type, and whether
     /// they cover every value. Whether every case is covered is
     /// [`Self::exhaustive`].
+    #[inline(never)]
     pub(super) fn cases(&mut self, cx: &mut Cx<'a>, value: &'a syn::Expr, cases: &[CaseAt<'a>], chooser: &syn::Chooser, place: Place) -> Decided {
         let subject = self.expr(cx, value, None);
+        if let Ty::Enum(enumeration) = subject.ty {
+            return self.enum_cases(cx, subject, enumeration, cases, chooser, place);
+        }
         let maybe = matches!(subject.ty, Ty::Optional(_));
         let ty = bare(&subject.ty).clone();
         let by_value = !maybe && !is_poison(&ty);
@@ -4316,7 +4268,196 @@ impl<'a> Checker<'a> {
             .iter() // unmetered: the cases, walked above and charged there
             .map(|case| maybe && matches!(case.pattern, syn::Pattern::Else) && matches!(&value.kind, syn::ExprKind::Name(name) if !case.sets_name(name)))
             .collect();
-        Decided { subject, patterns, ty, maybe, by_value, valid, closed, refused, none_seen, else_seen, option: false, some_first: false, declares }
+        Decided {
+            subject,
+            patterns,
+            ty,
+            maybe,
+            by_value,
+            valid,
+            closed,
+            refused,
+            none_seen,
+            else_seen,
+            option: false,
+            some_first: false,
+            declares,
+            enum_of: None,
+            covered: HashSet::new(),
+        }
+    }
+
+    /// The cases of an exhaustive `match` on a closed `enum<…>` (`enumeration`).
+    /// Each arm lists one or more quoted enum members (`case "a"` or `case "a", "b"`).
+    /// Duplicates (`match.duplicate_case`), unknown values (`match.unknown_case`),
+    /// wildcards `_`/`else` (`match.enum_wildcard`), and malformed heads
+    /// (`match.case_form`) are refused.
+    #[inline(never)]
+    fn enum_cases(&mut self, cx: &mut Cx<'a>, subject: Expr, enumeration: out::EnumId, cases: &[CaseAt<'a>], chooser: &syn::Chooser, place: Place) -> Decided {
+        use words::{CASE, LAMBDA, MATCH};
+        let file = cx.file();
+        let mut covered: HashSet<usize> = HashSet::new();
+        let mut patterns = Vec::new();
+        let mut refused = false;
+        let ty = Ty::Enum(enumeration);
+        for held in self.meter.each(chooser.held.iter()) {
+            refused = true;
+            self.raise(super::from_reader(file, held.clone()));
+        }
+        for (index, case) in self.meter.each(cases.iter().enumerate()) {
+            let mut head_refused = false;
+            let is_wildcard = matches!(case.pattern, syn::Pattern::Else)
+                || matches!(case.pattern, syn::Pattern::Name(name) if name == "_");
+            if !is_wildcard
+                && let Some(written) = chooser.cases.get(index)
+            {
+                let one_line = written.value.is_some() || matches!(written.lines, Some(syn::CaseLines::One(_))) || place == Place::Value;
+                let joined = match written.mark {
+                    syn::CaseMark::Lambda => one_line,
+                    syn::CaseMark::None => !one_line,
+                    syn::CaseMark::Arrow | syn::CaseMark::Colon => false,
+                };
+                if !written.word || !joined {
+                    let head = self.written_at(file, written.head).filter(|text| !text.contains('\n'));
+                    let (at, was) = match head {
+                        Some(was) => (written.head, was.to_string()),
+                        None => (case.at, written.pattern.clone()),
+                    };
+                    let (pat_text, pat_valid) = match case.pattern {
+                        syn::Pattern::Text(text) => (written.pattern.clone(), self.member_of(enumeration, text).is_some()),
+                        syn::Pattern::Name(name) if self.member_of(enumeration, name).is_some() => {
+                            match words::quoted(name) {
+                                Some(q) => (q, true),
+                                None => (written.pattern.clone(), false),
+                            }
+                        }
+                        syn::Pattern::Or(items) => {
+                            let valid = self.meter.each(items).all(|(_, p)| matches!(p, syn::Pattern::Text(t) if self.member_of(enumeration, t).is_some()));
+                            (written.pattern.clone(), valid)
+                        }
+                        _ => (written.pattern.clone(), false),
+                    };
+                    let now = if one_line {
+                        format!("{CASE} {pat_text} {LAMBDA}")
+                    } else {
+                        format!("{CASE} {pat_text}")
+                    };
+                    let message = format!("a case of a `{MATCH}` on an enum is written `{CASE} \"…\"`, and this one is written `{was}`");
+                    let fix = case_form_remedy(format!("Write `{now}` in place of `{was}`."));
+                    let write = (head.is_some() && pat_valid).then(|| ids::Edit { at, text: now });
+                    self.raise(Raised { write, ..Raised::new(file, at, ids::MATCH_CASE_FORM, message, fix) });
+                    refused = true;
+                    head_refused = true;
+                }
+            }
+            let single = [(case.at, case.pattern.clone())];
+            let items: &[(Span, syn::Pattern)] = match case.pattern {
+                syn::Pattern::Or(items) => items.as_slice(),
+                _ => &single,
+            };
+            let mut arm_values = Vec::new();
+            for (item_span, item_pat) in self.meter.each(items) {
+                match item_pat {
+                    syn::Pattern::Text(text) => match self.member_of(enumeration, text) {
+                        Some(pos) => {
+                            if !covered.insert(pos) {
+                                refused = true;
+                                let shown = words::quoted(text).unwrap_or_else(|| text.clone());
+                                let message = format!("`{shown}` is already handled by an earlier case in this `{MATCH}`");
+                                self.refuse(file, *item_span, ids::MATCH_DUPLICATE_CASE, message, ids::MATCH_DUPLICATE_CASE.remedy());
+                            } else {
+                                arm_values.push(pos);
+                            }
+                        }
+                        None => {
+                            refused = true;
+                            let shown = words::quoted(text).unwrap_or_else(|| text.clone());
+                            let members = self.written_members(enumeration);
+                            let listed: Vec<String> = self.meter.each(members).filter_map(|m| words::quoted(m)).collect();
+                            self.meter.charge(listed.len());
+                            let joined = listed.join(", "); // unmetered: charged above
+                            let message = format!("`{shown}` is not a value of `{}`; expected one of {joined}", self.show(&ty));
+                            let near = self.near_member_for(enumeration, text);
+                            let (fix, write) = match near {
+                                Some(near) => {
+                                    let q = words::quoted(near).unwrap_or_default();
+                                    (Remedy::written(Written::MatchUnknownCase, format!("Write `{q}`.")), words::quoted(near).map(|t| ids::Edit { at: *item_span, text: t }))
+                                }
+                                None => (ids::MATCH_UNKNOWN_CASE.remedy(), None),
+                            };
+                            self.raise(Raised { write, ..Raised::new(file, *item_span, ids::MATCH_UNKNOWN_CASE, message, fix) });
+                        }
+                    },
+                    syn::Pattern::Name(name) if name == "_" => {
+                        refused = true;
+                        let message = format!("a `{MATCH}` on a closed enum takes no wildcard `_`: list each enum value explicitly");
+                        self.refuse(file, *item_span, ids::MATCH_ENUM_WILDCARD, message, ids::MATCH_ENUM_WILDCARD.remedy());
+                    }
+                    syn::Pattern::Else => {
+                        refused = true;
+                        let message = format!("a `{MATCH}` on a closed enum takes no `{}` wildcard: list each enum value explicitly", words::ELSE);
+                        self.refuse(file, *item_span, ids::MATCH_ENUM_WILDCARD, message, ids::MATCH_ENUM_WILDCARD.remedy());
+                    }
+                    syn::Pattern::Name(name) if self.member_of(enumeration, name).is_some() => {
+                        refused = true;
+                        if !head_refused {
+                            let q = words::quoted(name).unwrap_or_default();
+                            let message = format!("an enum case is written in quotes, `{CASE} {q}`, and `{name}` is written bare");
+                            let fix = case_form_remedy(format!("Write `{q}` in place of `{name}`."));
+                            let write = words::quoted(name).map(|text| ids::Edit { at: *item_span, text });
+                            self.raise(Raised { write, ..Raised::new(file, *item_span, ids::MATCH_CASE_FORM, message, fix) });
+                        }
+                    }
+                    syn::Pattern::Name(name) => {
+                        refused = true;
+                        let members = self.written_members(enumeration);
+                        let listed: Vec<String> = self.meter.each(members).filter_map(|m| words::quoted(m)).collect();
+                        self.meter.charge(listed.len());
+                        let joined = listed.join(", "); // unmetered: charged above
+                        let message = format!("`{name}` is not a value of `{}`; expected one of {joined}", self.show(&ty));
+                        self.refuse(file, *item_span, ids::MATCH_UNKNOWN_CASE, message, ids::MATCH_UNKNOWN_CASE.remedy());
+                    }
+                    _ => {
+                        refused = true;
+                        if !head_refused {
+                            let message = format!("a case of a `{MATCH}` on `{}` must be a quoted enum value", self.show(&ty));
+                            self.refuse(file, *item_span, ids::MATCH_CASE_FORM, message, ids::MATCH_CASE_FORM.remedy());
+                        }
+                    }
+                }
+            }
+            patterns.push(out::Pattern::Enum { of: enumeration, values: arm_values });
+        }
+        let closed = covered.len() == self.written_members(enumeration).len();
+        self.meter.charge(cases.len());
+        let declares = vec![false; cases.len()]; // unmetered: charged above
+        Decided {
+            subject,
+            patterns,
+            ty,
+            maybe: false,
+            by_value: false,
+            valid: !refused,
+            closed,
+            refused,
+            none_seen: false,
+            else_seen: false,
+            option: false,
+            some_first: false,
+            declares,
+            enum_of: Some(enumeration),
+            covered,
+        }
+    }
+
+    /// Nearest member of `enumeration` to `text` when unique.
+    fn near_member_for(&self, enumeration: out::EnumId, text: &str) -> Option<&str> {
+        let members = self.written_members(enumeration);
+        let mut close = self.meter.each(members).filter(|known| super::near::near(text, known));
+        match (close.next(), close.next()) {
+            (Some(one), None) => Some(one.as_str()),
+            _ => None,
+        }
     }
 
     /// The cases of a `match` that takes an option apart, `case some(v)`
@@ -4327,6 +4468,7 @@ impl<'a> Checker<'a> {
     /// and the value matched is read as it is, an option. A case written
     /// any other way on an option is refused for its form
     /// (`match.case_form`), and one written twice (`syntax.twice`).
+    #[inline(never)]
     fn option_cases(&mut self, cx: &mut Cx<'a>, subject: Expr, ty: Ty, cases: &[CaseAt<'a>], chooser: &syn::Chooser, place: Place) -> Decided {
         let maybe = matches!(subject.ty, Ty::Optional(_));
         let file = cx.file();
@@ -4372,7 +4514,23 @@ impl<'a> Checker<'a> {
         }
         let some_first = patterns.len() == 2 && matches!(patterns.first(), Some(out::Pattern::Else));
         let by_value = !maybe && !is_poison(&ty);
-        Decided { subject, patterns, ty, maybe, by_value, valid: false, closed: false, refused, none_seen, else_seen: some_seen, option: true, some_first, declares }
+        Decided {
+            subject,
+            patterns,
+            ty,
+            maybe,
+            by_value,
+            valid: false,
+            closed: false,
+            refused,
+            none_seen,
+            else_seen: some_seen,
+            option: true,
+            some_first,
+            declares,
+            enum_of: None,
+            covered: HashSet::new(),
+        }
     }
 
     /// The local the `index`th case, `pattern`, of a `match` on `value`
@@ -4518,7 +4676,7 @@ impl<'a> Checker<'a> {
                 (at, message, fix, write)
             }
         };
-        let fix = Remedy::written(Written::CaseForm, fix);
+        let fix = case_form_remedy(fix);
         self.raise(Raised { write, ..Raised::new(file, at, ids::MATCH_CASE_FORM, message, fix) });
         true
     }
@@ -4545,10 +4703,10 @@ impl<'a> Checker<'a> {
     /// by the reader before it is offered ([`crate::read::Judge`]), so
     /// `else if` lines past [`crate::limits::MAX_ELSE_IFS`] are not.
     pub(super) fn by_value(&mut self, file: usize, chooser: &syn::Chooser, decided: &Decided, place: Place, fits: bool) {
-        use words::{MATCH, NONE};
+        use words::MATCH;
         let shown = self.show(&decided.ty);
         let subject = if chooser.subject.is_empty() { "the value matched".to_string() } else { format!("`{}`", chooser.subject) };
-        let message = format!("a `{MATCH}` takes a value that may be `{NONE}`, and {subject} is {} `{shown}`", super::article(&shown));
+        let message = format!("a `{MATCH}` takes an `option<T>` or closed `enum<…>`, and {subject} is {} `{shown}`", super::article(&shown));
         // Cases that take an option apart give no comparison to write.
         if decided.option {
             self.refuse(file, decided.subject.span, ids::MATCH_SUBJECT, message, ids::MATCH_SUBJECT.remedy());
@@ -4577,6 +4735,7 @@ impl<'a> Checker<'a> {
             _ if !(edits && room) => None,
             Place::Value => chooser.value_edit(),
             Place::View if chooser.cases.len() > sides => None,
+            Place::Lines if chooser.cases.len() > crate::limits::MAX_ELSE_IFS.saturating_add(2) => None,
             Place::Lines | Place::View => chooser.chain_edit(source, true),
             Place::Shown => None,
         };
@@ -4667,18 +4826,43 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Refuses a `match` on a value that may be `none`, written at `span`,
-    /// whose cases as [`Self::cases`] decided them have no `else`
-    /// (`match.not_exhaustive`). Not asked of a `match` on any other value,
-    /// which is refused as a whole, nor of one a case of which was refused.
+    /// Refuses a `match` on an `option<T>` or closed `enum<…>` whose cases
+    /// do not cover every value (`match.not_exhaustive`).
     pub(super) fn exhaustive(&mut self, cx: &Cx<'a>, span: Span, decided: &Decided) {
-        if !decided.maybe || decided.refused || (decided.else_seen && decided.none_seen) {
+        if decided.refused {
+            return;
+        }
+        if let Some(enumeration) = decided.enum_of {
+            let missing: Vec<String> = self
+                .meter
+                .each(self.written_members(enumeration))
+                .filter_map(|member| {
+                    let pos = self.member_of(enumeration, member)?;
+                    (!decided.covered.contains(&pos)).then(|| words::quoted(member).unwrap_or_else(|| member.clone()))
+                })
+                .collect();
+            if missing.is_empty() {
+                return;
+            }
+            self.meter.charge(missing.len());
+            let missing_list = missing.join(", "); // unmetered: charged above
+            let message = format!("this `{}` does not cover {missing_list}", words::MATCH);
+            self.refuse(cx.file(), span, ids::MATCH_NOT_EXHAUSTIVE, message, ids::MATCH_NOT_EXHAUSTIVE.remedy());
+            return;
+        }
+        if !decided.maybe || (decided.else_seen && decided.none_seen) {
             return;
         }
         let missing = if decided.else_seen { format!("{} {}", words::CASE, words::NONE) } else { format!("{} {}(…)", words::CASE, words::SOME) };
         let message = format!("this `{}` has no `{missing}`", words::MATCH);
         self.refuse(cx.file(), span, ids::MATCH_NOT_EXHAUSTIVE, message, ids::MATCH_NOT_EXHAUSTIVE.remedy());
     }
+}
+
+/// Single construction site for the `CaseForm` place tag so every tag stays
+/// unique per place.
+fn case_form_remedy(text: String) -> Remedy {
+    Remedy::written(Written::CaseForm, text)
 }
 
 /// Whether `expr` needs no parentheses when lifted into any expression
@@ -4812,6 +4996,10 @@ pub(super) struct Decided {
     /// For each case, whether it is a `case some(v)` that declares its
     /// local ([`Checker::matched_local`]).
     pub declares: Vec<bool>,
+    /// When matching a closed `enum<…>`, the enum matched.
+    pub enum_of: Option<out::EnumId>,
+    /// For a closed `enum<…>` match, the set indices covered across all arms.
+    pub covered: HashSet<usize>,
 }
 
 /// What a source is for, after "`product` is a `source`": the one saying

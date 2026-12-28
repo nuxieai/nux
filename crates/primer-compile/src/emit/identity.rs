@@ -104,6 +104,7 @@ mod tag {
     pub(super) const BUILTIN_ABS: u8 = 67;
     pub(super) const BUILTIN_MAP: u8 = 68;
     pub(super) const BUILTIN_FILTER: u8 = 69;
+    pub(super) const CASE_ENUM: u8 = 70;
 }
 
 fn put(out: &mut Vec<u8>, tag: u8) {
@@ -493,6 +494,14 @@ impl<'p> Emit<'p> {
                     match &case.pattern {
                         Pattern::None | Pattern::NotGiven => put(out, tag::CASE_NONE),
                         Pattern::Else => put(out, tag::CASE_ELSE),
+                        Pattern::Enum { of, values } => {
+                            put(out, tag::CASE_ENUM);
+                            id(out, of.set);
+                            id(out, values.len());
+                            for &v in self.m().each(values) {
+                                id(out, v);
+                            }
+                        }
                     }
                     match case.declares {
                         Some(named) => {

@@ -55,6 +55,7 @@ pub(crate) const LEVELS: &[&[Operator]] = &[
 pub(crate) const NOT_LEVEL: usize = 3;
 
 pub(crate) const WORDS: &[Word] = &[
+    word("??", Place::Operator, "Gives the left `option<T>` value when present, or evaluates the right fallback when `none`.", TYPE_ALIASES_AND_COALESCE),
     word("==", Place::Operator, "Is true when both sides are the same value.", STREAK),
     word("!=", Place::Operator, "Is true when the two sides differ.", STREAK),
     word("<=", Place::Operator, "Is true when the left number is at most the right one.", STREAK),

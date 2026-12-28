@@ -58,7 +58,6 @@
 //! the word whatever the table's length, and it copies no text until it
 //! finds a row.
 
-use crate::hashed::HashSet;
 use crate::lines::Line;
 use crate::refusals::{Edit, File, Kind, Remedy, Stage, Unit, main, tested, wrong, wrong_in, wrong_with};
 use crate::syntax::{Chooser, Pos, Refused, Span, along, count};
@@ -1106,31 +1105,6 @@ shape Intake
 component App
   state intake: Intake = Intake(email=\"\")
   derive ready = valid(intake)
-"),
-        },
-    },
-    Foreign {
-        form: "type",
-        found: &[Found::Declaration],
-        side: Side::Any,
-        nux: "enum<…>",
-        write: Write::Never,
-        message: "Nux has no `type` declaration; a set of text values is written where it is used, inside `enum<` and `>`, and a record of named fields is a `shape`",
-        named: "Write the values inside `enum<` and `>` where the type is used, each in quotes, or `shape {name}` with a `name: type` field on each line beneath it.",
-        follows: &[],
-        kind: Kind {
-            id: "foreign.type_keyword",
-            unit: Unit::Place,
-            rule: "A set of text values is written where it is used, `enum<\"low\", \"high\">`, and a record of named fields is a `shape`; no type is declared as another's name.",
-            fix: "Write the values inside `enum<` and `>` where the type is used, each in quotes, or `shape Name` with a `name: type` field on each line beneath it.",
-            wrong: wrong(main!("\
-type Level = \"low\" | \"high\"
-
-component App
-"), "type", 0, Stage::Reading),
-            right: main!("\
-component App
-  state level: enum<\"low\", \"high\"> = \"low\"
 "),
         },
     },
@@ -5766,11 +5740,6 @@ fn named(row: &Foreign, rest: &str, case: &str) -> Remedy {
     if row.named.is_empty() || lacks("{name}", name) || lacks("{rest}", rest) || lacks("{case}", case) || (row.named.contains("{case}") && bare_word(case)) {
         return row.kind.remedy();
     }
-    if row.form == "type" {
-        if let Some(fix) = union_fix(rest) {
-            return fix;
-        }
-    }
     Remedy::of_form(row.named.replace("{name}", name).replace("{rest}", rest).replace("{case}", case))
 }
 
@@ -5778,28 +5747,6 @@ fn named(row: &Foreign, rest: &str, case: &str) -> Remedy {
 /// may name a value or be an enum's value written bare.
 fn bare_word(text: &str) -> bool {
     !text.is_empty() && leading_name(text) == text && text != words::TRUE && text != words::FALSE
-}
-
-/// The fix of `type Level = "low" | "high"`, written after `type` as
-/// `rest`: the values written in place, `enum<"low", "high">`, as the
-/// type of each place that holds one. `None` unless every part after `=`
-/// is quoted text, each a different one, with no `\` or `$` in it. The
-/// values keep their order for the fix, and a repeat is found in a set,
-/// so the work is linear in the line.
-fn union_fix(rest: &str) -> Option<Remedy> {
-    let (_, values) = rest.split_once('=')?;
-    let mut members: Vec<&str> = Vec::new();
-    let mut seen: HashSet<&str> = HashSet::new();
-    for part in values.split('|') { // unmetered: one line, which the reader bounds
-        let inner = part.trim().strip_prefix('"')?.strip_suffix('"')?;
-        if inner.contains(['"', '\\', '$']) || !seen.insert(inner) {
-            return None;
-        }
-        members.push(inner);
-    }
-    let listed: Vec<String> = members.iter().map(|member| format!("\"{member}\"")).collect(); // unmetered: as above
-    let written = format!("{}{}{}{}", words::ENUM, words::ENUM_OPEN, listed.join(", "), words::ENUM_CLOSE);
-    Some(Remedy::of_form(format!("Write `{written}` as the type of each place that holds one of these values, and remove this line.")))
 }
 
 /// `switch`, which starts a choice by cases in other languages.

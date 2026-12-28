@@ -165,7 +165,7 @@ impl Declares {
     /// What a declaration of `item` puts its name in.
     pub(super) fn of(item: Item) -> Self {
         match item {
-            Item::Shape(_) => Self::TypeAndValue,
+            Item::Shape(_) | Item::TypeAlias(_) => Self::TypeAndValue,
             Item::Extern(_) => Self::Extern,
             _ => Self::Value,
         }

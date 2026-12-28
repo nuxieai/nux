@@ -1,12 +1,12 @@
 == 772 fallback-plain-left-mismatched-right (main.pr)
 
-main.pr:40:32 option.fallback
+main.pr:40:32 optional.coalesce_subject
   40 |   derive fallback_mismatched = offer_live ?? who.plan
      |                                ^^^^^^^^^^^^^^^^^^^^^^
-  `??` is not read, and `offer_live` is never `none`: it is used as it is
+  `offer_live` is never `none`: `??` only applies to an `option<T>`
   fix: Write `offer_live` in place of `offer_live ?? who.plan`: `offer_live` is never `none`.
 
-option.fallback: An `option<T>` is taken apart with `match`, which says what to use when it is `none`: `match picked { case some(picked) => picked, case none => "annual" }`. `??` is not read.
+optional.coalesce_subject: `??` provides a fallback for an `option<T>` when it is `none`; its left side must have type `option<T>`.
 
 1 refusal. Read and checked; the plan is written once this is fixed.
-`nux explain option.fallback` shows a program refused with that id and the same program corrected.
+`nux explain optional.coalesce_subject` shows a program refused with that id and the same program corrected.

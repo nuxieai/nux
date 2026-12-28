@@ -1,12 +1,34 @@
 == 412 match-case-swift (main.pr)
 
-main.pr:75:15 match.subject
-  75 |         match bought.status
-     |               ^^^^^^^^^^^^^
-  a `match` takes a value that may be `none`, and `bought.status` is an `enum<"completed", "canceled", "failed", "pending">`
-  fix: Write `if bought.status == "completed"` in place of `match bought.status`, `else if bought.status == "failed"` in place of the next case, an `else if` for each case after it but the last, and `else` in place of the last, each with its lines beneath it.
+main.pr:76:11 match.case_form
+  76 |           case completed:
+     |           ^^^^^^^^^^^^^^^
+  a case of a `match` on an enum is written `case "…"`, and this one is written `case completed:`
+  write: case "completed"
+  fix: Write `case "completed"` in place of `case completed:`.
 
-match.subject: A `match` takes apart a value that may be missing: its subject is an `option<T>`, with `case some(v)` and `case none`. To choose by a value, compare it: `if plan == "annual"` and `else if` in an action or a view, `plan == "annual" ? annual_product : monthly_product` inside a value, and beneath the root's `for` over the stack, a line `if e.name == "paywall"` for each page.
+main.pr:80:11 match.case_form
+  80 |           case failed:
+     |           ^^^^^^^^^^^^
+  a case of a `match` on an enum is written `case "…"`, and this one is written `case failed:`
+  write: case "failed"
+  fix: Write `case "failed"` in place of `case failed:`.
 
-1 refusal. Read and checked; the plan is written once this is fixed.
-`nux explain match.subject` shows a program refused with that id and the same program corrected.
+main.pr:82:11 match.case_form
+  82 |           case canceled: purchase_failed = false
+     |           ^^^^^^^^^^^^^^
+  a case of a `match` on an enum is written `case "…"`, and this one is written `case canceled:`
+  write: case "canceled" => purchase_failed = false
+  fix: Write `case "canceled" =>` in place of `case canceled:`.
+
+main.pr:83:11 match.case_form
+  83 |           case pending: purchase_failed = false
+     |           ^^^^^^^^^^^^^
+  a case of a `match` on an enum is written `case "…"`, and this one is written `case pending:`
+  write: case "pending" => purchase_failed = false
+  fix: Write `case "pending" =>` in place of `case pending:`.
+
+match.case_form: A `match` on an `option<T>` has two cases, `case some(v)` and `case none`. In a value each is followed by `=>` and what it gives; in an action or a view each stands alone on its line with its lines beneath it, or with `=>` and one line after it.
+
+4 refusals. Read and checked; the plan is written once these are fixed.
+`nux explain match.case_form` shows a program refused with that id and the same program corrected.

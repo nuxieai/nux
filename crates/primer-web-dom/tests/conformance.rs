@@ -4635,3 +4635,81 @@ component Page
         single_bundle.module_js
     );
 }
+
+#[test]
+fn wave1_type_aliases_exhaustive_enum_match_and_option_ergonomics_emit_web_dom_js() {
+    let types_pr = r#"export type Tier = enum<"free", "pro", "team">
+
+export shape Profile
+  nick: option<string>
+  name: string
+"#;
+    let reexport_pr = r#"export use Tier, Profile from "types"
+"#;
+    let main_pr = r#"use Tier, Profile from "reexport"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state tier: Tier = "free"
+  state user: option<Profile> = none
+  state fallback: option<string> = none
+  state clicks = 0
+
+  derive tier_label = match tier { case "free" => "Free", case "pro", "team" => "Paid" }
+  derive greeting =
+    match tier
+      case "free" => "Welcome"
+      case "pro" => "Welcome Pro"
+      case "team" => "Welcome Team"
+  derive display_name = user?.nick ?? fallback ?? user?.name ?? "Guest"
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action bump
+    match tier
+      case "free"
+      case "pro", "team"
+        clicks = clicks + 1
+
+  view
+    for e in stack(nav) key=e.id
+      Home(tier=tier, label=tier_label, greeting=greeting, name=display_name, bump=bump)
+
+component Home
+  props
+    tier: Tier
+    label: string
+    greeting: string
+    name: string
+    bump: action
+
+  view
+    column
+      text label
+      text greeting
+      text name
+      match tier
+        case "free" => text "Upgrade"
+        case "pro", "team" => text "Active"
+      button press=bump
+        text "Bump"
+"#;
+    let plan = compile_source(
+        &[("main.pr", main_pr), ("reexport.pr", reexport_pr), ("types.pr", types_pr)],
+        "main",
+    );
+    let bundle = compile_plan(&plan).expect("compile Wave 1 web-dom bundle");
+    assert!(
+        bundle.module_js.contains("matchArm("),
+        "expected view enum matchArm in web-dom JS:\n{}",
+        bundle.module_js
+    );
+}
