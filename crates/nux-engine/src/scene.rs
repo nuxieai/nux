@@ -8116,10 +8116,17 @@ impl Scene {
             .iter()
             .rposition(|ov| self.is_overlay_entry_active(ov))
         else {
+            for ov in &mut self.overlays {
+                ov.escape_dismissing = false;
+            }
             return;
         };
         let top_ov = self.overlays[top_idx];
-        if !top_ov.trap_focus || top_ov.escape_dismissing {
+        let escape_dismissing = top_ov.escape_dismissing;
+        for ov in &mut self.overlays {
+            ov.escape_dismissing = false;
+        }
+        if !top_ov.trap_focus || escape_dismissing {
             return;
         }
         let cur_focus = self.input.focused_node();
@@ -8205,6 +8212,7 @@ impl Scene {
 
             let Some(anc) = anchor_live else {
                 ov.hidden_by_unmounted_anchor = true;
+                ov.escape_dismissing = false;
                 if ov.anchor_was_bound && !ov.unmount_dismissed {
                     ov.unmount_dismissed = true;
                     pending_dismisses.push(ov.node);
@@ -40956,6 +40964,14 @@ mod tests {
             scene.input.focused_node(),
             Some(ti_idx),
             "trapping overlay must NOT recapture focus back inside itself during Escape dismissal step"
+        );
+        // If dismissal does NOT remove the trapping overlay on the next step,
+        // focus-trap enforcement resumes so keyboard input cannot stay outside.
+        scene.step(0.0);
+        assert_eq!(
+            scene.input.focused_node(),
+            Some(btn42_idx),
+            "trapping overlay must resume focus-trap enforcement on subsequent steps when still mounted"
         );
 
         // 6. Clearing overlay B's anchor hides it: island (42) reports visible=false and all-hits excludes it.
