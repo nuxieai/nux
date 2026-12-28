@@ -15,11 +15,35 @@ pub type WeakOreContextHandle = Weak<RefCell<dyn nux_ore_metal::context::Context
 pub type RenderCanvasHandle = Rc<RefCell<Box<dyn RenderCanvas>>>;
 pub type DeferredCanvasHostHandle = Rc<RefCell<dyn DeferredCanvasHost>>;
 
-/// Returns `true` when `weak` still points to the live `ore` context instance,
-/// preventing raw-pointer ABA hazards after an old context is dropped.
+/// Returns a weak handle to the stable underlying ORE context identity,
+/// unwrapping ephemeral forwarding wrappers (such as `OwnedContext`) via
+/// `inlineReplayContext()` when available.
+#[inline]
+pub fn stable_ore_weak(ore: &OreContextHandle) -> WeakOreContextHandle {
+    ore.borrow()
+        .inlineReplayContext()
+        .filter(|w| w.strong_count() > 0)
+        .unwrap_or_else(|| Rc::downgrade(ore))
+}
+
+/// Returns `true` when `weak` still points to the same live underlying ORE
+/// context as `ore`, unwrapping ephemeral forwarding wrappers via
+/// `inlineReplayContext()` when available to prevent both false mismatches
+/// across per-draw wrappers and raw-pointer ABA hazards after context teardown.
 #[inline]
 pub fn weak_ore_matches(weak: &WeakOreContextHandle, ore: &OreContextHandle) -> bool {
-    weak.upgrade().is_some_and(|prev| Rc::ptr_eq(&prev, ore))
+    let Some(prev_raw) = weak.upgrade() else {
+        return false;
+    };
+    if Rc::ptr_eq(&prev_raw, ore) {
+        return true;
+    }
+    let prev_stable = stable_ore_weak(&prev_raw);
+    let cur_stable = stable_ore_weak(ore);
+    prev_stable
+        .upgrade()
+        .zip(cur_stable.upgrade())
+        .is_some_and(|(a, b)| Rc::ptr_eq(&a, &b))
 }
 
 /// Keep the typed canvas owner behind the lower ORE forward-declaration seam.

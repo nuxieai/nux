@@ -52,7 +52,7 @@ use crate::shader_hook_runner::{
 use crate::{
     ColorInt, Factory, GpuCanvasShaderArtifact, GpuCanvasShaderEntrySelection,
     GpuCanvasShaderProfile, GpuCanvasShaderStage, OreContextHandle, RenderCanvasHandle,
-    WeakOreContextHandle, weak_ore_matches,
+    WeakOreContextHandle, stable_ore_weak, weak_ore_matches,
 };
 
 const FILTER_LABEL: &str = "nuxie.css_filter";
@@ -788,7 +788,7 @@ impl FilterSurfaceState {
             && self.ore_format == Some(format);
         if !matches {
             self.clear();
-            self.ore = Some(Rc::downgrade(ore));
+            self.ore = Some(stable_ore_weak(ore));
             self.ore_format = Some(format);
         }
     }
@@ -1182,7 +1182,8 @@ impl FilterGpuCache {
         ore: &OreContextHandle,
         current_token: Option<&Arc<AtomicBool>>,
     ) -> Result<(usize, TextureFormat), String> {
-        let ore_ptr = Rc::as_ptr(ore) as *const () as usize;
+        let stable_weak = stable_ore_weak(ore);
+        let ore_ptr = stable_weak.as_ptr() as *const () as usize;
         let (profile, target_format) = {
             let ctx = ore.borrow();
             (
@@ -1210,7 +1211,7 @@ impl FilterGpuCache {
             ore.borrow().clearInternedBindGroupLayouts();
         }
         if let Some((compiled, entry_token)) = shared.borrow().get(target_format, current_token) {
-            self.ore = Some(Rc::downgrade(ore));
+            self.ore = Some(stable_weak);
             self.pipelines = Some(compiled);
             self.pipelines_commit_token = entry_token;
             return Ok(key);
@@ -1219,7 +1220,7 @@ impl FilterGpuCache {
         shared
             .borrow_mut()
             .upsert(target_format, Rc::clone(&compiled), current_token.cloned());
-        self.ore = Some(Rc::downgrade(ore));
+        self.ore = Some(stable_weak);
         self.pipelines = Some(compiled);
         self.pipelines_commit_token = current_token.cloned();
         self.pipeline_generation = self.pipeline_generation.wrapping_add(1);
@@ -1332,7 +1333,11 @@ impl FilterGpuCache {
             .canvas_content_host()
             .and_then(|h| h.borrow().deferred_frame_commit_token());
         let (_, target_format) = self.ensure_pipelines(&ore, current_token.as_ref())?;
-        maybe_sweep_dead_canvas_bind_groups_for_frame(&ore, current_token.as_ref());
+        maybe_sweep_dead_canvas_bind_groups_for_frame(
+            &ore,
+            current_token.as_ref(),
+            factory.render_frame_id(),
+        );
         let (is_recording, can_cache_canvas_views) = {
             let ctx = ore.borrow();
             (
@@ -1623,7 +1628,11 @@ impl FilterGpuCache {
             .canvas_content_host()
             .and_then(|h| h.borrow().deferred_frame_commit_token());
         let (_, target_format) = self.ensure_pipelines(&ore, current_token.as_ref())?;
-        maybe_sweep_dead_canvas_bind_groups_for_frame(&ore, current_token.as_ref());
+        maybe_sweep_dead_canvas_bind_groups_for_frame(
+            &ore,
+            current_token.as_ref(),
+            factory.render_frame_id(),
+        );
         let (is_recording, can_cache_canvas_views) = {
             let ctx = ore.borrow();
             (
@@ -3927,6 +3936,13 @@ mod tests {
                 Some(view)
             }
             #[allow(unsafe_code)]
+            unsafe fn wrapCanvasSampleView(
+                &mut self,
+                info: CanvasTextureInfo,
+            ) -> Option<AnyResourceHandle> {
+                self.recordWrapCanvasImage(info)
+            }
+            #[allow(unsafe_code)]
             unsafe fn wrapCanvasTextureInfo(
                 &mut self,
                 info: CanvasTextureInfo,
@@ -4064,13 +4080,130 @@ mod tests {
             }
         }
 
+        struct EphemeralFilterOreWrapper {
+            base: Context,
+            inner: OreContextHandle,
+        }
+        #[allow(non_snake_case)]
+        impl ContextApi for EphemeralFilterOreWrapper {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn inlineReplayContext(&self) -> Option<WeakOreContextHandle> {
+                Some(Rc::downgrade(&self.inner))
+            }
+            fn features(&self) -> Features {
+                self.inner.borrow().features()
+            }
+            fn lastError(&self) -> String {
+                self.inner.borrow().lastError()
+            }
+            fn clearLastError(&self) {
+                self.inner.borrow().clearLastError();
+            }
+            fn setLastError(&self, msg: &str) {
+                self.inner.borrow().setLastError(msg);
+            }
+            fn isRecording(&self) -> bool {
+                self.inner.borrow().isRecording()
+            }
+            fn makeBuffer(&mut self, desc: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                self.inner.borrow_mut().makeBuffer(desc)
+            }
+            fn makeTexture(&mut self, desc: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                self.inner.borrow_mut().makeTexture(desc)
+            }
+            fn makeTextureViewImpl(
+                &mut self,
+                desc: &TextureViewDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                self.inner.borrow_mut().makeTextureViewImpl(desc)
+            }
+            fn makeSampler(&mut self, desc: &SamplerDesc) -> Option<AnyResourceHandle> {
+                self.inner.borrow_mut().makeSampler(desc)
+            }
+            fn makeShaderModule(&mut self, desc: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+                self.inner.borrow_mut().makeShaderModule(desc)
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                desc: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                self.inner.borrow_mut().makeBindGroupLayout(desc)
+            }
+            fn makePipeline(
+                &mut self,
+                desc: &PipelineDesc<'_>,
+                err: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                self.inner.borrow_mut().makePipeline(desc, err)
+            }
+            fn makeBindGroup(&mut self, desc: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                self.inner.borrow_mut().makeBindGroup(desc)
+            }
+            fn beginRenderPass(
+                &mut self,
+                desc: &RenderPassDesc<'_>,
+                err: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                self.inner.borrow_mut().beginRenderPass(desc, err)
+            }
+            fn beginFrame(&mut self, desc: &FrameDescriptor) {
+                self.inner.borrow_mut().beginFrame(desc);
+            }
+            fn endFrame(&mut self) {
+                self.inner.borrow_mut().endFrame();
+            }
+            fn waitForGPU(&mut self) {
+                self.inner.borrow_mut().waitForGPU();
+            }
+            fn recordWrapCanvasImage(&mut self, info: CanvasTextureInfo) -> Option<AnyResourceHandle> {
+                self.inner.borrow_mut().recordWrapCanvasImage(info)
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapCanvasSampleView(
+                &mut self,
+                info: CanvasTextureInfo,
+            ) -> Option<AnyResourceHandle> {
+                unsafe { self.inner.borrow_mut().wrapCanvasSampleView(info) }
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapCanvasTextureInfo(
+                &mut self,
+                info: CanvasTextureInfo,
+            ) -> Option<AnyResourceHandle> {
+                unsafe { self.inner.borrow_mut().wrapCanvasTextureInfo(info) }
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapCanvasTexture(&mut self, ptr: *mut c_void) -> Option<AnyResourceHandle> {
+                unsafe { self.inner.borrow_mut().wrapCanvasTexture(ptr) }
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                ptr: *mut c_void,
+                w: u32,
+                h: u32,
+            ) -> Option<AnyResourceHandle> {
+                unsafe { self.inner.borrow_mut().wrapRiveTexture(ptr, w, h) }
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                self.inner.borrow().shaderTarget()
+            }
+        }
+
         struct TestFactory {
             inner: crate::NullFactory,
             ore: OreContextHandle,
             host: crate::DeferredCanvasHostHandle,
             next_canvas_id: usize,
+            ephemeral_ore: bool,
+            frame_id: Option<u64>,
         }
         impl Factory for TestFactory {
+            fn render_frame_id(&self) -> Option<u64> {
+                self.frame_id
+            }
             fn make_render_buffer(
                 &mut self,
                 t: crate::RenderBufferType,
@@ -4140,7 +4273,17 @@ mod tests {
                 }))
             }
             fn ore(&mut self) -> Option<OreContextHandle> {
-                Some(Rc::clone(&self.ore))
+                if self.ephemeral_ore {
+                    let base = nux_ore_metal::share_context_backend_base(
+                        self.ore.borrow().contextBase(),
+                    );
+                    Some(Rc::new(RefCell::new(EphemeralFilterOreWrapper {
+                        base,
+                        inner: Rc::clone(&self.ore),
+                    })))
+                } else {
+                    Some(Rc::clone(&self.ore))
+                }
             }
             fn canvas_content_host(&mut self) -> Option<crate::DeferredCanvasHostHandle> {
                 Some(Rc::clone(&self.host))
@@ -4177,6 +4320,8 @@ mod tests {
                 ore: Rc::clone(&ore),
                 host: Rc::clone(&host),
                 next_canvas_id: 10,
+                ephemeral_ore: false,
+                frame_id: None,
             };
             let mut cache = FilterGpuCache::new();
             let mut state = FilterSurfaceState::default();
@@ -4382,6 +4527,73 @@ mod tests {
             assert!(state.bg_cache.borrow().cached_canvas_views.is_empty());
             state.clear();
             assert!(state.output_canvas().is_none());
+
+            // 7b. Ephemeral ORE wrapper (`OwnedContext` pattern on immediate WebGPU/WebGL2):
+            //     `FilterSurfaceState::ensure_ore` and `FilterGpuCache::ensure_pipelines` MUST
+            //     preserve targets, pipelines, and BindGroups across fresh per-draw wrappers,
+            //     and `FilterGpuCache::sweep_dead_canvas_caches` must work after wrappers drop!
+            let eph_stream = RegisteredStream::new();
+            let eph_stats = Rc::new(RefCell::new(SpyStats::default()));
+            let eph_ore: OreContextHandle = Rc::new(RefCell::new(BgSpyOre {
+                base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+                target,
+                recording: false,
+                stats: Rc::clone(&eph_stats),
+                stream: Rc::clone(&eph_stream.stream),
+            }));
+            let mut eph_factory = TestFactory {
+                inner: crate::NullFactory,
+                ore: Rc::clone(&eph_ore),
+                host: Rc::clone(&host),
+                next_canvas_id: 400,
+                ephemeral_ore: true,
+                frame_id: Some(1),
+            };
+            let mut eph_cache = FilterGpuCache::new();
+            let mut eph_state = FilterSurfaceState::default();
+            let eph_src = make_canvas(128, 128, 4001);
+            let _ = eph_cache
+                .execute_element_filter(&mut eph_factory, &mut eph_state, &eph_src, None, &cm_only)
+                .expect("ephemeral filter f0");
+            let eph_bgs_f0 = eph_stats.borrow().bind_groups;
+            let eph_wraps_f0 = eph_stats.borrow().wrap_canvas_sample;
+            let eph_pipe_gen = eph_cache.pipeline_generation();
+            let (eph_bg_id, eph_view_id, eph_tex_id) = {
+                let s = eph_stats.borrow();
+                (s.last_bg_id, s.last_canvas_view_id, s.last_canvas_tex_id)
+            };
+            for f in 2..=4u64 {
+                eph_factory.frame_id = Some(f);
+                let fresh_wrapper = eph_factory.ore().expect("fresh wrapper");
+                assert!(
+                    eph_state.matches_ore_context(&fresh_wrapper),
+                    "FilterSurfaceState::matches_ore_context must recognize fresh ephemeral wrapper"
+                );
+                let _ = eph_cache
+                    .execute_element_filter(&mut eph_factory, &mut eph_state, &eph_src, None, &cm_only)
+                    .expect("ephemeral filter warm");
+            }
+            assert_eq!(
+                eph_stats.borrow().bind_groups,
+                eph_bgs_f0,
+                "ephemeral ORE wrappers must hit cached FilterRunner BindGroups with 0 new BGs"
+            );
+            assert_eq!(
+                eph_stats.borrow().wrap_canvas_sample,
+                eph_wraps_f0,
+                "ephemeral ORE wrappers must hit cached source canvas views with 0 new wraps"
+            );
+            assert_eq!(eph_cache.pipeline_generation(), eph_pipe_gen);
+            let _ = eph_stream.take_destroyed_handles();
+            drop(eph_src);
+            eph_cache.sweep_dead_canvas_caches();
+            let eph_destroyed = eph_stream.take_destroyed_handles();
+            assert!(
+                eph_destroyed.contains(&eph_bg_id)
+                    && eph_destroyed.contains(&eph_view_id)
+                    && eph_destroyed.contains(&eph_tex_id),
+                "FilterGpuCache::sweep_dead_canvas_caches must upgrade stable OreContext after ephemeral wrappers drop"
+            );
         }
 
         // 8. Vulkan (`ShaderTarget::spirv`): never caches canvas sample views (preserving
@@ -4401,6 +4613,8 @@ mod tests {
                 ore: Rc::clone(&vk_ore),
                 host: Rc::clone(&host),
                 next_canvas_id: 100,
+                ephemeral_ore: false,
+                frame_id: None,
             };
             let mut vk_cache = FilterGpuCache::new();
             let mut vk_state = FilterSurfaceState::default();
