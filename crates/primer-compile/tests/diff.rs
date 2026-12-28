@@ -526,3 +526,448 @@ component Done
     assert!(diff.schema.added_persist.iter().any(|(n, _)| n == "streak"));
     assert!(diff.schema.added_routes.iter().any(|(n, _)| n == "done"));
 }
+
+/// Regression: swapping `then` and `else` of an `if` branch, changing `disabled=`,
+/// changing a `derive` SKU, changing mutation mode, and changing persisted shape fields
+/// must all surface cleanly; reordering named fn args and shape fields must stay empty.
+#[test]
+fn branch_polarity_disabled_derive_named_args_mode_and_persisted_shape_schema() {
+    let base = r#"
+use product, purchase, Purchase from "nux/store"
+
+shape Pref
+  first: string
+  last: string
+
+fn pick_sku(flag: boolean, other: boolean): string =
+  flag ? "sku.pro" : "sku.std"
+
+routes nav
+  paywall "/"
+
+event client opened()
+
+component App
+  derive target_sku = pick_sku(flag=true, other=false)
+  resource plan = product(ios=target_sku)
+  mutation tx: Purchase then on_done else on_err
+  state pref: Pref = Pref(first="a", last="b") persist
+  state notice = ""
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("paywall"))
+
+  action buy
+    if not pending(tx)
+      send tx = purchase(plan)
+    else
+      notice = "busy"
+
+  action on_done(result: Purchase)
+    notice = "ok"
+
+  action on_err(err: Failure)
+    notice = "err"
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "paywall"
+        Paywall(buy=buy, blocked=(notice != ""))
+
+component Paywall
+  props
+    buy: action
+    blocked: boolean
+
+  view
+    button id="buy" disabled=blocked press=buy
+      text "Buy"
+"#;
+
+    // 1. Named argument reorder + shape field declaration reorder -> empty diff!
+    let reordered = base
+        .replace(
+            "shape Pref\n  first: string\n  last: string",
+            "shape Pref\n  last: string\n  first: string",
+        )
+        .replace(
+            "pick_sku(flag=true, other=false)",
+            "pick_sku(other=false, flag=true)",
+        );
+    let b = check_ok(&[("main.pr", base)]);
+    let r = check_ok(&[("main.pr", reordered.as_str())]);
+    assert!(
+        diff_programs(&b, &r).is_empty(),
+        "reordering named args and shape fields must produce empty diff:\n{}",
+        diff_programs(&b, &r).text()
+    );
+
+    // 2. Swapping `then` and `else` of `if not pending(tx)` must NOT be empty!
+    let swapped_branch = base.replace(
+        "    if not pending(tx)\n      send tx = purchase(plan)\n    else\n      notice = \"busy\"",
+        "    if not pending(tx)\n      notice = \"busy\"\n    else\n      send tx = purchase(plan)",
+    );
+    let sb = check_ok(&[("main.pr", swapped_branch.as_str())]);
+    let d_branch = diff_programs(&b, &sb);
+    assert!(
+        !d_branch.is_empty(),
+        "swapping if/else branch polarity must surface in diff"
+    );
+
+    // 3. Changing `disabled=` predicate must surface in control guards!
+    let flipped_disabled = base.replace("blocked=(notice != \"\")", "blocked=(notice == \"\")");
+    let fd = check_ok(&[("main.pr", flipped_disabled.as_str())]);
+    assert!(
+        !diff_programs(&b, &fd).is_empty(),
+        "changing disabled= expression must surface in diff"
+    );
+
+    // 4. Changing `derive target_sku` must surface on `resource:plan`!
+    let changed_derive = base.replace("\"sku.pro\"", "\"sku.pro.v2\"");
+    let cd = check_ok(&[("main.pr", changed_derive.as_str())]);
+    let d_derive = diff_programs(&b, &cd);
+    assert!(
+        d_derive.entries.iter().any(|e| e.key == "resource:plan"),
+        "derive edit must surface on resource:plan:\n{}",
+        d_derive.text()
+    );
+
+    // 5. Changing mutation mode (`latest` -> `queue`) must surface in JSON and text!
+    let queued = base.replace(
+        "mutation tx: Purchase then on_done else on_err",
+        "mutation tx: Purchase queue then on_done else on_err",
+    );
+    let q = check_ok(&[("main.pr", queued.as_str())]);
+    let d_queue = diff_programs(&b, &q);
+    assert!(
+        d_queue.text().contains("mode=queue"),
+        "mutation mode delta must appear in text output:\n{}",
+        d_queue.text()
+    );
+
+    // 6. Changing persisted shape field type (`last: string` -> `last: number`) must surface in schema!
+    let schema_changed = base
+        .replace("  last: string", "  last: number")
+        .replace("Pref(first=\"a\", last=\"b\")", "Pref(first=\"a\", last=1)");
+    let sc = check_ok(&[("main.pr", schema_changed.as_str())]);
+    let d_schema = diff_programs(&b, &sc);
+    assert!(
+        d_schema.schema.changed_persist.iter().any(|(n, _, _)| n == "pref"),
+        "persisted shape field type change must appear in schema diff:\n{}",
+        d_schema.text()
+    );
+}
+
+/// Regression: route `swipe="close"` -> `swipe="buy"` surfaces a route swipe hook delta,
+/// and moving a nested route to top-level surfaces in schema.routes.
+#[test]
+fn route_swipe_hook_and_parent_relationship_changes_surface() {
+    let before = r#"
+use product, purchase, Purchase from "nux/store"
+
+routes nav
+  home "/"
+    sheet "/sheet"
+
+event client opened()
+
+component App
+  resource plan = product(ios="sku.pro")
+  mutation tx: Purchase then done else on_err
+  state closed = false
+
+  on opened
+    start
+
+  action start
+    nav = open(nav, path("sheet"))
+
+  action close
+    closed = true
+    nav = back(nav)
+
+  action buy
+    send tx = purchase(plan)
+
+  action done(result: Purchase)
+    closed = true
+
+  action on_err(err: Failure)
+    closed = false
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home()
+      if e.name == "sheet"
+        Sheet(close=close, buy=buy) presentation="sheet" swipe="close"
+
+component Home
+  view
+    text "Home"
+
+component Sheet
+  props
+    close: action
+    buy: action
+
+  view
+    column
+      button id="close" press=close
+        text "Close"
+      button id="buy" press=buy
+        text "Buy"
+"#;
+    let after_swipe = before.replace("swipe=\"close\"", "swipe=\"buy\"");
+    let b = check_ok(&[("main.pr", before)]);
+    let s = check_ok(&[("main.pr", after_swipe.as_str())]);
+    let d_swipe = diff_programs(&b, &s);
+    assert!(
+        d_swipe.entries.iter().any(|e| {
+            e.key == "route:sheet::swipe"
+                && e.added_calls.iter().any(|c| c.target == "nux/store.purchase")
+        }),
+        "changing sheet swipe target from close to buy must surface nux/store.purchase:\n{}",
+        d_swipe.text()
+    );
+
+    let after_unnested = before
+        .replace(
+            "  home \"/\"\n    sheet \"/sheet\"",
+            "  home \"/\"\n  sheet \"/sheet\"",
+        )
+        .replace(
+            "nav = open(nav, path(\"sheet\"))",
+            "nav = push(nav, path(\"sheet\"))",
+        );
+    let u = check_ok(&[("main.pr", after_unnested.as_str())]);
+    let d_parent = diff_programs(&b, &u);
+    assert!(
+        d_parent.schema.changed_routes.iter().any(|(n, _, _)| n == "sheet"),
+        "unnesting route must appear in schema.changed_routes:\n{}",
+        d_parent.text()
+    );
+}
+
+/// Regression: transitive server `send` steps, recording `take` exclusion from failure
+/// coverage hints, resource argument capability attribution, deep (>64) expression
+/// structural hashing, and `export operation` multi-branch returns.
+#[test]
+fn server_steps_take_exclusion_resource_args_deep_expr_and_export_op_branches() {
+    // 1. Transitive server steps behind `send book_call ... needs server`.
+    let crm = r#"
+export shape Contact
+  id: string
+
+export send create_contact(email: string, source: string): Contact  needs server
+export send post_message(channel: string, text: string)  needs server
+"#;
+    let main_before = r##"
+use create_contact, post_message, Contact from "crm"
+
+routes nav
+  demo "/"
+
+event client opened()
+
+send book_call(email: string): Contact  needs server
+  let contact = create_contact(email=email, source="coach_offer")
+  post_message(channel="#sales", text=contact.id)
+  contact
+
+component Offer
+  mutation booked: Contact
+
+  on opened
+    begin
+
+  action begin
+    nav = push(nav, path("demo"))
+
+  action book
+    send booked = book_call(email="ana@example.com")
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "demo"
+        Demo(book=book)
+
+component Demo
+  props
+    book: action
+
+  view
+    button id="book" press=book
+      text "Book"
+"##;
+    let main_after = main_before.replace("channel=\"#sales\"", "channel=\"#vip-sales\"");
+    let b = check_ok(&[("main.pr", main_before), ("crm.pr", crm)]);
+    let a = check_ok(&[("main.pr", main_after.as_str()), ("crm.pr", crm)]);
+    let d_server = diff_programs(&b, &a);
+    let book_entry = d_server
+        .entries
+        .iter()
+        .find(|e| e.key == "view:demo::#book::press")
+        .expect("server step body edit must surface transitively on #book::press");
+    assert!(
+        book_entry
+            .added_calls
+            .iter()
+            .any(|c| c.target.ends_with("post_message") && c.args_fingerprint.contains("#vip-sales")),
+        "transitive server step call must include updated args: {book_entry:#?}"
+    );
+
+    // 2. Recording `take` with `fails` must NOT satisfy failure-test coverage.
+    let take_before = r#"
+use product from "nux/store"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource plan = product(ios="sku.v1")
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home()
+
+component Home
+  view
+    text "Home"
+"#;
+    let take_after = r#"
+use product, purchase, Purchase from "nux/store"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource plan = product(ios="sku.v1")
+  mutation tx: Purchase then done
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action buy
+    send tx = purchase(plan)
+
+  action done(r: Purchase)
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(buy=buy)
+
+component Home
+  props
+    buy: action
+
+  view
+    button id="buy" press=buy
+      text "Buy"
+
+take marketing_recording
+  event opened
+  tap "buy"
+  purchase fails "offline"
+"#;
+    let tb = check_ok(&[("main.pr", take_before)]);
+    let ta = check_ok(&[("main.pr", take_after)]);
+    let d_take = diff_programs(&tb, &ta);
+    let buy = d_take
+        .entries
+        .iter()
+        .find(|e| e.key == "view:home::#buy::press")
+        .expect("buy entry must exist");
+    assert!(
+        buy.coverage_hints.iter().any(|h| h.contains("tx")),
+        "recording `take` must NOT count as a real failure test: {buy:#?}"
+    );
+
+    // 3. Deep (>64 nested) expressions in action guard + `export operation` multi-branch returns.
+    let mut deep_a = "1".to_owned();
+    let mut deep_b = "2".to_owned();
+    for _ in 0..72 {
+        deep_a = format!("{deep_a} + 0");
+        deep_b = format!("{deep_b} + 0");
+    }
+    let op_before = format!(
+        r#"
+shape Out
+  value: number
+
+export operation compute(flag: boolean): Out
+  if flag
+    Out(value=1)
+  else
+    Out(value=0)
+
+event client ping()
+
+component App
+  state hit = 0
+
+  on ping
+    check_hit
+
+  action check_hit
+    if ({deep_a}) > 0
+      hit = 1
+"#
+    );
+    let op_after_deep = op_before.replace(&deep_a, &deep_b);
+    let op_after_branch = format!(
+        r#"
+shape Out
+  value: number
+
+export operation compute(flag: boolean): Out
+  if flag
+    Out(value=0)
+  else
+    Out(value=1)
+
+event client ping()
+
+component App
+  state hit = 0
+
+  on ping
+    check_hit
+
+  action check_hit
+    if ({deep_a}) > 0
+      hit = 1
+"#
+    );
+    let ob = check_ok(&[("main.pr", op_before.as_str())]);
+    let od = check_ok(&[("main.pr", op_after_deep.as_str())]);
+    let obr = check_ok(&[("main.pr", op_after_branch.as_str())]);
+    assert!(
+        !diff_programs(&ob, &od).is_empty(),
+        "deep (>64) expression change must not collide under structural hash"
+    );
+    assert!(
+        !diff_programs(&ob, &obr).is_empty(),
+        "swapping export operation if/else returns must surface in diff"
+    );
+}
+
