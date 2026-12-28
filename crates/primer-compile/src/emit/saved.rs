@@ -173,8 +173,12 @@ fn causes(root: &ComponentDecl, meter: &Meter) -> Vec<Option<Cause>> {
                 for step in meter.each(steps.iter()) {
                     match step {
                         Step::Action { action, .. } => todo.push(*action),
-                        // unmetered: a mutation's one `then`
-                        Step::SendInto { mutation, .. } => todo.extend(root.mutations.get(*mutation).and_then(|mutation| mutation.then)),
+                        Step::SendInto { mutation, .. } => {
+                            if let Some(mutation) = root.mutations.get(*mutation) {
+                                todo.extend(mutation.then); // unmetered: at most one `then`
+                                todo.extend(mutation.else_action); // unmetered: at most one `else`
+                            }
+                        }
                         Step::If { then, otherwise, .. } => {
                             lines.push(then);
                             lines.extend(otherwise.as_deref()); // unmetered: at most one

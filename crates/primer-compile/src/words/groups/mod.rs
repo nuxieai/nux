@@ -136,6 +136,9 @@ pub(crate) mod internal {
     pub(crate) use super::builtins::MEDIUM;
     pub(crate) use super::builtins::NOTFOUND;
     pub(crate) use super::builtins::OFFLINE;
+    pub(crate) use super::builtins::PARSE_DIGITS;
+    pub(crate) use super::builtins::PARSE_INT;
+    pub(crate) use super::builtins::PARSE_NUMBER;
     pub(crate) use super::builtins::PATH;
     pub(crate) use super::builtins::PENDING;
     pub(crate) use super::builtins::PRESENTATION;

@@ -239,7 +239,9 @@ mod media_asset_fixed;
 mod media_runtime_input;
 mod motion_two_writers;
 mod move_zero_box;
+mod mutation_else_params;
 mod mutation_not_root;
+mod mutation_parallel_else;
 mod mutation_then_parallel;
 mod mutation_then_params;
 mod mutation_type;
@@ -788,7 +790,9 @@ pub mod public {
     pub use super::media_runtime_input::MEDIA_RUNTIME_INPUT;
     pub use super::motion_two_writers::MOTION_TWO_WRITERS;
     pub use super::move_zero_box::MOVE_ZERO_BOX;
+    pub use super::mutation_else_params::MUTATION_ELSE_PARAMS;
     pub use super::mutation_not_root::MUTATION_NOT_ROOT;
+    pub use super::mutation_parallel_else::MUTATION_PARALLEL_ELSE;
     pub use super::mutation_then_parallel::MUTATION_THEN_PARALLEL;
     pub use super::mutation_then_params::MUTATION_THEN_PARAMS;
     pub use super::mutation_type::MUTATION_TYPE;
@@ -1338,7 +1342,9 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(media_runtime_input::ORDER), media_runtime_input::MEDIA_RUNTIME_INPUT),
     (Some(motion_two_writers::ORDER), motion_two_writers::MOTION_TWO_WRITERS),
     (Some(move_zero_box::ORDER), move_zero_box::MOVE_ZERO_BOX),
+    (Some(mutation_else_params::ORDER), mutation_else_params::MUTATION_ELSE_PARAMS),
     (Some(mutation_not_root::ORDER), mutation_not_root::MUTATION_NOT_ROOT),
+    (Some(mutation_parallel_else::ORDER), mutation_parallel_else::MUTATION_PARALLEL_ELSE),
     (Some(mutation_then_parallel::ORDER), mutation_then_parallel::MUTATION_THEN_PARALLEL),
     (Some(mutation_then_params::ORDER), mutation_then_params::MUTATION_THEN_PARAMS),
     (Some(mutation_type::ORDER), mutation_type::MUTATION_TYPE),
@@ -1973,7 +1979,9 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/media_runtime_input.rs", media_runtime_input::MEDIA_RUNTIME_INPUT),
     ("src/refusals/kinds/motion_two_writers.rs", motion_two_writers::MOTION_TWO_WRITERS),
     ("src/refusals/kinds/move_zero_box.rs", move_zero_box::MOVE_ZERO_BOX),
+    ("src/refusals/kinds/mutation_else_params.rs", mutation_else_params::MUTATION_ELSE_PARAMS),
     ("src/refusals/kinds/mutation_not_root.rs", mutation_not_root::MUTATION_NOT_ROOT),
+    ("src/refusals/kinds/mutation_parallel_else.rs", mutation_parallel_else::MUTATION_PARALLEL_ELSE),
     ("src/refusals/kinds/mutation_then_parallel.rs", mutation_then_parallel::MUTATION_THEN_PARALLEL),
     ("src/refusals/kinds/mutation_then_params.rs", mutation_then_params::MUTATION_THEN_PARAMS),
     ("src/refusals/kinds/mutation_type.rs", mutation_type::MUTATION_TYPE),
@@ -2447,6 +2455,7 @@ super::written_places! {
     MemberTwice,
     MismatchAtDeclaration,
     MissingFrame,
+    MutationElseRole,
     MutationThenRole,
     NameNotType,
     NearNotBrought,
@@ -2980,7 +2989,9 @@ const _: () = {
     let _: u32 = media_runtime_input::ORDER;
     let _: u32 = motion_two_writers::ORDER;
     let _: u32 = move_zero_box::ORDER;
+    let _: u32 = mutation_else_params::ORDER;
     let _: u32 = mutation_not_root::ORDER;
+    let _: u32 = mutation_parallel_else::ORDER;
     let _: u32 = mutation_then_parallel::ORDER;
     let _: u32 = mutation_then_params::ORDER;
     let _: u32 = mutation_type::ORDER;

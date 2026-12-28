@@ -631,8 +631,13 @@ fn action_reaches_purchase(program: &Checked, root: &ComponentDecl, start: usize
             match step {
                 Step::SendInto { ext, .. } if is_store_purchase(program, *ext) => return true,
                 Step::SendInto { mutation, .. } => {
-                    if let Some(then_action) = root.mutations.get(*mutation).and_then(|m| m.then) {
-                        action_stack.push(then_action);
+                    if let Some(m) = root.mutations.get(*mutation) {
+                        if let Some(then_action) = m.then {
+                            action_stack.push(then_action);
+                        }
+                        if let Some(else_action) = m.else_action {
+                            action_stack.push(else_action);
+                        }
                     }
                 }
                 Step::Action { action, .. } => action_stack.push(*action),

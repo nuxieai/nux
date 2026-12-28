@@ -53,7 +53,7 @@ inductive TypeKind where
 
 /-- How a route is presented. The step only carries it to the host. -/
 inductive Presentation where
-  | push | sheet | cover | fade | none | move
+  | push | sheet | cover | fade | none | move | custom
 
 /-- Where an action can run. An action needs a client exactly when its home
 is `client`. -/
@@ -83,6 +83,7 @@ def Presentation.name : Presentation → String
   | .fade => "fade"
   | .none => "none"
   | .move => "move"
+  | .custom => "custom"
 
 /-- One of the router's functions (`nux-plan`'s `RouterOp`), each pure: the
 empty stack, a place made of a route and its parameter values, the stack's
@@ -357,8 +358,14 @@ structure MutationRow where
   /-- The shape its value has. -/
   ty : Nat
   mode : Mode
-  /-- The action run, taking nothing, when an answer lands. -/
+  /-- The action run when an answer lands. -/
   «then» : Option Nat
+  /-- Whether `then` receives the unwrapped answer as parameter 0. -/
+  thenTakesValue : Bool := false
+  /-- The action run when a send fails at the transport level. -/
+  elseAction : Option Nat := none
+  /-- Whether `elseAction` receives the unwrapped `Failure` as parameter 0. -/
+  elseTakesFailure : Bool := false
   /-- The reads an answer landing lets go, so they ask again. -/
   refreshes : List Nat := []
 

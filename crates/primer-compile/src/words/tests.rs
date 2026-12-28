@@ -244,7 +244,7 @@ const REQUESTS: &[&str] = &[EXIT];
 const VALUE_NAMES: &[&str] = &[EXIT, SINCE];
 /// The value words that are words only when called: a declared name
 /// may share their spelling.
-const CALLED_NAMES: &[&str] = &[PENDING, FAILED, FAILURE, CURRENT, VALID, PROBLEM];
+const CALLED_NAMES: &[&str] = &[PENDING, FAILED, FAILURE, CURRENT, VALID, PROBLEM, PARSE_DIGITS, PARSE_INT, PARSE_NUMBER];
 /// The rules a shape's field takes after its type.
 const RULE_NAMES: &[&str] = &[REQUIRED, MIN, MAX, FORMAT];
 /// The router's functions, words only when called.
@@ -1143,6 +1143,9 @@ impl Found {
                 }
                 if mutation.then.is_some() {
                     self.at(THEN, Place::Component);
+                }
+                if mutation.else_action.is_some() {
+                    self.at(ELSE, Place::Component);
                 }
             }
             syn::Member::Asked(asked) => {

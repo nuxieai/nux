@@ -5399,6 +5399,9 @@ impl<'a> Checker<'a> {
             Since { ty: Ty },
             BuiltinLength { ty: Ty },
             BuiltinAbs { ty: Ty },
+            BuiltinParseDigits { ty: Ty },
+            BuiltinParseInt { ty: Ty },
+            BuiltinParseNumber { ty: Ty },
             BuiltinRound { ty: Ty, digits: Option<u8> },
             BuiltinSum { ty: Ty, field: Option<String> },
             BuiltinSortBy { ty: Ty, field: String, desc: bool },
@@ -5610,6 +5613,19 @@ impl<'a> Checker<'a> {
                                 work.push(Step::BuiltinAbs { ty });
                                 work.push(Step::Visit(of));
                             }
+                            out::Call::BuiltinParseDigits { text, width } => {
+                                work.push(Step::BuiltinParseDigits { ty });
+                                work.push(Step::Visit(width));
+                                work.push(Step::Visit(text));
+                            }
+                            out::Call::BuiltinParseInt(of) => {
+                                work.push(Step::BuiltinParseInt { ty });
+                                work.push(Step::Visit(of));
+                            }
+                            out::Call::BuiltinParseNumber(of) => {
+                                work.push(Step::BuiltinParseNumber { ty });
+                                work.push(Step::Visit(of));
+                            }
                             out::Call::BuiltinRound { value, digits } => {
                                 work.push(Step::BuiltinRound { ty, digits: *digits });
                                 work.push(Step::Visit(value));
@@ -5783,6 +5799,19 @@ impl<'a> Checker<'a> {
                     let of = Box::new(vals.pop()?);
                     vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinAbs(of)) });
                 }
+                Step::BuiltinParseDigits { ty } => {
+                    let width = Box::new(vals.pop()?);
+                    let text = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinParseDigits { text, width }) });
+                }
+                Step::BuiltinParseInt { ty } => {
+                    let of = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinParseInt(of)) });
+                }
+                Step::BuiltinParseNumber { ty } => {
+                    let of = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinParseNumber(of)) });
+                }
                 Step::BuiltinRound { ty, digits } => {
                     let value = Box::new(vals.pop()?);
                     vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinRound { value, digits }) });
@@ -5877,22 +5906,39 @@ impl<'a> Checker<'a> {
                 poison()
             };
             let mode = mutation.mode.map(|mode| mode.mode);
-            let then = mutation.then.as_ref().and_then(|then| self.mutation_then(component, mutation, then));
+            let (then, then_takes_value) = match mutation.then.as_ref().and_then(|then| self.mutation_then(component, mutation, &ty, then)) {
+                Some((action, takes_value)) => (Some(action), takes_value),
+                None => (None, false),
+            };
+            let (else_action, else_takes_failure) = match mutation.else_action.as_ref().and_then(|else_at| self.mutation_else(component, mutation, else_at)) {
+                Some((action, takes_failure)) => (Some(action), takes_failure),
+                None => (None, false),
+            };
             let cx = self.cx(site);
             let mut refreshes: Vec<usize> = self.meter.each(&mutation.refreshes).filter_map(|name| self.asked_named(&cx, name, words::REFRESHES)).collect();
             self.meter.charge(refreshes.len());
             refreshes.sort_unstable();
             refreshes.dedup();
-            mutations.push(out::MutationDecl { span: mutation.span, name: mutation.name.clone(), ty, mode, then, refreshes });
+            mutations.push(out::MutationDecl {
+                span: mutation.span,
+                name: mutation.name.clone(),
+                ty,
+                mode,
+                then,
+                then_takes_value,
+                else_action,
+                else_takes_failure,
+                refreshes,
+            });
         }
         if let Some(info) = self.components.get_mut(component) {
             info.mutations = mutations;
         }
     }
 
-    /// The action a mutation's `then` runs: a root action that takes
-    /// nothing, on a mutation that is not `parallel`.
-    fn mutation_then(&mut self, component: usize, mutation: &'a syn::Mutation, then: &'a syn::ThenAt) -> Option<usize> {
+    /// The action a mutation's `then` runs: a root action that takes 0 params
+    /// or 1 param matching `mutation_ty`, on a mutation that is not `parallel`.
+    fn mutation_then(&mut self, component: usize, mutation: &'a syn::Mutation, mutation_ty: &Ty, then: &'a syn::ThenAt) -> Option<(usize, bool)> {
         let file = self.components.get(component)?.file;
         if mutation.mode.is_some_and(|mode| mode.mode == syn::Mode::Parallel) {
             let message = format!("`{}` is `{}`, so its answers land in no order, and a `then` runs for one answer at a time", mutation.name.text, words::PARALLEL);
@@ -5904,11 +5950,14 @@ impl<'a> Checker<'a> {
         let at = then.action.span;
         let held = mutation.name.text.as_str();
         let found = self.find(&cx, name, Space::Value);
-        if self.refuse_verdict(&cx, at, name, found, self.then_verdict(component, at, name, found, held)) {
+        if self.refuse_verdict(&cx, at, name, found, self.then_verdict(component, at, name, found, held, mutation_ty)) {
             return None;
         }
         match found {
-            Found::Member(Member::Action(action)) => Some(action),
+            Found::Member(Member::Action(action)) => {
+                let takes_value = self.receive_count(Some(component), action) == 1;
+                Some((action, takes_value))
+            }
             Found::Nothing => {
                 let answer = |checker: &mut Self| {
                     if checker.foreign(file, name, || crate::foreign::name(name, at, None)) {
@@ -5916,7 +5965,7 @@ impl<'a> Checker<'a> {
                     }
                     near::Unknown::Near(format!("nothing in reach is named `{name}`"), checker.unknown_remedy(&cx, near::Takes::Action, name))
                 };
-                let verdict = |checker: &Self, near: &'a str, found: Found| checker.then_verdict(component, at, near, found, held);
+                let verdict = |checker: &Self, near: &'a str, found: Found| checker.then_verdict(component, at, near, found, held, mutation_ty);
                 self.unknown_name(&cx, at, name, &[near::Reads::Name(near::Takes::Action)], answer, verdict, |_| None);
                 None
             }
@@ -5924,24 +5973,122 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// What the `then` of the mutation `held` of the root `component`
-    /// gives `name`, written at `at`, where the resolver finds `found`
-    /// ([`near::Verdict`]): an action of the root that takes nothing is
-    /// run; one that takes values is `mutation.then_params`; a name of
-    /// another kind is refused for what it is.
-    fn then_verdict(&self, component: usize, at: Span, name: &str, found: Found, held: &str) -> near::Verdict {
+    /// What the `then` of the mutation `held` (of shape `mutation_ty`) gives
+    /// `name`: an action of the root taking 0 params or 1 param matching
+    /// `mutation_ty` is accepted; any other signature is `mutation.then_params`.
+    fn then_verdict(&self, component: usize, at: Span, name: &str, found: Found, held: &str, mutation_ty: &Ty) -> near::Verdict {
         match found {
-            Found::Member(Member::Action(action)) if self.receive_count(Some(component), action) > 0 => near::Verdict::Refused(near::Said {
-                at,
-                kind: ids::MUTATION_THEN_PARAMS,
-                message: format!("`{name}` takes values, and a mutation's `then` runs it with none: it reads the answer from `{held}`"),
-                fix: ids::MUTATION_THEN_PARAMS.remedy(),
-            }),
-            Found::Nothing | Found::Member(Member::Action(_)) | Found::Item(Item::Broken) => near::Verdict::Takes,
+            Found::Member(Member::Action(action)) => {
+                let receives = self.components.get(component).and_then(|info| info.receives.get(action)).map_or(&[][..], Vec::as_slice);
+                match receives {
+                    [] => near::Verdict::Takes,
+                    [param] if is_poison(mutation_ty) || is_poison(&param.ty) || param.ty == *mutation_ty => near::Verdict::Takes,
+                    [param] => near::Verdict::Refused(near::Said {
+                        at,
+                        kind: ids::MUTATION_THEN_PARAMS,
+                        message: format!(
+                            "`{name}` takes `{}`, and `{held}`'s `then` hands it nothing or `{}`",
+                            self.show(&param.ty),
+                            self.show(mutation_ty)
+                        ),
+                        fix: ids::MUTATION_THEN_PARAMS.remedy(),
+                    }),
+                    _ => near::Verdict::Refused(near::Said {
+                        at,
+                        kind: ids::MUTATION_THEN_PARAMS,
+                        message: format!(
+                            "`{name}` takes {} values, and `{held}`'s `then` takes 0 or 1 (`{}`)",
+                            receives.len(),
+                            self.show(mutation_ty)
+                        ),
+                        fix: ids::MUTATION_THEN_PARAMS.remedy(),
+                    }),
+                }
+            }
+            Found::Nothing | Found::Item(Item::Broken) => near::Verdict::Takes,
             _ => near::Verdict::Role(near::Role {
                 kind: ids::NAME_WRONG_ROLE,
                 does: format!(", and a mutation's `{}` runs an action of the root", words::THEN),
-                fix: Remedy::written(Written::MutationThenRole, format!("Name an action of the root after `{}`, one that takes nothing.", words::THEN)),
+                fix: Remedy::written(Written::MutationThenRole, format!("Name an action of the root after `{}`, taking 0 parameters or 1 of the mutation's shape.", words::THEN)),
+            }),
+        }
+    }
+
+    /// The action a mutation's `else` runs: a root action that takes 0 params
+    /// or 1 param of type `Failure`, on a mutation that is not `parallel`.
+    fn mutation_else(&mut self, component: usize, mutation: &'a syn::Mutation, else_at: &'a syn::ThenAt) -> Option<(usize, bool)> {
+        let file = self.components.get(component)?.file;
+        if mutation.mode.is_some_and(|mode| mode.mode == syn::Mode::Parallel) {
+            let message = format!("`{}` is `{}`, so its sends go out at once, and `{}` runs for one failure at a time", mutation.name.text, words::PARALLEL, words::ELSE);
+            self.refuse(file, else_at.span, ids::MUTATION_PARALLEL_ELSE, message, ids::MUTATION_PARALLEL_ELSE.remedy());
+            return None;
+        }
+        let cx = self.cx(Site::Component(component));
+        let name = else_at.action.text.as_str();
+        let at = else_at.action.span;
+        let held = mutation.name.text.as_str();
+        let found = self.find(&cx, name, Space::Value);
+        if self.refuse_verdict(&cx, at, name, found, self.else_verdict(component, at, name, found, held)) {
+            return None;
+        }
+        match found {
+            Found::Member(Member::Action(action)) => {
+                let takes_failure = self.receive_count(Some(component), action) == 1;
+                Some((action, takes_failure))
+            }
+            Found::Nothing => {
+                let answer = |checker: &mut Self| {
+                    if checker.foreign(file, name, || crate::foreign::name(name, at, None)) {
+                        return near::Unknown::Answered;
+                    }
+                    near::Unknown::Near(format!("nothing in reach is named `{name}`"), checker.unknown_remedy(&cx, near::Takes::Action, name))
+                };
+                let verdict = |checker: &Self, near: &'a str, found: Found| checker.else_verdict(component, at, near, found, held);
+                self.unknown_name(&cx, at, name, &[near::Reads::Name(near::Takes::Action)], answer, verdict, |_| None);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// What the `else` of mutation `held` gives `name`: a root action taking
+    /// 0 params or 1 param of type `Failure` is accepted; any other signature
+    /// is `mutation.else_params`.
+    fn else_verdict(&self, component: usize, at: Span, name: &str, found: Found, held: &str) -> near::Verdict {
+        match found {
+            Found::Member(Member::Action(action)) => {
+                let receives = self.components.get(component).and_then(|info| info.receives.get(action)).map_or(&[][..], Vec::as_slice);
+                let is_failure_ty = |ty: &Ty| is_poison(ty) || self.built_in.is_some_and(|(shape, _)| *ty == Ty::Shape(out::ShapeId(shape)));
+                match receives {
+                    [] => near::Verdict::Takes,
+                    [param] if is_failure_ty(&param.ty) => near::Verdict::Takes,
+                    [param] => near::Verdict::Refused(near::Said {
+                        at,
+                        kind: ids::MUTATION_ELSE_PARAMS,
+                        message: format!(
+                            "`{name}` takes `{}`, and `{held}`'s `else` hands it nothing or `{}`",
+                            self.show(&param.ty),
+                            words::FAILURE_SHAPE
+                        ),
+                        fix: ids::MUTATION_ELSE_PARAMS.remedy(),
+                    }),
+                    _ => near::Verdict::Refused(near::Said {
+                        at,
+                        kind: ids::MUTATION_ELSE_PARAMS,
+                        message: format!(
+                            "`{name}` takes {} values, and `{held}`'s `else` takes 0 or 1 (`{}`)",
+                            receives.len(),
+                            words::FAILURE_SHAPE
+                        ),
+                        fix: ids::MUTATION_ELSE_PARAMS.remedy(),
+                    }),
+                }
+            }
+            Found::Nothing | Found::Item(Item::Broken) => near::Verdict::Takes,
+            _ => near::Verdict::Role(near::Role {
+                kind: ids::NAME_WRONG_ROLE,
+                does: format!(", and a mutation's `{}` runs an action of the root", words::ELSE),
+                fix: Remedy::written(Written::MutationElseRole, format!("Name an action of the root after `{}`, taking 0 parameters or 1 of type `{}`.", words::ELSE, words::FAILURE_SHAPE)),
             }),
         }
     }
@@ -6597,9 +6744,14 @@ impl<'a> Checker<'a> {
                 | out::Call::Problem { of, .. }
                 | out::Call::BuiltinLength(of)
                 | out::Call::BuiltinAbs(of)
+                | out::Call::BuiltinParseInt(of)
+                | out::Call::BuiltinParseNumber(of)
                 | out::Call::BuiltinRound { value: of, .. }
                 | out::Call::BuiltinSum { list: of, .. }
                 | out::Call::BuiltinSortBy { list: of, .. } => self.reads_device(component, of, walk),
+                out::Call::BuiltinParseDigits { text, width } => {
+                    self.reads_device(component, text, walk) || self.reads_device(component, width, walk)
+                }
                 out::Call::BuiltinMap { list, body, .. } | out::Call::BuiltinFilter { list, body, .. } => {
                     self.reads_device(component, list, walk) || self.reads_device(component, body, walk)
                 }
@@ -6943,9 +7095,15 @@ impl<'a> Checker<'a> {
                 | out::Call::Problem { of, .. }
                 | out::Call::BuiltinLength(of)
                 | out::Call::BuiltinAbs(of)
+                | out::Call::BuiltinParseInt(of)
+                | out::Call::BuiltinParseNumber(of)
                 | out::Call::BuiltinRound { value: of, .. }
                 | out::Call::BuiltinSum { list: of, .. }
                 | out::Call::BuiltinSortBy { list: of, .. } => self.outside_read(component, of, walk),
+                out::Call::BuiltinParseDigits { text, width } => {
+                    let first = self.outside_read(component, text, walk);
+                    if first.found() { first } else { self.outside_read(component, width, walk) }
+                }
                 out::Call::BuiltinMap { list, body, .. } | out::Call::BuiltinFilter { list, body, .. } => {
                     let first = self.outside_read(component, list, walk);
                     if first.found() { first } else { self.outside_read(component, body, walk) }
@@ -7120,9 +7278,14 @@ impl<'a> Checker<'a> {
                 | out::Call::Problem { of, .. }
                 | out::Call::BuiltinLength(of)
                 | out::Call::BuiltinAbs(of)
+                | out::Call::BuiltinParseInt(of)
+                | out::Call::BuiltinParseNumber(of)
                 | out::Call::BuiltinRound { value: of, .. }
                 | out::Call::BuiltinSum { list: of, .. }
                 | out::Call::BuiltinSortBy { list: of, .. } => self.phone_read(component, of, walk),
+                out::Call::BuiltinParseDigits { text, width } => {
+                    self.phone_read(component, text, walk).or_else(|| self.phone_read(component, width, walk))
+                }
                 out::Call::BuiltinMap { list, body, .. } | out::Call::BuiltinFilter { list, body, .. } => {
                     self.phone_read(component, list, walk).or_else(|| self.phone_read(component, body, walk))
                 }

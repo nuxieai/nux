@@ -5,8 +5,12 @@
 //! into `primer-compile`.
 
 mod capabilities_v1;
+mod ergonomics_v1;
+mod promote_dead_none_v1;
 
 pub use capabilities_v1::CapabilitiesV1;
+pub use ergonomics_v1::ErgonomicsV1;
+pub use promote_dead_none_v1::PromoteDeadNoneV1;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -255,9 +259,17 @@ impl Codemod for DedupeUses {
 static SYNTAX_FIXES: SyntaxFixes = SyntaxFixes;
 static DEDUPE_USES: DedupeUses = DedupeUses;
 static CAPABILITIES_V1: CapabilitiesV1 = CapabilitiesV1;
+static ERGONOMICS_V1: ErgonomicsV1 = ErgonomicsV1;
+static PROMOTE_DEAD_NONE_V1: PromoteDeadNoneV1 = PromoteDeadNoneV1;
 
 /// Every registered built-in codemod.
-pub const ALL: &[&dyn Codemod] = &[&SYNTAX_FIXES, &DEDUPE_USES, &CAPABILITIES_V1];
+pub const ALL: &[&dyn Codemod] = &[
+    &SYNTAX_FIXES,
+    &DEDUPE_USES,
+    &CAPABILITIES_V1,
+    &ERGONOMICS_V1,
+    &PROMOTE_DEAD_NONE_V1,
+];
 
 #[cfg(test)]
 mod tests {
@@ -393,5 +405,269 @@ component Main
                 format!("use a, b, c from \"x\\\"y\"{trailing_nl}")
             );
         }
+    }
+
+    #[test]
+    fn ergonomics_v1_unwraps_exclusive_empty_none_idempotently() {
+        let codemod = find_codemod("ergonomics-v1").expect("registered");
+        let src = "\
+shape Purchase
+  status: string
+
+send purchase(): Purchase  needs client
+
+component App
+  state ok = false
+  mutation bought: Purchase  then receipt
+  action receipt
+    match bought
+      case some(res)
+        // preserve comment
+        if res.status == \"completed\"
+          ok = true
+      case none
+";
+        let files = vec![("main.pr".to_owned(), src.to_owned())];
+        let report = run_codemod(
+            codemod,
+            &files,
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("idempotent");
+        assert!(report.reviews.is_empty(), "unexpected reviews: {:?}", report.reviews);
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(
+            report.files[0].after,
+            "\
+shape Purchase
+  status: string
+
+send purchase(): Purchase  needs client
+
+component App
+  state ok = false
+  mutation bought: Purchase  then receipt
+  action receipt(res: Purchase)
+    // preserve comment
+    if res.status == \"completed\"
+      ok = true
+"
+        );
+    }
+
+    #[test]
+    fn ergonomics_v1_skips_shared_then_handler_and_reports_manual_review() {
+        let codemod = find_codemod("ergonomics-v1").expect("registered");
+        // Mirrors `not-boring-camera/main.pr:61-69` where an action is both a
+        // mutation's `then` AND wired to a button/on/task caller.
+        let src = "\
+shape Purchase
+  status: string
+
+send purchase(): Purchase  needs client
+
+component App
+  state ok = false
+  mutation bought: Purchase  then receipt
+  action receipt
+    match bought
+      case some(res)
+        ok = res.status == \"completed\"
+      case none
+  view
+    button id=\"retry\" press=receipt
+      text \"Retry\"
+";
+        let files = vec![("main.pr".to_owned(), src.to_owned())];
+        let report = run_codemod(
+            codemod,
+            &files,
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("idempotent");
+        assert!(report.files.is_empty(), "shared handler must not be modified");
+        assert_eq!(report.reviews.len(), 1);
+        assert_eq!(report.reviews[0].code, "ergonomics_v1.shared_then_handler");
+    }
+
+    #[test]
+    fn ergonomics_v1_rejects_trailing_let_shadow_and_arm_local_let_conflicts() {
+        let codemod = find_codemod("ergonomics-v1").expect("registered");
+        // 1. Trailing `let r` redeclaration conflicts with lifted binder `r`.
+        let trailing_let_r = "\
+shape Res
+  label: string
+send go(): Res  needs client
+component App
+  state out = \"\"
+  mutation m: Res  then on_m
+  action on_m
+    match m
+      case some(r)
+        out = r.label
+      case none
+    let r = \"after\"
+    out = r
+";
+        // 2. Trailing read of shadowed component `state r` conflicts with lifted binder `r`.
+        let trailing_state_r = "\
+shape Res
+  label: string
+send go(): Res  needs client
+component App
+  state r = \"outer\"
+  state out = \"\"
+  mutation m: Res  then on_m
+  action on_m
+    match m
+      case some(r)
+        out = r.label
+      case none
+    out = r
+";
+        // 3. Trailing duplicate arm-local `let label` conflicts with lifted arm-local `let label`.
+        let trailing_arm_let = "\
+shape Res
+  label: string
+send go(): Res  needs client
+component App
+  state out = \"\"
+  mutation m: Res  then on_m
+  action on_m
+    match m
+      case some(r)
+        let label = r.label
+        out = label
+      case none
+    let label = \"done\"
+    out = label
+";
+        for (idx, src) in [trailing_let_r, trailing_state_r, trailing_arm_let].iter().enumerate() {
+            let files = vec![(format!("case{idx}.pr"), (*src).to_owned())];
+            let report = run_codemod(
+                codemod,
+                &files,
+                MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+            )
+            .expect("idempotent");
+            assert!(report.files.is_empty(), "case {idx} must not be rewritten");
+            assert_eq!(report.reviews.len(), 1, "case {idx} must emit manual review");
+            assert_eq!(report.reviews[0].code, "ergonomics_v1.scope_conflict", "case {idx}");
+        }
+    }
+
+    #[test]
+    fn ergonomics_v1_flags_non_empty_none_while_promote_dead_none_v1_extracts_else() {
+        let src = "\
+shape Purchase
+  status: string
+
+send purchase(): Purchase  needs client
+
+component App
+  state notice = \"\"
+  mutation bought: Purchase  then receipt
+  action receipt
+    match bought
+      case some(res)
+        if res.status == \"completed\"
+          notice = \"ok\"
+      case none
+        notice = \"offline\"
+";
+        let files = vec![("main.pr".to_owned(), src.to_owned())];
+
+        // Default `ergonomics-v1` leaves non-empty `case none` untouched and flags review.
+        let erg = find_codemod("ergonomics-v1").expect("registered");
+        let erg_report = run_codemod(
+            erg,
+            &files,
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("idempotent");
+        assert!(erg_report.files.is_empty());
+        assert_eq!(erg_report.reviews.len(), 1);
+        assert_eq!(erg_report.reviews[0].code, "ergonomics_v1.dead_none_branch");
+
+        // Opt-in `promote-dead-none-v1` extracts `else receipt_failed` cleanly & idempotently.
+        let promote = find_codemod("promote-dead-none-v1").expect("registered");
+        let promo_report = run_codemod(
+            promote,
+            &files,
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("idempotent");
+        assert!(promo_report.reviews.is_empty(), "unexpected reviews: {:?}", promo_report.reviews);
+        assert_eq!(promo_report.files.len(), 1);
+        assert_eq!(
+            promo_report.files[0].after,
+            "\
+shape Purchase
+  status: string
+
+send purchase(): Purchase  needs client
+
+component App
+  state notice = \"\"
+  mutation bought: Purchase  then receipt  else receipt_failed
+  action receipt(res: Purchase)
+    if res.status == \"completed\"
+      notice = \"ok\"
+
+  action receipt_failed
+    notice = \"offline\"
+"
+        );
+    }
+
+    #[test]
+    fn ergonomics_v1_supports_markdown_fences_and_skips_refused_blocks() {
+        let codemod = find_codemod("ergonomics-v1").expect("registered");
+        let md = "\
+# Purchase Guide
+
+```primer
+shape Pong
+  ok: boolean
+send ping(): Pong  needs client
+component App
+  state ok = false
+  mutation pong: Pong  then done
+  action done
+    match pong
+      case some(r)
+        ok = r.ok
+      case none
+```
+
+```primer refused=mutation.then_params
+shape Pong
+  ok: boolean
+send ping(): Pong  needs client
+component App
+  state ok = false
+  mutation pong: Pong  then done
+  action done
+    match pong
+      case some(r)
+        ok = r.ok
+      case none
+```
+";
+        let files = vec![("guide.md".to_owned(), md.to_owned())];
+        let report = run_codemod(
+            codemod,
+            &files,
+            MigrateOptions {
+                verify_idempotent: true,
+                markdown: true,
+                ..MigrateOptions::default()
+            },
+        )
+        .expect("idempotent markdown");
+        assert_eq!(report.markdown_blocks_scanned, 1);
+        assert_eq!(report.markdown_blocks_changed, 1);
+        assert!(report.files[0].after.contains("action done(r: Pong)\n    ok = r.ok\n```"));
+        assert!(report.files[0].after.contains("```primer refused=mutation.then_params\n"));
     }
 }

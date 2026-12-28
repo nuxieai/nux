@@ -515,6 +515,72 @@ fn a_mutations_then_takes_nothing_and_a_parallel_one_has_none() {
     let mut tables = with_send(answered(Place::Client, Mode::Newest, None));
     tables.mutations[0].ty = TypeId(0);
     expect(&refused(tables), Table::Mutations, 0, "type", None, Problem::WrongKind);
+
+    // `then_takes_value` and `else_action` / `else_takes_failure` validation:
+    // 1. Flag set without handler -> WrongKind.
+    let mut tables = with_send(answered(Place::Client, Mode::Newest, None));
+    tables.mutations[0].then_takes_value = true;
+    expect(&refused(tables), Table::Mutations, 0, "then_takes_value", None, Problem::WrongKind);
+
+    let mut tables = with_send(answered(Place::Client, Mode::Newest, None));
+    tables.mutations[0].else_takes_failure = true;
+    expect(&refused(tables), Table::Mutations, 0, "else_takes_failure", None, Problem::WrongKind);
+
+    // 2. `else_action` on `parallel` mutation -> ParallelThen.
+    let a = answered(Place::Client, Mode::Parallel, None);
+    let done = a.done;
+    let mut tables = with_send(a);
+    tables.mutations[0].else_action = Some(done);
+    expect(&refused(tables), Table::Mutations, 0, "else", None, Problem::ParallelThen);
+
+    // 3. `then_takes_value` with 0-param action -> WrongCount; with wrong param type -> WrongKind.
+    let a = answered(Place::Client, Mode::Newest, Some(|a| a.done));
+    let mut tables = with_send(a);
+    tables.mutations[0].then_takes_value = true;
+    expect(&refused(tables), Table::Mutations, 0, "then", None, Problem::WrongCount);
+
+    let a = answered(Place::Client, Mode::Newest, Some(|a| a.took));
+    let mut tables = with_send(a);
+    tables.mutations[0].then_takes_value = true;
+    expect(&refused(tables), Table::Mutations, 0, "then", None, Problem::WrongKind);
+
+    // 4. `then_takes_value` with exact mutation shape param succeeds!
+    let mut a = answered(Place::Client, Mode::Newest, None);
+    let user = a.user;
+    let take_user = a.b.action("take_user", &[("u", user)], &[], |_| {});
+    let mut tables = with_send(a);
+    tables.mutations[0].then = Some(take_user);
+    tables.mutations[0].then_takes_value = true;
+    assert!(Plan::load(tables, &answering_host()).is_ok());
+
+    // 5. `else_action` with out-of-range id, wrong arity, wrong type, and valid Failure param.
+    let mut tables = with_send(answered(Place::Client, Mode::Newest, None));
+    tables.mutations[0].else_action = Some(ActionId(40));
+    expect(&refused(tables), Table::Mutations, 0, "else", None, Problem::OutOfRange);
+
+    let a = answered(Place::Client, Mode::Newest, None);
+    let took = a.took;
+    let mut tables = with_send(a);
+    tables.mutations[0].else_action = Some(took);
+    expect(&refused(tables), Table::Mutations, 0, "else", None, Problem::WrongCount);
+
+    let a = answered(Place::Client, Mode::Newest, None);
+    let took = a.took;
+    let mut tables = with_send(a);
+    tables.mutations[0].else_action = Some(took);
+    tables.mutations[0].else_takes_failure = true;
+    expect(&refused(tables), Table::Mutations, 0, "else", None, Problem::WrongKind);
+
+    let mut a = answered(Place::Client, Mode::Newest, None);
+    let done = a.done;
+    let failure_ty = a.b.failure_type();
+    let take_fail = a.b.action("take_fail", &[("err", failure_ty)], &[], |_| {});
+    let mut tables = with_send(a);
+    tables.mutations[0].else_action = Some(done);
+    assert!(Plan::load(tables.clone(), &answering_host()).is_ok());
+    tables.mutations[0].else_action = Some(take_fail);
+    tables.mutations[0].else_takes_failure = true;
+    assert!(Plan::load(tables, &answering_host()).is_ok());
 }
 
 #[test]

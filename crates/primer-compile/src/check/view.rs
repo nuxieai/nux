@@ -7975,10 +7975,16 @@ impl<'a> Checker<'a> {
                     | Call::Problem { of, .. }
                     | Call::BuiltinLength(of)
                     | Call::BuiltinAbs(of)
+                    | Call::BuiltinParseInt(of)
+                    | Call::BuiltinParseNumber(of)
                     | Call::BuiltinRound { value: of, .. }
                     | Call::BuiltinSum { list: of, .. }
                     | Call::BuiltinSortBy { list: of, .. },
                 ) => work.push((of, outer_span)),
+                Kind::Call(Call::BuiltinParseDigits { text, width }) => {
+                    work.push((width, outer_span));
+                    work.push((text, outer_span));
+                }
                 Kind::Call(Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. }) => {
                     work.push((body, outer_span));
                     work.push((list, outer_span));

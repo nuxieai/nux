@@ -821,6 +821,20 @@ impl<'p> Emit<'p> {
                     self.print(out, of, component);
                     out.push_str(words::CLOSE);
                 }
+                Call::BuiltinParseDigits { text, width } => {
+                    out.push_str(words::PARSE_DIGITS);
+                    out.push_str(words::OPEN);
+                    self.print(out, text, component);
+                    out.push_str(", ");
+                    self.print(out, width, component);
+                    out.push_str(words::CLOSE);
+                }
+                Call::BuiltinParseInt(of) | Call::BuiltinParseNumber(of) => {
+                    out.push_str(if matches!(call, Call::BuiltinParseInt(_)) { words::PARSE_INT } else { words::PARSE_NUMBER });
+                    out.push_str(words::OPEN);
+                    self.print(out, of, component);
+                    out.push_str(words::CLOSE);
+                }
                 // What a host is asked never holds the router or app builtins.
                 Call::Router(_)
                 | Call::Env(_)

@@ -126,6 +126,15 @@ pub(crate) const LARGE: &str = "large";
 
 pub(crate) const FIT_CONTENT: &str = "fit-content";
 
+/// `parse_digits(text, width)`: exact `width` (1..=15) ASCII digits to `option<number>`.
+pub(crate) const PARSE_DIGITS: &str = "parse_digits";
+
+/// `parse_int(text)`: optional `-` and ASCII digits in safe integer range to `option<number>`.
+pub(crate) const PARSE_INT: &str = "parse_int";
+
+/// `parse_number(text)`: strict ASCII decimal (`-?[0-9]+(\.[0-9]+)?`) to `option<number>`.
+pub(crate) const PARSE_NUMBER: &str = "parse_number";
+
 pub(crate) const WORDS: &[Word] = &[
     word(PENDING, Place::Value, "`pending(bought)` is true while a send into that mutation is out or waits its turn; of a resource that asks a source, while its ask is out.", PURCHASE),
     word(FAILED, Place::Value, "`failed(bought)` is true when the latest send into that mutation, or the latest ask of that resource, failed with no answer.", PURCHASE),
@@ -165,5 +174,23 @@ pub(crate) const WORDS: &[Word] = &[
         Place::Value,
         "`query(e, \"code\")` is the first value named `code` in the query of the address the entry came from, decoded; `\"\"` when there is none.",
         NAVIGATED,
+    ),
+    word(
+        PARSE_DIGITS,
+        Place::Value,
+        "`parse_digits(text, width)` parses exact `width` (1..=15) ASCII digits into `option<number>`, or `none`.",
+        PARSE_NUMBERS,
+    ),
+    word(
+        PARSE_INT,
+        Place::Value,
+        "`parse_int(text)` parses an optional `-` and ASCII digits in safe integer range into `option<number>`, or `none`.",
+        PARSE_NUMBERS,
+    ),
+    word(
+        PARSE_NUMBER,
+        Place::Value,
+        "`parse_number(text)` parses a strict ASCII decimal (`-?[0-9]+(\\.[0-9]+)?`) into `option<number>`, or `none`.",
+        PARSE_NUMBERS,
     ),
 ];

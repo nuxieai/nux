@@ -2546,13 +2546,17 @@ fn merge_sorted_reads(kept: &mut Vec<Read>, extra: &[Read]) {
 /// then each entry looks at its action. Linear in actions and edges, all
 /// charged.
 fn check_answers(t: &Tables, steps: &[(Option<usize>, Vec<MutationId>)], meter: &mut Meter) -> LoadResult<()> {
-    let edges: usize = steps.iter().map(|(_, sends)| sends.len()).sum();
+    let edges: usize = steps.iter().map(|(_, sends)| sends.len().saturating_mul(2)).sum();
     meter.charge(steps.len().saturating_add(edges).saturating_mul(2), Table::Actions, 0)?;
-    // Who sends into a mutation whose `then` is each action.
+    // Who sends into a mutation whose `then` or `else` is each action.
     let mut callers: Vec<Vec<usize>> = vec![Vec::new(); steps.len()];
     for (action, (_, sends)) in steps.iter().enumerate() {
-        for then in sends.iter().filter_map(|mutation| t.mutation(*mutation).and_then(|m| m.then)) {
-            if let Some(list) = callers.get_mut(then.index()) {
+        for handler in sends.iter().flat_map(|mutation| {
+            t.mutation(*mutation)
+                .into_iter()
+                .flat_map(|m| m.then.into_iter().chain(m.else_action))
+        }) {
+            if let Some(list) = callers.get_mut(handler.index()) {
                 list.push(action);
             }
         }
@@ -3416,10 +3420,10 @@ impl BodyChecker<'_> {
                 if row.place == Place::Client {
                     s.first_client.get_or_insert(pc);
                 }
-                // Its answer runs the mutation's `then` where the send was
-                // made.
+                // Its answer or failure runs the mutation's `then` or `else`
+                // where the send was made.
                 let needs_client = |action: ActionId| t.actions.get(action.index()).is_some_and(ActionRow::needs_client);
-                if target.then.is_some_and(needs_client) {
+                if target.then.is_some_and(needs_client) || target.else_action.is_some_and(needs_client) {
                     s.first_then_client.get_or_insert(pc);
                 }
                 self.marks.sent_into.push((ext, mutation));

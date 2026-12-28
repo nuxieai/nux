@@ -310,15 +310,27 @@ pub(super) fn apply(program: &Checked, instr: &Instr, hint: Option<&Ty>, stack: 
             }
         }
         Instr::Call(number) => {
-            let argument = pop(stack, "Call")?;
             let Some(builtin) = Builtin::from_number(*number) else {
                 return Err(fault(format!("a call of built-in {number}, which the machine does not have")));
             };
-            match (builtin, &argument) {
-                (Builtin::NumberText, Ty::Number) => Some(Ty::Text),
-                (Builtin::Abs, Ty::Number) | (Builtin::Length, Ty::List(_)) => Some(Ty::Number),
-                (Builtin::Length, _) => return Err(no_instruction("length", "a list", vec![argument])),
-                (Builtin::Abs | Builtin::NumberText, _) => return Err(no_instruction(builtin.name(), "a number", vec![argument])),
+            if builtin == Builtin::ParseDigits {
+                let width = pop(stack, "Call")?;
+                let text = pop(stack, "Call")?;
+                match (&text, &width) {
+                    (Ty::Text, Ty::Number) => Some(Ty::Optional(Box::new(Ty::Number))),
+                    _ => return Err(no_instruction(builtin.name(), "a string and a number", vec![text, width])),
+                }
+            } else {
+                let argument = pop(stack, "Call")?;
+                match (builtin, &argument) {
+                    (Builtin::NumberText, Ty::Number) => Some(Ty::Text),
+                    (Builtin::Abs, Ty::Number) | (Builtin::Length, Ty::List(_)) => Some(Ty::Number),
+                    (Builtin::ParseInt | Builtin::ParseNumber, Ty::Text) => Some(Ty::Optional(Box::new(Ty::Number))),
+                    (Builtin::Length, _) => return Err(no_instruction("length", "a list", vec![argument])),
+                    (Builtin::Abs | Builtin::NumberText, _) => return Err(no_instruction(builtin.name(), "a number", vec![argument])),
+                    (Builtin::ParseInt | Builtin::ParseNumber, _) => return Err(no_instruction(builtin.name(), "a string", vec![argument])),
+                    (Builtin::ParseDigits, _) => unreachable!(),
+                }
             }
         }
         Instr::Field(index) => {

@@ -2672,9 +2672,16 @@ impl Reader<'_> {
                 } else {
                     None
                 };
+                let at = cursor.here();
+                let else_action = if cursor.eat_word(words::ELSE) {
+                    let action = cursor.name("the action that runs when a send fails")?;
+                    Some(ThenAt { span: cursor.since(at), action })
+                } else {
+                    None
+                };
                 cursor.finish()?;
                 childless(line, &format!("a `{}`", words::MUTATION))?;
-                Member::Mutation(Mutation { span, name, is, mode, refreshes, then, comments: noted(line) })
+                Member::Mutation(Mutation { span, name, is, mode, refreshes, then, else_action, comments: noted(line) })
             }
             words::ACTION => {
                 cursor.expect_word(words::ACTION)?;

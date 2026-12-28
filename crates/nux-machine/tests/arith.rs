@@ -94,3 +94,98 @@ fn moments_saturate() {
     });
     assert_eq!(ordinary, Value::Moment(1_250));
 }
+
+fn eval_parse_digits(text: &str, width: f64) -> Value {
+    let mut b = Builder::new("app", "parse_digits", 1);
+    let num_ty = b.number();
+    let opt = b.optional(num_ty);
+    let derive = b.derive("x", opt, |e| {
+        e.text(text).number(width).call(primer_plan::Builtin::ParseDigits);
+    });
+    let plan = Plan::load(b.finish(), &Provides::nothing()).unwrap();
+    State::new(&plan).unwrap().derive(derive).unwrap().clone()
+}
+
+fn eval_parse_int(text: &str) -> Value {
+    let mut b = Builder::new("app", "parse_int", 1);
+    let num_ty = b.number();
+    let opt = b.optional(num_ty);
+    let derive = b.derive("x", opt, |e| {
+        e.text(text).call(primer_plan::Builtin::ParseInt);
+    });
+    let plan = Plan::load(b.finish(), &Provides::nothing()).unwrap();
+    State::new(&plan).unwrap().derive(derive).unwrap().clone()
+}
+
+fn eval_parse_number(text: &str) -> Value {
+    let mut b = Builder::new("app", "parse_number", 1);
+    let num_ty = b.number();
+    let opt = b.optional(num_ty);
+    let derive = b.derive("x", opt, |e| {
+        e.text(text).call(primer_plan::Builtin::ParseNumber);
+    });
+    let plan = Plan::load(b.finish(), &Provides::nothing()).unwrap();
+    State::new(&plan).unwrap().derive(derive).unwrap().clone()
+}
+
+#[test]
+fn parse_builtins_match_conformance_vectors() {
+    let some_num = |n: f64| Value::some(number(n));
+
+    // parse_digits
+    assert_eq!(eval_parse_digits("04", 2.0), some_num(4.0));
+    assert_eq!(eval_parse_digits("0000", 4.0), some_num(0.0));
+    assert_eq!(eval_parse_digits("2026", 4.0), some_num(2026.0));
+    assert_eq!(eval_parse_digits("999999999999999", 15.0), some_num(999_999_999_999_999.0));
+    assert_eq!(eval_parse_digits("4", 2.0), Value::None);
+    assert_eq!(eval_parse_digits("004", 2.0), Value::None);
+    assert_eq!(eval_parse_digits("-4", 2.0), Value::None);
+    assert_eq!(eval_parse_digits("+4", 2.0), Value::None);
+    assert_eq!(eval_parse_digits(" 4", 2.0), Value::None);
+    assert_eq!(eval_parse_digits("٤٢", 2.0), Value::None);
+    assert_eq!(eval_parse_digits("4", 0.0), Value::None);
+    assert_eq!(eval_parse_digits("1234567890123456", 16.0), Value::None);
+    assert_eq!(eval_parse_digits("04", 2.5), Value::None);
+    assert_eq!(eval_parse_digits("04", -2.0), Value::None);
+
+    // parse_int
+    assert_eq!(eval_parse_int("0"), some_num(0.0));
+    assert_eq!(eval_parse_int("0000"), some_num(0.0));
+    assert_eq!(eval_parse_int("-0"), some_num(0.0));
+    assert_eq!(eval_parse_int("42"), some_num(42.0));
+    assert_eq!(eval_parse_int("-42"), some_num(-42.0));
+    assert_eq!(eval_parse_int("9007199254740991"), some_num(9_007_199_254_740_991.0));
+    assert_eq!(eval_parse_int("-9007199254740991"), some_num(-9_007_199_254_740_991.0));
+    assert_eq!(eval_parse_int("9007199254740992"), Value::None);
+    assert_eq!(eval_parse_int("-9007199254740992"), Value::None);
+    assert_eq!(eval_parse_int(""), Value::None);
+    assert_eq!(eval_parse_int("-"), Value::None);
+    assert_eq!(eval_parse_int("+42"), Value::None);
+    assert_eq!(eval_parse_int(" 42"), Value::None);
+    assert_eq!(eval_parse_int("42 "), Value::None);
+    assert_eq!(eval_parse_int("42.0"), Value::None);
+    assert_eq!(eval_parse_int("1e3"), Value::None);
+    assert_eq!(eval_parse_int("1_000"), Value::None);
+    assert_eq!(eval_parse_int("٤٢"), Value::None);
+
+    // parse_number
+    assert_eq!(eval_parse_number("0"), some_num(0.0));
+    assert_eq!(eval_parse_number("-0"), some_num(0.0));
+    assert_eq!(eval_parse_number("-0.0"), some_num(0.0));
+    assert_eq!(eval_parse_number("0000"), some_num(0.0));
+    assert_eq!(eval_parse_number("3.14159"), some_num(3.14159));
+    assert_eq!(eval_parse_number("-123.45"), some_num(-123.45));
+    assert_eq!(eval_parse_number("9007199254740992"), some_num(9_007_199_254_740_992.0));
+    assert_eq!(eval_parse_number(""), Value::None);
+    assert_eq!(eval_parse_number("+3.5"), Value::None);
+    assert_eq!(eval_parse_number(" 42"), Value::None);
+    assert_eq!(eval_parse_number(".5"), Value::None);
+    assert_eq!(eval_parse_number("5."), Value::None);
+    assert_eq!(eval_parse_number("1e3"), Value::None);
+    assert_eq!(eval_parse_number("NaN"), Value::None);
+    assert_eq!(eval_parse_number("Infinity"), Value::None);
+    assert_eq!(eval_parse_number("٤٢"), Value::None);
+    // Overflow past f64::MAX -> none
+    let huge = format!("1{}", "0".repeat(309));
+    assert_eq!(eval_parse_number(&huge), Value::None);
+}

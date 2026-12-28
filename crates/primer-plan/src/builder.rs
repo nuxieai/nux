@@ -2109,12 +2109,30 @@ impl Builder {
     /// A mutation of the shape `ty`, with `mode`, running `then` once each
     /// time an answer lands.
     pub fn mutation(&mut self, name: &str, ty: TypeId, mode: Mode, then: Option<ActionId>) -> MutationId {
+        self.mutation_with_handlers(name, ty, mode, then, false, None, false)
+    }
+
+    /// A mutation with full `then` / `else` handler and payload binding flags.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mutation_with_handlers(
+        &mut self,
+        name: &str,
+        ty: TypeId,
+        mode: Mode,
+        then: Option<ActionId>,
+        then_takes_value: bool,
+        else_action: Option<ActionId>,
+        else_takes_failure: bool,
+    ) -> MutationId {
         let name = self.string(name);
         self.t.mutations.push(MutationRow {
             name,
             ty,
             mode,
             then,
+            then_takes_value,
+            else_action,
+            else_takes_failure,
             refreshes: Rows::empty(),
         });
         MutationId(number_of(self.t.mutations.len().saturating_sub(1)))
@@ -2455,11 +2473,14 @@ impl Builder {
             let t = &self.t;
             let then_client = |row: &ActionRow| {
                 t.body(row.body).unwrap_or(&[]).iter().any(|instr| match instr {
-                    Instr::SendInto { mutation, .. } => t
-                        .mutation(*mutation)
-                        .and_then(|row| row.then)
-                        .and_then(|action| t.actions.get(action.index()))
-                        .is_some_and(ActionRow::needs_client),
+                    Instr::SendInto { mutation, .. } => t.mutation(*mutation).is_some_and(|m| {
+                        m.then
+                            .and_then(|action| t.actions.get(action.index()))
+                            .is_some_and(ActionRow::needs_client)
+                            || m.else_action
+                                .and_then(|action| t.actions.get(action.index()))
+                                .is_some_and(ActionRow::needs_client)
+                    }),
                     _ => false,
                 })
             };

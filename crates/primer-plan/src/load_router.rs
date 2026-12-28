@@ -1427,6 +1427,11 @@ pub(crate) fn check_router_handing(t: &Tables, meter: &mut Meter) -> LoadResult<
                 return meter.fail(Table::Mutations, row, "then", Problem::RouterMisused);
             }
         }
+        if let Some(action) = mutation.else_action {
+            if takes(action, 0, meter, Table::Mutations, row)? {
+                return meter.fail(Table::Mutations, row, "else", Problem::RouterMisused);
+            }
+        }
     }
     for (row, fill) in t.stack_props.iter().enumerate() {
         if let Fill::Action { action, leading } = fill.fill {

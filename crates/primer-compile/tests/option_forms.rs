@@ -3226,3 +3226,154 @@ component App
         "match arm shadowing must not hide function cycle in match subject, got {cycle_refused:#?}"
     );
 }
+
+#[test]
+fn wave3_mutations_then_else_warnings_and_parse_builtins() {
+    // 1. `refreshes` before `then(val)` and `else(err)`, plus standalone `else`.
+    let ok_src = r#"shape Res
+  label: string
+
+source status(): Res  needs client
+send save(name: string): Res  needs client
+
+component App
+  resource cur = status()
+  state out = ""
+  state err_code = ""
+  state standalone_err = false
+
+  mutation saved: Res  queue  refreshes cur  then on_saved  else on_failed
+  mutation only_else: Res  else on_only_else
+
+  action go
+    send saved = save("a")
+    send only_else = save("b")
+
+  action on_saved(res: Res)
+    out = res.label
+
+  action on_failed(err: Failure)
+    err_code = err.code
+
+  action on_only_else
+    standalone_err = true
+"#;
+    let checked = primer_compile::check(&[("main.pr", ok_src)], "main")
+        .unwrap_or_else(|r| panic!("Wave 3 mutation should check clean:\n{r:#?}"));
+    let (emitted, warnings) = primer_compile::emit_with_warnings(&checked, &[("main.pr", ok_src)], &HEADER);
+    let (plan, _, _, _) = emitted.unwrap_or_else(|r| panic!("emit failed:\n{r:#?}"));
+    assert!(warnings.is_empty(), "expected zero warnings, got {warnings:?}");
+    assert!(plan.tables().mutations[0].then_takes_value);
+    assert!(plan.tables().mutations[0].else_takes_failure);
+    assert!(plan.tables().mutations[1].then.is_none());
+    assert!(plan.tables().mutations[1].else_action.is_some());
+    assert!(!plan.tables().mutations[1].else_takes_failure);
+
+    // 2. `action.recursive` cycle through `else` is refused.
+    let cycle_else = r#"shape Res
+  ok: boolean
+send ping(): Res  needs client
+component App
+  mutation m: Res  else retry
+  action retry
+    send m = ping()
+"#;
+    let refused = support::refused(&[("main.pr", cycle_else)], "main");
+    assert!(
+        refused.iter().any(|r| r.id == "action.recursive"),
+        "expected action.recursive through else, got {refused:#?}"
+    );
+
+    // 3. `parallel` with `else` is refused (`mutation.parallel_else`), wrong `then`/`else`
+    //    parameter types refused (`mutation.then_params`, `mutation.else_params`).
+    let parallel_else = r#"shape Res
+  ok: boolean
+send ping(): Res  needs client
+component App
+  mutation m: Res  parallel  else on_err
+  action on_err
+    exit
+"#;
+    refused_at(parallel_else, "mutation.parallel_else", "else on_err", 0);
+
+    let bad_else = r#"shape Res
+  ok: boolean
+send ping(): Res  needs client
+component App
+  state s = ""
+  mutation m: Res  else on_err
+  action on_err(msg: string)
+    s = msg
+"#;
+    refused_at(bad_else, "mutation.else_params", "on_err", 0);
+
+    let bad_then = r#"shape Res
+  ok: boolean
+send ping(): Res  needs client
+component App
+  state s = ""
+  mutation m: Res  then on_ok
+  action on_ok(a: Res, b: Res)
+    s = a.ok ? "y" : "n"
+"#;
+    refused_at(bad_then, "mutation.then_params", "on_ok", 0);
+
+    // 4. Shared `then` handler does NOT trigger `mutation.dead_none`.
+    let shared_then = r#"shape Res
+  ok: boolean
+send ping(): Res  needs client
+event client kicked()
+component App
+  state ok = false
+  state err = false
+  mutation m: Res  then handle  else on_fail
+  on kicked
+    handle
+  action handle
+    match m
+      case some(r)
+        ok = r.ok
+      case none
+        err = true
+  action on_fail
+    err = true
+"#;
+    let shared_checked = primer_compile::check(&[("main.pr", shared_then)], "main").expect("shared checks");
+    let (_, shared_warnings) = primer_compile::emit_with_warnings(&shared_checked, &[("main.pr", shared_then)], &HEADER);
+    assert!(
+        !shared_warnings.warnings.iter().any(|w| w.id == "mutation.dead_none"),
+        "shared then handler must not trigger mutation.dead_none: {shared_warnings:?}"
+    );
+
+    // 5. Global `parse_digits`, `parse_int`, `parse_number` runtime evaluation + shadowing.
+    let parse_src = r#"component App
+  derive a = parse_digits("04", 2) ?? -1
+  derive b = parse_digits("4", 2) ?? -1
+  derive c = parse_int("-0") ?? -1
+  derive d = parse_int("9007199254740991") ?? -1
+  derive e = parse_int("9007199254740992") ?? -1
+  derive f = parse_number("-12.5") ?? -1
+  derive g = parse_number("1e3") ?? -1
+  derive h = parse_number(" 42") ?? -1
+"#;
+    let plan = compile(&[("main.pr", parse_src)], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("parse builtins failed:\n{r:#?}"));
+    let state = State::new(&plan).expect("state init");
+    assert_eq!(state.derive(plan_derive(&plan, "a")), Some(&Value::number(4.0).unwrap()));
+    assert_eq!(state.derive(plan_derive(&plan, "b")), Some(&Value::number(-1.0).unwrap()));
+    assert_eq!(state.derive(plan_derive(&plan, "c")), Some(&Value::number(0.0).unwrap()));
+    assert_eq!(state.derive(plan_derive(&plan, "d")), Some(&Value::number(9_007_199_254_740_991.0).unwrap()));
+    assert_eq!(state.derive(plan_derive(&plan, "e")), Some(&Value::number(-1.0).unwrap()));
+    assert_eq!(state.derive(plan_derive(&plan, "f")), Some(&Value::number(-12.5).unwrap()));
+    assert_eq!(state.derive(plan_derive(&plan, "g")), Some(&Value::number(-1.0).unwrap()));
+    assert_eq!(state.derive(plan_derive(&plan, "h")), Some(&Value::number(-1.0).unwrap()));
+
+    // Author's own `fn parse_int` shadows the global builtin cleanly.
+    let shadowed = r#"fn parse_int(s: string): number = 777
+component App
+  derive out = parse_int("abc")
+"#;
+    let shadowed_plan = compile(&[("main.pr", shadowed)], "main", &HEADER).expect("shadowed parse_int compiles");
+    let shadowed_state = State::new(&shadowed_plan).expect("shadowed state");
+    assert_eq!(shadowed_state.derive(plan_derive(&shadowed_plan, "out")), Some(&Value::number(777.0).unwrap()));
+}

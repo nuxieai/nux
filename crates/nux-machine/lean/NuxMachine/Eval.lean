@@ -803,15 +803,39 @@ def exec (ctx : Ctx) (instr : Instr) (pc hi nesting floor : Nat) (m : Machine) :
     pure (.done v m)
   | .map .. | .filter .. => throw "a region is run by `run`"
   | .call number =>
-    let (argument, m) ← m.pop floor
-    match number, argument with
-    | 0, .list items => pure (.next (m.push (.number (saturate items.length.toFloat))))
-    | 0, other => throw s!"expected list, found {other.kind}"
-    | 1, .number n => pure (.next (m.push (.number (saturate n.abs))))
-    | 1, other => throw s!"expected number, found {other.kind}"
-    | 2, .number n => pure (.next (m.push (.text (numberText n))))
-    | 2, other => throw s!"expected number, found {other.kind}"
-    | _, _ => throw s!"no function {number}"
+    if number == 3 then
+      let (width, m) ← m.pop floor
+      let (text, m) ← m.pop floor
+      match text, width with
+      | .text s, .number w =>
+        let out := match parseDigits s w with
+          | some n => Value.some (.number n)
+          | none => Value.none
+        pure (.next (m.push out))
+      | .text _, other => throw s!"expected number, found {other.kind}"
+      | other, _ => throw s!"expected text, found {other.kind}"
+    else
+      let (argument, m) ← m.pop floor
+      match number, argument with
+      | 0, .list items => pure (.next (m.push (.number (saturate items.length.toFloat))))
+      | 0, other => throw s!"expected list, found {other.kind}"
+      | 1, .number n => pure (.next (m.push (.number (saturate n.abs))))
+      | 1, other => throw s!"expected number, found {other.kind}"
+      | 2, .number n => pure (.next (m.push (.text (numberText n))))
+      | 2, other => throw s!"expected number, found {other.kind}"
+      | 4, .text s =>
+        let out := match parseInt s with
+          | some n => Value.some (.number n)
+          | none => Value.none
+        pure (.next (m.push out))
+      | 4, other => throw s!"expected text, found {other.kind}"
+      | 5, .text s =>
+        let out := match parseNumber s with
+          | some n => Value.some (.number n)
+          | none => Value.none
+        pure (.next (m.push out))
+      | 5, other => throw s!"expected text, found {other.kind}"
+      | _, _ => throw s!"no function {number}"
   | .storeSlot s =>
     let (v, m) ← m.pop floor
     match m.held with

@@ -2725,13 +2725,25 @@ impl<'p> Emit<'p> {
                 Ok(then) => then,
                 Err(Stop) => continue,
             };
+            let else_action = match mutation.else_action.map(|action| self.root_action(action)).transpose() {
+                Ok(else_action) => else_action,
+                Err(Stop) => continue,
+            };
             let mode = match mutation.mode {
                 None => primer_plan::Mode::Newest,
                 Some(crate::syntax::Mode::Queue) => primer_plan::Mode::Queue,
                 Some(crate::syntax::Mode::Parallel) => primer_plan::Mode::Parallel,
             };
             self.names(&[mutation.name.text.as_str()]);
-            let id = self.b.mutation(&mutation.name.text, ty, mode, then);
+            let id = self.b.mutation_with_handlers(
+                &mutation.name.text,
+                ty,
+                mode,
+                then,
+                mutation.then_takes_value,
+                else_action,
+                mutation.else_takes_failure,
+            );
             self.mutations.push(id);
             self.modes.push(mode);
         }

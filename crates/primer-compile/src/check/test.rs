@@ -1777,10 +1777,16 @@ impl<'a> Checker<'a> {
                     | Call::Problem { of, .. }
                     | Call::BuiltinLength(of)
                     | Call::BuiltinAbs(of)
+                    | Call::BuiltinParseInt(of)
+                    | Call::BuiltinParseNumber(of)
                     | Call::BuiltinRound { value: of, .. }
                     | Call::BuiltinSum { list: of, .. }
                     | Call::BuiltinSortBy { list: of, .. },
                 ) => pending.push(of),
+                ExprKind::Call(Call::BuiltinParseDigits { text, width }) => {
+                    pending.push(text);
+                    pending.push(width);
+                }
                 ExprKind::Call(Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. }) => {
                     pending.push(list);
                     pending.push(body);

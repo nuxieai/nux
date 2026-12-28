@@ -1048,8 +1048,8 @@ pub struct SendBody {
 }
 
 /// `mutation <name>: <Type> [queue | parallel] [refreshes <resource>, …]
-/// [then <action>]`, in the root: the place the answer of a send lands. It
-/// reads as `<Type>?`.
+/// [then <action>] [else <action>]`, in the root: the place the answer of a
+/// send lands. It reads as `<Type>?`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Mutation {
     pub span: Span,
@@ -1062,6 +1062,9 @@ pub struct Mutation {
     pub refreshes: Vec<Name>,
     /// `then <action>`: the action run once each time an answer lands.
     pub then: Option<ThenAt>,
+    /// `else <action>`: the action run once each time a send fails at
+    /// transport.
+    pub else_action: Option<ThenAt>,
     /// The comments kept with it ([`Comment`]).
     pub comments: Vec<Comment>,
 }

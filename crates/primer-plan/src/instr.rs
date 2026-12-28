@@ -701,16 +701,37 @@ pub enum Builtin {
     /// `number_text(number) -> text`: the number as text, by the one rule
     /// [`Number::text`](crate::Number::text).
     NumberText,
+    /// `parse_digits(text, width) -> option<number>`: exact `width` (1..=15)
+    /// ASCII digits parsed as a non-negative integer.
+    ParseDigits,
+    /// `parse_int(text) -> option<number>`: optional leading `-` + ASCII digits
+    /// within IEEE-754 safe integer bounds (`-9007199254740991..=9007199254740991`),
+    /// normalizing `"-0"` to `0`.
+    ParseInt,
+    /// `parse_number(text) -> option<number>`: optional leading `-` + ASCII
+    /// decimal (`-?[0-9]+(\.[0-9]+)?`) parsed as finite IEEE-754 double,
+    /// normalizing `"-0"` / `"-0.0"` to `0`.
+    ParseNumber,
 }
 
 impl Builtin {
-    pub const ALL: [Builtin; 3] = [Builtin::Length, Builtin::Abs, Builtin::NumberText];
+    pub const ALL: [Builtin; 6] = [
+        Builtin::Length,
+        Builtin::Abs,
+        Builtin::NumberText,
+        Builtin::ParseDigits,
+        Builtin::ParseInt,
+        Builtin::ParseNumber,
+    ];
 
     pub fn from_number(number: u16) -> Option<Builtin> {
         match number {
             0 => Some(Builtin::Length),
             1 => Some(Builtin::Abs),
             2 => Some(Builtin::NumberText),
+            3 => Some(Builtin::ParseDigits),
+            4 => Some(Builtin::ParseInt),
+            5 => Some(Builtin::ParseNumber),
             _ => None,
         }
     }
@@ -720,12 +741,20 @@ impl Builtin {
             Builtin::Length => 0,
             Builtin::Abs => 1,
             Builtin::NumberText => 2,
+            Builtin::ParseDigits => 3,
+            Builtin::ParseInt => 4,
+            Builtin::ParseNumber => 5,
         }
     }
 
     pub fn arity(self) -> u32 {
         match self {
-            Builtin::Length | Builtin::Abs | Builtin::NumberText => 1,
+            Builtin::Length
+            | Builtin::Abs
+            | Builtin::NumberText
+            | Builtin::ParseInt
+            | Builtin::ParseNumber => 1,
+            Builtin::ParseDigits => 2,
         }
     }
 
@@ -734,6 +763,9 @@ impl Builtin {
             Builtin::Length => "length",
             Builtin::Abs => "abs",
             Builtin::NumberText => "number_text",
+            Builtin::ParseDigits => "parse_digits",
+            Builtin::ParseInt => "parse_int",
+            Builtin::ParseNumber => "parse_number",
         }
     }
 }

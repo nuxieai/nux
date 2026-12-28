@@ -243,9 +243,42 @@ pub(crate) fn check_extern_rows(t: &Tables, meter: &mut Meter, limits: PlanLimit
             if mutation.mode == Mode::Parallel {
                 return meter.fail(Table::Mutations, row, "then", Problem::ParallelThen);
             }
-            if t.params(then).is_none_or(|params| !params.is_empty()) {
+            let Some(params) = t.params(then) else {
+                return meter.fail(Table::Mutations, row, "then", Problem::WrongCount);
+            };
+            if mutation.then_takes_value {
+                if params.len() != 1 {
+                    return meter.fail(Table::Mutations, row, "then", Problem::WrongCount);
+                }
+                if params.first().is_none_or(|p| p.ty != mutation.ty) {
+                    return meter.fail(Table::Mutations, row, "then", Problem::WrongKind);
+                }
+            } else if !params.is_empty() {
                 return meter.fail(Table::Mutations, row, "then", Problem::WrongCount);
             }
+        } else if mutation.then_takes_value {
+            return meter.fail(Table::Mutations, row, "then_takes_value", Problem::WrongKind);
+        }
+        if let Some(else_action) = mutation.else_action {
+            meter.need(else_action.index() < t.actions.len(), Table::Mutations, row, "else")?;
+            if mutation.mode == Mode::Parallel {
+                return meter.fail(Table::Mutations, row, "else", Problem::ParallelThen);
+            }
+            let Some(params) = t.params(else_action) else {
+                return meter.fail(Table::Mutations, row, "else", Problem::WrongCount);
+            };
+            if mutation.else_takes_failure {
+                if params.len() != 1 {
+                    return meter.fail(Table::Mutations, row, "else", Problem::WrongCount);
+                }
+                if params.first().is_none_or(|p| !t.is_failure(p.ty)) {
+                    return meter.fail(Table::Mutations, row, "else", Problem::WrongKind);
+                }
+            } else if !params.is_empty() {
+                return meter.fail(Table::Mutations, row, "else", Problem::WrongCount);
+            }
+        } else if mutation.else_takes_failure {
+            return meter.fail(Table::Mutations, row, "else_takes_failure", Problem::WrongKind);
         }
         meter.need(mutation.refreshes.within(t.refreshes.len()), Table::Mutations, row, "refreshes")?;
         let mut last: Option<ReadId> = None;

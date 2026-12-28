@@ -586,12 +586,15 @@ impl Walk<'_> {
         if !component.root && !mutations.is_empty() {
             self.found.push(format!("{name}: mutations in a component other than the root"));
         }
-        for MutationDecl { span: _, name: mutation, ty, mode: _, then, refreshes } in mutations {
+        for MutationDecl { span: _, name: mutation, ty, mode: _, then, then_takes_value: _, else_action, else_takes_failure: _, refreshes } in mutations {
             if !matches!(ty, Ty::Shape(_)) {
                 self.found.push(format!("{name} mutation {}: the type {ty:?}", mutation.text));
             }
             if then.is_some_and(|then| then >= actions.len()) {
                 self.found.push(format!("{name} mutation {}: a then past the actions", mutation.text));
+            }
+            if else_action.is_some_and(|else_action| else_action >= actions.len()) {
+                self.found.push(format!("{name} mutation {}: an else past the actions", mutation.text));
             }
             if refreshes.iter().any(|&read| read >= reads.len()) || !refreshes.windows(2).all(|pair| pair[0] < pair[1]) {
                 self.found.push(format!("{name} mutation {}: refreshes {refreshes:?} of {} reads", mutation.text, reads.len()));
@@ -1339,9 +1342,15 @@ impl Walk<'_> {
             Call::Pending(_) | Call::Failed(_) | Call::Failure(_) | Call::ReadPending(_) | Call::ReadFailed(_) | Call::ReadFailure(_) | Call::Current(_) | Call::Env(_) => {}
             Call::BuiltinLength(of)
             | Call::BuiltinAbs(of)
+            | Call::BuiltinParseInt(of)
+            | Call::BuiltinParseNumber(of)
             | Call::BuiltinRound { value: of, .. }
             | Call::BuiltinSum { list: of, .. }
             | Call::BuiltinSortBy { list: of, .. } => self.expr(at, of),
+            Call::BuiltinParseDigits { text, width } => {
+                self.expr(at, text);
+                self.expr(at, width);
+            }
             Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. } => {
                 self.expr(at, list);
                 self.expr(at, body);
@@ -1497,9 +1506,15 @@ fn reads_fact_outside_since(program: &Checked, derives: &[DeriveDecl], expr: &Ex
                 | Call::Problem { shape: _, field: _, of }
                 | Call::BuiltinLength(of)
                 | Call::BuiltinAbs(of)
+                | Call::BuiltinParseInt(of)
+                | Call::BuiltinParseNumber(of)
                 | Call::BuiltinRound { value: of, .. }
                 | Call::BuiltinSum { list: of, .. }
                 | Call::BuiltinSortBy { list: of, .. } => left.push(of),
+                Call::BuiltinParseDigits { text, width } => {
+                    left.push(text);
+                    left.push(width);
+                }
                 Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. } => {
                     left.push(list);
                     left.push(body);
@@ -1820,6 +1835,9 @@ impl Shower<'_> {
             ExprKind::Call(Call::Env(field)) => format!("env({field:?})"),
             ExprKind::Call(Call::BuiltinLength(of)) => format!("length({})", self.expr(of)),
             ExprKind::Call(Call::BuiltinAbs(of)) => format!("abs({})", self.expr(of)),
+            ExprKind::Call(Call::BuiltinParseDigits { text, width }) => format!("parse_digits({}, {})", self.expr(text), self.expr(width)),
+            ExprKind::Call(Call::BuiltinParseInt(of)) => format!("parse_int({})", self.expr(of)),
+            ExprKind::Call(Call::BuiltinParseNumber(of)) => format!("parse_number({})", self.expr(of)),
             ExprKind::Call(Call::BuiltinMap { list, body, .. }) => format!("map({}, {})", self.expr(list), self.expr(body)),
             ExprKind::Call(Call::BuiltinFilter { list, body, .. }) => format!("filter({}, {})", self.expr(list), self.expr(body)),
             ExprKind::Call(Call::BuiltinRound { value, digits }) => format!("round({}, {digits:?})", self.expr(value)),

@@ -105,6 +105,9 @@ mod tag {
     pub(super) const BUILTIN_MAP: u8 = 68;
     pub(super) const BUILTIN_FILTER: u8 = 69;
     pub(super) const CASE_ENUM: u8 = 70;
+    pub(super) const BUILTIN_PARSE_DIGITS: u8 = 71;
+    pub(super) const BUILTIN_PARSE_INT: u8 = 72;
+    pub(super) const BUILTIN_PARSE_NUMBER: u8 = 73;
 }
 
 fn put(out: &mut Vec<u8>, tag: u8) {
@@ -390,6 +393,19 @@ impl<'p> Emit<'p> {
                 }
                 Call::BuiltinAbs(of) => {
                     put(out, tag::BUILTIN_ABS);
+                    self.structure(out, of, component);
+                }
+                Call::BuiltinParseDigits { text, width } => {
+                    put(out, tag::BUILTIN_PARSE_DIGITS);
+                    self.structure(out, text, component);
+                    self.structure(out, width, component);
+                }
+                Call::BuiltinParseInt(of) => {
+                    put(out, tag::BUILTIN_PARSE_INT);
+                    self.structure(out, of, component);
+                }
+                Call::BuiltinParseNumber(of) => {
+                    put(out, tag::BUILTIN_PARSE_NUMBER);
                     self.structure(out, of, component);
                 }
                 Call::BuiltinMap { list, item_id, body } => {

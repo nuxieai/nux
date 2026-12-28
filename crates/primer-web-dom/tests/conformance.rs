@@ -4769,3 +4769,81 @@ component Home
         bundle.module_js
     );
 }
+
+#[test]
+fn wave3_mutation_then_else_and_parse_builtins_emit_web_dom_js() {
+    let main_pr = r#"shape Pong
+  label: string
+
+send ping(tag: string): Pong  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state label = ""
+  state err_code = ""
+  state raw_mm = "04"
+  state raw_int = "-42"
+  state raw_num = "3.5"
+
+  derive mm = parse_digits(raw_mm, 2) ?? 0
+  derive n = parse_int(raw_int) ?? 0
+  derive r = parse_number(raw_num) ?? 0
+
+  mutation pong: Pong  then on_pong  else on_pong_failed
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action go
+    send pong = ping("hi")
+
+  action on_pong(res: Pong)
+    label = res.label
+
+  action on_pong_failed(err: Failure)
+    err_code = err.code
+
+  view
+    for e in stack(nav) key=e.id
+      Home(label, err_code, mm, n, r, go)
+
+component Home
+  props
+    label: string
+    err_code: string
+    mm: number
+    n: number
+    r: number
+    go: action
+
+  view
+    column
+      text label
+      text err_code
+      text `${mm} ${n} ${r}`
+      button press=go
+        text "Go"
+"#;
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let bundle = compile_plan(&plan).expect("compile Wave 3 web-dom bundle");
+    assert!(
+        bundle.module_js.contains("then: (v) => actions[")
+            && bundle.module_js.contains("onFail: (e) => actions["),
+        "expected unwrapped then/onFail mutation hooks in web-dom JS:\n{}",
+        bundle.module_js
+    );
+    assert!(
+        bundle.module_js.contains("parseDigits(")
+            && bundle.module_js.contains("parseInt(")
+            && bundle.module_js.contains("parseNumber("),
+        "expected parseDigits/parseInt/parseNumber runtime calls in web-dom JS:\n{}",
+        bundle.module_js
+    );
+}
