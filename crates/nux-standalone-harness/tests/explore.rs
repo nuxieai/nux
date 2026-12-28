@@ -1764,6 +1764,8 @@ fn separate_recovery_branches_do_not_conflate_followup_findings() {
     let main_pr = r#"
 shape FirstOutcome
   status: enum<"a", "b">
+  ok: boolean
+  note: option<string>
 
 shape FallbackOutcome
   ok: boolean
@@ -1820,11 +1822,14 @@ component Home
       button id="go" press=go
         text "Go"
 "#;
+    // Deliberately reverse field order (`ok = true note=none status="a"`)
+    // to verify replay deduplication normalizes answer field order and spacing
+    // against explorer-generated outcomes.
     let test_pr = r#"
 test "first runs fallback"
   event opened
   tap "go"
-  first answers status="a"
+  first answers ok = true note=none status="a"
   fallback answers ok=true
   expect state msg == "recovered"
 "#;
@@ -1846,12 +1851,12 @@ test "first runs fallback"
     assert_eq!(
         fallback_findings.len(),
         2,
-        "both causal enum branches (`status=\"a\"` and `status=\"b\"`) must produce exactly 2 total findings (deduplicating story replay of `status=\"a\"`): {:#?}",
+        "both causal enum branches (`status=\"a\"` and `status=\"b\"`) must produce exactly 2 total findings (deduplicating reordered story replay of `status=\"a\"`): {:#?}",
         fallback_findings
     );
     assert_eq!(report.findings.len(), 2, "must not duplicate `status=\"a\"` during story replay: {:#?}", report.findings);
-    assert!(fallback_findings.iter().any(|f| f.repro_test.contains("first answers status=\"a\"")));
-    assert!(fallback_findings.iter().any(|f| f.repro_test.contains("first answers status=\"b\"")));
+    assert!(fallback_findings.iter().any(|f| f.repro_test.contains("status=\"a\"")));
+    assert!(fallback_findings.iter().any(|f| f.repro_test.contains("status=\"b\"")));
 }
 
 /// `only_mutations: true` skips all `resource` reads (including concurrent reads)
