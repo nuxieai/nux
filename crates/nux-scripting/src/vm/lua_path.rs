@@ -191,50 +191,55 @@ fn hash_raw_path(raw: &RawPath) -> u64 {
 /// is bit-identical to `to_render_raw_path(raw)` + `prune_empty_segments()` with
 /// zero intermediate `Vec` allocations.
 fn is_clean_render_raw_path(raw: &RawPath) -> bool {
-    let verbs = raw.verbs();
-    let points = raw.points();
-    let mut point_idx = 0usize;
+    let mut points = raw.points().iter().copied();
+    let mut prev: Option<Vec2D> = None;
     let mut contour_open = false;
-    for &verb in verbs {
+    for &verb in raw.verbs() {
         match verb {
             PathVerb::Move => {
-                if point_idx >= points.len() {
+                let Some(p) = points.next() else {
                     return false;
-                }
-                point_idx += 1;
+                };
+                prev = Some(p);
                 contour_open = true;
             }
             PathVerb::Line => {
-                if !contour_open || point_idx == 0 || point_idx >= points.len() {
+                if !contour_open {
                     return false;
                 }
-                if points[point_idx] == points[point_idx - 1] {
+                let (Some(p0), Some(p1)) = (prev, points.next()) else {
+                    return false;
+                };
+                if p1 == p0 {
                     return false;
                 }
-                point_idx += 1;
+                prev = Some(p1);
             }
             PathVerb::Quad => {
-                if !contour_open || point_idx == 0 || point_idx + 1 >= points.len() {
+                if !contour_open {
                     return false;
                 }
-                if points[point_idx + 1] == points[point_idx]
-                    && points[point_idx] == points[point_idx - 1]
-                {
+                let (Some(p0), Some(p1), Some(p2)) = (prev, points.next(), points.next()) else {
+                    return false;
+                };
+                if p2 == p1 && p1 == p0 {
                     return false;
                 }
-                point_idx += 2;
+                prev = Some(p2);
             }
             PathVerb::Cubic => {
-                if !contour_open || point_idx == 0 || point_idx + 2 >= points.len() {
+                if !contour_open {
                     return false;
                 }
-                if points[point_idx + 2] == points[point_idx + 1]
-                    && points[point_idx + 1] == points[point_idx]
-                    && points[point_idx] == points[point_idx - 1]
-                {
+                let (Some(p0), Some(p1), Some(p2), Some(p3)) =
+                    (prev, points.next(), points.next(), points.next())
+                else {
+                    return false;
+                };
+                if p3 == p2 && p2 == p1 && p1 == p0 {
                     return false;
                 }
-                point_idx += 3;
+                prev = Some(p3);
             }
             PathVerb::Close => {
                 if !contour_open {
@@ -244,7 +249,7 @@ fn is_clean_render_raw_path(raw: &RawPath) -> bool {
             }
         }
     }
-    point_idx == points.len()
+    points.next().is_none()
 }
 
 #[inline]
@@ -256,6 +261,14 @@ fn upload_raw_path(render_path: &mut dyn RenderPath, raw: &RawPath) {
     }
 }
 
+#[inline]
+fn uploaded_buffer_bytes(raw: &RawPath) -> (usize, usize) {
+    (
+        RawPath::bytes_for(raw.verbs().len(), 0),
+        RawPath::bytes_for(0, raw.points().len()),
+    )
+}
+
 pub(super) struct SharedRenderPath {
     pub(super) path: RefCell<Box<dyn RenderPath>>,
     /// Most recent confirmed submission `render_frame_id` in which this backend
@@ -265,12 +278,15 @@ pub(super) struct SharedRenderPath {
     /// `last_used_frame_id` and `current_frame` are confirmed distinct
     /// `Some(prev) != Some(curr)`.
     last_used_frame_id: Cell<Option<u64>>,
-    /// Monotonic high-water raw-path byte size ever uploaded into `path`
-    /// (`RiveRenderPath::rewind` and `SerializingRenderPath::rewind` retain
-    /// their backing vector capacities across rewinds).
-    peak_bytes: Cell<usize>,
-    /// VM host memory budget charge for `peak_bytes`, declared after `path`
-    /// so the backend handle drops before the budget refunds.
+    /// Monotonic high-water verb-buffer byte size ever uploaded into `path`
+    /// (`RiveRenderPath::rewind`, `RecordingRenderPath::rewind`, and
+    /// `SerializingRenderPath::rewind` retain verb and point vector capacities
+    /// independently across rewinds).
+    peak_verb_bytes: Cell<usize>,
+    /// Monotonic high-water point-buffer byte size ever uploaded into `path`.
+    peak_point_bytes: Cell<usize>,
+    /// VM host memory budget charge for `peak_verb_bytes + peak_point_bytes`,
+    /// declared after `path` so the backend handle drops before the budget refunds.
     charge: RefCell<HostMemoryCharge>,
 }
 
@@ -278,13 +294,15 @@ impl SharedRenderPath {
     fn new(
         path: Box<dyn RenderPath>,
         frame_id: Option<u64>,
-        uploaded_bytes: usize,
+        uploaded_verb_bytes: usize,
+        uploaded_point_bytes: usize,
         charge: HostMemoryCharge,
     ) -> Self {
         Self {
             path: RefCell::new(path),
             last_used_frame_id: Cell::new(frame_id),
-            peak_bytes: Cell::new(uploaded_bytes),
+            peak_verb_bytes: Cell::new(uploaded_verb_bytes),
+            peak_point_bytes: Cell::new(uploaded_point_bytes),
             charge: RefCell::new(charge),
         }
     }
@@ -301,7 +319,9 @@ impl SharedRenderPath {
 
     #[inline]
     fn peak_bytes(&self) -> usize {
-        self.peak_bytes.get()
+        self.peak_verb_bytes
+            .get()
+            .saturating_add(self.peak_point_bytes.get())
     }
 
     #[inline]
@@ -314,18 +334,22 @@ impl SharedRenderPath {
 
     fn reserve_peak_bytes(
         &self,
-        uploaded_bytes: usize,
+        uploaded_verb_bytes: usize,
+        uploaded_point_bytes: usize,
         budget: &HostMemoryBudget,
         path_cache: &Rc<RefCell<PathCache>>,
     ) -> Result<usize> {
-        let new_peak = self.peak_bytes.get().max(uploaded_bytes);
+        let new_peak_verbs = self.peak_verb_bytes.get().max(uploaded_verb_bytes);
+        let new_peak_points = self.peak_point_bytes.get().max(uploaded_point_bytes);
+        let new_peak = new_peak_verbs.saturating_add(new_peak_points);
         {
             let charge = self
                 .charge
                 .try_borrow()
                 .map_err(|_| Error::runtime("Path is in use"))?;
             if charge.is_attached() && new_peak <= charge.bytes() {
-                self.peak_bytes.set(new_peak);
+                self.peak_verb_bytes.set(new_peak_verbs);
+                self.peak_point_bytes.set(new_peak_points);
                 return Ok(new_peak);
             }
         }
@@ -361,7 +385,8 @@ impl SharedRenderPath {
                 charge.reserve_to(new_peak)?;
             }
         }
-        self.peak_bytes.set(new_peak);
+        self.peak_verb_bytes.set(new_peak_verbs);
+        self.peak_point_bytes.set(new_peak_points);
         Ok(new_peak)
     }
 
@@ -784,11 +809,13 @@ impl PathCache {
             self.seen_hashes_charge = charge;
         }
         let seen_idx = (hash as usize) & (SEEN_HASH_SLOTS - 1);
-        let should_admit = if self.seen_hashes[seen_idx] == hash {
-            true
-        } else {
-            self.seen_hashes[seen_idx] = hash;
-            false
+        let should_admit = match self.seen_hashes.get_mut(seen_idx) {
+            Some(slot) if *slot == hash => true,
+            Some(slot) => {
+                *slot = hash;
+                false
+            }
+            None => false,
         };
         (None, should_admit, hash, stale)
     }
@@ -1237,8 +1264,8 @@ impl ScriptedPath {
         // fully built so an unwind inside `factory.make_empty_render_path()`
         // cannot strand the path clean with `render_path == None`.
         self.dirty = true;
-        let uploaded_bytes =
-            RawPath::bytes_for(self.raw_path.verbs().len(), self.raw_path.points().len());
+        let (uploaded_verb_bytes, uploaded_point_bytes) = uploaded_buffer_bytes(&self.raw_path);
+        let uploaded_bytes = uploaded_verb_bytes.saturating_add(uploaded_point_bytes);
         let (cap_verbs, cap_points) = self.raw_path.capacity();
         let raw_cap_bytes = RawPath::bytes_for(cap_verbs, cap_points);
         let prev_self_charge = self.charge.bytes();
@@ -1296,8 +1323,12 @@ impl ScriptedPath {
                 }
 
                 if let Some(reused) = old {
-                    if let Err(err) = reused.reserve_peak_bytes(uploaded_bytes, budget, path_cache)
-                    {
+                    if let Err(err) = reused.reserve_peak_bytes(
+                        uploaded_verb_bytes,
+                        uploaded_point_bytes,
+                        budget,
+                        path_cache,
+                    ) {
                         self.render_path = Some(reused);
                         return Err(err);
                     }
@@ -1377,9 +1408,12 @@ impl ScriptedPath {
                     should_admit,
                     hash,
                 } => {
-                    if let Err(err) =
-                        recycled.reserve_peak_bytes(uploaded_bytes, budget, path_cache)
-                    {
+                    if let Err(err) = recycled.reserve_peak_bytes(
+                        uploaded_verb_bytes,
+                        uploaded_point_bytes,
+                        budget,
+                        path_cache,
+                    ) {
                         drop(recycled);
                         let _ = self.charge.set(prev_self_charge);
                         return Err(err);
@@ -1429,7 +1463,8 @@ impl ScriptedPath {
                     let shared = Rc::new(SharedRenderPath::new(
                         path,
                         render_frame_id,
-                        uploaded_bytes,
+                        uploaded_verb_bytes,
+                        uploaded_point_bytes,
                         rp_charge,
                     ));
                     let admitted = if should_admit {
@@ -1475,7 +1510,8 @@ impl ScriptedPath {
         let shared = Rc::new(SharedRenderPath::new(
             path,
             render_frame_id,
-            uploaded_bytes,
+            uploaded_verb_bytes,
+            uploaded_point_bytes,
             rp_charge,
         ));
         self.render_path = Some(Rc::clone(&shared));
@@ -3376,5 +3412,254 @@ mod budget_tests {
             "#,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn recycled_path_tracks_separate_verb_and_point_peak_bytes() {
+        use crate::NoopScriptHost;
+        use crate::contract::ScriptInstance;
+        use crate::vm::lua_renderer_library::RendererBindings;
+        use crate::vm::{ScriptExecutionLimits, ScriptVm};
+        use nux_render_api::{
+            ColorInt, Factory, FillRule, ImageDecodeError, PersistentFactory,
+            RawPath as ApiRawPath, RecordingFactory, RenderBuffer, RenderBufferFlags,
+            RenderBufferType, RenderImage, RenderPaint, RenderPath, RenderShader,
+        };
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct CountingFactory {
+            inner: RecordingFactory,
+            empty_paths_created: Rc<Cell<usize>>,
+        }
+
+        impl Factory for CountingFactory {
+            fn make_render_buffer(
+                &mut self,
+                kind: RenderBufferType,
+                flags: RenderBufferFlags,
+                size: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(kind, flags, size)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                radius: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_radial_gradient(cx, cy, radius, colors, stops)
+            }
+            fn make_render_path(&mut self, path: ApiRawPath, rule: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(path, rule)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.empty_paths_created
+                    .set(self.empty_paths_created.get().saturating_add(1));
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                bytes: &[u8],
+            ) -> std::result::Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(bytes)
+            }
+        }
+
+        // Verb-heavy upload: 1,600 (moveTo + close) => 3,200 verbs (3,200 B) + 1,600 points (12,800 B) = 16,000 B <= 16 KiB.
+        let verb_heavy_verbs = RawPath::bytes_for(3_200, 0);
+        let verb_heavy_points = RawPath::bytes_for(0, 1_600);
+        let verb_heavy_total = verb_heavy_verbs + verb_heavy_points;
+        assert!(verb_heavy_total <= super::MAX_POOLED_PATH_BYTES);
+
+        // Point-heavy upload: 1 moveTo + 600 cubicTo => 601 verbs (601 B) + 1,801 points (14,408 B) = 15,009 B <= 16 KiB.
+        let point_heavy_verbs = RawPath::bytes_for(601, 0);
+        let point_heavy_points = RawPath::bytes_for(0, 1_801);
+        let point_heavy_total = point_heavy_verbs + point_heavy_points;
+        assert!(point_heavy_total <= super::MAX_POOLED_PATH_BYTES);
+
+        // Combined high-water mark across independent verb + point buffers:
+        // max(3,200, 601) + max(12,800, 14,408) = 17,608 B > 16 KiB!
+        let combined_peak =
+            verb_heavy_verbs.max(point_heavy_verbs) + verb_heavy_points.max(point_heavy_points);
+        assert!(combined_peak > super::MAX_POOLED_PATH_BYTES);
+
+        let vm = ScriptVm::new_with_execution_limits(
+            ScriptExecutionLimits::new()
+                .with_max_host_memory_bytes(1024 * 1024)
+                .with_max_interrupts_per_callback(1_000_000),
+        )
+        .unwrap();
+        let empty_paths_created = Rc::new(Cell::new(0));
+        let mut factory = PersistentFactory::new(CountingFactory {
+            inner: RecordingFactory::new(),
+            empty_paths_created: Rc::clone(&empty_paths_created),
+        });
+        vm.install_render_factory(&mut factory).unwrap();
+        vm.install_rive_globals().unwrap();
+        let budget = HostMemoryBudget::for_lua(vm.lua()).unwrap();
+        let bindings = RendererBindings::for_lua(vm.lua()).unwrap();
+
+        let chunk = vm
+            .load(
+                "alternating-verb-point-peak",
+                r#"
+                local paint = Paint.with({ color = 0xff112233 })
+                local stage = 0
+                kept_path = nil
+                local function fill_verb_heavy(p)
+                    for i = 1, 1600 do
+                        p:moveTo(Vector.xy(i, 0))
+                        p:close()
+                    end
+                end
+                local function fill_point_heavy(p)
+                    p:moveTo(Vector.xy(0, 0))
+                    for i = 1, 600 do
+                        p:cubicTo(Vector.xy(i, 1), Vector.xy(i, 2), Vector.xy(i + 1, 0))
+                    end
+                end
+                return function(_)
+                    return {
+                        draw = function(self, renderer)
+                            stage += 1
+                            if stage == 1 then
+                                -- Stage 1: verb-heavy transient path enters recycle pool (16,000 B <= 16 KiB).
+                                local p = Path.new()
+                                fill_verb_heavy(p)
+                                renderer:drawPath(p, paint)
+                            elseif stage == 2 then
+                                -- Stage 2: point-heavy path recycles the pooled backend path.
+                                local p = Path.new()
+                                fill_point_heavy(p)
+                                renderer:drawPath(p, paint)
+                                kept_path = p
+                            elseif stage == 3 then
+                                -- Stage 3: in-place rewind on a fresh path: point-heavy first...
+                                local p = Path.new()
+                                fill_point_heavy(p)
+                                renderer:drawPath(p, paint)
+                                kept_path = p
+                            elseif stage == 4 then
+                                -- Stage 4: ...then rewind in place to verb-heavy.
+                                kept_path:reset()
+                                fill_verb_heavy(kept_path)
+                                renderer:drawPath(kept_path, paint)
+                            end
+                        end,
+                    }
+                end
+                "#,
+            )
+            .unwrap();
+        let generator: crate::luau::Function = chunk.call(()).unwrap();
+        let tbl: crate::luau::Table = generator.call(crate::luau::Value::Nil).unwrap();
+        let mut instance = vm.script_instance_from_table(tbl);
+        let mut host = NoopScriptHost;
+
+        // Stage 1: draw verb-heavy transient path, GC -> enters recycle pool.
+        vm.advance_render_frame();
+        {
+            let mut renderer = factory.borrow().inner.make_renderer();
+            instance
+                .call_draw(&mut factory, &mut renderer, &mut host)
+                .unwrap();
+        }
+        vm.lua().gc_collect().unwrap();
+        assert_eq!(empty_paths_created.get(), 1);
+        assert_eq!(bindings.path_cache().borrow().pooled_count(), 1);
+        assert_eq!(budget.used(), verb_heavy_total);
+
+        // Stage 2: draw point-heavy path -> recycles the pooled RenderPath (no new allocation).
+        vm.advance_render_frame();
+        {
+            let mut renderer = factory.borrow().inner.make_renderer();
+            instance
+                .call_draw(&mut factory, &mut renderer, &mut host)
+                .unwrap();
+        }
+        assert_eq!(
+            empty_paths_created.get(),
+            1,
+            "stage 2 must recycle the pooled backend path"
+        );
+        {
+            let p_ud: AnyUserData = vm.lua().globals().get("kept_path").unwrap();
+            let p = p_ud.borrow::<ScriptedPath>().unwrap();
+            let rp = p.render_path.as_ref().expect("drawn render path");
+            assert_eq!(
+                rp.peak_bytes(),
+                combined_peak,
+                "recycled path peak_bytes must equal peak_verb_bytes + peak_point_bytes"
+            );
+            assert_eq!(
+                budget.used(),
+                p.raw_path.heap_bytes() + combined_peak,
+                "HostMemoryBudget must charge the combined verb + point high-water mark"
+            );
+        }
+
+        // Drop kept_path and GC: combined_peak > 16 KiB must reject pooling!
+        vm.eval::<()>("kept_path = nil").unwrap();
+        vm.lua().gc_collect().unwrap();
+        assert_eq!(
+            bindings.path_cache().borrow().pooled_count(),
+            0,
+            "recycled path whose combined verb + point peak exceeds 16 KiB must be rejected from pool"
+        );
+        assert_eq!(budget.used(), 0);
+
+        // Stages 3 & 4: test the reverse order (point-heavy -> in-place rewind -> verb-heavy).
+        vm.advance_render_frame();
+        {
+            let mut renderer = factory.borrow().inner.make_renderer();
+            instance
+                .call_draw(&mut factory, &mut renderer, &mut host)
+                .unwrap();
+        }
+        assert_eq!(empty_paths_created.get(), 2);
+
+        vm.advance_render_frame();
+        {
+            let mut renderer = factory.borrow().inner.make_renderer();
+            instance
+                .call_draw(&mut factory, &mut renderer, &mut host)
+                .unwrap();
+        }
+        assert_eq!(
+            empty_paths_created.get(),
+            2,
+            "stage 4 must rewind kept_path's backend path in place"
+        );
+        {
+            let p_ud: AnyUserData = vm.lua().globals().get("kept_path").unwrap();
+            let p = p_ud.borrow::<ScriptedPath>().unwrap();
+            let rp = p.render_path.as_ref().expect("drawn render path");
+            assert_eq!(rp.peak_bytes(), combined_peak);
+            assert_eq!(budget.used(), p.raw_path.heap_bytes() + combined_peak);
+        }
+
+        vm.eval::<()>("kept_path = nil").unwrap();
+        vm.lua().gc_collect().unwrap();
+        assert_eq!(bindings.path_cache().borrow().pooled_count(), 0);
+        assert_eq!(budget.used(), 0);
     }
 }

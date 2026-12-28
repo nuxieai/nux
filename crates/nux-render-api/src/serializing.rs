@@ -403,6 +403,7 @@ impl Factory for SerializingFactory {
             id,
             style: RenderPaintStyle::Fill,
             color: 0xff000000,
+            color_known: true,
             thickness: 1.0,
             join: StrokeJoin::Miter,
             cap: StrokeCap::Butt,
@@ -522,6 +523,7 @@ struct SerializingRenderPaint {
     id: u64,
     style: RenderPaintStyle,
     color: ColorInt,
+    color_known: bool,
     thickness: f32,
     join: StrokeJoin,
     cap: StrokeCap,
@@ -568,8 +570,9 @@ impl RenderPaint for SerializingRenderPaint {
     }
 
     fn color(&mut self, value: ColorInt) {
-        if self.color != value {
+        if self.color != value || !self.color_known {
             self.color = value;
+            self.color_known = true;
             self.write_uint(COLOR, u64::from(value));
         }
     }
@@ -635,6 +638,10 @@ impl RenderPaint for SerializingRenderPaint {
         });
         if self.shader_id != id {
             self.shader_id = id;
+            // Backends are free to disturb the solid color when the shader
+            // moves (RiveRenderPaint switches paint type / resets simple color),
+            // so stop trusting the cached color after any shader transition.
+            self.color_known = false;
             self.write_uint(SHADER, id.unwrap_or(0));
         }
     }
@@ -1122,5 +1129,155 @@ mod tests {
         a.add_frame();
         assert_eq!(a.render_frame_id(), Some(1));
         assert_eq!(b.render_frame_id(), Some(2));
+    }
+
+    #[test]
+    fn serializing_paint_re_emits_color_override_after_shader_change() {
+        use crate::serialized_replay::{SerializedReplayHooks, replay_serialized_commands};
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum ReplayOp {
+            Shader(Option<u64>),
+            Color(ColorInt),
+        }
+
+        struct OrderPaint {
+            ops: Rc<RefCell<Vec<ReplayOp>>>,
+        }
+        impl RenderPaint for OrderPaint {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn style(&mut self, _: RenderPaintStyle) {}
+            fn color(&mut self, value: ColorInt) {
+                self.ops.borrow_mut().push(ReplayOp::Color(value));
+            }
+            fn thickness(&mut self, _: f32) {}
+            fn join(&mut self, _: StrokeJoin) {}
+            fn cap(&mut self, _: StrokeCap) {}
+            fn feather(&mut self, _: f32) {}
+            fn blend_mode(&mut self, _: BlendMode) {}
+            fn shader(&mut self, shader: Option<&dyn RenderShader>) {
+                let id = shader.map(|s| {
+                    s.as_any()
+                        .downcast_ref::<ReplayShader>()
+                        .expect("ReplayShader")
+                        .0
+                });
+                self.ops.borrow_mut().push(ReplayOp::Shader(id));
+            }
+            fn shader_transform(&mut self, _: Mat2D) {}
+            fn invalidate_stroke(&mut self) {}
+        }
+
+        #[derive(Clone)]
+        struct ReplayShader(u64);
+        impl RenderShader for ReplayShader {
+            fn retain_shader(&self) -> Rc<dyn RenderShader> {
+                Rc::new(self.clone())
+            }
+            fn shader_identity(&self) -> usize {
+                self.0 as usize
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        struct ReplayFactory {
+            inner: crate::NullFactory,
+            next_shader: u64,
+            ops: Rc<RefCell<Vec<ReplayOp>>>,
+        }
+        impl Factory for ReplayFactory {
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                _: f32,
+                _: f32,
+                _: f32,
+                _: f32,
+                _: &[ColorInt],
+                _: &[f32],
+            ) -> Box<dyn RenderShader> {
+                let id = self.next_shader;
+                self.next_shader += 1;
+                Box::new(ReplayShader(id))
+            }
+            fn make_radial_gradient(
+                &mut self,
+                _: f32,
+                _: f32,
+                _: f32,
+                _: &[ColorInt],
+                _: &[f32],
+            ) -> Box<dyn RenderShader> {
+                let id = self.next_shader;
+                self.next_shader += 1;
+                Box::new(ReplayShader(id))
+            }
+            fn make_render_path(&mut self, p: RawPath, r: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(p, r)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                Box::new(OrderPaint {
+                    ops: Rc::clone(&self.ops),
+                })
+            }
+            fn decode_image(
+                &mut self,
+                b: &[u8],
+            ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(b)
+            }
+        }
+
+        let mut ser = SerializingFactory::new();
+        let g1 = ser.make_linear_gradient(0.0, 0.0, 10.0, 0.0, &[0xffff_0000, 0xff00_00ff], &[0.0, 1.0]);
+        let g2 = ser.make_linear_gradient(0.0, 0.0, 10.0, 0.0, &[0xff00_ff00, 0xff00_00ff], &[0.0, 1.0]);
+        let mut paint = ser.make_render_paint();
+        // 1. Default opaque black color override after installing a shader must emit COLOR.
+        paint.shader(Some(g1.as_ref()));
+        paint.color(0xff00_0000);
+        // 2. Non-default color followed by shader rebind and the SAME color must emit COLOR again.
+        paint.color(0xff11_2233);
+        paint.shader(Some(g2.as_ref()));
+        paint.color(0xff11_2233);
+
+        let bytes = ser.bytes().to_vec();
+        let ops = Rc::new(RefCell::new(Vec::new()));
+        let mut replay_factory = ReplayFactory {
+            inner: crate::NullFactory::new(),
+            next_shader: 0,
+            ops: Rc::clone(&ops),
+        };
+        let mut replay_renderer = crate::NullRenderer;
+        let mut hooks = SerializedReplayHooks::default();
+        assert!(replay_serialized_commands(
+            &bytes,
+            &mut replay_factory,
+            &mut replay_renderer,
+            &mut hooks
+        ));
+        assert_eq!(
+            *ops.borrow(),
+            vec![
+                ReplayOp::Shader(Some(0)),
+                ReplayOp::Color(0xff00_0000),
+                ReplayOp::Color(0xff11_2233),
+                ReplayOp::Shader(Some(1)),
+                ReplayOp::Color(0xff11_2233),
+            ]
+        );
     }
 }
