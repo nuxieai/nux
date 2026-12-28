@@ -819,4 +819,40 @@ component App
         fmt_expr.contains("  derive total = needs + count - 1\n"),
         "expected `needs + count - 1` expression to keep normal operator spacing:\n{fmt_expr}"
     );
+
+    // 3. `task show when needs < 3 needs ui` and `task show needs ui when needs < 3`
+    //    must keep `< 3` spaced as a comparison while preserving `needs ui`.
+    let task_needs = "\
+event client opened()
+
+component App
+  state needs = 1
+  task show when needs < 3 needs ui
+    change(bump)
+  on opened
+    bump
+  action bump needs ui
+    needs = needs + 1
+";
+    let fmt_task = assert_idempotent_and_compile_equivalent(task_needs);
+    assert!(
+        fmt_task.contains("  task show when needs < 3 needs ui\n"),
+        "expected `when needs < 3` comparison to stay spaced:\n{fmt_task}"
+    );
+
+    // 4. Commented multiline `source` continuation keeps `needs` placeholder spacing
+    //    on its closing line.
+    let commented_source = "\
+use Beta, Alpha from \"models\"
+
+source watch(
+  // target topic
+  topic: string
+): string needs server, realtime.<topic>
+";
+    let fmt_commented = format_source(commented_source);
+    assert_eq!(fmt_commented, format_source(&fmt_commented));
+    assert!(fmt_commented.starts_with("use Alpha, Beta from \"models\"\n"));
+    assert!(fmt_commented.contains("): string needs server, realtime.<topic>\n"));
+    assert!(primer_compile::read(&fmt_commented).refusals.is_empty());
 }
