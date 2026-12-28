@@ -884,5 +884,110 @@ component App
         assert!(mismatch_report.files.is_empty());
         assert_eq!(mismatch_report.reviews.len(), 1);
         assert_eq!(mismatch_report.reviews[0].code, "ergonomics_v1.mismatched_mutation_match");
+
+        // 7. Shallow comment inside `case some(res)` after an `if` must NOT
+        //    over-indent the executable step into the preceding `if` block.
+        let shallow_comment_after_if = "\
+shape Pong
+  ok: boolean
+send ping(): Pong  needs client
+component App
+  state flag = false
+  state good = false
+  mutation pong: Pong  then done
+  action done
+    if flag
+      flag = false
+    match pong
+      case some(res)
+      // aligned with case header
+        good = res.ok
+      case none
+";
+        let comment_indent_report = run_codemod(
+            erg,
+            &[("main.pr".to_owned(), shallow_comment_after_if.to_owned())],
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("idempotent shallow comment");
+        assert!(comment_indent_report.reviews.is_empty(), "{:?}", comment_indent_report.reviews);
+        assert_eq!(
+            comment_indent_report.files[0].after,
+            "\
+shape Pong
+  ok: boolean
+send ping(): Pong  needs client
+component App
+  state flag = false
+  state good = false
+  mutation pong: Pong  then done
+  action done(res: Pong)
+    if flag
+      flag = false
+    // aligned with case header
+    good = res.ok
+"
+        );
+
+        // 8. Spaced `action done ()` and multiline `action done(\n)` rewrite cleanly;
+        //    comment inside `action done(\n  // keep\n)` emits manual review instead of data loss.
+        let spaced_and_multiline_parens = [
+            "action done ()",
+            "action done(\n  )",
+        ];
+        for header in spaced_and_multiline_parens {
+            let src = format!(
+                "\
+shape Pong
+  ok: boolean
+send ping(): Pong  needs client
+component App
+  state good = false
+  mutation pong: Pong  then done
+  {header}
+    match pong
+      case some(res)
+        good = res.ok
+      case none
+"
+            );
+            let rep = run_codemod(
+                erg,
+                &[("main.pr".to_owned(), src)],
+                MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+            )
+            .expect("idempotent empty parens");
+            assert!(rep.reviews.is_empty(), "header={header:?} reviews={:?}", rep.reviews);
+            assert!(
+                rep.files[0].after.contains("  action done(res: Pong)\n    good = res.ok\n"),
+                "header={header:?} after:\n{}",
+                rep.files[0].after
+            );
+        }
+
+        let commented_empty_parens = "\
+shape Pong
+  ok: boolean
+send ping(): Pong  needs client
+component App
+  state good = false
+  mutation pong: Pong  then done
+  action done(
+    // keep this note
+  )
+    match pong
+      case some(res)
+        good = res.ok
+      case none
+";
+        let commented_parens_rep = run_codemod(
+            erg,
+            &[("main.pr".to_owned(), commented_empty_parens.to_owned())],
+            MigrateOptions { verify_idempotent: true, ..MigrateOptions::default() },
+        )
+        .expect("idempotent commented parens");
+        assert!(commented_parens_rep.files.is_empty());
+        assert_eq!(commented_parens_rep.reviews.len(), 1);
+        assert_eq!(commented_parens_rep.reviews[0].code, "ergonomics_v1.extract_failed");
     }
 }

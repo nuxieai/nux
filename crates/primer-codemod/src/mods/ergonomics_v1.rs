@@ -690,9 +690,11 @@ fn step_span(step: &Step) -> Span {
     }
 }
 
-/// Dedents lines in `start_line..=end_line` so their minimum non-blank
-/// indentation becomes `target_indent` spaces, preserving relative indentation
-/// and comments.
+/// Dedents lines in `start_line..=end_line` so the minimum indentation of
+/// executable (non-blank, non-comment-only) lines becomes `target_indent`
+/// spaces. Comment-only lines that sit shallower than the executable base are
+/// aligned to `target_indent` while deeper comments preserve their relative
+/// indentation.
 fn dedent_line_block(
     source: &str,
     start_line: u32,
@@ -704,16 +706,25 @@ fn dedent_line_block(
         return None;
     }
     let mut raw_lines = Vec::new();
-    let mut min_indent: Option<usize> = None;
+    let mut code_min_indent: Option<usize> = None;
+    let mut comment_min_indent: Option<usize> = None;
     let mut line = start_line;
     while line <= end_line {
         let text = line_text(source, line)?;
-        if !text.trim().is_empty() {
-            let leading = text.len().saturating_sub(text.trim_start_matches(' ').len());
-            min_indent = Some(match min_indent {
-                Some(cur) => cur.min(leading),
-                None => leading,
-            });
+        let trimmed = text.trim_start_matches(' ');
+        if !trimmed.trim().is_empty() {
+            let leading = text.len().saturating_sub(trimmed.len());
+            if trimmed.starts_with("//") {
+                comment_min_indent = Some(match comment_min_indent {
+                    Some(cur) => cur.min(leading),
+                    None => leading,
+                });
+            } else {
+                code_min_indent = Some(match code_min_indent {
+                    Some(cur) => cur.min(leading),
+                    None => leading,
+                });
+            }
         }
         raw_lines.push(text);
         if line == end_line {
@@ -721,7 +732,7 @@ fn dedent_line_block(
         }
         line = line.saturating_add(1);
     }
-    let base = min_indent.unwrap_or(0);
+    let base = code_min_indent.or(comment_min_indent).unwrap_or(0);
     let pad = " ".repeat(target_indent);
     let mut out = String::new();
     for (idx, text) in raw_lines.iter().enumerate() {
@@ -731,7 +742,13 @@ fn dedent_line_block(
         if text.trim().is_empty() {
             continue;
         }
-        let stripped = text.get(base..).unwrap_or(text.trim_start_matches(' '));
+        let trimmed = text.trim_start_matches(' ');
+        let leading = text.len().saturating_sub(trimmed.len());
+        let stripped = if leading >= base {
+            text.get(base..).unwrap_or(trimmed)
+        } else {
+            trimmed
+        };
         out.push_str(&pad);
         out.push_str(stripped);
     }
@@ -883,28 +900,53 @@ fn has_unpreserved_match_comments(
     false
 }
 
-/// Returns the header replacement span for `action name` or `action name()`,
-/// consuming any explicit empty parameter list `()` immediately following
-/// `name` so `action done()` rewrites cleanly to `action done(r: T)`.
-fn action_header_replace_span(source: &str, name_span: Span) -> Span {
-    let Some(line) = line_text(source, name_span.end.line) else {
-        return name_span;
-    };
-    let start_col = usize::try_from(name_span.end.column.saturating_sub(1)).unwrap_or(usize::MAX);
-    let chars: Vec<char> = line.chars().collect();
-    let mut idx = start_col;
-    if chars.get(idx) != Some(&'(') {
-        return name_span;
+/// Returns the header replacement span for `action name`, `action name()`,
+/// `action name ()`, or a multiline empty parameter list `action name(\n)`.
+/// Returns `Err(())` if an empty parameter list contains comments or unexpected
+/// tokens that cannot be safely replaced without data loss.
+fn action_header_replace_span(source: &str, name_span: Span) -> Result<Span, ()> {
+    let (_, after_name) = byte_range(source, name_span).ok_or(())?;
+    let rest = source.get(after_name..).ok_or(())?;
+    let mut line = name_span.end.line;
+    let mut col = name_span.end.column;
+    let mut chars = rest.chars().peekable();
+
+    // Optional horizontal spaces/tabs before `(` on the same line.
+    while let Some(&c) = chars.peek() {
+        if c == ' ' || c == '\t' {
+            chars.next();
+            col = col.saturating_add(1);
+        } else {
+            break;
+        }
     }
-    idx = idx.saturating_add(1);
-    while chars.get(idx).is_some_and(|c| c.is_whitespace()) {
-        idx = idx.saturating_add(1);
+    if chars.peek() != Some(&'(') {
+        return Ok(name_span);
     }
-    if chars.get(idx) == Some(&')') {
-        let end_col = u32::try_from(idx.saturating_add(2)).unwrap_or(name_span.end.column);
-        return Span::new(name_span.start, Pos::new(name_span.end.line, end_col));
+    chars.next();
+    col = col.saturating_add(1);
+
+    // Consume whitespace/newlines inside the empty parameter list.
+    while let Some(&c) = chars.peek() {
+        match c {
+            ' ' | '\t' | '\r' => {
+                chars.next();
+                col = col.saturating_add(1);
+            }
+            '\n' => {
+                chars.next();
+                line = line.saturating_add(1);
+                col = 1;
+            }
+            ')' => {
+                chars.next();
+                col = col.saturating_add(1);
+                return Ok(Span::new(name_span.start, Pos::new(line, col)));
+            }
+            _ => return Err(()),
+        }
     }
-    name_span
+    Err(())
 }
 
 fn leading_spaces(source: &str, line: u32) -> usize {
@@ -1238,7 +1280,22 @@ fn transform_component(
             continue;
         }
 
-        let header_span = action_header_replace_span(ctx.source, act.name.span);
+        let Ok(header_span) = action_header_replace_span(ctx.source, act.name.span) else {
+            reviews.push(ManualReview {
+                file: ctx.path.to_owned(),
+                at: act.name.span,
+                code: if promote_dead_none {
+                    "promote_dead_none_v1.extract_failed"
+                } else {
+                    "ergonomics_v1.extract_failed"
+                },
+                message: format!(
+                    "Could not safely rewrite the empty parameter list on `action {act_name}` without losing comments or formatting"
+                ),
+                suggestion: None,
+            });
+            continue;
+        };
 
         if promote_dead_none {
             if mutation.else_action.is_some() {
