@@ -632,16 +632,17 @@ fn render_tokens_inner(
         }
 
         // Classify whether this token opens a generic/placeholder `<` or closes `>`.
+        // Primer's generic type constructors (`option<T>`, `list<T>`, `enum<...>`)
+        // attach `<` tightly with no leading space, preventing comparisons like
+        // `result < 3` or `option < 3` from ever being misclassified as generics.
         let is_generic_open = tok.kind == TokKind::Mark
             && tok.text == "<"
             && (in_needs_clause
-                || prev.is_some_and(|p| {
-                    p.kind == TokKind::Name
-                        && matches!(
-                            p.text.as_str(),
-                            "option" | "list" | "enum" | "map" | "set" | "result"
-                        )
-                }));
+                || (!tok.had_space_before
+                    && prev.is_some_and(|p| {
+                        p.kind == TokKind::Name
+                            && matches!(p.text.as_str(), "option" | "list" | "enum")
+                    })));
         let is_generic_close = tok.kind == TokKind::Mark && tok.text == ">" && angle_depth > 0;
 
         // Classify `=` at this position.
@@ -1604,13 +1605,11 @@ fn split_top_level_commas(tokens: &[RawToken]) -> Vec<&[RawToken]> {
             match tok.text.as_str() {
                 "(" | "[" | "{" => depth = depth.saturating_add(1),
                 ")" | "]" | "}" => depth = depth.saturating_sub(1),
-                "<" if prev.is_some_and(|p| {
-                    p.kind == TokKind::Name
-                        && matches!(
-                            p.text.as_str(),
-                            "option" | "list" | "enum" | "map" | "set" | "result"
-                        )
-                }) =>
+                "<" if !tok.had_space_before
+                    && prev.is_some_and(|p| {
+                        p.kind == TokKind::Name
+                            && matches!(p.text.as_str(), "option" | "list" | "enum")
+                    }) =>
                 {
                     angle_depth = angle_depth.saturating_add(1);
                 }
