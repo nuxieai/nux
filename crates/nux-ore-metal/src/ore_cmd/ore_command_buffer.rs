@@ -38,6 +38,9 @@ pub struct OreCommandBuffer {
     /// Byte length of the pure-destroy prefix emitted by `drainDestroysAtReset`
     /// that has not yet been copied out by `takeResetDestroysPrefix`.
     resetDestroysEnd: usize,
+    /// True once any command other than `destroyResource` has been recorded
+    /// since the last `reset()`.
+    hasNonDestroyCommands: bool,
     keepAlive: Vec<AnyResourceHandle>,
     /// Opaque owners kept beside what the recording captured, keyed by
     /// address so each is kept once, dropped by `reset`. The recorder never
@@ -90,16 +93,26 @@ impl OreCommandBuffer {
         self.appendUnchecked(command, pod);
     }
     fn appendUnchecked<P: WirePod>(&mut self, command: CommandType, pod: &P) {
+        if command != CommandType::destroyResource {
+            self.hasNonDestroyCommands = true;
+        }
         self.bytes.write(&command);
         self.bytes.write(pod);
     }
     pub fn appendOpcode(&mut self, command: CommandType) {
         self.recordingThread.check();
+        if command != CommandType::destroyResource {
+            self.hasNonDestroyCommands = true;
+        }
         self.bytes.write(&command);
     }
     pub fn appendPayload<P: WirePod>(&mut self, pod: &P) {
         self.recordingThread.check();
+        self.hasNonDestroyCommands = true;
         self.bytes.write(pod);
+    }
+    pub fn hasNonDestroyCommands(&self) -> bool {
+        self.hasNonDestroyCommands
     }
     pub fn appendBlobRef(&mut self, data: Option<&[u8]>, size: u32, absent: bool) -> BlobRef {
         if absent {
@@ -211,6 +224,7 @@ impl OreCommandBuffer {
         self.recordingThread.check();
         self.bytes.clear_bytes();
         self.resetDestroysEnd = 0;
+        self.hasNonDestroyCommands = false;
         self.keepAlive.clear();
         self.ownerIndex.clear();
         self.owners.clear();

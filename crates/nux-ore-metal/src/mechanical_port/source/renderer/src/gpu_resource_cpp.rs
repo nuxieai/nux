@@ -188,6 +188,10 @@ impl GPUResourceManager {
     pub fn shutdown(&self) {
         self.advanceFrameNumber(SHUTDOWN_FRAME_NUMBER, SHUTDOWN_FRAME_NUMBER);
     }
+
+    pub fn purgatory_len(&self) -> usize {
+        self.inner.lock_state().resourcePurgatory.len()
+    }
 }
 
 impl Drop for GPUResourceManagerOwner {

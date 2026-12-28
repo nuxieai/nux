@@ -313,7 +313,6 @@ impl Factory for DeferredFactory {
         }
         // Retain only lookup metadata, not ownership of decoded/GPU resources.
         self.prune_dead_images();
-        let base = self.allocate(ResourceKind::Image, &self.image_ids);
         let mut width = 0;
         let mut height = 0;
         #[cfg(feature = "rive-decoders")]
@@ -337,7 +336,11 @@ impl Factory for DeferredFactory {
                 height = h;
             }
         }
-        #[cfg(debug_assertions)]
+        #[cfg(feature = "rive-decoders")]
+        if width == 0 || height == 0 {
+            return Err(ImageDecodeError);
+        }
+        #[cfg(all(debug_assertions, not(feature = "rive-decoders")))]
         if width == 0 || height == 0 {
             static WARNED: AtomicUsize = AtomicUsize::new(0);
             if WARNED.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -346,6 +349,7 @@ impl Factory for DeferredFactory {
                 );
             }
         }
+        let base = self.allocate(ResourceKind::Image, &self.image_ids);
         let mut buffer = self.buffer.lock().unwrap();
         let blob_offset = buffer.append_blob(data);
         buffer.append(

@@ -19,6 +19,9 @@ pub struct RenderCommandBuffer {
     /// Byte length of the pure-destroy prefix emitted by `drain_destroys_at_reset`
     /// that has not yet been copied out by `take_reset_destroys_prefix`.
     reset_destroys_end: usize,
+    /// True once any command other than `DestroyResource` has been recorded
+    /// since the last `reset()`.
+    has_non_destroy_commands: bool,
     frame_id: u32,
     recorder_live: bool,
 }
@@ -29,6 +32,7 @@ impl Default for RenderCommandBuffer {
             recording_thread: RecordingThread::default(),
             pending_destroys: Mutex::new(Vec::new()),
             reset_destroys_end: 0,
+            has_non_destroy_commands: false,
             frame_id: 0,
             recorder_live: true,
         }
@@ -49,12 +53,21 @@ impl RenderCommandBuffer {
     }
     pub fn append<P: WirePod>(&mut self, command: RenderCmd, pod: &P) {
         self.recording_thread.check();
+        if command != RenderCmd::DestroyResource {
+            self.has_non_destroy_commands = true;
+        }
         self.stream.write(&(command as u8));
         self.stream.write(pod);
     }
     pub fn append_type(&mut self, command: RenderCmd) {
         self.recording_thread.check();
+        if command != RenderCmd::DestroyResource {
+            self.has_non_destroy_commands = true;
+        }
         self.stream.write(&(command as u8));
+    }
+    pub fn has_non_destroy_commands(&self) -> bool {
+        self.has_non_destroy_commands
     }
     pub fn queue_destroy(
         &self,
@@ -110,6 +123,7 @@ impl RenderCommandBuffer {
     pub fn reset(&mut self) {
         self.stream.clear_bytes();
         self.reset_destroys_end = 0;
+        self.has_non_destroy_commands = false;
         self.frame_id = self.frame_id.wrapping_add(1);
     }
     pub fn frame_id(&self) -> u32 {

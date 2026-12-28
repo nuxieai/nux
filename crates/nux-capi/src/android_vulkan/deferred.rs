@@ -42,8 +42,11 @@ impl AndroidVulkanFactory {
             .borrow_mut()
             .setTarget(native.borrow().ore_target_desc());
         let replayer = Rc::new(RefCell::new(DeferredReplayer::default()));
-        let destroy_drain =
-            crate::DeferredDestroyDrain::new(session.clone(), Rc::clone(&replayer));
+        let destroy_drain = crate::DeferredDestroyDrain::new_vulkan(
+            session.clone(),
+            Rc::clone(&replayer),
+            native.clone(),
+        );
         Self {
             session,
             replayer,
