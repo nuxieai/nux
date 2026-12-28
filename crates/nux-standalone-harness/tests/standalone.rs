@@ -3065,4 +3065,42 @@ component DualHost
     let cross_tested = test_folder(&cross_built, &cross_files, "wave2-cross-file-spans");
     let cross_failures: Vec<String> = cross_tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
     assert!(passed(&cross_tested), "cross-file receiver loop failures:\n{}", cross_failures.join("\n\n"));
+
+    // Performance/meter regression: a screen invoking a large ID-free SVG icon
+    // component 30 times with 30+ test steps must skip ID-free subtrees in O(1)
+    // and never trip `limit.work`.
+    let mut icon_branches = String::new();
+    for i in 0..30 {
+        icon_branches.push_str(&format!(
+            "      if idx == {i}\n        svg viewBox=\"0 0 24 24\" width=24\n          path d=\"M0 0L24 24\" fill=#111111\n          circle cx=12 cy=12 r=6 fill=#222222\n          rect x=2 y=2 width=4 height=4 fill=#333333\n"
+        ));
+    }
+    let mut buttons = String::new();
+    let mut taps = String::new();
+    for i in 0..30 {
+        buttons.push_str(&format!(
+            "      button id=\"b{i}\" label=\"B{i}\" press=bump\n        HeavyIcon(idx={i})\n"
+        ));
+        taps.push_str(&format!("  tap \"b{i}\"\n"));
+    }
+    let heavy_main = format!(
+        "routes nav\n  home \"/\"\n\nevent client opened()\n\ncomponent App\n  state count = 0\n  on opened\n    start\n  action start\n    nav = push(nav, path(\"home\"))\n  action bump\n    count = count + 1\n  view\n    for e in stack(nav) key=e.id\n      Home(bump=bump)\n\ncomponent Home\n  props\n    bump: action\n  view\n    column\n{buttons}\ncomponent HeavyIcon\n  props\n    idx: number\n  view\n    box width=24 height=24\n{icon_branches}"
+    );
+    let heavy_test = format!(
+        "test \"many taps beside heavy ID-free icon subtrees stay within work budget\"\n  event opened\n{taps}  expect state count == 30\n"
+    );
+    let heavy_files = [("main.pr", heavy_main.as_str()), ("main.test.pr", heavy_test.as_str())];
+    let heavy_built = match compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &heavy_files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(b) => b,
+        Compiled::Refused(r) => panic!("heavy icon subtree fixture refused:\n{}", r.text(&heavy_files)),
+    };
+    let heavy_tested = test_folder(&heavy_built, &heavy_files, "wave2-heavy-icons");
+    let heavy_failures: Vec<String> = heavy_tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&heavy_tested), "heavy icon subtree failures:\n{}", heavy_failures.join("\n\n"));
 }
