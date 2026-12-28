@@ -187,10 +187,12 @@ impl OreCommandBuffer {
             .get(..end)
             .map_or_else(Vec::new, <[u8]>::to_vec)
     }
-    pub fn takeResetDestroysAndClear(&mut self) -> Vec<u8> {
+    pub fn takeAllDestroysAndClear(&mut self) -> Vec<u8> {
         debug_assert!(!self.hasNonDestroyCommands);
-        let bytes = self.takeResetDestroysPrefix();
+        self.drainDestroys();
+        let bytes = self.bytes.command_bytes().to_vec();
         self.bytes.clear_bytes();
+        self.resetDestroysEnd = 0;
         bytes
     }
     pub fn hoistNestedRenderPass(&mut self, outerBegin: usize, innerBegin: usize) -> usize {

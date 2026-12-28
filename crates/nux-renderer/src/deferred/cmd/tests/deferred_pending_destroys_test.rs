@@ -381,3 +381,42 @@ fn discard_unreplayed_and_take_pending_destroys_reclaims_abandoned_blobs_and_pri
     replayer.replay_destroys(&pending.commands, &pending.ore_commands);
     assert_eq!(replayer.gpu_census().live_objects(), 0);
 }
+
+#[test]
+fn discard_unreplayed_drains_destroys_from_ore_recording_owners() {
+    let png_bytes = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/renderer/image_paint/batdude.png"
+    ));
+    let mut session = DeferredSession::with_caps(Default::default());
+    let mut replayer = DeferredReplayer::default();
+    let mut sink = TestSink::default();
+
+    // Frame 1 materializes a deferred image in `replayer`.
+    let image = session
+        .decode_image(png_bytes)
+        .expect("decode image for recording-owner test");
+    replay_frame(&mut session, &mut replayer, &mut sink);
+    assert_eq!(replayer.gpu_census().images, 1);
+
+    // Hand the sole surviving handle to the ORE recording owner list, then
+    // discard the abandoned recording without rendering a second frame.
+    session
+        .ore_context
+        .borrow_mut()
+        .keepWithRecording(std::rc::Rc::new(image));
+    assert_eq!(session.live_image_cache_len(), 1);
+
+    let pending = session.discard_unreplayed_and_take_pending_destroys();
+    assert!(
+        !pending.commands.is_empty(),
+        "destroys queued when ORE recording owners drop must be collected on the same discard"
+    );
+    assert_eq!(session.live_image_cache_len(), 0);
+    assert_eq!(session.stream_bytes(), 0);
+    assert!(session.take_pending_destroys().empty());
+
+    replayer.replay_destroys(&pending.commands, &pending.ore_commands);
+    assert_eq!(replayer.gpu_census().images, 0);
+    assert_eq!(replayer.gpu_census().live_objects(), 0);
+}
