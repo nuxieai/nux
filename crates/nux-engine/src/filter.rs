@@ -460,6 +460,15 @@ impl FilterTable {
         }
     }
 
+    /// Prewarms the built-in 4-pass `css_filter.rstb` shader library and PSOs
+    /// asynchronously off-thread once per `(OreContext, TextureFormat)` on
+    /// backends that support background prewarming (e.g. Apple Metal),
+    /// eliminating the warm 4 PSO / 1 Lib compile stall when the first CSS
+    /// blur/filter or route-2 filter activates.
+    pub fn prewarm_pipelines(&mut self, factory: &mut dyn Factory) {
+        let _ = self.gpu_cache.prewarm_pipelines(factory);
+    }
+
     /// Reconciles deferred `FilterGpuCache` pipelines against `current_token`:
     /// if the cold deferred frame that recorded pipeline/layout/sampler creation
     /// commands was abandoned or failed replay (token is from an earlier frame
@@ -1493,8 +1502,10 @@ impl FilterTable {
             }
             res
         };
-        if self.gpu_cache.pipeline_generation() != prev_pipeline_gen {
-            self.pipelines_commit_token = current_token;
+        if self.gpu_cache.pipeline_generation() != prev_pipeline_gen
+            || self.pipelines_commit_token.is_none()
+        {
+            self.pipelines_commit_token = self.gpu_cache.pipelines_commit_token();
         }
         self.sync_entry_accounting(idx);
         if enforce_budget {
@@ -1577,8 +1588,10 @@ impl FilterTable {
             }
             res
         };
-        if self.gpu_cache.pipeline_generation() != prev_pipeline_gen {
-            self.pipelines_commit_token = current_token;
+        if self.gpu_cache.pipeline_generation() != prev_pipeline_gen
+            || self.pipelines_commit_token.is_none()
+        {
+            self.pipelines_commit_token = self.gpu_cache.pipelines_commit_token();
         }
         self.sync_entry_accounting(idx);
         self.enforce_cache_budget(Some(id));
