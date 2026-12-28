@@ -521,6 +521,16 @@ fn line_equals_mode(tokens: &[RawToken], ctx: BlockContext) -> EqualsMode {
 
 /// Renders a token slice into canonical single-line spacing.
 fn render_tokens(tokens: &[RawToken], eq_mode: EqualsMode, ctx: BlockContext) -> String {
+    let allow_needs = line_can_have_needs_clause(tokens, ctx);
+    render_tokens_inner(tokens, eq_mode, ctx, allow_needs)
+}
+
+fn render_tokens_inner(
+    tokens: &[RawToken],
+    eq_mode: EqualsMode,
+    ctx: BlockContext,
+    line_allows_needs_clause: bool,
+) -> String {
     let mut out = String::new();
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
@@ -560,13 +570,32 @@ fn render_tokens(tokens: &[RawToken], eq_mode: EqualsMode, ctx: BlockContext) ->
 
         let at_top = paren_depth == 0 && bracket_depth == 0 && brace_depth == 0;
 
-        // Track trailing `needs ...` capability clause (where `<placeholder>`
-        // segments such as `realtime.<tool>.<topic>` must remain tight without
-        // spaces around `<`, `>`, or `.`). Exclude `needs=...` attributes.
+        // Exit an inline `needs` capability clause as soon as a whitespace-separated
+        // token follows a capability item without an intervening `,` (e.g.
+        // `on opened needs ui within 3d` -> `within` starts the next clause).
+        if in_needs_clause
+            && ctx != BlockContext::Needs
+            && !(tok.kind == TokKind::Mark && tok.text == ",")
+            && tok.had_space_before
+            && prev.is_some_and(|p| {
+                !(p.kind == TokKind::Name && p.text == "needs")
+                    && !(p.kind == TokKind::Mark && p.text == ",")
+            })
+        {
+            in_needs_clause = false;
+        }
+
+        // Enter an inline `needs ...` capability clause ONLY on declarations
+        // that support `needs` (never in expressions such as
+        // `derive total = needs + count - 1`), and only when followed by a
+        // capability segment (`Name` or `<`).
         if at_top
+            && line_allows_needs_clause
             && tok.kind == TokKind::Name
             && tok.text == "needs"
-            && !next.is_some_and(|n| n.kind == TokKind::Mark && n.text == "=")
+            && next.is_some_and(|n| {
+                n.kind == TokKind::Name || (n.kind == TokKind::Mark && n.text == "<")
+            })
         {
             in_needs_clause = true;
         }
@@ -847,6 +876,33 @@ fn is_decl_param_open(tokens: &[RawToken], open_idx: usize) -> bool {
 
 fn is_strict_keyword_before_paren(word: &str) -> bool {
     matches!(word, "if" | "match" | "and" | "or" | "not")
+}
+
+/// Whether a logical line can carry an inline `needs <cap>, ...` capability
+/// clause in Primer's grammar (excluding `derive`, `state`, `let`, and plain
+/// expressions where `needs` may be a regular identifier).
+fn line_can_have_needs_clause(tokens: &[RawToken], ctx: BlockContext) -> bool {
+    if ctx == BlockContext::Needs {
+        return true;
+    }
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    if first.kind != TokKind::Name {
+        return false;
+    }
+    let head = if first.text == "export" {
+        tokens.get(1)
+    } else {
+        Some(first)
+    };
+    head.is_some_and(|h| {
+        h.kind == TokKind::Name
+            && matches!(
+                h.text.as_str(),
+                "send" | "source" | "action" | "operation" | "task" | "resource" | "on" | "tag" | "needs"
+            )
+    })
 }
 
 /// Whether `tokens[..eq_idx]` is a whole-value declaration or assignment LHS
@@ -1256,10 +1312,22 @@ fn try_wrap_line(
     ctx: BlockContext,
     options: FormatOptions,
 ) -> Option<String> {
-    let whole_single = render_tokens(tokens, eq_mode, ctx);
+    let allow_needs = line_can_have_needs_clause(tokens, ctx);
+    try_wrap_line_inner(tokens, indent_spaces, eq_mode, ctx, allow_needs, options)
+}
+
+fn try_wrap_line_inner(
+    tokens: &[RawToken],
+    indent_spaces: usize,
+    eq_mode: EqualsMode,
+    ctx: BlockContext,
+    allow_needs: bool,
+    options: FormatOptions,
+) -> Option<String> {
+    let whole_single = render_tokens_inner(tokens, eq_mode, ctx, allow_needs);
     let whole_len = indent_spaces.saturating_add(whole_single.chars().count());
     let (open_idx, close_idx, open_mark, close_mark) =
-        find_wrappable_group(tokens, indent_spaces, whole_len, eq_mode, ctx, options)?;
+        find_wrappable_group(tokens, indent_spaces, whole_len, eq_mode, ctx, allow_needs, options)?;
 
     let prefix_toks = tokens.get(..=open_idx)?;
     let inner_toks = tokens.get(open_idx.saturating_add(1)..close_idx)?;
@@ -1282,8 +1350,8 @@ fn try_wrap_line(
         EqualsMode::Attribute
     };
 
-    let prefix_rendered = render_tokens(prefix_toks, eq_mode, ctx);
-    let suffix_rendered = render_tokens(suffix_toks, suffix_eq_mode, ctx);
+    let prefix_rendered = render_tokens_inner(prefix_toks, eq_mode, ctx, allow_needs);
+    let suffix_rendered = render_tokens_inner(suffix_toks, suffix_eq_mode, ctx, allow_needs);
     let _ = (open_mark, close_mark);
 
     let item_indent = indent_spaces.saturating_add(2);
@@ -1332,8 +1400,14 @@ fn try_wrap_line(
     // contains another sibling bracket group (e.g. `[...].at(n) ?? [...].at(n)`),
     // recursively wrap the remaining sibling groups cleanly on the closing line.
     if indent_spaces.saturating_add(suffix_rendered.chars().count()) > options.max_width
-        && let Some(wrapped_suffix) =
-            try_wrap_line(suffix_toks, indent_spaces, suffix_eq_mode, ctx, options)
+        && let Some(wrapped_suffix) = try_wrap_line_inner(
+            suffix_toks,
+            indent_spaces,
+            suffix_eq_mode,
+            ctx,
+            allow_needs,
+            options,
+        )
     {
         out.push_str(&wrapped_suffix);
         if !wrapped_suffix.ends_with('\n') {
@@ -1361,6 +1435,7 @@ fn find_wrappable_group(
     whole_len: usize,
     eq_mode: EqualsMode,
     ctx: BlockContext,
+    allow_needs: bool,
     options: FormatOptions,
 ) -> Option<(usize, usize, &'static str, &'static str)> {
     let mut fallback: Option<(usize, usize, &'static str, &'static str)> = None;
@@ -1387,6 +1462,7 @@ fn find_wrappable_group(
                         only_len,
                         EqualsMode::Attribute,
                         ctx,
+                        false,
                         options,
                     )
                     .is_some()
@@ -1418,17 +1494,18 @@ fn find_wrappable_group(
 
                 if eligible {
                     let up_to_open = tokens.get(..=i).unwrap_or_default();
-                    let open_col = indent_spaces
-                        .saturating_add(render_tokens(up_to_open, eq_mode, ctx).chars().count());
+                    let open_col = indent_spaces.saturating_add(
+                        render_tokens_inner(up_to_open, eq_mode, ctx, allow_needs)
+                            .chars()
+                            .count(),
+                    );
                     let up_to_close = tokens.get(..=close_idx).unwrap_or_default();
-                    let close_col = indent_spaces
-                        .saturating_add(render_tokens(up_to_close, eq_mode, ctx).chars().count());
+                    let close_col = indent_spaces.saturating_add(
+                        render_tokens_inner(up_to_close, eq_mode, ctx, allow_needs)
+                            .chars()
+                            .count(),
+                    );
                     if close_col > options.max_width {
-                        // If even this group's opening delimiter is already past
-                        // `max_width` and an earlier eligible group exists on the
-                        // line (e.g. a long `fn` parameter list before `= some(...)`),
-                        // wrap the earlier group first and let suffix recursion
-                        // wrap this group if still needed.
                         if open_col > options.max_width && fallback.is_some() {
                             return fallback;
                         }
