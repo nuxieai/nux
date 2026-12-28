@@ -2536,3 +2536,212 @@ component Target
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn synthetic_glb_with_triangles_and_size(
+    triangles: usize,
+    min_bin_bytes: usize,
+    node_name: &str,
+) -> Vec<u8> {
+    assert!(triangles >= 1);
+    let idx_count = triangles * 3;
+    let mut bin = Vec::with_capacity((36 + idx_count).max(min_bin_bytes) + 4);
+    for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        bin.extend_from_slice(&f.to_le_bytes());
+    }
+    let idx_offset = bin.len();
+    for _ in 0..triangles {
+        bin.extend_from_slice(&[0u8, 1u8, 2u8]);
+    }
+    if bin.len() < min_bin_bytes {
+        bin.resize(min_bin_bytes, 0);
+    }
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let json_str = format!(
+        r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":{idx_offset},"byteLength":{idx_count}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},{{"bufferView":1,"componentType":5121,"count":{idx_count},"type":"SCALAR"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}],"nodes":[{{"name":"{node_name}","mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+        bin.len()
+    );
+    let mut json = json_str.into_bytes();
+    while json.len() % 4 != 0 {
+        json.push(b' ');
+    }
+    let total = 12 + 8 + json.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total as u32).to_le_bytes());
+    glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    glb.extend_from_slice(&json);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+    glb
+}
+
+#[test]
+fn primer_ask_reports_non_blocking_glb_triangle_and_size_budget_warnings() {
+    let dir = std::env::temp_dir().join(format!(
+        "primer-ask-glb-budget-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    // 1. Clean GLB (<= 40K tris, <= 10 MiB): 0 budget warnings in JSON & text.
+    let clean_path = dir.join("clean.glb");
+    fs::write(&clean_path, synthetic_glb_with_triangles_and_size(40_000, 0, "Clean"))
+        .expect("write clean.glb");
+    let mut clean_json_out = Vec::new();
+    let clean_code = run(&os(&["ask", &clean_path.to_string_lossy(), "--json"]), &mut clean_json_out);
+    assert_eq!(clean_code, CLEAN);
+    let clean_json: serde_json::Value = serde_json::from_slice(&clean_json_out).expect("valid json");
+    assert_eq!(clean_json["triangles"].as_u64(), Some(40_000));
+    assert_eq!(clean_json["budget_warnings"].as_array().map(Vec::len), Some(0), "{clean_json}");
+
+    let mut clean_text_out = Vec::new();
+    let clean_text_code = run(&os(&["ask", &clean_path.to_string_lossy()]), &mut clean_text_out);
+    assert_eq!(clean_text_code, CLEAN);
+    let clean_text = String::from_utf8(clean_text_out).expect("utf8");
+    assert!(!clean_text.contains("budget_warnings"), "clean GLB must not emit warnings:\n{clean_text}");
+
+    // 2. Single GLB > 40K tris (45,000 tris): emits hero budget warning while exiting CLEAN.
+    let hero_path = dir.join("hero_over.glb");
+    fs::write(&hero_path, synthetic_glb_with_triangles_and_size(45_000, 0, "HeroOver"))
+        .expect("write hero_over.glb");
+    let mut hero_json_out = Vec::new();
+    let hero_code = run(&os(&["ask", &hero_path.to_string_lossy(), "--json"]), &mut hero_json_out);
+    assert_eq!(hero_code, CLEAN, "budget warnings must be non-blocking");
+    let hero_json: serde_json::Value = serde_json::from_slice(&hero_json_out).expect("valid json");
+    let hero_warnings = hero_json["budget_warnings"].as_array().expect("budget_warnings");
+    assert_eq!(hero_warnings.len(), 1, "{hero_json}");
+    assert_eq!(hero_warnings[0]["id"], "model3d.glb_triangles");
+    assert_eq!(hero_warnings[0]["metric"], "triangles");
+    assert_eq!(hero_warnings[0]["actual"].as_u64(), Some(45_000));
+    assert_eq!(hero_warnings[0]["limit"].as_u64(), Some(40_000));
+
+    let mut hero_text_out = Vec::new();
+    let hero_text_code = run(&os(&["ask", &hero_path.to_string_lossy()]), &mut hero_text_out);
+    assert_eq!(hero_text_code, CLEAN);
+    let hero_text = String::from_utf8(hero_text_out).expect("utf8");
+    assert!(hero_text.contains("warning model3d.glb_triangles"), "{hero_text}");
+    assert!(hero_text.contains("45,000"), "{hero_text}");
+    assert!(hero_text.contains("40,000"), "{hero_text}");
+
+    // 3. Single GLB > 80K tris (85,000 tris): escalates to active scene budget warning.
+    let scene_path = dir.join("scene_over.glb");
+    fs::write(&scene_path, synthetic_glb_with_triangles_and_size(85_000, 0, "SceneOver"))
+        .expect("write scene_over.glb");
+    let mut scene_json_out = Vec::new();
+    let scene_code = run(&os(&["ask", &scene_path.to_string_lossy(), "--json"]), &mut scene_json_out);
+    assert_eq!(scene_code, CLEAN);
+    let scene_json: serde_json::Value = serde_json::from_slice(&scene_json_out).expect("valid json");
+    let scene_warnings = scene_json["budget_warnings"].as_array().expect("budget_warnings");
+    assert_eq!(scene_warnings.len(), 1, "{scene_json}");
+    assert_eq!(scene_warnings[0]["id"], "model3d.scene_triangles");
+    assert_eq!(scene_warnings[0]["actual"].as_u64(), Some(85_000));
+    assert_eq!(scene_warnings[0]["limit"].as_u64(), Some(80_000));
+
+    // 4. Oversized > 10 MiB GLB (1 triangle): triggers file-size advisory cleanly.
+    let big_path = dir.join("oversized.glb");
+    let big_bytes = synthetic_glb_with_triangles_and_size(1, 10 * 1024 * 1024 + 4096, "Oversized");
+    assert!(big_bytes.len() > 10 * 1024 * 1024);
+    fs::write(&big_path, &big_bytes).expect("write oversized.glb");
+    let mut big_json_out = Vec::new();
+    let big_code = run(&os(&["ask", &big_path.to_string_lossy(), "--json"]), &mut big_json_out);
+    assert_eq!(big_code, CLEAN);
+    let big_json: serde_json::Value = serde_json::from_slice(&big_json_out).expect("valid json");
+    let big_warnings = big_json["budget_warnings"].as_array().expect("budget_warnings");
+    assert_eq!(big_warnings.len(), 1, "{big_json}");
+    assert_eq!(big_warnings[0]["id"], "model3d.glb_size");
+    assert_eq!(big_warnings[0]["metric"], "bytes");
+    assert_eq!(big_warnings[0]["actual"].as_u64(), Some(big_bytes.len() as u64));
+    assert_eq!(big_warnings[0]["limit"].as_u64(), Some(10 * 1024 * 1024));
+
+    let mut big_text_out = Vec::new();
+    let big_text_code = run(&os(&["ask", &big_path.to_string_lossy()]), &mut big_text_out);
+    assert_eq!(big_text_code, CLEAN);
+    let big_text = String::from_utf8(big_text_out).expect("utf8");
+    assert!(big_text.contains("warning model3d.glb_size"), "{big_text}");
+    assert!(big_text.contains("10 MiB"), "{big_text}");
+
+    // 5. Folder mode (`nux ask <dir> --json`) stays CLEAN (non-blocking) and attaches
+    //    each model's `budget_warnings` array cleanly.
+    let mut dir_out = Vec::new();
+    let dir_code = run(&os(&["ask", &dir.to_string_lossy(), "--json"]), &mut dir_out);
+    assert_eq!(dir_code, CLEAN, "folder mode budget warnings must be non-blocking");
+    let dir_json: serde_json::Value = serde_json::from_slice(&dir_out).expect("valid folder json");
+    let models = dir_json["models"].as_array().expect("models array");
+    assert_eq!(models.len(), 4, "{dir_json}");
+    let by_path = |name: &str| {
+        models
+            .iter()
+            .find(|m| m["path"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("missing {name} in {dir_json}"))
+    };
+    assert_eq!(by_path("clean.glb")["budget_warnings"].as_array().unwrap().len(), 0);
+    assert_eq!(by_path("hero_over.glb")["budget_warnings"][0]["id"], "model3d.glb_triangles");
+    assert_eq!(by_path("scene_over.glb")["budget_warnings"][0]["id"], "model3d.scene_triangles");
+    assert_eq!(by_path("oversized.glb")["budget_warnings"][0]["id"], "model3d.glb_size");
+
+    // 6. `nux explain` answers every GLB budget warning ID in both text and JSON,
+    //    and lists them in `nux explain --json`.
+    for id in [
+        "model3d.glb_triangles",
+        "model3d.scene_triangles",
+        "model3d.glb_size",
+    ] {
+        let mut exp_text_out = Vec::new();
+        let exp_text_code = run(&os(&["explain", id]), &mut exp_text_out);
+        assert_eq!(
+            exp_text_code,
+            CLEAN,
+            "`nux explain {id}` failed: {}",
+            String::from_utf8_lossy(&exp_text_out)
+        );
+        let exp_text = String::from_utf8(exp_text_out).expect("utf8");
+        assert!(exp_text.contains(id), "{exp_text}");
+
+        let mut exp_json_out = Vec::new();
+        let exp_json_code = run(&os(&["explain", id, "--json"]), &mut exp_json_out);
+        assert_eq!(exp_json_code, CLEAN);
+        let exp_json: serde_json::Value =
+            serde_json::from_slice(&exp_json_out).expect("valid explain json");
+        assert_eq!(exp_json["answers"][0]["kind"], "warning", "{exp_json}");
+        assert_eq!(exp_json["answers"][0]["id"], id, "{exp_json}");
+        assert!(exp_json["answers"][0]["rule"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+    let mut explain_all_out = Vec::new();
+    let explain_all_code = run(&os(&["explain", "--json"]), &mut explain_all_out);
+    assert_eq!(explain_all_code, CLEAN);
+    let explain_all: serde_json::Value =
+        serde_json::from_slice(&explain_all_out).expect("valid explain --json");
+    let listed_warnings = explain_all["warnings"].as_array().expect("warnings list");
+    for id in [
+        "model3d.glb_triangles",
+        "model3d.scene_triangles",
+        "model3d.glb_size",
+    ] {
+        assert!(
+            listed_warnings.iter().any(|w| w["id"].as_str() == Some(id)),
+            "expected `{id}` in `nux explain --json` warnings"
+        );
+    }
+    let mut explain_text_all_out = Vec::new();
+    let explain_text_all_code = run(&os(&["explain"]), &mut explain_text_all_out);
+    assert_eq!(explain_text_all_code, CLEAN);
+    let explain_text_all = String::from_utf8(explain_text_all_out).expect("utf8");
+    for id in [
+        "model3d.glb_triangles",
+        "model3d.scene_triangles",
+        "model3d.glb_size",
+    ] {
+        assert!(
+            explain_text_all.contains(id),
+            "expected `{id}` in plain-text `nux explain` listing"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

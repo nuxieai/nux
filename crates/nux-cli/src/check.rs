@@ -54,6 +54,9 @@ use primer_folder::{
     video_tail_offset,
 };
 
+use crate::glb_budget::{
+    InspectedGlb, append_budget_warnings, model_geometry_counts, workspace_budget_warnings,
+};
 use crate::manifest_config::{
     DependencySpec, MANIFEST_FILE_NAME, MAX_CONFIG_BYTES, ProjectKind, TargetPlatform,
 };
@@ -1128,10 +1131,11 @@ pub(crate) fn compiled_with_libraries_and_runner(
             declared_capabilities: cap_refs,
         },
     ) {
-        Compiled::Built(built) => {
-            if let Some(refused) = validate_model3d_assets(folder, &built, &assets) {
-                Outcome::Refused(refused)
-            } else {
+        Compiled::Built(built) => match inspect_and_validate_model3d_assets(folder, &built, &assets) {
+            Err(refused) => Outcome::Refused(refused),
+            Ok(inspected_glbs) => {
+                let glb_budget_warnings =
+                    workspace_budget_warnings(&inspected_glbs, root_name, &built.media_steps);
                 // Capture compiler-evaluated `nuxie/media` steps (retaining real
                 // `media.lock`-resolved metadata), `media_summary`, unresolved steps,
                 // and missing drawn video posters from the resolved-media compile
@@ -1308,11 +1312,13 @@ pub(crate) fn compiled_with_libraries_and_runner(
                                 }),
                             fail_on_truncated: explore.is_some_and(|cfg| cfg.fail_on_truncated),
                         };
-                        Outcome::Tested(tested, built.warnings, media_summary, report)
+                        let mut warnings = built.warnings;
+                        append_budget_warnings(&mut warnings, glb_budget_warnings);
+                        Outcome::Tested(tested, warnings, media_summary, report)
                     }
                 }
             }
-        }
+        },
         Compiled::Refused(refused) => Outcome::Refused(refused),
     };
     Checked { files, library_files: libraries.module_texts(), outcome }
@@ -1343,19 +1349,37 @@ pub(crate) fn unresolved_model3d_standins<'a>(
 /// Validates every referenced `.glb` 3D model in `built` (both shipped views
 /// and recording artboards) using the full `nux_model3d::read` parser so
 /// structurally valid `.glb` containers with corrupt glTF JSON, accessors, or
-/// buffers fail `nux check` immediately.
-pub(crate) fn validate_model3d_assets(
+/// buffers fail `nux check` immediately, and returns deduplicated geometry and
+/// byte-size metadata for non-blocking 120 Hz budget advisories.
+fn inspect_and_validate_model3d_assets(
     folder: &Path,
     built: &primer_folder::Built,
     folder_assets: &[(String, AssetKind, u64)],
-) -> Option<Refused> {
+) -> Result<Vec<InspectedGlb>, Refused> {
     use primer_compile::refusals::{Refusal, Stage};
     use primer_compile::syntax::{Pos, Span};
     use primer_folder::SceneAsset;
 
-    let mut seen = BTreeSet::new();
+    let mut seen_paths = BTreeSet::new();
+    let mut seen_verified_media_hashes: BTreeMap<String, usize> = BTreeMap::new();
     let unresolved = unresolved_model3d_standins(built, folder_assets);
     let mut refusals = Vec::new();
+    let mut inspected: Vec<InspectedGlb> = Vec::new();
+    let push_refusal = |refusals: &mut Vec<Refusal>, path: &str, err: String| {
+        refusals.push(Refusal {
+            id: "asset.kind",
+            file: path.to_owned(),
+            at: Span::new(Pos::new(1, 1), Pos::new(1, 1)),
+            message: format!("3D model `{path}` failed to parse as glTF 2.0: {err}"),
+            write: None,
+            fix: "Provide a valid binary glTF 2.0 (`.glb`) file.".to_owned(),
+            also: Vec::new(),
+            repeats: 0,
+            written: None,
+            path: Vec::new(),
+            ways: 1,
+        });
+    };
     let all_assets = built
         .scene_assets
         .iter()
@@ -1367,37 +1391,94 @@ pub(crate) fn validate_model3d_assets(
         if unresolved.contains(path.as_str()) {
             continue;
         }
-        if !seen.insert(path.as_str()) {
+        if !seen_paths.insert(path.as_str()) {
             continue;
         }
         let disk_path = on_disk(folder, path);
-        let error = match fs::read(&disk_path) {
-            Ok(bytes) => primer_folder::validate_model3d_asset(&bytes).err(),
-            Err(err) => Some(err.to_string()),
-        };
-        if let Some(err) = error {
-            refusals.push(Refusal {
-                id: "asset.kind",
-                file: path.clone(),
-                at: Span::new(Pos::new(1, 1), Pos::new(1, 1)),
-                message: format!("3D model `{path}` failed to parse as glTF 2.0: {err}"),
-                write: None,
-                fix: "Provide a valid binary glTF 2.0 (`.glb`) file.".to_owned(),
-                also: Vec::new(),
-                repeats: 0,
-                written: None,
-                path: Vec::new(),
-                ways: 1,
-            });
+        match fs::read(&disk_path) {
+            Ok(bytes) => {
+                // Reject non-GLB payloads (e.g. text `.gltf` renamed `.glb`) before
+                // running full glTF 2.0 parsing; when the container magic is valid,
+                // parse once and reuse the model for budget inspection.
+                let parsed = if bytes.get(0..4) != Some(b"glTF") {
+                    Err(primer_folder::validate_model3d_asset(&bytes)
+                        .err()
+                        .unwrap_or_else(|| {
+                            "3D model does not start with the binary glTF (`glTF`) header".to_owned()
+                        }))
+                } else {
+                    nux_model3d::read(&bytes)
+                        .map_err(|err| format!("3D model `.glb` failed glTF 2.0 validation: {err}"))
+                };
+                match parsed {
+                    Ok(model) => {
+                        // Every distinct path is validated above; only deduplicate
+                        // budget accounting by hash when the path is a verified
+                        // content-addressed `.nuxie/media/<sha256>.*` blob whose
+                        // bytes actually match that digest, preserving all alias
+                        // paths so resolved `nuxie/media` step provenance is retained.
+                        let verified_hash = media_asset_hash(path)
+                            .filter(|hash| sha256_hex(&bytes) == *hash)
+                            .map(str::to_owned);
+                        if let Some(hash) = verified_hash {
+                            if let Some(&existing_idx) = seen_verified_media_hashes.get(&hash) {
+                                if let Some(entry) = inspected.get_mut(existing_idx)
+                                    && !entry.aliases.iter().any(|alias| alias == path)
+                                {
+                                    entry.aliases.push(path.clone());
+                                }
+                            } else {
+                                let (_, triangles) = model_geometry_counts(&model);
+                                let file_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                                let idx = inspected.len();
+                                seen_verified_media_hashes.insert(hash, idx);
+                                inspected.push(InspectedGlb {
+                                    path: path.clone(),
+                                    aliases: Vec::new(),
+                                    triangles,
+                                    bytes: file_bytes,
+                                });
+                            }
+                        } else {
+                            let (_, triangles) = model_geometry_counts(&model);
+                            let file_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                            inspected.push(InspectedGlb {
+                                path: path.clone(),
+                                aliases: Vec::new(),
+                                triangles,
+                                bytes: file_bytes,
+                            });
+                        }
+                    }
+                    Err(err) => push_refusal(&mut refusals, path, err),
+                }
+            }
+            Err(err) => push_refusal(&mut refusals, path, err.to_string()),
         }
     }
-    (!refusals.is_empty()).then_some(Refused {
-        refusals,
-        faults: Vec::new(),
-        more: 0,
-        stage: Stage::Checking,
-        ran_out: false,
-    })
+    if refusals.is_empty() {
+        Ok(inspected)
+    } else {
+        Err(Refused {
+            refusals,
+            faults: Vec::new(),
+            more: 0,
+            stage: Stage::Checking,
+            ran_out: false,
+        })
+    }
+}
+
+/// Validates every referenced `.glb` 3D model in `built` (both shipped views
+/// and recording artboards) using the full `nux_model3d::read` parser so
+/// structurally valid `.glb` containers with corrupt glTF JSON, accessors, or
+/// buffers fail `nux check` / `nux fix` immediately.
+pub(crate) fn validate_model3d_assets(
+    folder: &Path,
+    built: &primer_folder::Built,
+    folder_assets: &[(String, AssetKind, u64)],
+) -> Option<Refused> {
+    inspect_and_validate_model3d_assets(folder, built, folder_assets).err()
 }
 
 /// What names the Experience in a failing test's text: the folder's own
@@ -2356,5 +2437,357 @@ component Page
         assert_eq!(unused_json["unused_media_resources"][0]["kind"], "audio");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn synthetic_test_glb(triangles: usize, min_bin_bytes: usize, node_name: &str) -> Vec<u8> {
+        assert!(triangles >= 1);
+        let idx_count = triangles.saturating_mul(3);
+        let mut bin = Vec::with_capacity(
+            36usize.saturating_add(idx_count).max(min_bin_bytes).saturating_add(4),
+        );
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let idx_offset = bin.len();
+        for _ in 0..triangles {
+            bin.extend_from_slice(&[0u8, 1u8, 2u8]);
+        }
+        if bin.len() < min_bin_bytes {
+            bin.resize(min_bin_bytes, 0);
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let json_str = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":{idx_offset},"byteLength":{idx_count}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},{{"bufferView":1,"componentType":5121,"count":{idx_count},"type":"SCALAR"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}],"nodes":[{{"name":"{node_name}","mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            bin.len()
+        );
+        let mut json = json_str.into_bytes();
+        while json.len() % 4 != 0 {
+            json.push(b' ');
+        }
+        let total = 28usize
+            .saturating_add(json.len())
+            .saturating_add(bin.len());
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        glb
+    }
+
+    #[test]
+    fn check_emits_non_blocking_glb_budget_warnings_across_single_multi_size_and_media_lock() {
+        let base = std::env::temp_dir().join(format!(
+            "nux-cli-glb-budget-check-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. Clean GLB (<= 40K tris, <= 10 MiB) produces 0 warnings.
+        let clean_dir = base.join("clean");
+        fs::create_dir_all(clean_dir.join("assets")).unwrap();
+        fs::write(
+            clean_dir.join("assets/hero.glb"),
+            synthetic_test_glb(40_000, 0, "CleanHero"),
+        )
+        .unwrap();
+        fs::write(
+            clean_dir.join("main.pr"),
+            r#"use model3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Page()
+
+component Page
+  view
+    model3d "assets/hero.glb" width=240 height=240
+"#,
+        )
+        .unwrap();
+        let mut clean_json_out = Vec::new();
+        let clean_code = run(
+            &[clean_dir.as_os_str().to_os_string(), OsString::from("--json")],
+            &mut clean_json_out,
+        );
+        let clean_json_str = String::from_utf8(clean_json_out).unwrap();
+        assert_eq!(clean_code, CLEAN, "{clean_json_str}");
+        let clean_json: serde_json::Value = serde_json::from_str(&clean_json_str).unwrap();
+        assert_eq!(clean_json["warnings"].as_array().unwrap().len(), 0, "{clean_json_str}");
+
+        // 2. Single GLB > 40K tris emits hero warning in JSON & text while exiting CLEAN (0).
+        fs::write(
+            clean_dir.join("assets/hero.glb"),
+            synthetic_test_glb(45_000, 0, "HeavyHero"),
+        )
+        .unwrap();
+        let mut hero_json_out = Vec::new();
+        let hero_code = run(
+            &[clean_dir.as_os_str().to_os_string(), OsString::from("--json")],
+            &mut hero_json_out,
+        );
+        let hero_json_str = String::from_utf8(hero_json_out).unwrap();
+        assert_eq!(hero_code, CLEAN, "hero budget warning must not fail check:\n{hero_json_str}");
+        let hero_json: serde_json::Value = serde_json::from_str(&hero_json_str).unwrap();
+        let hero_warnings = hero_json["warnings"].as_array().unwrap();
+        assert_eq!(hero_warnings.len(), 1, "{hero_json_str}");
+        assert_eq!(hero_warnings[0]["id"], "model3d.glb_triangles");
+        assert_eq!(hero_warnings[0]["file"], "assets/hero.glb");
+        assert!(hero_warnings[0]["message"].as_str().unwrap().contains("45,000"));
+
+        let mut hero_text_out = Vec::new();
+        let hero_text_code = run(&[clean_dir.as_os_str().to_os_string()], &mut hero_text_out);
+        let hero_text = String::from_utf8(hero_text_out).unwrap();
+        assert_eq!(hero_text_code, CLEAN, "{hero_text}");
+        assert!(hero_text.contains("assets/hero.glb:1:1 warning model3d.glb_triangles"), "{hero_text}");
+        assert!(hero_text.contains("1 warning, which fails nothing"), "{hero_text}");
+
+        // 3. Oversized > 10 MiB GLB (1 triangle) triggers file-size advisory cleanly.
+        fs::write(
+            clean_dir.join("assets/hero.glb"),
+            synthetic_test_glb(1, 10 * 1024 * 1024 + 4096, "BigFile"),
+        )
+        .unwrap();
+        let mut size_out = Vec::new();
+        let size_code = run(
+            &[clean_dir.as_os_str().to_os_string(), OsString::from("--json")],
+            &mut size_out,
+        );
+        let size_str = String::from_utf8(size_out).unwrap();
+        assert_eq!(size_code, CLEAN, "file-size advisory must not fail check:\n{size_str}");
+        let size_json: serde_json::Value = serde_json::from_str(&size_str).unwrap();
+        let size_warnings = size_json["warnings"].as_array().unwrap();
+        assert_eq!(size_warnings.len(), 1, "{size_str}");
+        assert_eq!(size_warnings[0]["id"], "model3d.glb_size");
+        assert_eq!(size_warnings[0]["file"], "assets/hero.glb");
+
+        // 4. Three distinct 30K-tri GLBs (90K total) -> 0 hero warnings, 1 scene-total advisory
+        //    listing contributors; repeated reference to `a.glb` is deduplicated cleanly.
+        let multi_dir = base.join("multi");
+        fs::create_dir_all(multi_dir.join("models")).unwrap();
+        fs::write(
+            multi_dir.join("models/alpha.glb"),
+            synthetic_test_glb(35_000, 0, "Alpha"),
+        )
+        .unwrap();
+        fs::write(
+            multi_dir.join("models/beta.glb"),
+            synthetic_test_glb(30_000, 0, "Beta"),
+        )
+        .unwrap();
+        fs::write(
+            multi_dir.join("models/gamma.glb"),
+            synthetic_test_glb(25_000, 0, "Gamma"),
+        )
+        .unwrap();
+        fs::write(
+            multi_dir.join("main.pr"),
+            r#"use model3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Page()
+
+component Page
+  view
+    column
+      model3d "models/alpha.glb" width=120 height=120
+      model3d "models/alpha.glb" width=120 height=120
+      model3d "models/beta.glb" width=120 height=120
+      model3d "models/gamma.glb" width=120 height=120
+"#,
+        )
+        .unwrap();
+        let mut multi_out = Vec::new();
+        let multi_code = run(
+            &[multi_dir.as_os_str().to_os_string(), OsString::from("--json")],
+            &mut multi_out,
+        );
+        let multi_str = String::from_utf8(multi_out).unwrap();
+        assert_eq!(multi_code, CLEAN, "scene-total advisory must not fail check:\n{multi_str}");
+        let multi_json: serde_json::Value = serde_json::from_str(&multi_str).unwrap();
+        let multi_warnings = multi_json["warnings"].as_array().unwrap();
+        assert_eq!(multi_warnings.len(), 1, "{multi_str}");
+        assert_eq!(multi_warnings[0]["id"], "model3d.scene_triangles");
+        assert_eq!(multi_warnings[0]["file"], "main");
+        let msg = multi_warnings[0]["message"].as_str().unwrap();
+        assert!(msg.contains("90,000 triangles across 3 distinct assets"), "{msg}");
+        assert!(msg.contains("if shown together"), "{msg}");
+        assert!(msg.contains("models/alpha.glb` 35,000"), "{msg}");
+        assert!(msg.contains("models/beta.glb` 30,000"), "{msg}");
+        assert!(msg.contains("models/gamma.glb` 25,000"), "{msg}");
+        assert_eq!(multi_warnings[0]["also"].as_array().unwrap().len(), 3);
+
+        // 5. `media.lock`-resolved GLB > 40K tris (with a passing `.test.pr` triggering the
+        //    stand-in test recompile) still emits the advisory with `media.pr` provenance and exits CLEAN!
+        let lock_dir = base.join("media-lock");
+        fs::create_dir_all(lock_dir.join(".nuxie/media")).unwrap();
+        fs::write(
+            lock_dir.join("media.pr"),
+            r#"use model3d, Model3D from "nuxie/media"
+
+source compass(): Model3D  needs server
+  let mesh = model3d(model="tripo3d/h3.1/text-to-3d", prompt="ornate brass compass")
+  mesh
+"#,
+        )
+        .unwrap();
+        fs::write(
+            lock_dir.join("main.pr"),
+            r#"use compass from "media"
+use model3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource hero = compass()
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Page(model=hero.address)
+
+component Page
+  props
+    model: string
+  view
+    model3d model width=240 height=240
+"#,
+        )
+        .unwrap();
+        fs::write(
+            lock_dir.join("main.test.pr"),
+            "test \"opens home\"\n  event opened\n  expect route home\n",
+        )
+        .unwrap();
+        let mut init_out = Vec::new();
+        let init_code = run(
+            &[lock_dir.as_os_str().to_os_string(), OsString::from("--json")],
+            &mut init_out,
+        );
+        assert_eq!(init_code, CLEAN);
+        let init_json: serde_json::Value = serde_json::from_slice(&init_out).unwrap();
+        let recipe = init_json["media_steps"][0]["recipe"].as_str().unwrap().to_owned();
+
+        let heavy_glb = synthetic_test_glb(57_000, 0, "OrnateCompass");
+        let hash = sha256_hex(&heavy_glb);
+        let blob_rel = media_asset_path(&hash, "model/gltf-binary");
+        fs::write(lock_dir.join(&blob_rel), &heavy_glb).unwrap();
+        let lock_json = format!(
+            "{{\"schema\":\"nuxie.media-lock.v1\",\"entries\":{{\"{recipe}\":{{\"chosen\":\"sha256:{hash}\",\"contentType\":\"model/gltf-binary\"}}}}}}"
+        );
+        fs::write(lock_dir.join(MEDIA_LOCK_PATH), lock_json).unwrap();
+
+        let mut lock_out = Vec::new();
+        let lock_code = run(
+            &[
+                lock_dir.as_os_str().to_os_string(),
+                OsString::from("--strict-media"),
+                OsString::from("--json"),
+            ],
+            &mut lock_out,
+        );
+        let lock_str = String::from_utf8(lock_out).unwrap();
+        assert_eq!(lock_code, CLEAN, "media.lock GLB budget warning must stay non-blocking:\n{lock_str}");
+        let lock_parsed: serde_json::Value = serde_json::from_str(&lock_str).unwrap();
+        let lock_warnings = lock_parsed["warnings"].as_array().unwrap();
+        assert_eq!(lock_warnings.len(), 1, "{lock_str}");
+        assert_eq!(lock_warnings[0]["id"], "model3d.glb_triangles");
+        assert_eq!(lock_warnings[0]["file"], blob_rel);
+        assert!(lock_warnings[0]["message"].as_str().unwrap().contains("hero/mesh"), "{lock_str}");
+        assert!(lock_warnings[0]["message"].as_str().unwrap().contains("57,000"), "{lock_str}");
+        assert_eq!(lock_warnings[0]["also"][0]["file"], "media");
+        assert_eq!(lock_warnings[0]["also"][0]["start"]["line"].as_u64(), Some(4));
+
+        // 6. Combined warning cap: 23 unused components + 1 over-budget GLB still respects
+        //    the 20-warning cap (`warnings.len() == 20`, `more_warnings == 4`) and surfaces
+        //    the GLB budget advisory.
+        let cap_dir = base.join("cap");
+        fs::create_dir_all(cap_dir.join("assets")).unwrap();
+        fs::write(
+            cap_dir.join("assets/hero.glb"),
+            synthetic_test_glb(45_000, 0, "CappedHero"),
+        )
+        .unwrap();
+        let mut cap_main = String::from(
+            r#"use model3d from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Page()
+
+component Page
+  view
+    model3d "assets/hero.glb" width=240 height=240
+"#,
+        );
+        for idx in 0..23 {
+            cap_main.push_str(&format!(
+                "\ncomponent Unused{idx}\n  view\n    text \"u{idx}\"\n"
+            ));
+        }
+        fs::write(cap_dir.join("main.pr"), cap_main).unwrap();
+        let mut cap_out = Vec::new();
+        let cap_code = run(
+            &[cap_dir.as_os_str().to_os_string(), OsString::from("--json")],
+            &mut cap_out,
+        );
+        let cap_str = String::from_utf8(cap_out).unwrap();
+        assert_eq!(cap_code, CLEAN, "{cap_str}");
+        let cap_json: serde_json::Value = serde_json::from_str(&cap_str).unwrap();
+        let cap_warnings = cap_json["warnings"].as_array().unwrap();
+        assert_eq!(cap_warnings.len(), 20, "{cap_str}");
+        assert_eq!(cap_json["more_warnings"].as_u64(), Some(4), "{cap_str}");
+        assert!(
+            cap_warnings.iter().any(|w| w["id"] == "model3d.glb_triangles"),
+            "expected GLB advisory to survive combined 20-warning cap: {cap_str}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

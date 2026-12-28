@@ -30,6 +30,7 @@ use crate::ask_eval::{
     parse_timestamps, parse_viewport, run_eval,
 };
 use crate::check::ROOT_FLAG;
+use crate::glb_budget::{GlbBudgetWarning, model_geometry_counts, single_model_budget_warnings};
 use crate::{CLEAN, JSON, REFUSED, asks_help, json_asked, lossy, said};
 
 pub const USAGE: &str = "  nux ask <path> [--json]  Inspect a `.wgsl` shader, `.luau` script, `.glb` (or self-contained `.gltf`) 3D model, audio clip, `.pr` source, or Experience folder.
@@ -561,6 +562,7 @@ struct ModelSummary {
     nodes: usize,
     vertices: usize,
     triangles: usize,
+    bytes: u64,
     min: [f32; 3],
     max: [f32; 3],
     size: [f64; 3],
@@ -570,6 +572,7 @@ struct ModelSummary {
     animations: Vec<AnimationSummary>,
     bones: Vec<String>,
     morph_targets: Vec<(String, usize)>,
+    budget_warnings: Vec<GlbBudgetWarning>,
 }
 
 fn alpha_mode_name(mode: AlphaMode) -> &'static str {
@@ -580,19 +583,9 @@ fn alpha_mode_name(mode: AlphaMode) -> &'static str {
     }
 }
 
-fn summarize_model(model: &Model) -> ModelSummary {
-    let mut vertices = 0usize;
-    let mut triangles = 0usize;
-    for draw in &model.draws {
-        if let Some(prim) = model
-            .meshes
-            .get(draw.mesh)
-            .and_then(|m| m.primitives.get(draw.primitive))
-        {
-            vertices = vertices.saturating_add(prim.positions.len());
-            triangles = triangles.saturating_add(prim.indices.len() / 3);
-        }
-    }
+fn summarize_model(model: &Model, bytes: u64) -> ModelSummary {
+    let (vertices, triangles) = model_geometry_counts(model);
+    let budget_warnings = single_model_budget_warnings(triangles, bytes);
     let (min, max, size, center, radius) = if model.bounds.is_empty() {
         ([0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3], 0.0)
     } else {
@@ -642,6 +635,7 @@ fn summarize_model(model: &Model) -> ModelSummary {
         nodes: model.nodes.len(),
         vertices,
         triangles,
+        bytes,
         min,
         max,
         size,
@@ -651,6 +645,7 @@ fn summarize_model(model: &Model) -> ModelSummary {
         animations,
         bones,
         morph_targets,
+        budget_warnings,
     }
 }
 
@@ -679,13 +674,14 @@ fn write_model_json(out: &mut dyn Write, label: &str, result: &Result<ModelSumma
         Ok(model) => {
             let _ = write!(
                 out,
-                "{{\"path\":{},\"meshes\":{},\"draws\":{},\"nodes\":{},\"vertices\":{},\"triangles\":{},\"bounds\":{{\"min\":",
+                "{{\"path\":{},\"meshes\":{},\"draws\":{},\"nodes\":{},\"vertices\":{},\"triangles\":{},\"bytes\":{},\"bounds\":{{\"min\":",
                 json_string(label),
                 model.meshes,
                 model.draws,
                 model.nodes,
                 model.vertices,
                 model.triangles,
+                model.bytes,
             );
             write_json_vec3_f32(out, model.min);
             let _ = write!(out, ",\"max\":");
@@ -745,6 +741,22 @@ fn write_model_json(out: &mut dyn Write, label: &str, result: &Result<ModelSumma
                     json_string(mesh_name),
                 );
             }
+            let _ = write!(out, "],\"budget_warnings\":[");
+            for (i, warning) in model.budget_warnings.iter().enumerate() {
+                if i > 0 {
+                    let _ = write!(out, ",");
+                }
+                let _ = write!(
+                    out,
+                    "{{\"id\":{},\"metric\":{},\"actual\":{},\"limit\":{},\"message\":{},\"fix\":{}}}",
+                    json_string(warning.id),
+                    json_string(warning.metric),
+                    warning.actual,
+                    warning.limit,
+                    json_string(&warning.message),
+                    json_string(&warning.fix),
+                );
+            }
             let _ = write!(out, "]}}");
         }
         Err(error) => {
@@ -764,12 +776,13 @@ fn write_model_text(out: &mut dyn Write, label: &str, result: &Result<ModelSumma
             let _ = writeln!(out, "model3d {label}");
             let _ = writeln!(
                 out,
-                "  meshes: {}  draws: {}  nodes: {}  vertices: {}  triangles: {}",
+                "  meshes: {}  draws: {}  nodes: {}  vertices: {}  triangles: {}  bytes: {}",
                 model.meshes,
                 model.draws,
                 model.nodes,
                 model.vertices,
                 model.triangles,
+                model.bytes,
             );
             let _ = writeln!(
                 out,
@@ -818,6 +831,13 @@ fn write_model_text(out: &mut dyn Write, label: &str, result: &Result<ModelSumma
                 let _ = writeln!(out, "  morphTargets:");
                 for (mesh_name, count) in &model.morph_targets {
                     let _ = writeln!(out, "    - {mesh_name}: {count} targets");
+                }
+            }
+            if !model.budget_warnings.is_empty() {
+                let _ = writeln!(out, "  budget_warnings:");
+                for warning in &model.budget_warnings {
+                    let _ = writeln!(out, "    - warning {}: {}", warning.id, warning.message);
+                    let _ = writeln!(out, "      fix: {}", warning.fix);
                 }
             }
         }
@@ -1077,8 +1097,9 @@ pub fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
                         return said::say(out, json, &[said::Said::about(&said::NO_FOLDER, label, message)]);
                     }
                 };
+                let file_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                 let result = nux_model3d::read(&bytes)
-                    .map(|model| summarize_model(&model))
+                    .map(|model| summarize_model(&model, file_bytes))
                     .map_err(|e| e.to_string());
                 let ok = result.is_ok();
                 if json {
@@ -1223,9 +1244,12 @@ pub fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
                 }
                 AskFileKind::Model => {
                     let parsed = match fs::read(&full) {
-                        Ok(bytes) => nux_model3d::read(&bytes)
-                            .map(|model| summarize_model(&model))
-                            .map_err(|e| e.to_string()),
+                        Ok(bytes) => {
+                            let file_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                            nux_model3d::read(&bytes)
+                                .map(|model| summarize_model(&model, file_bytes))
+                                .map_err(|e| e.to_string())
+                        }
                         Err(e) => Err(e.to_string()),
                     };
                     if parsed.is_err() {
