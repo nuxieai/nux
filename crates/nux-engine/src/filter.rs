@@ -589,11 +589,19 @@ impl FilterTable {
         self.sync_entry_accounting(idx);
     }
 
+    /// Sweeps dead-canvas BindGroup and wrapped-view caches registered on the
+    /// active ORE context so pooled canvases evicted from `OffscreenTargetPool`
+    /// release their native GPU textures immediately even on culled surfaces.
+    pub fn sweep_dead_canvas_caches(&self) {
+        self.gpu_cache.sweep_dead_canvas_caches();
+    }
+
     /// Advances the filter cache frame clock and evicts retained element filter
     /// surfaces (cached or stale/idle) unused for at least
     /// [`STATIC_IMAGE_FILTER_IDLE_EVICT_FRAMES`].
     pub fn begin_frame(&mut self) {
         self.frame_counter = self.frame_counter.saturating_add(1);
+        self.gpu_cache.sweep_dead_canvas_caches();
         if self.element_surface_count == 0 {
             return;
         }

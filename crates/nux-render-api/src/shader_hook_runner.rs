@@ -391,7 +391,7 @@ pub(crate) type WeakRenderCanvas = Weak<RefCell<Box<dyn crate::RenderCanvas>>>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OreResourceKey {
     addr: usize,
-    deferred_handle: u32,
+    pub(crate) deferred_handle: u32,
     deferred_generation: u32,
 }
 
@@ -446,12 +446,151 @@ pub(crate) fn can_cache_canvas_sample_views(
 /// occupied until pruned (zero pointer-ABA hazard).
 pub(crate) struct CachedCanvasSampleView {
     // Drop consumer-before-producer: wrapped view drops before weak metadata.
-    view: AnyResourceHandle,
-    canvas: WeakRenderCanvas,
+    pub(crate) view: AnyResourceHandle,
+    pub(crate) canvas: WeakRenderCanvas,
     image_identity: usize,
     width: u32,
     height: u32,
     commit_token: Option<Arc<AtomicBool>>,
+}
+
+/// Weakly registered observer stored on `OreContext::sharedCache` so pooled
+/// canvas eviction (`OffscreenTargetPool` begin_frame/acquire/clear) or new
+/// frames immediately release cached BindGroups and wrapped canvas views held
+/// by culled/idle `FilterSurfaceState` and `ShaderHookSurfaceState` instances.
+pub(crate) trait DeadCanvasCacheSweeper {
+    /// Drops cached BindGroups first and wrapped canvas sample views second
+    /// whenever any referenced `WeakRenderCanvas` has expired (`strong_count() == 0`).
+    fn sweep_dead_canvases(&self);
+}
+
+#[derive(Default)]
+struct SharedCanvasBindGroupRegistry {
+    sweepers: Vec<Weak<dyn DeadCanvasCacheSweeper>>,
+    last_sweep_token: Option<std::sync::Weak<AtomicBool>>,
+    last_sweep_frame_id: Option<u64>,
+    immediate_cursor: usize,
+}
+
+pub(crate) fn register_canvas_bg_sweeper(
+    ore: &OreContextHandle,
+    sweeper: Weak<dyn DeadCanvasCacheSweeper>,
+) {
+    let registry = ore
+        .borrow()
+        .contextBase()
+        .sharedCache::<SharedCanvasBindGroupRegistry>();
+    let mut reg = registry.borrow_mut();
+    let target_ptr = sweeper.as_ptr() as *const ();
+    reg.sweepers.retain(|w| w.strong_count() > 0);
+    if !reg
+        .sweepers
+        .iter()
+        .any(|w| std::ptr::eq(w.as_ptr() as *const (), target_ptr))
+    {
+        reg.sweepers.push(sweeper);
+    }
+}
+
+/// Immediately sweeps all `FilterSurfaceState` and `ShaderHookSurfaceState`
+/// canvas-referencing BindGroup and sample-view caches registered on `ore`,
+/// releasing native GPU texture backings for any evicted/dropped pooled canvas
+/// even when the caching surface is culled or idle.
+pub fn sweep_dead_canvas_bind_groups(ore: &OreContextHandle) {
+    let registry = ore
+        .borrow()
+        .contextBase()
+        .sharedCache::<SharedCanvasBindGroupRegistry>();
+    let live: Vec<Rc<dyn DeadCanvasCacheSweeper>> = {
+        let mut reg = registry.borrow_mut();
+        if reg.sweepers.is_empty() {
+            return;
+        }
+        let mut out = Vec::with_capacity(reg.sweepers.len());
+        reg.sweepers.retain(|w| {
+            if let Some(rc) = w.upgrade() {
+                out.push(rc);
+                true
+            } else {
+                false
+            }
+        });
+        out
+    };
+    for sweeper in live {
+        sweeper.sweep_dead_canvases();
+    }
+}
+
+pub(crate) fn maybe_sweep_dead_canvas_bind_groups_for_frame(
+    ore: &OreContextHandle,
+    current_token: Option<&Arc<AtomicBool>>,
+) {
+    let registry = ore
+        .borrow()
+        .contextBase()
+        .sharedCache::<SharedCanvasBindGroupRegistry>();
+    let live: Vec<Rc<dyn DeadCanvasCacheSweeper>> = {
+        let mut reg = registry.borrow_mut();
+        if reg.sweepers.is_empty() {
+            return;
+        }
+        if let Some(tok) = current_token {
+            let same_frame = reg.last_sweep_token.as_ref().is_some_and(|prev| {
+                prev.strong_count() > 0 && std::ptr::eq(prev.as_ptr(), Arc::as_ptr(tok))
+            });
+            if same_frame {
+                return;
+            }
+            reg.last_sweep_token = Some(Arc::downgrade(tok));
+        } else {
+            let fid = crate::artboard_draw_frame_id();
+            if fid != 0 {
+                if reg.last_sweep_frame_id == Some(fid) {
+                    return;
+                }
+                reg.last_sweep_frame_id = Some(fid);
+            } else if reg.sweepers.len() > 32 {
+                // Amortized O(1) window sweep for large immediate-mode callers
+                // without an artboard frame counter or per-frame commit token.
+                const WINDOW: usize = 8;
+                let len = reg.sweepers.len();
+                let start = reg.immediate_cursor % len;
+                reg.immediate_cursor = (start + WINDOW) % len;
+                let mut out = Vec::with_capacity(WINDOW);
+                let mut any_dead = false;
+                for offset in 0..WINDOW.min(len) {
+                    let idx = (start + offset) % len;
+                    if let Some(rc) = reg.sweepers[idx].upgrade() {
+                        out.push(rc);
+                    } else {
+                        any_dead = true;
+                    }
+                }
+                if any_dead {
+                    reg.sweepers.retain(|w| w.strong_count() > 0);
+                }
+                drop(reg);
+                for sweeper in out {
+                    sweeper.sweep_dead_canvases();
+                }
+                return;
+            }
+        }
+        let mut out = Vec::with_capacity(reg.sweepers.len());
+        reg.sweepers.retain(|w| {
+            if let Some(rc) = w.upgrade() {
+                out.push(rc);
+                true
+            } else {
+                false
+            }
+        });
+        out
+    };
+    for sweeper in live {
+        sweeper.sweep_dead_canvases();
+    }
 }
 
 pub(crate) fn prune_cached_canvas_views(
@@ -624,6 +763,29 @@ struct CachedPaintMesh {
     vertex_buffer: AnyResourceHandle,
 }
 
+#[derive(Default)]
+struct HookGroup0CanvasCache {
+    // Consumer-before-producer drop order:
+    // 1. Group 0 bind groups (reference UBOs, wrapped canvas views, fallback/sampler)
+    cached_group0: Vec<CachedGroup0Entry>,
+    // 2. Wrapped canvas sample views (weak-keyed, zero pool pinning)
+    cached_canvas_views: Vec<CachedCanvasSampleView>,
+}
+
+impl DeadCanvasCacheSweeper for RefCell<HookGroup0CanvasCache> {
+    fn sweep_dead_canvases(&self) {
+        if let Ok(mut cache) = self.try_borrow_mut() {
+            // Consumer-before-producer: drop dead-canvas bind groups before wrapped views.
+            cache
+                .cached_group0
+                .retain(|entry| entry.canvas_weaks.iter().all(|w| w.strong_count() > 0));
+            cache
+                .cached_canvas_views
+                .retain(|entry| entry.canvas.strong_count() > 0);
+        }
+    }
+}
+
 /// Per-instance retained GPU targets (front + optional ping-pong feedback +
 /// optional depth buffer + multi-pass named intermediate targets + grid/paint mesh).
 pub struct ShaderHookSurfaceState {
@@ -631,12 +793,12 @@ pub struct ShaderHookSurfaceState {
     ore: Option<WeakOreContextHandle>,
     ore_format: Option<TextureFormat>,
     resources_commit_token: Option<Arc<AtomicBool>>,
+    bg_sweeper_registered: bool,
     // Consumer-before-producer drop order:
-    // 1. Bind groups (reference UBOs, wrapped canvas/image views, fallback/sampler)
-    cached_group0: Vec<CachedGroup0Entry>,
+    // 1. Group 0 bind groups + wrapped canvas sample views (weakly registered on OreContext)
+    group0_cache: Rc<RefCell<HookGroup0CanvasCache>>,
+    // 2. Group 1 bind groups (reference inputs UBO, wrapped user image views, retained images)
     cached_group1: Vec<CachedGroup1Entry>,
-    // 2. Wrapped canvas sample views
-    cached_canvas_views: Vec<CachedCanvasSampleView>,
     // 3. Retained targets, depth buffers, UBOs, and meshes
     front: Option<RetainedTarget>,
     prev: Option<RetainedTarget>,
@@ -664,9 +826,9 @@ impl Default for ShaderHookSurfaceState {
             ore: None,
             ore_format: None,
             resources_commit_token: None,
-            cached_group0: Vec::new(),
+            bg_sweeper_registered: false,
+            group0_cache: Rc::new(RefCell::new(HookGroup0CanvasCache::default())),
             cached_group1: Vec::new(),
-            cached_canvas_views: Vec::new(),
             front: None,
             prev: None,
             prev_valid: false,
@@ -689,9 +851,12 @@ impl Default for ShaderHookSurfaceState {
 
 impl ShaderHookSurfaceState {
     fn clear_bind_group_caches(&mut self) {
-        self.cached_group0.clear();
+        {
+            let mut g0 = self.group0_cache.borrow_mut();
+            g0.cached_group0.clear();
+            g0.cached_canvas_views.clear();
+        }
         self.cached_group1.clear();
-        self.cached_canvas_views.clear();
     }
 
     fn clear_gpu_resources(&mut self) {
@@ -716,10 +881,19 @@ impl ShaderHookSurfaceState {
     }
 
     fn evict_canvas_ptr(&mut self, canvas_ptr: *const RefCell<Box<dyn crate::RenderCanvas>>) {
-        self.cached_group0
+        let mut g0 = self.group0_cache.borrow_mut();
+        g0.cached_group0
             .retain(|e| !e.canvas_weaks.iter().any(|w| w.as_ptr() == canvas_ptr));
-        self.cached_canvas_views
+        g0.cached_canvas_views
             .retain(|e| e.canvas.as_ptr() != canvas_ptr);
+    }
+
+    fn ensure_sweeper_registered(&mut self, ore: &OreContextHandle) {
+        if !self.bg_sweeper_registered {
+            let weak: Weak<dyn DeadCanvasCacheSweeper> = Rc::downgrade(&self.group0_cache) as _;
+            register_canvas_bg_sweeper(ore, weak);
+            self.bg_sweeper_registered = true;
+        }
     }
 
     /// Drops cached Group 1 bind groups that retain user `RenderImage`s and
@@ -1150,6 +1324,15 @@ impl ShaderHookGpuCache {
         self.fallback_tex = None;
     }
 
+    /// Sweeps dead-canvas BindGroup and sample-view caches registered on the
+    /// active `OreContext`, immediately releasing native GPU textures for
+    /// evicted pooled canvases even on culled or idle surfaces.
+    pub fn sweep_dead_canvas_caches(&self) {
+        if let Some(ore) = self.ore.as_ref().and_then(Weak::upgrade) {
+            sweep_dead_canvas_bind_groups(&ore);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn resolve_or_compile_pipeline(
         &mut self,
@@ -1574,6 +1757,7 @@ impl ShaderHookGpuCache {
         let current_token = factory
             .canvas_content_host()
             .and_then(|h| h.borrow().deferred_frame_commit_token());
+        maybe_sweep_dead_canvas_bind_groups_for_frame(&ore, current_token.as_ref());
         let (profile, target_format, is_recording, can_cache_canvas_views) = {
             let ctx = ore.borrow();
             (
@@ -1602,6 +1786,7 @@ impl ShaderHookGpuCache {
             state.clear_gpu_resources();
             state.ore = Some(Rc::downgrade(&ore));
             state.ore_format = Some(target_format);
+            state.bg_sweeper_registered = false;
         } else if is_recording
             && state
                 .resources_commit_token
@@ -2135,22 +2320,33 @@ impl ShaderHookGpuCache {
         if !can_cache_bg {
             state.clear_bind_group_caches();
         } else {
-            state.cached_group0.retain(|entry| {
-                entry.key.sampler == sampler_key
-                    && deferred_token_live(entry.commit_token.as_ref(), effective_token)
-                    && entry.canvas_weaks.iter().all(|w| w.strong_count() > 0)
-            });
+            {
+                let mut g0 = state.group0_cache.borrow_mut();
+                g0.cached_group0.retain(|entry| {
+                    entry.key.sampler == sampler_key
+                        && deferred_token_live(entry.commit_token.as_ref(), effective_token)
+                        && entry.canvas_weaks.iter().all(|w| w.strong_count() > 0)
+                });
+                prune_cached_canvas_views(
+                    &mut g0.cached_canvas_views,
+                    is_recording,
+                    current_token.as_ref(),
+                );
+            }
             state.cached_group1.retain(|entry| {
                 entry.key.sampler == sampler_key
                     && entry.key.fallback_view == fallback_view_key
                     && deferred_token_live(entry.commit_token.as_ref(), effective_token)
             });
-            prune_cached_canvas_views(
-                &mut state.cached_canvas_views,
-                is_recording,
-                current_token.as_ref(),
-            );
         }
+
+        // Execution-local wrapped view deduplication for uncached user textures
+        // (live video / mutable deferred images) so multi-pass `@pass` shaders
+        // sampling the same user texture across passes wrap it at most once per
+        // `execute_pass` with zero cross-frame retention.
+        let mut frame_uncached_user_views: [(u8, Option<AnyResourceHandle>);
+            MAX_GROUP1_USER_TEXTURES] = std::array::from_fn(|_| (0, None));
+        let mut frame_uncached_user_view_count: usize = 0;
 
         // Execute each planned pass in topological order, binding upstream pass
         // outputs (or `nux_layer` / `nux_prev`) into Group 0 sampled texture slots.
@@ -2191,6 +2387,7 @@ impl ShaderHookGpuCache {
                     let mut read_canvas_weaks: Vec<WeakRenderCanvas> = Vec::new();
                     let mut has_canvas_read = false;
                     let mut all_g0_wrapped = true;
+                    let mut g0_cache = state.group0_cache.borrow_mut();
                     let mut resolve_read_canvas =
                         |canvas_opt: Option<&RenderCanvasHandle>,
                          ctx: &mut dyn ContextApi,
@@ -2237,7 +2434,7 @@ impl ShaderHookGpuCache {
                             read_views_owned.push(resolve_read_canvas(
                                 canvas_opt,
                                 &mut *ctx,
-                                &mut state.cached_canvas_views,
+                                &mut g0_cache.cached_canvas_views,
                                 &mut newly_wrapped_canvases,
                             ));
                         } else {
@@ -2269,7 +2466,7 @@ impl ShaderHookGpuCache {
                                 read_views_owned.push(resolve_read_canvas(
                                     canvas_opt,
                                     &mut *ctx,
-                                    &mut state.cached_canvas_views,
+                                    &mut g0_cache.cached_canvas_views,
                                     &mut newly_wrapped_canvases,
                                 ));
                             }
@@ -2307,13 +2504,14 @@ impl ShaderHookGpuCache {
                     });
 
                     if let Some(key) = g0_key
-                        && let Some(pos) = state.cached_group0.iter().position(|e| e.key == key)
+                        && let Some(pos) = g0_cache.cached_group0.iter().position(|e| e.key == key)
                     {
                         if pos != 0 {
-                            state.cached_group0[..=pos].rotate_right(1);
+                            g0_cache.cached_group0[..=pos].rotate_right(1);
                         }
-                        Some(state.cached_group0[0].bind_group.clone())
+                        Some(g0_cache.cached_group0[0].bind_group.clone())
                     } else {
+                        drop(g0_cache);
                         let mut ubos = Vec::new();
                         if has_frame_ubo
                             && let Some(ref frame_buf) = state.frame_ubo
@@ -2466,13 +2664,31 @@ impl ShaderHookGpuCache {
                         }
                     } else {
                         // Live video, mutable deferred texture, or sessionless deferred
-                        // recorder: never cache Group 1 bind groups or pin stale images.
+                        // recorder: never cache Group 1 bind groups or pin stale images,
+                        // while reusing wrapped views across passes within this single
+                        // `execute_pass` invocation.
                         state.cached_group1.retain(|e| {
                             e.key.layout != layout1_key || e._retained_images.is_empty()
                         });
                         let mut views = Vec::with_capacity(active_tex_count);
                         for tex in active_user_textures.iter().flatten() {
-                            if let Some(view) = wrap_image_for_sampling(&mut *ctx, tex.image) {
+                            let existing = frame_uncached_user_views
+                                [..frame_uncached_user_view_count]
+                                .iter()
+                                .find(|(b, _)| *b == tex.binding)
+                                .map(|(_, v)| v.clone());
+                            let wrapped = if let Some(hit) = existing {
+                                hit
+                            } else {
+                                let w = wrap_image_for_sampling(&mut *ctx, tex.image);
+                                if frame_uncached_user_view_count < MAX_GROUP1_USER_TEXTURES {
+                                    frame_uncached_user_views[frame_uncached_user_view_count] =
+                                        (tex.binding, w.clone());
+                                    frame_uncached_user_view_count += 1;
+                                }
+                                w
+                            };
+                            if let Some(view) = wrapped {
                                 views.push((tex.binding, view));
                             }
                         }
@@ -2602,21 +2818,31 @@ impl ShaderHookGpuCache {
                 }
                 pass.finish();
                 if !skip_draw {
-                    for (canvas, view) in newly_wrapped_canvases {
-                        insert_cached_canvas_view(
-                            &mut state.cached_canvas_views,
-                            MAX_CACHED_HOOK_CANVAS_VIEWS,
-                            &canvas,
-                            view,
-                            entry_token.clone(),
-                        );
+                    let caches_canvas = !newly_wrapped_canvases.is_empty()
+                        || pending_group0_entry
+                            .as_ref()
+                            .is_some_and(|e| !e.canvas_weaks.is_empty());
+                    if caches_canvas {
+                        state.ensure_sweeper_registered(&ore);
                     }
-                    if let Some(entry) = pending_group0_entry {
-                        upsert_cached_group0(
-                            &mut state.cached_group0,
-                            MAX_CACHED_GROUP0_ENTRIES,
-                            entry,
-                        );
+                    {
+                        let mut g0_cache = state.group0_cache.borrow_mut();
+                        for (canvas, view) in newly_wrapped_canvases {
+                            insert_cached_canvas_view(
+                                &mut g0_cache.cached_canvas_views,
+                                MAX_CACHED_HOOK_CANVAS_VIEWS,
+                                &canvas,
+                                view,
+                                entry_token.clone(),
+                            );
+                        }
+                        if let Some(entry) = pending_group0_entry {
+                            upsert_cached_group0(
+                                &mut g0_cache.cached_group0,
+                                MAX_CACHED_GROUP0_ENTRIES,
+                                entry,
+                            );
+                        }
                     }
                     if let Some(entry) = pending_group1_entry {
                         upsert_cached_group1(
@@ -5769,12 +5995,41 @@ mod tests {
             wrap_foreign: usize,
             draws: Rc<Cell<usize>>,
             next_id: u32,
+            last_canvas_tex_id: u32,
+            last_canvas_view_id: u32,
+            last_bg0_id: u32,
+        }
+
+        struct RegisteredStream {
+            stream: nux_ore_metal::ore_cmd::ore_command_buffer::SharedOreCommandBuffer,
+            identity: usize,
+        }
+        impl RegisteredStream {
+            fn new() -> Self {
+                let stream = Rc::new(RefCell::new(
+                    nux_ore_metal::ore_cmd::ore_command_buffer::OreCommandBuffer::default(),
+                ));
+                let identity = stream.borrow().recorderIdentity();
+                nux_ore_metal::cmd::live_recorder_registry::register_recorder(identity);
+                Self { stream, identity }
+            }
+            fn take_destroyed_handles(&self) -> Vec<u32> {
+                let q = self.stream.borrow().destroyQueue().upgrade().unwrap();
+                let mut guard = q.lock().unwrap();
+                guard.drain(..).map(|d| d.handle).collect()
+            }
+        }
+        impl Drop for RegisteredStream {
+            fn drop(&mut self) {
+                nux_ore_metal::cmd::live_recorder_registry::unregister_recorder(self.identity);
+            }
         }
 
         struct HookSpyOre {
             base: Context,
             recording: bool,
             stats: Rc<RefCell<HookSpyStats>>,
+            stream: nux_ore_metal::ore_cmd::ore_command_buffer::SharedOreCommandBuffer,
         }
         impl HookSpyOre {
             fn alloc(&self) -> u32 {
@@ -5782,7 +6037,7 @@ mod tests {
                 s.next_id += 1;
                 s.next_id
             }
-            fn make_dummy_view(&mut self, w: u32, h: u32) -> Option<AnyResourceHandle> {
+            fn make_dummy_view(&mut self, w: u32, h: u32, record_canvas_ids: bool) -> Option<AnyResourceHandle> {
                 let tex = self.makeTexture(&TextureDesc {
                     width: w.max(1),
                     height: h.max(1),
@@ -5793,7 +6048,10 @@ mod tests {
                     sampleCount: 1,
                     ..TextureDesc::default()
                 })?;
-                self.makeTextureViewImpl(&TextureViewDesc {
+                if record_canvas_ids {
+                    self.stats.borrow_mut().last_canvas_tex_id = ore_resource_key(&tex).deferred_handle;
+                }
+                let view = self.makeTextureViewImpl(&TextureViewDesc {
                     texture: Some(&tex),
                     dimension: TextureViewDimension::texture2D,
                     aspect: TextureAspect::all,
@@ -5801,7 +6059,11 @@ mod tests {
                     mipCount: 1,
                     baseLayer: 0,
                     layerCount: 1,
-                })
+                })?;
+                if record_canvas_ids {
+                    self.stats.borrow_mut().last_canvas_view_id = ore_resource_key(&view).deferred_handle;
+                }
+                Some(view)
             }
         }
         #[allow(non_snake_case)]
@@ -5839,7 +6101,7 @@ mod tests {
                 Some(
                     ResourceHandle::new_texture(
                         None,
-                        DeferredTexture::new(id, 1, None, None, desc),
+                        DeferredTexture::new(id, 1, Some(&self.stream), None, desc),
                     )
                     .erase(),
                 )
@@ -5852,7 +6114,14 @@ mod tests {
                 Some(
                     ResourceHandle::new(
                         None,
-                        DeferredTextureView::new(id, 1, None, None, desc.texture.cloned(), desc),
+                        DeferredTextureView::new(
+                            id,
+                            1,
+                            Some(&self.stream),
+                            None,
+                            desc.texture.cloned(),
+                            desc,
+                        ),
                     )
                     .erase(),
                 )
@@ -5889,18 +6158,22 @@ mod tests {
                     .map(|p| ResourceHandle::new(None, p).erase())
             }
             fn makeBindGroup(&mut self, desc: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                let id = self.alloc();
                 {
                     let mut s = self.stats.borrow_mut();
                     if desc.label == Some("nux.group1") {
                         s.bg1_allocs += 1;
                     } else {
                         s.bg0_allocs += 1;
+                        s.last_bg0_id = id;
                     }
                 }
-                let id = self.alloc();
                 Some(
-                    ResourceHandle::new(None, DeferredBindGroup::new(id, 1, None, None, desc))
-                        .erase(),
+                    ResourceHandle::new(
+                        None,
+                        DeferredBindGroup::new(id, 1, Some(&self.stream), None, desc),
+                    )
+                    .erase(),
                 )
             }
             fn beginRenderPass(
@@ -5917,7 +6190,7 @@ mod tests {
             fn waitForGPU(&mut self) {}
             fn recordWrapCanvasImage(&mut self, info: CanvasTextureInfo) -> Option<AnyResourceHandle> {
                 self.stats.borrow_mut().wrap_canvas += 1;
-                self.make_dummy_view(info.width, info.height)
+                self.make_dummy_view(info.width, info.height, true)
             }
             fn recordWrapImageView(
                 &mut self,
@@ -5926,21 +6199,21 @@ mod tests {
                 height: u32,
             ) -> Option<AnyResourceHandle> {
                 self.stats.borrow_mut().wrap_image += 1;
-                self.make_dummy_view(width, height)
+                self.make_dummy_view(width, height, false)
             }
             fn recordWrapForeignImageView(
                 &mut self,
                 info: CanvasImageInfo,
             ) -> Option<AnyResourceHandle> {
                 self.stats.borrow_mut().wrap_foreign += 1;
-                self.make_dummy_view(info.width, info.height)
+                self.make_dummy_view(info.width, info.height, false)
             }
             #[allow(unsafe_code)]
             unsafe fn wrapCanvasTextureInfo(
                 &mut self,
                 info: CanvasTextureInfo,
             ) -> Option<AnyResourceHandle> {
-                self.make_dummy_view(info.width, info.height)
+                self.make_dummy_view(info.width, info.height, false)
             }
             #[allow(unsafe_code)]
             unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
@@ -6258,11 +6531,13 @@ mod tests {
         };
         let layer_rstb = build_rstb(&[(0, "vs_main"), (1, "fs_main")], g0_and_g1_bmap, &layer_iface);
 
+        let drop_stream = RegisteredStream::new();
         let stats = Rc::new(RefCell::new(HookSpyStats::default()));
         let ore: OreContextHandle = Rc::new(RefCell::new(HookSpyOre {
             base: nux_ore_metal::new_context_backend_base(Features::default(), None),
             recording: true,
             stats: Rc::clone(&stats),
+            stream: Rc::clone(&drop_stream.stream),
         }));
         let token_slot: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::new(RefCell::new(None));
         let host: crate::DeferredCanvasHostHandle = Rc::new(RefCell::new(TokenHost {
@@ -6542,7 +6817,151 @@ mod tests {
             "warm multi-pass frames must allocate 0 new BindGroups"
         );
 
-        // 7. Strict LRU bounds under 30-canvas churn + clean teardown via `release_targets()`!
+        // 6b. Multi-pass `@pass` shader with a mutable/live-video user texture sampled in
+        //     BOTH passes: wraps the foreign user image only ONCE per `execute_pass` (not
+        //     once per pass!) and retains zero cross-frame Group 1 entries.
+        let mp_user_iface = ShaderInterface {
+            hook_kind: ShaderHookKind::Surface,
+            geometry: ShaderGeometryKind::Quad,
+            reads: crate::ShaderReadFlags::default(),
+            ubo_size: 16,
+            fields: Vec::new(),
+            textures: vec![crate::TextureSlot {
+                name: "vid0".to_owned(),
+                group: 1,
+                binding: 1,
+                sampled: true,
+            }],
+            passes: vec![
+                ShaderPassSpec {
+                    name: "pass_a".to_owned(),
+                    entry_point: "fs_pass_a".to_owned(),
+                    scale: 1.0,
+                    reads: Vec::new(),
+                },
+                ShaderPassSpec {
+                    name: "final".to_owned(),
+                    entry_point: "fs_final".to_owned(),
+                    scale: 1.0,
+                    reads: vec!["pass_a".to_owned()],
+                },
+            ],
+            material_flags: crate::Material3dFlags::default(),
+        };
+        let mp_user_rstb = build_rstb(
+            &[(0, "vs_main"), (1, "fs_pass_a"), (1, "fs_final")],
+            g0_and_g1_bmap,
+            &mp_user_iface,
+        );
+        let mut mp_user_state = ShaderHookSurfaceState::default();
+        let foreign_before_mp = stats.borrow().wrap_foreign;
+        let bg1_before_mp = stats.borrow().bg1_allocs;
+        for _ in 0..2 {
+            let tok_mpu = Arc::new(AtomicBool::new(false));
+            *token_slot.borrow_mut() = Some(Arc::clone(&tok_mpu));
+            let user_tex = [ShaderHookTextureBinding {
+                binding: 1,
+                image: &mut_img,
+            }];
+            let params = ShaderHookPassParams {
+                asset_id: 4,
+                artifact_bytes: &mp_user_rstb,
+                provenance: None,
+                interface: &mp_user_iface,
+                frame: NuxFrameUniforms::default(),
+                inputs_ubo: &ubo_bytes,
+                geometry: ShaderHookDrawGeometry::Quad,
+                paint_vertices: None,
+                width: 64,
+                height: 64,
+                has_feedback: false,
+                depth: false,
+                layer_canvas: None,
+                user_textures: &user_tex,
+                scissor_rect: None,
+                allow_capacity_reuse: false,
+                allow_user_texture_cache: true,
+            };
+            let _ = cache
+                .execute_pass(&mut factory, &mut mp_user_state, &params)
+                .expect("multipass uncached user tex")
+                .expect("out");
+            tok_mpu.store(true, Ordering::Release);
+            assert!(
+                mp_user_state.cached_group1.is_empty(),
+                "mutable multi-pass user texture must retain zero cross-frame Group 1 entries"
+            );
+        }
+        assert_eq!(
+            stats.borrow().wrap_foreign - foreign_before_mp,
+            2,
+            "2-pass shader sharing a mutable user texture must wrap it once per frame (2 total across 2 frames, not 4)"
+        );
+        assert_eq!(
+            stats.borrow().bg1_allocs - bg1_before_mp,
+            4,
+            "uncached Group 1 bind groups still rebuild for each pass"
+        );
+
+        // 7. Culled/idle surface eviction safety: dropping a pooled `layer_canvas` while its
+        //    caching `ShaderHookSurfaceState` is culled (never re-executed) MUST release the
+        //    retained BindGroup -> TextureView -> native Texture immediately on sweep AND on
+        //    sibling surface execution in the next frame!
+        let mut culled_state = ShaderHookSurfaceState::default();
+        let culled_layer = make_canvas(128, 128, 5501);
+        let tok_c0 = Arc::new(AtomicBool::new(false));
+        *token_slot.borrow_mut() = Some(Arc::clone(&tok_c0));
+        let _ = run_layer(&mut cache, &mut factory, &mut culled_state, &culled_layer, &imm_img);
+        tok_c0.store(true, Ordering::Release);
+        let (culled_bg0_id, culled_view_id, culled_tex_id) = {
+            let s = stats.borrow();
+            (s.last_bg0_id, s.last_canvas_view_id, s.last_canvas_tex_id)
+        };
+        let _ = drop_stream.take_destroyed_handles();
+        drop(culled_layer);
+        // Native backing stays alive until swept, then drops in consumer-before-producer order!
+        sweep_dead_canvas_bind_groups(&ore);
+        let destroyed = drop_stream.take_destroyed_handles();
+        let bg_pos = destroyed.iter().position(|&h| h == culled_bg0_id);
+        let view_pos = destroyed.iter().position(|&h| h == culled_view_id);
+        let tex_pos = destroyed.iter().position(|&h| h == culled_tex_id);
+        assert!(
+            bg_pos.is_some() && view_pos.is_some() && tex_pos.is_some(),
+            "sweep_dead_canvas_bind_groups must immediately release culled surface bg/view/tex; destroyed={destroyed:?}"
+        );
+        assert!(
+            bg_pos.unwrap() < view_pos.unwrap() && view_pos.unwrap() < tex_pos.unwrap(),
+            "dead-canvas sweep must drop BindGroup -> TextureView -> Texture in consumer-before-producer order; destroyed={destroyed:?}"
+        );
+        assert!(culled_state.group0_cache.borrow().cached_group0.is_empty());
+        assert!(culled_state.group0_cache.borrow().cached_canvas_views.is_empty());
+
+        // Also verify automatic sweep when a DIFFERENT sibling surface executes on the next frame!
+        let culled_layer2 = make_canvas(128, 128, 5502);
+        let tok_c1 = Arc::new(AtomicBool::new(false));
+        *token_slot.borrow_mut() = Some(Arc::clone(&tok_c1));
+        let _ = run_layer(&mut cache, &mut factory, &mut culled_state, &culled_layer2, &imm_img);
+        tok_c1.store(true, Ordering::Release);
+        let (culled_bg0_id2, culled_view_id2, culled_tex_id2) = {
+            let s = stats.borrow();
+            (s.last_bg0_id, s.last_canvas_view_id, s.last_canvas_tex_id)
+        };
+        let _ = drop_stream.take_destroyed_handles();
+        drop(culled_layer2);
+        // Sibling `state` executes on a new frame token; `culled_state` is never touched!
+        let tok_sibling = Arc::new(AtomicBool::new(false));
+        *token_slot.borrow_mut() = Some(Arc::clone(&tok_sibling));
+        let _ = run_layer(&mut cache, &mut factory, &mut state, &layer_canvas, &imm_img);
+        tok_sibling.store(true, Ordering::Release);
+        let destroyed2 = drop_stream.take_destroyed_handles();
+        assert!(
+            destroyed2.contains(&culled_bg0_id2)
+                && destroyed2.contains(&culled_view_id2)
+                && destroyed2.contains(&culled_tex_id2),
+            "sibling surface executing on next frame must auto-sweep culled surface's dead canvas backing"
+        );
+
+        // 8. Strict LRU bounds under 30-canvas churn + clean teardown via `release_targets()`!
         let mut live_layers = Vec::new();
         for i in 0..30usize {
             let lc = make_canvas(128, 128, 6000 + i);
@@ -6551,8 +6970,8 @@ mod tests {
             let _ = run_layer(&mut cache, &mut factory, &mut state, &lc, &imm_img);
             tok.store(true, Ordering::Release);
             live_layers.push(lc);
-            assert!(state.cached_canvas_views.len() <= MAX_CACHED_HOOK_CANVAS_VIEWS);
-            assert!(state.cached_group0.len() <= MAX_CACHED_GROUP0_ENTRIES);
+            assert!(state.group0_cache.borrow().cached_canvas_views.len() <= MAX_CACHED_HOOK_CANVAS_VIEWS);
+            assert!(state.group0_cache.borrow().cached_group0.len() <= MAX_CACHED_GROUP0_ENTRIES);
             assert!(state.cached_group1.len() <= MAX_CACHED_GROUP1_ENTRIES);
         }
         state.clear_user_texture_bind_groups();
@@ -6563,9 +6982,9 @@ mod tests {
                 .all(|e| e._retained_images.is_empty())
         );
         state.release_targets();
-        assert!(state.cached_group0.is_empty());
+        assert!(state.group0_cache.borrow().cached_group0.is_empty());
         assert!(state.cached_group1.is_empty());
-        assert!(state.cached_canvas_views.is_empty());
+        assert!(state.group0_cache.borrow().cached_canvas_views.is_empty());
         assert!(!state.has_retained_targets());
     }
 }

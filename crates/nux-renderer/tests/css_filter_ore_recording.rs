@@ -4657,7 +4657,22 @@ fn deferred_session_filter_and_shader_hook_bind_groups_cache_and_recover() {
     assert_eq!(replay_counts.borrow().make_bind_group, hook_replay_bgs);
     assert_eq!(replay_counts.borrow().wrap_canvas_sample, hook_replay_wraps);
 
-    // Teardown drops all cached resources cleanly and emits DestroyResource commands.
+    // Evicting pooled canvases while both `filter_state` and `hook_state` remain culled/idle
+    // (never re-executed or cleared) MUST immediately enqueue DestroyResource commands upon
+    // `sweep_dead_canvas_bind_groups`, releasing OreResident views/bind groups on next replay!
+    let _ = factory.session.take_pending_destroys();
+    drop(src_resized);
+    drop(layer_pooled);
+    let ore_handle = factory.ore().expect("session ore handle");
+    nux_render_api::sweep_dead_canvas_bind_groups(&ore_handle);
+    let swept = factory.session.take_pending_destroys();
+    let (_, _, swept_destroys) = count_wire_ops(&swept.ore_commands, &[]);
+    assert!(
+        swept_destroys >= 4,
+        "sweeping dead pooled canvases on culled filter+hook surfaces must immediately enqueue DestroyResource commands (got {swept_destroys})"
+    );
+
+    // Teardown drops all remaining cached resources cleanly and emits DestroyResource commands.
     filter_state.clear();
     hook_state.release_targets();
     let pending = factory.session.take_pending_destroys();
