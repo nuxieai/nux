@@ -65,6 +65,10 @@ fn fs_material(f: NuxFrag3d) -> NuxMaterialOut {
 /// the CPU `bake_deformed_stream` + `vs_main` fallback path — producing an exact
 /// CPU reference oracle on the same Metal GPU!
 fn build_skinned_morphed_glb(joint_count: usize) -> Vec<u8> {
+    build_skinned_morphed_glb_ex(joint_count, false)
+}
+
+fn build_skinned_morphed_glb_ex(joint_count: usize, add_second_rest_variant: bool) -> Vec<u8> {
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut normals: Vec<[f32; 3]> = Vec::new();
     let mut joints: Vec<[u16; 4]> = Vec::new();
@@ -226,21 +230,34 @@ fn build_skinned_morphed_glb(joint_count: usize) -> Vec<u8> {
     }
 
     let mut nodes_json = vec![r#"{"name":"mesh","mesh":0,"skin":0}"#.to_owned()];
+    let mut scene_nodes = vec!["0".to_owned()];
+    if add_second_rest_variant {
+        // Second node shares mesh 0 + skin 0 with DISTINCT non-zero rest weights
+        // so `bake_scene` emits a second `BakedMesh` (`mesh_index = 1`) that
+        // receives identical sampled morph weights via `setMorphWeight`.
+        nodes_json.push(
+            r#"{"name":"mesh_var","mesh":0,"skin":0,"weights":[0.6,-0.3,0.2],"translation":[0.35,0.0,0.0]}"#
+                .to_owned(),
+        );
+        scene_nodes.push("1".to_owned());
+    }
+    let joint_base = nodes_json.len();
     let mut joint_indices = Vec::new();
     for j in 0..joint_count {
-        let node_idx = 1 + j;
+        let node_idx = joint_base + j;
         joint_indices.push(node_idx.to_string());
         nodes_json.push(format!(r#"{{"name":"j{j}"}}"#));
     }
 
     let json_str = format!(
-        r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}],"materials":[{{"pbrMetallicRoughness":{{"baseColorFactor":[0.85,0.45,0.25,1.0],"metallicFactor":0.15,"roughnessFactor":0.55}}}}],"meshes":[{{"weights":[0,0,0],"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3}},"indices":4,"material":0,"targets":[{}]}}]}}],"skins":[{{"joints":[{}],"inverseBindMatrices":5}}],"nodes":[{}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+        r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}],"materials":[{{"pbrMetallicRoughness":{{"baseColorFactor":[0.85,0.45,0.25,1.0],"metallicFactor":0.15,"roughnessFactor":0.55}}}}],"meshes":[{{"weights":[0,0,0],"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3}},"indices":4,"material":0,"targets":[{}]}}]}}],"skins":[{{"joints":[{}],"inverseBindMatrices":5}}],"nodes":[{}],"scenes":[{{"nodes":[{}]}}],"scene":0}}"#,
         bin.len(),
         bv_json.join(","),
         accs.join(","),
         targets_json.join(","),
         joint_indices.join(","),
         nodes_json.join(","),
+        scene_nodes.join(","),
     );
     let mut json = json_str.into_bytes();
     while json.len() % 4 != 0 {
@@ -505,6 +522,25 @@ fn metal_gpu_skinning_and_morph_render_parity_pbr_shadow_and_custom_material3d()
         "Custom Material3D (with vs_material)",
         &disp_gpu,
         &disp_cpu,
+        0.05,
+        99.8,
+    );
+
+    // 4. Shared mesh with TWO nodes having distinct rest morph weights receiving
+    //    identical sampled morph overrides: BOTH baked mesh variants must initialize
+    //    GPU deformation resources and match CPU oracle 100%!
+    let glb_two_var_gpu = build_skinned_morphed_glb_ex(4, true);
+    let glb_two_var_cpu = build_skinned_morphed_glb_ex(130, true);
+    let (tv_gpu, tv_gpu_flag) =
+        render_deformed_scene_on_metal(&glb_two_var_gpu, true, None, false);
+    let (tv_cpu, tv_cpu_flag) =
+        render_deformed_scene_on_metal(&glb_two_var_cpu, true, None, false);
+    assert!(tv_gpu_flag, "shared multi-variant GLB must execute on GPU vs_main_deformed");
+    assert!(!tv_cpu_flag);
+    assert_metal_pixel_parity(
+        "Shared Mesh Multi-Rest-Weight Variants",
+        &tv_gpu,
+        &tv_cpu,
         0.05,
         99.8,
     );
