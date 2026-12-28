@@ -491,15 +491,27 @@ pub enum CheckedStep {
     /// Descend through a `ViewNode::Use` into the used component's own `view`.
     UseComponent { span: Span },
     /// Descend through a `ViewNode::Use` into its passed slot children (`used.children`).
-    /// `receiver_keys` holds row keys (outermost first) for any `for` loops inside
-    /// the receiver component that enclose its `children` placement(s).
-    UseSlot { span: Span, receiver_keys: Vec<RowKeyLiteral> },
+    /// `receiver_keys` holds `(for_span, row_key)` pairs (outermost first) for
+    /// any `for` loops inside the receiver component enclosing the matched
+    /// `children` placement, and `receiver_uses` holds spans of `id`-bearing
+    /// forwarding `Use` sites inside the receiver along that placement.
+    UseSlot {
+        span: Span,
+        receiver_keys: Vec<(Span, RowKeyLiteral)>,
+        receiver_uses: Vec<Span>,
+    },
     /// Descend through a `ViewNode::For` loop into one keyed row (`key=...`).
     /// When `into_slot` is true, descends into `row.row.children` via the row's
     /// slot fill rather than into `row.row.component`'s own `view`, with
-    /// `receiver_keys` carrying any `for` row keys inside `row.row.component`
-    /// that enclose its `children` placement(s).
-    ForRow { span: Span, key: RowKeyLiteral, into_slot: bool, receiver_keys: Vec<RowKeyLiteral> },
+    /// `receiver_keys` / `receiver_uses` identifying the matched `children`
+    /// placement inside `row.row.component`.
+    ForRow {
+        span: Span,
+        key: RowKeyLiteral,
+        into_slot: bool,
+        receiver_keys: Vec<(Span, RowKeyLiteral)>,
+        receiver_uses: Vec<Span>,
+    },
 }
 
 /// An element a step of a test names by its `id`: on each component a

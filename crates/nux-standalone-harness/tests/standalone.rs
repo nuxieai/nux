@@ -2801,6 +2801,12 @@ component Home
       RowRepeat id="row_repeat"
         button id="row_btn" press=mark("row")
           text "Row"
+      NestedStyledRepeat id="nested_styled"
+        button id="nested_styled_btn" press=mark("nested-styled")
+          text "NestedStyled"
+      DualRepeat id="dual"
+        button id="dual_btn" press=mark("dual")
+          text "Dual"
       Card id="buy" press=mark("card-buy")
       Card id="monthly" press=mark("card-monthly")
       Outer id="outer" press=mark("nested")
@@ -2822,6 +2828,32 @@ component StyledRepeat
     column color=(bright ? #2563EB : #EF4444)
       for k in keys key=k
         column
+          children
+
+component NestedStyledRepeat
+  slot
+  state bright = true
+  state outer_keys = ["x"]
+  state inner_keys = ["y"]
+  view
+    column
+      for a in outer_keys key=a
+        column
+          for b in inner_keys key=b
+            column color=(bright ? #2563EB : #EF4444)
+              children
+
+component DualRepeat
+  slot
+  state first_keys = ["a"]
+  state second_keys = ["b"]
+  view
+    column
+      for a in first_keys key=a
+        RowWrap id="first"
+          children
+      for b in second_keys key=b
+        RowWrap id="second"
           children
 
 component RowRepeat
@@ -2874,6 +2906,16 @@ component Inner
   expect missing "row_btn" in "row_repeat" key="r9"
   tap "row_btn" in "row_repeat" key="r2"
   expect state hit == "row"
+  expect has "nested_styled_btn" in "nested_styled" key="x", "y"
+  expect missing "nested_styled_btn" in "nested_styled" key="x", "z"
+  tap "nested_styled_btn" in "nested_styled" key="x", "y"
+  expect state hit == "nested-styled"
+  expect has "dual_btn" in "dual" in "first" key="a"
+  expect missing "dual_btn" in "dual" in "first" key="b"
+  expect has "dual_btn" in "dual" in "second" key="b"
+  expect missing "dual_btn" in "dual" in "second" key="a"
+  tap "dual_btn" in "dual" in "second" key="b"
+  expect state hit == "dual"
   tap "buy" in "buy"
   expect state hit == "card-buy"
   tap "buy" in "monthly"
@@ -2896,6 +2938,14 @@ component Inner
     let tested = test_folder(&built, &files, "wave2-receiver-for");
     let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
     assert!(passed(&tested), "wave2 receiver-for failures:\n{}", failures.join("\n\n"));
+
+    // Unqualified target across two receiver `for` loops with distinct scopes must refuse as `test.ambiguous_id`.
+    let ambig_dual = "test \"ambiguous dual\"\n  event opened\n  tap \"dual_btn\" in \"dual\" key=\"a\"\n";
+    let r = match compile(&Folder { root: ROOT, header: HEADER, files: &[("main.pr", main), ("main.test.pr", ambig_dual)], assets: &[], drawings: &[] }) {
+        Compiled::Refused(r) => r,
+        Compiled::Built(_) => panic!("unqualified dual receiver loop target must be refused as ambiguous"),
+    };
+    assert!(r.refusals.iter().any(|x| x.id == "test.ambiguous_id"), "got {:?}", r.refusals);
 
     // Missing `key=` on slot child inside receiver's `for` loop is refused with `test.not_built`.
     let missing_key = "test \"missing key\"\n  event opened\n  expect missing \"plain_btn\" in \"plain_repeat\"\n";

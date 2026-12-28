@@ -1323,16 +1323,16 @@ impl<'p> Emit<'p> {
                         sv.push((w.len(), shown));
                         next_paths.push((w, nested_under, shown, sv));
                     }
-                    CheckedStep::UseSlot { span, receiver_keys } => {
+                    CheckedStep::UseSlot { span, receiver_keys, receiver_uses } => {
                         let Some((region, arm, shown)) = self.view_uses.get(&(view, *span)).copied() else {
                             return Err(self.fault("a step's slot use with no region"));
                         };
                         if let Some(slot_comp) = self.view_slot_fills.get(&(view, *span)).copied() {
                             let mut visited = Vec::new();
-                            let sub_paths = self.follow_slot_children(shown, slot_comp, receiver_keys, &mut visited)?;
+                            let sub_paths = self.follow_slot_children(shown, slot_comp, receiver_keys, receiver_uses, &mut visited)?;
                             let base_depth = within.len().saturating_add(1);
-                            for (sub_within, sub_nu, consumed) in self.m().each(sub_paths) {
-                                if consumed != receiver_keys.len() {
+                            for (sub_within, sub_nu, consumed_keys, consumed_uses) in self.m().each(sub_paths) {
+                                if consumed_keys != receiver_keys.len() || consumed_uses != receiver_uses.len() {
                                     continue;
                                 }
                                 if next_paths.len() >= max_paths {
@@ -1350,7 +1350,7 @@ impl<'p> Emit<'p> {
                                 sv.push((w.len(), slot_comp));
                                 next_paths.push((w, nu, slot_comp, sv));
                             }
-                        } else if receiver_keys.is_empty() {
+                        } else if receiver_keys.is_empty() && receiver_uses.is_empty() {
                             let mut w = within;
                             w.push(Within { region, key: WithinKey::Arm(arm) });
                             let mut sv = step_views;
@@ -1358,7 +1358,7 @@ impl<'p> Emit<'p> {
                             next_paths.push((w, nested_under, shown, sv));
                         }
                     }
-                    CheckedStep::ForRow { span, key, into_slot, receiver_keys } => {
+                    CheckedStep::ForRow { span, key, into_slot, receiver_keys, receiver_uses } => {
                         let Some((region, row_comp)) = self.view_fors.get(&(view, *span)).copied() else {
                             return Err(self.fault("a step's `for` row with no region"));
                         };
@@ -1366,10 +1366,10 @@ impl<'p> Emit<'p> {
                             && let Some(slot_comp) = self.view_slot_fills.get(&(view, *span)).copied()
                         {
                             let mut visited = Vec::new();
-                            let sub_paths = self.follow_slot_children(row_comp, slot_comp, receiver_keys, &mut visited)?;
+                            let sub_paths = self.follow_slot_children(row_comp, slot_comp, receiver_keys, receiver_uses, &mut visited)?;
                             let base_depth = within.len().saturating_add(1);
-                            for (sub_within, sub_nu, consumed) in self.m().each(sub_paths) {
-                                if consumed != receiver_keys.len() {
+                            for (sub_within, sub_nu, consumed_keys, consumed_uses) in self.m().each(sub_paths) {
+                                if consumed_keys != receiver_keys.len() || consumed_uses != receiver_uses.len() {
                                     continue;
                                 }
                                 if next_paths.len() >= max_paths {
@@ -1387,7 +1387,7 @@ impl<'p> Emit<'p> {
                                 sv.push((w.len(), slot_comp));
                                 next_paths.push((w, nu, slot_comp, sv));
                             }
-                        } else if receiver_keys.is_empty() {
+                        } else if receiver_keys.is_empty() && receiver_uses.is_empty() {
                             let mut w = within;
                             w.push(Within { region, key: WithinKey::Row(key.clone()) });
                             let mut sv = step_views;
@@ -1464,19 +1464,20 @@ impl<'p> Emit<'p> {
         Ok(out)
     }
 
-    /// Returns all `(within, nested_under, consumed_keys)` paths from `receiver`
-    /// down to every `children` placement (direct `RegionKind::Children`,
-    /// specialized receiver `slot_uses`, and transitive forwarding `Use`/`For`
-    /// sites). `receiver_keys` supplies row keys for any `for` loops inside
-    /// `receiver` enclosing its `children` placement(s); `consumed_keys` records
-    /// how many keys from `receiver_keys` were consumed by each path.
+    /// Returns all `(within, nested_under, consumed_keys, consumed_uses)` paths
+    /// from `receiver` down to every matching `children` placement (direct
+    /// `RegionKind::Children`, specialized receiver `slot_uses`, and transitive
+    /// forwarding `Use`/`For` sites). `receiver_keys` matches `(for_span, key)`
+    /// for each enclosing `for` loop in order, and `receiver_uses` matches each
+    /// enclosing `id`-bearing forwarding `Use` site in order.
     fn follow_slot_children(
         &mut self,
         receiver: ComponentId,
         target_slot: ComponentId,
-        receiver_keys: &[crate::checked::RowKeyLiteral],
+        receiver_keys: &[(Span, crate::checked::RowKeyLiteral)],
+        receiver_uses: &[Span],
         visited: &mut Vec<ComponentId>,
-    ) -> Result<Vec<(Vec<Within>, Vec<(usize, IfSide)>, usize)>, Stop> {
+    ) -> Result<Vec<(Vec<Within>, Vec<(usize, IfSide)>, usize, usize)>, Stop> {
         self.meter.charge(visited.len().saturating_add(1));
         if visited.contains(&receiver) || visited.len() > self.program.max_view_depth() as usize {
             return Err(self.fault("a slot component's `children` cycle"));
@@ -1492,8 +1493,13 @@ impl<'p> Emit<'p> {
             .and_then(|c| self.program.files.get(c.file.0))
             .map(|f| format!("{}{}", f.path, words::SOURCE_EXTENSION))
             .unwrap_or_default();
-        let mut results: Vec<(Vec<Within>, Vec<(usize, IfSide)>, usize)> = Vec::new();
+        let mut results: Vec<(Vec<Within>, Vec<(usize, IfSide)>, usize, usize)> = Vec::new();
         let mut handled_spans: std::collections::HashSet<Span> = std::collections::HashSet::new();
+        let mut forwards: Vec<(bool, Span)> = Vec::new();
+        let mut id_use_spans: std::collections::HashSet<Span> = std::collections::HashSet::new();
+        if let Some(comp) = recv_checked {
+            self.scan_forwarding_sites(&comp.view, &mut forwards, &mut id_use_spans);
+        }
 
         // 1. Direct `RegionKind::Children` placements in `receiver`.
         if let Some(entries) = self.view_children.get(&receiver).cloned() {
@@ -1517,7 +1523,7 @@ impl<'p> Emit<'p> {
                         },
                     ));
                 }
-                results.push((vec![Within { region, key: WithinKey::Arm(0) }], nu, 0));
+                results.push((vec![Within { region, key: WithinKey::Arm(0) }], nu, 0, 0));
             }
         }
 
@@ -1530,6 +1536,15 @@ impl<'p> Emit<'p> {
             for &(use_span, _) in self.m().each(&comp.slot_uses) {
                 handled_spans.insert(use_span);
                 if let Some((region, arm, shown)) = self.view_uses.get(&(receiver, use_span)).copied() {
+                    let (use_consumed, next_uses) = if id_use_spans.contains(&use_span) {
+                        if receiver_uses.first() == Some(&use_span) {
+                            (1usize, &receiver_uses[1..])
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        (0usize, receiver_uses)
+                    };
                     self.meter.charge(file.len().saturating_add(words::CHILDREN.len()));
                     let guard = (
                         0,
@@ -1545,14 +1560,17 @@ impl<'p> Emit<'p> {
                     );
                     if shown == target_slot {
                         if results.len() < max_paths {
-                            results.push((vec![Within { region, key: WithinKey::Arm(arm) }], vec![guard], 0));
+                            results.push((vec![Within { region, key: WithinKey::Arm(arm) }], vec![guard], 0, use_consumed));
                         }
-                    } else if let Some(inner_slot) = self.view_slot_fills.get(&(receiver, use_span)).copied() {
-                        let first_paths = self.follow_slot_children(shown, inner_slot, receiver_keys, visited)?;
-                        for (w1, nu1, c1) in self.m().each(&first_paths) {
-                            let rest = receiver_keys.get(*c1..).unwrap_or(&[]);
-                            let second_paths = self.follow_slot_children(inner_slot, target_slot, rest, visited)?;
-                            for (w2, nu2, c2) in self.m().each(&second_paths) {
+                    } else if let Some(inner_slot) = self.view_slot_fills.get(&(receiver, use_span)).copied()
+                        && inner_slot != target_slot
+                    {
+                        let first_paths = self.follow_slot_children(shown, inner_slot, receiver_keys, next_uses, visited)?;
+                        for (w1, nu1, ck1, cu1) in self.m().each(&first_paths) {
+                            let rest_keys = receiver_keys.get(*ck1..).unwrap_or(&[]);
+                            let rest_uses = next_uses.get(*cu1..).unwrap_or(&[]);
+                            let second_paths = self.follow_slot_children(inner_slot, target_slot, rest_keys, rest_uses, visited)?;
+                            for (w2, nu2, ck2, cu2) in self.m().each(&second_paths) {
                                 if results.len() >= max_paths {
                                     break;
                                 }
@@ -1569,12 +1587,12 @@ impl<'p> Emit<'p> {
                                 for (d, s) in self.m().each(nu2) {
                                     nu.push((d.saturating_add(shift2), s.clone()));
                                 }
-                                results.push((w, nu, c1.saturating_add(*c2)));
+                                results.push((w, nu, ck1.saturating_add(*ck2), use_consumed.saturating_add(*cu1).saturating_add(*cu2)));
                             }
                         }
                     } else {
-                        let sub_paths = self.follow_slot_children(shown, target_slot, receiver_keys, visited)?;
-                        for (sub_w, sub_nu, c) in self.m().each(sub_paths) {
+                        let sub_paths = self.follow_slot_children(shown, target_slot, receiver_keys, next_uses, visited)?;
+                        for (sub_w, sub_nu, ck, cu) in self.m().each(sub_paths) {
                             if results.len() >= max_paths {
                                 break;
                             }
@@ -1586,22 +1604,26 @@ impl<'p> Emit<'p> {
                             for (d, s) in self.m().each(sub_nu) {
                                 nu.push((d.saturating_add(1), s));
                             }
-                            results.push((w, nu, c));
+                            results.push((w, nu, ck, use_consumed.saturating_add(cu)));
                         }
                     }
                 } else if let Some((region, shown)) = self.view_fors.get(&(receiver, use_span)).copied()
-                    && let Some((first_key, rest_keys)) = receiver_keys.split_first()
+                    && let Some(((want_span, first_key), rest_keys)) = receiver_keys.split_first()
+                    && *want_span == use_span
                 {
                     if shown == target_slot {
                         if results.len() < max_paths {
-                            results.push((vec![Within { region, key: WithinKey::Row(first_key.clone()) }], Vec::new(), 1));
+                            results.push((vec![Within { region, key: WithinKey::Row(first_key.clone()) }], Vec::new(), 1, 0));
                         }
-                    } else if let Some(inner_slot) = self.view_slot_fills.get(&(receiver, use_span)).copied() {
-                        let first_paths = self.follow_slot_children(shown, inner_slot, rest_keys, visited)?;
-                        for (w1, nu1, c1) in self.m().each(&first_paths) {
-                            let rest2 = rest_keys.get(*c1..).unwrap_or(&[]);
-                            let second_paths = self.follow_slot_children(inner_slot, target_slot, rest2, visited)?;
-                            for (w2, nu2, c2) in self.m().each(&second_paths) {
+                    } else if let Some(inner_slot) = self.view_slot_fills.get(&(receiver, use_span)).copied()
+                        && inner_slot != target_slot
+                    {
+                        let first_paths = self.follow_slot_children(shown, inner_slot, rest_keys, receiver_uses, visited)?;
+                        for (w1, nu1, ck1, cu1) in self.m().each(&first_paths) {
+                            let rest_keys2 = rest_keys.get(*ck1..).unwrap_or(&[]);
+                            let rest_uses2 = receiver_uses.get(*cu1..).unwrap_or(&[]);
+                            let second_paths = self.follow_slot_children(inner_slot, target_slot, rest_keys2, rest_uses2, visited)?;
+                            for (w2, nu2, ck2, cu2) in self.m().each(&second_paths) {
                                 if results.len() >= max_paths {
                                     break;
                                 }
@@ -1618,12 +1640,12 @@ impl<'p> Emit<'p> {
                                 for (d, s) in self.m().each(nu2) {
                                     nu.push((d.saturating_add(shift2), s.clone()));
                                 }
-                                results.push((w, nu, 1usize.saturating_add(*c1).saturating_add(*c2)));
+                                results.push((w, nu, 1usize.saturating_add(*ck1).saturating_add(*ck2), cu1.saturating_add(*cu2)));
                             }
                         }
                     } else {
-                        let sub_paths = self.follow_slot_children(shown, target_slot, rest_keys, visited)?;
-                        for (sub_w, sub_nu, c) in self.m().each(sub_paths) {
+                        let sub_paths = self.follow_slot_children(shown, target_slot, rest_keys, receiver_uses, visited)?;
+                        for (sub_w, sub_nu, ck, cu) in self.m().each(sub_paths) {
                             if results.len() >= max_paths {
                                 break;
                             }
@@ -1635,7 +1657,7 @@ impl<'p> Emit<'p> {
                             for (d, s) in self.m().each(sub_nu) {
                                 nu.push((d.saturating_add(1), s));
                             }
-                            results.push((w, nu, 1usize.saturating_add(c)));
+                            results.push((w, nu, 1usize.saturating_add(ck), cu));
                         }
                     }
                 }
@@ -1643,90 +1665,100 @@ impl<'p> Emit<'p> {
         }
 
         // 3. Unspecialized transitive forwarding `Use` and `For` sites in `receiver`.
-        if let Some(comp) = recv_checked {
-            let mut forwards = Vec::new();
-            self.find_forwarding_sites(&comp.view, &mut forwards);
-            for (is_for, site_span) in self.m().each(forwards) {
-                if handled_spans.contains(&site_span) {
-                    continue;
-                }
-                if !is_for {
-                    let Some((region, arm, inner_receiver)) = self.view_uses.get(&(receiver, site_span)).copied() else {
+        for (is_for, site_span) in self.m().each(forwards) {
+            if handled_spans.contains(&site_span) {
+                continue;
+            }
+            if !is_for {
+                let (use_consumed, next_uses) = if id_use_spans.contains(&site_span) {
+                    if receiver_uses.first() == Some(&site_span) {
+                        (1usize, &receiver_uses[1..])
+                    } else {
                         continue;
-                    };
-                    let Some(inner_slot) = self.view_slot_fills.get(&(receiver, site_span)).copied() else {
-                        continue;
-                    };
-                    self.meter.charge(file.len().saturating_add(words::CHILDREN.len()));
-                    let guard = (
-                        0,
-                        IfSide {
-                            region,
-                            arm,
-                            condition: words::CHILDREN.to_owned(),
-                            case: None,
-                            file: file.clone(),
-                            line: site_span.start.line,
-                            chain: Vec::new(),
-                        },
-                    );
-                    let first_paths = self.follow_slot_children(inner_receiver, inner_slot, receiver_keys, visited)?;
-                    for (w1, nu1, c1) in self.m().each(&first_paths) {
-                        let rest = receiver_keys.get(*c1..).unwrap_or(&[]);
-                        let second_paths = self.follow_slot_children(inner_slot, target_slot, rest, visited)?;
-                        for (w2, nu2, c2) in self.m().each(&second_paths) {
-                            if results.len() >= max_paths {
-                                break;
-                            }
-                            self.meter.charge(w1.len().saturating_add(w2.len()).saturating_add(nu1.len()).saturating_add(nu2.len()).saturating_add(1));
-                            let mut w = Vec::with_capacity(1 + w1.len() + w2.len());
-                            w.push(Within { region, key: WithinKey::Arm(arm) });
-                            w.extend(self.m().each(w1.iter().cloned()));
-                            w.extend(self.m().each(w2.iter().cloned()));
-                            let mut nu = vec![guard.clone()];
-                            for (d, s) in self.m().each(nu1) {
-                                nu.push((d.saturating_add(1), s.clone()));
-                            }
-                            let shift2 = w1.len().saturating_add(1);
-                            for (d, s) in self.m().each(nu2) {
-                                nu.push((d.saturating_add(shift2), s.clone()));
-                            }
-                            results.push((w, nu, c1.saturating_add(*c2)));
-                        }
                     }
                 } else {
-                    let Some((region, inner_receiver)) = self.view_fors.get(&(receiver, site_span)).copied() else {
-                        continue;
-                    };
-                    let Some(inner_slot) = self.view_slot_fills.get(&(receiver, site_span)).copied() else {
-                        continue;
-                    };
-                    let Some((first_key, rest_keys)) = receiver_keys.split_first() else {
-                        continue;
-                    };
-                    let first_paths = self.follow_slot_children(inner_receiver, inner_slot, rest_keys, visited)?;
-                    for (w1, nu1, c1) in self.m().each(&first_paths) {
-                        let rest2 = rest_keys.get(*c1..).unwrap_or(&[]);
-                        let second_paths = self.follow_slot_children(inner_slot, target_slot, rest2, visited)?;
-                        for (w2, nu2, c2) in self.m().each(&second_paths) {
-                            if results.len() >= max_paths {
-                                break;
-                            }
-                            self.meter.charge(w1.len().saturating_add(w2.len()).saturating_add(nu1.len()).saturating_add(nu2.len()).saturating_add(1));
-                            let mut w = Vec::with_capacity(1 + w1.len() + w2.len());
-                            w.push(Within { region, key: WithinKey::Row(first_key.clone()) });
-                            w.extend(self.m().each(w1.iter().cloned()));
-                            w.extend(self.m().each(w2.iter().cloned()));
-                            let mut nu = Vec::new();
-                            for (d, s) in self.m().each(nu1) {
-                                nu.push((d.saturating_add(1), s.clone()));
-                            }
-                            let shift2 = w1.len().saturating_add(1);
-                            for (d, s) in self.m().each(nu2) {
-                                nu.push((d.saturating_add(shift2), s.clone()));
-                            }
-                            results.push((w, nu, 1usize.saturating_add(*c1).saturating_add(*c2)));
+                    (0usize, receiver_uses)
+                };
+                let Some((region, arm, inner_receiver)) = self.view_uses.get(&(receiver, site_span)).copied() else {
+                    continue;
+                };
+                let Some(inner_slot) = self.view_slot_fills.get(&(receiver, site_span)).copied() else {
+                    continue;
+                };
+                self.meter.charge(file.len().saturating_add(words::CHILDREN.len()));
+                let guard = (
+                    0,
+                    IfSide {
+                        region,
+                        arm,
+                        condition: words::CHILDREN.to_owned(),
+                        case: None,
+                        file: file.clone(),
+                        line: site_span.start.line,
+                        chain: Vec::new(),
+                    },
+                );
+                let first_paths = self.follow_slot_children(inner_receiver, inner_slot, receiver_keys, next_uses, visited)?;
+                for (w1, nu1, ck1, cu1) in self.m().each(&first_paths) {
+                    let rest_keys = receiver_keys.get(*ck1..).unwrap_or(&[]);
+                    let rest_uses = next_uses.get(*cu1..).unwrap_or(&[]);
+                    let second_paths = self.follow_slot_children(inner_slot, target_slot, rest_keys, rest_uses, visited)?;
+                    for (w2, nu2, ck2, cu2) in self.m().each(&second_paths) {
+                        if results.len() >= max_paths {
+                            break;
                         }
+                        self.meter.charge(w1.len().saturating_add(w2.len()).saturating_add(nu1.len()).saturating_add(nu2.len()).saturating_add(1));
+                        let mut w = Vec::with_capacity(1 + w1.len() + w2.len());
+                        w.push(Within { region, key: WithinKey::Arm(arm) });
+                        w.extend(self.m().each(w1.iter().cloned()));
+                        w.extend(self.m().each(w2.iter().cloned()));
+                        let mut nu = vec![guard.clone()];
+                        for (d, s) in self.m().each(nu1) {
+                            nu.push((d.saturating_add(1), s.clone()));
+                        }
+                        let shift2 = w1.len().saturating_add(1);
+                        for (d, s) in self.m().each(nu2) {
+                            nu.push((d.saturating_add(shift2), s.clone()));
+                        }
+                        results.push((w, nu, ck1.saturating_add(*ck2), use_consumed.saturating_add(*cu1).saturating_add(*cu2)));
+                    }
+                }
+            } else {
+                let Some((region, inner_receiver)) = self.view_fors.get(&(receiver, site_span)).copied() else {
+                    continue;
+                };
+                let Some(inner_slot) = self.view_slot_fills.get(&(receiver, site_span)).copied() else {
+                    continue;
+                };
+                let Some(((want_span, first_key), rest_keys)) = receiver_keys.split_first() else {
+                    continue;
+                };
+                if *want_span != site_span {
+                    continue;
+                }
+                let first_paths = self.follow_slot_children(inner_receiver, inner_slot, rest_keys, receiver_uses, visited)?;
+                for (w1, nu1, ck1, cu1) in self.m().each(&first_paths) {
+                    let rest_keys2 = rest_keys.get(*ck1..).unwrap_or(&[]);
+                    let rest_uses2 = receiver_uses.get(*cu1..).unwrap_or(&[]);
+                    let second_paths = self.follow_slot_children(inner_slot, target_slot, rest_keys2, rest_uses2, visited)?;
+                    for (w2, nu2, ck2, cu2) in self.m().each(&second_paths) {
+                        if results.len() >= max_paths {
+                            break;
+                        }
+                        self.meter.charge(w1.len().saturating_add(w2.len()).saturating_add(nu1.len()).saturating_add(nu2.len()).saturating_add(1));
+                        let mut w = Vec::with_capacity(1 + w1.len() + w2.len());
+                        w.push(Within { region, key: WithinKey::Row(first_key.clone()) });
+                        w.extend(self.m().each(w1.iter().cloned()));
+                        w.extend(self.m().each(w2.iter().cloned()));
+                        let mut nu = Vec::new();
+                        for (d, s) in self.m().each(nu1) {
+                            nu.push((d.saturating_add(1), s.clone()));
+                        }
+                        let shift2 = w1.len().saturating_add(1);
+                        for (d, s) in self.m().each(nu2) {
+                            nu.push((d.saturating_add(shift2), s.clone()));
+                        }
+                        results.push((w, nu, 1usize.saturating_add(*ck1).saturating_add(*ck2), cu1.saturating_add(*cu2)));
                     }
                 }
             }
@@ -1736,22 +1768,30 @@ impl<'p> Emit<'p> {
         Ok(results)
     }
 
-    fn find_forwarding_sites(&self, nodes: &'p [crate::checked::ViewNode], out: &mut Vec<(bool, Span)>) {
+    fn scan_forwarding_sites(
+        &self,
+        nodes: &'p [crate::checked::ViewNode],
+        out: &mut Vec<(bool, Span)>,
+        id_use_spans: &mut std::collections::HashSet<Span>,
+    ) {
         for node in self.m().each(nodes) {
             match node {
-                crate::checked::ViewNode::Element(el) => self.find_forwarding_sites(&el.children, out),
+                crate::checked::ViewNode::Element(el) => self.scan_forwarding_sites(&el.children, out, id_use_spans),
                 crate::checked::ViewNode::If { then, otherwise, .. } => {
-                    self.find_forwarding_sites(core::slice::from_ref(then.as_ref()), out);
+                    self.scan_forwarding_sites(core::slice::from_ref(then.as_ref()), out, id_use_spans);
                     if let Some(otherwise) = otherwise {
-                        self.find_forwarding_sites(core::slice::from_ref(otherwise.as_ref()), out);
+                        self.scan_forwarding_sites(core::slice::from_ref(otherwise.as_ref()), out, id_use_spans);
                     }
                 }
                 crate::checked::ViewNode::Match { cases, .. } => {
                     for case in self.m().each(cases) {
-                        self.find_forwarding_sites(core::slice::from_ref(&case.shows), out);
+                        self.scan_forwarding_sites(core::slice::from_ref(&case.shows), out, id_use_spans);
                     }
                 }
                 crate::checked::ViewNode::Use(used) => {
+                    if used.id.is_some() {
+                        id_use_spans.insert(used.span);
+                    }
                     if let Some((slot_comp, _)) = &used.slot_fill
                         && self.program.components.get(slot_comp.0).is_some_and(|c| c.slot.is_some())
                     {
