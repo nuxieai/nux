@@ -2826,17 +2826,23 @@ impl Scene {
         if asleep {
             self.motions
                 .reset_asleep_follow_haptics(&self.tree, &mut self.haptics);
-            self.shaders.release_asleep_targets_into_pool(
-                &self.tree,
-                Some(self.draw_order.output_pool_mut()),
-            );
-            self.filters.release_asleep_targets_into_pool(
-                &self.tree,
-                Some(self.draw_order.output_pool_mut()),
-            );
-            if !self.has_awake_offscreen_consumer() {
+            let full_sleep = !self.has_awake_offscreen_consumer();
+            if full_sleep {
+                self.shaders.release_asleep_targets(&self.tree);
+                self.filters
+                    .release_asleep_targets_into_pool_with_mode(&self.tree, None, true);
                 self.draw_order.clear_target_pool();
                 self.filters.release_scratch();
+            } else {
+                self.shaders.release_asleep_targets_into_pool(
+                    &self.tree,
+                    Some(self.draw_order.output_pool_mut()),
+                );
+                self.filters.release_asleep_targets_into_pool_with_mode(
+                    &self.tree,
+                    Some(self.draw_order.output_pool_mut()),
+                    false,
+                );
             }
             self.filters.sweep_dead_canvas_caches_if_evicted();
             self.shaders.sweep_dead_canvas_caches_if_evicted();
@@ -10064,6 +10070,8 @@ impl Scene {
 
         if batch_any_node_slept {
             if !self.has_awake_offscreen_consumer() {
+                self.filters
+                    .release_asleep_targets_into_pool_with_mode(&self.tree, None, true);
                 self.draw_order.clear_target_pool();
                 self.filters.release_scratch();
             }
@@ -40805,6 +40813,81 @@ mod tests {
                 0,
                 "interleaved prepare must advance scratch frame counter so idle scratch evicts at TTL"
             );
+        }
+
+        // --- 18. Regression (Round 3 P2 #4): Filter sleep cleanup decouples partial vs full sleep
+        //         from unrelated static cached filters! ---
+        {
+            let mut sl_scene = Scene::with_size(300.0, 200.0);
+            sl_scene.set_pixel_ratio(1.0);
+            sl_scene.register_named_image(1, "sl_static", StubImg::new(64, 64));
+            let mut bsl = NxcbBuilder::new();
+            // Branch 1: cached static filtered image (id 10, filter id 12).
+            bsl.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 64.0)
+                .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 64.0)
+                .set_unsigned(ObjectRef::Id(11), css_keys::OVERFLOW_X, 2)
+                .set_unsigned(ObjectRef::Id(11), css_keys::OVERFLOW_Y, 2)
+                .create(12, TYPE_BOX_FILTER, Some(ObjectRef::Id(10)), None)
+                .set_number(ObjectRef::Id(12), PROP_FILTER_SATURATE, 0.7)
+                .create(13, TYPE_IMAGE, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(13), PROP_IMAGE_ASSET_ID, 1)
+                .create(14, TYPE_LAYOUT_PARTICIPANT, Some(ObjectRef::Id(13)), None)
+                .create(15, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(13)), None)
+                .set_unsigned(ObjectRef::Id(15), css_keys::WIDTH_KIND, 2)
+                .set_number(ObjectRef::Id(15), css_keys::WIDTH_KIND + 1, 100.0)
+                .set_unsigned(ObjectRef::Id(15), css_keys::HEIGHT_KIND, 2)
+                .set_number(ObjectRef::Id(15), css_keys::HEIGHT_KIND + 1, 100.0)
+                // Branch 2: transient pooled vector blur (id 20, filter id 22).
+                .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+                .set_unsigned(ObjectRef::Id(21), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 64.0)
+                .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 64.0)
+                .create(22, TYPE_BOX_FILTER, Some(ObjectRef::Id(20)), None)
+                .set_number(ObjectRef::Id(22), PROP_FILTER_BLUR, 8.0)
+                .create(23, TYPE_FILL, Some(ObjectRef::Id(20)), None)
+                .create(24, TYPE_SOLID_COLOR, Some(ObjectRef::Id(23)), None)
+                .set_color(ObjectRef::Id(24), PROP_SOLID_COLOR_VALUE, 0xFF44_99EE);
+            sl_scene.apply_command_buffer(&bsl.finish()).expect("sl scene");
+            sl_scene.advance(0.0);
+
+            let mut sl_factory = CountingOreFactory::new();
+            let s0 = sl_scene.draw(&mut renderer, &mut sl_factory);
+            assert_eq!(s0.draw.filters_applied, 2);
+            let trans_fid = FilterId(
+                sl_scene
+                    .tree
+                    .payload(sl_scene.resolve_ref(ObjectRef::Id(22)).expect("f22")),
+            );
+            assert!(
+                sl_scene.filters.entry_has_gpu_resources(trans_fid),
+                "transient blur filter must own UBOs/BGs after draw"
+            );
+
+            // Partial sleep: sleep ONLY the transient branch while static branch 10 stays awake.
+            // Transient filter UBOs/BGs MUST stay warm even though unrelated static cache exists!
+            assert!(sl_scene.set_sleep(ObjectRef::Id(20), true));
+            assert!(
+                sl_scene.filters.entry_has_gpu_resources(trans_fid),
+                "partial sleep must NOT wipe transient filter UBOs/BGs just because an unrelated static filter exists"
+            );
+
+            // Full sleep: sleep the last remaining consumer (branch 10) -> ALL sleeping filter
+            // GPU resources (including transient UBOs/BGs) MUST be cleared completely!
+            assert!(sl_scene.set_sleep(ObjectRef::Id(10), true));
+            assert!(
+                !sl_scene.filters.entry_has_gpu_resources(trans_fid),
+                "full sleep must clear transient filter UBOs/BGs even when retained_bytes() == 0"
+            );
+            assert_eq!(sl_scene.draw_order.target_pool().retained_count(), 0);
+            assert_eq!(sl_scene.draw_order.output_pool().retained_count(), 0);
         }
     }
 
