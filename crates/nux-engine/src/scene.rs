@@ -41194,6 +41194,64 @@ mod tests {
             drop(g_ov_a);
             tok_ov_c.mark_committed();
             drop(g_ov_c);
+
+            // Direct retained-target rewrite regression (Round 2 P1):
+            // Warm static filter hit -> mutate saturation (SAME exact 80x80 dims!)
+            // -> redraw in the SAME open deferred frame! `apply_retained_target_decision_with_pool`
+            // MUST NOT rewrite the leased backing in place; it must detach the old
+            // canvas into `output_pool.in_use` and render Draw 2 into a DISTINCT canvas!
+            let mut wake_rewrite = NxcbBuilder::new();
+            wake_rewrite
+                .sleep(false, &[ObjectRef::Id(10)])
+                .sleep(true, &[ObjectRef::Id(20)]);
+            alias_scene
+                .apply_command_buffer(&wake_rewrite.finish())
+                .expect("wake rewrite");
+            alias_scene.advance(0.0);
+            let g_rw0 = nux_render_api::DeferredFrameProducerGuard::new();
+            let tok_rw0 = g_rw0.token();
+            *d_fac.commit_token.borrow_mut() = Some(Arc::clone(&tok_rw0));
+            let _ = alias_scene.draw(&mut renderer, &mut d_fac);
+            g_rw0.finish(true);
+
+            // Open deferred frame `tok_rw1`: Draw 1 hits warm static cache (`rw_ptr_1`),
+            // then mutate `saturate` (same exact 80x80 size) and Draw 2 (`rw_ptr_2`).
+            let g_rw1 = nux_render_api::DeferredFrameProducerGuard::new();
+            let tok_rw1 = g_rw1.token();
+            *d_fac.commit_token.borrow_mut() = Some(Arc::clone(&tok_rw1));
+            d_fac.drawn_canvas_ptrs.borrow_mut().clear();
+            let st_rw1 = alias_scene.draw(&mut renderer, &mut d_fac);
+            assert_eq!(st_rw1.draw.static_filter_cache_hits, 1);
+            let rw_ptr_1 = *d_fac
+                .drawn_canvas_ptrs
+                .borrow()
+                .last()
+                .expect("Draw 1 warm hit must record drawn canvas");
+
+            let mut mut_sat = NxcbBuilder::new();
+            mut_sat.set_number(ObjectRef::Id(12), PROP_FILTER_SATURATE, 0.25);
+            alias_scene
+                .apply_command_buffer(&mut_sat.finish())
+                .expect("mutate saturate");
+            alias_scene.advance(0.0);
+            d_fac.drawn_canvas_ptrs.borrow_mut().clear();
+            let st_rw2 = alias_scene.draw(&mut renderer, &mut d_fac);
+            assert_eq!(st_rw2.draw.filters_applied, 1);
+            assert_eq!(st_rw2.draw.static_filter_cache_hits, 0);
+            let rw_ptr_2 = *d_fac
+                .drawn_canvas_ptrs
+                .borrow()
+                .last()
+                .expect("Draw 2 mutated filter must record drawn canvas");
+            assert_ne!(
+                rw_ptr_2, rw_ptr_1,
+                "mutating and redrawing a warm static filter in the same open deferred frame MUST detach the in-flight backing instead of rewriting it in place"
+            );
+            assert!(
+                alias_scene.draw_order.output_pool().in_use_count() >= 1,
+                "detached in-flight retained backing must remain pinned in output_pool.in_use until tok_rw1 commits"
+            );
+            g_rw1.finish(true);
         }
 
         // --- 20. Regression (Bug #1 P1 — static shader): Deferred warm static shader
@@ -41365,8 +41423,55 @@ mod tests {
                 filter_out_ptr, cached_shader_ptr,
                 "warm static shader canvas recycled mid-frame must NEVER be aliased before deferred commit"
             );
-            tok1.mark_committed();
-            drop(g1);
+            g1.finish(true);
+
+            // Direct retained-target rewrite regression on static shader (Round 2 P1):
+            // Warm static shader hit -> dirty shader (same 80x80 dims!) -> redraw in
+            // the SAME open deferred frame MUST detach the leased front canvas instead
+            // of rewriting it in place!
+            let mut wake_sh = NxcbBuilder::new();
+            wake_sh
+                .sleep(false, &[ObjectRef::Id(10)])
+                .sleep(true, &[ObjectRef::Id(20)]);
+            sh_scene
+                .apply_command_buffer(&wake_sh.finish())
+                .expect("wake shader");
+            sh_scene.advance(0.0);
+            let g_sh0 = nux_render_api::DeferredFrameProducerGuard::new();
+            *sh_fac.commit_token.borrow_mut() = Some(g_sh0.token());
+            let _ = sh_scene.draw(&mut renderer, &mut sh_fac);
+            g_sh0.finish(true);
+
+            let g_sh1 = nux_render_api::DeferredFrameProducerGuard::new();
+            *sh_fac.commit_token.borrow_mut() = Some(g_sh1.token());
+            sh_fac.reset_counters();
+            let _ = sh_scene.draw(&mut renderer, &mut sh_fac);
+            assert_eq!(sh_fac.ore_passes.get(), 0, "Draw 1 must hit static shader cache");
+            let sh_ptr_1 = Rc::as_ptr(
+                sh_scene
+                    .shaders
+                    .shader(shader_id)
+                    .and_then(|e| e.surface_state.current_canvas())
+                    .expect("static shader front canvas"),
+            ) as usize;
+            // Mark shader dirty (e.g. uniform change at same exact 80x80 dims) and redraw!
+            if let Some(e) = sh_scene.shaders.shader_mut(shader_id) {
+                e.dirty = true;
+            }
+            let _ = sh_scene.draw(&mut renderer, &mut sh_fac);
+            assert!(sh_fac.ore_passes.get() > 0, "Draw 2 must re-execute shader");
+            let sh_ptr_2 = Rc::as_ptr(
+                sh_scene
+                    .shaders
+                    .shader(shader_id)
+                    .and_then(|e| e.surface_state.current_canvas())
+                    .expect("rewritten shader front canvas"),
+            ) as usize;
+            assert_ne!(
+                sh_ptr_2, sh_ptr_1,
+                "redrawing a warm static shader in the same open deferred frame MUST detach the in-flight front canvas instead of rewriting it in place"
+            );
+            g_sh1.finish(true);
         }
 
         // --- 21. Regression (Bug #3 P2): Abandoned deferred frame MUST NOT indefinitely

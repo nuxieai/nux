@@ -234,7 +234,6 @@ impl DeferredReplayer {
         sink: &mut dyn DeferredFrameSink,
     ) {
         session.close_open_range();
-        let commit_token = session.frame_commit_token();
         let segments = session.scheduler_segments();
         let buffer = session.command_buffer();
         let buffer = buffer.lock().unwrap();
@@ -257,7 +256,7 @@ impl DeferredReplayer {
             ore.drawnTargetSize(),
             predecoded_images.as_ref(),
         );
-        commit_token.finish(ok);
+        session.finish_frame_commit(ok);
     }
     pub fn replay_frame(&mut self, frame: &DeferredFrame, sink: &mut dyn DeferredFrameSink) {
         let ok = self.replay(
@@ -274,7 +273,7 @@ impl DeferredReplayer {
             frame.ore_target_size,
             frame.predecoded_images.as_ref(),
         );
-        frame.frame_commit_token.finish(ok);
+        frame.frame_commit_guard.finish(ok);
     }
     #[allow(clippy::too_many_arguments)]
     fn replay(

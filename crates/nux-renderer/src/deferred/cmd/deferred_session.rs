@@ -201,7 +201,6 @@ pub struct SessionRouting {
     ore_tracked_offset: usize,
     pub has_ore_marker: bool,
     pub has_interleaved_ore: bool,
-    frame_commit_guard: DeferredFrameProducerGuard,
 }
 impl SessionRouting {
     pub fn new(
@@ -239,7 +238,6 @@ impl SessionRouting {
             ore_tracked_offset: 0,
             has_ore_marker: false,
             has_interleaved_ore: false,
-            frame_commit_guard: DeferredFrameProducerGuard::new(),
         }
     }
     pub fn ore_stream_offset(&self) -> u32 {
@@ -776,7 +774,6 @@ impl SessionRouting {
         self.canvases_written_since_last_ore.clear();
         self.canvases_sampled_since_last_ore.clear();
         self.unknown_canvas_since_last_ore = false;
-        self.frame_commit_guard = DeferredFrameProducerGuard::new();
     }
 }
 impl DeferredRouteHost for SessionRouting {
@@ -826,6 +823,10 @@ pub struct DeferredSession {
     // Shared only by session handles, not renderers/resources. A clone keeps
     // the session alive; dropping the last handle sends the source notice.
     attachments: Rc<SessionAttachments>,
+    // Owned exclusively by session handles (never retained screen renderers)
+    // so dropping the last `DeferredSession` immediately retires the session's
+    // recording lease while preserving guards cloned into live snapshots.
+    frame_commit_guard: Rc<RefCell<DeferredFrameProducerGuard>>,
     pub factory: Rc<RefCell<DeferredFactory>>,
     pub ore_context: Rc<RefCell<DeferredOreContext>>,
     pub routing: Rc<RefCell<SessionRouting>>,
@@ -852,6 +853,7 @@ impl Drop for DeferredSession {
             }
         }
         self.canvas_retirer.close();
+        self.frame_commit_guard.borrow().retire();
     }
 }
 impl DeferredSession {
@@ -870,6 +872,7 @@ impl DeferredSession {
         let mut out = Self {
             canvas_retirer: std::sync::Arc::new(super::deferred_canvas::CanvasRetirer::default()),
             attachments: Rc::new(SessionAttachments::default()),
+            frame_commit_guard: Rc::new(RefCell::new(DeferredFrameProducerGuard::new())),
             factory,
             ore_context: ore,
             routing,
@@ -1014,10 +1017,13 @@ impl DeferredSession {
         self.routing.borrow_mut().close_open_range();
     }
     pub(super) fn frame_commit_token(&self) -> Arc<DeferredFrameCommitToken> {
-        self.routing.borrow().frame_commit_guard.token()
+        self.frame_commit_guard.borrow().token()
     }
     pub(super) fn frame_commit_guard(&self) -> DeferredFrameProducerGuard {
-        self.routing.borrow().frame_commit_guard.clone()
+        self.frame_commit_guard.borrow().clone()
+    }
+    pub(super) fn finish_frame_commit(&self, committed: bool) {
+        self.frame_commit_guard.borrow().finish(committed);
     }
     pub fn reset_frame(&mut self) {
         {
@@ -1033,6 +1039,7 @@ impl DeferredSession {
         // Snapshot replay already took these; inline replay drops them here.
         drop(self.canvas_retirer.take());
         self.routing.borrow_mut().reset_frame();
+        *self.frame_commit_guard.borrow_mut() = DeferredFrameProducerGuard::new();
         self.canvas_renderers.borrow_mut().clear();
         // Screen recorders are kept across frames (FFI hosts hold them), so
         // their shadow is ours to clear. Canvas recorders are rebuilt above
@@ -1149,6 +1156,7 @@ impl DeferredSession {
         self.ore_context.borrow_mut().resetFrame();
         drop(self.canvas_retirer.take());
         self.routing.borrow_mut().reset_frame();
+        *self.frame_commit_guard.borrow_mut() = DeferredFrameProducerGuard::new();
         self.targets.borrow_mut().open.clear();
         self.canvas_renderers.borrow_mut().clear();
         for shadow in self.screen_shadows.borrow().values() {
