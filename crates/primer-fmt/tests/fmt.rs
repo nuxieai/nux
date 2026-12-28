@@ -868,4 +868,26 @@ source  watch(topic: string): option<string>  needs server, realtime.<topic>
     assert!(fmt_generic.starts_with("use Alpha, Beta from \"models\"\n"));
     assert!(fmt_generic.contains("source watch(topic: string): option<string> needs server, realtime.<topic>\n"));
     assert!(primer_compile::read(&fmt_generic).refusals.is_empty());
+
+    // 6. Comparison `result < 3 and count > needs` must NOT mistake `result <` for
+    //    a generic type or `>` for a generic close before `needs`.
+    let cmp_needs = "\
+event client opened()
+
+component App
+  state result = 1
+  state count = 2
+  state needs = 1
+  task show when result < 3 and count > needs key=count+1
+    change(bump)
+  on opened
+    bump
+  action bump
+    count = count + 1
+";
+    let fmt_cmp = assert_idempotent_and_compile_equivalent(cmp_needs);
+    assert!(
+        fmt_cmp.contains("  task show when result < 3 and count > needs key=count + 1\n"),
+        "expected comparison `result < 3 and count > needs` to preserve expression spacing:\n{fmt_cmp}"
+    );
 }
