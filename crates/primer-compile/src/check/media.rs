@@ -1021,7 +1021,7 @@ impl<'a> Checker<'a> {
                             if !self.meter.charge(1) {
                                 return;
                             }
-                            if pattern_matches(&case.pattern, &val) {
+                            if self.pattern_matches(&case.pattern, &val) {
                                 self.eval_send_steps(&case.steps, awaited, let_names, env, send_name, body_file, resolved_mutations, evaluated_sources, used_keys, body_cache);
                                 break;
                             }
@@ -1655,7 +1655,7 @@ impl<'a> Checker<'a> {
                         if !self.meter.charge(1) {
                             return Err(EvalError::Refused);
                         }
-                        if pattern_matches(&case.pattern, &val) {
+                        if self.pattern_matches(&case.pattern, &val) {
                             self.eval_steps(&case.steps, awaited, let_names, env, key_prefix, resource_name, call_text, body_file, used_keys, dedup_from, body_cache)?;
                             break;
                         }
@@ -2244,23 +2244,25 @@ impl<'a> Checker<'a> {
             }
             ExprKind::As(inner) => {
                 let val = self.eval_expr_at(env, inner, file, next_depth)?;
-                if matches!(expr.ty, Ty::Optional(_)) && !matches!(inner.ty, Ty::Optional(_)) {
-                    Ok(MediaValue::Some(Box::new(val)))
-                } else {
-                    match (&expr.ty, val) {
-                        (Ty::Text, MediaValue::Enum { word, .. }) => {
-                            Ok(MediaValue::Text { value: word, media_step: None })
-                        }
+                let coerce_inner = |target_ty: &Ty, v: MediaValue| -> MediaValue {
+                    match (target_ty, v) {
+                        (Ty::Text, MediaValue::Enum { word, .. }) => MediaValue::Text { value: word, media_step: None },
                         (Ty::Enum(target), MediaValue::Enum { of, word, value }) if *target != of => {
-                            let new_idx = self
-                                .sets
-                                .get(target.set)
-                                .and_then(|set| set.members.iter().position(|member| member == &word))
-                                .unwrap_or(value);
-                            Ok(MediaValue::Enum { of: *target, value: new_idx, word })
+                            let new_idx = self.member_of(*target, &word).unwrap_or(value);
+                            MediaValue::Enum { of: *target, value: new_idx, word }
                         }
-                        (_, other) => Ok(other),
+                        (_, other) => other,
                     }
+                };
+                match (&expr.ty, &inner.ty) {
+                    (Ty::Optional(target_inner), other) if !matches!(other, Ty::Optional(_)) => {
+                        Ok(MediaValue::Some(Box::new(coerce_inner(target_inner, val))))
+                    }
+                    (Ty::Optional(target_inner), Ty::Optional(_)) => match val {
+                        MediaValue::Some(boxed) => Ok(MediaValue::Some(Box::new(coerce_inner(target_inner, *boxed)))),
+                        other => Ok(other),
+                    },
+                    (target_ty, _) => Ok(coerce_inner(target_ty, val)),
                 }
             }
             ExprKind::Unwrap(inner) => match self.eval_expr_at(env, inner, file, next_depth)? {
@@ -2296,7 +2298,7 @@ impl<'a> Checker<'a> {
                     if !self.meter.charge(1) {
                         return Err(EvalError::Refused);
                     }
-                    if pattern_matches(&case.pattern, &subject) {
+                    if self.pattern_matches(&case.pattern, &subject) {
                         let mut next_env = self.clone_media_env(env, true)?;
                         if let Some(id) = case.declares {
                             let inner = match subject {
@@ -9668,11 +9670,25 @@ fn allocate_media_key(used_keys: &mut HashMap<String, usize>, prefix: &str, step
     }
 }
 
-fn pattern_matches(pattern: &Pattern, value: &MediaValue) -> bool {
-    match pattern {
-        Pattern::None | Pattern::NotGiven => matches!(value, MediaValue::None),
-        Pattern::Else => true,
-        Pattern::Enum { of, values } => matches!(value, MediaValue::Enum { of: val_of, value: pos, .. } if val_of == of && values.contains(pos)),
+impl<'a> Checker<'a> {
+    fn pattern_matches(&self, pattern: &Pattern, value: &MediaValue) -> bool {
+        match pattern {
+            Pattern::None | Pattern::NotGiven => matches!(value, MediaValue::None),
+            Pattern::Else => true,
+            Pattern::Enum { of, values } => match value {
+                MediaValue::Enum { of: val_of, value: pos, word } => {
+                    if val_of == of {
+                        values.contains(pos)
+                    } else {
+                        self.member_of(*of, word).is_some_and(|mapped| values.contains(&mapped))
+                    }
+                }
+                MediaValue::Text { value: word, .. } => {
+                    self.member_of(*of, word).is_some_and(|mapped| values.contains(&mapped))
+                }
+                _ => false,
+            },
+        }
     }
 }
 

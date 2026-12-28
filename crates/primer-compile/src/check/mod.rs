@@ -2535,7 +2535,6 @@ pub(super) enum GraphicsContract {
 #[derive(Debug, Clone)]
 enum AliasState {
     Pending,
-    Visiting,
     Resolved(Option<Ty>),
 }
 
@@ -4834,11 +4833,7 @@ impl<'a> Checker<'a> {
 
     /// Phase 4: every declared type, then the loops among shapes.
     fn resolve(&mut self) {
-        if !self.type_aliases.is_empty() {
-            for alias in self.meter.each(0..self.type_aliases.len()) {
-                let _ = self.resolve_type_alias(alias, None);
-            }
-        }
+        self.resolve_type_aliases();
         for shape in self.meter.each(0..self.shapes.len()) {
             let Some((file, syntax)) = self.shapes.get(shape).map(|info| (info.file, info.syntax)) else { continue };
             let (fields, by_name) = self.fields(Site::File(file), &syntax.fields, TypeAt::Field);
@@ -6835,11 +6830,14 @@ impl<'a> Checker<'a> {
                 match found {
                     Found::Item(Item::Shape(shape)) => Some(Ty::Shape(ShapeId(shape))),
                     Found::Item(Item::TypeAlias(alias)) => {
-                        let resolved = self.resolve_type_alias(alias, Some((file, ty.span)))?;
+                        let resolved = match self.type_aliases.get(alias).map(|info| &info.state) {
+                            Some(AliasState::Resolved(Some(resolved))) => resolved.clone(),
+                            _ => return None,
+                        };
                         if !self.validate_alias_ty(file, mark, &resolved, allow) {
                             return None;
                         }
-                        Some(resolved)
+                        self.nested(file, ty.span, resolved)
                     }
                     Found::Item(Item::Broken) => None,
                     // A location, in any program.
@@ -6952,37 +6950,70 @@ impl<'a> Checker<'a> {
         None
     }
 
-    /// Resolves a structural `type` alias once, detecting direct and indirect
-    /// alias cycles (`type.recursive_alias`).
+    /// Resolves all top-level `type` aliases iteratively in dependency order
+    /// via [`graph::walk`], refusing direct and indirect cycles
+    /// (`type.recursive_alias`) without recursing across alias chains.
     #[inline(never)]
-    fn resolve_type_alias(&mut self, id: usize, use_site: Option<(usize, Span)>) -> Option<Ty> {
-        self.meter.charge(1);
-        let Some(info) = self.type_aliases.get(id) else {
-            return None;
-        };
-        match &info.state {
-            AliasState::Resolved(resolved) => return resolved.clone(),
-            AliasState::Visiting => {
-                let name = info.syntax.name.text.clone();
-                let (file, at) = use_site.unwrap_or((info.file, info.syntax.is.span));
-                let message = format!("`{name}` refers to itself through a `{}` alias cycle", words::TYPE);
-                self.refuse(file, at, ids::TYPE_RECURSIVE_ALIAS, message, ids::TYPE_RECURSIVE_ALIAS.remedy());
-                return None;
-            }
-            AliasState::Pending => {}
+    fn resolve_type_aliases(&mut self) {
+        let count = self.type_aliases.len();
+        if count == 0 {
+            return;
         }
-        let (file, syntax) = {
-            let Some(info) = self.type_aliases.get_mut(id) else {
-                return None;
+        self.meter.charge(count);
+        let mut edges: Vec<Vec<Edge>> = vec![Vec::new(); count]; // unmetered: charged above, a slot for each alias
+        for alias in self.meter.each(0..count) {
+            let Some((file, syntax)) = self.type_aliases.get(alias).map(|info| (info.file, info.syntax)) else {
+                continue;
             };
-            info.state = AliasState::Visiting;
-            (info.file, info.syntax)
-        };
-        let resolved = self.declared(Site::File(file), &syntax.is, syntax.is.span, Allow::alias());
-        if let Some(info) = self.type_aliases.get_mut(id) {
-            info.state = AliasState::Resolved(resolved.clone());
+            let cx = self.cx(Site::File(file));
+            let mut work: Vec<&syn::Type> = vec![&syntax.is];
+            let mut out = Vec::new();
+            while let Some(node) = work.pop() {
+                if !self.meter.charge(1) {
+                    break;
+                }
+                match &node.kind {
+                    syn::TypeKind::Named(name) => {
+                        if let Found::Item(Item::TypeAlias(to)) = self.find(&cx, name.as_str(), Space::Type) {
+                            out.push(Edge { to, at: node.span });
+                        }
+                    }
+                    syn::TypeKind::List(inner) | syn::TypeKind::Optional(inner) => work.push(inner),
+                    syn::TypeKind::Action(Some(takes)) => work.push(takes),
+                    syn::TypeKind::Map { key, value } => {
+                        work.push(value);
+                        work.push(key);
+                    }
+                    syn::TypeKind::Enum(_) | syn::TypeKind::Action(None) => {}
+                }
+            }
+            if let Some(slot) = edges.get_mut(alias) {
+                *slot = out;
+            }
         }
-        resolved
+        let walked = graph::walk(&edges, self.meter);
+        for (from, edge) in self.meter.each(walked.loops) {
+            let Some(info) = self.type_aliases.get_mut(from) else { continue };
+            if matches!(info.state, AliasState::Resolved(_)) {
+                continue;
+            }
+            let file = info.file;
+            let name = info.syntax.name.text.clone();
+            info.state = AliasState::Resolved(None);
+            let message = format!("`{name}` refers to itself through a `{}` alias cycle", words::TYPE);
+            self.refuse(file, edge.at, ids::TYPE_RECURSIVE_ALIAS, message, ids::TYPE_RECURSIVE_ALIAS.remedy());
+        }
+        for alias in self.meter.each(walked.order) {
+            let Some((file, syntax)) = self.type_aliases.get(alias).and_then(|info| {
+                matches!(info.state, AliasState::Pending).then_some((info.file, info.syntax))
+            }) else {
+                continue;
+            };
+            let resolved = self.declared(Site::File(file), &syntax.is, syntax.is.span, Allow::alias());
+            if let Some(info) = self.type_aliases.get_mut(alias) {
+                info.state = AliasState::Resolved(resolved);
+            }
+        }
     }
 
     /// Re-validates placement constraints (`Router`, `Entry`, `Location`,
@@ -7256,7 +7287,7 @@ impl<'a> Checker<'a> {
             let file = info.file;
             let mut found = Vec::new();
             for (field, syntax) in self.meter.each(info.fields.iter().zip(&info.syntax.fields)) {
-                self.entry_mapped(&field.ty, &syntax.is, syntax.is.span, false, &mut found);
+                self.entry_mapped(&field.ty, Some(&syntax.is), syntax.is.span, false, &mut found);
             }
             for at in self.meter.each(found) {
                 self.handed_refused(file, at, false, Handed::Held);
@@ -7266,17 +7297,25 @@ impl<'a> Checker<'a> {
 
     /// Where `syntax`, written as `ty` in a shape's field and marked at
     /// `mark` ([`held_mark`]), holds a shape that holds an entry as a
-    /// map's value (`held`), or inside one.
-    fn entry_mapped(&self, ty: &Ty, syntax: &syn::Type, mark: Span, held: bool, found: &mut Vec<Span>) {
+    /// map's value (`held`), or inside one (including through `type` aliases).
+    fn entry_mapped(&self, ty: &Ty, syntax: Option<&syn::Type>, mark: Span, held: bool, found: &mut Vec<Span>) {
         if !self.meter.charge(1) {
             return;
         }
-        match (ty, &syntax.kind) {
+        match (ty, syntax.map(|node| &node.kind)) {
             (Ty::Shape(ShapeId(shape)), _) if held && self.shape_entries.get(*shape).copied().unwrap_or(false) => found.push(mark),
-            (Ty::List(inner), syn::TypeKind::List(written)) | (Ty::Optional(inner), syn::TypeKind::Optional(written)) => {
-                self.entry_mapped(inner, written, held_mark(syntax, mark, written), held, found);
+            (Ty::List(inner), Some(syn::TypeKind::List(written))) | (Ty::Optional(inner), Some(syn::TypeKind::Optional(written))) => {
+                if let Some(outer) = syntax {
+                    self.entry_mapped(inner, Some(written), held_mark(outer, mark, written), held, found);
+                }
             }
-            (Ty::Map { value, .. }, syn::TypeKind::Map { value: written, .. }) => self.entry_mapped(value, written, held_mark(syntax, mark, written), true, found),
+            (Ty::Map { value, .. }, Some(syn::TypeKind::Map { value: written, .. })) => {
+                if let Some(outer) = syntax {
+                    self.entry_mapped(value, Some(written), held_mark(outer, mark, written), true, found);
+                }
+            }
+            (Ty::List(inner) | Ty::Optional(inner), _) => self.entry_mapped(inner, None, mark, held, found),
+            (Ty::Map { value, .. }, _) => self.entry_mapped(value, None, mark, true, found),
             _ => {}
         }
     }
