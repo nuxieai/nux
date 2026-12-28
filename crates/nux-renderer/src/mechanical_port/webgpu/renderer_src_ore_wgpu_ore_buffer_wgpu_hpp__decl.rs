@@ -144,6 +144,12 @@ impl BufferApi for BufferWGPU {
     fn update(&self, data: &[u8], size: u32, offset: u32) -> Result<(), BufferUpdateError> {
         super::ore_buffer_wgpu_impl::update(self, data, size, offset)
     }
+    fn nativeBackingCount(&self) -> usize {
+        super::ore_buffer_wgpu_impl::nativeBackingCount(self)
+    }
+    fn projectedBackingCountAfterUpdate(&self) -> usize {
+        super::ore_buffer_wgpu_impl::projectedBackingCountAfterUpdate(self)
+    }
 }
 
 pub(crate) const SOURCE_CLASS_COUNT: usize = 3;

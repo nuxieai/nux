@@ -3310,4 +3310,112 @@ fn scene3d_deferred_replay_multi_draw_dynamic_ubo_slab_zero_warm_allocs_and_dist
         SCENE3D_UBO_RING_SLOTS,
         "220 draws across 10 deferred frames must allocate exactly {SCENE3D_UBO_RING_SLOTS} Group 0 BindGroups total"
     );
+
+    // Phase 2: Abandoning a deferred frame during ring warmup (e.g. skipping replay of
+    // Frame 1 so its `MakeBuffer` and `MakeBindGroup` commands never reach the GPU) MUST
+    // evict those uncommitted slab chunks & BindGroups and rebuild them cleanly when the
+    // ring wraps back to that slot (Frame 4+), with ZERO dropped passes!
+    let mut session2 = DeferredSession::with_caps(caps);
+    let host2: DeferredCanvasHostHandle = Rc::new(RefCell::new(SessionCanvasHost {
+        session: session2.clone(),
+    }));
+    let mut factory2 = SessionFactory {
+        session: session2.clone(),
+        host: host2,
+    };
+    let saw_dyn2 = Rc::new(Cell::new(false));
+    let slab_allocs2 = Rc::new(Cell::new(0usize));
+    let bg0_allocs2 = Rc::new(Cell::new(0usize));
+    let buffers_by_id2 = Rc::new(RefCell::new(HashMap::new()));
+    let bg0_map2 = Rc::new(RefCell::new(HashMap::new()));
+    let draws2 = Rc::new(RefCell::new(Vec::new()));
+    let replay_ore2: OreContextHandle = Rc::new(RefCell::new(SlabReplaySpy {
+        base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+        next_id: 1,
+        saw_dynamic_group0_layout: Rc::clone(&saw_dyn2),
+        slab_allocs: Rc::clone(&slab_allocs2),
+        bg0_allocs: Rc::clone(&bg0_allocs2),
+        buffers_by_id: Rc::clone(&buffers_by_id2),
+        bg0_map: Rc::clone(&bg0_map2),
+        draws: Rc::clone(&draws2),
+    }));
+    let mut sink2 = ReplaySink {
+        factory: PersistentFactory::new(NullFactory::new()),
+        ore: replay_ore2,
+    };
+    let mut replayer2 = DeferredReplayer::default();
+
+    let mut scene2 = Scene::with_size(256.0, 256.0);
+    scene2.register_script_bytecode(30, "s3d_220_draws.luau", compile_luau(&s3d_script));
+    let mut b2 = NxcbBuilder::new();
+    b2.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+        .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+        .set_number(
+            ObjectRef::Id(2),
+            css_keys::WIDTH_KIND.saturating_add(1),
+            256.0,
+        )
+        .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+        .set_number(
+            ObjectRef::Id(2),
+            css_keys::HEIGHT_KIND.saturating_add(1),
+            256.0,
+        )
+        .create(3, TYPE_SCENE3D, Some(ObjectRef::Id(1)), None)
+        .set_unsigned(ObjectRef::Id(3), PROP_SCENE3D_SCRIPT_ASSET_ID, 30);
+    scene2
+        .apply_command_buffer(&b2.finish())
+        .expect("mount phase 2 220-draw scene3d");
+
+    for frame in 0..8usize {
+        draws2.borrow_mut().clear();
+        let slabs_before = slab_allocs2.get();
+        let bg0_before = bg0_allocs2.get();
+
+        let _ = scene2.step(0.016);
+        {
+            let mut renderer = session2.make_screen_renderer(0);
+            let _ = scene2.draw(renderer.as_mut(), &mut factory2);
+        }
+        let out_frame = take_frame(&mut session2);
+        if frame == 1 {
+            // Abandon Frame 1 during ring warmup: never replay it (commit token stays `false`).
+            assert!(
+                !out_frame.frame_commit_token.load(Ordering::Acquire),
+                "abandoned frame 1 commit token must remain false"
+            );
+            continue;
+        }
+        replayer2.replay_frame(&out_frame, &mut sink2);
+        assert!(
+            out_frame.frame_commit_token.load(Ordering::Acquire),
+            "replayed frame {frame} must commit cleanly"
+        );
+        let frame_draws = draws2.borrow();
+        assert_eq!(
+            frame_draws.len(),
+            ENTITY_COUNT,
+            "frame {frame} after abandoned frame 1 must replay all {ENTITY_COUNT} draws without dropping the pass"
+        );
+        // Once all 3 ring slots have committed (Frame 0 -> slot 0, Frame 2 -> slot 2,
+        // Frame 4 -> rebuilt slot 1), Frames 5+ must hit 0 warm slab/BG allocations!
+        if frame >= 5 {
+            assert_eq!(
+                slab_allocs2.get(),
+                slabs_before,
+                "frame {frame} must perform 0 warm slab allocs once abandoned slot 1 has been rebuilt"
+            );
+            assert_eq!(
+                bg0_allocs2.get(),
+                bg0_before,
+                "frame {frame} must perform 0 warm bg0 allocs once abandoned slot 1 has been rebuilt"
+            );
+        }
+    }
+    assert_eq!(
+        slab_allocs2.get(),
+        SCENE3D_UBO_RING_SLOTS,
+        "replayed session after abandoned frame 1 must allocate exactly {SCENE3D_UBO_RING_SLOTS} committed slabs"
+    );
 }
