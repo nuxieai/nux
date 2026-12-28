@@ -2226,3 +2226,131 @@ test "primary completes"
     }
 }
 
+/// Regression (Wave 4B Round 1 P2 #1 & #2):
+/// 1. Unrelated background read failing while startup is still waiting on another
+///    pending read (empty nav stack, other pending call in-flight) must NOT emit
+///    a false `blocking_read_failure` warning.
+/// 2. Fully transparent text (`color="#00000000"`) must NOT count as visible
+///    fallback content on a blank screen.
+#[test]
+fn startup_concurrent_read_is_not_blocking_and_transparent_text_is_excluded() {
+    // (a) Darkroom-style startup: `product` fails while `gate` is still pending
+    //     before the initial route is pushed -> `info`, not `warning`.
+    let startup_pr = r#"
+use product from "nux/store"
+
+shape Gate
+  ready: boolean
+
+source check_gate(): Gate  needs client
+
+routes nav
+  welcome "/"
+
+event client opened()
+
+component App
+  resource yearly = product(ios="app.yearly")
+  resource gate = check_gate()
+  state started = false
+
+  on opened
+    start
+
+  action start
+    started = true
+
+  task route_in when started and not pending(gate) and depth(nav) == 0 needs ui
+    change(open_welcome)
+
+  action open_welcome
+    nav = push(nav, path("welcome"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "welcome"
+        Welcome(price=yearly.price == "" ? "$9.99" : yearly.price)
+
+component Welcome
+  props
+    price: string
+
+  view
+    column
+      text price id="price"
+"#;
+    let startup_test = r#"
+test "startup waits on gate then shows welcome"
+  event opened
+  check_gate answers ready=true
+  expect route welcome
+"#;
+    let files_a = [("main.pr", startup_pr), ("main.test.pr", startup_test)];
+    let built_a = compile_and_assert_passing(&files_a);
+    let report_a = explore_folder(&built_a, &files_a, ROOT, None, ExploreOptions::default());
+    assert!(
+        !report_a.findings.iter().any(|f| {
+            f.category == ExploreCategory::BlockingReadFailure
+                && matches!(
+                    &f.kind,
+                    ExploreFindingKind::SilentTransportFailure { extern_name, .. }
+                    if extern_name == "product"
+                )
+        }),
+        "unrelated `product` read during transient startup wait must not emit blocking_read_failure: {:#?}",
+        report_a.findings
+    );
+
+    // (b) Fully transparent text (`color=#00000000`) must not mask a blank screen.
+    let transparent_pr = r##"
+shape Profile
+  name: string
+
+source load_profile(): Profile  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource profile = load_profile()
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(name=profile.name)
+
+component Home
+  props
+    name: string
+
+  view
+    column
+      text "Hidden" color=#00000000
+      text name id="name"
+"##;
+    let route_test = r#"
+test "opens home"
+  event opened
+  expect route home
+"#;
+    let files_b = [("main.pr", transparent_pr), ("main.test.pr", route_test)];
+    let built_b = compile_and_assert_passing(&files_b);
+    let report_b = explore_folder(&built_b, &files_b, ROOT, None, ExploreOptions::default());
+    assert_eq!(
+        report_b.findings.len(),
+        1,
+        "transparent `#00000000` text must not mask blank screen: {:#?}",
+        report_b.findings
+    );
+    assert_eq!(report_b.findings[0].severity, ExploreSeverity::Warning);
+    assert_eq!(report_b.findings[0].category, ExploreCategory::BlockingReadFailure);
+}
+
