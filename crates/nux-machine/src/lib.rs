@@ -65,7 +65,7 @@ pub use effect::{
     CallId, CommandValue, DropExit, Effect, Ending, HapticPreset, Id, MAX_HAPTICS_PER_STEP, NoteId, NoteKind,
     ObjectRef, SentId, Write,
 };
-pub use eval::{Request, Trip, TripKind, TripSentence};
+pub use eval::{QueryMask, Request, Trip, TripKind, TripSentence};
 pub use event::{Event, EventKind, Failure, FailureCode, GivenValue, Heard, Instance, Key, Moment, ReadAnswer, Reply, Side, Step, WebReturnMode};
 pub use events::{
     ASSIGNED, CUSTOMER_UPDATED, EXPERIMENTS, EXPOSED, HOLDOUT_VARIANT_ID, PlanExperiment, PlanExperimentVariant, Prop, SET, Tracked, UNSET,
@@ -96,7 +96,7 @@ pub use step::{
 pub use made::{made_object_id, presentation_source_id};
 pub use view::{
     CarryCurveKey, CarryDefKey, CarryDefs, CarryEasing, CarryTrack, CarryTrackKey, CarryValue, ComponentView, Environment, InstanceView, Left, LiveMotion, Nested, Place,
-    RowItem, SilencedTransition, View, component_initial_slots_and_props, component_view, find_for_row, follow_component_view, for_region_rows, initial_view, initial_writes, nested_placement_props, nested_placement_props_compact, region_target_arm, route_prop_values, settle, settle_work,
+    RowItem, SilencedTransition, View, component_initial_slots_and_props, component_view, find_for_row, follow_component_view, for_region_rows, initial_view, initial_writes, nested_placement_props, nested_placement_props_compact, region_target_arm, route_prop_values, settle, settle_work, view_with_masked_queries,
 };
 pub use tally::{COUNT, Folded, FoldedAt, Item, PERSON, TRACK, Tally, Told, Track, count_of, plan_counts, raw_tracked_name, tracked_name};
 pub use transaction::{Outcome, run_action};

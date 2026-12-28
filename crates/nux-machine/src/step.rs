@@ -486,6 +486,7 @@ pub fn scene_reach(plan: &Plan, record: &Record, view: View, event: &Event) -> R
     let root = Root {
         record: &record,
         now: event.now,
+        query_mask: crate::eval::QueryMask::NONE,
     };
     let instance = view.instances.get(position);
     let place = instance.map(|view| view.place).unwrap_or_default();
@@ -2260,6 +2261,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
             root: Root {
                 record: &self.record,
                 now: self.now,
+                query_mask: crate::eval::QueryMask::NONE,
             },
             changed: core::mem::take(&mut self.changed),
             stored: self.stored.take(),
@@ -2298,6 +2300,7 @@ impl<'p, 'o> Stepping<'p, 'o> {
         let root = Root {
             record: &self.record,
             now: self.now,
+            query_mask: crate::eval::QueryMask::NONE,
         };
         // The settled view has one entry per presented instance, in order.
         let index = self.view.instances.iter().position(|view| view.instance == presented.instance);

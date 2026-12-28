@@ -651,6 +651,7 @@ impl State {
             }),
             environment: None,
             settled_presentations: &self.settled_presentations,
+            query_mask: crate::eval::QueryMask::NONE,
         }
     }
 }
@@ -699,6 +700,31 @@ impl State {
         budget: &mut Budget,
     ) -> RunResult<()> {
         let derived = recompute(t, self, Total(self.slot_size), env, stamp, budget)?;
+        self.swap_derived(derived);
+        Ok(())
+    }
+
+    /// Work every derive out again over the slots with an optional pure
+    /// inspection [`crate::eval::QueryMask`].
+    pub(crate) fn rework_with_mask(
+        &mut self,
+        t: &Tables,
+        env: Option<Env<'_>>,
+        stamp: bool,
+        mask: crate::eval::QueryMask,
+        budget: &mut Budget,
+    ) -> RunResult<()> {
+        let (derived, _) = recompute_rows_with_mask(
+            t,
+            self,
+            Total(self.slot_size),
+            env,
+            stamp,
+            false,
+            None,
+            mask,
+            budget,
+        )?;
         self.swap_derived(derived);
         Ok(())
     }
@@ -925,11 +951,36 @@ struct NotKnown {
 fn recompute_rows(
     t: &Tables,
     state: &State,
+    total: Total,
+    env: Option<Env<'_>>,
+    stamp: bool,
+    judging: bool,
+    landing: Option<Landing<'_>>,
+    budget: &mut Budget,
+) -> RunResult<(Derived, NotKnown)> {
+    recompute_rows_with_mask(
+        t,
+        state,
+        total,
+        env,
+        stamp,
+        judging,
+        landing,
+        crate::eval::QueryMask::NONE,
+        budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recompute_rows_with_mask(
+    t: &Tables,
+    state: &State,
     mut total: Total,
     env: Option<Env<'_>>,
     stamp: bool,
     judging: bool,
     mut landing: Option<Landing<'_>>,
+    query_mask: crate::eval::QueryMask,
     budget: &mut Budget,
 ) -> RunResult<(Derived, NotKnown)> {
     // The stamps are one per derive row (checked when a record loads).
@@ -967,6 +1018,7 @@ fn recompute_rows(
                 reads_not_known: &not_known.reads,
                 world: env.map(|env| World { env, stamps: &stamps }),
                 settled_presentations: &state.settled_presentations,
+                query_mask,
                 ..Reads::NOTHING
             };
             let (worked, worked_seen, read_seen, unknown) = match arguments(t, id, read, &reads, budget) {
@@ -1005,6 +1057,7 @@ fn recompute_rows(
                 reads_not_known: &not_known.reads,
                 world: env.map(|env| World { env, stamps: &stamps }),
                 settled_presentations: &state.settled_presentations,
+                query_mask,
                 ..Reads::NOTHING
             };
             let out = evaluate_body_and_spend(t, derive.body, &reads, body, budget)?;

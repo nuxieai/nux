@@ -72,6 +72,12 @@ pub(crate) struct ReportOptions {
     /// Publish-time `nuxie/media` steps captured from the resolved-media compile
     /// (with `file` resolved to include `.pr` when present in the folder).
     pub(crate) media_steps: Vec<MediaStep>,
+    /// Optional bounded failure-path exploration report (`nux test --explore`).
+    pub(crate) explore_report: Option<nux_standalone_harness::ExploreReport>,
+    /// Fail when `explore_report` reports any finding (`--strict-explore`).
+    pub(crate) strict_explore: bool,
+    /// Fail when `explore_report` truncated any search budget (`--fail-on-truncated`).
+    pub(crate) fail_on_truncated: bool,
 }
 
 pub(crate) fn media_kind_name(kind: MediaKind) -> &'static str {
@@ -187,6 +193,9 @@ pub(crate) fn text(
                 media_kind_name(item.kind),
             );
         }
+    }
+    if let Some(explore) = &options.explore_report {
+        out.push_str(&explore.text());
     }
     out
 }
@@ -391,8 +400,12 @@ pub(crate) fn json(
             options.svg_metrics.dead_bytes,
         )
     };
+    let explore_field = match &options.explore_report {
+        Some(explore) => format!(",\"explore\":{}", explore.json_object()),
+        None => String::new(),
+    };
     format!(
-        "{{\"stage\":\"written\",\"ran_out\":false,\"more\":0,\"refusals\":[],\"faults\":[],{}:{},{}:{},\"tests\":[{}]{media_field}{media_steps_field}{missing_media_field}{unused_media_field}{unused_components_field}{svg_metrics_field}{filter_fields}}}\n",
+        "{{\"stage\":\"written\",\"ran_out\":false,\"more\":0,\"refusals\":[],\"faults\":[],{}:{},{}:{},\"tests\":[{}]{media_field}{media_steps_field}{missing_media_field}{unused_media_field}{unused_components_field}{svg_metrics_field}{filter_fields}{explore_field}}}\n",
         json_string(warnings::FIELD),
         warnings.json(),
         json_string(warnings::MORE_FIELD),

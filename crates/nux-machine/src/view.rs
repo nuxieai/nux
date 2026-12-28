@@ -2992,10 +2992,11 @@ fn grafted(nested: Vec<Nested>, at: usize, moved: Vec<Moved>, state: ComponentVi
 }
 
 /// What the root reads for a prop: the record's state, what is known and
-/// `now`.
+/// `now`, plus an optional pure inspection [`crate::eval::QueryMask`].
 pub(crate) struct Root<'a> {
     pub record: &'a Record,
     pub now: Moment,
+    pub query_mask: crate::eval::QueryMask,
 }
 
 impl Root<'_> {
@@ -3004,7 +3005,9 @@ impl Root<'_> {
             now: self.now,
             known: &self.record.known,
         };
-        self.record.state.reads(Some(env), &[], &[])
+        let mut reads = self.record.state.reads(Some(env), &[], &[]);
+        reads.query_mask = self.query_mask;
+        reads
     }
 }
 
@@ -4600,6 +4603,7 @@ impl Bindings<'_> {
                 root: Root {
                     record: self.root.record,
                     now: self.root.now,
+                    query_mask: self.root.query_mask,
                 },
                 changed,
                 stored: None,
@@ -8344,6 +8348,7 @@ fn presenting_work_inner(plan: &Plan, record: &Record, shown: Shown, admitting: 
         root: Root {
             record,
             now: Record::clock_of(record.now),
+            query_mask: crate::eval::QueryMask::NONE,
         },
         changed: Changed::default(),
         stored: None,
@@ -8385,6 +8390,7 @@ pub fn initial_view(
         root: Root {
             record: &record,
             now: Record::clock_of(record.now),
+            query_mask: crate::eval::QueryMask::NONE,
         },
         changed: Changed::default(),
         stored: None,
@@ -8404,6 +8410,54 @@ pub fn initial_view(
     let mut budget = Budget::with_limits(MAX_VIEW_STEPS, plan.limits());
     let (state, nested, writes, _) = bindings.instance(&view, route, 1, false, None, None, &mut budget).map_err(|Failed| budget.take_fault())?;
     Ok((state, nested, writes))
+}
+
+/// Purely evaluates a cloned [`View`] over `record` with an optional
+/// [`crate::eval::QueryMask`] (re-evaluating root derives and all affected
+/// bindings/regions while preserving every presented instance's component-local
+/// `own` state and never executing actions, tasks, or sends).
+pub fn view_with_masked_queries(
+    plan: &Plan,
+    record: &Record,
+    view: &View,
+    environment: Environment,
+    mask: crate::eval::QueryMask,
+) -> Result<(View, Vec<Effect>), Fault> {
+    let mut masked_record = record.clone();
+    let now = Record::clock_of(masked_record.now);
+    if masked_record.ended.is_none() {
+        let mut derive_budget = Budget::for_limits(plan.limits());
+        let env = Env {
+            now,
+            known: &masked_record.known,
+        };
+        masked_record
+            .state
+            .rework_with_mask(plan.tables(), Some(env), false, mask, &mut derive_budget)
+            .map_err(|Failed| derive_budget.take_fault())?;
+    }
+    let mut changed = Changed::new(plan.tables());
+    changed.mutations =
+        mask.clear_pending_mutation.is_some() || mask.clear_failed_mutation.is_some();
+    changed.reads = mask.clear_pending_read.is_some() || mask.clear_failed_read.is_some();
+    let mut cloned_view = view.clone();
+    let bindings = Bindings {
+        plan,
+        root: Root {
+            record: &masked_record,
+            now,
+            query_mask: mask,
+        },
+        changed,
+        stored: None,
+        carried_placed: None,
+        environment,
+        admitting: false,
+        reevaluate_own: false,
+    };
+    let mut view_budget = Budget::for_limits(plan.limits());
+    let effects = bindings.work_out(&mut cloned_view, &mut view_budget)?;
+    Ok((cloned_view, effects))
 }
 
 /// The initial `scene` writes for presenting `shown` over an unstarted record
@@ -8720,6 +8774,7 @@ pub fn component_view(
         root: Root {
             record: &record,
             now: Record::clock_of(record.now),
+            query_mask: crate::eval::QueryMask::NONE,
         },
         changed: Changed::default(),
         stored: None,
@@ -9140,6 +9195,7 @@ pub fn follow_component_view(
         root: Root {
             record: &record,
             now: Record::clock_of(record.now),
+            query_mask: crate::eval::QueryMask::NONE,
         },
         changed: Changed::default(),
         stored: None,
@@ -9179,6 +9235,7 @@ pub fn route_prop_values(plan: &Plan, record: &Record, on: OnStack) -> Option<Ve
     let root = Root {
         record,
         now: Record::clock_of(record.now),
+        query_mask: crate::eval::QueryMask::NONE,
     };
     let mut budget = Budget::with_limits(MAX_VIEW_STEPS, plan.limits());
     let mut out = Vec::with_capacity(props.len());

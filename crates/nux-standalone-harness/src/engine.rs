@@ -484,7 +484,7 @@ impl Engine {
         }
     }
 
-    fn scene(&self, instance: Instance) -> Option<&Scene> {
+    pub(crate) fn scene(&self, instance: Instance) -> Option<&Scene> {
         self.instances.iter().find(|(held, _)| *held == instance).map(|(_, scene)| scene)
     }
 
