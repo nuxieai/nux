@@ -872,6 +872,7 @@ fn analyze_static_reads(
     info: &naga::valid::ModuleInfo,
     hook: ShaderHookKind,
     reachable_eps: Option<&BTreeSet<usize>>,
+    passes: &[ShaderPassSpec],
 ) -> ShaderReadFlags {
     let mut reads = ShaderReadFlags::default();
     let ep_included = |ep_idx: usize| reachable_eps.is_none_or(|set| set.contains(&ep_idx));
@@ -976,33 +977,60 @@ fn analyze_static_reads(
     }
 
     if hook == ShaderHookKind::LayerEffect {
-        // Detect layer consumption strictly by `@group(0) @binding(1)` rather
-        // than only by variable name so unnamed bindings like
-        // `@group(0) @binding(1) var source: texture_2d<f32>` cannot bypass
-        // sub-rect verification.
-        let used_group0_b1: Vec<naga::Handle<naga::GlobalVariable>> = module
+        // Detect layer consumption across ALL reachable Group 0 sampled/image
+        // globals (regardless of binding index or variable name) because
+        // `shader_hook_runner.rs` binds `layer_canvas` to the first Group 0
+        // sampled texture in sorted binding order. Declared multi-pass `@pass`
+        // outputs and `nux_prev` are excluded only when `passes` is non-empty.
+        let multipass_names: BTreeSet<String> = if passes.is_empty() {
+            BTreeSet::new()
+        } else {
+            let mut set = BTreeSet::new();
+            set.insert(NUX_PASS_INPUT_PREV.to_owned());
+            for p in passes {
+                set.insert(p.name.clone());
+                set.insert(format!("{}_prev", p.name));
+            }
+            set
+        };
+        let used_group0_layer_candidates: Vec<naga::Handle<naga::GlobalVariable>> = module
             .global_variables
             .iter()
             .filter_map(|(handle, gv)| {
                 let binding = gv.binding?;
-                if binding.group != 0 || binding.binding != 1 {
+                if binding.group != 0 {
+                    return None;
+                }
+                if !matches!(module.types[gv.ty].inner, naga::TypeInner::Image { .. }) {
                     return None;
                 }
                 let used = module.entry_points.iter().enumerate().any(|(ep_idx, _)| {
                     ep_included(ep_idx) && !info.get_entry_point(ep_idx)[handle].is_empty()
                 });
-                used.then_some(handle)
+                if !used {
+                    return None;
+                }
+                if let Some(name) = gv.name.as_deref()
+                    && multipass_names.contains(name)
+                {
+                    return None;
+                }
+                Some(handle)
             })
             .collect();
-        if used_group0_b1.is_empty() {
+        if used_group0_layer_candidates.is_empty() {
             // Proved via naga entry-point usage: no reachable entry point touches
-            // `@group(0) @binding(1)` at all.
+            // ANY non-pass Group 0 texture at all.
             reads.supports_layer_subrect = true;
-        } else if used_group0_b1.len() == 1
-            && module.global_variables[used_group0_b1[0]].name.as_deref() == Some("nux_layer")
-        {
-            reads.supports_layer_subrect =
-                is_layer_subrect_safe(module, used_group0_b1[0], reachable_eps, &visited);
+        } else if used_group0_layer_candidates.len() == 1 {
+            let layer_gv = used_group0_layer_candidates[0];
+            let gv = &module.global_variables[layer_gv];
+            if gv.binding.is_some_and(|b| b.group == 0 && b.binding == 1)
+                && gv.name.as_deref() == Some("nux_layer")
+            {
+                reads.supports_layer_subrect =
+                    is_layer_subrect_safe(module, layer_gv, reachable_eps, &visited);
+            }
         }
     }
 
@@ -2289,7 +2317,7 @@ pub(crate) fn reflect_shader_interface(
         (resolved_passes, Some(active_eps), has_fb)
     };
 
-    let mut reads = analyze_static_reads(module, info, hook, reachable_eps.as_ref());
+    let mut reads = analyze_static_reads(module, info, hook, reachable_eps.as_ref(), &passes);
     if has_multipass_feedback {
         reads.uses_prev = true;
     }

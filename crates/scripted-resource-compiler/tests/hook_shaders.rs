@@ -2146,4 +2146,107 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
     .expect("8-arg NuxFrame constructor must fall back cleanly on LayerEffect");
     assert!(!layer_ctor_pub.interface.reads.supports_layer_subrect);
     assert!(validate_wgsl_shader_rstb(&layer_ctor_pub.rstb).is_ok());
+
+    // 10. Codex Round-2 P2 regression: noncanonical Group 0 texture binding (e.g.
+    //     `@group(0) @binding(4) var source: texture_2d<f32>`, which `shader_hook_runner`
+    //     binds to `layer_canvas` as the first Group 0 sampled texture) must NOT get
+    //     `supports_layer_subrect = true`.
+    let noncanonical_g0_tex = r#"
+@group(0) @binding(4) var source: texture_2d<f32>;
+@group(0) @binding(5) var source_sampler: sampler;
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return textureSample(source, source_sampler, in.uv);
+}
+"#;
+    let noncanon_pub = assemble_hook_wgsl_publish_artifact(
+        noncanonical_g0_tex,
+        ShaderHookKind::LayerEffect,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("noncanonical @group(0) @binding(4) LayerEffect compiles");
+    assert!(
+        !noncanon_pub.interface.reads.supports_layer_subrect,
+        "noncanonical Group 0 sampled texture must keep supports_layer_subrect = false"
+    );
+    assert!(validate_wgsl_shader_rstb(&noncanon_pub.rstb).is_ok());
+
+    // 11. Codex Round-2 P2 regression: legacy layer-independent LayerEffect RSTBs
+    //     compiled before bit 6 existed (`supports_layer_subrect == false`) must still
+    //     pass `validate_wgsl_shader_rstb`, while tampering bit 6 = true on an unverified
+    //     shader must still be rejected.
+    {
+        let mut legacy_rstb = no_layer_pub.rstb.clone();
+        // Flip NXIF read_flags bit 6 (0x40) off inside the `NXIF` section payload.
+        let nxif_pos = legacy_rstb
+            .windows(4)
+            .position(|w| w == b"NXIF")
+            .expect("NXIF section present");
+        // Section entry layout: tag[4] + version/flags... Actually locate `NXIF` header
+        // magic inside the payload (payload starts with b"NXIF" magic + version(u8) + hook(u8) + geom(u8) + read_flags(u8)).
+        let nxif_payload_magic = legacy_rstb[nxif_pos + 4..]
+            .windows(4)
+            .position(|w| w == b"NXIF")
+            .map(|rel| nxif_pos + 4 + rel)
+            .unwrap_or(nxif_pos);
+        let read_flags_offset = nxif_payload_magic + 7;
+        assert_ne!(
+            legacy_rstb[read_flags_offset] & 0x40,
+            0,
+            "fresh no_layer artifact must have bit 6 set"
+        );
+        legacy_rstb[read_flags_offset] &= !0x40;
+        assert!(
+            validate_wgsl_shader_rstb(&legacy_rstb).is_ok(),
+            "legacy layer-independent LayerEffect with bit 6 clear must remain valid"
+        );
+
+        let mut spoofed_flag_rstb = noncanon_pub.rstb.clone();
+        let s_pos = spoofed_flag_rstb
+            .windows(4)
+            .position(|w| w == b"NXIF")
+            .expect("NXIF section present");
+        let s_magic = spoofed_flag_rstb[s_pos + 4..]
+            .windows(4)
+            .position(|w| w == b"NXIF")
+            .map(|rel| s_pos + 4 + rel)
+            .unwrap_or(s_pos);
+        spoofed_flag_rstb[s_magic + 7] |= 0x40;
+        assert!(
+            validate_wgsl_shader_rstb(&spoofed_flag_rstb).is_err(),
+            "tampered artifact claiming supports_layer_subrect=true without proof must be rejected"
+        );
+    }
+
+    // 12. Codex Round-2 P2 regression: a user-defined function shadowing `textureSample`
+    //     must NOT be rewritten through `_nux_layer_uv` (preserving authored `fract(uv)`
+    //     wrapping semantics on out-of-range UVs).
+    let shadowed_sample = r#"
+fn textureSample(t: texture_2d<f32>, sm: sampler, uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(t, sm, fract(uv), 0.0);
+}
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return textureSample(nux_layer, nux_sampler, in.uv * 2.0);
+}
+"#;
+    let shadowed_pub = assemble_hook_wgsl_publish_artifact(
+        shadowed_sample,
+        ShaderHookKind::LayerEffect,
+        ShaderGeometryKind::Quad,
+    )
+    .expect("shadowed fn textureSample must compile cleanly");
+    assert!(shadowed_pub.interface.reads.uses_layer);
+    assert!(
+        !shadowed_pub.interface.reads.supports_layer_subrect,
+        "shadowed fn textureSample must keep supports_layer_subrect = false"
+    );
+    assert!(
+        !shadowed_pub
+            .rstb
+            .windows(b"_nux_layer_uv".len())
+            .any(|w| w == b"_nux_layer_uv"),
+        "shadowed fn textureSample must NOT emit _nux_layer_uv rewrite in published RSTB"
+    );
+    assert!(validate_wgsl_shader_rstb(&shadowed_pub.rstb).is_ok());
 }
