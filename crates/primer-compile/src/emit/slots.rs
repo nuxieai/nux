@@ -1057,13 +1057,23 @@ fn charge_element_clone(meter: &Meter, root: &ElementDecl) -> bool {
         {
             return false;
         }
-        for press in [&el.press, &el.swiperight, &el.swipeleft, &el.swipeup, &el.swipedown, &el.animationend, &el.animationcue, &el.transitionend] {
-            // unmetered: fixed five optional handlers
+        for press in [&el.press, &el.swiperight, &el.swipeleft, &el.swipeup, &el.swipedown, &el.animationend, &el.animationcue, &el.transitionend, &el.blur] {
+            // unmetered: fixed optional handlers
             if let Some(press) = press
                 && !charge_press_clone(meter, press)
             {
                 return false;
             }
+        }
+        if let Some(focus) = &el.focus
+            && !charge_content_clone(meter, focus)
+        {
+            return false;
+        }
+        if let Some(overlay) = &el.overlay
+            && overlay.dismiss.as_ref().is_some_and(|p| !charge_press_clone(meter, p))
+        {
+            return false;
         }
         if let Some(input) = &el.input {
             if !charge_content_clone(meter, &input.value)
@@ -2139,10 +2149,18 @@ impl<'a> Capture<'a> {
         if let Some(shared) = &mut el.shared_element {
             self.rewrite_shown(shared);
         }
-        for press in [&mut el.press, &mut el.swiperight, &mut el.swipeleft, &mut el.swipeup, &mut el.swipedown, &mut el.animationend, &mut el.animationcue, &mut el.transitionend] {
+        for press in [&mut el.press, &mut el.swiperight, &mut el.swipeleft, &mut el.swipeup, &mut el.swipedown, &mut el.animationend, &mut el.animationcue, &mut el.transitionend, &mut el.blur] {
             if let Some(press) = press {
                 self.rewrite_press(press);
             }
+        }
+        if let Some(focus) = &mut el.focus {
+            self.rewrite_content(focus);
+        }
+        if let Some(overlay) = &mut el.overlay
+            && let Some(dismiss) = &mut overlay.dismiss
+        {
+            self.rewrite_press(dismiss);
         }
         if let Some(input) = &mut el.input {
             self.rewrite_content(&mut input.value);

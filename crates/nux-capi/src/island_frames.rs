@@ -82,6 +82,10 @@ pub struct NuxIslandFrame {
     pub clip_first: u32,
     pub clip_count: u32,
     pub placeable: u32,
+    /// Non-zero when an active top-layer `overlay` covers this island (and the
+    /// island is not inside that overlay), telling the host to yield platform
+    /// view hit-testing to the engine overlay layer.
+    pub covered_by_overlay: u32,
 }
 
 impl NuxIslandFrame {
@@ -257,6 +261,7 @@ pub unsafe extern "C" fn nux_player_island_frames(
                     clip_first,
                     clip_count,
                     placeable: u32::from(island.placeable),
+                    covered_by_overlay: u32::from(island.covered_by_overlay),
                 };
                 if !frame.numbers().all(f32::is_finite) {
                     return NuxStatus::RuntimeError;

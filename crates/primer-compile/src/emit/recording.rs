@@ -511,6 +511,8 @@ fn charge_act(act: &Act, meter: &Meter) -> bool {
         Act::Tap(el)
         | Act::TapTwice(el)
         | Act::Press(el)
+        | Act::Focus(el)
+        | Act::Blur(el)
         | Act::SwipeElement { element: el, .. }
         | Act::Flick { element: el, .. }
         | Act::Scroll { element: el, .. }
@@ -518,6 +520,9 @@ fn charge_act(act: &Act, meter: &Meter) -> bool {
         | Act::Drag { element: el, .. }
         | Act::ExpectHas(el)
         | Act::ExpectMissing(el) => meter.charge(el.id.len()),
+        Act::PressKey(key) => meter.charge(key.len()),
+        Act::ExpectFocused(Some(el)) => meter.charge(el.id.len()),
+        Act::ExpectFocused(None) => true,
         Act::Type { element, typed } => {
             let extra = match typed {
                 Typed::Text(text) => text.len(),
@@ -646,6 +651,8 @@ fn lower_act(act: &Act) -> TakeAction {
         Act::Tap(element) => TakeAction::Tap { id: element.id.clone() },
         Act::TapTwice(element) => TakeAction::TapTwice { id: element.id.clone() },
         Act::Press(element) => TakeAction::Press { id: element.id.clone() },
+        Act::Focus(element) | Act::Blur(element) => TakeAction::Tap { id: element.id.clone() },
+        Act::PressKey(_) | Act::ExpectFocused(_) => TakeAction::Wait(0),
         Act::Type { element, typed } => TakeAction::Type {
             id: element.id.clone(),
             typed: match typed {

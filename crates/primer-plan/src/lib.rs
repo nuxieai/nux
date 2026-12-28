@@ -62,17 +62,17 @@ pub use capabilities::RequiredCapability;
 pub use builder::{Arm, ArmFill, Builder, Emitter, ExitObject, FaceSlot, Label, MadeFollowPart, MadeMotionPart, MadeObject, MadeTarget, PressDisabled, SceneNames, SiteTarget, TaskSchedule, save_what_conditions_read, slots_read};
 pub use dump::{PlanName, write_text, write_value};
 pub use flow::{
-    Answers, ArgumentRow, ArmPropFill, ArmPropRow, ArmRow, BindingRow, ComponentActionRow, ComponentRow, ComponentSystemBars, Does,
-    EngineEventRow, EntryRow, EntrySurface, EntryWaitReadRow, EventArgumentRow, ExitRow, FaceRow, FaceSlotRow, Fill, Frequency, HandedRow, HandlerRow, HomeBarAppearance, InputRow, On,
-    OwnSlotRow, PlanGoal, ResolvedHomeBar, ResolvedStatusBar, ResolvedSystemBars, RootColorScheme, StatusBarAppearance, prefers_light_ink_on_argb,
+    AnchorRow, Answers, ArgumentRow, ArmPropFill, ArmPropRow, ArmRow, BindingRow, ComponentActionRow, ComponentRow, ComponentSystemBars, Does,
+    EngineEventRow, EntryRow, EntrySurface, EntryWaitReadRow, EventArgumentRow, ExitRow, FaceRow, FaceSlotRow, Fill, Frequency, HandedRow, HandlerRow, HomeBarAppearance, InputRow, On, OverlayPlacement, OverlayRow,
+    OwnSlotRow, PlanGoal, ResolvedHomeBar, ResolvedStatusBar, ResolvedSystemBars, RootColorScheme, StatusBarAppearance, is_valid_anchor_name, prefers_light_ink_on_argb,
     Detent, DetentRow, PathParamRow, Presentation, PropRow, PropType, RegionKind, RegionRow, RoutePropRow, RouteRow, RouteSurface, Router,
     IslandRow, ObjectArmRow, Shows, SlotFill, StackPropRow,
-    ArmRoute, BindingTargetRow, ConstantRow, ElementAt, ElementObjectRow, ElementRow, EngineValue, ExitAnimationRow, ExitObjectRow, ExitTargetRow, Seat, SiteConstantRow, SiteTargetRow, StackRouteRow, Swipe, SwipeControlRow, SwipeDisabled, SwipeMode, SwipeSideRow, When, DISABLED_KEY, TAP_EVENT, KEYFRAME_HAPTIC_DURATION_MS_KEY, KEYFRAME_HAPTIC_INTENSITY_KEY, KEYFRAME_HAPTIC_TYPE_KEY, LAYOUT_CSS_STYLE_HAPTIC_PREPARE_KEY, FollowPartRow, FollowRef, FollowRow, FollowTargetRow, MotionInputRow, MotionPartRow, MotionRow, MotionTarget, MotionTargetRow, MotionTriggerRow,
+    ArmRoute, BindingTargetRow, ConstantRow, ElementAt, ElementObjectRow, ElementRow, EngineValue, ExitAnimationRow, ExitObjectRow, ExitTargetRow, Seat, SiteConstantRow, SiteTargetRow, StackRouteRow, Swipe, SwipeControlRow, SwipeDisabled, SwipeMode, SwipeSideRow, When, BLUR_EVENT, DISABLED_KEY, DISMISS_EVENT, FOCUS_KEY, TAP_EVENT, KEYFRAME_HAPTIC_DURATION_MS_KEY, KEYFRAME_HAPTIC_INTENSITY_KEY, KEYFRAME_HAPTIC_TYPE_KEY, LAYOUT_CSS_STYLE_HAPTIC_PREPARE_KEY, FollowPartRow, FollowRef, FollowRow, FollowTargetRow, MotionInputRow, MotionPartRow, MotionRow, MotionTarget, MotionTargetRow, MotionTriggerRow,
 };
 pub use ids::{
-    ActionId, ArgumentId, ArmId, ArmPropId, BindingId, ComponentActionId, ComponentId, DataId, DeriveId, EngineEventId,
+    ActionId, AnchorId, ArgumentId, ArmId, ArmPropId, BindingId, ComponentActionId, ComponentId, DataId, DeriveId, EngineEventId,
     EntryId, EntryWaitReadId, EnumValueId, EventArgumentId, ExitId, ExternId, FaceSlotId, FactId, FeatureId, FieldId, HandedId, HandlerId, InputId,
-    MutationId, ObjectId, OwnSlotId, PathParamId, PreparedId, PropId, ReadId, RefreshId, RegionId, ResourceId, RouteId,
+    MutationId, ObjectId, OverlayId, OwnSlotId, PathParamId, PreparedId, PropId, ReadId, RefreshId, RegionId, ResourceId, RouteId,
     RoutePropId, RowId, Rows, SlotId, StackPropId, StackRouteId, StrId, SwipeControlId, SwipeSideId, TaskId, TypeId, WriteId, DetentId,
     ConstantId, ElementId, ElementObjectId, ExitAnimationId, ExitConstantId, ExitObjectId, ExitTargetId, SiteConstantId, FollowConstantId, FollowId, FollowPartId, FollowTargetId, MotionConstantId, MotionId, MotionInputId, MotionPartId, MotionTargetId, MotionTriggerId,
 };

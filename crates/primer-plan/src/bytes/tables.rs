@@ -74,6 +74,8 @@ pub(super) fn write_plan(w: &mut W, tables: &Tables) -> Result<(), BytesError> {
         swipe_controls,
         swipe_sides,
         islands,
+        anchors,
+        overlays,
         handlers,
         arguments,
         entries,
@@ -153,6 +155,8 @@ pub(super) fn write_plan(w: &mut W, tables: &Tables) -> Result<(), BytesError> {
     w.list("swipe_controls", swipe_controls, MOST_ROWS, flow::write_swipe_control)?;
     w.list("swipe_sides", swipe_sides, MOST_ROWS, flow::write_swipe_side)?;
     w.list("islands", islands, MOST_ROWS, flow::write_island)?;
+    w.list("anchors", anchors, MOST_ROWS, flow::write_anchor)?;
+    w.list("overlays", overlays, MOST_ROWS, flow::write_overlay)?;
     w.list("handlers", handlers, MOST_ROWS, flow::write_handler)?;
     w.list("arguments", arguments, MOST_ROWS, flow::write_argument)?;
     w.list("entries", entries, MOST_ROWS, flow::write_entry)?;
@@ -238,6 +242,8 @@ pub(super) fn read_plan(r: &mut R<'_>) -> ReadResult<Tables> {
     r.rows_into("swipe_controls", &mut t.swipe_controls, flow::read_swipe_control)?;
     r.rows_into("swipe_sides", &mut t.swipe_sides, flow::read_swipe_side)?;
     r.rows_into("islands", &mut t.islands, flow::read_island)?;
+    r.rows_into("anchors", &mut t.anchors, flow::read_anchor)?;
+    r.rows_into("overlays", &mut t.overlays, flow::read_overlay)?;
     r.rows_into("handlers", &mut t.handlers, flow::read_handler)?;
     r.rows_into("arguments", &mut t.arguments, flow::read_argument)?;
     r.rows_into("entries", &mut t.entries, flow::read_entry)?;

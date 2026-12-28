@@ -279,6 +279,7 @@ const BASE_STYLESHEET: &str = "\
 .pr-toggle:checked{accent-color:var(--pr-accent)}\n\
 .pr-progress {position:relative;overflow:hidden;height:8px;border-radius:9999px;background-color:color-mix(in srgb,currentcolor 16%,transparent)}\n\
 .pr-progress-fill {height:100%;border-radius:inherit;background-color:var(--pr-accent)}\n\
+.pr-overlay{margin:0;padding:0;border:none;background:transparent;overflow:visible;color:inherit}\n\
 .pr-island{position:relative;overflow:hidden}\n\
 .pr-route-stack{position:relative;width:100%;min-height:100%}\n\
 .pr-route-layer{position:relative;width:100%}\n\

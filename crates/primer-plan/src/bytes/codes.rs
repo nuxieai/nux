@@ -14,7 +14,7 @@
 //! table.
 
 use crate::flow::{
-    ArmRoute, EntrySurface, HomeBarAppearance, Presentation, RegionKind, RootColorScheme, RouteSurface,
+    ArmRoute, EntrySurface, HomeBarAppearance, OverlayPlacement, Presentation, RegionKind, RootColorScheme, RouteSurface,
     StatusBarAppearance, SwipeMode, When,
 };
 use crate::property::{FilterPart, Keywords, ShadowPart};
@@ -356,6 +356,43 @@ pub(super) fn entry_surface_of(number: u8) -> Option<EntrySurface> {
     }
 }
 
+/// Preferred placement of an anchored overlay.
+pub(super) fn overlay_placement(placement: OverlayPlacement) -> u8 {
+    // A new case? Give it a number here and below, then see README.md in this folder.
+    match placement {
+        OverlayPlacement::Top => 1,
+        OverlayPlacement::TopStart => 2,
+        OverlayPlacement::TopEnd => 3,
+        OverlayPlacement::Bottom => 4,
+        OverlayPlacement::BottomStart => 5,
+        OverlayPlacement::BottomEnd => 6,
+        OverlayPlacement::Left => 7,
+        OverlayPlacement::LeftStart => 8,
+        OverlayPlacement::LeftEnd => 9,
+        OverlayPlacement::Right => 10,
+        OverlayPlacement::RightStart => 11,
+        OverlayPlacement::RightEnd => 12,
+    }
+}
+
+pub(super) fn overlay_placement_of(number: u8) -> Option<OverlayPlacement> {
+    match number {
+        1 => Some(OverlayPlacement::Top),
+        2 => Some(OverlayPlacement::TopStart),
+        3 => Some(OverlayPlacement::TopEnd),
+        4 => Some(OverlayPlacement::Bottom),
+        5 => Some(OverlayPlacement::BottomStart),
+        6 => Some(OverlayPlacement::BottomEnd),
+        7 => Some(OverlayPlacement::Left),
+        8 => Some(OverlayPlacement::LeftStart),
+        9 => Some(OverlayPlacement::LeftEnd),
+        10 => Some(OverlayPlacement::Right),
+        11 => Some(OverlayPlacement::RightStart),
+        12 => Some(OverlayPlacement::RightEnd),
+        _ => None,
+    }
+}
+
 /// The numbers of a type's cases. What a case carries follows its number
 /// (`tables.rs`).
 pub(super) mod type_kind {
@@ -639,6 +676,7 @@ mod tests {
         both_ways(&SwipeMode::ALL, swipe_mode, swipe_mode_of);
         both_ways(&RouteSurface::ALL, route_surface, route_surface_of);
         both_ways(&EntrySurface::ALL, entry_surface, entry_surface_of);
+        both_ways(&OverlayPlacement::ALL, overlay_placement, overlay_placement_of);
         both_ways(&[ArmRoute::File, ArmRoute::Created], arm_route, arm_route_of);
         both_ways(
             &[

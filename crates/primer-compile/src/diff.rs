@@ -1777,6 +1777,14 @@ impl<'a> Extractor<'a> {
         if let Some(p) = &el.transitionend {
             bindings.push(("transitionend".to_owned(), p));
         }
+        if let Some(p) = &el.blur {
+            bindings.push(("blur".to_owned(), p));
+        }
+        if let Some(ov) = &el.overlay
+            && let Some(p) = &ov.dismiss
+        {
+            bindings.push(("dismiss".to_owned(), p));
+        }
         if let Some(scroll) = &el.scroll
             && let Some(p) = &scroll.change
         {

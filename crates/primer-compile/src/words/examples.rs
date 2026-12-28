@@ -3843,3 +3843,78 @@ test \"parses numbers\"
     assets: &[],
     drawings: &[],
 };
+
+pub(super) const OVERLAY_AND_FOCUS: Program = Program {
+    files: &[
+        File {
+            path: "main.pr",
+            text: "\
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    open
+
+  action open
+    nav = push(nav, path(\"home\"))
+
+  view
+    for e in stack(nav) key=e.id
+      Home()
+
+component Home
+  state show_tip = false
+  state email = \"\"
+  state focused: option<enum<\"email\">> = none
+
+  action toggle_tip
+    show_tip = not show_tip
+
+  action close_tip
+    show_tip = false
+
+  action set_email(v: string)
+    email = v
+
+  action focus_email
+    focused = \"email\"
+
+  action clear_focus
+    focused = none
+
+  view
+    column
+      button id=\"info\" anchor=\"--info\" press=toggle_tip
+        text \"Info\"
+      if show_tip
+        overlay id=\"tip\" anchor=\"--info\" placement=\"bottom-start\" offset=8 flip=true dismiss=close_tip trap-focus=false
+          box
+            text \"Billed annually.\"
+      input id=\"email\" label=\"Email\" value=email change=set_email focus=(focused == some(\"email\")) blur=clear_focus
+      button id=\"go\" press=focus_email
+        text \"Focus\"
+",
+        },
+        File {
+            path: "main.test.pr",
+            text: "\
+test \"overlay and focus\"
+  event opened
+  tap \"info\"
+  expect has \"tip\"
+  press key \"Escape\"
+  expect missing \"tip\"
+  focus \"email\"
+  expect focused \"email\"
+  blur \"email\"
+  expect focused none
+",
+        },
+    ],
+    root: "main",
+    assets: &[],
+    drawings: &[],
+};

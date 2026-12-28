@@ -83,6 +83,8 @@ fn check_kind(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
         (Table::SwipeControls, t.swipe_controls.len()),
         (Table::SwipeSides, t.swipe_sides.len()),
         (Table::Islands, t.islands.len()),
+        (Table::Anchors, t.anchors.len()),
+        (Table::Overlays, t.overlays.len()),
         (Table::Handlers, t.handlers.len()),
         (Table::Arguments, t.arguments.len()),
         (Table::Exits, t.exits.len()),

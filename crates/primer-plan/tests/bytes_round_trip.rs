@@ -1080,13 +1080,13 @@ fn the_smallest_plan_is_written_as_the_form_says() {
     expected.extend_from_slice(&1u32.to_le_bytes()); // version
     expected.push(0); // needs_server
     expected.push(1); // kind: an Experience plan
-    // 70 empty tables, with the router's mark after the 46th and the goal's
-    // mark after the 58th (`entry_wait_reads`).
+    // 72 empty tables, with the router's mark after the 46th and the goal's
+    // mark after the 60th (`entry_wait_reads`).
     for _ in 0..46 {
         expected.extend_from_slice(&0u32.to_le_bytes());
     }
     expected.push(0); // no router
-    for _ in 0..12 {
+    for _ in 0..14 {
         expected.extend_from_slice(&0u32.to_le_bytes());
     }
     expected.push(0); // no goal
@@ -1224,4 +1224,107 @@ fn v35_haptics_and_input_keyboard_metadata_round_trip() {
     let t_v35 = b_v35.finish();
     assert!(!t_v35.uses_haptics());
     assert_eq!(decode_plan(&encode_plan(&t_v35).unwrap()), Ok(t_v35));
+}
+
+#[test]
+fn v41_anchors_and_overlays_round_trip_and_validate() {
+    use primer_plan::{
+        AnchorRow, DISMISS_EVENT, Does, LoadError, OverlayPlacement, OverlayRow, Problem, Provides,
+        Table,
+    };
+
+    let mut b = Builder::new("app", "v41_overlays", 1);
+    let c = b.component("C");
+    let trigger = b.object(c, "trigger");
+    let tip = b.object(c, "tip");
+    let act = b.component_action(c, "close_tip", &[], |_| {});
+    let dismiss_h = b.on(c, tip, DISMISS_EVENT, &[], Does::Action(act), &[]);
+    b.anchor(c, trigger, "--info");
+    b.overlay(
+        c,
+        tip,
+        trigger,
+        "--info",
+        OverlayPlacement::BottomStart,
+        8.0,
+        true,
+        false,
+        Some(dismiss_h),
+    );
+    let tables = b.finish();
+    let encoded = encode_plan(&tables).expect("v41 encode");
+    assert_eq!(u16::from_le_bytes([encoded[4], encoded[5]]), PLAN_FORMAT_VERSION);
+    let decoded = decode_plan(&encoded).expect("v41 decode");
+    assert_eq!(decoded, tables);
+    assert!(Plan::load(decoded.clone(), &Provides::nothing()).is_ok());
+
+    // Malformed: bad anchor name (missing `--`)
+    let mut bad_name = tables.clone();
+    let bad_s = bad_name.strings.len() as u32;
+    bad_name.strings.push("info".to_owned());
+    bad_name.anchors[0].name = StrId(bad_s);
+    assert!(matches!(
+        Plan::load(bad_name, &Provides::nothing()),
+        Err(LoadError::Malformed(m)) if m.table == Table::Anchors && m.field == "name" && m.problem == Problem::WrongKind
+    ));
+
+    // Malformed: duplicate anchor name in same component
+    let mut dup_name = tables.clone();
+    let extra_obj = ObjectId(dup_name.components[0].objects);
+    dup_name.components[0].objects += 1;
+    let first_name = dup_name.anchors[0].name;
+    dup_name.anchors.push(AnchorRow {
+        component: c,
+        object: extra_obj,
+        name: first_name,
+    });
+    assert!(matches!(
+        Plan::load(dup_name, &Provides::nothing()),
+        Err(LoadError::Malformed(m)) if m.table == Table::Anchors && m.field == "name" && m.problem == Problem::Duplicate
+    ));
+
+    // Malformed: overlay anchoring to itself
+    let mut self_anchor = tables.clone();
+    self_anchor.overlays[0].anchor = self_anchor.overlays[0].object;
+    assert!(matches!(
+        Plan::load(self_anchor, &Provides::nothing()),
+        Err(LoadError::Malformed(m)) if m.table == Table::Overlays && m.field == "anchor" && m.problem == Problem::WrongKind
+    ));
+
+    // Malformed: overlay offset NaN
+    let mut nan_offset = tables.clone();
+    nan_offset.overlays[0].offset = f32::NAN;
+    assert!(matches!(
+        Plan::load(nan_offset, &Provides::nothing()),
+        Err(LoadError::Malformed(m)) if m.table == Table::Overlays && m.field == "offset" && m.problem == Problem::NotFinite
+    ));
+
+    // Malformed: overlay pointing to nonexistent anchor row
+    let mut missing_anchor = tables.clone();
+    missing_anchor.anchors.clear();
+    assert!(matches!(
+        Plan::load(missing_anchor, &Provides::nothing()),
+        Err(LoadError::Malformed(m)) if m.table == Table::Overlays && m.field == "anchor" && m.problem == Problem::NotOwned
+    ));
+
+    // Malformed: overlay dismiss handler belonging to wrong object
+    let mut bad_dismiss = tables.clone();
+    let wrong_h = HandlerId(bad_dismiss.handlers.len() as u32);
+    let mut wrong_row = bad_dismiss.handlers[0].clone();
+    wrong_row.object = trigger;
+    bad_dismiss.handlers.push(wrong_row);
+    bad_dismiss.overlays[0].dismiss = Some(wrong_h);
+    assert!(matches!(
+        Plan::load(bad_dismiss, &Provides::nothing()),
+        Err(LoadError::Malformed(m)) if m.table == Table::Overlays && m.field == "dismiss" && m.problem == Problem::NotOwned
+    ));
+
+    // Malformed: duplicate overlay on same object
+    let mut dup_overlay = tables.clone();
+    let copy_row: OverlayRow = dup_overlay.overlays[0];
+    dup_overlay.overlays.push(copy_row);
+    assert!(matches!(
+        Plan::load(dup_overlay, &Provides::nothing()),
+        Err(LoadError::Malformed(m)) if m.table == Table::Overlays && m.field == "object" && m.problem == Problem::Duplicate
+    ));
 }

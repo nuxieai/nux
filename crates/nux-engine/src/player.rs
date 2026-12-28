@@ -1156,6 +1156,7 @@ pub enum EngineFocusInput {
     },
     Undo,
     Redo,
+    Escape,
     PassThroughKey,
 }
 
@@ -1816,6 +1817,7 @@ impl EnginePlayer {
                     .move_caret_text_input(*direction, *to_boundary, *extend_selection),
                 EngineFocusInput::Undo => self.scene.undo_text_input(),
                 EngineFocusInput::Redo => self.scene.redo_text_input(),
+                EngineFocusInput::Escape => self.scene.handle_escape(),
                 EngineFocusInput::PassThroughKey => false,
             };
             focus_handled.push(handled);

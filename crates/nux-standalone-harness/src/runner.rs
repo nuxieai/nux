@@ -638,6 +638,8 @@ fn expected_text(plan: &Plan, act: Option<&Act>) -> String {
             Act::Tap(element)
             | Act::TapTwice(element)
             | Act::Press(element)
+            | Act::Focus(element)
+            | Act::Blur(element)
             | Act::SwipeElement { element, .. }
             | Act::Flick { element, .. }
             | Act::Scroll { element, .. }
@@ -647,6 +649,9 @@ fn expected_text(plan: &Plan, act: Option<&Act>) -> String {
             | Act::Slide { element, .. }
             | Act::Select { element, .. },
         ) => format!("an element with id `{}` that takes a tap, on the route on top", element.id),
+        Some(Act::PressKey(key)) => format!("press key `{key}`"),
+        Some(Act::ExpectFocused(Some(element))) => format!("`{}` is focused", element.id),
+        Some(Act::ExpectFocused(None)) => "nothing is focused".to_owned(),
         Some(Act::ExpectText { element, words }) => {
             format!("`{}` says {}", element.id, Shown::Text(words.clone()))
         }
@@ -906,6 +911,18 @@ enum ReachResult {
     Gone,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct MountedOverlay {
+    instance: Instance,
+    path: Vec<Step>,
+    component: ComponentId,
+    object: ObjectId,
+    anchor: ObjectId,
+    dismiss: Option<HandlerId>,
+    trigger_focus: Option<(Instance, Vec<Step>, ComponentId, ObjectId)>,
+    unmount_dismissed: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct StandaloneSession<'a> {
     pub(crate) plan: &'a Plan,
@@ -942,6 +959,16 @@ pub(crate) struct StandaloneSession<'a> {
     /// Canonical capability names required by each root `action` (by action
     /// name), from `CompiledTest::action_needs`.
     action_needs: &'a [(String, Vec<String>)],
+    /// Currently focused control instance on the top presented screen.
+    focused: Option<(Instance, Vec<Step>, ComponentId, ObjectId)>,
+    /// Last observed `focus=` binding boolean for each live control instance.
+    focus_bindings_seen: Vec<((Instance, Vec<Step>, ComponentId, ObjectId), bool)>,
+    /// Mounted `autofocus=true` control instances already honored once.
+    autofocus_seen: Vec<(Instance, Vec<Step>, ComponentId, ObjectId)>,
+    /// Live mounted `overlay` instances with saved trigger focus for Escape/close restoration.
+    mounted_overlays: Vec<MountedOverlay>,
+    /// Re-entrancy guard while settling overlay unmount dismissals.
+    syncing_overlays: bool,
 }
 
 impl<'a> StandaloneSession<'a> {
@@ -988,6 +1015,11 @@ impl<'a> StandaloneSession<'a> {
             hearing_needs: &test.hearing_needs,
             task_needs: &test.task_needs,
             action_needs: &test.action_needs,
+            focused: None,
+            focus_bindings_seen: Vec::new(),
+            autofocus_seen: Vec::new(),
+            mounted_overlays: Vec::new(),
+            syncing_overlays: false,
         })
     }
 
@@ -1235,7 +1267,372 @@ impl<'a> StandaloneSession<'a> {
     fn deliver(&mut self, event: Event) -> Result<Vec<Effect>, Vec<String>> {
         let mut effects = self.deliver_once(event)?;
         self.auto_settle_presentations(&mut effects)?;
+        self.sync_focus_and_overlays(&mut effects)?;
         Ok(effects)
+    }
+
+    fn live_top_components(&self) -> Option<(Instance, Vec<(Vec<Step>, ComponentId)>)> {
+        let Some((instance, Some(top_comp))) = self.on_top() else {
+            return None;
+        };
+        let tables = self.plan.tables();
+        let mut out = vec![(Vec::new(), top_comp)];
+        if let Some(held) = self.view().of(instance) {
+            let mut slot_comps: Vec<Option<(ComponentId, Option<u32>)>> = Vec::with_capacity(held.nested.len());
+            let mut node_live: Vec<bool> = Vec::with_capacity(held.nested.len());
+            for (idx, entry) in held.nested.iter().enumerate() {
+                let parent_slot = entry.parent.and_then(|p| slot_comps.get(p as usize).copied().flatten());
+                let parent_is_live = entry.parent.is_none_or(|p| node_live.get(p as usize).copied().unwrap_or(false));
+                let step_live = if !parent_is_live {
+                    false
+                } else {
+                    match &entry.step.key {
+                        Key::Row(_) => true,
+                        Key::Arm(arm) => {
+                            let parent_state = match entry.parent {
+                                None => held.state.as_ref(),
+                                Some(p) => held.nested.get(p as usize).map(|n| &n.state),
+                            };
+                            tables.regions.get(entry.step.region.index()).is_some_and(|region| {
+                                if matches!(region.kind, primer_plan::RegionKind::Use | primer_plan::RegionKind::Children) {
+                                    true
+                                } else {
+                                    tables
+                                        .components
+                                        .get(region.component.index())
+                                        .and_then(|c| entry.step.region.0.checked_sub(c.regions.start))
+                                        .and_then(|off| usize::try_from(off).ok())
+                                        .and_then(|off| parent_state?.showing.get(off).copied().flatten())
+                                        == Some(*arm)
+                                }
+                            })
+                        }
+                    }
+                };
+                node_live.push(step_live);
+                let resolved = tables.regions.get(entry.step.region.index()).and_then(|region| {
+                    if region.kind == primer_plan::RegionKind::Children {
+                        let (slot_comp, caller) = parent_slot?;
+                        let next_slot = caller.and_then(|c| slot_comps.get(c as usize).copied().flatten());
+                        Some((slot_comp, next_slot))
+                    } else {
+                        let arm = match entry.step.key {
+                            Key::Arm(arm) => region.arms.nth(arm)?,
+                            Key::Row(_) => region.arms.nth(0)?,
+                        };
+                        let arm_row = tables.arms.get(arm.index())?;
+                        let primer_plan::Shows::Component { component, .. } = arm_row.shows else {
+                            return None;
+                        };
+                        let next_slot = arm_row.slot.map(|fill| (fill.component, entry.parent));
+                        Some((component, next_slot))
+                    }
+                });
+                slot_comps.push(resolved.and_then(|(_, slot)| slot));
+                if !step_live {
+                    continue;
+                }
+                let Some((comp, _)) = resolved else {
+                    continue;
+                };
+                let mut path = Vec::new();
+                let mut cur = Some(idx);
+                while let Some(pos) = cur {
+                    let Some(node) = held.nested.get(pos) else {
+                        break;
+                    };
+                    path.push(node.step.clone());
+                    cur = node.parent.map(|p| p as usize);
+                }
+                path.reverse();
+                out.push((path, comp));
+            }
+        }
+        Some((instance, out))
+    }
+
+    fn object_live_in(
+        &self,
+        instance: Instance,
+        path: &[Step],
+        component: ComponentId,
+        mut object: ObjectId,
+    ) -> bool {
+        let t = self.plan.tables();
+        let Some(comp) = t.components.get(component.index()) else {
+            return false;
+        };
+        let Some((_, state)) = node_at(self.view(), instance, path) else {
+            return false;
+        };
+        let mut depth = 0usize;
+        while object != ObjectId(0) && depth < 64 {
+            depth = depth.saturating_add(1);
+            let direct_arm = (comp.regions.start..comp.regions.end().unwrap_or(comp.regions.start)).find_map(|reg_raw| {
+                let reg = t.regions.get(usize::try_from(reg_raw).ok()?)?;
+                (reg.arms.start..reg.arms.end().unwrap_or(reg.arms.start)).find_map(|arm_raw| {
+                    let arm_row = t.arms.get(usize::try_from(arm_raw).ok()?)?;
+                    matches!(arm_row.shows, primer_plan::Shows::Object(o) if o == object)
+                        .then_some((primer_plan::ArmId(arm_raw), arm_row))
+                })
+            });
+            let arm_hit = direct_arm.or_else(|| {
+                let oa = t
+                    .object_arms
+                    .iter()
+                    .find(|oa| oa.component == component && oa.object == object)?;
+                let arm_row = t.arms.get(oa.arm.index())?;
+                Some((oa.arm, arm_row))
+            });
+            let Some((arm_id, arm_row)) = arm_hit else {
+                return true;
+            };
+            let Some(region) = t.regions.get(arm_row.region.index()) else {
+                return false;
+            };
+            let Some(arm_pos) = arm_id.0.checked_sub(region.arms.start) else {
+                return false;
+            };
+            let Some(reg_pos) = arm_row
+                .region
+                .0
+                .checked_sub(comp.regions.start)
+                .and_then(|p| usize::try_from(p).ok())
+            else {
+                return false;
+            };
+            if state.showing.get(reg_pos).copied().flatten() != Some(arm_pos) {
+                return false;
+            }
+            object = region.object;
+        }
+        true
+    }
+
+    fn control_is_focusable(&self, component: ComponentId, object: ObjectId) -> bool {
+        let t = self.plan.tables();
+        if t.islands.iter().any(|i| i.component == component && i.object == object) {
+            return true;
+        }
+        if let Some((el_id, pos)) = self.plan.made_object(component, object)
+            && let Some(el) = t.elements.get(el_id.index())
+            && let Some(consts) = t.constants_of(el.objects.start.saturating_add(pos))
+        {
+            return consts.iter().any(|c| {
+                c.property == primer_plan::property::app_keys::PROP_CONTROL_FOCUSABLE
+                    && matches!(c.value, primer_plan::EngineValue::Bool(true))
+            });
+        }
+        false
+    }
+
+    fn control_is_disabled(
+        &self,
+        instance: Instance,
+        path: &[Step],
+        component: ComponentId,
+        object: ObjectId,
+    ) -> bool {
+        matches!(
+            self.written_binding_in(instance, path, component, object, primer_plan::DISABLED_KEY),
+            Some(Value::Bool(true))
+        ) || matches!(
+            self.written_binding_in(
+                instance,
+                path,
+                component,
+                object,
+                primer_plan::property::words::CONTROL_DISABLED,
+            ),
+            Some(Value::Bool(true))
+        )
+    }
+
+    fn fire_object_handler(
+        &mut self,
+        instance: Instance,
+        path: Vec<Step>,
+        component: ComponentId,
+        object: ObjectId,
+        event_name: &str,
+        values: Vec<Value>,
+    ) -> Result<bool, Vec<String>> {
+        let t = self.plan.tables();
+        let Some(handler_idx) = t.handlers.iter().position(|h| {
+            h.component == component && h.object == object && t.string(h.event) == Some(event_name)
+        }) else {
+            return Ok(false);
+        };
+        let Ok(hid) = u32::try_from(handler_idx).map(HandlerId) else {
+            return Ok(false);
+        };
+        if let Some(event) = self.event_envelope(EventKind::Scene {
+            instance,
+            path,
+            heard: Heard::Handler(hid),
+            values,
+        }) {
+            self.deliver(event)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn sync_focus_and_overlays(&mut self, effects: &mut Vec<Effect>) -> Result<(), Vec<String>> {
+        if self.syncing_overlays {
+            return Ok(());
+        }
+        self.syncing_overlays = true;
+        let res = self.sync_focus_and_overlays_inner(effects);
+        self.syncing_overlays = false;
+        res
+    }
+
+    fn sync_focus_and_overlays_inner(&mut self, effects: &mut Vec<Effect>) -> Result<(), Vec<String>> {
+        const MAX_OVERLAY_SETTLE_ITERS: usize = 8;
+        for _ in 0..MAX_OVERLAY_SETTLE_ITERS {
+            let Some((instance, live_comps)) = self.live_top_components() else {
+                self.focused = None;
+                self.focus_bindings_seen.clear();
+                self.autofocus_seen.clear();
+                self.mounted_overlays.clear();
+                return Ok(());
+            };
+            let t = self.plan.tables();
+
+            let mut active_overlay_keys: Vec<(Instance, Vec<Step>, ComponentId, ObjectId)> = Vec::new();
+            let mut pending_unmount_dismiss: Vec<(Instance, Vec<Step>, HandlerId)> = Vec::new();
+            for (path, comp) in &live_comps {
+                for ov in t.overlays.iter().filter(|ov| ov.component == *comp) {
+                    if !self.object_live_in(instance, path, *comp, ov.object) {
+                        continue;
+                    }
+                    let key = (instance, path.clone(), *comp, ov.object);
+                    active_overlay_keys.push(key.clone());
+                    let anchor_live = self.object_live_in(instance, path, *comp, ov.anchor);
+                    if let Some(existing) = self.mounted_overlays.iter_mut().find(|m| {
+                        m.instance == instance && m.path == *path && m.component == *comp && m.object == ov.object
+                    }) {
+                        if !anchor_live && !existing.unmount_dismissed {
+                            existing.unmount_dismissed = true;
+                            if let Some(h) = existing.dismiss {
+                                pending_unmount_dismiss.push((instance, path.clone(), h));
+                            }
+                        }
+                    } else {
+                        let anchor_focus = self
+                            .control_is_focusable(*comp, ov.anchor)
+                            .then_some((instance, path.clone(), *comp, ov.anchor));
+                        let trigger_focus = self.focused.clone().or(anchor_focus);
+                        let unmount_dismissed = !anchor_live;
+                        if !anchor_live && let Some(h) = ov.dismiss {
+                            pending_unmount_dismiss.push((instance, path.clone(), h));
+                        }
+                        self.mounted_overlays.push(MountedOverlay {
+                            instance,
+                            path: path.clone(),
+                            component: *comp,
+                            object: ov.object,
+                            anchor: ov.anchor,
+                            dismiss: ov.dismiss,
+                            trigger_focus,
+                            unmount_dismissed,
+                        });
+                    }
+                }
+            }
+            self.mounted_overlays.retain(|m| {
+                active_overlay_keys
+                    .iter()
+                    .any(|(i, p, c, o)| *i == m.instance && *p == m.path && *c == m.component && *o == m.object)
+            });
+
+            let mut live_focus_bindings: Vec<((Instance, Vec<Step>, ComponentId, ObjectId), bool)> = Vec::new();
+            for (path, comp) in &live_comps {
+                if let Some(bindings) = t.bindings_of(*comp) {
+                    for row in bindings {
+                        if t.string(row.key) != Some(primer_plan::FOCUS_KEY) {
+                            continue;
+                        }
+                        if !self.object_live_in(instance, path, *comp, row.object) {
+                            continue;
+                        }
+                        if let Some(Value::Bool(desired)) =
+                            self.written_binding_in(instance, path, *comp, row.object, primer_plan::FOCUS_KEY)
+                        {
+                            live_focus_bindings.push(((instance, path.clone(), *comp, row.object), desired));
+                        }
+                    }
+                }
+            }
+            self.focus_bindings_seen.retain(|(k, _)| {
+                live_focus_bindings.iter().any(|(lk, _)| lk == k)
+            });
+            for (key, desired) in &live_focus_bindings {
+                let prev = self
+                    .focus_bindings_seen
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| *v);
+                if (prev.is_none() || prev == Some(false)) && *desired {
+                    if !self.control_is_disabled(key.0, &key.1, key.2, key.3) {
+                        self.focused = Some(key.clone());
+                    }
+                } else if prev == Some(true) && !*desired && self.focused.as_ref() == Some(key) {
+                    self.focused = None;
+                }
+                if let Some((_, slot)) = self.focus_bindings_seen.iter_mut().find(|(k, _)| k == key) {
+                    *slot = *desired;
+                } else {
+                    self.focus_bindings_seen.push((key.clone(), *desired));
+                }
+            }
+
+            let mut live_autofocus: Vec<(Instance, Vec<Step>, ComponentId, ObjectId)> = Vec::new();
+            for (path, comp) in &live_comps {
+                for island in t.islands.iter().filter(|i| i.component == *comp && i.autofocus) {
+                    if self.object_live_in(instance, path, *comp, island.object) {
+                        live_autofocus.push((instance, path.clone(), *comp, island.object));
+                    }
+                }
+            }
+            self.autofocus_seen.retain(|k| live_autofocus.contains(k));
+            for key in live_autofocus {
+                if !self.autofocus_seen.contains(&key) {
+                    self.autofocus_seen.push(key.clone());
+                    if self.focused.is_none() && !self.control_is_disabled(key.0, &key.1, key.2, key.3) {
+                        self.focused = Some(key);
+                    }
+                }
+            }
+
+            if let Some((fi, fp, fc, fo)) = self.focused.clone() {
+                let still_live = fi == instance
+                    && live_comps.iter().any(|(p, c)| *p == fp && *c == fc)
+                    && self.object_live_in(fi, &fp, fc, fo)
+                    && !self.control_is_disabled(fi, &fp, fc, fo);
+                if !still_live {
+                    self.focused = None;
+                }
+            }
+
+            if pending_unmount_dismiss.is_empty() {
+                break;
+            }
+            for (inst, path, h) in pending_unmount_dismiss {
+                if let Some(event) = self.event_envelope(EventKind::Scene {
+                    instance: inst,
+                    path,
+                    heard: Heard::Handler(h),
+                    values: Vec::new(),
+                }) {
+                    let more = self.deliver_once(event)?;
+                    effects.extend(more);
+                    self.auto_settle_presentations(effects)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn deliver_once(&mut self, event: Event) -> Result<Vec<Effect>, Vec<String>> {
@@ -2956,6 +3353,8 @@ fn element_of(act: &Act) -> Option<&Element> {
         Act::Tap(element)
         | Act::TapTwice(element)
         | Act::Press(element)
+        | Act::Focus(element)
+        | Act::Blur(element)
         | Act::SwipeElement { element, .. }
         | Act::ScrollTo { element, .. }
         | Act::Type { element, .. }
@@ -2963,7 +3362,8 @@ fn element_of(act: &Act) -> Option<&Element> {
         | Act::Select { element, .. }
         | Act::ExpectText { element, .. }
         | Act::ExpectHas(element)
-        | Act::ExpectMissing(element) => Some(element),
+        | Act::ExpectMissing(element)
+        | Act::ExpectFocused(Some(element)) => Some(element),
         _ => None,
     }
 }
@@ -3581,6 +3981,9 @@ impl<'a> StepDriver<'a> {
                     | Act::Tap(_)
                     | Act::TapTwice(_)
                     | Act::Press(_)
+                    | Act::Focus(_)
+                    | Act::Blur(_)
+                    | Act::ExpectFocused(Some(_))
                     | Act::SwipeElement { .. }
                     | Act::ScrollTo { .. }
                     | Act::Type { .. }
@@ -3746,6 +4149,118 @@ impl<'a> StepDriver<'a> {
                     let comp = on.view;
                     let obj = on.object;
                     session.tapped(instance, comp, path, obj, &element.id, TAP, Vec::new())
+                }
+                Err(err) => Err(err),
+            },
+            Act::Focus(element) => match session.there(element) {
+                Ok((on, instance)) => {
+                    let path = path_of(on);
+                    if session.control_is_disabled(instance, &path, on.view, on.object) {
+                        Err(vec![format!("`{}` is disabled and cannot take focus", element.id)])
+                    } else {
+                        let next = (instance, path, on.view, on.object);
+                        if session.focused.as_ref() != Some(&next) {
+                            let prev = session.focused.take();
+                            session.focused = Some(next);
+                            if let Some((pi, pp, pc, po)) = prev {
+                                session
+                                    .fire_object_handler(pi, pp, pc, po, primer_plan::BLUR_EVENT, Vec::new())
+                                    .map(|_| ())
+                            } else {
+                                Ok(())
+                            }
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
+                Err(err) => Err(err),
+            },
+            Act::Blur(element) => match session.there(element) {
+                Ok((on, instance)) => {
+                    let path = path_of(on);
+                    let target = (instance, path.clone(), on.view, on.object);
+                    if session.focused.as_ref() != Some(&target) {
+                        let actual = session
+                            .focused
+                            .as_ref()
+                            .and_then(|(_, _, c, o)| session.names.name(*c, *o))
+                            .unwrap_or("none");
+                        Err(vec![format!("`{}` is not focused (focused control is `{actual}`)", element.id)])
+                    } else {
+                        session.focused = None;
+                        session
+                            .fire_object_handler(instance, path, on.view, on.object, primer_plan::BLUR_EVENT, Vec::new())
+                            .map(|_| ())
+                    }
+                }
+                Err(err) => Err(err),
+            },
+            Act::PressKey(key) => {
+                if key == "Escape" {
+                    if let Some(ov) = session.mounted_overlays.last().cloned() {
+                        let restore = ov.trigger_focus.clone().or_else(|| {
+                            session
+                                .control_is_focusable(ov.component, ov.anchor)
+                                .then_some((ov.instance, ov.path.clone(), ov.component, ov.anchor))
+                        });
+                        let delivered = if let Some(h) = ov.dismiss
+                            && let Some(event) = session.event_envelope(EventKind::Scene {
+                                instance: ov.instance,
+                                path: ov.path.clone(),
+                                heard: Heard::Handler(h),
+                                values: Vec::new(),
+                            })
+                        {
+                            session.deliver(event).map(|_| ())
+                        } else {
+                            Ok(())
+                        };
+                        if delivered.is_ok()
+                            && let Some((ri, rp, rc, ro)) = restore
+                            && session.object_live_in(ri, &rp, rc, ro)
+                            && !session.control_is_disabled(ri, &rp, rc, ro)
+                        {
+                            session.focused = Some((ri, rp, rc, ro));
+                        }
+                        delivered
+                    } else if let Some((fi, fp, fc, fo)) = session.focused.clone() {
+                        session
+                            .fire_object_handler(fi, fp, fc, fo, "keydown", vec![Value::text(key.as_str())])
+                            .map(|_| ())
+                    } else {
+                        Ok(())
+                    }
+                } else if let Some((fi, fp, fc, fo)) = session.focused.clone() {
+                    session
+                        .fire_object_handler(fi, fp, fc, fo, "keydown", vec![Value::text(key.as_str())])
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                }
+            }
+            Act::ExpectFocused(None) => {
+                if let Some((_, _, fc, fo)) = &session.focused {
+                    let actual = session.names.name(*fc, *fo).unwrap_or("?");
+                    Err(vec![format!("`{actual}` is focused, expected none")])
+                } else {
+                    Ok(())
+                }
+            }
+            Act::ExpectFocused(Some(element)) => match session.there(element) {
+                Ok((on, instance)) => {
+                    let expected = (instance, path_of(on), on.view, on.object);
+                    if session.focused.as_ref() == Some(&expected) {
+                        Ok(())
+                    } else {
+                        let actual = session
+                            .focused
+                            .as_ref()
+                            .and_then(|(_, _, fc, fo)| session.names.name(*fc, *fo))
+                            .map(|n| format!("`{n}`"))
+                            .unwrap_or_else(|| "none".to_owned());
+                        Err(vec![format!("focused control is {actual}, expected `{}`", element.id)])
+                    }
                 }
                 Err(err) => Err(err),
             },

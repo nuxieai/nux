@@ -2278,6 +2278,12 @@ pub enum Does {
     Tap { id: Text, twice: bool },
     /// `press "card"`: long press on an element.
     Press(Text),
+    /// `press key "Escape"`: presses a keyboard key (dismisses topmost overlay on `"Escape"`).
+    PressKey(Text),
+    /// `focus "email"`: moves keyboard focus to a focusable control.
+    Focus(Text),
+    /// `blur "email"`: moves keyboard focus away from a focused control.
+    Blur(Text),
     /// `type "name" "ada"`, `type "name" key "Enter"`: an `input` by its
     /// `id`, and what is typed into it.
     Type { id: Text, typed: Typed },
@@ -2341,6 +2347,8 @@ pub enum Does {
     ExpectHas(Text),
     /// `expect missing "error"`.
     ExpectMissing(Text),
+    /// `expect focused "email"` or `expect focused none`.
+    ExpectFocused(Option<Text>),
     /// `offline`.
     Offline,
     /// `online`.

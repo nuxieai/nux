@@ -494,6 +494,8 @@ pub(crate) fn build_driver_reports(
     const EVENT_CORE_TYPE: u32 = nux::engine::motion::TYPE_EVENT as u32;
     const CHANGE_EVENT_NAME: &[u8] = b"change";
     const SUBMIT_EVENT_NAME: &[u8] = b"submit";
+    const BLUR_EVENT_NAME: &[u8] = b"blur";
+    const DISMISS_EVENT_NAME: &[u8] = b"dismiss";
     let mut reports: Vec<NuxPlayerDriverReport> = Vec::with_capacity(events.len());
     let mut reported_event_idx = 0usize;
     for (ev, props) in events.iter().zip(prop_storage.iter()) {
@@ -613,6 +615,8 @@ pub(crate) fn build_driver_reports(
                         )
                     }
                     EnginePressKind::Submit => (SUBMIT_EVENT_NAME, false, NuxStringView::default()),
+                    EnginePressKind::Blur => (BLUR_EVENT_NAME, false, NuxStringView::default()),
+                    EnginePressKind::Dismiss => (DISMISS_EVENT_NAME, false, NuxStringView::default()),
                     EnginePressKind::Tap | EnginePressKind::Slide => continue,
                 };
                 let (
@@ -1253,6 +1257,8 @@ pub(crate) fn run_engine_step(
                 EnginePressKind::Change => super::NUX_PLAYER_PRESS_CHANGE,
                 EnginePressKind::Submit => super::NUX_PLAYER_PRESS_SUBMIT,
                 EnginePressKind::Slide => super::NUX_PLAYER_PRESS_SLIDE,
+                EnginePressKind::Blur => super::NUX_PLAYER_PRESS_BLUR,
+                EnginePressKind::Dismiss => super::NUX_PLAYER_PRESS_DISMISS,
             };
             Some(OwnedPlayerPress::from_engine(
                 kind,
@@ -1338,8 +1344,12 @@ fn map_focus_key(key_code: u32, modifiers: u32, pressed: bool) -> EngineFocusInp
     let cmd_or_ctrl = (modifiers & (2 | 8)) != 0;
     let no_alt = (modifiers & 4) == 0;
     match key_code {
+        // GLFW Escape (256) -> dismiss topmost anchored overlay + restore focus
+        256 if !cmd_or_ctrl && no_alt => EngineFocusInput::Escape,
         // GLFW Enter (257) / Keypad Enter (335) -> Submit
         257 | 335 if !cmd_or_ctrl && no_alt => EngineFocusInput::Submit,
+        // GLFW Tab (258) -> AdvanceFocus (Shift+Tab reverses)
+        258 if !cmd_or_ctrl && no_alt => EngineFocusInput::AdvanceFocus { reverse: shift },
         // GLFW Backspace (259)
         259 => EngineFocusInput::Backspace,
         // GLFW Delete (261)

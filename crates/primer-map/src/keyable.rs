@@ -115,7 +115,7 @@ const PART_PAINT_KEYED: &[&str] = &[
 
 const DRAWN_VIEW_TAGS: &[&str] = &[
     "column", "row", "box", "stack", "scroll", "spacer", "text", "image", "symbol", "svg",
-    "video", "button", "input", "canvas", "shader", "model3d", "scene3d",
+    "video", "button", "input", "overlay", "canvas", "shader", "model3d", "scene3d",
 ];
 
 const TEXT_ONLY_KEYABLE: &[&str] = &["font-size", "letter-spacing", "text-decoration"];
@@ -156,7 +156,7 @@ fn keyable_view_look_applies(tag: &str, property: &str) -> bool {
         return matches!(tag, "text" | "input" | "button");
     }
     if FLEX_CONTAINER_KEYABLE.contains(&property) {
-        return matches!(tag, "column" | "row" | "box" | "button" | "stack" | "scroll");
+        return matches!(tag, "column" | "row" | "box" | "button" | "stack" | "scroll" | "overlay");
     }
     true
 }

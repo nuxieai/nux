@@ -80,6 +80,10 @@ row_id! {
     /// A row of `swipe_sides`: one side of a view `if` a swipe's control
     /// sits on.
     SwipeSideId;
+    /// A row of `anchors`: one view element declaring `anchor="--name"`.
+    AnchorId;
+    /// A row of `overlays`: one anchored `overlay` element in a component's view.
+    OverlayId;
     /// A row of `regions`: an `if`, its hidden form, a `match`, a `for` or a
     /// use in a component's view.
     RegionId;

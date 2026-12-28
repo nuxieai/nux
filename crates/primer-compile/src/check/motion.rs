@@ -2827,6 +2827,104 @@ impl<'a> Checker<'a> {
         self.scroll_timelines_in(file, view);
     }
 
+    /// Resolves component-/row-scoped `anchor="--name"` declarations and
+    /// `overlay anchor="--name"` references mirroring `scroll_timelines`.
+    pub(super) fn anchors_and_overlays(&mut self, component: usize, view: &mut [ViewNode]) {
+        let file = self.site_file(Site::Component(component));
+        self.anchors_in(file, view);
+    }
+
+    fn anchors_in(&mut self, file: usize, view: &mut [ViewNode]) {
+        let mut declared: HashMap<String, (Span, Span)> = HashMap::new();
+        self.collect_anchors(file, view, &mut declared);
+        self.resolve_overlays(file, view, &declared);
+    }
+
+    fn collect_anchors(&mut self, file: usize, nodes: &[ViewNode], declared: &mut HashMap<String, (Span, Span)>) {
+        for node in self.meter.each(nodes) {
+            match node {
+                ViewNode::Element(element) => {
+                    if let Some(anchor) = &element.anchor {
+                        if let Some(&(_, first)) = declared.get(&anchor.name) {
+                            let message = format!(
+                                "`{}` is already declared on another element in this component: each anchor in a component or `for` row must have its own name",
+                                anchor.name
+                            );
+                            let also = vec![Seen { file, at: first, note: format!("the first `{}` is here", anchor.name) }];
+                            self.raise(Raised {
+                                also,
+                                ..Raised::new(file, anchor.span, ids::OVERLAY_ANCHOR_DUPLICATE, message, ids::OVERLAY_ANCHOR_DUPLICATE.remedy())
+                            });
+                        } else {
+                            declared.insert(anchor.name.clone(), (element.span, anchor.span));
+                        }
+                    }
+                    self.collect_anchors(file, &element.children, declared);
+                }
+                ViewNode::If { then, otherwise, .. } => {
+                    self.collect_anchors(file, core::slice::from_ref(then.as_ref()), declared);
+                    if let Some(otherwise) = otherwise {
+                        self.collect_anchors(file, core::slice::from_ref(otherwise.as_ref()), declared);
+                    }
+                }
+                ViewNode::Match { cases, .. } => {
+                    for case in self.meter.each(cases) {
+                        self.collect_anchors(file, core::slice::from_ref(&case.shows), declared);
+                    }
+                }
+                ViewNode::Use(_) | ViewNode::For(_) | ViewNode::Children { .. } => {}
+            }
+        }
+    }
+
+    fn resolve_overlays(&mut self, file: usize, nodes: &mut [ViewNode], declared: &HashMap<String, (Span, Span)>) {
+        for node in self.meter.each(nodes.iter_mut()) {
+            match node {
+                ViewNode::Element(element) => {
+                    if let Some(ov) = &mut element.overlay {
+                        if let Some(&(anchor_el_span, _)) = declared.get(&ov.anchor_name) {
+                            ov.anchor_element_span = anchor_el_span;
+                        } else {
+                            let message = format!(
+                                "no element in this component or `for` row declares `{}=\"{}\"`",
+                                words::ANCHOR,
+                                ov.anchor_name
+                            );
+                            let span = ov.anchor_span_attr;
+                            self.refuse(file, span, ids::OVERLAY_UNKNOWN_ANCHOR, message, ids::OVERLAY_UNKNOWN_ANCHOR.remedy());
+                            element.overlay = None;
+                        }
+                    }
+                    self.resolve_overlays(file, &mut element.children, declared);
+                }
+                ViewNode::If { then, otherwise, .. } => {
+                    self.resolve_overlays(file, core::slice::from_mut(then.as_mut()), declared);
+                    if let Some(otherwise) = otherwise {
+                        self.resolve_overlays(file, core::slice::from_mut(otherwise.as_mut()), declared);
+                    }
+                }
+                ViewNode::Match { cases, .. } => {
+                    for case in self.meter.each(cases.iter_mut()) {
+                        self.resolve_overlays(file, core::slice::from_mut(&mut case.shows), declared);
+                    }
+                }
+                ViewNode::Use(used) => {
+                    if !used.children.is_empty() {
+                        self.anchors_in(file, &mut used.children);
+                    }
+                }
+                ViewNode::For(row) => {
+                    if row.inline {
+                        self.anchors_in(file, &mut row.body);
+                    } else if !row.row.children.is_empty() {
+                        self.anchors_in(file, &mut row.row.children);
+                    }
+                }
+                ViewNode::Children { .. } => {}
+            }
+        }
+    }
+
     /// Resolves `scroll-timeline=` / `-primer-drag-timeline=` within one component
     /// board scope. Inline `for` bodies and slotted `use` children lower into
     /// their own synthetic components, so each gets its own isolated timeline

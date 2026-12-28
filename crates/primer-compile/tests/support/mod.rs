@@ -832,6 +832,10 @@ impl Walk<'_> {
             | TestDoes::PullSheet { .. }
             | TestDoes::Back
             | TestDoes::Navigate { .. }
+            | TestDoes::PressKey(_)
+            | TestDoes::Focus(_)
+            | TestDoes::Blur(_)
+            | TestDoes::ExpectFocused(_)
             | TestDoes::ExpectOwed(_)
             | TestDoes::ExpectHeld(_)
             | TestDoes::ExpectEnded => {}
@@ -962,7 +966,18 @@ impl Walk<'_> {
     }
 
     fn element(&mut self, at: &str, component: &ComponentDecl, element: &ElementDecl) {
-        let ElementDecl { span: _, tag, id, shared_element, content, attributes, class: _, disabled, press, swiperight, swipeleft, swipeup: _, swipedown: _, swipe_mode: _, swipe_threshold: _, drag_cross_axis: _, scroll_axis: _, input, toggle: _, slider: _, select: _, option: _, progress: _, appearance: _, scheme: _, status_bar, home_bar, picture: _, picture_placeholder: _, picture_choices: _, runtime_picture, video: _, canvas, symbol: _, svg: _, face: _, face_from: _, animation: _, enter_animation: _, exit_animation: _, animationend, animationcue, transitionend: _, scroll_timeline: _, drag_timeline: _, part: _, roles: _, run: _, joins: _, exit_joins: _, graphics_keys: _, children, tags: _, shader: _, shader_effects: _, shader_paint: _, model3d: _, scene3d, app: _, scroll: _ } = element;
+        let ElementDecl { span: _, tag, id, shared_element, anchor: _, overlay, focus, blur, content, attributes, class: _, disabled, press, swiperight, swipeleft, swipeup: _, swipedown: _, swipe_mode: _, swipe_threshold: _, drag_cross_axis: _, scroll_axis: _, input, toggle: _, slider: _, select: _, option: _, progress: _, appearance: _, scheme: _, status_bar, home_bar, picture: _, picture_placeholder: _, picture_choices: _, runtime_picture, video: _, canvas, symbol: _, svg: _, face: _, face_from: _, animation: _, enter_animation: _, exit_animation: _, animationend, animationcue, transitionend: _, scroll_timeline: _, drag_timeline: _, part: _, roles: _, run: _, joins: _, exit_joins: _, graphics_keys: _, children, tags: _, shader: _, shader_effects: _, shader_paint: _, model3d: _, scene3d, app: _, scroll: _ } = element;
+        if let Some(ov) = overlay {
+            if let Some(d) = &ov.dismiss {
+                self.press(&at, component, d);
+            }
+        }
+        if let Some(f) = focus {
+            self.expr(&at, f.expr());
+        }
+        if let Some(b) = blur {
+            self.press(&at, component, b);
+        }
         if let Some(shared) = shared_element {
             self.shown(at, shared);
         }

@@ -119,6 +119,8 @@ impl<'a> Checker<'a> {
             // Resolve `scroll-timeline` and `animation-timeline` across this
             // component's view before headings join elements.
             self.scroll_timelines(component, &mut view);
+            // Resolve component-/row-scoped `anchor` and `overlay` bindings.
+            self.anchors_and_overlays(component, &mut view);
             // Where each `id` is, for a heading of a block and a test's
             // `tap` (`test`).
             let (host_tags, host_tag_meta) = self
@@ -2040,7 +2042,25 @@ impl<'a> Checker<'a> {
         let select = tag == words::SELECT;
         let option = tag == words::OPTION;
         let progress = tag == words::PROGRESS;
+        let overlay = tag == words::OVERLAY;
         let takes_appearance = input || tag == words::BUTTON || toggle || slider || select;
+        let focusable_control = takes_appearance;
+        let non_focusable_builtin = !is_host_module
+            && matches!(
+                tag,
+                "box"
+                    | "column"
+                    | "row"
+                    | "stack"
+                    | "text"
+                    | "image"
+                    | "svg"
+                    | "video"
+                    | "progress"
+                    | "spacer"
+                    | "scroll"
+                    | "overlay"
+            );
         if option && self.in_select == 0 {
             let message = format!("`{}` goes only inside a `{}`", words::OPTION, words::SELECT);
             self.refuse(file, element.tag.span, ids::CONTROL_CHILDREN, message, ids::CONTROL_CHILDREN.remedy());
@@ -2255,6 +2275,16 @@ impl<'a> Checker<'a> {
         let mut app_command: Option<(String, Span, Span)> = None;
         let mut app_data_attrs: Vec<out::AppDataAttr> = Vec::new();
         let mut app_events: Vec<out::AppEventDecl> = Vec::new();
+        let mut anchor_decl: Option<out::AnchorDecl> = None;
+        let mut overlay_anchor: Option<(String, Span)> = None;
+        let mut overlay_anchor_refused = false;
+        let mut overlay_placement = primer_plan::OverlayPlacement::Bottom;
+        let mut overlay_offset: f32 = 8.0;
+        let mut overlay_flip = true;
+        let mut overlay_trap_focus = false;
+        let mut overlay_dismiss: Option<Press> = None;
+        let mut focus_ctrl: Option<Content> = None;
+        let mut blur_ctrl: Option<Press> = None;
         let mut attributes = Vec::new();
         for attribute in self.meter.each(&element.attributes) {
             let name = attribute.name.text.as_str();
@@ -2810,6 +2840,112 @@ impl<'a> Checker<'a> {
                 model3d_paused = self.checked_bool_attr(component, file, name, &attribute.value);
             } else if model3d && name == words::MODEL3D_SHADOW {
                 model3d_shadow = self.checked_bool_attr(component, file, name, &attribute.value);
+            } else if name == words::ANCHOR {
+                match &attribute.value.kind {
+                    syn::ExprKind::Text(name_text) if primer_plan::is_valid_anchor_name(name_text) => {
+                        if overlay {
+                            overlay_anchor = Some((name_text.clone(), attribute.value.span));
+                        } else {
+                            anchor_decl = Some(out::AnchorDecl {
+                                span: attribute.value.span,
+                                name: name_text.clone(),
+                            });
+                        }
+                    }
+                    _ => {
+                        if overlay {
+                            overlay_anchor_refused = true;
+                        }
+                        let message = format!(
+                            "`{}=` takes a fixed quoted dashed identifier starting with `--`, such as `{}=\"--info\"`",
+                            words::ANCHOR,
+                            words::ANCHOR
+                        );
+                        self.refuse(file, attribute.value.span, ids::OVERLAY_ANCHOR_VALUE, message, ids::OVERLAY_ANCHOR_VALUE.remedy());
+                    }
+                }
+            } else if overlay && name == words::PLACEMENT {
+                match &attribute.value.kind {
+                    syn::ExprKind::Text(word) => match primer_plan::OverlayPlacement::from_keyword(word) {
+                        Some(p) => overlay_placement = p,
+                        None => {
+                            let message = format!(
+                                "`{word}` is not a valid overlay placement: write `\"top\"`, `\"bottom\"`, `\"left\"`, or `\"right\"` with optional `-start` or `-end`"
+                            );
+                            self.refuse(file, attribute.value.span, ids::STYLE_VALUE, message, ids::STYLE_VALUE.remedy());
+                        }
+                    },
+                    _ => {
+                        let message = format!(
+                            "`{}=` on an `{}` takes quoted text such as `\"bottom-start\"`",
+                            words::PLACEMENT,
+                            words::OVERLAY
+                        );
+                        self.refuse(file, attribute.value.span, ids::STYLE_VALUE, message, ids::STYLE_VALUE.remedy());
+                    }
+                }
+            } else if overlay && name == words::OFFSET {
+                let fixed_num: Option<f32> = match &attribute.value.kind {
+                    syn::ExprKind::Number(n) if n.is_finite() => Some(*n as f32),
+                    syn::ExprKind::Negative(operand) => match operand.kind {
+                        syn::ExprKind::Number(n) if n.is_finite() => Some(-(n as f32)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match fixed_num.filter(|v| v.is_finite()) {
+                    Some(v) => overlay_offset = v,
+                    None => {
+                        let message = format!(
+                            "`{}=` on an `{}` takes a fixed finite number of points, such as `{}=8`",
+                            words::OFFSET,
+                            words::OVERLAY,
+                            words::OFFSET
+                        );
+                        self.refuse(file, attribute.value.span, ids::STYLE_VALUE, message, ids::STYLE_VALUE.remedy());
+                    }
+                }
+            } else if overlay && name == words::FLIP {
+                match attribute.value.kind {
+                    syn::ExprKind::Boolean(flag) => overlay_flip = flag,
+                    _ => {
+                        let message = format!("`{}=` on an `{}` takes `true` or `false`", words::FLIP, words::OVERLAY);
+                        self.refuse(file, attribute.value.span, ids::STYLE_VALUE, message, ids::STYLE_VALUE.remedy());
+                    }
+                }
+            } else if overlay && name == words::TRAP_FOCUS {
+                match attribute.value.kind {
+                    syn::ExprKind::Boolean(flag) => overlay_trap_focus = flag,
+                    _ => {
+                        let message = format!("`{}=` on an `{}` takes `true` or `false`", words::TRAP_FOCUS, words::OVERLAY);
+                        self.refuse(file, attribute.value.span, ids::STYLE_VALUE, message, ids::STYLE_VALUE.remedy());
+                    }
+                }
+            } else if overlay && name == words::DISMISS_ATTR {
+                overlay_dismiss = self.press(component, &attribute.value);
+            } else if name == words::FOCUS && focusable_control {
+                let mut cx = self.cx(Site::Component(component));
+                let before = self.refusals.len();
+                let expr = self.expr(&mut cx, &attribute.value, Some(Want::Hint(&Ty::Boolean)));
+                if self.refusals.len() == before && !is_poison(&expr.ty) {
+                    if expr.ty != Ty::Boolean {
+                        let message = format!("`{}=` takes a `{}`, and this is a `{}`", words::FOCUS, words::BOOLEAN, self.show(&expr.ty));
+                        self.refuse(file, attribute.value.span, ids::CONTROL_VALUE, message, ids::CONTROL_VALUE.remedy());
+                    } else {
+                        focus_ctrl = Some(if self.not_written_out(&expr).is_some() {
+                            Content::Bound(expr)
+                        } else {
+                            Content::Fixed(expr)
+                        });
+                    }
+                }
+            } else if name == words::BLUR && focusable_control {
+                blur_ctrl = self.press(component, &attribute.value);
+            } else if (name == words::FOCUS || name == words::BLUR) && non_focusable_builtin {
+                let message = format!(
+                    "`{name}=` goes on a focusable control (`input`, `button`, `toggle`, `slider`, `select`), and `{tag}` is not focusable"
+                );
+                self.refuse(file, attribute.name.span, ids::CONTROL_NOT_FOCUSABLE, message, ids::CONTROL_NOT_FOCUSABLE.remedy());
             } else if self.foreign(file, name, || crate::foreign::attribute(name, attribute.name.span)) {
                 // Refused from the table: what it is given is not read, so
                 // the one mistake gives the one refusal.
@@ -3765,6 +3901,33 @@ impl<'a> Checker<'a> {
             data_attrs: app_data_attrs,
             events: app_events,
         };
+        let overlay_decl = if overlay {
+            match overlay_anchor {
+                Some((anchor_name, anchor_span_attr)) => Some(out::OverlayDecl {
+                    anchor_span_attr,
+                    anchor_name,
+                    anchor_element_span: Span::default(),
+                    placement: overlay_placement,
+                    offset: overlay_offset,
+                    flip: overlay_flip,
+                    trap_focus: overlay_trap_focus,
+                    dismiss: overlay_dismiss,
+                }),
+                None => {
+                    if !overlay_anchor_refused {
+                        let message = format!(
+                            "an `{}` must name its anchor with `{}=\"--name\"`",
+                            words::OVERLAY,
+                            words::ANCHOR
+                        );
+                        self.refuse(file, element.tag.span, ids::OVERLAY_ANCHOR_VALUE, message, ids::OVERLAY_ANCHOR_VALUE.remedy());
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let app = (!app_decl.is_empty()).then(|| Box::new(app_decl));
         let decl = Box::new(ElementDecl {
             span: element.span,
@@ -3826,6 +3989,10 @@ impl<'a> Checker<'a> {
             transitionend,
             scroll_timeline,
             drag_timeline,
+            anchor: anchor_decl,
+            overlay: overlay_decl,
+            focus: focus_ctrl,
+            blur: blur_ctrl,
             roles: roles.unwrap_or(0),
             run: is_run,
             joins: Vec::new(),

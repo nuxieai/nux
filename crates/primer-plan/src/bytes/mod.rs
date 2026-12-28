@@ -97,7 +97,7 @@
 //! `motion_parts`, `motion_constants`, `motion_targets`, `motion_inputs`, `motion_triggers`, `arm_props`,
 //! `handed`, `inputs`, `engine_events`, `event_arguments`, `routes`,
 //! `route_props`, the router, `stack_routes`, `path_params`, `detents`,
-//! `stack_props`, `swipe_controls`, `swipe_sides`, `islands`, `handlers`,
+//! `stack_props`, `swipe_controls`, `swipe_sides`, `islands`, `anchors`, `overlays`, `handlers`,
 //! `arguments`, `entries`, `exits`, `entry_wait_reads`, the goal, `externs`, `mutations`,
 //! `refreshes`, `reads`, `prepared`, `resources`, `facts`, `tasks`,
 //! `hearings`, `assets`, `transitions`, `shared_elements`; then the
@@ -165,6 +165,8 @@
 //! | `swipe_controls` | `component`, a component row; `id`, a string; `object`, an object; `handler`, a handler row; `sides`, rows; `disabled`, a case of [swipe disabled](#swipe-disabled) |
 //! | `swipe_sides` | `control`, a swipe control row; `region`, a region row; `arm`, a `u32` |
 //! | `islands` | `component`, a component row; `object`, an object; `control_kind`, a `u8` (0 input, 1 button, 2 toggle, 3 slider, 4 select); `appearance`, a `u8` (0 platform, 1 custom); `input_kind`, a `u8` (0 text, 1 email, 2 password, 3 search, 4 tel, 5 url, 6 number for input; 0 otherwise); `maxlength`, a `u32` (>= 1 for input; 0 otherwise); `autofocus`, a yes or no; `autocomplete`, a `u8` (0..=11 for input, 0 otherwise); `return_key`, a `u8` (0..=6 for input, 0 otherwise) |
+//! | `anchors` | `component`, a component row; `object`, an object; `name`, a string (`"--..."`) |
+//! | `overlays` | `component`, a component row; `object`, an object; `anchor`, an object; `anchor_name`, a string; `placement`, a case of [overlay placement](#overlay-placement); `offset`, a `u32` (IEEE 754 single bits, finite); `flip`, a yes or no; `trap_focus`, a yes or no; `dismiss`, an optional handler row |
 //! | `handlers` | `component`, a component row; `object`, an object; `event`, a string; `values`, a type row; `does`, a case of [does](#does); `arguments`, rows |
 //! | `arguments` | `handler`, a handler row; `body`, code |
 //! | `entries` | `starts`, a case of [place](#place); `on`, a case of [on](#on); `if_`, optional code; `frequency`, a case of [frequency](#frequency); `action`, an action row; `exits`, rows; `within`, an optional `i64` of milliseconds; `else_`, an optional action row; `answers`, an optional of: `send`, a string, then `answer`, an optional type row; `wait_reads`, rows of `entry_wait_reads`; `entry_surface`, a case of [entry surface](#entry-surface) |
@@ -316,6 +318,11 @@
 //! ## Entry surface
 //!
 //! 1 client, 2 server, 3 web.
+//!
+//! ## Overlay placement
+//!
+//! 1 top, 2 top-start, 3 top-end, 4 bottom, 5 bottom-start, 6 bottom-end,
+//! 7 left, 8 left-start, 9 left-end, 10 right, 11 right-start, 12 right-end.
 //!
 //! ## On
 //!
@@ -539,8 +546,10 @@ pub use write::Writer;
 /// `else_takes_failure`, and adds `Builtin::{ParseDigits, ParseInt, ParseNumber}`;
 /// version 40 adds `RouterOp::EntryPresented` (tag 15) for reactive
 /// `e.presented` and generalizes `presentationend=` across all six
-/// `presentation=` modes (UNIV-8989).
-pub const PLAN_FORMAT_VERSION: u16 = 40;
+/// `presentation=` modes (UNIV-8989); version 41 adds `anchors` (`AnchorRow`)
+/// and `overlays` (`OverlayRow`) tables for component-/row-scoped anchored
+/// overlays alongside declarative control `focus=`/`blur=`.
+pub const PLAN_FORMAT_VERSION: u16 = 41;
 
 /// The first four bytes of a plan.
 pub const PLAN_MAGIC: [u8; 4] = *b"PRMP";
@@ -853,6 +862,7 @@ pub enum TagTable {
     HomeBarAppearance,
     RootColorScheme,
     EntrySurface,
+    OverlayPlacement,
 }
 
 /// Why bytes did not decode to a plan's tables, or tables did not encode.

@@ -11,7 +11,7 @@ pub(crate) const ORDER: u32 = 13;
 
 pub(crate) const TAGS: &[&str] = &[
     "column", "row", "box", "stack", SCROLL, SPACER, "text", IMAGE, SYMBOL, SVG, VIDEO, "button", INPUT, TOGGLE, SLIDER, SELECT, OPTION,
-    PROGRESS,
+    PROGRESS, OVERLAY,
 ];
 
 /// The language's tags a view is not drawn with: each is read, and refused by
@@ -78,6 +78,10 @@ pub(crate) const BUTTON: &str = "button";
 /// ([`PINS`]).
 pub(crate) const STACK: &str = "stack";
 
+/// The tag for a top-layer popover or tooltip anchored to an element in the
+/// same component or `for` row (`overlay anchor="--info"`).
+pub(crate) const OVERLAY: &str = "overlay";
+
 /// The tags a role other than [`RADIO`] goes on: those that hold
 /// elements and draw nothing of their own.
 pub(crate) const CONTAINERS: &[&str] = &["box", "column", "row", "stack"];
@@ -106,4 +110,5 @@ pub(crate) const WORDS: &[Word] = &[
     word(SELECT, Place::Tag, "A choice picker that shows the matching `option` for `value=` (`string`) and runs `change=` with the chosen value.", CONTROLS),
     word(OPTION, Place::Tag, "One choice inside a `select`, with its `value=` (`string`) and the label shown for it.", CONTROLS),
     word(PROGRESS, Place::Tag, "A bar that shows progress for `value=` (`number`) out of `max=` (default `100`).", CONTROLS),
+    word(OVERLAY, Place::Tag, "A top-layer popover or tooltip positioned relative to a matching `anchor=\"--name\"` in the same component or `for` row.", OVERLAY_AND_FOCUS),
 ];

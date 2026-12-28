@@ -214,11 +214,40 @@ pub(crate) const STEP: &str = "step";
 /// `surface="web"`: on a row of `routes`, marks a route rendered on hosted web.
 pub(crate) const SURFACE: &str = "surface";
 
+/// `anchor="--info"`: declares a component-/row-scoped anchor name on an
+/// element, or references that anchor on an `overlay`.
+pub(crate) const ANCHOR: &str = "anchor";
+
+/// `placement="bottom-start"`: preferred placement of an `overlay` relative to
+/// its anchor.
+pub(crate) const PLACEMENT: &str = "placement";
+
+/// `offset=8`: gap in points between anchor edge and `overlay` edge.
+pub(crate) const OFFSET: &str = "offset";
+
+/// `flip=true`: whether an `overlay` flips to the opposite side and clamps
+/// inside safe viewport bounds when clipped.
+pub(crate) const FLIP: &str = "flip";
+
+/// `dismiss=close_tip`: 0-arg action run when an `overlay` is dismissed by
+/// outside tap/click, Escape key, or anchor unmount.
+pub(crate) const DISMISS_ATTR: &str = "dismiss";
+
+/// `trap-focus=true`: whether an `overlay` traps keyboard focus while open.
+pub(crate) const TRAP_FOCUS: &str = "trap-focus";
+
+/// `focus=(focused == some("email"))`: declarative desired focus boolean on a
+/// focusable control (`input`, `button`, `toggle`, `slider`, `select`).
+pub(crate) const FOCUS: &str = "focus";
+
+/// `blur=clear_focus`: 0-arg action run when focus leaves a focusable control.
+pub(crate) const BLUR: &str = "blur";
+
 /// The attributes of a tag that are not style properties, which go
 /// on the tag and never in a style.
 pub(crate) const TAG_ATTRIBUTES: &[&str] = &[
     ID, SHARED_ELEMENT, CLASS, PRESS, SWIPERIGHT, SWIPELEFT, SWIPEUP, SWIPEDOWN, SWIPE_MODE, SWIPE_THRESHOLD, DRAG_CROSS_AXIS, DRAG_TIMELINE, SCROLL_AXIS, SCROLL_SNAP, SCROLL_SNAP_ALIGN, SCROLL_INDEX, SCROLL_TO, SCROLL_TIMELINE, ANIMATION_TIMELINE, ANIMATION_RANGE, LABEL, ROLE, DISABLED, CHECKED, COLOR_SCHEME, STATUS_BAR, HOME_BAR, "lines", FIT, POSTER, AUTOPLAY, PAUSED, MUTED, LOOP, VOLUME, AUDIO, PLAYBACK_RATE, CURRENT_TIME, APPEARANCE, VALUE, "type", PLACEHOLDER, MAXLENGTH, AUTOFOCUS, AUTOCOMPLETE, RETURN_KEY, MIN, MAX,
-    STEP, "script", "test_id",
+    STEP, ANCHOR, PLACEMENT, OFFSET, FLIP, DISMISS_ATTR, TRAP_FOCUS, FOCUS, BLUR, "script", "test_id",
 ];
 
 pub(crate) const WORDS: &[Word] = &[
@@ -248,6 +277,14 @@ pub(crate) const WORDS: &[Word] = &[
     word(VIDEO_PLAYING, Place::Attribute, "On a `video`, the 0-arg action run when playback starts or resumes.", VIDEO_PLAYBACK),
     word(VIDEO_TIMEUPDATE, Place::Attribute, "On a `video`, the action receiving the current time in seconds (`number`), throttled around 4 Hz.", VIDEO_PLAYBACK),
     word(VIDEO_DURATIONCHANGE, Place::Attribute, "On a `video`, the action receiving the media duration in seconds (`number`).", VIDEO_PLAYBACK),
+    word(ANCHOR, Place::Attribute, "Declares a component-/row-scoped dashed anchor (`anchor=\"--info\"`) on an element, or targets that anchor on an `overlay`.", OVERLAY_AND_FOCUS),
+    word(PLACEMENT, Place::Attribute, "On an `overlay`, preferred side and alignment relative to its anchor (`\"top\"`, `\"bottom-start\"`, `\"left\"`, `\"right-end\"`, etc.; default `\"bottom\"`).", OVERLAY_AND_FOCUS),
+    word(OFFSET, Place::Attribute, "On an `overlay`, fixed gap in points between the anchor edge and overlay edge (default `8`).", OVERLAY_AND_FOCUS),
+    word(FLIP, Place::Attribute, "On an `overlay`, fixed boolean controlling auto-flip and safe-area clamping when clipped (default `true`).", OVERLAY_AND_FOCUS),
+    word(DISMISS_ATTR, Place::Attribute, "On an `overlay`, 0-arg action run on outside tap/click, Escape key, or anchor unmount.", OVERLAY_AND_FOCUS),
+    word(TRAP_FOCUS, Place::Attribute, "On an `overlay`, fixed boolean trapping keyboard focus inside the overlay while open (default `false`).", OVERLAY_AND_FOCUS),
+    word(FOCUS, Place::Attribute, "On a focusable control (`input`, `button`, `toggle`, `slider`, `select`), reactive `boolean` controlling desired focus state.", OVERLAY_AND_FOCUS),
+    word(BLUR, Place::Attribute, "On a focusable control (`input`, `button`, `toggle`, `slider`, `select`), 0-arg action run when the user or OS moves focus away.", OVERLAY_AND_FOCUS),
     word(
         ANIMATION,
         Place::Attribute,

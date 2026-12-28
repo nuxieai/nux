@@ -1899,7 +1899,9 @@ fn take_step_kind(does: &syn::Does) -> &'static str {
         syn::Does::Heard { .. } => "event",
         syn::Does::Wait(_) => "wait",
         syn::Does::Tap { .. } => "tap",
-        syn::Does::Press(_) => "press",
+        syn::Does::Press(_) | syn::Does::PressKey(_) => "press",
+        syn::Does::Focus(_) => "focus",
+        syn::Does::Blur(_) => "blur",
         syn::Does::Type { .. } => "type",
         syn::Does::Slide { .. } => "slide",
         syn::Does::Select { .. } => "select",
@@ -1921,6 +1923,7 @@ fn take_step_kind(does: &syn::Does) -> &'static str {
         | syn::Does::ExpectText { .. }
         | syn::Does::ExpectHas(_)
         | syn::Does::ExpectMissing(_)
+        | syn::Does::ExpectFocused(_)
         | syn::Does::ExpectSent { .. }
         | syn::Does::ExpectNotSent(_)
         | syn::Does::ExpectCalled { .. }

@@ -7263,6 +7263,35 @@ impl<'p> Emit<'p> {
         // App-profile (`profile = "app"`) metadata: escape hatch, native popover/invoker
         // attributes on `Layout`, optional host module marker child (`TYPE_HOST_MODULE`),
         // and `TYPE_DATA_ATTR` children for static/reactive `data-*` and module props.
+        {
+            use primer_plan::property::app_keys;
+            if matches!(
+                tag,
+                words::INPUT | words::BUTTON | words::TOGGLE | words::SLIDER | words::SELECT
+            ) {
+                writing.set(at, app_keys::PROP_CONTROL_FOCUSABLE, V::Bool(true));
+            }
+            if element.focus.is_some() {
+                control_bound.push((
+                    primer_plan::FOCUS_KEY,
+                    vec![(
+                        Target {
+                            local_id: at,
+                            property: app_keys::PROP_CONTROL_FOCUS,
+                            kind: ValueKind::Bool,
+                        },
+                        false,
+                    )],
+                ));
+            }
+            if let Some(ov) = &element.overlay {
+                writing.set(at, app_keys::PROP_OVERLAY_PLACEMENT, V::Uint(ov.placement.as_u32()));
+                writing.set(at, app_keys::PROP_OVERLAY_OFFSET, V::Double(ov.offset));
+                writing.set(at, app_keys::PROP_OVERLAY_FLIP, V::Bool(ov.flip));
+                writing.set(at, app_keys::PROP_OVERLAY_TRAP_FOCUS, V::Bool(ov.trap_focus));
+                writing.set(at, app_keys::PROP_OVERLAY_HAS_DISMISS, V::Bool(ov.dismiss.is_some()));
+            }
+        }
         if let Some(app) = element.app.as_deref() {
             use primer_plan::property::app_keys;
             if let Some(hatch) = &app.hatch {

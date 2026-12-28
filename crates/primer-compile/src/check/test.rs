@@ -653,6 +653,12 @@ impl<'a> Checker<'a> {
             syn::Does::Tap { id, twice: false } => self.tapped(file, presented, id),
             syn::Does::Tap { id, twice: true } => self.tapped_twice(file, presented, id),
             syn::Does::Press(id) => self.pressed(file, presented, id),
+            syn::Does::PressKey(key) => {
+                self.meter.charge(key.text.len());
+                Some(TestDoes::PressKey(key.text.clone()))
+            }
+            syn::Does::Focus(id) => self.focused_step(file, presented, id, true),
+            syn::Does::Blur(id) => self.focused_step(file, presented, id, false),
             syn::Does::Type { id, typed } => self.typed_step(file, presented, id, typed),
             syn::Does::Slide { id, value } => self.slide_step(file, presented, id, *value),
             syn::Does::Select { id, value } => self.select_step(file, presented, id, value),
@@ -689,6 +695,8 @@ impl<'a> Checker<'a> {
             syn::Does::ExpectText { id, value } => self.expected_text(file, presented, id, value),
             syn::Does::ExpectHas(id) => self.test_element(file, presented, id).map(TestDoes::ExpectHas),
             syn::Does::ExpectMissing(id) => self.test_element(file, presented, id).map(TestDoes::ExpectMissing),
+            syn::Does::ExpectFocused(None) => Some(TestDoes::ExpectFocused(None)),
+            syn::Does::ExpectFocused(Some(id)) => self.test_element(file, presented, id).map(|el| TestDoes::ExpectFocused(Some(el))),
             syn::Does::ExpectSent { send, fields, paths } => {
                 let (send, fields) = self.expected_sent(site, file, send, kept_fields(fields), kept_paths(paths), None)?;
                 Some(TestDoes::ExpectSent { send, fields })
@@ -2024,6 +2032,10 @@ impl<'a> Checker<'a> {
             let has_drag_timeline = element.drag_timeline.is_some();
             let scroll_axis = element.scroll_axis;
             let scroll_snap = element.scroll.as_ref().map_or(crate::checked::ScrollSnap::None, |s| s.snap);
+            let focusable = matches!(
+                element.tag.text.as_str(),
+                words::INPUT | words::BUTTON | words::TOGGLE | words::SLIDER | words::SELECT
+            );
             on.push(ElementOn {
                 component: ComponentId(component),
                 uses,
@@ -2041,6 +2053,7 @@ impl<'a> Checker<'a> {
                 has_drag_timeline,
                 scroll_axis,
                 scroll_snap,
+                focusable,
             });
         }
         // A line the reader refused, in the root's routes or in a component
@@ -2089,6 +2102,24 @@ impl<'a> Checker<'a> {
             return None;
         }
         Some(TestDoes::Press(element))
+    }
+
+    /// `focus "<id>"` / `blur "<id>"`: resolves the control and checks it is
+    /// a built-in focusable control (`input`, `button`, `toggle`, `slider`, `select`).
+    fn focused_step(&mut self, file: usize, presented: &[usize], id: &'a syn::Text, focus: bool) -> Option<TestDoes> {
+        let element = self.test_element(file, presented, id)?;
+        if !self.meter.each(&element.on).any(|on| on.focusable || self.incomplete_component(on.view.0)) {
+            if let Some(on) = element.on.first() {
+                let verb = if focus { words::FOCUS } else { words::BLUR };
+                let message = format!(
+                    "`{}` is a `{}`, which cannot be targeted by `{verb}`: only `input`, `button`, `toggle`, `slider`, and `select` are focusable",
+                    id.text, on.tag.text
+                );
+                self.on_element(file, id, on, ids::CONTROL_NOT_FOCUSABLE, message);
+            }
+            return None;
+        }
+        Some(if focus { TestDoes::Focus(element) } else { TestDoes::Blur(element) })
     }
 
     /// `swipe "<id>" up|down|left|right [<share>]`: checks the share is
@@ -4926,7 +4957,9 @@ fn step_kind_name(does: &syn::Does) -> &'static str {
         syn::Does::Heard { .. } => words::EVENT,
         syn::Does::Wait(_) => words::WAIT,
         syn::Does::Tap { .. } => words::TAP,
-        syn::Does::Press(_) => words::PRESS,
+        syn::Does::Press(_) | syn::Does::PressKey(_) => words::PRESS,
+        syn::Does::Focus(_) => words::FOCUS,
+        syn::Does::Blur(_) => words::BLUR,
         syn::Does::Type { .. } => words::TYPE,
         syn::Does::Slide { .. } => words::SLIDE,
         syn::Does::Select { .. } => words::SELECT,
@@ -4966,7 +4999,8 @@ fn step_kind_name(does: &syn::Does) -> &'static str {
         | syn::Does::ExpectHaptic { .. }
         | syn::Does::ExpectNotHaptic(_)
         | syn::Does::ExpectStatusBar(_)
-        | syn::Does::ExpectHomeBar(_) => words::EXPECT,
+        | syn::Does::ExpectHomeBar(_)
+        | syn::Does::ExpectFocused(_) => words::EXPECT,
     }
 }
 

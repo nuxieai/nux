@@ -4905,3 +4905,128 @@ component Home
         bundle.module_js
     );
 }
+
+#[test]
+fn anchored_overlays_for_row_scoping_and_control_focus_blur_lower_to_web_dom() {
+    let main_pr = r#"
+shape Item
+  id: string
+  label: string
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      Screen()
+
+component Screen
+  state show_tip = false
+  state active: option<enum<"email", "toggle", "slider", "select", "btn">> = some("email")
+  state email = ""
+  state flag = false
+  state vol = 50
+  state plan = "a"
+  state rows = [Item(id="r1", label="One"), Item(id="r2", label="Two")]
+  state open_row: option<string> = none
+
+  action toggle_tip
+    show_tip = not show_tip
+
+  action close_tip
+    show_tip = false
+
+  action set_email(v: string)
+    email = v
+
+  action set_flag(v: boolean)
+    flag = v
+
+  action set_vol(v: number)
+    vol = v
+
+  action set_plan(v: string)
+    plan = v
+
+  action clear_focus
+    active = none
+
+  action pick_row(id: string)
+    open_row = some(id)
+
+  action close_row
+    open_row = none
+
+  view
+    column
+      input id="email" label="Email" value=email change=set_email focus=(active == some("email")) blur=clear_focus
+      toggle id="flag" label="Flag" checked=flag change=set_flag focus=(active == some("toggle")) blur=clear_focus
+      slider id="vol" label="Vol" value=vol min=0 max=100 change=set_vol focus=(active == some("slider")) blur=clear_focus
+      select id="plan" label="Plan" value=plan change=set_plan focus=(active == some("select")) blur=clear_focus
+        option value="a" label="A"
+        option value="b" label="B"
+      button id="info" anchor="--info" press=toggle_tip focus=(active == some("btn")) blur=clear_focus
+        text "Info"
+      if show_tip
+        overlay id="tip" anchor="--info" placement="bottom-start" offset=12 flip=true trap-focus=true dismiss=close_tip
+          box
+            text "Billed annually"
+      for row in rows key=row.id
+        column
+          button anchor="--menu" press=pick_row(row.id)
+            text row.label
+          if open_row == some(row.id)
+            overlay anchor="--menu" placement="bottom-end" dismiss=close_row
+              text row.label
+"#;
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let bundle = compile_plan(&plan).expect("compile Wave 6 web-dom bundle");
+
+    assert!(!bundle.manifest.needs_wasm_islands);
+    // Per-instance anchor ID allocation for both Screen (`--info`) and the `for`-row component (`--menu`).
+    assert!(
+        bundle.module_js.contains("anchorId(\"--info\")")
+            && bundle.module_js.contains("anchorId(\"--menu\")"),
+        "expected per-instance anchorId() calls:\n{}",
+        bundle.module_js
+    );
+    assert!(
+        bundle.module_js.contains("anchorName: _anc_0"),
+        "expected anchorName binding on anchored trigger:\n{}",
+        bundle.module_js
+    );
+    assert!(
+        bundle.module_js.contains("overlay({")
+            && bundle.module_js.contains("anchor: _anc_0")
+            && bundle.module_js.contains("placement: \"bottom-start\"")
+            && bundle.module_js.contains("offset: 12")
+            && bundle.module_js.contains("flip: true")
+            && bundle.module_js.contains("trapFocus: true")
+            && bundle.module_js.contains("onDismiss:"),
+        "expected overlay() runtime call with all attributes:\n{}",
+        bundle.module_js
+    );
+    // Declarative focus= and blur= emitted across all 5 focusable controls.
+    assert_eq!(
+        bundle.module_js.matches("focus: () => Boolean(").count(),
+        5,
+        "expected focus binding on all 5 controls:\n{}",
+        bundle.module_js
+    );
+    assert_eq!(
+        bundle.module_js.matches("onBlur:").count(),
+        5,
+        "expected onBlur handler on all 5 controls:\n{}",
+        bundle.module_js
+    );
+    assert!(bundle.styles_css.contains(".pr-overlay{"));
+}

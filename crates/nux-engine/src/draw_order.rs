@@ -2888,6 +2888,7 @@ pub struct DrawOrder {
     target_pool: OffscreenTargetPool,
     pixel_ratio: f32,
     allow_occlusion_culling: bool,
+    top_layer_overlays: Vec<NodeIdx>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3299,7 +3300,23 @@ impl DrawOrder {
             target_pool: OffscreenTargetPool::new(),
             pixel_ratio: 1.0,
             allow_occlusion_culling: false,
+            top_layer_overlays: Vec::new(),
         }
+    }
+
+    /// Sync active non-hidden top-layer overlay root nodes (painted after root tree).
+    pub fn set_active_overlays(&mut self, overlays: &[NodeIdx]) {
+        if self.top_layer_overlays.as_slice() != overlays {
+            self.top_layer_overlays.clear();
+            self.top_layer_overlays.extend_from_slice(overlays);
+            self.mark_all_dirty();
+        }
+    }
+
+    /// Active top-layer overlay root nodes in bottom-to-top paint order.
+    #[inline]
+    pub fn active_overlays(&self) -> &[NodeIdx] {
+        &self.top_layer_overlays
     }
 
     /// Updates the display pixel ratio used to size offscreen capture targets
@@ -3888,7 +3905,8 @@ impl DrawOrder {
             self.scratch_pos.clear();
             self.scratch_above.clear();
 
-            let owner_lifted = owner != NodeIdx::ROOT && flights.is_surface_lifted(owner);
+            let owner_lifted = owner != NodeIdx::ROOT
+                && (flights.is_surface_lifted(owner) || is_overlay_root(tree, layout, owner));
             let before_flights = plan.before(owner);
             let after_flights = plan.at_or_after(owner);
             let end_flights = plan.end_of_container(owner);
@@ -4796,7 +4814,7 @@ impl DrawOrder {
         is_positioned_auto: bool,
     ) {
         let flags = tree.flags(child);
-        let child_lifted = flights.is_surface_lifted(child);
+        let child_lifted = flights.is_surface_lifted(child) || is_overlay_root(tree, layout, child);
         for &el in plan.before(child) {
             out.push(InterleavedDrawOp::Op(DrawOp::LiftedFlight(el)));
         }
@@ -5217,7 +5235,8 @@ impl DrawOrder {
         while child.is_some() {
             let flags = tree.flags(child);
             if !flags.intersects(NodeFlags::ASLEEP) && !flags.intersects(NodeFlags::COLLAPSED) {
-                let child_lifted = flights.is_surface_lifted(child);
+                let child_lifted =
+                    flights.is_surface_lifted(child) || is_overlay_root(tree, layout, child);
                 let child_ctx = tree.stacking_ctx(child);
                 if flags.contains(NodeFlags::IS_STACKING_CTX) && child_ctx != current_ctx {
                     if (!child_lifted || plan.has_hosted_at(child))
@@ -5479,6 +5498,26 @@ impl DrawOrder {
             &mut stats,
             direct_backdrop.as_mut(),
         );
+        self.draw_top_layer_overlays(
+            tree,
+            transforms,
+            layout,
+            shapes,
+            texts,
+            media,
+            videos,
+            scripts,
+            shaders,
+            filters,
+            models,
+            scene3d,
+            input,
+            flights,
+            renderer,
+            factory,
+            &mut effect_stack,
+            &mut stats,
+        );
         self.allow_occlusion_culling = false;
         if pushed_direct_viewport_clip {
             renderer.restore();
@@ -5618,6 +5657,26 @@ impl DrawOrder {
             &mut stats,
             None,
         );
+        self.draw_top_layer_overlays(
+            tree,
+            transforms,
+            layout,
+            shapes,
+            texts,
+            media,
+            videos,
+            scripts,
+            shaders,
+            filters,
+            models,
+            scene3d,
+            input,
+            flights,
+            &mut null_renderer,
+            factory,
+            &mut effect_stack,
+            &mut stats,
+        );
         let resume_failed = effect_stack
             .first()
             .is_some_and(|c| c.borrowed && c.resume_failed);
@@ -5636,6 +5695,80 @@ impl DrawOrder {
             Err(BackdropRootDrawError::InterruptedMidFrame)
         } else {
             Ok(stats)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_top_layer_overlays(
+        &mut self,
+        tree: &TreeTable,
+        transforms: &TransformTable,
+        layout: &mut LayoutTable,
+        shapes: &mut ShapeTable,
+        texts: &mut TextTable,
+        media: &MediaTable,
+        videos: &VideoTable,
+        scripts: &mut ScriptTable,
+        shaders: &mut ShaderTable,
+        filters: &mut FilterTable,
+        models: &mut Model3dTable,
+        scene3d: &mut Scene3dTable,
+        input: &InputTable,
+        flights: &FlightTable,
+        root_renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+        effect_stack: &mut Vec<ActiveOffscreenCapture>,
+        stats: &mut DrawStats,
+    ) {
+        if self.top_layer_overlays.is_empty() {
+            return;
+        }
+        let overlays = self.top_layer_overlays.clone();
+        for ov_node in overlays {
+            if !tree.is_idx_alive(ov_node) || transforms.render_opacity(ov_node) <= 0.0 {
+                continue;
+            }
+            let mut ops = Vec::new();
+            collect_lifted_node_ops(
+                tree,
+                transforms,
+                layout,
+                flights,
+                shaders,
+                filters,
+                &self.ctxs,
+                &self.owner_to_clips,
+                &self.clips,
+                ov_node,
+                &mut ops,
+            );
+            let mut ov_clips = Vec::new();
+            self.execute_ops(
+                &ops,
+                tree,
+                transforms,
+                layout,
+                shapes,
+                texts,
+                media,
+                videos,
+                scripts,
+                shaders,
+                filters,
+                models,
+                scene3d,
+                input,
+                flights,
+                root_renderer,
+                factory,
+                effect_stack,
+                &mut ov_clips,
+                stats,
+            );
+            let active_r = active_renderer(effect_stack, root_renderer);
+            for _ in 0..ov_clips.len() {
+                active_r.restore();
+            }
         }
     }
 
@@ -9315,7 +9448,8 @@ fn hoist_escaped_ctxs(
     while child.is_some() {
         let flags = tree.flags(child);
         if !flags.intersects(NodeFlags::ASLEEP) && !flags.intersects(NodeFlags::COLLAPSED) {
-            let child_lifted = flights.is_surface_lifted(child);
+            let child_lifted =
+                flights.is_surface_lifted(child) || is_overlay_root(tree, layout, child);
             let child_ctx = tree.stacking_ctx(child);
             if flags.contains(NodeFlags::IS_STACKING_CTX) && child_ctx != current_ctx {
                 if (!child_lifted || plan.has_hosted_at(child))
@@ -9401,7 +9535,7 @@ fn emit_node_ops(
     is_positioned_auto: bool,
 ) {
     let flags = tree.flags(child);
-    let child_lifted = flights.is_surface_lifted(child);
+    let child_lifted = flights.is_surface_lifted(child) || is_overlay_root(tree, layout, child);
     for &el in plan.before(child) {
         out.push(DrawOp::LiftedFlight(el));
     }
@@ -9716,7 +9850,8 @@ fn collect_subtree_ops(
     while child.is_some() {
         let flags = tree.flags(child);
         if !flags.intersects(NodeFlags::ASLEEP) && !flags.intersects(NodeFlags::COLLAPSED) {
-            let child_lifted = flights.is_surface_lifted(child);
+            let child_lifted =
+                flights.is_surface_lifted(child) || is_overlay_root(tree, layout, child);
             let child_ctx = tree.stacking_ctx(child);
             if flags.contains(NodeFlags::IS_STACKING_CTX) && child_ctx != current_ctx {
                 if (!child_lifted || plan.has_hosted_at(child))
@@ -9893,6 +10028,11 @@ fn is_leaf_draw_kind(kind: NodeKind) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline]
+fn is_overlay_root(tree: &TreeTable, layout: &LayoutTable, node: NodeIdx) -> bool {
+    tree.kind(node) == NodeKind::Box && layout.is_box_overlay(BoxId(tree.payload(node)))
+}
+
 fn collect_lifted_node_ops(
     tree: &TreeTable,
     transforms: &TransformTable,

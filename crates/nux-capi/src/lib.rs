@@ -4949,6 +4949,8 @@ pub const NUX_PLAYER_PRESS_TAP: u32 = 0;
 pub const NUX_PLAYER_PRESS_CHANGE: u32 = 1;
 pub const NUX_PLAYER_PRESS_SUBMIT: u32 = 2;
 pub const NUX_PLAYER_PRESS_SLIDE: u32 = 4;
+pub const NUX_PLAYER_PRESS_BLUR: u32 = 5;
+pub const NUX_PLAYER_PRESS_DISMISS: u32 = 6;
 
 const _: () = {
     assert!(NUX_PLAYER_PRESS_TAP == PressKind::Tap as u32);

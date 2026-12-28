@@ -5077,6 +5077,8 @@ impl Bindings<'_> {
             }
             let mut follow_writes = made::reconcile_follows(self.plan, &mut out, owner, budget)?;
             out.writes.append(&mut follow_writes);
+            let mut overlay_writes = made::reconcile_overlays(self.plan, &out, owner, budget)?;
+            out.writes.append(&mut overlay_writes);
         }
         if out.writes.len() > MAX_SCENE_WRITES as usize {
             return Err(budget.fail_view(TripKind::ViewLimit));

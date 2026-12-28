@@ -1676,7 +1676,7 @@ pub(crate) fn deliver_peer_field(
     let (event, text) = match control {
         Control::Change(t) => (words::CHANGE, Some(t)),
         Control::Submit => (words::SUBMIT, None),
-        Control::Press | Control::Toggle(_) | Control::Slide(_) | Control::Select(_) => {
+        Control::Press | Control::Toggle(_) | Control::Slide(_) | Control::Select(_) | Control::Blur => {
             return Err(Status::ControlDoesNotFit);
         }
     };

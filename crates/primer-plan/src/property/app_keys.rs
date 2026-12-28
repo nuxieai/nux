@@ -117,3 +117,23 @@ pub const SCROLL_SNAP_ITEM: u32 = 2;
 
 pub const SCROLL_SNAP_ALIGN_START: u32 = 0;
 pub const SCROLL_SNAP_ALIGN_CENTER: u32 = 1;
+
+/// Declarative focus & anchored overlay properties (`64070..=64077`) attached
+/// on `LayoutComponent` (`409`).
+/// Desired focus boolean written from Primer `focus=<bool>` on focusable controls.
+pub const PROP_CONTROL_FOCUS: u16 = 64070;
+/// Live anchor `LayoutComponent` object reference written by `nux-scene-driver`
+/// on an anchored `overlay` box.
+pub const PROP_OVERLAY_ANCHOR: u16 = 64071;
+/// Preferred `OverlayPlacement` discriminant (`0..=11`) on an `overlay` box.
+pub const PROP_OVERLAY_PLACEMENT: u16 = 64072;
+/// Gap in points between anchor edge and overlay edge (`Number`, default `8.0`).
+pub const PROP_OVERLAY_OFFSET: u16 = 64073;
+/// Whether an `overlay` auto-flips and clamps within safe viewport bounds (`Bool`).
+pub const PROP_OVERLAY_FLIP: u16 = 64074;
+/// Whether an `overlay` traps keyboard focus while mounted (`Bool`).
+pub const PROP_OVERLAY_TRAP_FOCUS: u16 = 64075;
+/// Whether an `overlay` declared a `dismiss=` action handler (`Bool`).
+pub const PROP_OVERLAY_HAS_DISMISS: u16 = 64076;
+/// Marks a built-in focusable control (`input`, `button`, `toggle`, `slider`, `select`) (`Bool`).
+pub const PROP_CONTROL_FOCUSABLE: u16 = 64077;
