@@ -37,7 +37,8 @@ use nux_render_api::{
     Mat2D as RenderMat2D, Material3dFlags, Material3dPrewarmSpec, Model3dAddressMode, Model3dFilterMode,
     Model3dImageData, Model3dMeshPrimitiveData, Model3dSamplerSpec, Model3dTextureData,
     RenderImage, Renderer, SCENE3D_INSTANCE_STRIDE, SCENE3D_SHADOW_UBO_BYTE_SIZE,
-    SCENE3D_UBO_BYTE_SIZE, Scene3dAssetUpload, Scene3dBlendMode, Scene3dGeometryRef,
+    SCENE3D_UBO_BYTE_SIZE, SCENE3D_UBO_NATIVE_BACKING_MULTIPLIER, Scene3dAssetUpload,
+    Scene3dBlendMode, Scene3dGeometryRef,
     Scene3dGpuCache, Scene3dMaterialShader, Scene3dPassDraw, Scene3dPassParams,
     Scene3dSurfaceState, ShaderHookKind, ShaderHookTextureBinding, ShaderUniformValue,
     SharedModel3dAssetCache, WeakOreContextHandle, estimate_scene3d_resident_target_bytes,
@@ -8828,9 +8829,11 @@ impl Scene3dTable {
             }
             let ubo_alignment = self.gpu.dynamic_ubo_alignment(factory);
             let main_ubo_stride = scene3d_aligned_ubo_stride(SCENE3D_UBO_BYTE_SIZE, ubo_alignment)
+                .and_then(|s| s.checked_mul(SCENE3D_UBO_NATIVE_BACKING_MULTIPLIER))
                 .unwrap_or(u64::MAX);
             let shadow_ubo_stride =
                 scene3d_aligned_ubo_stride(SCENE3D_SHADOW_UBO_BYTE_SIZE, ubo_alignment)
+                    .and_then(|s| s.checked_mul(SCENE3D_UBO_NATIVE_BACKING_MULTIPLIER))
                     .unwrap_or(u64::MAX);
             let sample_count = if msaa_feasible {
                 let max_mat_ubo: u64 = w
@@ -8839,6 +8842,7 @@ impl Scene3dTable {
                     .filter(|m| m.alive)
                     .map(|m| {
                         scene3d_aligned_ubo_stride(m.ubo_bytes.len(), ubo_alignment)
+                            .and_then(|s| s.checked_mul(SCENE3D_UBO_NATIVE_BACKING_MULTIPLIER))
                             .unwrap_or(u64::MAX)
                     })
                     .max()
@@ -9139,10 +9143,12 @@ impl Scene3dTable {
         let mut owned_draws: Vec<OwnedDraw> = Vec::new();
 
         let ubo_alignment = self.gpu.dynamic_ubo_alignment(factory);
-        let main_ubo_stride =
-            scene3d_aligned_ubo_stride(SCENE3D_UBO_BYTE_SIZE, ubo_alignment).unwrap_or(u64::MAX);
+        let main_ubo_stride = scene3d_aligned_ubo_stride(SCENE3D_UBO_BYTE_SIZE, ubo_alignment)
+            .and_then(|s| s.checked_mul(SCENE3D_UBO_NATIVE_BACKING_MULTIPLIER))
+            .unwrap_or(u64::MAX);
         let shadow_ubo_stride =
             scene3d_aligned_ubo_stride(SCENE3D_SHADOW_UBO_BYTE_SIZE, ubo_alignment)
+                .and_then(|s| s.checked_mul(SCENE3D_UBO_NATIVE_BACKING_MULTIPLIER))
                 .unwrap_or(u64::MAX);
         let reserve_draw_ubo = |mat_slot: Option<usize>,
                                 cast_shadow: bool,
@@ -9161,7 +9167,9 @@ impl Scene3dTable {
                 0
             };
             let custom = mat_slot.and_then(|ms| w.materials.get(ms)).map_or(0u64, |m| {
-                scene3d_aligned_ubo_stride(m.ubo_bytes.len(), ubo_alignment).unwrap_or(u64::MAX)
+                scene3d_aligned_ubo_stride(m.ubo_bytes.len(), ubo_alignment)
+                    .and_then(|s| s.checked_mul(SCENE3D_UBO_NATIVE_BACKING_MULTIPLIER))
+                    .unwrap_or(u64::MAX)
             });
             let cost = base.saturating_add(shadow).saturating_add(custom);
             if cost > *remaining_extra {
