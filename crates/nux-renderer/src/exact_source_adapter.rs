@@ -1282,9 +1282,13 @@ impl<B: ExactSourceBackend> RenderCanvasFrame for ExactSourceRenderCanvasFrame<B
         let mut backend = self.backend.borrow_mut();
         backend.prepare_for_2d_flush();
         let (current_frame_number, safe_frame_number) = if resources.current_frame_number == 0 {
-            backend
-                .prepare_standalone_canvas_flush()
-                .map_err(|error| RenderCanvasError::new(error.to_string()))?
+            match backend.prepare_standalone_canvas_flush() {
+                Ok(serials) => serials,
+                Err(error) => {
+                    unsafe { Pin::get_unchecked_mut(backend.context_mut()) }.abortFrameExecutable();
+                    return Err(RenderCanvasError::new(error.to_string()));
+                }
+            }
         } else {
             (resources.current_frame_number, resources.safe_frame_number)
         };
@@ -1313,9 +1317,15 @@ impl<B: ExactSourceBackend> RenderCanvasFrame for ExactSourceRenderCanvasFrame<B
         }
         let mut backend = self.backend.borrow_mut();
         backend.prepare_for_2d_flush();
-        let (current_frame_number, safe_frame_number) = backend
-            .prepare_standalone_canvas_flush()
-            .map_err(|error| RenderCanvasError::new(error.to_string()))?;
+        let (current_frame_number, safe_frame_number) =
+            match backend.prepare_standalone_canvas_flush() {
+                Ok(serials) => serials,
+                Err(error) => {
+                    unsafe { Pin::get_unchecked_mut(backend.context_mut()) }.abortFrameExecutable();
+                    self.suspended = true;
+                    return Err(RenderCanvasError::new(error.to_string()));
+                }
+            };
         let context = unsafe { Pin::get_unchecked_mut(backend.context_mut()) };
         // SAFETY: this frame retains the nonnull source canvas and owns the active pass.
         let canvas = unsafe { &mut *self.source.get() };

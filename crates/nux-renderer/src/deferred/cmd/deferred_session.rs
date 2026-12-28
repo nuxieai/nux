@@ -1057,6 +1057,12 @@ impl DeferredSession {
         };
         // An idle session has no replay in flight to hand these to.
         drop(self.canvas_retirer.take());
+        if !ore_commands.is_empty() {
+            self.routing
+                .borrow_mut()
+                .ore_tracker
+                .advance_slice(&ore_commands, &[], &mut |_| None);
+        }
         PendingDestroyBytes {
             commands,
             ore_commands,
@@ -1090,6 +1096,12 @@ impl DeferredSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take_reset_destroys_prefix();
         let ore_commands = ore_stream.borrow_mut().takeResetDestroysPrefix();
+        if !ore_commands.is_empty() {
+            self.routing
+                .borrow_mut()
+                .ore_tracker
+                .advance_slice(&ore_commands, &[], &mut |_| None);
+        }
         PendingDestroyBytes {
             commands,
             ore_commands,
@@ -1112,12 +1124,12 @@ impl DeferredSession {
             .borrow_mut()
             .takeResetDestroysPrefix();
 
-        // Reset both streams and routing state WITHOUT folding discarded
-        // unreplayed ORE commands into `ore_tracker`. `reset_frame()` /
-        // `resetFrame()` reclaim oversized blob capacities, prune dead image
-        // cache entries, and drain all pending destroys into the fresh
-        // pure-destroy reset prefixes.
-        self.factory.borrow_mut().reset_frame();
+        // Release ORE recording owners (`realResources` / `keepWithRecording`)
+        // and routing-retained canvases/images BEFORE resetting the 2D factory
+        // so any 2D resource handles dropped during ORE/routing teardown enqueue
+        // their destroys and drop their weak image-cache entries before the
+        // final drain and prune. Do NOT fold discarded unreplayed ORE commands
+        // into `ore_tracker`.
         self.ore_context.borrow_mut().resetFrame();
         drop(self.canvas_retirer.take());
         self.routing.borrow_mut().reset_frame();
@@ -1126,18 +1138,20 @@ impl DeferredSession {
         for shadow in self.screen_shadows.borrow().values() {
             reset_shadow(shadow);
         }
+        self.factory.borrow_mut().reset_frame();
 
         let fresh_commands = self
             .command_buffer()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take_reset_destroys_and_clear();
+            .take_all_destroys_and_clear();
         let fresh_ore_commands = self
             .ore_context
             .borrow()
             .stream()
             .borrow_mut()
-            .takeResetDestroysAndClear();
+            .takeAllDestroysAndClear();
+        self.factory.borrow_mut().prune_dead_images();
         commands.extend_from_slice(&fresh_commands);
         ore_commands.extend_from_slice(&fresh_ore_commands);
         if !ore_commands.is_empty() {
