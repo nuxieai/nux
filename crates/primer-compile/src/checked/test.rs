@@ -491,14 +491,14 @@ pub enum CheckedStep {
     /// Descend through a `ViewNode::Use` into the used component's own `view`.
     UseComponent { span: Span },
     /// Descend through a `ViewNode::Use` into its passed slot children (`used.children`).
-    /// `receiver_keys` holds `(for_span, row_key)` pairs (outermost first) for
+    /// `receiver_keys` holds `((file, for_span), row_key)` pairs (outermost first) for
     /// any `for` loops inside the receiver component enclosing the matched
-    /// `children` placement, and `receiver_uses` holds spans of `id`-bearing
-    /// forwarding `Use` sites inside the receiver along that placement.
+    /// `children` placement, and `receiver_uses` holds `(file, span)` pairs of
+    /// `id`-bearing forwarding `Use` sites inside the receiver along that placement.
     UseSlot {
         span: Span,
-        receiver_keys: Vec<(Span, RowKeyLiteral)>,
-        receiver_uses: Vec<Span>,
+        receiver_keys: Vec<((FileId, Span), RowKeyLiteral)>,
+        receiver_uses: Vec<(FileId, Span)>,
     },
     /// Descend through a `ViewNode::For` loop into one keyed row (`key=...`).
     /// When `into_slot` is true, descends into `row.row.children` via the row's
@@ -509,8 +509,8 @@ pub enum CheckedStep {
         span: Span,
         key: RowKeyLiteral,
         into_slot: bool,
-        receiver_keys: Vec<(Span, RowKeyLiteral)>,
-        receiver_uses: Vec<Span>,
+        receiver_keys: Vec<((FileId, Span), RowKeyLiteral)>,
+        receiver_uses: Vec<(FileId, Span)>,
     },
 }
 

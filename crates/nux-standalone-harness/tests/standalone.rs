@@ -3002,4 +3002,67 @@ take walk
     };
     let row_err = r.refusals.iter().find(|x| x.id == "test.not_built").expect("expected test.not_built");
     assert!(row_err.message.contains("`take`"), "expected take-specific message, got: {}", row_err.message);
+
+    // Cross-file receiver loop span collision: two files define `for` loops at
+    // identical line/column coordinates (one string-keyed, one number-keyed),
+    // both forwarding `children` inside one receiver.
+    let alpha = "component Alpha\n  slot\n  state ks = [\"a\"]\n  view\n    column\n      for k in ks key=k\n        column\n          children\n";
+    let bravo = "component Bravo\n  slot\n  state ns = [1]\n  view\n    column\n      for n in ns key=n\n        column\n          children\n";
+    let cross_main = r#"use Alpha from "alpha"
+use Bravo from "bravo"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state hit = 0
+  on opened
+    start
+  action start
+    nav = push(nav, path("home"))
+  action bump
+    hit = hit + 1
+  view
+    for e in stack(nav) key=e.id
+      Home(bump=bump)
+
+component Home
+  props
+    bump: action
+  view
+    DualHost
+      button id="btn" press=bump
+        text "Hit"
+
+component DualHost
+  slot
+  view
+    column
+      Alpha
+        children
+      Bravo
+        children
+"#;
+    let cross_test = "test \"cross-file same-span receiver loops stay distinct\"\n  event opened\n  expect has \"btn\" key=\"a\"\n  expect has \"btn\" key=1\n  tap \"btn\" key=1\n  expect state hit == 1\n";
+    let cross_files = [
+        ("main.pr", cross_main),
+        ("alpha.pr", alpha),
+        ("bravo.pr", bravo),
+        ("main.test.pr", cross_test),
+    ];
+    let cross_built = match compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &cross_files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(b) => b,
+        Compiled::Refused(r) => panic!("cross-file receiver loop fixture refused:\n{}", r.text(&cross_files)),
+    };
+    let cross_tested = test_folder(&cross_built, &cross_files, "wave2-cross-file-spans");
+    let cross_failures: Vec<String> = cross_tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&cross_tested), "cross-file receiver loop failures:\n{}", cross_failures.join("\n\n"));
 }

@@ -1467,15 +1467,16 @@ impl<'p> Emit<'p> {
     /// Returns all `(within, nested_under, consumed_keys, consumed_uses)` paths
     /// from `receiver` down to every matching `children` placement (direct
     /// `RegionKind::Children`, specialized receiver `slot_uses`, and transitive
-    /// forwarding `Use`/`For` sites). `receiver_keys` matches `(for_span, key)`
-    /// for each enclosing `for` loop in order, and `receiver_uses` matches each
-    /// enclosing `id`-bearing forwarding `Use` site in order.
+    /// forwarding `Use`/`For` sites). `receiver_keys` matches
+    /// `((file, for_span), key)` for each enclosing `for` loop in order, and
+    /// `receiver_uses` matches each enclosing `id`-bearing forwarding `Use`
+    /// `(file, span)` in order.
     fn follow_slot_children(
         &mut self,
         receiver: ComponentId,
         target_slot: ComponentId,
-        receiver_keys: &[(Span, crate::checked::RowKeyLiteral)],
-        receiver_uses: &[Span],
+        receiver_keys: &[((crate::checked::FileId, Span), crate::checked::RowKeyLiteral)],
+        receiver_uses: &[(crate::checked::FileId, Span)],
         visited: &mut Vec<ComponentId>,
     ) -> Result<Vec<(Vec<Within>, Vec<(usize, IfSide)>, usize, usize)>, Stop> {
         self.meter.charge(visited.len().saturating_add(1));
@@ -1489,6 +1490,7 @@ impl<'p> Emit<'p> {
             .each(self.components.iter().enumerate())
             .find_map(|(idx, cid)| (*cid == Some(receiver)).then_some(idx))
             .and_then(|idx| self.program.components.get(idx));
+        let recv_file = recv_checked.map(|c| c.file).unwrap_or(crate::checked::FileId(0));
         let file = recv_checked
             .and_then(|c| self.program.files.get(c.file.0))
             .map(|f| format!("{}{}", f.path, words::SOURCE_EXTENSION))
@@ -1537,7 +1539,7 @@ impl<'p> Emit<'p> {
                 handled_spans.insert(use_span);
                 if let Some((region, arm, shown)) = self.view_uses.get(&(receiver, use_span)).copied() {
                     let (use_consumed, next_uses) = if id_use_spans.contains(&use_span) {
-                        if receiver_uses.first() == Some(&use_span) {
+                        if receiver_uses.first() == Some(&(recv_file, use_span)) {
                             (1usize, &receiver_uses[1..])
                         } else {
                             continue;
@@ -1608,8 +1610,8 @@ impl<'p> Emit<'p> {
                         }
                     }
                 } else if let Some((region, shown)) = self.view_fors.get(&(receiver, use_span)).copied()
-                    && let Some(((want_span, first_key), rest_keys)) = receiver_keys.split_first()
-                    && *want_span == use_span
+                    && let Some(((want_site, first_key), rest_keys)) = receiver_keys.split_first()
+                    && *want_site == (recv_file, use_span)
                 {
                     if shown == target_slot {
                         if results.len() < max_paths {
@@ -1671,7 +1673,7 @@ impl<'p> Emit<'p> {
             }
             if !is_for {
                 let (use_consumed, next_uses) = if id_use_spans.contains(&site_span) {
-                    if receiver_uses.first() == Some(&site_span) {
+                    if receiver_uses.first() == Some(&(recv_file, site_span)) {
                         (1usize, &receiver_uses[1..])
                     } else {
                         continue;
@@ -1730,10 +1732,10 @@ impl<'p> Emit<'p> {
                 let Some(inner_slot) = self.view_slot_fills.get(&(receiver, site_span)).copied() else {
                     continue;
                 };
-                let Some(((want_span, first_key), rest_keys)) = receiver_keys.split_first() else {
+                let Some(((want_site, first_key), rest_keys)) = receiver_keys.split_first() else {
                     continue;
                 };
-                if *want_span != site_span {
+                if *want_site != (recv_file, site_span) {
                     continue;
                 }
                 let first_paths = self.follow_slot_children(inner_receiver, inner_slot, rest_keys, receiver_uses, visited)?;
