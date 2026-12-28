@@ -6,6 +6,7 @@
 
 #[cfg(test)]
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use nux_kernels::math::mat2d::Mat2D;
@@ -111,24 +112,209 @@ pub(crate) fn glb_bake_count() -> usize {
     GLB_BAKE_COUNT.with(Cell::get)
 }
 
+/// Per-model cap on CPU RAM retained for immutable GPU deformation buffers
+/// (shared morph-delta textures, undeformed bind-pose vertex streams, and skin
+/// streams). Primitives that would exceed this cap fall back seamlessly to the
+/// dynamic CPU deformation path.
+pub const MAX_MODEL_GPU_DEFORM_CPU_BYTES: usize = 32 * 1024 * 1024;
+/// Aggregate cap on CPU RAM retained for immutable GPU deformation buffers
+/// across all models registered in one `Scene3dAssetRegistry`.
+pub const MAX_REGISTRY_GPU_DEFORM_CPU_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+struct ModelGpuDeformCacheInner {
+    morph_textures: HashMap<
+        (usize, usize),
+        (
+            u32,
+            u32,
+            Arc<[u8]>,
+            Vec<nux_model3d::bake::GpuMorphTargetLayout>,
+        ),
+    >,
+    undeformed_vbs: HashMap<(usize, usize), Arc<[u8]>>,
+    skin_vbs: HashMap<(usize, usize, usize), Arc<[u8]>>,
+    allocated_bytes: usize,
+}
+
+/// Asset-scoped shared, byte-bounded cache of immutable GPU deformation
+/// sub-buffers (`morph_textures`, `undeformed_vbs`, `skin_vbs`).
+///
+/// Multiple `BakedMesh` variants of the same `(mesh, primitive)` (for example,
+/// multiple nodes referencing the same morphable mesh with different rest
+/// weights) share ONE `Arc<[u8]>` copy of the morph-delta texture and undeformed
+/// bind-pose stream instead of duplicating memory per variant.
+#[derive(Default)]
+pub struct ModelGpuDeformCache {
+    inner: std::sync::Mutex<ModelGpuDeformCacheInner>,
+    allocated_bytes: std::sync::atomic::AtomicUsize,
+}
+
+impl ModelGpuDeformCache {
+    /// Returns the total unique CPU bytes currently allocated inside this model's
+    /// GPU deformation cache (lock-free).
+    pub fn allocated_bytes(&self) -> usize {
+        self.allocated_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Computes exact additional unique CPU bytes that would be allocated for
+    /// `bm` (0 if all sub-buffers are already shared in this cache), or `None`
+    /// if `bm` is ineligible for GPU deformation.
+    pub fn estimate_additional_cpu_bytes(
+        &self,
+        model: &Model,
+        bm: &nux_model3d::bake::BakedMesh,
+    ) -> Option<usize> {
+        let est = nux_model3d::bake::estimate_gpu_primitive_deform_bytes(model, bm)?;
+        let Ok(inner) = self.inner.lock() else {
+            return None;
+        };
+        let mut delta = 0usize;
+        let mp_key = (bm.mesh, bm.primitive);
+        if est.morph_tex_bytes > 0 && !inner.morph_textures.contains_key(&mp_key) {
+            delta = delta.saturating_add(usize::try_from(est.morph_tex_bytes).ok()?);
+        }
+        if est.undeformed_vb_bytes > 0 && !inner.undeformed_vbs.contains_key(&mp_key) {
+            delta = delta.saturating_add(usize::try_from(est.undeformed_vb_bytes).ok()?);
+        }
+        if est.skin_vb_bytes > 0
+            && let Some(si) = bm.skin
+            && !inner.skin_vbs.contains_key(&(bm.mesh, bm.primitive, si))
+        {
+            delta = delta.saturating_add(usize::try_from(est.skin_vb_bytes).ok()?);
+        }
+        Some(delta)
+    }
+
+    /// Returns (and lazily builds within per-model + registry CPU byte caps) the
+    /// shared immutable GPU deformation buffers for `bm`.
+    pub fn get_or_build(
+        &self,
+        model: &Model,
+        bm: &nux_model3d::bake::BakedMesh,
+        max_additional_registry_bytes: usize,
+    ) -> Option<Arc<nux_model3d::bake::GpuPrimitiveDeformData>> {
+        let est = nux_model3d::bake::estimate_gpu_primitive_deform_bytes(model, bm)?;
+        let prim = model
+            .meshes
+            .get(bm.mesh)
+            .and_then(|m| m.primitives.get(bm.primitive))?;
+        let vcount = est.vertex_count as usize;
+        let mp_key = (bm.mesh, bm.primitive);
+        let Ok(mut inner) = self.inner.lock() else {
+            return None;
+        };
+
+        let need_morph = est.morph_tex_bytes > 0 && !inner.morph_textures.contains_key(&mp_key);
+        let need_undef = est.undeformed_vb_bytes > 0 && !inner.undeformed_vbs.contains_key(&mp_key);
+        let need_skin = est.skin_vb_bytes > 0
+            && bm
+                .skin
+                .is_some_and(|si| !inner.skin_vbs.contains_key(&(bm.mesh, bm.primitive, si)));
+
+        let mut additional = 0usize;
+        if need_morph {
+            additional = additional.saturating_add(usize::try_from(est.morph_tex_bytes).ok()?);
+        }
+        if need_undef {
+            additional = additional.saturating_add(usize::try_from(est.undeformed_vb_bytes).ok()?);
+        }
+        if need_skin {
+            additional = additional.saturating_add(usize::try_from(est.skin_vb_bytes).ok()?);
+        }
+        if inner.allocated_bytes.saturating_add(additional) > MAX_MODEL_GPU_DEFORM_CPU_BYTES
+            || additional > max_additional_registry_bytes
+        {
+            return None;
+        }
+
+        let (morph_tex_width, morph_tex_height, morph_tex_rgba32f_bytes, morph_targets) =
+            if est.morph_tex_bytes > 0 {
+                if let Some(existing) = inner.morph_textures.get(&mp_key) {
+                    existing.clone()
+                } else {
+                    let built = nux_model3d::bake::build_gpu_morph_texture(prim, vcount)?;
+                    let bytes = built.2.len();
+                    inner.morph_textures.insert(mp_key, built.clone());
+                    inner.allocated_bytes = inner.allocated_bytes.saturating_add(bytes);
+                    built
+                }
+            } else {
+                let layouts = prim
+                    .morph_targets
+                    .iter()
+                    .map(|_| nux_model3d::bake::GpuMorphTargetLayout {
+                        pos_base: None,
+                        norm_base: None,
+                    })
+                    .collect();
+                (0, 0, Arc::from([]), layouts)
+            };
+
+        let undeformed_vertex_bytes = if est.undeformed_vb_bytes > 0 {
+            if let Some(existing) = inner.undeformed_vbs.get(&mp_key) {
+                Some(Arc::clone(existing))
+            } else {
+                let built = nux_model3d::bake::build_gpu_undeformed_vertex_bytes(prim, vcount)?;
+                let bytes = built.len();
+                inner.undeformed_vbs.insert(mp_key, Arc::clone(&built));
+                inner.allocated_bytes = inner.allocated_bytes.saturating_add(bytes);
+                Some(built)
+            }
+        } else {
+            None
+        };
+
+        let skin_vertex_bytes = if est.skin_vb_bytes > 0 {
+            let si = bm.skin?;
+            let sk_key = (bm.mesh, bm.primitive, si);
+            if let Some(existing) = inner.skin_vbs.get(&sk_key) {
+                Some(Arc::clone(existing))
+            } else {
+                let skin = model.skins.get(si)?;
+                let joint_count = skin.joints.len().min(skin.inverse_bind_matrices.len());
+                let built = nux_model3d::bake::build_gpu_skin_vertex_bytes(prim, vcount, joint_count)?;
+                let bytes = built.len();
+                inner.skin_vbs.insert(sk_key, Arc::clone(&built));
+                inner.allocated_bytes = inner.allocated_bytes.saturating_add(bytes);
+                Some(built)
+            }
+        } else {
+            None
+        };
+
+        self.allocated_bytes
+            .store(inner.allocated_bytes, std::sync::atomic::Ordering::Relaxed);
+
+        Some(Arc::new(nux_model3d::bake::GpuPrimitiveDeformData {
+            vertex_count: est.vertex_count,
+            undeformed_vertex_bytes,
+            skin_vertex_bytes,
+            morph_tex_width,
+            morph_tex_height,
+            morph_tex_rgba32f_bytes,
+            morph_targets,
+        }))
+    }
+}
+
 /// Pre-baked vertex/index byte buffers for one primitive of a registered GLB asset.
 pub struct BakedPrimitiveBytes {
     pub vertex_bytes: Vec<u8>,
     pub index_bytes: Vec<u8>,
     pub index_count: u32,
-    /// Lazily prepared static immutable GPU deformation buffers (undeformed bind-pose
-    /// vertices if distinct from `vertex_bytes`, pre-normalized `JOINTS_0`/`WEIGHTS_0`
-    /// vertex stream, and target-major `rgba32float` morph-delta texture).
-    /// Computed at most once on the first animated `<scene3d>` frame so static models
-    /// and `<model3d>` pay zero extra bake cost or memory.
-    gpu_deform: std::sync::OnceLock<Option<nux_model3d::bake::GpuPrimitiveDeformData>>,
+    /// Lazily prepared static immutable GPU deformation buffers (shared via
+    /// `Arc<[u8]>` inside [`ModelGpuDeformCache`]). Populated only on success so
+    /// transient budget rejections never permanently poison this primitive.
+    gpu_deform: std::sync::OnceLock<Arc<nux_model3d::bake::GpuPrimitiveDeformData>>,
 }
 
 impl Clone for BakedPrimitiveBytes {
     fn clone(&self) -> Self {
         let cell = std::sync::OnceLock::new();
         if let Some(val) = self.gpu_deform.get() {
-            let _ = cell.set(val.clone());
+            let _ = cell.set(Arc::clone(val));
         }
         Self {
             vertex_bytes: self.vertex_bytes.clone(),
@@ -140,22 +326,27 @@ impl Clone for BakedPrimitiveBytes {
 }
 
 impl BakedPrimitiveBytes {
-    /// Returns (and lazily initializes once) the immutable GPU deformation buffers
-    /// for `bm` if eligible for GPU vertex-shader skinning/morphing.
-    pub fn gpu_deform_or_init(
+    /// Returns (and lazily initializes within per-model + registry CPU byte caps)
+    /// the immutable GPU deformation buffers for `bm` if eligible for GPU
+    /// vertex-shader skinning/morphing.
+    pub fn gpu_deform_or_init_bounded(
         &self,
         model: &Model,
         bm: &nux_model3d::bake::BakedMesh,
+        cache: &ModelGpuDeformCache,
+        max_additional_registry_bytes: usize,
     ) -> Option<&nux_model3d::bake::GpuPrimitiveDeformData> {
-        self.gpu_deform
-            .get_or_init(|| nux_model3d::bake::build_gpu_primitive_deform_data(model, bm))
-            .as_ref()
+        if let Some(cached) = self.gpu_deform.get() {
+            return Some(cached.as_ref());
+        }
+        let built = cache.get_or_build(model, bm, max_additional_registry_bytes)?;
+        Some(self.gpu_deform.get_or_init(|| built).as_ref())
     }
 
     /// Returns the already-initialized GPU deformation buffers without triggering
     /// initialization (used when building upload descriptors for static models).
     pub fn gpu_deform_cached(&self) -> Option<&nux_model3d::bake::GpuPrimitiveDeformData> {
-        self.gpu_deform.get().and_then(Option::as_ref)
+        self.gpu_deform.get().map(Arc::as_ref)
     }
 }
 
@@ -166,6 +357,12 @@ pub struct BakedModel3d {
     pub model: Arc<Model>,
     pub baked: Arc<BakedScene>,
     pub baked_bytes: Arc<Vec<BakedPrimitiveBytes>>,
+    /// Shared, byte-bounded CPU cache of immutable GPU deformation buffers for
+    /// this model's primitives.
+    pub gpu_deform_cache: Arc<ModelGpuDeformCache>,
+    /// Exact base static GPU byte footprint (`vertex_bytes + index_bytes +
+    /// texture mipmap chains`, excluding optional GPU deformation uploads).
+    pub base_gpu_bytes: u64,
     /// Pre-baked ground contact shadow quad placed beneath `baked.norm_min[1]`.
     pub shadow_prim: Arc<BakedPrimitiveBytes>,
     /// Precomputed 32x32 smooth radial-falloff straight-alpha RGBA8 shadow texture.
@@ -212,7 +409,7 @@ impl BakedModel3d {
     }
 
     fn finish_bake(model: Arc<Model>, baked: Arc<BakedScene>) -> Arc<Self> {
-        let baked_bytes = Arc::new(
+        let baked_bytes: Arc<Vec<BakedPrimitiveBytes>> = Arc::new(
             baked
                 .meshes
                 .iter()
@@ -241,11 +438,41 @@ impl BakedModel3d {
             index_count: shadow_idxs.len() as u32,
             gpu_deform: std::sync::OnceLock::new(),
         });
+        let base_gpu_bytes = {
+            let prim_views: Vec<Model3dMeshPrimitiveData<'_>> = baked_bytes
+                .iter()
+                .map(|b| Model3dMeshPrimitiveData {
+                    vertex_bytes: &b.vertex_bytes,
+                    index_bytes: &b.index_bytes,
+                    index_count: b.index_count,
+                    deform: None,
+                })
+                .collect();
+            let img_views: Vec<Model3dImageData<'_>> = baked
+                .images
+                .iter()
+                .map(|opt| match opt {
+                    Some(img) => Model3dImageData {
+                        width: img.width,
+                        height: img.height,
+                        rgba_pixels: &img.pixels,
+                    },
+                    None => Model3dImageData {
+                        width: 0,
+                        height: 0,
+                        rgba_pixels: &[],
+                    },
+                })
+                .collect();
+            nux_render_api::estimate_model_asset_gpu_bytes(&prim_views, &img_views)
+        };
         let shadow_image = Arc::new(contact_shadow_texture_rgba());
         Arc::new(Self {
             model,
             baked,
             baked_bytes,
+            gpu_deform_cache: Arc::new(ModelGpuDeformCache::default()),
+            base_gpu_bytes,
             shadow_prim,
             shadow_image,
             shadow_center,
@@ -262,6 +489,12 @@ pub struct RegisteredModel3dAsset {
     pub model: Arc<Model>,
     pub baked: Arc<BakedScene>,
     pub baked_bytes: Arc<Vec<BakedPrimitiveBytes>>,
+    /// Shared, byte-bounded CPU cache of immutable GPU deformation buffers for
+    /// this model's primitives.
+    pub gpu_deform_cache: Arc<ModelGpuDeformCache>,
+    /// Exact base static GPU byte footprint (`vertex_bytes + index_bytes +
+    /// texture mipmap chains`, excluding optional GPU deformation uploads).
+    pub base_gpu_bytes: u64,
     /// Pre-baked ground contact shadow quad placed beneath `baked.norm_min[1]`.
     pub shadow_prim: Arc<BakedPrimitiveBytes>,
     /// Precomputed 32x32 smooth radial-falloff straight-alpha RGBA8 shadow texture.
@@ -546,6 +779,8 @@ impl Model3dTable {
                 model: Arc::clone(&baked_asset.model),
                 baked: Arc::clone(&baked_asset.baked),
                 baked_bytes: Arc::clone(&baked_asset.baked_bytes),
+                gpu_deform_cache: Arc::clone(&baked_asset.gpu_deform_cache),
+                base_gpu_bytes: baked_asset.base_gpu_bytes,
                 shadow_prim: Arc::clone(&baked_asset.shadow_prim),
                 shadow_image: Arc::clone(&baked_asset.shadow_image),
                 shadow_center: baked_asset.shadow_center,

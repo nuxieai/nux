@@ -122,6 +122,10 @@ pub struct Model3dTextureData {
 #[derive(Clone, Copy, Debug)]
 pub struct Model3dPrimitiveDeformData<'a> {
     pub vertex_count: u32,
+    /// Optional asset-scoped deduplication key (e.g. `(mesh << 32) | primitive`)
+    /// allowing multiple baked variants with different rest morph weights to
+    /// share one GPU `undeformed_vertex_buffer` and one `morph_texture`.
+    pub prim_share_key: Option<u64>,
     /// Undeformed bind-pose `PbrVertex` stream (`56 B/vert`) when distinct from
     /// `Model3dMeshPrimitiveData::vertex_bytes` (`None` reuses `vertex_bytes`).
     pub undeformed_vertex_bytes: Option<&'a [u8]>,
@@ -182,7 +186,23 @@ pub struct Model3dPassParams<'a> {
     pub height: u32,
 }
 
+pub(crate) struct UploadedSharedDeformBase {
+    pub(crate) undeformed_vertex_buffer: Option<(AnyResourceHandle, u64)>,
+    pub(crate) morph_texture: Option<(AnyResourceHandle, AnyResourceHandle, u64)>,
+    pub(crate) ref_count: u32,
+}
+
+impl UploadedSharedDeformBase {
+    pub(crate) fn gpu_bytes(&self) -> u64 {
+        self.undeformed_vertex_buffer
+            .as_ref()
+            .map_or(0, |(_, b)| *b)
+            .saturating_add(self.morph_texture.as_ref().map_or(0, |(_, _, b)| *b))
+    }
+}
+
 pub(crate) struct UploadedPrimitiveDeform {
+    pub(crate) prim_share_key: Option<u64>,
     pub(crate) undeformed_vertex_buffer: Option<AnyResourceHandle>,
     pub(crate) skin_vertex_buffer: Option<AnyResourceHandle>,
     pub(crate) morph_texture: Option<(AnyResourceHandle, AnyResourceHandle)>,
@@ -220,7 +240,7 @@ pub const MAX_SHARED_MODEL3D_GPU_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_SINGLE_MODEL3D_ASSET_GPU_BYTES: u64 = 288 * 1024 * 1024;
 
 #[inline]
-pub(crate) fn shared_model3d_cache_limit(single_asset: bool) -> u64 {
+pub fn shared_model3d_cache_limit(single_asset: bool) -> u64 {
     if single_asset {
         MAX_SINGLE_MODEL3D_ASSET_GPU_BYTES
     } else {
@@ -332,10 +352,106 @@ pub(crate) fn make_zero_rgba32f_fallback_texture(
     upload_rgba32f_texture(ctx, 16, 1, &zeros, label)
 }
 
-pub(crate) fn upload_primitive_deform_buffers(
+pub(crate) fn upload_primitive_deform_into_asset(
     ctx: &mut dyn ContextApi,
+    asset: &mut UploadedModelAsset,
+    prim_index: usize,
     deform: &Model3dPrimitiveDeformData<'_>,
-) -> Result<UploadedPrimitiveDeform, String> {
+) -> Result<u64, String> {
+    let skin_bytes_len = deform.skin_vertex_bytes.map_or(0u64, |b| b.len() as u64);
+    let skin_vertex_buffer = if let Some(sb_bytes) = deform.skin_vertex_bytes
+        && !sb_bytes.is_empty()
+    {
+        Some(make_ore_buffer(
+            ctx,
+            BufferUsage::vertex,
+            sb_bytes,
+            true,
+            "nux.scene3d.skin_vb",
+            "scene3d skin vertex buffer",
+        )?)
+    } else {
+        None
+    };
+
+    if let Some(share_key) = deform.prim_share_key {
+        let existing_base = asset.shared_deform_bases.get(&share_key);
+        let need_undef = existing_base.is_none_or(|b| b.undeformed_vertex_buffer.is_none())
+            && deform
+                .undeformed_vertex_bytes
+                .is_some_and(|vb| !vb.is_empty());
+        let need_morph = existing_base.is_none_or(|b| b.morph_texture.is_none())
+            && deform.morph_tex_width > 0
+            && deform.morph_tex_height > 0
+            && !deform.morph_tex_rgba32f_bytes.is_empty();
+
+        // Stage fallible GPU allocations before mutating `asset` so errors stay atomic.
+        let new_undef = if need_undef && let Some(vb_bytes) = deform.undeformed_vertex_bytes {
+            let buf = make_ore_buffer(
+                ctx,
+                BufferUsage::vertex,
+                vb_bytes,
+                true,
+                "nux.scene3d.base_vb",
+                "scene3d undeformed vertex buffer",
+            )?;
+            Some((buf, vb_bytes.len() as u64))
+        } else {
+            None
+        };
+        let new_morph = if need_morph {
+            let (tex, view) = upload_rgba32f_texture(
+                ctx,
+                deform.morph_tex_width,
+                deform.morph_tex_height,
+                deform.morph_tex_rgba32f_bytes,
+                "nux.scene3d.morph_tex",
+            )?;
+            Some((tex, view, deform.morph_tex_rgba32f_bytes.len() as u64))
+        } else {
+            None
+        };
+
+        let mut added_bytes = skin_bytes_len;
+        if let Some((_, b)) = &new_undef {
+            added_bytes = added_bytes.saturating_add(*b);
+        }
+        if let Some((_, _, b)) = &new_morph {
+            added_bytes = added_bytes.saturating_add(*b);
+        }
+        if let Some(Some(prim_entry)) = asset.primitives.get_mut(prim_index) {
+            if let Some(base) = asset.shared_deform_bases.get_mut(&share_key) {
+                if let Some(u) = new_undef {
+                    base.undeformed_vertex_buffer = Some(u);
+                }
+                if let Some(m) = new_morph {
+                    base.morph_texture = Some(m);
+                }
+                base.ref_count = base.ref_count.saturating_add(1);
+            } else {
+                asset.shared_deform_bases.insert(
+                    share_key,
+                    UploadedSharedDeformBase {
+                        undeformed_vertex_buffer: new_undef,
+                        morph_texture: new_morph,
+                        ref_count: 1,
+                    },
+                );
+            }
+            prim_entry.deform = Some(UploadedPrimitiveDeform {
+                prim_share_key: Some(share_key),
+                undeformed_vertex_buffer: None,
+                skin_vertex_buffer,
+                morph_texture: None,
+                vertex_count: deform.vertex_count,
+                gpu_bytes: skin_bytes_len,
+            });
+            asset.gpu_bytes = asset.gpu_bytes.saturating_add(added_bytes);
+            return Ok(added_bytes);
+        }
+        return Ok(0);
+    }
+
     let gpu_bytes = estimate_primitive_deform_gpu_bytes(deform);
     let undeformed_vertex_buffer = if let Some(vb_bytes) = deform.undeformed_vertex_bytes
         && !vb_bytes.is_empty()
@@ -347,20 +463,6 @@ pub(crate) fn upload_primitive_deform_buffers(
             true,
             "nux.scene3d.base_vb",
             "scene3d undeformed vertex buffer",
-        )?)
-    } else {
-        None
-    };
-    let skin_vertex_buffer = if let Some(sb_bytes) = deform.skin_vertex_bytes
-        && !sb_bytes.is_empty()
-    {
-        Some(make_ore_buffer(
-            ctx,
-            BufferUsage::vertex,
-            sb_bytes,
-            true,
-            "nux.scene3d.skin_vb",
-            "scene3d skin vertex buffer",
         )?)
     } else {
         None
@@ -379,16 +481,23 @@ pub(crate) fn upload_primitive_deform_buffers(
     } else {
         None
     };
-    Ok(UploadedPrimitiveDeform {
-        undeformed_vertex_buffer,
-        skin_vertex_buffer,
-        morph_texture,
-        vertex_count: deform.vertex_count,
-        gpu_bytes,
-    })
+    if let Some(Some(prim_entry)) = asset.primitives.get_mut(prim_index) {
+        prim_entry.deform = Some(UploadedPrimitiveDeform {
+            prim_share_key: None,
+            undeformed_vertex_buffer,
+            skin_vertex_buffer,
+            morph_texture,
+            vertex_count: deform.vertex_count,
+            gpu_bytes,
+        });
+        asset.gpu_bytes = asset.gpu_bytes.saturating_add(gpu_bytes);
+        Ok(gpu_bytes)
+    } else {
+        Ok(0)
+    }
 }
 
-pub(crate) fn estimate_model_asset_gpu_bytes(
+pub fn estimate_model_asset_gpu_bytes(
     primitives: &[Model3dMeshPrimitiveData<'_>],
     images: &[Model3dImageData<'_>],
 ) -> u64 {
@@ -427,7 +536,103 @@ pub(crate) struct UploadedModelAsset {
     pub(crate) primitives: Vec<Option<UploadedPrimitive>>,
     pub(crate) images: Vec<Option<UploadedModelImage>>,
     pub(crate) textures: Vec<Option<UploadedModelTexture>>,
+    /// Asset-scoped shared immutable deformation bases (`undeformed_vb` +
+    /// `morph_texture`) keyed by `(mesh << 32) | primitive` so baked variants
+    /// with distinct rest morph weights upload only one GPU copy.
+    pub(crate) shared_deform_bases: CompactU64HashMap<u64, UploadedSharedDeformBase>,
+    /// Immutable base geometry + texture mipmap GPU byte footprint (excluding
+    /// lazily-uploaded optional GPU deformation resources).
+    pub(crate) base_gpu_bytes: u64,
+    /// Total retained GPU bytes (`base_gpu_bytes + sum(exclusive deform) + sum(shared deform bases)`).
     pub(crate) gpu_bytes: u64,
+}
+
+impl UploadedModelAsset {
+    pub(crate) fn deform_undeformed_vb(&self, pi: usize) -> Option<&AnyResourceHandle> {
+        let deform = self.primitives.get(pi)?.as_ref()?.deform.as_ref()?;
+        if let Some(ref vb) = deform.undeformed_vertex_buffer {
+            return Some(vb);
+        }
+        let share_key = deform.prim_share_key?;
+        self.shared_deform_bases
+            .get(&share_key)?
+            .undeformed_vertex_buffer
+            .as_ref()
+            .map(|(vb, _)| vb)
+    }
+
+    pub(crate) fn deform_morph_view(&self, pi: usize) -> Option<&AnyResourceHandle> {
+        let deform = self.primitives.get(pi)?.as_ref()?.deform.as_ref()?;
+        if let Some((_, ref view)) = deform.morph_texture {
+            return Some(view);
+        }
+        let share_key = deform.prim_share_key?;
+        self.shared_deform_bases
+            .get(&share_key)?
+            .morph_texture
+            .as_ref()
+            .map(|(_, view, _)| view)
+    }
+
+    /// Estimates the exact additional GPU bytes needed to upload `deform` into
+    /// this already-uploaded asset, accounting for any already-uploaded shared
+    /// base buffers.
+    pub(crate) fn estimate_additional_deform_bytes(
+        &self,
+        deform: &Model3dPrimitiveDeformData<'_>,
+    ) -> u64 {
+        let Some(share_key) = deform.prim_share_key else {
+            return estimate_primitive_deform_gpu_bytes(deform);
+        };
+        let mut total = deform.skin_vertex_bytes.map_or(0u64, |b| b.len() as u64);
+        let existing = self.shared_deform_bases.get(&share_key);
+        if existing.is_none_or(|b| b.undeformed_vertex_buffer.is_none())
+            && let Some(vb) = deform.undeformed_vertex_bytes
+        {
+            total = total.saturating_add(vb.len() as u64);
+        }
+        if existing.is_none_or(|b| b.morph_texture.is_none())
+            && deform.morph_tex_width > 0
+            && deform.morph_tex_height > 0
+            && !deform.morph_tex_rgba32f_bytes.is_empty()
+        {
+            total = total.saturating_add(deform.morph_tex_rgba32f_bytes.len() as u64);
+        }
+        total
+    }
+
+    /// Drops optional lazily-uploaded GPU deformation resources for any primitive
+    /// where `keep_prim(prim_index)` is `false`, returning total freed GPU bytes.
+    pub(crate) fn evict_unused_deform_resources(
+        &mut self,
+        mut keep_prim: impl FnMut(usize) -> bool,
+    ) -> u64 {
+        let mut freed = 0u64;
+        for (pi, prim_opt) in self.primitives.iter_mut().enumerate() {
+            if keep_prim(pi) {
+                continue;
+            }
+            if let Some(prim) = prim_opt.as_mut()
+                && let Some(removed) = prim.deform.take()
+            {
+                freed = freed.saturating_add(removed.gpu_bytes);
+                if let Some(share_key) = removed.prim_share_key {
+                    let drop_base = if let Some(base) = self.shared_deform_bases.get_mut(&share_key)
+                    {
+                        base.ref_count = base.ref_count.saturating_sub(1);
+                        base.ref_count == 0
+                    } else {
+                        false
+                    };
+                    if drop_base && let Some(base) = self.shared_deform_bases.remove(&share_key) {
+                        freed = freed.saturating_add(base.gpu_bytes());
+                    }
+                }
+            }
+        }
+        self.gpu_bytes = self.gpu_bytes.saturating_sub(freed);
+        freed
+    }
 }
 
 struct CompiledPbrPipelines {
@@ -713,19 +918,40 @@ impl Model3dGpuCache {
                 let tail_primitives = params.primitives.get(existing_prims..).unwrap_or(&[]);
                 let tail_images = params.images.get(existing_imgs..).unwrap_or(&[]);
                 let tail_textures = params.textures.get(existing_texs..).unwrap_or(&[]);
-                let existing_bytes = assets_map
+                let existing_base_bytes = assets_map
                     .get(&params.asset_id)
-                    .map_or(0u64, |a| a.gpu_bytes);
+                    .map_or(0u64, |a| a.base_gpu_bytes);
                 let delta_bytes = estimate_model_asset_gpu_bytes(tail_primitives, tail_images);
-                let total_asset_bytes = existing_bytes.saturating_add(delta_bytes);
+                let total_base_bytes = existing_base_bytes.saturating_add(delta_bytes);
                 let single_limit = shared_model3d_cache_limit(true);
-                if total_asset_bytes > single_limit {
+                if total_base_bytes > single_limit {
                     return Err(format!(
-                        "model3d static GPU cache budget exceeded ({total_asset_bytes} > {single_limit} bytes)"
+                        "model3d static GPU cache budget exceeded ({total_base_bytes} > {single_limit} bytes)"
                     ));
                 }
                 let mut cache_bytes: u64 = assets_map.values().map(|a| a.gpu_bytes).sum();
                 if cache_bytes.saturating_add(delta_bytes) > MAX_SHARED_MODEL3D_GPU_CACHE_BYTES {
+                    // First reclaim optional `<scene3d>` deformation resources that
+                    // `<model3d>` never reads before evicting whole cached assets.
+                    let all_ids: Vec<u32> = assets_map.keys().collect();
+                    let mut evicted_deform = false;
+                    for k in all_ids {
+                        if cache_bytes.saturating_add(delta_bytes)
+                            <= MAX_SHARED_MODEL3D_GPU_CACHE_BYTES
+                        {
+                            break;
+                        }
+                        if let Some(asset_entry) = assets_map.get_mut(&k) {
+                            let freed = asset_entry.evict_unused_deform_resources(|_| false);
+                            if freed > 0 {
+                                cache_bytes = cache_bytes.saturating_sub(freed);
+                                evicted_deform = true;
+                            }
+                        }
+                    }
+                    if evicted_deform {
+                        self.uploaded_assets.bump_eviction_generation();
+                    }
                     let evict_ids: Vec<u32> = assets_map
                         .keys()
                         .filter(|&k| k != params.asset_id)
@@ -772,14 +998,17 @@ impl Model3dGpuCache {
                             primitives: new_primitives,
                             images: new_images,
                             textures: new_textures,
-                            gpu_bytes: total_asset_bytes,
+                            shared_deform_bases: CompactU64HashMap::new(),
+                            base_gpu_bytes: total_base_bytes,
+                            gpu_bytes: total_base_bytes,
                         },
                     );
                 } else if let Some(entry) = assets_map.get_mut(&params.asset_id) {
                     entry.primitives.extend(new_primitives);
                     entry.images.extend(new_images);
                     entry.textures.extend(new_textures);
-                    entry.gpu_bytes = total_asset_bytes;
+                    entry.base_gpu_bytes = entry.base_gpu_bytes.saturating_add(delta_bytes);
+                    entry.gpu_bytes = entry.gpu_bytes.saturating_add(delta_bytes);
                 }
             }
         }
