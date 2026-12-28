@@ -977,6 +977,7 @@ enum ResolvedAction {
         component: ComponentId,
         action: usize,
         leading_args: Vec<String>,
+        leading_needs: BTreeSet<String>,
         prop_env: PropEnv,
     },
     Request(Request),
@@ -989,11 +990,34 @@ struct PropEnv {
     value_needs: BTreeMap<usize, BTreeSet<String>>,
 }
 
+const MAX_INLINE_FP_LEN: usize = 256;
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn bound_fp(text: String) -> String {
+    if text.len() <= MAX_INLINE_FP_LEN {
+        text
+    } else {
+        format!("#h:{:016x}", fnv1a_64(text.as_bytes()))
+    }
+}
+
 #[derive(Default)]
 struct NormVisited {
     derives: BTreeSet<(ComponentId, usize)>,
     facts: BTreeSet<checked::FactId>,
     functions: BTreeSet<checked::FunctionId>,
+    derive_cache: BTreeMap<(ComponentId, usize), String>,
+    fact_cache: BTreeMap<checked::FactId, String>,
+    derive_hashes: BTreeMap<(ComponentId, usize), u64>,
+    fact_hashes: BTreeMap<checked::FactId, u64>,
 }
 
 struct Extractor<'a> {
@@ -1110,6 +1134,7 @@ impl<'a> Extractor<'a> {
                         component: self.checked.root,
                         action: action_idx,
                         leading_args: Vec::new(),
+                        leading_needs: BTreeSet::new(),
                         prop_env: PropEnv::default(),
                     };
                     let key = format!("route:{route_name}::presentationend");
@@ -1188,19 +1213,16 @@ impl<'a> Extractor<'a> {
         control_id: &str,
         mode: primer_plan::SwipeMode,
     ) {
-        let mut visited = BTreeSet::new();
-        let Some((found_comp, found_env, press, extra_guards, extra_needs)) = self.find_control_press_by_id(
-            comp_id,
-            prop_env,
-            control_id,
-            &BTreeSet::new(),
-            &mut visited,
-        ) else {
+        let Some((found_comp, found_env, press, extra_guards, mut extra_needs)) = self
+            .find_control_press_by_id(comp_id, prop_env, control_id, &BTreeSet::new())
+        else {
             return;
         };
-        let Some((target, call_args)) = self.resolve_press(found_comp, &found_env, &press) else {
+        let Some((target, call_args, arg_needs)) = self.resolve_press(found_comp, &found_env, &press)
+        else {
             return;
         };
+        extra_needs.extend(arg_needs);
         let mut meta = BTreeMap::new();
         meta.insert("swipe_control".to_owned(), control_id.to_owned());
         meta.insert("swipe_mode".to_owned(), format!("{mode:?}"));
@@ -1224,21 +1246,20 @@ impl<'a> Extractor<'a> {
         self.entries.insert(summary.key.clone(), summary);
     }
 
+    /// Resolves a route's `swipe="<id>"` strictly within the page component's
+    /// own control namespace (its own elements, `if`/`match` branches, and
+    /// slot content passed to child `Use` sites), matching
+    /// `check/router.rs::controls_of` and `emit/mod.rs::swipe_rows` by
+    /// excluding nested component bodies and `for` rows.
     fn find_control_press_by_id(
         &self,
         comp_id: ComponentId,
         prop_env: &PropEnv,
         target_id: &str,
         guards: &BTreeSet<String>,
-        visited: &mut BTreeSet<ComponentId>,
     ) -> Option<(ComponentId, PropEnv, Press, BTreeSet<String>, BTreeSet<String>)> {
-        if !visited.insert(comp_id) {
-            return None;
-        }
         let comp = self.checked.components.get(comp_id.0)?;
-        let res = self.find_control_press_in_nodes(comp_id, prop_env, &comp.view, target_id, guards, visited);
-        visited.remove(&comp_id);
-        res
+        self.find_control_press_in_nodes(comp_id, prop_env, &comp.view, target_id, guards)
     }
 
     fn find_control_press_in_nodes(
@@ -1248,7 +1269,6 @@ impl<'a> Extractor<'a> {
         nodes: &[ViewNode],
         target_id: &str,
         guards: &BTreeSet<String>,
-        visited: &mut BTreeSet<ComponentId>,
     ) -> Option<(ComponentId, PropEnv, Press, BTreeSet<String>, BTreeSet<String>)> {
         for node in nodes {
             match node {
@@ -1271,29 +1291,19 @@ impl<'a> Extractor<'a> {
                         &el.children,
                         target_id,
                         guards,
-                        visited,
                     ) {
                         return Some(found);
                     }
                 }
                 ViewNode::Use(used) => {
-                    let child_env = self.build_prop_env(comp_id, prop_env, &used.fills);
-                    if let Some(found) = self.find_control_press_by_id(
-                        used.component,
-                        &child_env,
-                        target_id,
-                        guards,
-                        visited,
-                    ) {
-                        return Some(found);
-                    }
+                    // Only search slot children authored inside the page itself;
+                    // do NOT descend into the child component's implementation.
                     if let Some(found) = self.find_control_press_in_nodes(
                         comp_id,
                         prop_env,
                         &used.children,
                         target_id,
                         guards,
-                        visited,
                     ) {
                         return Some(found);
                     }
@@ -1313,7 +1323,6 @@ impl<'a> Extractor<'a> {
                         core::slice::from_ref(then.as_ref()),
                         target_id,
                         &then_g,
-                        visited,
                     ) {
                         return Some(found);
                     }
@@ -1326,7 +1335,6 @@ impl<'a> Extractor<'a> {
                             core::slice::from_ref(other.as_ref()),
                             target_id,
                             &else_g,
-                            visited,
                         ) {
                             return Some(found);
                         }
@@ -1343,38 +1351,12 @@ impl<'a> Extractor<'a> {
                             core::slice::from_ref(case.shows.as_ref()),
                             target_id,
                             &case_g,
-                            visited,
                         ) {
                             return Some(found);
                         }
                     }
                 }
-                ViewNode::For(f) => {
-                    if f.inline {
-                        if let Some(found) = self.find_control_press_in_nodes(
-                            comp_id,
-                            prop_env,
-                            &f.body,
-                            target_id,
-                            guards,
-                            visited,
-                        ) {
-                            return Some(found);
-                        }
-                    } else {
-                        let child_env = self.build_prop_env(comp_id, prop_env, &f.row.fills);
-                        if let Some(found) = self.find_control_press_by_id(
-                            f.row.component,
-                            &child_env,
-                            target_id,
-                            guards,
-                            visited,
-                        ) {
-                            return Some(found);
-                        }
-                    }
-                }
-                ViewNode::Children { .. } => {}
+                ViewNode::For(_) | ViewNode::Children { .. } => {}
             }
         }
         None
@@ -1405,12 +1387,22 @@ impl<'a> Extractor<'a> {
                         .iter()
                         .map(|e| self.norm_expr(caller_comp, caller_env, e))
                         .collect();
+                    let mut leading_needs = BTreeSet::new();
+                    for e in leading {
+                        self.collect_expr_resource_needs(
+                            caller_comp,
+                            caller_env,
+                            e,
+                            &mut leading_needs,
+                        );
+                    }
                     env.actions.insert(
                         prop_idx,
                         ResolvedAction::Action {
                             component: caller_comp,
                             action: *action,
                             leading_args,
+                            leading_needs,
                             prop_env: caller_env.clone(),
                         },
                     );
@@ -1421,19 +1413,32 @@ impl<'a> Extractor<'a> {
                             .iter()
                             .map(|e| self.norm_expr(caller_comp, caller_env, e))
                             .collect();
+                        let mut extra_needs = BTreeSet::new();
+                        for e in leading {
+                            self.collect_expr_resource_needs(
+                                caller_comp,
+                                caller_env,
+                                e,
+                                &mut extra_needs,
+                            );
+                        }
                         let resolved = match parent_action {
                             ResolvedAction::Action {
                                 component,
                                 action,
                                 leading_args,
+                                leading_needs,
                                 prop_env,
                             } => {
                                 let mut combined = leading_args.clone();
                                 combined.extend(extra);
+                                let mut combined_needs = leading_needs.clone();
+                                combined_needs.extend(extra_needs);
                                 ResolvedAction::Action {
                                     component: *component,
                                     action: *action,
                                     leading_args: combined,
+                                    leading_needs: combined_needs,
                                     prop_env: prop_env.clone(),
                                 }
                             }
@@ -1941,7 +1946,7 @@ impl<'a> Extractor<'a> {
         comp_id: ComponentId,
         prop_env: &PropEnv,
         press: &Press,
-    ) -> Option<(ResolvedAction, Vec<String>)> {
+    ) -> Option<(ResolvedAction, Vec<String>, BTreeSet<String>)> {
         match press {
             Press::Action {
                 action, arguments, ..
@@ -1950,14 +1955,20 @@ impl<'a> Extractor<'a> {
                     .iter()
                     .map(|e| self.norm_expr(comp_id, prop_env, e))
                     .collect();
+                let mut arg_needs = BTreeSet::new();
+                for e in arguments {
+                    self.collect_expr_resource_needs(comp_id, prop_env, e, &mut arg_needs);
+                }
                 Some((
                     ResolvedAction::Action {
                         component: comp_id,
                         action: *action,
                         leading_args: Vec::new(),
+                        leading_needs: BTreeSet::new(),
                         prop_env: prop_env.clone(),
                     },
                     args,
+                    arg_needs,
                 ))
             }
             Press::Prop {
@@ -1968,7 +1979,11 @@ impl<'a> Extractor<'a> {
                     .iter()
                     .map(|e| self.norm_expr(comp_id, prop_env, e))
                     .collect();
-                Some((resolved, args))
+                let mut arg_needs = BTreeSet::new();
+                for e in arguments {
+                    self.collect_expr_resource_needs(comp_id, prop_env, e, &mut arg_needs);
+                }
+                Some((resolved, args, arg_needs))
             }
         }
     }
@@ -1988,9 +2003,12 @@ impl<'a> Extractor<'a> {
         view_guards: &BTreeSet<String>,
         extra_needs: &BTreeSet<String>,
     ) {
-        let Some((target, call_args)) = self.resolve_press(comp_id, prop_env, press) else {
+        let Some((target, call_args, arg_needs)) = self.resolve_press(comp_id, prop_env, press)
+        else {
             return;
         };
+        let mut combined_needs = extra_needs.clone();
+        combined_needs.extend(arg_needs);
 
         let path_joined = use_site_path.join("/");
         let key = if path_joined.is_empty() {
@@ -2019,7 +2037,7 @@ impl<'a> Extractor<'a> {
             &target,
             &call_args,
             view_guards,
-            extra_needs,
+            &combined_needs,
             BTreeMap::new(),
         );
         self.entries.insert(summary.key.clone(), summary);
@@ -2090,8 +2108,10 @@ impl<'a> Extractor<'a> {
                 component,
                 action,
                 leading_args,
+                leading_needs,
                 prop_env,
             } => {
+                acc.needs.extend(leading_needs.iter().cloned());
                 let mut combined_args = leading_args.clone();
                 combined_args.extend(call_args.iter().cloned());
                 self.walk_action(
@@ -2392,6 +2412,7 @@ impl<'a> Extractor<'a> {
                             has_failure_test,
                         });
                         if let Some(then_idx) = m.then {
+                            branch_path.push(format!("mutation({})::then", m.name.text));
                             self.walk_action(
                                 self.checked.root,
                                 then_idx,
@@ -2403,8 +2424,10 @@ impl<'a> Extractor<'a> {
                                 visited_steps,
                                 acc,
                             );
+                            branch_path.pop();
                         }
                         if let Some(else_idx) = m.else_action {
+                            branch_path.push(format!("mutation({})::else", m.name.text));
                             self.walk_action(
                                 self.checked.root,
                                 else_idx,
@@ -2416,6 +2439,7 @@ impl<'a> Extractor<'a> {
                                 visited_steps,
                                 acc,
                             );
+                            branch_path.pop();
                         }
                     }
                 }
@@ -2575,18 +2599,15 @@ impl<'a> Extractor<'a> {
         branch_path: &mut Vec<String>,
         visited_steps: &mut BTreeSet<usize>,
         acc: &mut ActionAcc,
-    ) {
-        let Some((step_idx, decl)) = self
+    ) -> Option<String> {
+        let (step_idx, decl) = self
             .checked
             .steps
             .iter()
             .enumerate()
-            .find(|(_, s)| s.of == of)
-        else {
-            return;
-        };
+            .find(|(_, s)| s.of == of)?;
         if !visited_steps.insert(step_idx) {
-            return;
+            return None;
         }
         let body_name = match of {
             StepsOf::Extern(e) => self.qualified_extern_name(e),
@@ -2610,7 +2631,7 @@ impl<'a> Extractor<'a> {
             visited_steps,
             acc,
         );
-        if let Some(answer) = &decl.answer {
+        let answer_fp = decl.answer.as_ref().map(|answer| {
             self.collect_expr_resource_needs(
                 self.checked.root,
                 &PropEnv::default(),
@@ -2624,10 +2645,17 @@ impl<'a> Extractor<'a> {
                 &BTreeMap::new(),
                 answer,
             );
-            record_branch_effect(branch_path, &format!("steps_answer({body_name}={ans_fp})"), acc);
-        }
+            let effect = format!("steps_answer({body_name}={ans_fp})");
+            if branch_path.is_empty() {
+                acc.guards.insert(effect);
+            } else {
+                record_branch_effect(branch_path, &effect, acc);
+            }
+            ans_fp
+        });
         witness.pop();
         visited_steps.remove(&step_idx);
+        answer_fp
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2782,11 +2810,6 @@ impl<'a> Extractor<'a> {
                         &format!("send_into({ext_name}({args_fp}))"),
                         acc,
                     );
-                    if let Some(awaited) = decl.awaited.get(*mutation)
-                        && let Some(slot) = step_locals.get_mut(awaited.local)
-                    {
-                        *slot = format!("awaited({ext_name}({args_fp}))");
-                    }
                     let nested_bound = self.bind_named_args(
                         self.checked.root,
                         &empty_env,
@@ -2795,7 +2818,7 @@ impl<'a> Extractor<'a> {
                         params.len(),
                         arguments,
                     );
-                    self.walk_matching_server_steps(
+                    let nested_answer = self.walk_matching_server_steps(
                         StepsOf::Extern(*ext),
                         &nested_bound,
                         witness,
@@ -2803,6 +2826,12 @@ impl<'a> Extractor<'a> {
                         visited_steps,
                         acc,
                     );
+                    if let Some(awaited) = decl.awaited.get(*mutation)
+                        && let Some(slot) = step_locals.get_mut(awaited.local)
+                    {
+                        *slot = nested_answer
+                            .unwrap_or_else(|| format!("awaited({ext_name}({args_fp}))"));
+                    }
                 }
                 Step::Send {
                     send, arguments, ..
@@ -3292,50 +3321,46 @@ impl<'a> Extractor<'a> {
                 }
             }
             ExprKind::Read(Read::Derive(idx)) => {
-                if visited.derives.insert((comp_id, *idx)) {
-                    if let Some(derive) = self
+                if visited.derives.insert((comp_id, *idx))
+                    && let Some(derive) = self
                         .checked
                         .components
                         .get(comp_id.0)
                         .and_then(|c| c.derives.get(*idx))
-                    {
-                        self.collect_expr_resource_needs_inner(
-                            comp_id,
-                            prop_env,
-                            &derive.value,
-                            visited,
-                            out,
-                        );
-                    }
-                    visited.derives.remove(&(comp_id, *idx));
+                {
+                    self.collect_expr_resource_needs_inner(
+                        comp_id,
+                        prop_env,
+                        &derive.value,
+                        visited,
+                        out,
+                    );
                 }
             }
             ExprKind::Read(Read::Fact(fid)) => {
-                if visited.facts.insert(*fid) {
-                    if let Some(fact) = self.checked.facts.get(fid.0) {
-                        self.collect_expr_resource_needs_inner(
-                            self.checked.root,
-                            &PropEnv::default(),
-                            &fact.value,
-                            visited,
-                            out,
-                        );
-                    }
-                    visited.facts.remove(fid);
+                if visited.facts.insert(*fid)
+                    && let Some(fact) = self.checked.facts.get(fid.0)
+                {
+                    self.collect_expr_resource_needs_inner(
+                        self.checked.root,
+                        &PropEnv::default(),
+                        &fact.value,
+                        visited,
+                        out,
+                    );
                 }
             }
             ExprKind::Call(Call::Function { function, .. }) => {
-                if visited.functions.insert(*function) {
-                    if let Some(decl) = self.checked.functions.get(function.0) {
-                        self.collect_expr_resource_needs_inner(
-                            comp_id,
-                            &PropEnv::default(),
-                            &decl.body,
-                            visited,
-                            out,
-                        );
-                    }
-                    visited.functions.remove(function);
+                if visited.functions.insert(*function)
+                    && let Some(decl) = self.checked.functions.get(function.0)
+                {
+                    self.collect_expr_resource_needs_inner(
+                        comp_id,
+                        &PropEnv::default(),
+                        &decl.body,
+                        visited,
+                        out,
+                    );
                 }
             }
             _ => {}
@@ -3385,28 +3410,117 @@ impl<'a> Extractor<'a> {
         branch_path: &[String],
         acc: &mut ActionAcc,
     ) {
-        if let ExprKind::Call(Call::Router(RouterCall::Change { change, place, .. })) = &expr.kind {
-            let op_word = match change {
-                Change::Push => "push",
-                Change::Replace => "replace",
-                Change::Go => "go",
-                Change::Back => "back",
-                Change::Empty => "empty",
-                Change::Open => "open",
-            };
-            let target = place.as_deref().map(|p| {
-                self.norm_action_expr(comp_id, prop_env, bound_params, locals, p)
-            });
-            let label = match target {
-                Some(t) => format!("{op_word}({t})"),
-                None => op_word.to_owned(),
-            };
-            acc.nav_ops.insert(label.clone());
-            record_branch_effect(branch_path, &format!("nav({label})"), acc);
+        match &expr.kind {
+            ExprKind::Call(Call::Router(RouterCall::Change { change, place, .. })) => {
+                let op_word = match change {
+                    Change::Push => "push",
+                    Change::Replace => "replace",
+                    Change::Go => "go",
+                    Change::Back => "back",
+                    Change::Empty => "empty",
+                    Change::Open => "open",
+                };
+                let target = place.as_deref().map(|p| {
+                    self.norm_action_expr(comp_id, prop_env, bound_params, locals, p)
+                });
+                let label = match target {
+                    Some(t) => format!("{op_word}({t})"),
+                    None => op_word.to_owned(),
+                };
+                acc.nav_ops.insert(label.clone());
+                record_branch_effect(branch_path, &format!("nav({label})"), acc);
+                expr.each_part(&mut |child| {
+                    self.collect_nav_ops(
+                        comp_id,
+                        prop_env,
+                        bound_params,
+                        locals,
+                        child,
+                        branch_path,
+                        acc,
+                    );
+                });
+            }
+            ExprKind::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                self.collect_nav_ops(
+                    comp_id,
+                    prop_env,
+                    bound_params,
+                    locals,
+                    condition,
+                    branch_path,
+                    acc,
+                );
+                let cond_fp =
+                    self.norm_action_expr(comp_id, prop_env, bound_params, locals, condition);
+                let mut then_path = branch_path.to_vec();
+                then_path.push(format!("if({cond_fp})"));
+                self.collect_nav_ops(
+                    comp_id,
+                    prop_env,
+                    bound_params,
+                    locals,
+                    then,
+                    &then_path,
+                    acc,
+                );
+                let mut else_path = branch_path.to_vec();
+                else_path.push(format!("else({cond_fp})"));
+                self.collect_nav_ops(
+                    comp_id,
+                    prop_env,
+                    bound_params,
+                    locals,
+                    otherwise,
+                    &else_path,
+                    acc,
+                );
+            }
+            ExprKind::Match { value, cases } => {
+                self.collect_nav_ops(
+                    comp_id,
+                    prop_env,
+                    bound_params,
+                    locals,
+                    value,
+                    branch_path,
+                    acc,
+                );
+                let subj_fp =
+                    self.norm_action_expr(comp_id, prop_env, bound_params, locals, value);
+                for case in cases {
+                    let pat = self.norm_pattern(&case.pattern);
+                    let mut case_path = branch_path.to_vec();
+                    case_path.push(format!("match({subj_fp}=={pat})"));
+                    self.collect_nav_ops(
+                        comp_id,
+                        prop_env,
+                        bound_params,
+                        locals,
+                        &case.value,
+                        &case_path,
+                        acc,
+                    );
+                }
+            }
+            _ => {
+                expr.each_part(&mut |child| {
+                    self.collect_nav_ops(
+                        comp_id,
+                        prop_env,
+                        bound_params,
+                        locals,
+                        child,
+                        branch_path,
+                        acc,
+                    );
+                });
+            }
         }
-        expr.each_part(&mut |child| {
-            self.collect_nav_ops(comp_id, prop_env, bound_params, locals, child, branch_path, acc);
-        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3489,7 +3603,7 @@ impl<'a> Extractor<'a> {
         expr: &Expr,
     ) -> String {
         let mut visited = NormVisited::default();
-        self.norm_expr_inner(comp_id, prop_env, bound_params, locals, expr, 0, &mut visited)
+        bound_fp(self.norm_expr_inner(comp_id, prop_env, bound_params, locals, expr, 0, &mut visited))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3582,11 +3696,13 @@ impl<'a> Extractor<'a> {
                     format!("state:{name}")
                 }
                 Read::Derive(idx) => {
-                    if visited.derives.insert((comp_id, *idx)) {
+                    if let Some(cached) = visited.derive_cache.get(&(comp_id, *idx)) {
+                        cached.clone()
+                    } else if visited.derives.insert((comp_id, *idx)) {
                         let res = comp.and_then(|c| c.derives.get(*idx)).map_or_else(
                             || "derive:?".to_owned(),
                             |d| {
-                                self.norm_expr_inner(
+                                bound_fp(self.norm_expr_inner(
                                     comp_id,
                                     prop_env,
                                     &[],
@@ -3594,10 +3710,11 @@ impl<'a> Extractor<'a> {
                                     &d.value,
                                     depth.saturating_add(1),
                                     visited,
-                                )
+                                ))
                             },
                         );
                         visited.derives.remove(&(comp_id, *idx));
+                        visited.derive_cache.insert((comp_id, *idx), res.clone());
                         res
                     } else {
                         let name = comp
@@ -3615,11 +3732,13 @@ impl<'a> Extractor<'a> {
                     .cloned()
                     .unwrap_or_else(|| format!("$l{idx}")),
                 Read::Fact(fid) => {
-                    if visited.facts.insert(*fid) {
+                    if let Some(cached) = visited.fact_cache.get(fid) {
+                        cached.clone()
+                    } else if visited.facts.insert(*fid) {
                         let res = self.checked.facts.get(fid.0).map_or_else(
                             || "fact:?".to_owned(),
                             |f| {
-                                self.norm_expr_inner(
+                                bound_fp(self.norm_expr_inner(
                                     self.checked.root,
                                     &PropEnv::default(),
                                     &[],
@@ -3627,10 +3746,11 @@ impl<'a> Extractor<'a> {
                                     &f.value,
                                     depth.saturating_add(1),
                                     visited,
-                                )
+                                ))
                             },
                         );
                         visited.facts.remove(fid);
+                        visited.fact_cache.insert(*fid, res.clone());
                         res
                     } else {
                         let name = self
@@ -4135,111 +4255,424 @@ impl<'a> Extractor<'a> {
                 *h = h.wrapping_mul(0x0000_0100_0000_01b3);
             }
         }
+        fn mix_str(h: &mut u64, tag: &[u8], text: &str) {
+            mix(h, tag);
+            mix(h, &(text.len() as u64).to_le_bytes());
+            mix(h, text.as_bytes());
+        }
+        let comp = self.checked.components.get(comp_id.0);
+        let root = self.checked.components.get(self.checked.root.0);
         match &expr.kind {
             ExprKind::Number(n) => {
-                mix(hash, b"N");
-                mix(hash, &n.to_bits().to_le_bytes());
+                mix(hash, b"NUM:");
+                let canonical = if *n == 0.0 { 0.0_f64 } else { *n };
+                mix(hash, &canonical.to_bits().to_le_bytes());
             }
-            ExprKind::Boolean(b) => mix(hash, if *b { b"B1" } else { b"B0" }),
-            ExprKind::Text(s) => {
-                mix(hash, b"T");
-                mix(hash, s.as_bytes());
-            }
-            ExprKind::None => mix(hash, b"0"),
-            ExprKind::Duration(d) => {
-                mix(hash, b"D");
-                mix(hash, format_duration(*d).as_bytes());
-            }
-            ExprKind::Read(Read::Parameter(idx)) => {
-                mix(hash, b"P");
-                if let Some(v) = bound_params.get(*idx) {
-                    mix(hash, v.as_bytes());
-                } else {
-                    mix(hash, &idx.to_le_bytes());
-                }
-            }
-            ExprKind::Read(Read::Let(idx)) => {
-                mix(hash, b"L");
-                if let Some(v) = locals.get(idx) {
-                    mix(hash, v.as_bytes());
-                } else {
-                    mix(hash, &idx.to_le_bytes());
-                }
-            }
-            ExprKind::Read(Read::Prop(idx)) => {
-                mix(hash, b"PR");
-                if let Some(v) = prop_env.values.get(idx) {
-                    mix(hash, v.as_bytes());
-                } else {
-                    mix(hash, &idx.to_le_bytes());
-                }
-            }
-            ExprKind::Read(Read::Derive(idx)) => {
-                mix(hash, b"DR");
-                if visited.derives.insert((comp_id, *idx)) {
-                    if let Some(d) = self
-                        .checked
-                        .components
-                        .get(comp_id.0)
-                        .and_then(|c| c.derives.get(*idx))
-                    {
-                        self.hash_expr(comp_id, prop_env, &[], &BTreeMap::new(), &d.value, visited, hash);
-                    }
-                    visited.derives.remove(&(comp_id, *idx));
-                }
-            }
-            ExprKind::Read(Read::Fact(fid)) => {
-                mix(hash, b"FC");
-                if visited.facts.insert(*fid) {
-                    if let Some(f) = self.checked.facts.get(fid.0) {
-                        self.hash_expr(
-                            self.checked.root,
-                            &PropEnv::default(),
-                            &[],
-                            &BTreeMap::new(),
-                            &f.value,
-                            visited,
-                            hash,
-                        );
-                    }
-                    visited.facts.remove(fid);
-                }
-            }
-            ExprKind::Call(Call::Function {
-                function,
-                arguments,
-            }) => {
-                mix(hash, b"FN");
-                if let Some(decl) = self.checked.functions.get(function.0) {
-                    let mut arg_vals = vec![String::from("none"); decl.parameters.len()];
-                    for a in arguments {
-                        let To::Parameter(pos) = a.to;
-                        let mut ah = 0xcbf2_9ce4_8422_2325_u64;
-                        self.hash_expr(comp_id, prop_env, bound_params, locals, &a.value, visited, &mut ah);
-                        if let Some(slot) = arg_vals.get_mut(pos) {
-                            *slot = format!("#h:{ah:016x}");
+            ExprKind::Boolean(b) => mix(hash, if *b { b"BOOL:1" } else { b"BOOL:0" }),
+            ExprKind::Text(s) => mix_str(hash, b"TXT:", s),
+            ExprKind::None => mix(hash, b"NONE"),
+            ExprKind::Duration(d) => mix_str(hash, b"DUR:", &format_duration(*d)),
+            ExprKind::Template(parts) => {
+                mix(hash, b"TPL:");
+                mix(hash, &(parts.len() as u64).to_le_bytes());
+                for part in parts {
+                    match part {
+                        Part::Text(t) => mix_str(hash, b"T:", t),
+                        Part::Value(v) => {
+                            mix(hash, b"V:");
+                            self.hash_expr(comp_id, prop_env, bound_params, locals, v, visited, hash);
                         }
                     }
-                    if visited.functions.insert(*function) {
-                        self.hash_expr(
-                            comp_id,
-                            &PropEnv::default(),
-                            &arg_vals,
-                            &BTreeMap::new(),
-                            &decl.body,
-                            visited,
-                            hash,
-                        );
-                        visited.functions.remove(function);
-                    }
                 }
             }
-            _ => {
-                mix(hash, format!("{:?}", core::mem::discriminant(&expr.kind)).as_bytes());
-                expr.each_part(&mut |child| {
-                    self.hash_expr(comp_id, prop_env, bound_params, locals, child, visited, hash);
-                });
+            ExprKind::List(items) => {
+                mix(hash, b"LST:");
+                mix(hash, &(items.len() as u64).to_le_bytes());
+                for item in items {
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, item, visited, hash);
+                }
             }
+            ExprKind::Read(read) => match read {
+                Read::Prop(idx) => {
+                    if let Some(v) = prop_env.values.get(idx) {
+                        mix_str(hash, b"PROP_SUB:", v);
+                    } else {
+                        let name = comp
+                            .and_then(|c| c.props.get(*idx))
+                            .map_or("?", |p| p.name.text.as_str());
+                        mix_str(hash, b"PROP:", name);
+                    }
+                }
+                Read::State(idx) => {
+                    let name = comp
+                        .and_then(|c| c.states.get(*idx))
+                        .map_or("?", |s| s.name.text.as_str());
+                    mix_str(hash, b"STATE:", name);
+                }
+                Read::Derive(idx) => {
+                    if let Some(&cached) = visited.derive_hashes.get(&(comp_id, *idx)) {
+                        mix(hash, b"DRV:");
+                        mix(hash, &cached.to_le_bytes());
+                    } else if visited.derives.insert((comp_id, *idx)) {
+                        let mut dh = 0xcbf2_9ce4_8422_2325_u64;
+                        if let Some(d) = comp.and_then(|c| c.derives.get(*idx)) {
+                            self.hash_expr(
+                                comp_id,
+                                prop_env,
+                                &[],
+                                &BTreeMap::new(),
+                                &d.value,
+                                visited,
+                                &mut dh,
+                            );
+                        }
+                        visited.derives.remove(&(comp_id, *idx));
+                        visited.derive_hashes.insert((comp_id, *idx), dh);
+                        mix(hash, b"DRV:");
+                        mix(hash, &dh.to_le_bytes());
+                    } else {
+                        let name = comp
+                            .and_then(|c| c.derives.get(*idx))
+                            .map_or("?", |d| d.name.text.as_str());
+                        mix_str(hash, b"DRV_CYC:", name);
+                    }
+                }
+                Read::Parameter(idx) => {
+                    if let Some(v) = bound_params.get(*idx) {
+                        mix_str(hash, b"PARAM_SUB:", v);
+                    } else {
+                        mix(hash, b"PARAM:");
+                        mix(hash, &idx.to_le_bytes());
+                    }
+                }
+                Read::Let(idx) => {
+                    if let Some(v) = locals.get(idx) {
+                        mix_str(hash, b"LET_SUB:", v);
+                    } else {
+                        mix(hash, b"LET:");
+                        mix(hash, &idx.to_le_bytes());
+                    }
+                }
+                Read::Fact(fid) => {
+                    if let Some(&cached) = visited.fact_hashes.get(fid) {
+                        mix(hash, b"FACT:");
+                        mix(hash, &cached.to_le_bytes());
+                    } else if visited.facts.insert(*fid) {
+                        let mut fh = 0xcbf2_9ce4_8422_2325_u64;
+                        if let Some(f) = self.checked.facts.get(fid.0) {
+                            self.hash_expr(
+                                self.checked.root,
+                                &PropEnv::default(),
+                                &[],
+                                &BTreeMap::new(),
+                                &f.value,
+                                visited,
+                                &mut fh,
+                            );
+                        }
+                        visited.facts.remove(fid);
+                        visited.fact_hashes.insert(*fid, fh);
+                        mix(hash, b"FACT:");
+                        mix(hash, &fh.to_le_bytes());
+                    } else {
+                        let name = self
+                            .checked
+                            .facts
+                            .get(fid.0)
+                            .map_or("?", |f| f.name.text.as_str());
+                        mix_str(hash, b"FACT_CYC:", name);
+                    }
+                }
+                Read::Resource(rid) => {
+                    let name = self
+                        .checked
+                        .resources
+                        .get(rid.0)
+                        .map_or("?", |r| r.name.text.as_str());
+                    mix_str(hash, b"RES:", name);
+                }
+                Read::Value { of, value } => {
+                    let member = self
+                        .checked
+                        .members(*of)
+                        .get(*value)
+                        .map_or("?", String::as_str);
+                    mix_str(hash, b"ENUM:", member);
+                }
+                Read::AppOpen => mix(hash, b"APP_OPEN"),
+                Read::Mutation(idx) => {
+                    let name = root
+                        .and_then(|r| r.mutations.get(*idx))
+                        .map_or("?", |m| m.name.text.as_str());
+                    mix_str(hash, b"MUT:", name);
+                }
+                Read::Asked(idx) => {
+                    let name = root
+                        .and_then(|r| r.reads.get(*idx))
+                        .map_or("?", |rd| rd.name.text.as_str());
+                    mix_str(hash, b"READ:", name);
+                }
+                Read::Matched(id) => {
+                    mix(hash, b"MATCHED:");
+                    if let Some(subj) = self.checked.matched_subject(*id) {
+                        self.hash_expr(comp_id, prop_env, bound_params, locals, subj, visited, hash);
+                    }
+                }
+            },
+            ExprKind::Field { of, field } => {
+                mix(hash, b"FLD:");
+                self.hash_expr(comp_id, prop_env, bound_params, locals, of, visited, hash);
+                let field_name = match field {
+                    Field::Shape { shape, index } => self
+                        .checked
+                        .shapes
+                        .get(shape.0)
+                        .and_then(|s| s.fields.get(*index))
+                        .map_or("?", |f| f.name.text.as_str()),
+                    Field::Entry(EntryField::Id) => "id",
+                    Field::Entry(EntryField::Name) => "name",
+                    Field::Entry(EntryField::Params) => "params",
+                    Field::Entry(EntryField::Presented) => "presented",
+                    Field::Entry(EntryField::Param { name, .. }) => name.as_str(),
+                };
+                mix_str(hash, b".", field_name);
+            }
+            ExprKind::Index { of, index } => {
+                mix(hash, b"IDX:");
+                self.hash_expr(comp_id, prop_env, bound_params, locals, of, visited, hash);
+                mix(hash, b"[");
+                self.hash_expr(comp_id, prop_env, bound_params, locals, index, visited, hash);
+            }
+            ExprKind::Unwrap(inner) => {
+                self.hash_expr(comp_id, prop_env, bound_params, locals, inner, visited, hash);
+            }
+            ExprKind::As(inner) => {
+                self.hash_expr(comp_id, prop_env, bound_params, locals, inner, visited, hash);
+            }
+            ExprKind::Not(inner) => {
+                mix(hash, b"NOT:");
+                self.hash_expr(comp_id, prop_env, bound_params, locals, inner, visited, hash);
+            }
+            ExprKind::Negative(inner) => {
+                mix(hash, b"NEG:");
+                self.hash_expr(comp_id, prop_env, bound_params, locals, inner, visited, hash);
+            }
+            ExprKind::Binary {
+                operator,
+                left,
+                right,
+            } => {
+                mix_str(hash, b"BIN:", &format!("{operator:?}"));
+                self.hash_expr(comp_id, prop_env, bound_params, locals, left, visited, hash);
+                mix(hash, b"|");
+                self.hash_expr(comp_id, prop_env, bound_params, locals, right, visited, hash);
+            }
+            ExprKind::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                mix(hash, b"IF:");
+                self.hash_expr(comp_id, prop_env, bound_params, locals, condition, visited, hash);
+                mix(hash, b"?");
+                self.hash_expr(comp_id, prop_env, bound_params, locals, then, visited, hash);
+                mix(hash, b":");
+                self.hash_expr(comp_id, prop_env, bound_params, locals, otherwise, visited, hash);
+            }
+            ExprKind::Match { value, cases } => {
+                mix(hash, b"MATCH:");
+                self.hash_expr(comp_id, prop_env, bound_params, locals, value, visited, hash);
+                for case in cases {
+                    mix_str(hash, b"ARM:", &self.norm_pattern(&case.pattern));
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, &case.value, visited, hash);
+                }
+            }
+            ExprKind::Given { value, equal } => {
+                mix(hash, if *equal { b"GIVEN_EQ:" } else { b"GIVEN_NE:" });
+                self.hash_expr(comp_id, prop_env, bound_params, locals, value, visited, hash);
+            }
+            ExprKind::Call(call) => match call {
+                Call::Function {
+                    function,
+                    arguments,
+                } => {
+                    mix(hash, b"FN:");
+                    if let Some(decl) = self.checked.functions.get(function.0) {
+                        let mut arg_vals = vec![String::from("none"); decl.parameters.len()];
+                        for a in arguments {
+                            let To::Parameter(pos) = a.to;
+                            let mut ah = 0xcbf2_9ce4_8422_2325_u64;
+                            self.hash_expr(
+                                comp_id,
+                                prop_env,
+                                bound_params,
+                                locals,
+                                &a.value,
+                                visited,
+                                &mut ah,
+                            );
+                            if let Some(slot) = arg_vals.get_mut(pos) {
+                                *slot = format!("#h:{ah:016x}");
+                            }
+                        }
+                        if visited.functions.insert(*function) {
+                            self.hash_expr(
+                                comp_id,
+                                &PropEnv::default(),
+                                &arg_vals,
+                                &BTreeMap::new(),
+                                &decl.body,
+                                visited,
+                                hash,
+                            );
+                            visited.functions.remove(function);
+                        } else {
+                            mix_str(hash, b"FN_CYC:", &decl.name.text);
+                            for v in &arg_vals {
+                                mix_str(hash, b",", v);
+                            }
+                        }
+                    }
+                }
+                Call::Shape { shape, fields } => {
+                    let s = self.checked.shapes.get(shape.0);
+                    mix_str(hash, b"SHAPE:", s.map_or("?", |sh| sh.name.text.as_str()));
+                    let mut pairs: Vec<(String, u64)> = fields
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, f)| {
+                            let fname = s
+                                .and_then(|sh| sh.fields.get(idx))
+                                .map_or_else(|| format!("${idx}"), |fd| fd.name.text.clone());
+                            let mut fh = 0xcbf2_9ce4_8422_2325_u64;
+                            self.hash_expr(comp_id, prop_env, bound_params, locals, f, visited, &mut fh);
+                            (fname, fh)
+                        })
+                        .collect();
+                    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (fname, fh) in pairs {
+                        mix_str(hash, b"SF:", &fname);
+                        mix(hash, &fh.to_le_bytes());
+                    }
+                }
+                Call::Pending(m) => mix_str(
+                    hash,
+                    b"PEND:",
+                    root.and_then(|r| r.mutations.get(*m)).map_or("?", |x| x.name.text.as_str()),
+                ),
+                Call::Failed(m) => mix_str(
+                    hash,
+                    b"FAIL:",
+                    root.and_then(|r| r.mutations.get(*m)).map_or("?", |x| x.name.text.as_str()),
+                ),
+                Call::Failure(m) => mix_str(
+                    hash,
+                    b"FLR:",
+                    root.and_then(|r| r.mutations.get(*m)).map_or("?", |x| x.name.text.as_str()),
+                ),
+                Call::ReadPending(r) => mix_str(
+                    hash,
+                    b"RPEND:",
+                    root.and_then(|rt| rt.reads.get(*r)).map_or("?", |x| x.name.text.as_str()),
+                ),
+                Call::ReadFailed(r) => mix_str(
+                    hash,
+                    b"RFAIL:",
+                    root.and_then(|rt| rt.reads.get(*r)).map_or("?", |x| x.name.text.as_str()),
+                ),
+                Call::ReadFailure(r) => mix_str(
+                    hash,
+                    b"RFLR:",
+                    root.and_then(|rt| rt.reads.get(*r)).map_or("?", |x| x.name.text.as_str()),
+                ),
+                Call::Current(r) => mix_str(
+                    hash,
+                    b"CURR:",
+                    root.and_then(|rt| rt.reads.get(*r)).map_or("?", |x| x.name.text.as_str()),
+                ),
+                Call::Since(of) => {
+                    mix(hash, b"SINCE:");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, of, visited, hash);
+                }
+                Call::Valid { of, .. } => {
+                    mix(hash, b"VALID:");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, of, visited, hash);
+                }
+                Call::Problem { of, .. } => {
+                    mix(hash, b"PROB:");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, of, visited, hash);
+                }
+                Call::Router(rc) => match rc {
+                    RouterCall::New => mix(hash, b"RTR_NEW"),
+                    RouterCall::Path { route, values } => {
+                        let rname = root
+                            .and_then(|r| r.router.as_ref())
+                            .and_then(|rt| rt.routes.get(*route))
+                            .map_or("?", |rt| rt.name.text.as_str());
+                        mix_str(hash, b"RTR_PATH:", rname);
+                        for v in values {
+                            self.hash_expr(comp_id, prop_env, bound_params, locals, v, visited, hash);
+                        }
+                    }
+                    RouterCall::Change { change, place, .. } => {
+                        mix_str(hash, b"RTR_CHG:", &format!("{change:?}"));
+                        if let Some(p) = place.as_deref() {
+                            self.hash_expr(comp_id, prop_env, bound_params, locals, p, visited, hash);
+                        }
+                    }
+                    RouterCall::Top { .. } => mix(hash, b"RTR_TOP"),
+                    RouterCall::Depth { .. } => mix(hash, b"RTR_DEPTH"),
+                    RouterCall::Query { name, .. } => mix_str(hash, b"RTR_Q:", name),
+                },
+                Call::Env(field) => mix_str(hash, b"ENV:", &format!("{field:?}")),
+                Call::BuiltinLength(e) => {
+                    mix(hash, b"LEN:");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, e, visited, hash);
+                }
+                Call::BuiltinAbs(e) => {
+                    mix(hash, b"ABS:");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, e, visited, hash);
+                }
+                Call::BuiltinParseDigits { text, width } => {
+                    mix(hash, b"PDIG:");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, text, visited, hash);
+                    mix(hash, b",");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, width, visited, hash);
+                }
+                Call::BuiltinParseInt(e) => {
+                    mix(hash, b"PINT:");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, e, visited, hash);
+                }
+                Call::BuiltinParseNumber(e) => {
+                    mix(hash, b"PNUM:");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, e, visited, hash);
+                }
+                Call::BuiltinMap { list, body, .. } => {
+                    mix(hash, b"MAP:");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
+                    mix(hash, b",");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, body, visited, hash);
+                }
+                Call::BuiltinFilter { list, body, .. } => {
+                    mix(hash, b"FILT:");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
+                    mix(hash, b",");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, body, visited, hash);
+                }
+                Call::BuiltinRound { value, digits } => {
+                    mix_str(hash, b"RND:", &format!("{digits:?}"));
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, value, visited, hash);
+                }
+                Call::BuiltinSum { list, field } => {
+                    mix_str(hash, b"SUM:", &format!("{field:?}"));
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
+                }
+                Call::BuiltinSortBy { list, field, desc } => {
+                    mix_str(hash, b"SORT:", &format!("{field}:{desc}"));
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
+                }
+            },
+            ExprKind::Refused => mix(hash, b"REFUSED"),
         }
     }
 
