@@ -151,6 +151,7 @@ fn expand_leading_tabs(source: &str) -> String {
 /// lines without splitting standalone `\r` characters inside source content.
 fn normalize_line_endings_only(source: &str) -> String {
     let lf = source.replace("\r\n", "\n");
+    let lf = lf.strip_suffix('\r').unwrap_or(&lf);
     let lines: Vec<&str> = lf
         .split('\n')
         .map(|l| l.trim_end_matches([' ', '\t']))

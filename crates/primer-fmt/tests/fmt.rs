@@ -656,3 +656,120 @@ fn avoids_destructive_rewrites_on_refused_source() {
     assert_eq!(formatted_braces, format_source(&formatted_braces));
     assert_eq!(formatted_braces, refused_braces);
 }
+
+#[test]
+fn round2_regression_spaced_fn_params_earlier_sibling_contextual_calls_indented_needs_child_match_and_terminal_cr()
+{
+    // 1. Spaced single-parameter declaration wraps cleanly in ONE pass.
+    let spaced_fn = "\
+shape CustomerNotificationSettings
+  enabled: boolean
+
+fn default_customer_preference (settings: option<CustomerNotificationSettings>): option<CustomerNotificationSettings> = settings
+
+event client opened()
+
+component App
+  state s: option<CustomerNotificationSettings> = default_customer_preference(none)
+  on opened
+    noop
+  action noop
+    s = none
+";
+    let fmt_spaced = assert_idempotent_and_compile_equivalent(spaced_fn);
+    assert!(
+        fmt_spaced.contains("fn default_customer_preference(\n  settings: option<CustomerNotificationSettings>\n): option<CustomerNotificationSettings> = settings\n"),
+        "expected spaced single-param fn to wrap in pass 1:\n{fmt_spaced}"
+    );
+
+    // 2. Earlier eligible group wraps when a later opening (`some(...)`) is already > 100 cols.
+    let earlier_sibling = "\
+shape CustomerNotificationSettings
+  enabled: boolean
+
+fn wrap_customer_preference(settings: CustomerNotificationSettings): option<CustomerNotificationSettings> = some(settings)
+
+event client opened()
+
+component App
+  state s: option<CustomerNotificationSettings> = wrap_customer_preference(CustomerNotificationSettings(enabled=true))
+  on opened
+    noop
+  action noop
+    s = none
+";
+    let fmt_earlier = assert_idempotent_and_compile_equivalent(earlier_sibling);
+    assert!(
+        fmt_earlier.contains("fn wrap_customer_preference(\n  settings: CustomerNotificationSettings\n): option<CustomerNotificationSettings> = some(settings)\n"),
+        "expected earlier fn param group to wrap so line 1 stays <= 100 cols:\n{fmt_earlier}"
+    );
+
+    // 3. Contextual identifiers `while`, `in`, and `return` stay tight when called.
+    let contextual = "\
+fn while(x: number): number = x + 1
+fn in(x: number): number = x + 2
+fn return(x: number): number = x + 3
+
+event client opened()
+
+component App
+  state  count  =  0
+  on opened
+    bump
+  action bump
+    count = while(in(return(count)))
+";
+    let fmt_ctx = assert_idempotent_and_compile_equivalent(contextual);
+    assert!(fmt_ctx.contains("  state count = 0\n"));
+    assert!(fmt_ctx.contains("    count = while(in(return(count)))\n"));
+
+    // 4. Indented `needs` block & embedded `<placeholder>` literals keep tight placeholders.
+    let indented_needs = "\
+use Beta, Alpha from \"models\"
+
+source watch_embedded(topic: string): string needs server, realtime.tool_<tool>.<topic>
+
+operation sync_items(): string
+  needs
+    server
+    realtime.<tool>.<topic>
+  \"ok\"
+";
+    let fmt_needs = format_source(indented_needs);
+    assert_eq!(fmt_needs, format_source(&fmt_needs));
+    assert!(fmt_needs.starts_with("use Alpha, Beta from \"models\"\n"));
+    assert!(fmt_needs.contains("needs server, realtime.tool_<tool>.<topic>\n"));
+    assert!(fmt_needs.contains("    realtime.<tool>.<topic>\n"));
+    assert!(
+        primer_compile::read(&fmt_needs).refusals.is_empty(),
+        "indented/embedded needs produced parse refusals:\n{fmt_needs}"
+    );
+
+    // 5. Braced match written beneath declaration header normalizes cleanly.
+    let child_braced_match = "\
+type Tier = enum<\"free\", \"pro\", \"team\">
+
+fn price(tier: Tier): number =
+  match tier { case \"free\" => 0, case \"pro\" => 9, case \"team\" => 29 }
+
+event client opened()
+
+component App
+  state p = price(\"pro\")
+  on opened
+    noop
+  action noop
+    p = 0
+";
+    let fmt_child_match = assert_idempotent_and_compile_equivalent(child_braced_match);
+    assert!(
+        fmt_child_match.contains("fn price(tier: Tier): number =\n  match tier\n    case \"free\" => 0\n"),
+        "expected braced match beneath header to expand:\n{fmt_child_match}"
+    );
+
+    // 6. Terminal CR without LF normalizes cleanly in one pass.
+    let trailing_cr = "event client opened()\n// trailing comment\r";
+    let fmt_cr = format_source(trailing_cr);
+    assert_eq!(fmt_cr, "event client opened()\n// trailing comment\n");
+    assert_eq!(fmt_cr, format_source(&fmt_cr));
+}
