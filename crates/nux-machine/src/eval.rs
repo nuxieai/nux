@@ -562,6 +562,26 @@ pub(crate) struct World<'a> {
     pub stamps: &'a [Option<Moment>],
 }
 
+/// Optional query overrides for pure read-only view inspection (e.g., comparing
+/// `settled` UI against synthetic `dispatched_idle` or unfailed views in
+/// `nux test --explore`). Always [`QueryMask::NONE`] during normal execution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueryMask {
+    pub clear_pending_mutation: Option<primer_plan::MutationId>,
+    pub clear_pending_read: Option<ReadId>,
+    pub clear_failed_mutation: Option<primer_plan::MutationId>,
+    pub clear_failed_read: Option<ReadId>,
+}
+
+impl QueryMask {
+    pub const NONE: Self = Self {
+        clear_pending_mutation: None,
+        clear_pending_read: None,
+        clear_failed_mutation: None,
+        clear_failed_read: None,
+    };
+}
+
 /// What a body may read: the values from before the action, never the ones
 /// it stores, each with its measure when the caller knows it (a derive's
 /// with its mark), each mutation's place, and `now` with what is known
@@ -609,6 +629,9 @@ pub(crate) struct Reads<'a> {
     /// Live router stack instances whose presentation has settled on screen
     /// (sorted ascending), powering `RouterOp::EntryPresented` (`e.presented`).
     pub settled_presentations: &'a [Instance],
+    /// Optional pure inspection mask overriding `pending`/`failed`/`failure`
+    /// queries without mutating record state or running tasks.
+    pub query_mask: QueryMask,
 }
 
 impl Reads<'_> {
@@ -632,6 +655,7 @@ impl Reads<'_> {
         world: None,
         environment: None,
         settled_presentations: &[],
+        query_mask: QueryMask::NONE,
     };
 }
 
@@ -1389,14 +1413,26 @@ impl Machine<'_, '_> {
             }
             Instr::MutationPending(mutation) => {
                 let pending = match mutation_of(reads, mutation) {
-                    Ok(r) => r.pending(),
+                    Ok(r) => {
+                        if reads.query_mask.clear_pending_mutation == Some(mutation) {
+                            false
+                        } else {
+                            r.pending()
+                        }
+                    }
                     Err(kind) => return self.fail(pc, kind),
                 };
                 self.push_leaf(Value::Bool(pending), pc)?;
             }
             Instr::MutationFailed(mutation) => {
                 let failed = match mutation_of(reads, mutation) {
-                    Ok(r) => r.failure.is_some(),
+                    Ok(r) => {
+                        if reads.query_mask.clear_failed_mutation == Some(mutation) {
+                            false
+                        } else {
+                            r.failure.is_some()
+                        }
+                    }
                     Err(kind) => return self.fail(pc, kind),
                 };
                 self.push_leaf(Value::Bool(failed), pc)?;
@@ -1406,14 +1442,18 @@ impl Machine<'_, '_> {
                     Ok(r) => r,
                     Err(kind) => return self.fail(pc, kind),
                 };
-                match &rec.failure {
-                    Some(failure) => {
-                        let Some(value) = failure.value(self.t, ty) else {
-                            return self.fail_bad_index(pc, "types");
-                        };
-                        self.push_some_measured(value, pc)?;
+                if reads.query_mask.clear_failed_mutation == Some(mutation) {
+                    self.push_leaf(Value::None, pc)?;
+                } else {
+                    match &rec.failure {
+                        Some(failure) => {
+                            let Some(value) = failure.value(self.t, ty) else {
+                                return self.fail_bad_index(pc, "types");
+                            };
+                            self.push_some_measured(value, pc)?;
+                        }
+                        None => self.push_leaf(Value::None, pc)?,
                     }
-                    None => self.push_leaf(Value::None, pc)?,
                 }
             }
             Instr::ReadValue(read) => {
@@ -1424,11 +1464,21 @@ impl Machine<'_, '_> {
                 self.push_opt_cloned(rec.value.as_ref(), pc)?;
             }
             Instr::ReadPending(read) => {
-                let pending = self.status(reads, read, pc)?.pending;
+                let pending = if reads.query_mask.clear_pending_read == Some(read) {
+                    let _ = self.status(reads, read, pc)?;
+                    false
+                } else {
+                    self.status(reads, read, pc)?.pending
+                };
                 self.push_leaf(Value::Bool(pending), pc)?;
             }
             Instr::ReadFailed(read) => {
-                let failed = self.status(reads, read, pc)?.failed;
+                let failed = if reads.query_mask.clear_failed_read == Some(read) {
+                    let _ = self.status(reads, read, pc)?;
+                    false
+                } else {
+                    self.status(reads, read, pc)?.failed
+                };
                 self.push_leaf(Value::Bool(failed), pc)?;
             }
             Instr::ReadCurrent(read) => {
@@ -1441,14 +1491,18 @@ impl Machine<'_, '_> {
                     Ok(r) => r,
                     Err(kind) => return self.fail(pc, kind),
                 };
-                match (failed, &rec.failure) {
-                    (true, Some(failure)) => {
-                        let Some(value) = failure.value(self.t, ty) else {
-                            return self.fail_bad_index(pc, "types");
-                        };
-                        self.push_some_measured(value, pc)?;
+                if reads.query_mask.clear_failed_read == Some(read) {
+                    self.push_leaf(Value::None, pc)?;
+                } else {
+                    match (failed, &rec.failure) {
+                        (true, Some(failure)) => {
+                            let Some(value) = failure.value(self.t, ty) else {
+                                return self.fail_bad_index(pc, "types");
+                            };
+                            self.push_some_measured(value, pc)?;
+                        }
+                        _ => self.push_leaf(Value::None, pc)?,
                     }
-                    _ => self.push_leaf(Value::None, pc)?,
                 }
             }
             Instr::Param(index) => {

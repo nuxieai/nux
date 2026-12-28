@@ -19,10 +19,16 @@
 )]
 
 mod engine;
+pub mod explore;
 pub mod properties;
 mod runner;
 
 pub use engine::{Engine, Fired, Made, Node, Scene};
+pub use explore::{
+    DEFAULT_MAX_BRANCHES, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ENUM_OUTCOMES, ExploreFinding,
+    ExploreFindingKind, ExploreOptions, ExploreReport, StoryExploreReport, explore_folder,
+    explore_folder_with_replayer,
+};
 pub use properties::{
     LiveProperty, NavigateFailed, SwipeStill, command_value_for, decode_command_value,
     decode_live_targets, is_placed_step, live_command_targets_in, live_top_properties_in,

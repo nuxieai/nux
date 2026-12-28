@@ -95,12 +95,17 @@ pub(crate) const USAGE: &str = concat!(
 
 pub(crate) const TEST_USAGE: &str = "  nux test <folder> [--json] [--root <name>] [--filter <pattern>] [--lib <pkg>=<dir>]...
            [--standalone | --platform <standalone|nuxie>]
+           [--explore [--strict-explore] [--fail-on-truncated]
+            [--max-depth <n>] [--max-branches <n>] [--max-enum-outcomes <n>]]
       Compiles the folder as nux check does (resolving media.lock assets under
       .nuxie/media/ when present), runs its tests and takes (filtered by
       --filter <pattern> when given), and lists each test's outcome.
+      Pass --explore to run bounded deterministic failure-path exploration
+      across passing stories (advisory by default; --strict-explore exits 1 on
+      findings, --fail-on-truncated exits 1 if any exploration budget truncates).
       Exits 0 when the program compiles and all selected tests pass, 1 when it
-      is refused, a test fails, or --filter matches no test, and 2 when the
-      command itself is wrong.
+      is refused, a test fails, --filter matches no test, or strict explore
+      gates fail, and 2 when the command itself is wrong.
 ";
 
 /// What names the plan the check compiles. The plan is never written, and
@@ -123,6 +128,26 @@ pub(crate) const STANDALONE_FLAG: &str = "--standalone";
 pub(crate) const PLATFORM_FLAG: &str = "--platform";
 /// Fails `nux check` when any `nuxie/media` step lacks resolved media under `.nuxie/media/`.
 pub(crate) const STRICT_MEDIA_FLAG: &str = "--strict-media";
+/// Enables bounded deterministic failure-path exploration in `nux test`.
+pub(crate) const EXPLORE_FLAG: &str = "--explore";
+/// Causes `nux test --explore` to exit 1 when any exploration finding is emitted.
+pub(crate) const STRICT_EXPLORE_FLAG: &str = "--strict-explore";
+/// Causes `nux test --explore` to exit 1 when any exploration budget truncates.
+pub(crate) const FAIL_ON_TRUNCATED_FLAG: &str = "--fail-on-truncated";
+/// Max recursion depth for `nux test --explore` (default 2).
+pub(crate) const MAX_DEPTH_FLAG: &str = "--max-depth";
+/// Max branch budget per story for `nux test --explore` (default 64).
+pub(crate) const MAX_BRANCHES_FLAG: &str = "--max-branches";
+/// Max enum outcome cap per pending call for `nux test --explore` (default 16).
+pub(crate) const MAX_ENUM_OUTCOMES_FLAG: &str = "--max-enum-outcomes";
+
+/// Exploration configuration parsed from `nux test --explore` flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExploreConfig {
+    pub(crate) options: nux_standalone_harness::ExploreOptions,
+    pub(crate) strict_explore: bool,
+    pub(crate) fail_on_truncated: bool,
+}
 
 /// Parses a `--platform <value>` argument into [`TargetPlatform`].
 pub(crate) fn parse_platform_arg(raw: &str) -> Result<TargetPlatform, Said> {
@@ -442,6 +467,7 @@ struct Asked {
     libs: Vec<(String, PathBuf)>,
     platform: Option<TargetPlatform>,
     strict_media: bool,
+    explore: Option<ExploreConfig>,
 }
 
 pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
@@ -471,7 +497,7 @@ fn run_command_with_runner(
         usage(out);
         return CLEAN;
     }
-    let asked = match asked(args, command_name) {
+    let asked = match asked(args, command_name, list_tests) {
         Ok(asked) => asked,
         Err(said) => return said::say(out, json_asked(args), &[said]),
     };
@@ -542,6 +568,7 @@ fn run_command_with_runner(
         asked.filter.as_deref(),
         list_tests,
         asked.strict_media,
+        asked.explore,
         runner,
     );
     let (written, code) = said_of(&checked, asked.json);
@@ -595,6 +622,20 @@ impl Checked {
                     false
                 } else if options.strict_media
                     && (!options.missing_media.is_empty() || !options.unused_media_resources.is_empty())
+                {
+                    false
+                } else if options.strict_explore
+                    && options
+                        .explore_report
+                        .as_ref()
+                        .is_some_and(nux_standalone_harness::ExploreReport::has_findings)
+                {
+                    false
+                } else if options.fail_on_truncated
+                    && options
+                        .explore_report
+                        .as_ref()
+                        .is_some_and(|report| report.any_truncated)
                 {
                     false
                 } else {
@@ -770,6 +811,7 @@ pub(crate) fn compiled_with_libraries(
         None,
         false,
         false,
+        None,
         &nux_standalone_harness::StandaloneTestRunner,
     )
 }
@@ -1044,6 +1086,7 @@ pub(crate) fn compiled_with_libraries_and_runner(
     filter: Option<&str>,
     list_tests: bool,
     strict_media: bool,
+    explore: Option<ExploreConfig>,
     runner: &dyn TestRunner,
 ) -> Checked {
     let Loaded { files, assets } = loaded;
@@ -1193,6 +1236,54 @@ pub(crate) fn compiled_with_libraries_and_runner(
                         } else {
                             primer_folder::test_with_runner(&built, &handed, &label(folder), runner)
                         };
+                        let explore_report = match explore {
+                            Some(cfg)
+                                if !(filter.is_some() && tested.is_empty())
+                                    && primer_folder::passed(&tested) =>
+                            {
+                                let base_files: Vec<(&str, &str)> = handed
+                                    .iter()
+                                    .copied()
+                                    .filter(|(path, _)| !path.ends_with(".test.pr"))
+                                    .collect();
+                                Some(nux_standalone_harness::explore_folder_with_replayer(
+                                    &built,
+                                    &handed,
+                                    None,
+                                    cfg.options,
+                                    |repro_src| {
+                                        let mut with_repro = base_files.clone();
+                                        with_repro.push(("__explore_repro.test.pr", repro_src));
+                                        let repro_folder = Folder {
+                                            root: root_name,
+                                            header: HEADER,
+                                            files: &with_repro,
+                                            assets: &rows,
+                                            drawings: &drawings,
+                                        };
+                                        match primer_folder::compile_with_options(
+                                            &repro_folder,
+                                            CompileOptions {
+                                                media: &[],
+                                                packages: external,
+                                                catalog,
+                                                budget,
+                                                host_features,
+                                                targets: &target_refs,
+                                                declared_capabilities: cap_refs,
+                                            },
+                                        ) {
+                                            Compiled::Built(repro_built) => repro_built
+                                                .tests
+                                                .into_iter()
+                                                .find(|t| t.file == "__explore_repro.test.pr"),
+                                            Compiled::Refused(_) => None,
+                                        }
+                                    },
+                                ))
+                            }
+                            _ => None,
+                        };
                         let report = tested::ReportOptions {
                             filter: filter.map(str::to_owned),
                             total_tests,
@@ -1203,6 +1294,9 @@ pub(crate) fn compiled_with_libraries_and_runner(
                             unused_components,
                             svg_metrics,
                             media_steps,
+                            explore_report,
+                            strict_explore: explore.is_some_and(|cfg| cfg.strict_explore),
+                            fail_on_truncated: explore.is_some_and(|cfg| cfg.fail_on_truncated),
                         };
                         Outcome::Tested(tested, built.warnings, media_summary, report)
                     }
@@ -1304,15 +1398,31 @@ pub(crate) fn label(folder: &Path) -> String {
     own(folder).or_else(|| fs::canonicalize(folder).ok().and_then(|path| own(&path))).unwrap_or_else(|| lossy(folder.as_os_str()))
 }
 
+fn parse_positive_usize(flag: &str, raw: &str) -> Result<usize, Said> {
+    match raw.parse::<usize>() {
+        Ok(value) if value >= 1 => Ok(value),
+        _ => Err(Said::about_line(
+            &said::BAD_VALUE,
+            format!("`{flag}` takes a positive integer, not `{raw}`"),
+        )),
+    }
+}
+
 /// The arguments of `check` or `test`: one folder, `--json`, `--root <name>`,
 /// `--filter <pattern>`, repeatable `--lib <pkg>=<dir>`, and
 /// `--standalone` / `--platform`, in any order.
-fn asked(args: &[OsString], command_name: &str) -> Result<Asked, Said> {
+fn asked(args: &[OsString], command_name: &str, allow_explore: bool) -> Result<Asked, Said> {
     let (mut folder, mut json, mut root, mut filter): (Option<PathBuf>, bool, Option<String>, Option<String>) = (None, false, None, None);
     let mut libs: Vec<(String, PathBuf)> = Vec::new();
     let mut standalone_flag = false;
     let mut platform_flag: Option<TargetPlatform> = None;
     let mut strict_media = false;
+    let mut explore_flag = false;
+    let mut strict_explore = false;
+    let mut fail_on_truncated = false;
+    let mut max_depth: Option<usize> = None;
+    let mut max_branches: Option<usize> = None;
+    let mut max_enum_outcomes: Option<usize> = None;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         if arg == JSON {
@@ -1325,6 +1435,65 @@ fn asked(args: &[OsString], command_name: &str) -> Result<Asked, Said> {
                 return Err(twice(STRICT_MEDIA_FLAG));
             }
             strict_media = true;
+        } else if allow_explore && arg == EXPLORE_FLAG {
+            if explore_flag {
+                return Err(twice(EXPLORE_FLAG));
+            }
+            explore_flag = true;
+        } else if allow_explore && arg == STRICT_EXPLORE_FLAG {
+            if strict_explore {
+                return Err(twice(STRICT_EXPLORE_FLAG));
+            }
+            strict_explore = true;
+        } else if allow_explore && arg == FAIL_ON_TRUNCATED_FLAG {
+            if fail_on_truncated {
+                return Err(twice(FAIL_ON_TRUNCATED_FLAG));
+            }
+            fail_on_truncated = true;
+        } else if allow_explore && arg == MAX_DEPTH_FLAG {
+            if max_depth.is_some() {
+                return Err(twice(MAX_DEPTH_FLAG));
+            }
+            match rest.next().filter(|value| !is_flag(value)) {
+                Some(value) => max_depth = Some(parse_positive_usize(MAX_DEPTH_FLAG, &lossy(value))?),
+                None => {
+                    return Err(Said::about_line(
+                        &said::NO_VALUE,
+                        format!("`{MAX_DEPTH_FLAG}` has no integer after it"),
+                    ));
+                }
+            }
+        } else if allow_explore && arg == MAX_BRANCHES_FLAG {
+            if max_branches.is_some() {
+                return Err(twice(MAX_BRANCHES_FLAG));
+            }
+            match rest.next().filter(|value| !is_flag(value)) {
+                Some(value) => {
+                    max_branches = Some(parse_positive_usize(MAX_BRANCHES_FLAG, &lossy(value))?)
+                }
+                None => {
+                    return Err(Said::about_line(
+                        &said::NO_VALUE,
+                        format!("`{MAX_BRANCHES_FLAG}` has no integer after it"),
+                    ));
+                }
+            }
+        } else if allow_explore && arg == MAX_ENUM_OUTCOMES_FLAG {
+            if max_enum_outcomes.is_some() {
+                return Err(twice(MAX_ENUM_OUTCOMES_FLAG));
+            }
+            match rest.next().filter(|value| !is_flag(value)) {
+                Some(value) => {
+                    max_enum_outcomes =
+                        Some(parse_positive_usize(MAX_ENUM_OUTCOMES_FLAG, &lossy(value))?)
+                }
+                None => {
+                    return Err(Said::about_line(
+                        &said::NO_VALUE,
+                        format!("`{MAX_ENUM_OUTCOMES_FLAG}` has no integer after it"),
+                    ));
+                }
+            }
         } else if arg == STANDALONE_FLAG {
             if standalone_flag {
                 return Err(twice(STANDALONE_FLAG));
@@ -1401,10 +1570,48 @@ fn asked(args: &[OsString], command_name: &str) -> Result<Asked, Said> {
         }
     }
     let platform = resolve_cli_platform(standalone_flag, platform_flag)?;
+    if !explore_flag {
+        let orphan = if strict_explore {
+            Some(STRICT_EXPLORE_FLAG)
+        } else if fail_on_truncated {
+            Some(FAIL_ON_TRUNCATED_FLAG)
+        } else if max_depth.is_some() {
+            Some(MAX_DEPTH_FLAG)
+        } else if max_branches.is_some() {
+            Some(MAX_BRANCHES_FLAG)
+        } else if max_enum_outcomes.is_some() {
+            Some(MAX_ENUM_OUTCOMES_FLAG)
+        } else {
+            None
+        };
+        if let Some(flag) = orphan {
+            return Err(Said::about_line(
+                &said::BAD_VALUE,
+                format!("`{flag}` requires `{EXPLORE_FLAG}`"),
+            ));
+        }
+    }
+    let explore = explore_flag.then(|| {
+        let mut options = nux_standalone_harness::ExploreOptions::default();
+        if let Some(v) = max_depth {
+            options.max_depth = v;
+        }
+        if let Some(v) = max_branches {
+            options.max_branches = v;
+        }
+        if let Some(v) = max_enum_outcomes {
+            options.max_enum_outcomes = v;
+        }
+        ExploreConfig {
+            options,
+            strict_explore,
+            fail_on_truncated,
+        }
+    });
     let Some(folder) = folder else {
         return Err(Said::about_line(&said::NO_FOLDER, "no folder is named".to_string()));
     };
-    Ok(Asked { folder, json, root, filter, libs, platform, strict_media })
+    Ok(Asked { folder, json, root, filter, libs, platform, strict_media, explore })
 }
 
 /// Whether an argument is written as a flag: it starts with `-` and is

@@ -794,12 +794,12 @@ enum MadeKey {
 }
 
 #[derive(Clone, Debug)]
-struct HapticMade {
+pub(crate) struct HapticMade {
     preset: String,
     intensity: f32,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Looked {
     from: Vec<(MadeKey, usize, Since)>,
 }
@@ -833,6 +833,7 @@ impl Looked {
     }
 }
 
+#[derive(Clone)]
 struct NextTimes {
     rows: Vec<(primer_plan::ResourceId, NextTime, Moment)>,
 }
@@ -905,22 +906,23 @@ enum ReachResult {
     Gone,
 }
 
-struct StandaloneSession<'a> {
-    plan: &'a Plan,
+#[derive(Clone)]
+pub(crate) struct StandaloneSession<'a> {
+    pub(crate) plan: &'a Plan,
     names: &'a SceneNames,
     device: Device<Known>,
     held_answers: MachineHeld,
-    engine: Engine,
+    pub(crate) engine: Engine,
     clock: Moment,
     online: bool,
     connection: Option<primer_plan::ResourceId>,
-    environment: Environment,
+    pub(crate) environment: Environment,
     settings: TestSettings,
     not_begun: Vec<(Trigger, Side, Declined)>,
-    sends_made: Vec<Sent>,
-    calls_made: Vec<(usize, ExternId, Vec<Value>)>,
-    haptics_made: Vec<HapticMade>,
-    asks: Vec<(nux_machine::CallId, ExternId)>,
+    pub(crate) sends_made: Vec<Sent>,
+    pub(crate) calls_made: Vec<(usize, ExternId, Vec<Value>)>,
+    pub(crate) haptics_made: Vec<HapticMade>,
+    pub(crate) asks: Vec<(nux_machine::CallId, ExternId)>,
     step_seq: usize,
     last_step_declined: Option<Vec<String>>,
     /// Tracks the latest 0-based snap index for uncontrolled snapped `<scroll>`
@@ -1064,11 +1066,11 @@ impl<'a> StandaloneSession<'a> {
         })
     }
 
-    fn record(&self) -> Option<&Record> {
+    pub(crate) fn record(&self) -> Option<&Record> {
         self.device.alive.copy.as_ref()
     }
 
-    fn view(&self) -> &View {
+    pub(crate) fn view(&self) -> &View {
         &self.device.alive.view
     }
 
@@ -1076,8 +1078,19 @@ impl<'a> StandaloneSession<'a> {
         self.record().is_some_and(|r| r.entry().is_some())
     }
 
-    fn ended(&self) -> Option<Ending> {
+    pub(crate) fn ended(&self) -> Option<Ending> {
         self.record().and_then(Record::ended)
+    }
+
+    pub(crate) fn stack_routes(&self) -> Vec<String> {
+        let Some(record) = self.record() else {
+            return Vec::new();
+        };
+        record
+            .stack()
+            .iter()
+            .filter_map(|on| self.route_shown(on.shown).map(|(route, _, _)| route))
+            .collect()
     }
 
     fn on_top(&self) -> Option<(Instance, Option<ComponentId>)> {
@@ -2529,7 +2542,20 @@ impl<'a> StandaloneSession<'a> {
         Ok(())
     }
 
-    fn oldest_out(&self, ext: ExternId) -> Option<nux_machine::CallId> {
+    pub(crate) fn has_element(&self, element: &Element) -> bool {
+        self.there(element).is_ok()
+    }
+
+    pub(crate) fn tap_element(&mut self, element: &Element) -> Result<(), Vec<String>> {
+        let (on, instance) = self.there(element)?;
+        let path = path_of(on);
+        let comp = on.view;
+        let obj = on.object;
+        self.tapped(instance, comp, path, obj, &element.id, TAP, Vec::new())?;
+        self.tell_settings()
+    }
+
+    pub(crate) fn oldest_out(&self, ext: ExternId) -> Option<nux_machine::CallId> {
         let record = self.record()?;
         let sends = record
             .mutations()
@@ -2585,7 +2611,18 @@ impl<'a> StandaloneSession<'a> {
         Ok(())
     }
 
-    fn fail_call(
+    pub(crate) fn reply_raw(
+        &mut self,
+        call: nux_machine::CallId,
+        reply: Reply,
+    ) -> Result<(), Vec<String>> {
+        if let Some(event) = self.event_envelope(EventKind::Reply { call, reply }) {
+            self.deliver(event)?;
+        }
+        self.tell_settings()
+    }
+
+    pub(crate) fn fail_call(
         &mut self,
         ext: ExternId,
         code: usize,
@@ -2766,12 +2803,12 @@ impl<'a> StandaloneSession<'a> {
     }
 }
 
-enum WaitingTy {
+pub(crate) enum WaitingTy {
     Send(TypeId),
     Read(TypeId),
 }
 
-fn waiting_type(t: &primer_plan::Tables, record: &Record, call: nux_machine::CallId) -> Option<WaitingTy> {
+pub(crate) fn waiting_type(t: &primer_plan::Tables, record: &Record, call: nux_machine::CallId) -> Option<WaitingTy> {
     let sent = record.mutations().iter().enumerate().find_map(|(m, held)| {
         held.out
             .iter()
@@ -3322,192 +3359,186 @@ fn check_called(
     Some(lines)
 }
 
-fn run_one(
-    label: &str,
-    files: &[(&str, &str)],
-    plan: &Plan,
-    names: &SceneNames,
-    test: &CompiledTest,
-    collect_properties: bool,
-) -> Tested {
-    let kind = match test.kind {
-        TestKind::Component => "component",
-        TestKind::Take => "take",
-        TestKind::Call { .. } => "call",
-    };
-    let text = files
-        .iter()
-        .find(|(path, _)| *path == test.file)
-        .map_or("", |(_, text)| *text);
-    let test_label = if test.kind == TestKind::Take {
-        format!("take {}", test.name)
-    } else {
-        test.name.clone()
-    };
-    let make_failure = |span: Option<Span>, expected: String, found: Vec<String>| TestFailure {
-        experience: label.to_owned(),
-        test: test_label.clone(),
-        at: Written::at(&test.file, text, span.unwrap_or(test.span)),
-        expected,
-        found,
-        on: None,
-    };
+pub(crate) struct StepFailure {
+    pub(crate) span: Option<Span>,
+    pub(crate) expected: String,
+    pub(crate) found: Vec<String>,
+}
 
-    if let TestKind::Call { at, .. } = test.kind {
-        return Tested {
-            name: test.name.clone(),
-            kind,
-            file: test.file.clone(),
-            failure: Some(make_failure(
-                Some(at),
-                "the machine takes the step in".to_owned(),
-                vec!["server `call` tests require Nuxie Cloud (not supported in standalone `nux`)".to_owned()],
-            )),
-            needs_screen: Vec::new(),
-            properties: Vec::new(),
+pub(crate) struct StepDriver<'a> {
+    pub(crate) session: StandaloneSession<'a>,
+    times: NextTimes,
+    looked: Looked,
+    leading_provide_idx: Option<usize>,
+    pub(crate) needs_screen: Vec<NeedsScreen>,
+}
+
+impl<'a> StepDriver<'a> {
+    pub(crate) fn start(
+        plan: &'a Plan,
+        names: &'a SceneNames,
+        test: &'a CompiledTest,
+    ) -> Result<Self, StepFailure> {
+        if let TestKind::Call { at, .. } = test.kind {
+            return Err(StepFailure {
+                span: Some(at),
+                expected: "the machine takes the step in".to_owned(),
+                found: vec![
+                    "server `call` tests require Nuxie Cloud (not supported in standalone `nux`)"
+                        .to_owned(),
+                ],
+            });
+        }
+
+        if !test.unnamed {
+            return Err(StepFailure {
+                span: test.steps.first().map(|s| s.span),
+                expected: "the machine takes the step in".to_owned(),
+                found: vec![
+                    "multi-device `on <device>` tests require Nuxie Cloud (not supported in standalone `nux`)"
+                        .to_owned(),
+                ],
+            });
+        }
+
+        let Some(mut session) = StandaloneSession::new(plan, names, test) else {
+            return Err(StepFailure {
+                span: None,
+                expected: "the machine takes the step in".to_owned(),
+                found: vec![
+                    "the plan cannot make an Experience: its state's starting values cannot be worked out"
+                        .to_owned(),
+                ],
+            });
         };
-    }
 
-    if !test.unnamed {
-        return Tested {
-            name: test.name.clone(),
-            kind,
-            file: test.file.clone(),
-            failure: Some(make_failure(
-                test.steps.first().map(|s| s.span),
-                "the machine takes the step in".to_owned(),
-                vec!["multi-device `on <device>` tests require Nuxie Cloud (not supported in standalone `nux`)".to_owned()],
-            )),
-            needs_screen: Vec::new(),
-            properties: Vec::new(),
-        };
-    }
-
-    let Some(mut session) = StandaloneSession::new(plan, names, test) else {
-        return Tested {
-            name: test.name.clone(),
-            kind,
-            file: test.file.clone(),
-            failure: Some(make_failure(
-                None,
-                "the machine takes the step in".to_owned(),
-                vec!["the plan cannot make an Experience: its state's starting values cannot be worked out".to_owned()],
-            )),
-            needs_screen: Vec::new(),
-            properties: Vec::new(),
-        };
-    };
-
-    let leading_provide = test
-        .steps
-        .iter()
-        .enumerate()
-        .take_while(|(_, step)| {
-            matches!(
-                step.act,
-                Act::Size { .. }
-                    | Act::Scheme { .. }
-                    | Act::Motion { .. }
-                    | Act::TextSize(_)
-                    | Act::On(0)
-                    | Act::Provide(_)
-            )
-        })
-        .find_map(|(idx, step)| match &step.act {
-            Act::Provide(caps) => Some((idx, caps.as_slice())),
-            _ => None,
-        });
-    let initially_open = match leading_provide {
-        Some((_, caps)) => {
-            let set: std::collections::BTreeSet<String> = caps.iter().cloned().collect();
-            let has_ui = set.contains("ui");
-            session.provided_capabilities = Some(set);
-            if !has_ui {
-                session.device.set_open(false);
+        let leading_provide = test
+            .steps
+            .iter()
+            .enumerate()
+            .take_while(|(_, step)| {
+                matches!(
+                    step.act,
+                    Act::Size { .. }
+                        | Act::Scheme { .. }
+                        | Act::Motion { .. }
+                        | Act::TextSize(_)
+                        | Act::On(0)
+                        | Act::Provide(_)
+                )
+            })
+            .find_map(|(idx, step)| match &step.act {
+                Act::Provide(caps) => Some((idx, caps.as_slice())),
+                _ => None,
+            });
+        let initially_open = match leading_provide {
+            Some((_, caps)) => {
+                let set: std::collections::BTreeSet<String> = caps.iter().cloned().collect();
+                let has_ui = set.contains("ui");
+                session.provided_capabilities = Some(set);
+                if !has_ui {
+                    session.device.set_open(false);
+                }
+                has_ui
             }
-            has_ui
-        }
-        None => true,
-    };
-    let leading_provide_idx = leading_provide.map(|(idx, _)| idx);
-
-    let mut times = NextTimes::at_start(test);
-    let mut initial_items = vec![
-        KnownItem::Fact {
-            fact: KnownFact::Here,
-            value: Value::Bool(initially_open),
-            changed: Moment(0),
-            became_true: initially_open.then_some(Moment(0)),
-        },
-        KnownItem::Fact {
-            fact: KnownFact::Clear,
-            value: Value::Bool(true),
-            changed: Moment(0),
-            became_true: Some(Moment(0)),
-        },
-    ];
-    initial_items.extend(times.initial_items());
-    for answered in &test.answers {
-        if session.apply_device_answer(answered.row, &answered.value) {
-            continue;
-        }
-        if let Some(item) = known_item_for(answered.row, &answered.value, Moment(0)) {
-            initial_items.push(item);
-        }
-    }
-    if let Err(found) = session.update_device_resource_with_rest(false) {
-        return Tested {
-            name: test.name.clone(),
-            kind,
-            file: test.file.clone(),
-            failure: Some(make_failure(None, expected_text(plan, None), found)),
-            needs_screen: Vec::new(),
-            properties: Vec::new(),
+            None => true,
         };
-    }
-    if let Err(found) = session.learn_items(initial_items, true) {
-        return Tested {
-            name: test.name.clone(),
-            kind,
-            file: test.file.clone(),
-            failure: Some(make_failure(None, expected_text(plan, None), found)),
+        let leading_provide_idx = leading_provide.map(|(idx, _)| idx);
+
+        let times = NextTimes::at_start(test);
+        let mut initial_items = vec![
+            KnownItem::Fact {
+                fact: KnownFact::Here,
+                value: Value::Bool(initially_open),
+                changed: Moment(0),
+                became_true: initially_open.then_some(Moment(0)),
+            },
+            KnownItem::Fact {
+                fact: KnownFact::Clear,
+                value: Value::Bool(true),
+                changed: Moment(0),
+                became_true: Some(Moment(0)),
+            },
+        ];
+        initial_items.extend(times.initial_items());
+        for answered in &test.answers {
+            if session.apply_device_answer(answered.row, &answered.value) {
+                continue;
+            }
+            if let Some(item) = known_item_for(answered.row, &answered.value, Moment(0)) {
+                initial_items.push(item);
+            }
+        }
+        if let Err(found) = session.update_device_resource_with_rest(false) {
+            return Err(StepFailure {
+                span: None,
+                expected: expected_text(plan, None),
+                found,
+            });
+        }
+        if let Err(found) = session.learn_items(initial_items, true) {
+            return Err(StepFailure {
+                span: None,
+                expected: expected_text(plan, None),
+                found,
+            });
+        }
+        if let Some(found) = session
+            .last_step_declined
+            .take()
+            .or_else(|| {
+                session
+                    .ended()
+                    .filter(|e| matches!(e, Ending::Fault(_)))
+                    .map(|e| vec![describe_ending(&e)])
+            })
+        {
+            return Err(StepFailure {
+                span: None,
+                expected: "the machine takes the step in".to_owned(),
+                found,
+            });
+        }
+
+        Ok(Self {
+            session,
+            times,
+            looked: Looked::default(),
+            leading_provide_idx,
             needs_screen: Vec::new(),
-            properties: Vec::new(),
-        };
-    }
-    if let Some(found) = session
-        .last_step_declined
-        .take()
-        .or_else(|| session.ended().filter(|e| matches!(e, Ending::Fault(_))).map(|e| vec![describe_ending(&e)]))
-    {
-        return Tested {
-            name: test.name.clone(),
-            kind,
-            file: test.file.clone(),
-            failure: Some(make_failure(None, "the machine takes the step in".to_owned(), found)),
-            needs_screen: Vec::new(),
-            properties: Vec::new(),
-        };
+        })
     }
 
-    let mut looked = Looked::default();
-    let mut needs_screen: Vec<NeedsScreen> = Vec::new();
-
-    for (step_idx, written) in test.steps.iter().enumerate() {
-        if Some(step_idx) == leading_provide_idx {
-            continue;
+    pub(crate) fn run_step(
+        &mut self,
+        test: &CompiledTest,
+        step_idx: usize,
+    ) -> Result<(), StepFailure> {
+        let Some(written) = test.steps.get(step_idx) else {
+            return Ok(());
+        };
+        let Self {
+            session,
+            times,
+            looked,
+            leading_provide_idx,
+            needs_screen,
+        } = self;
+        let plan = session.plan;
+        if Some(step_idx) == *leading_provide_idx {
+            return Ok(());
         }
         let span = written.span;
         let act = &written.act;
-        if let Some(screen_step) = needs_screen_step(&session, act) {
+        if let Some(screen_step) = needs_screen_step(session, act) {
             needs_screen.push(NeedsScreen {
                 step: screen_step,
                 line: span.start.line,
             });
-            continue;
+            return Ok(());
         }
         if matches!(act, Act::Wait(_)) {
-            continue;
+            return Ok(());
         }
         if let Some(StepTiming { from: Some(_), .. }) = written.timing {
             needs_screen.push(NeedsScreen {
@@ -3533,18 +3564,11 @@ fn run_one(
             _ => None,
         };
         if let Some(reason) = server_only_reason {
-            return Tested {
-                name: test.name.clone(),
-                kind,
-                file: test.file.clone(),
-                failure: Some(make_failure(
-                    Some(span),
-                    expected_text(plan, Some(act)),
-                    vec![reason.to_owned()],
-                )),
-                needs_screen,
-                properties: Vec::new(),
-            };
+            return Err(StepFailure {
+                span: Some(span),
+                expected: expected_text(plan, Some(act)),
+                found: vec![reason.to_owned()],
+            });
         }
 
         // Element pre-checks.
@@ -3588,20 +3612,17 @@ fn run_one(
                 (_, Ok(_)) => None,
             };
             if let Some(err) = elem_err {
-                return Tested {
-                    name: test.name.clone(),
-                    kind,
-                    file: test.file.clone(),
-                    failure: Some(make_failure(Some(span), expected_text(plan, Some(act)), err)),
-                    needs_screen,
-                    properties: Vec::new(),
-                };
+                return Err(StepFailure {
+                    span: Some(span),
+                    expected: expected_text(plan, Some(act)),
+                    found: err,
+                });
             }
             if matches!(
                 act,
                 Act::ExpectHas(_) | Act::ExpectMissing(_) | Act::ExpectText { .. }
             ) {
-                continue;
+                return Ok(());
             }
         }
 
@@ -3621,21 +3642,21 @@ fn run_one(
             };
             let err = match act {
                 Act::ExpectSent { send, fields, shapes } => {
-                    check_sent(&session, &mut looked, *send, Some(fields.as_slice()), shapes, at)
+                    check_sent(session, looked, *send, Some(fields.as_slice()), shapes, at)
                 }
                 Act::ExpectNotSent { send, shapes } => {
-                    check_sent(&session, &mut looked, *send, None, shapes, at)
+                    check_sent(session, looked, *send, None, shapes, at)
                 }
                 Act::ExpectCalled { ext, fields, shapes } => {
-                    check_called(&session, &mut looked, *ext, Some(fields.as_slice()), shapes, at)
+                    check_called(session, looked, *ext, Some(fields.as_slice()), shapes, at)
                 }
                 Act::ExpectNotCalled { ext, shapes } => {
-                    check_called(&session, &mut looked, *ext, None, shapes, at)
+                    check_called(session, looked, *ext, None, shapes, at)
                 }
                 Act::ExpectHaptic { preset, intensity } => {
                     check_haptic(
-                        &session,
-                        &mut looked,
+                        session,
+                        looked,
                         Some(preset.as_str()),
                         intensity.map(f64::from),
                         true,
@@ -3643,21 +3664,18 @@ fn run_one(
                     )
                 }
                 Act::ExpectNotHaptic { preset } => {
-                    check_haptic(&session, &mut looked, preset.as_deref(), None, false, at)
+                    check_haptic(session, looked, preset.as_deref(), None, false, at)
                 }
                 _ => None,
             };
             if let Some(err) = err {
-                return Tested {
-                    name: test.name.clone(),
-                    kind,
-                    file: test.file.clone(),
-                    failure: Some(make_failure(Some(span), expected_text(plan, Some(act)), err)),
-                    needs_screen,
-                    properties: Vec::new(),
-                };
+                return Err(StepFailure {
+                    span: Some(span),
+                    expected: expected_text(plan, Some(act)),
+                    found: err,
+                });
             }
-            continue;
+            return Ok(());
         }
 
         // Compile-time constant expectations.
@@ -3681,41 +3699,27 @@ fn run_one(
                         ReadPart::Item(at) => written.push_str(&format!("[{at}]")),
                     }
                 }
-                return Tested {
-                    name: test.name.clone(),
-                    kind,
-                    file: test.file.clone(),
-                    failure: Some(make_failure(
-                        Some(span),
-                        expected_text(plan, Some(act)),
-                        vec![format!("`{written}` is {}", Shown::of(plan, *ty, shapes, actual))],
-                    )),
-                    needs_screen,
-                    properties: Vec::new(),
-                };
+                return Err(StepFailure {
+                    span: Some(span),
+                    expected: expected_text(plan, Some(act)),
+                    found: vec![format!("`{written}` is {}", Shown::of(plan, *ty, shapes, actual))],
+                });
             }
-            continue;
+            return Ok(());
         }
         if let Act::ExpectConstantRead { name, is, not } = act {
             let actual = matches!(is, ReadIs::Current);
             let want = !*not;
             if actual != want {
-                return Tested {
-                    name: test.name.clone(),
-                    kind,
-                    file: test.file.clone(),
-                    failure: Some(make_failure(
-                        Some(span),
-                        expected_text(plan, Some(act)),
-                        vec![format!(
-                            "`pending({name})` is false, `failed({name})` is false and `current({name})` is true"
-                        )],
-                    )),
-                    needs_screen,
-                    properties: Vec::new(),
-                };
+                return Err(StepFailure {
+                    span: Some(span),
+                    expected: expected_text(plan, Some(act)),
+                    found: vec![format!(
+                        "`pending({name})` is false, `failed({name})` is false and `current({name})` is true"
+                    )],
+                });
             }
-            continue;
+            return Ok(());
         }
 
         // Execute step.
@@ -3730,10 +3734,10 @@ fn run_one(
                     Ok(())
                 }
             }
-            Act::ClockTo(at) => session.move_clock(&mut times, Moment(*at)),
+            Act::ClockTo(at) => session.move_clock(times, Moment(*at)),
             Act::ClockBy(delta) => {
                 let to = session.clock.after(*delta);
-                session.move_clock(&mut times, to)
+                session.move_clock(times, to)
             }
             Act::Event { name, fields, .. } => session.trigger_event(name, fields.clone()),
             Act::Tap(element) | Act::Press(element) => match session.there(element) {
@@ -3762,18 +3766,11 @@ fn run_one(
                     .take()
                     .or_else(|| session.ended().filter(|e| matches!(e, Ending::Fault(_))).map(|e| vec![describe_ending(&e)]))
                 {
-                    return Tested {
-                        name: test.name.clone(),
-                        kind,
-                        file: test.file.clone(),
-                        failure: Some(make_failure(
-                            Some(span),
-                            "the machine takes the step in".to_owned(),
-                            declined,
-                        )),
-                        needs_screen,
-                        properties: Vec::new(),
-                    };
+                    return Err(StepFailure {
+                        span: Some(span),
+                        expected: "the machine takes the step in".to_owned(),
+                        found: declined,
+                    });
                 } else {
                     match session.there(element) {
                         Ok((on, instance)) => {
@@ -3853,7 +3850,7 @@ fn run_one(
                 let has_ui = set.contains("ui");
                 session.provided_capabilities = Some(set);
                 if has_ui && !session.device.is_open() {
-                    session.app_opens(&mut times)
+                    session.app_opens(times)
                 } else if !has_ui && session.device.is_open() {
                     session.app_closes().and_then(|()| {
                         if !session.device.running() && session.has_eligible_non_ui_rest_task() {
@@ -3875,7 +3872,7 @@ fn run_one(
                 }
             }
             Act::AppCloses => session.app_closes(),
-            Act::AppOpens => session.app_opens(&mut times),
+            Act::AppOpens => session.app_opens(times),
             Act::Offline => {
                 session.online = false;
                 session.update_device_resource()
@@ -3904,7 +3901,7 @@ fn run_one(
                         .get(r.index())
                         .map_or_else(|| "?".to_owned(), |row| named(plan, row.name))
                 });
-                check_route(&session, want.as_deref())
+                check_route(session, want.as_deref())
             }
             Act::ExpectEntry(route) => {
                 let want = route.map(|r| {
@@ -3913,10 +3910,10 @@ fn run_one(
                         .get(r.index())
                         .map_or_else(|| "?".to_owned(), |row| named(plan, row.name))
                 });
-                check_route(&session, want.as_deref())
+                check_route(session, want.as_deref())
             }
-            Act::ExpectStatusBar(want) => check_status_bar(&session, *want),
-            Act::ExpectHomeBar(want) => check_home_bar(&session, *want),
+            Act::ExpectStatusBar(want) => check_status_bar(session, *want),
+            Act::ExpectHomeBar(want) => check_home_bar(session, *want),
             Act::ExpectOwed(action) => {
                 let want = plan
                     .tables()
@@ -4084,37 +4081,87 @@ fn run_one(
 
         let step_result = step_result.and_then(|()| session.tell_settings());
         if let Err(found) = step_result {
-            return Tested {
-                name: test.name.clone(),
-                kind,
-                file: test.file.clone(),
-                failure: Some(make_failure(Some(span), expected_text(plan, Some(act)), found)),
-                needs_screen,
-                properties: Vec::new(),
-            };
+            return Err(StepFailure {
+                span: Some(span),
+                expected: expected_text(plan, Some(act)),
+                found,
+            });
         }
         if let Some(declined) = session
             .last_step_declined
             .take()
             .or_else(|| session.ended().filter(|e| matches!(e, Ending::Fault(_))).map(|e| vec![describe_ending(&e)]))
         {
+            return Err(StepFailure {
+                span: Some(span),
+                expected: "the machine takes the step in".to_owned(),
+                found: declined,
+            });
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn run_one(
+    label: &str,
+    files: &[(&str, &str)],
+    plan: &Plan,
+    names: &SceneNames,
+    test: &CompiledTest,
+    collect_properties: bool,
+) -> Tested {
+    let kind = match test.kind {
+        TestKind::Component => "component",
+        TestKind::Take => "take",
+        TestKind::Call { .. } => "call",
+    };
+    let text = files
+        .iter()
+        .find(|(path, _)| *path == test.file)
+        .map_or("", |(_, text)| *text);
+    let test_label = if test.kind == TestKind::Take {
+        format!("take {}", test.name)
+    } else {
+        test.name.clone()
+    };
+    let make_failure = |failure: StepFailure| TestFailure {
+        experience: label.to_owned(),
+        test: test_label.clone(),
+        at: Written::at(&test.file, text, failure.span.unwrap_or(test.span)),
+        expected: failure.expected,
+        found: failure.found,
+        on: None,
+    };
+
+    let mut driver = match StepDriver::start(plan, names, test) {
+        Ok(driver) => driver,
+        Err(failure) => {
             return Tested {
                 name: test.name.clone(),
                 kind,
                 file: test.file.clone(),
-                failure: Some(make_failure(
-                    Some(span),
-                    "the machine takes the step in".to_owned(),
-                    declined,
-                )),
-                needs_screen,
+                failure: Some(make_failure(failure)),
+                needs_screen: Vec::new(),
+                properties: Vec::new(),
+            };
+        }
+    };
+
+    for step_idx in 0..test.steps.len() {
+        if let Err(failure) = driver.run_step(test, step_idx) {
+            return Tested {
+                name: test.name.clone(),
+                kind,
+                file: test.file.clone(),
+                failure: Some(make_failure(failure)),
+                needs_screen: driver.needs_screen,
                 properties: Vec::new(),
             };
         }
     }
 
     let properties = if collect_properties && matches!(test.kind, TestKind::Component | TestKind::Take) {
-        session.live_top_properties()
+        driver.session.live_top_properties()
     } else {
         Vec::new()
     };
@@ -4123,7 +4170,7 @@ fn run_one(
         kind,
         file: test.file.clone(),
         failure: None,
-        needs_screen,
+        needs_screen: driver.needs_screen,
         properties,
     }
 }

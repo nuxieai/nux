@@ -326,6 +326,7 @@ pub(crate) fn outside_within(
         }),
         environment: None,
         settled_presentations: &[],
+        query_mask: crate::eval::QueryMask::NONE,
     };
     let out = evaluate(t, code, &reads, None, budget)?;
     Ok(match out.value {
