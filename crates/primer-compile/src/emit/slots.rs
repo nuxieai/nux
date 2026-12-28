@@ -281,7 +281,7 @@ fn lower_for(
         spec_depth,
     );
     let mut forwarded_uses = Vec::new();
-    collect_slot_target_uses(meter, &body, &mut forwarded_uses);
+    collect_slot_target_uses(meter, base_components, extra, &body, &mut forwarded_uses);
     let synth_index = base_components.saturating_add(extra.len());
     let final_name = format!("{}$for_{}", caller.name.text, extra.len());
     meter.charge(final_name.len().saturating_add(1));
@@ -411,7 +411,7 @@ fn lower_use(
     // already been captured as `synth` props and inner `for` parameters shifted.
     lower_nodes(program, meter, &synth, base_components, extra, matched_exprs, &mut children, 0, spec_depth);
     let mut forwarded_uses = Vec::new();
-    collect_slot_target_uses(meter, &children, &mut forwarded_uses);
+    collect_slot_target_uses(meter, base_components, extra, &children, &mut forwarded_uses);
 
     let bare_forwarder = children.len() == 1 && matches!(children.first(), Some(ViewNode::Children { .. }));
     let (has_local_color, uniform_scheme, needs_carrier) = if cap.has_children && !bare_forwarder {
@@ -1909,19 +1909,37 @@ fn replace_children_with_use(
     replaced
 }
 
-fn collect_slot_target_uses(meter: &Meter, nodes: &[ViewNode], out: &mut Vec<(Span, ComponentId)>) {
+fn collect_slot_target_uses(
+    meter: &Meter,
+    base_components: usize,
+    extra: &[ComponentDecl],
+    nodes: &[ViewNode],
+    out: &mut Vec<(Span, ComponentId)>,
+) {
+    let carries_slot_target = |comp: ComponentId| -> bool {
+        comp.0
+            .checked_sub(base_components)
+            .and_then(|idx| extra.get(idx))
+            .is_some_and(|c| !c.slot_uses.is_empty())
+    };
     let mut stack: Vec<&ViewNode> = meter.each(nodes).collect();
     // unmetered: each node pushed once after being metered
     while let Some(node) = stack.pop() {
         match node {
             ViewNode::Element(el) => stack.extend(meter.each(&el.children)),
             ViewNode::Use(used) => {
-                if used.slot_target.is_some() {
+                if used.slot_target.is_some()
+                    || carries_slot_target(used.component)
+                    || used.slot_fill.as_ref().is_some_and(|(fill, _)| carries_slot_target(*fill))
+                {
                     out.push((used.span, used.component));
                 }
             }
             ViewNode::For(row) => {
-                if row.row.slot_target.is_some() {
+                if row.row.slot_target.is_some()
+                    || carries_slot_target(row.row.component)
+                    || row.row.slot_fill.as_ref().is_some_and(|(fill, _)| carries_slot_target(*fill))
+                {
                     out.push((row.span, row.row.component));
                 }
             }
