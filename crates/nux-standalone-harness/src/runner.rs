@@ -918,6 +918,7 @@ struct MountedOverlay {
     component: ComponentId,
     object: ObjectId,
     anchor: ObjectId,
+    trap_focus: bool,
     dismiss: Option<HandlerId>,
     trigger_focus: Option<(Instance, Vec<Step>, ComponentId, ObjectId)>,
     anchor_live: bool,
@@ -1548,6 +1549,7 @@ impl<'a> StandaloneSession<'a> {
 
     fn sync_focus_and_overlays_inner(&mut self, effects: &mut Vec<Effect>) -> Result<(), Vec<String>> {
         const MAX_OVERLAY_SETTLE_ITERS: usize = 8;
+        let mut focus_explicitly_set = false;
         for _ in 0..MAX_OVERLAY_SETTLE_ITERS {
             let Some((instance, live_comps)) = self.live_top_components() else {
                 self.focused = None;
@@ -1592,6 +1594,7 @@ impl<'a> StandaloneSession<'a> {
                             component: *comp,
                             object: ov.object,
                             anchor: ov.anchor,
+                            trap_focus: ov.trap_focus,
                             dismiss: ov.dismiss,
                             trigger_focus,
                             anchor_live,
@@ -1622,19 +1625,19 @@ impl<'a> StandaloneSession<'a> {
                     && !self.control_is_disabled(fi, &fp, fc, fo);
                 if !still_live {
                     self.focused = None;
+                    focus_explicitly_set = false;
                 }
             }
             let pending_overlay_restore = departing_overlays
                 .iter()
                 .rev()
-                .find(|ov| ov.instance == instance)
-                .and_then(|ov| {
+                .filter(|ov| ov.instance == instance)
+                .find_map(|ov| {
                     self.overlay_restore_target(ov).filter(|(ri, rp, rc, _)| {
                         *ri == instance && live_comps.iter().any(|(p, c)| p == rp && c == rc)
                     })
                 });
 
-            let mut focus_explicitly_set = false;
             let mut live_focus_bindings: Vec<((Instance, Vec<Step>, ComponentId, ObjectId), bool)> = Vec::new();
             for (path, comp) in &live_comps {
                 if let Some(bindings) = t.bindings_of(*comp) {
@@ -1700,7 +1703,12 @@ impl<'a> StandaloneSession<'a> {
                 }
             }
 
+            let has_active_trap = self
+                .mounted_overlays
+                .iter()
+                .any(|m| m.instance == instance && m.anchor_live && m.trap_focus);
             if !focus_explicitly_set
+                && !(has_active_trap && self.focused.is_some())
                 && let Some(restore) = pending_overlay_restore
             {
                 self.focused = Some(restore);
@@ -4302,9 +4310,21 @@ impl<'a> StepDriver<'a> {
                         } else {
                             Ok(())
                         };
+                        let still_mounted = session.mounted_overlays.iter().any(|m| {
+                            m.instance == ov.instance
+                                && m.path == ov.path
+                                && m.component == ov.component
+                                && m.object == ov.object
+                        });
                         if delivered.is_ok()
+                            && still_mounted
                             && (session.focused.is_none() || session.focused == focus_before)
                             && let Some((top_instance, live_comps)) = session.live_top_components()
+                            && !(session
+                                .mounted_overlays
+                                .iter()
+                                .any(|m| m.instance == top_instance && m.anchor_live && m.trap_focus)
+                                && session.focused.is_some())
                             && let Some(restore) = session.overlay_restore_target(&ov).filter(|(ri, rp, rc, _)| {
                                 *ri == top_instance && live_comps.iter().any(|(p, c)| p == rp && c == rc)
                             })
