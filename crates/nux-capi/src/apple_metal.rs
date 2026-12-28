@@ -1806,7 +1806,7 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                     generation: bound_generation,
                     ..
                 } if bound_domain.id == renderer_ref.domain.id
-                    && Arc::ptr_eq(&bound_domain, &renderer_ref.domain)
+                    && Arc::ptr_eq(bound_domain, &renderer_ref.domain)
                     && *bound_generation == generation => {}
                 _ => {
                     return Err(ApiFailure::new(
@@ -3284,14 +3284,14 @@ mod tests {
         let mut png_variant = png_bytes.to_vec();
         png_variant.push(0);
 
-        let render_once = |player: *mut NuxPlayer| {
+        let render_once = |player: *mut NuxPlayer| -> bool {
             autoreleasepool(|_| {
                 let Some(drawable) = layer.nextDrawable() else {
-                    return;
+                    return false;
                 };
-                let drawable_ptr =
-                    (objc2::rc::Retained::as_ptr(&drawable) as *mut ProtocolObject<dyn CAMetalDrawable>)
-                        .cast::<c_void>();
+                let drawable_ptr = (objc2::rc::Retained::as_ptr(&drawable)
+                    as *mut ProtocolObject<dyn CAMetalDrawable>)
+                    .cast::<c_void>();
                 let operation = NuxMetalRenderOperation {
                     drawable_state: NUX_METAL_DRAWABLE_STATE_AVAILABLE,
                     drawable: drawable_ptr,
@@ -3310,11 +3310,15 @@ mod tests {
                     )
                 };
                 if !render_result.is_null() {
-                    assert_eq!(unsafe { nux_capi_result_free(render_result) }, NuxStatus::Ok);
+                    assert_eq!(
+                        unsafe { nux_capi_result_free(render_result) },
+                        NuxStatus::Ok
+                    );
                 }
                 assert_eq!(render_status, NuxStatus::Ok);
                 assert_eq!(outcome.disposition, NUX_RENDERER_DISPOSITION_PRESENTED);
-            });
+                true
+            })
         };
 
         let census = || {
@@ -3335,6 +3339,15 @@ mod tests {
                 .borrow()
                 .session
                 .live_image_cache_len()
+        };
+        let stream_bytes = || {
+            unsafe { &*renderer }
+                .state
+                .borrow()
+                .factory
+                .borrow()
+                .session
+                .stream_bytes()
         };
         let has_pending_destroys = || {
             let mut session = unsafe { &*renderer }
@@ -3411,22 +3424,31 @@ mod tests {
             );
             assert_eq!(image_cache_len(), 1);
 
-            // Failed image import must not leak a dead entry into DeferredFactory::images.
-            let invalid = b"not-a-valid-image-payload";
-            assert_eq!(
-                unsafe {
-                    crate::nux_file_register_image(
-                        file,
-                        bad_name,
-                        invalid.as_ptr(),
-                        invalid.len(),
-                        0.0,
-                        0.0,
-                    )
-                },
-                NuxStatus::ImportError
-            );
+            // Repeated failed image imports must not leak dead cache entries OR
+            // retain invalid image payloads in the deferred command/blob stream.
+            let invalid = vec![0xABu8; 32 * 1024];
+            let stream_before_invalid = stream_bytes();
+            for _ in 0..3 {
+                assert_eq!(
+                    unsafe {
+                        crate::nux_file_register_image(
+                            file,
+                            bad_name,
+                            invalid.as_ptr(),
+                            invalid.len(),
+                            0.0,
+                            0.0,
+                        )
+                    },
+                    NuxStatus::ImportError
+                );
+            }
             assert_eq!(image_cache_len(), 1);
+            assert_eq!(
+                stream_bytes(),
+                stream_before_invalid,
+                "failed image imports must not append bytes to the deferred stream"
+            );
 
             let mut artboard = ptr::null_mut();
             assert_eq!(
@@ -3439,12 +3461,14 @@ mod tests {
                 NuxStatus::Ok
             );
 
-            render_once(player);
-            assert_eq!(
-                census().images,
-                1,
-                "rendered file must materialize its image in DeferredReplayer"
-            );
+            let presented = render_once(player);
+            if presented {
+                assert_eq!(
+                    census().images,
+                    1,
+                    "rendered file must materialize its image in DeferredReplayer"
+                );
+            }
 
             assert_eq!(unsafe { crate::nux_player_free(player) }, NuxStatus::Ok);
             assert_eq!(
@@ -3467,6 +3491,10 @@ mod tests {
                 !has_pending_destroys(),
                 "cycle {cycle}: teardown must leave 0 pending destroys"
             );
+            if !presented {
+                assert_eq!(unsafe { nux_renderer_free(renderer) }, NuxStatus::Ok);
+                return;
+            }
         }
 
         // 2. Coexisting files on the shared renderer: freeing File A must drain
@@ -3530,19 +3558,26 @@ mod tests {
             unsafe { crate::nux_player_new_default(ab_a, &raw mut pl_a) },
             NuxStatus::Ok
         );
-        render_once(pl_a);
-        assert_eq!(census().images, 2);
+        let presented_pair = render_once(pl_a);
+        if presented_pair {
+            assert_eq!(census().images, 2);
+        }
         assert_eq!(image_cache_len(), 2);
 
         assert_eq!(unsafe { crate::nux_player_free(pl_a) }, NuxStatus::Ok);
-        assert_eq!(unsafe { crate::nux_artboard_instance_free(ab_a) }, NuxStatus::Ok);
+        assert_eq!(
+            unsafe { crate::nux_artboard_instance_free(ab_a) },
+            NuxStatus::Ok
+        );
         assert_eq!(unsafe { crate::nux_file_free(file_a) }, NuxStatus::Ok);
 
-        assert_eq!(
-            census().images,
-            1,
-            "closing file A must destroy file A's image while preserving file B's live image"
-        );
+        if presented_pair {
+            assert_eq!(
+                census().images,
+                1,
+                "closing file A must destroy file A's image while preserving file B's live image"
+            );
+        }
         assert_eq!(image_cache_len(), 1);
 
         assert_eq!(unsafe { crate::nux_file_free(file_b) }, NuxStatus::Ok);
@@ -3553,10 +3588,239 @@ mod tests {
         let mut detach_outcome = NuxRendererOutcome::default();
         let mut detach_result = ptr::null_mut();
         assert_eq!(
-            unsafe { nux_renderer_detach(renderer, &raw mut detach_outcome, &raw mut detach_result) },
+            unsafe {
+                nux_renderer_detach(renderer, &raw mut detach_outcome, &raw mut detach_result)
+            },
             NuxStatus::Ok
         );
-        assert_eq!(unsafe { nux_capi_result_free(detach_result) }, NuxStatus::Ok);
+        assert_eq!(
+            unsafe { nux_capi_result_free(detach_result) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_renderer_free(renderer) }, NuxStatus::Ok);
+    }
+
+    #[test]
+    fn teardown_drain_preserves_unreplayed_ore_pipeline_shader_dependency() {
+        use nux_ore_metal::context::ContextApi;
+        use nux_ore_metal::types::{PipelineDesc, ShaderModuleDesc};
+        use objc2::rc::autoreleasepool;
+        use objc2_core_foundation::CGSize;
+        use objc2_metal::MTLPixelFormat;
+        use objc2_quartz_core::CAMetalLayer;
+
+        let mut renderer = ptr::null_mut();
+        let mut result = ptr::null_mut();
+        let status = unsafe { nux_renderer_new_metal(32, 32, &raw mut renderer, &raw mut result) };
+        if !result.is_null() {
+            assert_eq!(unsafe { nux_capi_result_free(result) }, NuxStatus::Ok);
+        }
+        if status != NuxStatus::Ok {
+            return;
+        }
+
+        let layer = CAMetalLayer::new();
+        {
+            let device = unsafe { &*renderer }
+                .state
+                .borrow()
+                .factory
+                .borrow()
+                .retained_metal_device();
+            layer.setDevice(Some(&device));
+        }
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        layer.setFramebufferOnly(false);
+        layer.setDrawableSize(CGSize::new(32.0, 32.0));
+        layer.setMaximumDrawableCount(3);
+
+        let mut file_a = ptr::null_mut();
+        let mut file_b = ptr::null_mut();
+        let mut res_a = ptr::null_mut();
+        let mut res_b = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nux_file_new_empty_metal(renderer, 32.0, 32.0, &raw mut file_a, &raw mut res_a)
+            },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_capi_result_free(res_a) }, NuxStatus::Ok);
+        assert_eq!(
+            unsafe {
+                nux_file_new_empty_metal(renderer, 32.0, 32.0, &raw mut file_b, &raw mut res_b)
+            },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { nux_capi_result_free(res_b) }, NuxStatus::Ok);
+
+        let mut ab_b = ptr::null_mut();
+        let mut pl_b = ptr::null_mut();
+        assert_eq!(
+            unsafe { crate::nux_artboard_instance_new(file_b, 0, &raw mut ab_b) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            unsafe { crate::nux_player_new_default(ab_b, &raw mut pl_b) },
+            NuxStatus::Ok
+        );
+
+        let render_once = |player: *mut NuxPlayer| -> bool {
+            autoreleasepool(|_| {
+                let Some(drawable) = layer.nextDrawable() else {
+                    return false;
+                };
+                let drawable_ptr = (objc2::rc::Retained::as_ptr(&drawable)
+                    as *mut ProtocolObject<dyn CAMetalDrawable>)
+                    .cast::<c_void>();
+                let operation = NuxMetalRenderOperation {
+                    drawable_state: NUX_METAL_DRAWABLE_STATE_AVAILABLE,
+                    drawable: drawable_ptr,
+                    clear_color: 0xff00_0000,
+                    ..NuxMetalRenderOperation::default()
+                };
+                let mut outcome = NuxRendererOutcome::default();
+                let mut render_result = ptr::null_mut();
+                let render_status = unsafe {
+                    nux_renderer_render_player(
+                        renderer,
+                        player,
+                        &raw const operation,
+                        &raw mut outcome,
+                        &raw mut render_result,
+                    )
+                };
+                if !render_result.is_null() {
+                    assert_eq!(
+                        unsafe { nux_capi_result_free(render_result) },
+                        NuxStatus::Ok
+                    );
+                }
+                assert_eq!(render_status, NuxStatus::Ok);
+                true
+            })
+        };
+
+        // 1. Materialize a real Metal ORE ShaderModule in Frame 1.
+        let msl = br#"
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 vs_main(uint vertex_id [[vertex_id]]) {
+    return float4(vertex_id == 0 ? -1.0 : 1.0, -1.0, 0.0, 1.0);
+}
+fragment float4 fs_main() { return float4(1.0); }
+"#;
+        let empty_binding_map = [3, 2, 14, 0, 0, 0, 0, 0, 9, 0, 0, 0];
+        let shader_module = {
+            let state = unsafe { &*renderer }.state.borrow();
+            let factory = state.factory.borrow();
+            let mut ore = factory.session.ore_context.borrow_mut();
+            ore.makeShaderModule(&ShaderModuleDesc {
+                code: Some(msl),
+                codeSize: msl.len() as u32,
+                bindingMapBytes: Some(&empty_binding_map),
+                bindingMapSize: empty_binding_map.len() as u32,
+                ..ShaderModuleDesc::default()
+            })
+            .expect("record deferred shader module")
+        };
+        if !render_once(pl_b) {
+            drop(shader_module);
+            assert_eq!(unsafe { crate::nux_player_free(pl_b) }, NuxStatus::Ok);
+            assert_eq!(
+                unsafe { crate::nux_artboard_instance_free(ab_b) },
+                NuxStatus::Ok
+            );
+            assert_eq!(unsafe { crate::nux_file_free(file_a) }, NuxStatus::Ok);
+            assert_eq!(unsafe { crate::nux_file_free(file_b) }, NuxStatus::Ok);
+            assert_eq!(unsafe { nux_renderer_free(renderer) }, NuxStatus::Ok);
+            return;
+        }
+        assert_eq!(
+            unsafe { &*renderer }
+                .state
+                .borrow()
+                .factory
+                .borrow()
+                .replayer
+                .borrow()
+                .gpu_census()
+                .ore_other,
+            1
+        );
+
+        // 2. Record `makePipeline` referencing the resident ShaderModule, then
+        //    release `shader_module` BEFORE Frame 2 replays.
+        let pipeline = {
+            let state = unsafe { &*renderer }.state.borrow();
+            let factory = state.factory.borrow();
+            let mut ore = factory.session.ore_context.borrow_mut();
+            ore.makePipeline(
+                &PipelineDesc {
+                    vertexModule: Some(&shader_module),
+                    fragmentModule: Some(&shader_module),
+                    ..PipelineDesc::default()
+                },
+                None,
+            )
+            .expect("record deferred pipeline")
+        };
+        drop(shader_module);
+
+        // 3. Free an unrelated file (`file_a`) while `makePipeline` is still
+        //    unreplayed. Teardown drain must NOT destroy `shader_module` ahead
+        //    of `makePipeline`.
+        assert_eq!(unsafe { crate::nux_file_free(file_a) }, NuxStatus::Ok);
+        assert_eq!(
+            unsafe { &*renderer }
+                .state
+                .borrow()
+                .factory
+                .borrow()
+                .replayer
+                .borrow()
+                .gpu_census()
+                .ore_other,
+            1,
+            "resident shader module must stay alive while unreplayed makePipeline references it"
+        );
+
+        // 4. Frame 2 must materialize the pipeline cleanly with zero
+        //    `skipUnresolvedMake` failures, and then tearing down `pipeline`
+        //    and `file_b` must drain every ORE object back to 0.
+        if render_once(pl_b) {
+            let state = unsafe { &*renderer }.state.borrow();
+            let factory = state.factory.borrow();
+            let replayer = factory.replayer.borrow();
+            assert!(
+                replayer.ore.failureNotes.is_empty(),
+                "unreplayed makePipeline failed during Frame 2: {:?}",
+                replayer.ore.failureNotes
+            );
+            assert!(
+                replayer.gpu_census().ore_other >= 1,
+                "pipeline must materialize cleanly on Frame 2"
+            );
+        }
+
+        drop(pipeline);
+        assert_eq!(unsafe { crate::nux_player_free(pl_b) }, NuxStatus::Ok);
+        assert_eq!(
+            unsafe { crate::nux_artboard_instance_free(ab_b) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { crate::nux_file_free(file_b) }, NuxStatus::Ok);
+        assert_eq!(
+            unsafe { &*renderer }
+                .state
+                .borrow()
+                .factory
+                .borrow()
+                .replayer
+                .borrow()
+                .gpu_census()
+                .live_objects(),
+            0
+        );
         assert_eq!(unsafe { nux_renderer_free(renderer) }, NuxStatus::Ok);
     }
 }

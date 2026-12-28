@@ -1062,6 +1062,39 @@ impl DeferredSession {
             ore_commands,
         }
     }
+    /// Returns whether either deferred command stream currently holds any
+    /// unreplayed non-destroy commands since the last `reset_frame()`.
+    pub fn has_unreplayed_non_destroy_commands(&self) -> bool {
+        let buffer = self.command_buffer();
+        let has_2d = buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .has_non_destroy_commands();
+        let has_ore = self
+            .ore_context
+            .borrow()
+            .stream()
+            .borrow()
+            .hasNonDestroyCommands();
+        has_2d || has_ore
+    }
+    /// Takes only the pure-destroy prefix emitted by `reset_frame()` (every
+    /// resource in it was already dropped before any post-reset command could
+    /// reference it) and prunes dead entries from the image digest map.
+    pub fn take_reset_pending_destroys(&mut self) -> PendingDestroyBytes {
+        self.factory.borrow_mut().prune_dead_images();
+        let buffer = self.command_buffer();
+        let ore_stream = self.ore_context.borrow().stream();
+        let commands = buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_reset_destroys_prefix();
+        let ore_commands = ore_stream.borrow_mut().takeResetDestroysPrefix();
+        PendingDestroyBytes {
+            commands,
+            ore_commands,
+        }
+    }
     pub fn live_image_cache_len(&self) -> usize {
         self.factory.borrow().live_image_cache_len()
     }

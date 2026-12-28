@@ -677,7 +677,7 @@ fn with_rendered_player<T>(
             generation: bound_generation,
             ..
         } if bound_domain.id == renderer_ref.domain.id
-            && Arc::ptr_eq(&bound_domain, &renderer_ref.domain)
+            && Arc::ptr_eq(bound_domain, &renderer_ref.domain)
             && *bound_generation == generation => {}
         _ => {
             return Err(ApiFailure::new(
@@ -2533,17 +2533,37 @@ end
                     data: b"bad".as_ptr().cast(),
                     len: 3,
                 };
-                let invalid = b"not-a-valid-image";
+                let invalid = vec![0xABu8; 32 * 1024];
+                let stream_before_invalid = (&*renderer)
+                    .state
+                    .borrow()
+                    .factory
+                    .borrow()
+                    .session
+                    .stream_bytes();
+                for _ in 0..3 {
+                    assert_eq!(
+                        nux_file_register_image(
+                            file,
+                            bad_name,
+                            invalid.as_ptr(),
+                            invalid.len(),
+                            0.0,
+                            0.0,
+                        ),
+                        NuxStatus::ImportError
+                    );
+                }
                 assert_eq!(
-                    nux_file_register_image(
-                        file,
-                        bad_name,
-                        invalid.as_ptr(),
-                        invalid.len(),
-                        0.0,
-                        0.0,
-                    ),
-                    NuxStatus::ImportError
+                    (&*renderer)
+                        .state
+                        .borrow()
+                        .factory
+                        .borrow()
+                        .session
+                        .stream_bytes(),
+                    stream_before_invalid,
+                    "failed image imports must not append bytes to the deferred stream"
                 );
 
                 let mut artboard = ptr::null_mut();
@@ -2583,14 +2603,15 @@ end
                 assert_eq!(nux_artboard_instance_free(artboard), NuxStatus::Ok);
                 assert_eq!(nux_file_free(file), NuxStatus::Ok);
 
-                let (live_after, cache_len, pending_empty) = {
+                let (live_after, cache_len, pending_empty, purgatory_len) = {
                     let state = (&*renderer).state.borrow();
                     let factory = state.factory.borrow();
                     let census = factory.replayer.borrow().gpu_census();
                     let cache_len = factory.session.live_image_cache_len();
                     let mut session = factory.session.clone();
                     let empty = session.take_pending_destroys().empty();
-                    (census, cache_len, empty)
+                    let purgatory = factory.native.borrow().purgatory_len();
+                    (census, cache_len, empty, purgatory)
                 };
                 assert_eq!(
                     live_after.live_objects(),
@@ -2604,6 +2625,10 @@ end
                 assert!(
                     pending_empty,
                     "cycle {cycle}: Android Vulkan teardown must leave 0 pending destroys"
+                );
+                assert_eq!(
+                    purgatory_len, 0,
+                    "cycle {cycle}: Android Vulkan teardown must reclaim retired allocations from GPUResourceManager purgatory"
                 );
             }
 

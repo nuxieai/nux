@@ -165,6 +165,20 @@ impl NativeVulkanFactory {
             .with_backend_mut(VulkanProductBackend::drain_surface_frame)
     }
 
+    /// Reclaims retired Vulkan allocations from `GPUResourceManager` purgatory
+    /// when no frame or surface submission is in flight.
+    pub fn reclaim_completed_resources(&self) {
+        self.core
+            .with_backend_mut(VulkanProductBackend::reclaim_completed_resources);
+    }
+
+    /// Number of retired Vulkan resources currently queued in `GPUResourceManager`
+    /// purgatory awaiting a safe frame advance.
+    pub fn purgatory_len(&self) -> usize {
+        self.core
+            .with_backend_mut(VulkanProductBackend::purgatory_len)
+    }
+
     /// Actual retained target extent, including surface-driven attachment resize.
     #[cfg(target_os = "android")]
     pub fn pixel_extent(&self) -> (u32, u32) {

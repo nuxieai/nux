@@ -382,6 +382,29 @@ impl VulkanProductBackend {
         unsafe { &*context.static_impl_cast::<RenderContextVulkanImpl>() }.vulkanContext()
     }
 
+    fn advance_safe_frame_to_current(&mut self) {
+        if self.active_frame || self.frame_recovery_error.is_some() {
+            return;
+        }
+        let frame = self.frame_number;
+        let manager = self.vulkan_context().manager().clone();
+        manager.advanceFrameNumber(frame, frame);
+    }
+
+    /// Reclaims any retired Vulkan allocations once no frame or surface
+    /// submission is in flight.
+    pub(crate) fn reclaim_completed_resources(&mut self) {
+        #[cfg(target_os = "android")]
+        if self.pending_surface.is_some() {
+            return;
+        }
+        self.advance_safe_frame_to_current();
+    }
+
+    pub(crate) fn purgatory_len(&mut self) -> usize {
+        self.vulkan_context().manager().purgatory_len()
+    }
+
     pub(crate) fn pipeline_cache_seeded(&mut self) -> bool {
         self.vulkan_context().pipelineCacheSeeded()
     }
@@ -670,6 +693,7 @@ impl VulkanProductBackend {
             return Err(finish_error);
         }
         self.active_frame = false;
+        self.advance_safe_frame_to_current();
         Ok(())
     }
 
@@ -696,6 +720,7 @@ impl VulkanProductBackend {
     pub(crate) fn drain_surface_frame(&mut self) -> Result<(), RendererError> {
         self.wait_surface_submission()?;
         self.pending_surface = None;
+        self.advance_safe_frame_to_current();
         Ok(())
     }
 
@@ -713,14 +738,21 @@ impl VulkanProductBackend {
                 "exact Vulkan frame synchronization is unavailable: {error}"
             )));
         }
+        let was_pending = self.pending_surface.is_some();
         let surface = self.surface.as_mut().ok_or(RendererError::Unsupported(
             "attached Android Vulkan surface",
         ))?;
-        super::surface_swapchain::prepare_surface_frame(
+        let admission = super::surface_swapchain::prepare_surface_frame(
             surface.swapchain.as_mut(),
             &mut self.pending_surface,
         )
-        .map_err(|error| RendererError::Device(format!("admit Android Vulkan surface: {error:?}")))
+        .map_err(|error| {
+            RendererError::Device(format!("admit Android Vulkan surface: {error:?}"))
+        })?;
+        if was_pending && self.pending_surface.is_none() {
+            self.advance_safe_frame_to_current();
+        }
+        Ok(admission)
     }
 
     /// Completes a frame with GPU transfer and presentation, reporting surface

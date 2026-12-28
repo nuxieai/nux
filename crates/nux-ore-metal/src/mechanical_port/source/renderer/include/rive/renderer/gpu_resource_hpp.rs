@@ -2969,6 +2969,30 @@ mod tests {
     }
 
     #[test]
+    fn advance_safe_frame_to_current_drains_purgatory_immediately() {
+        let drops = Arc::new(Mutex::new(Vec::new()));
+        let owner = GPUResourceManagerOwner::new();
+        let manager = owner.manager();
+        manager.advanceFrameNumber(5, 3);
+        assert_eq!(manager.purgatory_len(), 0);
+
+        drop(ResourceHandle::new(
+            Some(manager.clone()),
+            DropProbe::new(42, &drops),
+        ));
+        assert_eq!(manager.purgatory_len(), 1);
+        assert!(dropped(&drops).is_empty());
+
+        // Advancing safeFrameNumber to currentFrameNumber after confirmed GPU fence completion
+        // must immediately drop retired resources without waiting for a future frame.
+        manager.advanceFrameNumber(5, 5);
+        assert_eq!(manager.purgatory_len(), 0);
+        assert_eq!(dropped(&drops), [42]);
+
+        owner.shutdown();
+    }
+
+    #[test]
     fn public_owners_preserve_send_sync_contracts() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<ResourceHandle<DropProbe>>();

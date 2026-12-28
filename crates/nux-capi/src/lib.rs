@@ -378,6 +378,10 @@ impl ArtboardOccurrence {
 pub(crate) struct DeferredDestroyDrain {
     session: RefCell<nux_renderer::deferred::cmd::deferred_session::DeferredSession>,
     replayer: Rc<RefCell<nux_renderer::deferred::cmd::deferred_replayer::DeferredReplayer>>,
+    // Declared last so `session` and `replayer` drop their GPU resource
+    // handles strictly before the native Vulkan context/manager drops.
+    #[cfg(feature = "android-vulkan")]
+    vulkan_reclaim: Option<PersistentFactory<nux_renderer::NativeVulkanFactory>>,
 }
 
 #[cfg(any(
@@ -385,6 +389,7 @@ pub(crate) struct DeferredDestroyDrain {
     feature = "android-vulkan"
 ))]
 impl DeferredDestroyDrain {
+    #[cfg(all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")))]
     pub(crate) fn new(
         session: nux_renderer::deferred::cmd::deferred_session::DeferredSession,
         replayer: Rc<RefCell<nux_renderer::deferred::cmd::deferred_replayer::DeferredReplayer>>,
@@ -392,6 +397,21 @@ impl DeferredDestroyDrain {
         Rc::new(Self {
             session: RefCell::new(session),
             replayer,
+            #[cfg(feature = "android-vulkan")]
+            vulkan_reclaim: None,
+        })
+    }
+
+    #[cfg(feature = "android-vulkan")]
+    pub(crate) fn new_vulkan(
+        session: nux_renderer::deferred::cmd::deferred_session::DeferredSession,
+        replayer: Rc<RefCell<nux_renderer::deferred::cmd::deferred_replayer::DeferredReplayer>>,
+        native: PersistentFactory<nux_renderer::NativeVulkanFactory>,
+    ) -> Rc<Self> {
+        Rc::new(Self {
+            session: RefCell::new(session),
+            replayer,
+            vulkan_reclaim: Some(native),
         })
     }
 
@@ -402,13 +422,31 @@ impl DeferredDestroyDrain {
         let Ok(mut replayer) = self.replayer.try_borrow_mut() else {
             return;
         };
-        let pending = session.take_pending_destroys();
+        let has_unreplayed = session.has_unreplayed_non_destroy_commands();
+        let pending = if has_unreplayed {
+            // Another live file or script has recorded commands that have not
+            // yet replayed and may still reference resources whose handles were
+            // dropped after `reset_frame()`. Replay only the pre-reset destroy
+            // prefix (guaranteed unreachable by post-reset commands) and defer
+            // newly-queued destroys to the next frame's chronological replay.
+            session.take_reset_pending_destroys()
+        } else {
+            session.take_pending_destroys()
+        };
         if !pending.empty() {
             replayer.replay_destroys(&pending.commands, &pending.ore_commands);
-            // Replaying paint or ORE wrapped-canvas destroys can drop the last
-            // reference to a deferred RenderCanvas backing and enqueue its
-            // texture/target in `CanvasRetirer`.
-            drop(session.take_retired_canvas_backings());
+            if !has_unreplayed {
+                // Replaying paint or ORE wrapped-canvas destroys can drop the
+                // last reference to a deferred RenderCanvas backing and enqueue
+                // its texture/target in `CanvasRetirer`.
+                drop(session.take_retired_canvas_backings());
+            }
+        }
+        #[cfg(feature = "android-vulkan")]
+        if let Some(native) = &self.vulkan_reclaim
+            && let Ok(native) = native.try_borrow()
+        {
+            native.reclaim_completed_resources();
         }
     }
 }

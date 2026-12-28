@@ -256,3 +256,69 @@ fn take_pending_destroys_prunes_dead_deferred_images_and_digest_dedups_exact_byt
     assert_eq!(replayer.gpu_census().images, 0);
     assert_eq!(replayer.gpu_census().live_objects(), 0);
 }
+
+#[cfg(feature = "rive-decoders")]
+#[test]
+fn failed_image_decode_leaves_zero_stream_bytes_and_zero_cache_entries() {
+    let mut session = DeferredSession::with_caps(Default::default());
+    assert_eq!(session.stream_bytes(), 0);
+    assert_eq!(session.live_image_cache_len(), 0);
+    assert!(!session.has_unreplayed_non_destroy_commands());
+
+    let garbage = vec![0xDEu8; 64 * 1024];
+    for _ in 0..4 {
+        assert!(session.decode_image(&garbage).is_err());
+        assert_eq!(session.stream_bytes(), 0);
+        assert_eq!(session.live_image_cache_len(), 0);
+        assert!(!session.has_unreplayed_non_destroy_commands());
+    }
+}
+
+#[test]
+fn reset_only_drain_preserves_post_reset_pending_destroys_when_unreplayed_commands_exist() {
+    let mut session = DeferredSession::with_caps(Default::default());
+    let mut replayer = DeferredReplayer::default();
+    let mut sink = TestSink::default();
+
+    // Frame 1 materializes one ephemeral path (dropped before `reset_frame`)
+    // and one resident path (kept across the frame boundary).
+    let ephemeral_path = session.make_empty_render_path();
+    let shared_paint = session.make_render_paint();
+    let resident_path = session.make_empty_render_path();
+    {
+        let screen = session.screen_renderer(0);
+        let mut screen = screen.borrow_mut();
+        screen.draw_path(ephemeral_path.as_ref(), shared_paint.as_ref());
+        screen.draw_path(resident_path.as_ref(), shared_paint.as_ref());
+    }
+    drop(ephemeral_path);
+    replay_frame(&mut session, &mut replayer, &mut sink);
+    assert_eq!(replayer.gpu_census().paths, 2);
+    assert!(!session.has_unreplayed_non_destroy_commands());
+
+    // Record a post-reset non-destroy command referencing `resident_path` and
+    // then drop `resident_path` before Frame 2 replays.
+    session
+        .screen_renderer(0)
+        .borrow_mut()
+        .draw_path(resident_path.as_ref(), shared_paint.as_ref());
+    drop(resident_path);
+    assert!(session.has_unreplayed_non_destroy_commands());
+
+    // Reset-only drain reclaims `ephemeral_path` (from the pre-reset prefix)
+    // while preserving `resident_path` for Frame 2's unreplayed draw.
+    let reset_only = session.take_reset_pending_destroys();
+    assert!(!reset_only.commands.is_empty());
+    replayer.replay_destroys(&reset_only.commands, &reset_only.ore_commands);
+    assert_eq!(replayer.gpu_census().paths, 1);
+
+    // Frame 2 replays the draw against the still-resident path with 0 drops.
+    replay_frame(&mut session, &mut replayer, &mut sink);
+    assert_eq!(replayer.dropped_draws(), 0);
+    assert!(!session.has_unreplayed_non_destroy_commands());
+
+    drop(shared_paint);
+    let pending = session.take_pending_destroys();
+    replayer.replay_destroys(&pending.commands, &pending.ore_commands);
+    assert_eq!(replayer.gpu_census().live_objects(), 0);
+}
