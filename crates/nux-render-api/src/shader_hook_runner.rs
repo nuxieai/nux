@@ -2961,17 +2961,18 @@ pub fn prewarm_builtin_scene3d_shaders_for_samples(
         .borrow()
         .contextBase()
         .sharedCache::<SharedScene3dBuiltinPrewarmState>();
-    let shadow_already_warmed = {
+    let (pbr_already_warmed, shadow_already_warmed) = {
         let mut st = state.borrow_mut();
         if st.eviction_gen != eviction_gen {
             st.prewarmed_keys.clear();
             st.shadow_prewarmed = false;
             st.eviction_gen = eviction_gen;
         }
-        if st.prewarmed_keys.contains(&key) {
+        let pbr_hit = st.prewarmed_keys.contains(&key);
+        if pbr_hit && st.shadow_prewarmed {
             return true;
         }
-        st.shadow_prewarmed
+        (pbr_hit, st.shadow_prewarmed)
     };
     if !has_capacity {
         return false;
@@ -3004,14 +3005,17 @@ pub fn prewarm_builtin_scene3d_shaders_for_samples(
     };
 
     let mut all_admitted = true;
-    let mut pbr_ready = false;
+    let mut pbr_ready = pbr_already_warmed;
+    let mut admitted_pbr = false;
     let mut shadow_ready = shadow_already_warmed;
-    if let Ok(pbr_art) =
-        crate::scene3d_runner::decode_builtin_scene3d_pbr_artifact(pbr_rstb, profile)
+    if !pbr_already_warmed
+        && let Ok(pbr_art) =
+            crate::scene3d_runner::decode_builtin_scene3d_pbr_artifact(pbr_rstb, profile)
         && let Some(src) = extract_source(&pbr_art)
         && let Some(vs_entry) = pick_entry(&pbr_art, GpuCanvasShaderStage::Vertex, "vs_main")
     {
         pbr_ready = true;
+        admitted_pbr = true;
         let fs_entry = pick_entry(&pbr_art, GpuCanvasShaderStage::Fragment, "fs_main");
         let pbr_attrs: Vec<(u32, u32, VertexFormat)> = crate::model3d_runner::pbr_vertex_attributes()
             .into_iter()
@@ -3232,15 +3236,19 @@ pub fn prewarm_builtin_scene3d_shaders_for_samples(
         let mut st = state.borrow_mut();
         if st.eviction_gen != final_eviction_gen {
             st.prewarmed_keys.clear();
-            // If an eviction occurred during a PBR-only pass (shadow was not
-            // re-admitted in this call), re-verify shadow on next eviction check.
+            // Only keep whichever component(s) were freshly admitted at/after
+            // the eviction; any component skipped via fast-path must revalidate
+            // on the next call in case the eviction dropped it.
             st.shadow_prewarmed = admitted_shadow;
             st.eviction_gen = final_eviction_gen;
+            if admitted_pbr {
+                st.prewarmed_keys.push(key);
+            }
         } else {
             st.shadow_prewarmed = true;
-        }
-        if !st.prewarmed_keys.contains(&key) {
-            st.prewarmed_keys.push(key);
+            if !st.prewarmed_keys.contains(&key) {
+                st.prewarmed_keys.push(key);
+            }
         }
     }
     succeeded

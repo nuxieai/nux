@@ -5286,6 +5286,7 @@ impl Scene3dTable {
         if self.entries.is_empty() && self.registry.borrow().shaders_by_id.is_empty() {
             return;
         }
+        let memoryless = self.gpu.supports_memoryless_targets(factory);
         let mut want_msaa4 = false;
         let mut want_msaa1 = false;
         let mut any_live = false;
@@ -5303,25 +5304,39 @@ impl Scene3dTable {
                     .clamp(1, MAX_SCENE3D_TARGET_DIMENSION);
                 let ph = ((w.height * res_scale * display_scale).round() as u32)
                     .clamp(1, MAX_SCENE3D_TARGET_DIMENSION);
+                let est_reserved = (w.total_procedural_verts as u64)
+                    .saturating_mul(PbrVertex::STRIDE_BYTES as u64)
+                    .saturating_add((w.total_procedural_indices as u64).saturating_mul(4))
+                    .saturating_add(
+                        (w.total_batch_instances as u64)
+                            .saturating_mul(u64::from(SCENE3D_INSTANCE_STRIDE)),
+                    );
                 self.gpu.select_sample_count(
                     factory,
                     pw,
                     ph,
                     w.shadow_mode == Scene3dShadowMode::Directional,
-                    0,
+                    est_reserved,
                 )
             } else {
                 4
             };
             if sample_count >= 4 {
                 want_msaa4 = true;
+                // On non-memoryless devices, dynamic meshes, models, deformations,
+                // or per-draw UBOs can push resident bytes above the 64 MiB 4x MSAA
+                // cap at draw time and fall back to 1x; warm 1x PBR on the same
+                // already-compiled library so that fallback incurs 0 sync compiles.
+                if !memoryless {
+                    want_msaa1 = true;
+                }
             } else {
                 want_msaa1 = true;
             }
         }
         if !any_live {
             want_msaa4 = true;
-            if !self.gpu.supports_memoryless_targets(factory) {
+            if !memoryless {
                 want_msaa1 = true;
             }
         }
@@ -5611,6 +5626,7 @@ impl Scene3dTable {
         }
 
         let mut mid_batch_eviction = false;
+        let mut all_active_admitted = true;
         if !ordered_specs.is_empty() {
             let specs: Vec<Material3dPrewarmSpec<'_>> = ordered_specs
                 .iter()
@@ -5669,19 +5685,24 @@ impl Scene3dTable {
                         if !spec.speculative {
                             self.prewarmed_active_materials.insert(key);
                         }
+                    } else if !spec.speculative {
+                        all_active_admitted = false;
                     }
                 }
             }
         }
 
         if check_deferred && !mid_batch_eviction {
-            self.deferred_prewarm_done = deferred_capped
-                || reg.shaders_by_id.iter().all(|(aid, sh)| {
+            self.deferred_prewarm_done = if deferred_capped {
+                all_active_admitted
+            } else {
+                reg.shaders_by_id.iter().all(|(aid, sh)| {
                     let default_bm =
                         Scene3dBlendMode::from_alpha_mode(sh.interface.material_flags.alpha_mode);
                     self.prewarmed_materials
                         .contains(&Self::pack_prewarm_key(aid, default_bm, false, device_msaa))
-                });
+                })
+            };
         }
     }
 
@@ -24352,6 +24373,169 @@ end
             calls_budget_1x.borrow().iter().all(|(_, _, _, s, _)| *s == 1),
             "live 2048x2048 Scene3D on non-memoryless 4x device must emit sample_count == 1 for all hints"
         );
+
+        // 5. PBR-only eviction in `prewarm_builtin_scene3d_shaders_for_samples` must
+        //    revalidate shadow on the next call even for the exact same sample count!
+        let evict_on_pbr_1x_gen = Rc::new(Cell::new(0u64));
+        let pbr_1x_calls = Rc::new(RefCell::new(Vec::new()));
+        struct EvictingShadowRevalOre {
+            base: Context,
+            target: ShaderTarget,
+            eviction_gen: Rc<Cell<u64>>,
+            evicted_once: Cell<bool>,
+            calls: Rc<RefCell<Vec<(Option<String>, u32)>>>,
+        }
+        #[allow(non_snake_case)]
+        impl ContextApi for EvictingShadowRevalOre {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn features(&self) -> Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, msg: &str) {
+                self.base.setLastError(msg);
+            }
+            fn makeBuffer(&mut self, _: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTexture(&mut self, _: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTextureViewImpl(&mut self, _: &TextureViewDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeShaderModule(&mut self, _: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                _: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makePipeline(
+                &mut self,
+                _: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroup(&mut self, _: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                None
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            #[allow(unsafe_code)]
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                None
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                self.target
+            }
+            fn supportsShaderPrewarm(&self) -> bool {
+                true
+            }
+            fn hasShaderPrewarmCapacity(&self) -> bool {
+                true
+            }
+            fn shaderPrewarmEvictionGeneration(&self) -> u64 {
+                self.eviction_gen.get()
+            }
+            fn prewarmShaderSource(
+                &mut self,
+                _: &[u8],
+                hint: Option<&ShaderPrewarmPipelineHint>,
+            ) -> bool {
+                if let Some(h) = hint {
+                    if h.label.as_deref() == Some("nuxie.scene3d.pbr")
+                        && h.sample_count == 1
+                        && !self.evicted_once.get()
+                    {
+                        self.evicted_once.set(true);
+                        self.eviction_gen.set(self.eviction_gen.get() + 1);
+                    }
+                    self.calls.borrow_mut().push((h.label.clone(), h.sample_count));
+                }
+                true
+            }
+        }
+        let ev_ore: OreContextHandle = Rc::new(RefCell::new(EvictingShadowRevalOre {
+            base: nux_ore_metal::new_context_backend_base(feat_4x_non_mem, None),
+            target: target_profile,
+            eviction_gen: Rc::clone(&evict_on_pbr_1x_gen),
+            evicted_once: Cell::new(false),
+            calls: Rc::clone(&pbr_1x_calls),
+        }));
+        let mut ev_fac = OreFactory {
+            inner: NullFactory,
+            ore: ev_ore,
+        };
+        // First call warms 4x PBR + Shadow (6 hints).
+        assert!(prewarm_builtin_scene3d_shaders_for_samples(
+            &mut ev_fac,
+            scene3d_pbr_shader_rstb(),
+            scene3d_shadow_shader_rstb(),
+            4
+        ));
+        assert_eq!(pbr_1x_calls.borrow().len(), 6);
+        // Second call warms 1x PBR (4 hints) and simulates a PBR-only eviction!
+        assert!(prewarm_builtin_scene3d_shaders_for_samples(
+            &mut ev_fac,
+            scene3d_pbr_shader_rstb(),
+            scene3d_shadow_shader_rstb(),
+            1
+        ));
+        assert_eq!(pbr_1x_calls.borrow().len(), 10);
+        // Third call for the SAME 1x key MUST revalidate Shadow (2 shadow hints) instead of
+        // silently returning early with `shadow_prewarmed == false`!
+        assert!(prewarm_builtin_scene3d_shaders_for_samples(
+            &mut ev_fac,
+            scene3d_pbr_shader_rstb(),
+            scene3d_shadow_shader_rstb(),
+            1
+        ));
+        assert_eq!(pbr_1x_calls.borrow().len(), 12);
+        assert!(
+            pbr_1x_calls.borrow()[10..]
+                .iter()
+                .all(|(l, _)| l.as_deref() == Some("nuxie.scene3d.shadow")),
+            "next call after PBR-only eviction must revalidate shadow PSOs"
+        );
+        // Fourth call settles at O(1) no-op!
+        assert!(prewarm_builtin_scene3d_shaders_for_samples(
+            &mut ev_fac,
+            scene3d_pbr_shader_rstb(),
+            scene3d_shadow_shader_rstb(),
+            1
+        ));
+        assert_eq!(pbr_1x_calls.borrow().len(), 12);
     }
 
     #[cfg(target_vendor = "apple")]
