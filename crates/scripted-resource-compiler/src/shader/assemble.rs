@@ -679,11 +679,20 @@ fn parse_and_reflect_hook(
         &prepared.passes,
         prepared.material_directive,
     )?;
-    if prepared.rewrote_layer_subrect && !interface.reads.supports_layer_subrect {
-        // IR verification rejected sub-rect safety (e.g. a user function shadowed
-        // `textureSample` and passed `nux_layer` as an argument). Discard the
-        // textual rewrite so the published shader preserves 100% unmodified authored
-        // coordinates and the original 8-field `NuxFrame` struct.
+    let duplicate_g0_b0 = module
+        .global_variables
+        .iter()
+        .filter(|(_, gv)| gv.binding.is_some_and(|b| b.group == 0 && b.binding == 0))
+        .count()
+        > 1;
+    if prepared.rewrote_layer_subrect
+        && (!interface.reads.supports_layer_subrect || duplicate_g0_b0)
+    {
+        // IR verification rejected sub-rect safety (e.g. shadowed `fn textureSample`)
+        // or authored WGSL already declared `@group(0) @binding(0)` (e.g. a custom
+        // vertex entry point binding `NuxFrame` under its own identifier). Discard
+        // the textual rewrite so the published shader preserves 100% unmodified
+        // authored bindings, coordinates, and the original 8-field `NuxFrame` struct.
         let fallback = prepare_hook_wgsl_without_layer_subrect(authored, hook, geometry)?;
         let (fb_module, fb_info) = parse_and_validate_prepared_hook(authored, &fallback)?;
         if fb_module.entry_points.is_empty() {
