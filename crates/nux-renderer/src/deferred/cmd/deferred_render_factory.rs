@@ -402,7 +402,7 @@ impl Factory for DeferredFactory {
                 self.predecoded_batches.push(Arc::new(PredecodeBatch::new()));
             }
             if let Some(batch) = self.predecoded_batches.last() {
-                if !batch.enqueue(base.id, base.generation(), width, height, data) {
+                if !batch.enqueue(base.id, base.generation(), data) {
                     if batch.is_budget_saturated() {
                         self.predecode_budget_saturated = true;
                     }

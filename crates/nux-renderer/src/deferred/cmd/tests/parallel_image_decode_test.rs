@@ -3,10 +3,16 @@
 //! (rolling-window batch decode).
 
 use super::super::{
+    command_stream::CommandByteStream,
+    deferred_cmd::replay_render_commands,
     deferred_replayer::{DeferredFrameSink, DeferredReplayer, snapshot_frame, take_frame},
     deferred_session::DeferredSession,
-    image_decode_pool::{decode_deferred_image_rgba, pool_in_flight_bytes_for_test},
-    render_replay::RendererOwner,
+    image_decode_pool::{
+        IsolatedTestPoolGuard, decode_deferred_image_rgba, enter_isolated_test_pool,
+        pool_in_flight_bytes_for_test,
+    },
+    render_commands::{DecodeImagePod, RenderCmd},
+    render_replay::{ReplayFilter, ReplayHooks, RendererOwner, ResourceTable},
 };
 use nux_render_api::*;
 use std::{
@@ -19,6 +25,14 @@ use std::{
 };
 
 static TEST_POOL_GUARD: Mutex<()> = Mutex::new(());
+
+fn lock_isolated_test_pool() -> (std::sync::MutexGuard<'static, ()>, IsolatedTestPoolGuard) {
+    let lock = TEST_POOL_GUARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let scope = enter_isolated_test_pool();
+    (lock, scope)
+}
 
 fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -287,9 +301,7 @@ impl Renderer for NullRenderer {
 
 #[test]
 fn multi_image_batch_decode_matches_serial_pixels_and_deterministic_order() {
-    let _guard = TEST_POOL_GUARD
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _guard = lock_isolated_test_pool();
     let pngs: Vec<Vec<u8>> = (0..8u8)
         .map(|i| make_gradient_png(64 + u32::from(i) * 8, 48 + u32::from(i) * 4, i + 1))
         .collect();
@@ -337,9 +349,7 @@ fn multi_image_batch_decode_matches_serial_pixels_and_deterministic_order() {
 
 #[test]
 fn speculative_predecode_at_registration_matches_serial_and_drains_on_replay() {
-    let _guard = TEST_POOL_GUARD
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _guard = lock_isolated_test_pool();
     let pngs: Vec<Vec<u8>> = (0..8u8)
         .map(|i| make_gradient_png(48 + u32::from(i) * 4, 32 + u32::from(i) * 4, i + 20))
         .collect();
@@ -413,9 +423,7 @@ fn speculative_predecode_at_registration_matches_serial_and_drains_on_replay() {
 
 #[test]
 fn corrupt_and_truncated_images_mixed_with_valid_fail_cleanly_with_zero_leaks() {
-    let _guard = TEST_POOL_GUARD
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _guard = lock_isolated_test_pool();
     let mut sink = CapturingSink::new(true);
     let mut session = DeferredSession::with_caps(Default::default());
     session.bind_render_context(sink.factory.persistent_context());
@@ -487,9 +495,7 @@ fn corrupt_and_truncated_images_mixed_with_valid_fail_cleanly_with_zero_leaks() 
 
 #[test]
 fn teardown_discard_and_drop_cancel_pending_predecodes_cleanly() {
-    let _guard = TEST_POOL_GUARD
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _guard = lock_isolated_test_pool();
     let pngs: Vec<Vec<u8>> = (0..6u8)
         .map(|i| make_gradient_png(512, 512, i + 40))
         .collect();
@@ -566,9 +572,7 @@ fn teardown_discard_and_drop_cancel_pending_predecodes_cleanly() {
 
 #[test]
 fn snapshot_frame_isolates_predecode_jobs_from_subsequent_recording() {
-    let _guard = TEST_POOL_GUARD
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _guard = lock_isolated_test_pool();
     let png_a = make_gradient_png(256, 256, 11);
     let png_b = make_gradient_png(512, 512, 22);
     let mut sink = CapturingSink::new(true);
@@ -612,9 +616,7 @@ fn snapshot_frame_isolates_predecode_jobs_from_subsequent_recording() {
 
 #[test]
 fn mixed_size_4_64_16_mib_enforces_64_mib_ceiling_on_every_inline_fallback() {
-    let _guard = TEST_POOL_GUARD
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _guard = lock_isolated_test_pool();
     // 4 MiB, 64 MiB, 16 MiB, 64 MiB — exercises both FIFO speculative cutoff
     // AND repeated inline fallbacks with a conflicting speculative job.
     let png_4 = make_solid_png(1024, 1024, [10, 20, 30, 255]);
@@ -792,9 +794,7 @@ fn mixed_size_4_64_16_mib_enforces_64_mib_ceiling_on_every_inline_fallback() {
 
 #[test]
 fn decoded_budget_stays_reserved_through_gpu_upload_for_max_size_images() {
-    let _guard = TEST_POOL_GUARD
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _guard = lock_isolated_test_pool();
     // Two 4096x4096 RGBA PNGs (64 MiB decoded each — exact pool ceiling).
     let png_a = make_solid_png(4096, 4096, [12, 34, 56, 255]);
     let png_b = make_solid_png(4096, 4096, [78, 90, 123, 255]);
@@ -945,10 +945,478 @@ fn decoded_budget_stays_reserved_through_gpu_upload_for_max_size_images() {
 }
 
 #[test]
+fn two_live_frames_enforce_global_64_mib_ceiling_by_evicting_unreplayed_frame() {
+    let _guard = lock_isolated_test_pool();
+    let png_a = make_solid_png(4096, 4096, [11, 22, 33, 255]);
+    let png_b = make_solid_png(4096, 4096, [44, 55, 66, 255]);
+
+    struct CrossFrameFactory {
+        inner: NullFactory,
+        next_id: usize,
+        first_pixels: Vec<[u8; 4]>,
+    }
+    impl Factory for CrossFrameFactory {
+        fn make_render_buffer(
+            &mut self,
+            buffer_type: RenderBufferType,
+            flags: RenderBufferFlags,
+            size_in_bytes: usize,
+        ) -> Box<dyn RenderBuffer> {
+            self.inner
+                .make_render_buffer(buffer_type, flags, size_in_bytes)
+        }
+        fn make_linear_gradient(
+            &mut self,
+            sx: f32,
+            sy: f32,
+            ex: f32,
+            ey: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner
+                .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+        }
+        fn make_radial_gradient(
+            &mut self,
+            cx: f32,
+            cy: f32,
+            radius: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner
+                .make_radial_gradient(cx, cy, radius, colors, stops)
+        }
+        fn make_render_path(&mut self, path: RawPath, fill_rule: FillRule) -> Box<dyn RenderPath> {
+            self.inner.make_render_path(path, fill_rule)
+        }
+        fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+            self.inner.make_empty_render_path()
+        }
+        fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+            self.inner.make_render_paint()
+        }
+        fn decode_image(&mut self, data: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+            let (in_flight_decoded, _) = pool_in_flight_bytes_for_test();
+            assert!(
+                in_flight_decoded <= 64 * 1024 * 1024,
+                "cross-frame inline decode exceeded 64 MiB global ceiling: {in_flight_decoded}"
+            );
+            let decoded = decode_deferred_image_rgba(data).ok_or(ImageDecodeError)?;
+            self.next_id += 1;
+            self.first_pixels
+                .push(decoded.pixels[..4].try_into().unwrap());
+            Ok(Box::new(CapturedImage {
+                id: self.next_id,
+                width: decoded.width,
+                height: decoded.height,
+                size_state: RenderImageSizeState::default(),
+            }))
+        }
+        fn supports_decoded_rgba8_upload(&self) -> bool {
+            true
+        }
+        fn upload_decoded_rgba8_image(
+            &mut self,
+            width: u32,
+            height: u32,
+            pixels: &[u8],
+        ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+            let (in_flight_decoded, _) = pool_in_flight_bytes_for_test();
+            assert!(
+                in_flight_decoded <= 64 * 1024 * 1024,
+                "cross-frame upload exceeded 64 MiB global ceiling: {in_flight_decoded}"
+            );
+            self.next_id += 1;
+            self.first_pixels.push(pixels[..4].try_into().unwrap());
+            Ok(Box::new(CapturedImage {
+                id: self.next_id,
+                width,
+                height,
+                size_state: RenderImageSizeState::default(),
+            }))
+        }
+    }
+    struct CrossFrameSink {
+        factory: PersistentFactory<CrossFrameFactory>,
+    }
+    impl DeferredFrameSink for CrossFrameSink {
+        fn factory(&mut self) -> PersistentFactoryContext {
+            self.factory.persistent_context().unwrap()
+        }
+        fn render_context(&mut self) -> Option<PersistentFactoryContext> {
+            None
+        }
+        fn ore_context(&mut self) -> Option<OreContextHandle> {
+            None
+        }
+        fn begin_screen_frame(&mut self, _target: u64) -> Option<RendererOwner> {
+            Some(Rc::new(RefCell::new(Box::new(NullRenderer))))
+        }
+    }
+
+    let mut sink = CrossFrameSink {
+        factory: PersistentFactory::new(CrossFrameFactory {
+            inner: NullFactory::new(),
+            next_id: 0,
+            first_pixels: Vec::new(),
+        }),
+    };
+
+    // Retain an unreplayed Frame 1 holding a 64 MiB speculative bitmap.
+    let mut session1 = DeferredSession::with_caps(Default::default());
+    session1.bind_render_context(sink.factory.persistent_context());
+    let _h1 = session1.decode_image(&png_a).expect("record frame 1");
+    let frame1 = take_frame(&mut session1);
+
+    let multi_core = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) > 1;
+    if multi_core {
+        assert_eq!(pool_in_flight_bytes_for_test().0, 64 * 1024 * 1024);
+    }
+
+    // Record Frame 2 with another 64 MiB image and replay it while Frame 1 is
+    // still retained unreplayed: Frame 2 must evict Frame 1's speculative job
+    // before decoding inline so global in-flight decoded bytes never exceed
+    // 64 MiB.
+    let mut session2 = DeferredSession::with_caps(Default::default());
+    session2.bind_render_context(sink.factory.persistent_context());
+    let _h2 = session2.decode_image(&png_b).expect("record frame 2");
+    let frame2 = take_frame(&mut session2);
+
+    let mut replayer2 = DeferredReplayer::default();
+    replayer2.replay_frame(&frame2, &mut sink);
+    assert_eq!(replayer2.gpu_census().images, 1);
+    assert_eq!(pool_in_flight_bytes_for_test(), (0, 0));
+
+    // Replaying Frame 1 afterward still succeeds cleanly from `frame1.blobs`.
+    let mut replayer1 = DeferredReplayer::default();
+    replayer1.replay_frame(&frame1, &mut sink);
+    assert_eq!(replayer1.gpu_census().images, 1);
+    assert_eq!(
+        sink.factory.borrow().first_pixels,
+        vec![[44, 55, 66, 255], [11, 22, 33, 255]]
+    );
+    assert_eq!(pool_in_flight_bytes_for_test(), (0, 0));
+}
+
+#[test]
+fn mismatched_pod_dimensions_reserve_actual_encoded_header_bytes() {
+    let _guard = lock_isolated_test_pool();
+    let png_a = make_solid_png(4096, 4096, [1, 2, 3, 255]);
+    let png_b = make_solid_png(4096, 4096, [4, 5, 6, 255]);
+
+    // Craft a command stream whose DecodeImagePod declares 1x1 for 4096x4096
+    // PNG blobs. Budget reservation must read the encoded PNG header (64 MiB),
+    // never trusting the lied 1x1 POD dimensions.
+    let mut stream = CommandByteStream::default();
+    let off_a = stream.append_blob(&png_a);
+    stream.write(&(RenderCmd::DecodeImage as u8));
+    stream.write(&DecodeImagePod {
+        id: 1,
+        generation: 1,
+        blob_offset: off_a,
+        byte_count: png_a.len() as u32,
+        width: 1,
+        height: 1,
+        pad: 0,
+    });
+    let off_b = stream.append_blob(&png_b);
+    stream.write(&(RenderCmd::DecodeImage as u8));
+    stream.write(&DecodeImagePod {
+        id: 2,
+        generation: 1,
+        blob_offset: off_b,
+        byte_count: png_b.len() as u32,
+        width: 1,
+        height: 1,
+        pad: 0,
+    });
+
+    struct HeaderBudgetFactory {
+        inner: NullFactory,
+        seen_pixels: Vec<[u8; 4]>,
+    }
+    impl Factory for HeaderBudgetFactory {
+        fn make_render_buffer(
+            &mut self,
+            buffer_type: RenderBufferType,
+            flags: RenderBufferFlags,
+            size_in_bytes: usize,
+        ) -> Box<dyn RenderBuffer> {
+            self.inner
+                .make_render_buffer(buffer_type, flags, size_in_bytes)
+        }
+        fn make_linear_gradient(
+            &mut self,
+            sx: f32,
+            sy: f32,
+            ex: f32,
+            ey: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner
+                .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+        }
+        fn make_radial_gradient(
+            &mut self,
+            cx: f32,
+            cy: f32,
+            radius: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner
+                .make_radial_gradient(cx, cy, radius, colors, stops)
+        }
+        fn make_render_path(&mut self, path: RawPath, fill_rule: FillRule) -> Box<dyn RenderPath> {
+            self.inner.make_render_path(path, fill_rule)
+        }
+        fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+            self.inner.make_empty_render_path()
+        }
+        fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+            self.inner.make_render_paint()
+        }
+        fn decode_image(&mut self, data: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+            assert_eq!(
+                pool_in_flight_bytes_for_test().0,
+                64 * 1024 * 1024,
+                "inline decode must reserve true 64 MiB header size despite lied 1x1 POD dims"
+            );
+            let decoded = decode_deferred_image_rgba(data).ok_or(ImageDecodeError)?;
+            self.seen_pixels
+                .push(decoded.pixels[..4].try_into().unwrap());
+            Ok(Box::new(CapturedImage {
+                id: self.seen_pixels.len(),
+                width: decoded.width,
+                height: decoded.height,
+                size_state: RenderImageSizeState::default(),
+            }))
+        }
+        fn supports_decoded_rgba8_upload(&self) -> bool {
+            true
+        }
+        fn upload_decoded_rgba8_image(
+            &mut self,
+            width: u32,
+            height: u32,
+            pixels: &[u8],
+        ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+            assert_eq!(
+                pool_in_flight_bytes_for_test().0,
+                64 * 1024 * 1024,
+                "uploaded image must reserve true 64 MiB header size despite lied 1x1 POD dims"
+            );
+            self.seen_pixels.push(pixels[..4].try_into().unwrap());
+            Ok(Box::new(CapturedImage {
+                id: self.seen_pixels.len(),
+                width,
+                height,
+                size_state: RenderImageSizeState::default(),
+            }))
+        }
+    }
+
+    let mut factory = HeaderBudgetFactory {
+        inner: NullFactory::new(),
+        seen_pixels: Vec::new(),
+    };
+    let mut table = ResourceTable::default();
+    let mut hooks = ReplayHooks {
+        filter: ReplayFilter::Resources,
+        ..Default::default()
+    };
+    replay_render_commands(
+        &mut factory,
+        None,
+        stream.command_bytes(),
+        stream.blob_bytes(),
+        &mut table,
+        &mut hooks,
+    );
+    assert_eq!(factory.seen_pixels, vec![[1, 2, 3, 255], [4, 5, 6, 255]]);
+    assert_eq!(pool_in_flight_bytes_for_test(), (0, 0));
+}
+
+#[test]
+fn oversized_inline_barrier_avoids_speculating_past_oversized_image() {
+    let _guard = lock_isolated_test_pool();
+    let png_small_a = make_solid_png(1024, 1024, [15, 25, 35, 255]);
+    // 2560x2560 uncompressed RGBA PNG: 25 MiB decoded (valid under nux-image-codec's
+    // 64 MiB limit) and > 24 MiB encoded (> MAX_IN_FLIGHT_ENCODED_BYTES -> inline-only barrier).
+    let png_oversized = {
+        let width = 2560u32;
+        let height = 2560u32;
+        let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+        for _ in 0..(width as usize * height as usize) {
+            rgba.extend_from_slice(&[45, 55, 65, 255]);
+        }
+        let mut out = Vec::new();
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::NoCompression);
+        let mut writer = encoder.write_header().expect("png header");
+        writer.write_image_data(&rgba).expect("png data");
+        drop(writer);
+        out
+    };
+    assert!(
+        png_oversized.len() > 24 * 1024 * 1024,
+        "fixture must exceed 24 MiB encoded pool cap (got {} bytes)",
+        png_oversized.len()
+    );
+    let png_small_b = make_solid_png(1024, 1024, [75, 85, 95, 255]);
+    let png_small_c = make_solid_png(1024, 1024, [105, 115, 125, 255]);
+
+    let mut session = DeferredSession::with_caps(Default::default());
+    let _h0 = session.decode_image(&png_small_a).expect("small A");
+    let _h1 = session.decode_image(&png_oversized).expect("oversized");
+    let _h2 = session.decode_image(&png_small_b).expect("small B");
+    let _h3 = session.decode_image(&png_small_c).expect("small C");
+    let frame = take_frame(&mut session);
+
+    struct BarrierFactory {
+        inner: NullFactory,
+        decode_calls: usize,
+        upload_calls: usize,
+        in_flight_at_first_decode: Option<usize>,
+        first_pixels: Vec<[u8; 4]>,
+    }
+    impl Factory for BarrierFactory {
+        fn make_render_buffer(
+            &mut self,
+            buffer_type: RenderBufferType,
+            flags: RenderBufferFlags,
+            size_in_bytes: usize,
+        ) -> Box<dyn RenderBuffer> {
+            self.inner
+                .make_render_buffer(buffer_type, flags, size_in_bytes)
+        }
+        fn make_linear_gradient(
+            &mut self,
+            sx: f32,
+            sy: f32,
+            ex: f32,
+            ey: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner
+                .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+        }
+        fn make_radial_gradient(
+            &mut self,
+            cx: f32,
+            cy: f32,
+            radius: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner
+                .make_radial_gradient(cx, cy, radius, colors, stops)
+        }
+        fn make_render_path(&mut self, path: RawPath, fill_rule: FillRule) -> Box<dyn RenderPath> {
+            self.inner.make_render_path(path, fill_rule)
+        }
+        fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+            self.inner.make_empty_render_path()
+        }
+        fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+            self.inner.make_render_paint()
+        }
+        fn decode_image(&mut self, data: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+            self.decode_calls += 1;
+            if self.decode_calls == 1 {
+                self.in_flight_at_first_decode = Some(pool_in_flight_bytes_for_test().0);
+            }
+            let decoded = decode_deferred_image_rgba(data).ok_or(ImageDecodeError)?;
+            self.first_pixels
+                .push(decoded.pixels[..4].try_into().unwrap());
+            Ok(Box::new(CapturedImage {
+                id: self.decode_calls + self.upload_calls,
+                width: decoded.width,
+                height: decoded.height,
+                size_state: RenderImageSizeState::default(),
+            }))
+        }
+        fn supports_decoded_rgba8_upload(&self) -> bool {
+            true
+        }
+        fn upload_decoded_rgba8_image(
+            &mut self,
+            width: u32,
+            height: u32,
+            pixels: &[u8],
+        ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+            self.upload_calls += 1;
+            self.first_pixels.push(pixels[..4].try_into().unwrap());
+            Ok(Box::new(CapturedImage {
+                id: self.decode_calls + self.upload_calls,
+                width,
+                height,
+                size_state: RenderImageSizeState::default(),
+            }))
+        }
+    }
+    struct BarrierSink {
+        factory: PersistentFactory<BarrierFactory>,
+    }
+    impl DeferredFrameSink for BarrierSink {
+        fn factory(&mut self) -> PersistentFactoryContext {
+            self.factory.persistent_context().unwrap()
+        }
+        fn render_context(&mut self) -> Option<PersistentFactoryContext> {
+            None
+        }
+        fn ore_context(&mut self) -> Option<OreContextHandle> {
+            None
+        }
+        fn begin_screen_frame(&mut self, _target: u64) -> Option<RendererOwner> {
+            Some(Rc::new(RefCell::new(Box::new(NullRenderer))))
+        }
+    }
+
+    let mut sink = BarrierSink {
+        factory: PersistentFactory::new(BarrierFactory {
+            inner: NullFactory::new(),
+            decode_calls: 0,
+            upload_calls: 0,
+            in_flight_at_first_decode: None,
+            first_pixels: Vec::new(),
+        }),
+    };
+    let mut replayer = DeferredReplayer::default();
+    replayer.replay_frame(&frame, &mut sink);
+
+    let fac = sink.factory.borrow();
+    assert_eq!(
+        fac.in_flight_at_first_decode,
+        Some(4 * 1024 * 1024),
+        "rolling window must halt at the oversized inline-only barrier instead of speculating later images"
+    );
+    if thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) > 1 {
+        assert_eq!(fac.decode_calls, 2);
+        assert_eq!(fac.upload_calls, 2);
+    }
+    assert_eq!(
+        fac.first_pixels,
+        vec![
+            [15, 25, 35, 255],
+            [45, 55, 65, 255],
+            [75, 85, 95, 255],
+            [105, 115, 125, 255],
+        ]
+    );
+    assert_eq!(replayer.gpu_census().images, 4);
+    assert_eq!(pool_in_flight_bytes_for_test(), (0, 0));
+}
+
+#[test]
 fn speculative_budget_cap_spills_overflow_to_rolling_window_batch_decode() {
-    let _guard = TEST_POOL_GUARD
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _guard = lock_isolated_test_pool();
     // 20 × 1024×1024 solid PNGs = 80 MiB decoded RGBA8 (exceeds the 64 MiB
     // speculative cap of 16 images) while compressing to only a few KB each.
     let pngs: Vec<Vec<u8>> = (0..20u8)
@@ -995,9 +1463,7 @@ fn speculative_budget_cap_spills_overflow_to_rolling_window_batch_decode() {
 #[cfg(all(feature = "renderer-metal", target_vendor = "apple"))]
 #[test]
 fn native_metal_parallel_decode_matches_serial_rendered_pixels() {
-    let _guard = TEST_POOL_GUARD
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _guard = lock_isolated_test_pool();
     use crate::NativeMetalFactory;
 
     let pngs = [
@@ -1199,9 +1665,7 @@ fn native_metal_parallel_decode_matches_serial_rendered_pixels() {
 
 #[test]
 fn multi_1024px_png_parallel_decode_benchmark_sanity() {
-    let _guard = TEST_POOL_GUARD
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _guard = lock_isolated_test_pool();
     // Load PNGs from `NUX_BENCH_PNG_DIR` when explicitly provided for local
     // profiling, otherwise generate 8 high-entropy 1024x1024 RGBA PNGs
     // exercising full deflate + PNG filter reconstruction across workers.
