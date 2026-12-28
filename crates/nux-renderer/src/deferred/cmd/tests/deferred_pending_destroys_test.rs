@@ -322,3 +322,62 @@ fn reset_only_drain_preserves_post_reset_pending_destroys_when_unreplayed_comman
     replayer.replay_destroys(&pending.commands, &pending.ore_commands);
     assert_eq!(replayer.gpu_census().live_objects(), 0);
 }
+
+#[test]
+fn discard_unreplayed_and_take_pending_destroys_reclaims_abandoned_blobs_and_prior_live_resources() {
+    let png_bytes = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/renderer/image_paint/batdude.png"
+    ));
+    let mut session = DeferredSession::with_caps(Default::default());
+    let mut replayer = DeferredReplayer::default();
+    let mut sink = TestSink::default();
+
+    // Frame 1 materializes a live 2D path + ORE buffer in `replayer`.
+    let live_path = session.make_empty_render_path();
+    let live_ore_buf = session.ore_context.borrow_mut().makeBuffer(&BufferDesc {
+        usage: BufferUsage::uniform,
+        size: 16,
+        data: None,
+        immutable: false,
+        label: None,
+    });
+    assert!(live_ore_buf.is_some());
+    replay_frame(&mut session, &mut replayer, &mut sink);
+    assert_eq!(replayer.gpu_census().paths, 1);
+
+    // Drop the Frame 1 handles (queues destroys) and then simulate a second
+    // scene registering a large image + ORE buffer and closing before ever
+    // rendering a frame.
+    drop(live_path);
+    drop(live_ore_buf);
+    let abandoned_img = session
+        .decode_image(png_bytes)
+        .expect("valid PNG header decodes into deferred command stream");
+    let abandoned_ore = session.ore_context.borrow_mut().makeBuffer(&BufferDesc {
+        usage: BufferUsage::uniform,
+        size: 32,
+        data: None,
+        immutable: false,
+        label: None,
+    });
+    assert!(abandoned_ore.is_some());
+    assert!(session.has_unreplayed_non_destroy_commands());
+    assert!(session.stream_bytes() >= png_bytes.len() as u64);
+    assert_eq!(session.live_image_cache_len(), 1);
+    drop(abandoned_img);
+    drop(abandoned_ore);
+
+    // Discarding the abandoned recording must free all unreplayed commands/blobs,
+    // prune the image cache, and return destroys for the previously-replayed
+    // live resources while safely ignoring never-replayed abandoned IDs.
+    let pending = session.discard_unreplayed_and_take_pending_destroys();
+    assert!(!pending.empty());
+    assert_eq!(session.stream_bytes(), 0);
+    assert!(!session.recorded_this_frame());
+    assert!(!session.has_unreplayed_non_destroy_commands());
+    assert_eq!(session.live_image_cache_len(), 0);
+
+    replayer.replay_destroys(&pending.commands, &pending.ore_commands);
+    assert_eq!(replayer.gpu_census().live_objects(), 0);
+}

@@ -6,8 +6,8 @@
 
 use super::NuxFile;
 use super::{
-    HandleKind, NuxCapiResult, NuxPlayer, NuxStatus, RendererDomain, RendererDomainBinding,
-    RendererDomainCacheKey, enter_handle, enter_occurrence, ffi_guard,
+    DeferredOwnerLease, HandleKind, NuxCapiResult, NuxPlayer, NuxStatus, RendererDomain,
+    RendererDomainBinding, RendererDomainCacheKey, enter_handle, enter_occurrence, ffi_guard,
     ffi_guard_with_handle_result, ffi_guard_with_result, publish_result, register_handle,
     remove_handle, struct_size_supports, write_caller_struct,
 };
@@ -103,7 +103,7 @@ pub unsafe extern "C" fn nux_file_new_empty_metal(
             RendererDomainBinding::Metal {
                 domain: Arc::clone(&renderer.domain),
                 generation,
-                destroy_drain,
+                owner_lease: DeferredOwnerLease::new(destroy_drain),
             },
         ) {
             Ok(file) => {
@@ -3821,6 +3821,101 @@ fragment float4 fs_main() { return float4(1.0); }
                 .live_objects(),
             0
         );
+        assert_eq!(unsafe { nux_renderer_free(renderer) }, NuxStatus::Ok);
+    }
+
+    #[test]
+    fn unrendered_files_with_registered_images_discard_abandoned_recordings_on_teardown() {
+        let mut renderer = ptr::null_mut();
+        let mut result = ptr::null_mut();
+        let status = unsafe { nux_renderer_new_metal(16, 16, &raw mut renderer, &raw mut result) };
+        assert_eq!(status, NuxStatus::Ok);
+        assert_eq!(unsafe { nux_capi_result_free(result) }, NuxStatus::Ok);
+
+        let png_bytes = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/renderer/image_paint/batdude.png"
+        ));
+        let image_name = crate::NuxStringView {
+            data: b"abandoned.png".as_ptr().cast(),
+            len: 13,
+        };
+
+        for cycle in 0..3 {
+            let mut file = ptr::null_mut();
+            let mut file_result = ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    nux_file_new_empty_metal(
+                        renderer,
+                        16.0,
+                        16.0,
+                        &raw mut file,
+                        &raw mut file_result,
+                    )
+                },
+                NuxStatus::Ok
+            );
+            assert_eq!(unsafe { nux_capi_result_free(file_result) }, NuxStatus::Ok);
+
+            assert_eq!(
+                unsafe {
+                    crate::nux_file_register_image(
+                        file,
+                        image_name,
+                        png_bytes.as_ptr(),
+                        png_bytes.len(),
+                        0.0,
+                        0.0,
+                    )
+                },
+                NuxStatus::Ok
+            );
+
+            // Image decode recorded into the session before any render frame.
+            let stream_before = unsafe { &*renderer }
+                .state
+                .borrow()
+                .factory
+                .borrow()
+                .session
+                .stream_bytes();
+            assert!(
+                stream_before >= png_bytes.len() as u64,
+                "cycle {cycle}: registered image must record its blob before close"
+            );
+
+            // Close without ever rendering a frame.
+            assert_eq!(unsafe { crate::nux_file_free(file) }, NuxStatus::Ok);
+
+            let (stream_after, cache_len, live_objects, pending_empty) = {
+                let state = unsafe { &*renderer }.state.borrow();
+                let factory = state.factory.borrow();
+                let stream_after = factory.session.stream_bytes();
+                let cache_len = factory.session.live_image_cache_len();
+                let live_objects = factory.replayer.borrow().gpu_census().live_objects();
+                let mut session = factory.session.clone();
+                let pending_empty = session.take_pending_destroys().empty();
+                (stream_after, cache_len, live_objects, pending_empty)
+            };
+            assert_eq!(
+                stream_after, 0,
+                "cycle {cycle}: closing last unrendered file must discard abandoned image blobs"
+            );
+            assert_eq!(
+                cache_len, 0,
+                "cycle {cycle}: closing last unrendered file must prune dead image cache entries"
+            );
+            assert_eq!(
+                live_objects, 0,
+                "cycle {cycle}: closing last unrendered file must leave 0 resident GPU objects"
+            );
+            assert!(
+                pending_empty,
+                "cycle {cycle}: closing last unrendered file must leave 0 pending destroys"
+            );
+        }
+
         assert_eq!(unsafe { nux_renderer_free(renderer) }, NuxStatus::Ok);
     }
 }

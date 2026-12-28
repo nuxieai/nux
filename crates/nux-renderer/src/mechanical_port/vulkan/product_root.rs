@@ -383,7 +383,32 @@ impl VulkanProductBackend {
     }
 
     fn advance_safe_frame_to_current(&mut self) {
-        if self.active_frame || self.frame_recovery_error.is_some() {
+        let standalone_ore_active = {
+            #[cfg(feature = "native-ore-vulkan-experimental")]
+            {
+                self.standalone_ore_command.is_some()
+            }
+            #[cfg(not(feature = "native-ore-vulkan-experimental"))]
+            {
+                false
+            }
+        };
+        let has_pending_surface = {
+            #[cfg(target_os = "android")]
+            {
+                self.pending_surface.is_some()
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                false
+            }
+        };
+        if !can_reclaim_completed_resources(
+            self.active_frame,
+            self.frame_recovery_error.is_some(),
+            standalone_ore_active,
+            has_pending_surface,
+        ) {
             return;
         }
         let frame = self.frame_number;
@@ -391,13 +416,9 @@ impl VulkanProductBackend {
         manager.advanceFrameNumber(frame, frame);
     }
 
-    /// Reclaims any retired Vulkan allocations once no frame or surface
-    /// submission is in flight.
+    /// Reclaims any retired Vulkan allocations once no frame, standalone ORE
+    /// recording, or surface submission is in flight.
     pub(crate) fn reclaim_completed_resources(&mut self) {
-        #[cfg(target_os = "android")]
-        if self.pending_surface.is_some() {
-            return;
-        }
         self.advance_safe_frame_to_current();
     }
 
@@ -1065,6 +1086,31 @@ impl ExactSourceBackend for VulkanProductBackend {
         self.context_pin()
     }
 
+    fn prepare_standalone_canvas_flush(&mut self) -> Result<(u64, u64), RendererError> {
+        if let Some(error) = &self.frame_recovery_error {
+            return Err(RendererError::Device(format!(
+                "exact Vulkan frame synchronization is unavailable: {error}"
+            )));
+        }
+        let in_flight_recording = self.active_frame || {
+            #[cfg(feature = "native-ore-vulkan-experimental")]
+            {
+                self.standalone_ore_command.is_some()
+            }
+            #[cfg(not(feature = "native-ore-vulkan-experimental"))]
+            {
+                false
+            }
+        };
+        if !in_flight_recording {
+            self.wait_surface_submission()?;
+        }
+        Ok(standalone_canvas_frame_numbers(
+            &mut self.frame_number,
+            in_flight_recording,
+        ))
+    }
+
     fn resize(&mut self, width: u32, height: u32) -> Result<(), RendererError> {
         VulkanProductBackend::resize(self, width, height)
     }
@@ -1272,6 +1318,29 @@ impl ExactSourceBackend for VulkanProductBackend {
         }
         execution
     }
+}
+
+fn can_reclaim_completed_resources(
+    active_frame: bool,
+    has_recovery_error: bool,
+    standalone_ore_active: bool,
+    has_pending_surface: bool,
+) -> bool {
+    !active_frame && !has_recovery_error && !standalone_ore_active && !has_pending_surface
+}
+
+fn standalone_canvas_frame_numbers(
+    frame_number: &mut u64,
+    in_flight_recording: bool,
+) -> (u64, u64) {
+    if !in_flight_recording {
+        *frame_number = frame_number.wrapping_add(1).max(1);
+    }
+    let current_frame_number = *frame_number;
+    (
+        current_frame_number,
+        current_frame_number.saturating_sub(1),
+    )
 }
 
 #[cfg(feature = "native-ore-vulkan-experimental")]
@@ -2096,6 +2165,86 @@ mod gpu_canvas_frame_number_tests {
 
         assert_eq!(gpu_canvas_frame_numbers(&mut frame_number, false), (3, 4));
         assert_eq!(frame_number, 4);
+    }
+
+    #[test]
+    fn reclamation_guard_blocks_during_standalone_ore_and_active_work() {
+        assert!(can_reclaim_completed_resources(false, false, false, false));
+        assert!(!can_reclaim_completed_resources(true, false, false, false));
+        assert!(!can_reclaim_completed_resources(false, true, false, false));
+        assert!(!can_reclaim_completed_resources(false, false, true, false));
+        assert!(!can_reclaim_completed_resources(false, false, false, true));
+    }
+
+    #[test]
+    fn standalone_canvas_flush_reserves_in_flight_serial_after_caught_up_reclaim() {
+        use nux_ore_metal::gpu_resource::{
+            GPUResource, GPUResourceManagerOwner, GpuResourcePayload, ResourceHandle,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[repr(C)]
+        struct FramebufferProbe {
+            base: GPUResource,
+            dropped: Arc<AtomicBool>,
+        }
+        unsafe impl GpuResourcePayload for FramebufferProbe {
+            fn gpu_resource(&self) -> &GPUResource {
+                &self.base
+            }
+            fn gpu_resource_mut(&mut self) -> &mut GPUResource {
+                &mut self.base
+            }
+        }
+        impl Drop for FramebufferProbe {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let owner = GPUResourceManagerOwner::new();
+        let manager = owner.manager();
+        let mut frame_number = 1;
+        // Simulate teardown catching up `safeFrameNumber == currentFrameNumber == 1`.
+        manager.advanceFrameNumber(frame_number, frame_number);
+
+        // Next offscreen canvas flush reserves `(current = 2, safe = 1)` so
+        // `current > safe` before `DrawPass::begin` creates and drops a temporary
+        // framebuffer prior to `commitCommandBuffer`.
+        let (current, safe) = standalone_canvas_frame_numbers(&mut frame_number, false);
+        assert_eq!((current, safe), (2, 1));
+        assert_eq!(frame_number, 2);
+        manager.advanceFrameNumber(current, safe);
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let temp_fb = ResourceHandle::new(
+            Some(manager.clone()),
+            FramebufferProbe {
+                base: nux_ore_metal::new_gpu_resource_backend_base(),
+                dropped: Arc::clone(&dropped),
+            },
+        );
+        drop(temp_fb);
+        assert!(
+            !dropped.load(Ordering::Relaxed),
+            "temporary framebuffer must stay alive in purgatory until submission completes"
+        );
+        assert_eq!(manager.purgatory_len(), 1);
+
+        // While a frame or standalone ORE command is already recording, reuse
+        // the current serial without advancing `frame_number`.
+        assert_eq!(
+            standalone_canvas_frame_numbers(&mut frame_number, true),
+            (2, 1)
+        );
+        assert_eq!(frame_number, 2);
+
+        // Once GPU submission completes and teardown catches up, purgatory drains.
+        manager.advanceFrameNumber(frame_number, frame_number);
+        assert!(dropped.load(Ordering::Relaxed));
+        assert_eq!(manager.purgatory_len(), 0);
+        owner.shutdown();
     }
 
     #[test]
