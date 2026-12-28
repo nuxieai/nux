@@ -1862,6 +1862,13 @@ impl ShaderTable {
                 entry.last_rendered_size = None;
                 entry.dirty = true;
                 released = released.saturating_add(1);
+            } else if entry.surface_state.has_cached_user_textures() {
+                // Transient pooled shaders have no retained front/prev target,
+                // yet cached Group 1 bind groups can still retain replaced user
+                // image assets and wrapped texture views while sleeping.
+                entry.surface_state.release_user_texture_caches();
+                entry.dirty = true;
+                released = released.saturating_add(1);
             }
         }
         released

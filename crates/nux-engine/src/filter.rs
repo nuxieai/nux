@@ -1739,7 +1739,7 @@ impl FilterTable {
     /// Releases retained GPU filter surfaces for sleeping or collapsed `BoxFilter` nodes
     /// (including nodes asleep via any ancestor).
     pub fn release_asleep_targets(&mut self, tree: &TreeTable) {
-        self.release_asleep_targets_into_pool(tree, None);
+        self.release_asleep_targets_into_pool_with_mode(tree, None, true);
     }
 
     /// Releases retained GPU filter surfaces for sleeping or collapsed `BoxFilter`
@@ -1748,9 +1748,28 @@ impl FilterTable {
     pub fn release_asleep_targets_into_pool<'p>(
         &mut self,
         tree: &TreeTable,
-        mut pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+        pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
     ) {
-        if self.total_retained_bytes == 0 {
+        self.release_asleep_targets_into_pool_with_mode(tree, pool, false);
+    }
+
+    /// Releases GPU filter surfaces for sleeping or collapsed `BoxFilter` nodes.
+    ///
+    /// - When `clear_transient_surfaces == false` (partial sleep, e.g. conditional
+    ///   `<if>` branch switch), only surfaces owning a retained output canvas are
+    ///   cleared and recycled into `pool`; transient pooled surfaces keep their
+    ///   UBOs and weak-canvas BindGroups warm regardless of whether any unrelated
+    ///   static cached filter exists in the scene.
+    /// - When `clear_transient_surfaces == true` (full sleep — last offscreen
+    ///   consumer asleep), every sleeping surface with any GPU resources (UBOs,
+    ///   BindGroups, or retained output) is cleared completely.
+    pub fn release_asleep_targets_into_pool_with_mode<'p>(
+        &mut self,
+        tree: &TreeTable,
+        mut pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+        clear_transient_surfaces: bool,
+    ) {
+        if self.entries.is_empty() {
             return;
         }
         for idx in 0..self.entries.len() {
@@ -1761,22 +1780,48 @@ impl FilterTable {
                             && !tree.node_is_awake_in_tree(entry.owner_node)))
             });
             if asleep {
+                let mut touched = false;
                 if let Some(entry) = self.entries.get_mut(idx) {
-                    if let Some(p) = pool.as_deref_mut() {
-                        entry.element_surface.clear_into_pool(p);
-                        entry.backdrop_surface.clear_into_pool(p);
-                    } else {
-                        entry.element_surface.clear();
-                        entry.backdrop_surface.clear();
+                    let clear_elem = entry.element_surface.retained_bytes() > 0
+                        || entry.static_image_cache.is_some()
+                        || (clear_transient_surfaces && entry.element_surface.has_gpu_resources());
+                    let clear_backdrop = entry.backdrop_surface.retained_bytes() > 0
+                        || (clear_transient_surfaces && entry.backdrop_surface.has_gpu_resources());
+                    if clear_elem {
+                        if let Some(p) = pool.as_deref_mut() {
+                            entry.element_surface.clear_into_pool(p);
+                        } else {
+                            entry.element_surface.clear();
+                        }
+                        entry.static_image_cache = None;
+                        entry.element_surface_commit_token = None;
+                        entry.element_surface_stale = false;
+                        touched = true;
                     }
-                    entry.static_image_cache = None;
-                    entry.element_surface_commit_token = None;
-                    entry.backdrop_surface_commit_token = None;
-                    entry.element_surface_stale = false;
+                    if clear_backdrop {
+                        if let Some(p) = pool.as_deref_mut() {
+                            entry.backdrop_surface.clear_into_pool(p);
+                        } else {
+                            entry.backdrop_surface.clear();
+                        }
+                        entry.backdrop_surface_commit_token = None;
+                        touched = true;
+                    }
                 }
-                self.sync_entry_accounting(idx);
+                if touched {
+                    self.sync_entry_accounting(idx);
+                }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_has_gpu_resources(&self, id: FilterId) -> bool {
+        self.entries.get(id.as_usize()).is_some_and(|e| {
+            e.alive
+                && (e.element_surface.has_gpu_resources()
+                    || e.backdrop_surface.has_gpu_resources())
+        })
     }
 
     /// Clears all retained filter GPU surfaces and compiled pipelines.

@@ -12,6 +12,8 @@
 //! same-frame aliasing hazards.
 
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak as SyncWeak};
 
 use nux_render_api::{
     CanvasDomainTag, DeferredCanvasHost, Factory, RenderCanvasHandle, RenderCanvasPool,
@@ -41,6 +43,16 @@ const BURST_TRIM_IDLE_FRAMES: u64 = 30;
 /// eviction and scene teardown prevent unbounded VRAM retention.
 pub const IDLE_EVICT_FRAMES: u64 = 300;
 
+/// Consecutive steady frames an oversized pooled canvas serves the exact same
+/// smaller `(width, height)` before settling back to an exact-size canvas
+/// (restoring exact `draw_image` compositing without per-draw subrect meshes).
+const OVERSIZED_SETTLE_EXACT_FRAMES: u16 = 30;
+
+/// Faster settle threshold when an oversized pooled canvas is > 2x the
+/// requested pixel area and wastes at least `256 KiB` of VRAM.
+const OVERSIZED_FAST_SETTLE_EXACT_FRAMES: u16 = 4;
+const OVERSIZED_FAST_SETTLE_MIN_EXCESS_BYTES: u64 = 256 * 1024;
+
 /// Rounds `dim` up to the next [`BUCKET_GRANULARITY_PX`] (`64px`) bucket,
 /// clamped to `max_dim.max(dim)`.
 #[inline]
@@ -67,6 +79,53 @@ struct PooledCanvas {
     /// [`OffscreenTargetPool::release_unused`] to unwind exact/slack accounting.
     last_exact_bytes: u64,
     last_used_frame: u64,
+    /// Non-owning handle to the deferred frame commit token active when this
+    /// canvas was leased. While the deferred frame is still open/uncommitted
+    /// (`upgrade().is_some_and(|t| !t.load(Acquire))`), `begin_frame()` keeps
+    /// this canvas leased in `in_use` so multi-draw deferred frames or cached
+    /// ORE color views can never alias an in-flight output target.
+    commit_token: Option<SyncWeak<AtomicBool>>,
+    /// Tracks consecutive steady frames where this larger canvas served the
+    /// exact same smaller `(width, height)` so settled elements reclaim excess
+    /// VRAM and return to the exact-size `draw_image` fast path.
+    oversized_req_dims: Option<(u32, u32)>,
+    oversized_streak: u16,
+}
+
+impl PooledCanvas {
+    #[inline]
+    fn is_deferred_in_flight(&self) -> bool {
+        self.commit_token
+            .as_ref()
+            .and_then(SyncWeak::upgrade)
+            .is_some_and(|tok| !tok.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn oversized_is_settled_for(&self, width: u32, height: u32, exact_bytes: u64) -> bool {
+        if self.oversized_req_dims != Some((width, height)) {
+            return false;
+        }
+        let excess = self.bytes.saturating_sub(exact_bytes);
+        let threshold = if self.bytes > exact_bytes.saturating_mul(2)
+            && excess >= OVERSIZED_FAST_SETTLE_MIN_EXCESS_BYTES
+        {
+            OVERSIZED_FAST_SETTLE_EXACT_FRAMES
+        } else {
+            OVERSIZED_SETTLE_EXACT_FRAMES
+        };
+        self.oversized_streak.saturating_add(1) >= threshold
+    }
+
+    #[inline]
+    fn record_oversized_use(&mut self, width: u32, height: u32) {
+        if self.oversized_req_dims == Some((width, height)) {
+            self.oversized_streak = self.oversized_streak.saturating_add(1);
+        } else {
+            self.oversized_req_dims = Some((width, height));
+            self.oversized_streak = 1;
+        }
+    }
 }
 
 /// Reusable pool of offscreen [`RenderCanvasHandle`]s with per-frame lease
@@ -153,10 +212,11 @@ impl OffscreenTargetPool {
         let now = self.frame_counter;
         let mut still_in_use = Vec::new();
         for mut entry in self.in_use.drain(..) {
-            if Rc::strong_count(&entry.canvas) > 1 {
+            if Rc::strong_count(&entry.canvas) > 1 || entry.is_deferred_in_flight() {
                 entry.last_used_frame = now;
                 still_in_use.push(entry);
             } else {
+                entry.commit_token = None;
                 self.available.push(entry);
             }
         }
@@ -302,12 +362,13 @@ impl OffscreenTargetPool {
             .iter()
             .position(|e| Rc::ptr_eq(&e.canvas, handle))
         {
-            let entry = self.in_use.swap_remove(pos);
+            let mut entry = self.in_use.swap_remove(pos);
             let slack = entry.bytes.saturating_sub(entry.last_exact_bytes);
             self.curr_frame_exact_bytes = self
                 .curr_frame_exact_bytes
                 .saturating_sub(entry.last_exact_bytes);
             self.curr_frame_slack_bytes = self.curr_frame_slack_bytes.saturating_sub(slack);
+            entry.commit_token = None;
             self.available.push(entry);
         }
     }
@@ -331,6 +392,11 @@ impl OffscreenTargetPool {
             return None;
         }
 
+        let lease_token = host
+            .deferred_frame_commit_token()
+            .as_ref()
+            .map(Arc::downgrade);
+
         // Fast path: reuse an unreferenced available canvas with exact matching dimensions.
         // Order-preserving `remove(pos)` keeps pooled canvas assignment deterministic across
         // frames so multi-element grids retain 100% BindGroup and view cache affinity.
@@ -340,6 +406,9 @@ impl OffscreenTargetPool {
             let mut entry = self.available.remove(pos);
             entry.last_used_frame = self.frame_counter;
             entry.last_exact_bytes = exact_bytes;
+            entry.commit_token = lease_token;
+            entry.oversized_req_dims = None;
+            entry.oversized_streak = 0;
             let handle = Rc::clone(&entry.canvas);
             self.in_use.push(entry);
             return Some(handle);
@@ -410,6 +479,9 @@ impl OffscreenTargetPool {
             bytes: needed_bytes,
             last_exact_bytes: exact_bytes,
             last_used_frame: self.frame_counter,
+            commit_token: lease_token,
+            oversized_req_dims: None,
+            oversized_streak: 0,
         });
         Some(handle)
     }
@@ -495,6 +567,10 @@ impl OffscreenTargetPool {
 
         let bucket_w = round_up_bucket_dim(width, max_dim);
         let bucket_h = round_up_bucket_dim(height, max_dim);
+        let lease_token = host
+            .deferred_frame_commit_token()
+            .as_ref()
+            .map(Arc::downgrade);
 
         // 1. Exact dimension hit (zero slack, always allowed even under pressure).
         if let Some(pos) = self.available.iter().position(|e| {
@@ -503,6 +579,9 @@ impl OffscreenTargetPool {
             let mut entry = self.available.remove(pos);
             entry.last_used_frame = self.frame_counter;
             entry.last_exact_bytes = exact_bytes;
+            entry.commit_token = lease_token;
+            entry.oversized_req_dims = None;
+            entry.oversized_streak = 0;
             let handle = Rc::clone(&entry.canvas);
             let (ew, eh) = (entry.width, entry.height);
             self.in_use.push(entry);
@@ -510,7 +589,9 @@ impl OffscreenTargetPool {
             return Some((handle, ew, eh));
         }
 
-        // 2. Canonical 64px bucket hit (zero extra VRAM, zero new GPU allocs).
+        // 2. Canonical 64px bucket hit (zero extra VRAM, zero new GPU allocs),
+        //    unless this oversized entry has settled on exact `(width, height)`
+        //    and should shrink back to exact dimensions.
         if (bucket_w != width || bucket_h != height)
             && let Some(pos) = self.available.iter().position(|e| {
                 let slack = e.bytes.saturating_sub(exact_bytes);
@@ -519,11 +600,14 @@ impl OffscreenTargetPool {
                     && Rc::strong_count(&e.canvas) == 1
                     && e.bytes <= bucket_cap
                     && slack <= remaining_pool_slack
+                    && !e.oversized_is_settled_for(width, height, exact_bytes)
             })
         {
             let mut entry = self.available.remove(pos);
             entry.last_used_frame = self.frame_counter;
             entry.last_exact_bytes = exact_bytes;
+            entry.commit_token = lease_token;
+            entry.record_oversized_use(width, height);
             let slack = entry.bytes.saturating_sub(exact_bytes);
             let handle = Rc::clone(&entry.canvas);
             let (ew, eh) = (entry.width, entry.height);
@@ -537,7 +621,7 @@ impl OffscreenTargetPool {
         //    either `+128px` slack on each axis OR `<= 2x` pixel area (so `@3x`
         //    cards/pills share idle canvases with 0 new allocs without letting tiny
         //    icons hijack full-screen targets), bounded by `bucket_cap` and
-        //    `remaining_pool_slack`.
+        //    `remaining_pool_slack`, unless settled at exact `(width, height)`.
         const MAX_SLACK: u32 = 128;
         let max_w = width.saturating_add(MAX_SLACK);
         let max_h = height.saturating_add(MAX_SLACK);
@@ -555,6 +639,7 @@ impl OffscreenTargetPool {
                         && ((e.width <= max_w && e.height <= max_h) || e.bytes <= max_area_bytes)
                         && e.bytes <= bucket_cap
                         && slack <= remaining_pool_slack
+                        && !e.oversized_is_settled_for(width, height, exact_bytes)
                 })
                 .min_by_key(|(_, e)| e.bytes)
                 .map(|(i, _)| i)
@@ -562,6 +647,8 @@ impl OffscreenTargetPool {
             let mut entry = self.available.remove(pos);
             entry.last_used_frame = self.frame_counter;
             entry.last_exact_bytes = exact_bytes;
+            entry.commit_token = lease_token;
+            entry.record_oversized_use(width, height);
             let slack = entry.bytes.saturating_sub(exact_bytes);
             let handle = Rc::clone(&entry.canvas);
             let (ew, eh) = (entry.width, entry.height);
@@ -647,6 +734,20 @@ impl OffscreenTargetPool {
             is_exact_alloc,
             decline_over_bucket_cap,
         ) {
+            // If we just allocated an exact replacement because an oversized
+            // pooled entry settled on `(width, height)`, evict that settled
+            // oversized entry now so excess VRAM is reclaimed immediately.
+            if is_exact_alloc
+                && let Some(settled_pos) = self.available.iter().position(|e| {
+                    Rc::strong_count(&e.canvas) == 1
+                        && e.oversized_is_settled_for(width, height, exact_bytes)
+                })
+            {
+                let evicted = self.available.remove(settled_pos);
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+                drop(evicted);
+                nux_render_api::notify_pooled_canvas_evicted();
+            }
             let actual_bytes = u64::from(alloc_w)
                 .saturating_mul(u64::from(alloc_h))
                 .saturating_mul(4);
@@ -846,6 +947,9 @@ impl OffscreenTargetPool {
             bytes,
             last_exact_bytes: bytes,
             last_used_frame: self.frame_counter,
+            commit_token: None,
+            oversized_req_dims: None,
+            oversized_streak: 0,
         };
         if Rc::strong_count(&entry.canvas) == 1 {
             self.available.push(entry);
@@ -2155,5 +2259,151 @@ mod tests {
             );
             drop(leased);
         }
+    }
+
+    #[test]
+    fn deferred_frame_commit_token_pins_leases_across_multi_draw_and_unpins_on_commit_or_abandon() {
+        struct TokenHost {
+            allocations: usize,
+            token: Option<Arc<AtomicBool>>,
+        }
+        impl DeferredCanvasHost for TokenHost {
+            fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
+                self.allocations += 1;
+                Some(Rc::new(RefCell::new(Box::new(StubCanvas { w, h }))))
+            }
+            fn content_canvas_image(
+                &mut self,
+                canvas: &RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                Some(canvas.borrow().render_image())
+            }
+            fn begin_canvas_content(
+                &mut self,
+                _: RenderCanvasHandle,
+                _: nux_render_api::ColorInt,
+            ) -> Option<Box<dyn Renderer>> {
+                None
+            }
+            fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {}
+            fn deferred_frame_commit_token(&self) -> Option<Arc<AtomicBool>> {
+                self.token.clone()
+            }
+        }
+
+        let mut pool = OffscreenTargetPool::new();
+        let tok0 = Arc::new(AtomicBool::new(false));
+        let mut host = TokenHost {
+            allocations: 0,
+            token: Some(Arc::clone(&tok0)),
+        };
+
+        // Draw 1 within open deferred frame `tok0`: lease c1, then drop strong ref
+        // (simulating a warm color-view cache hit where DeferredSession doesn't hold c1).
+        pool.begin_frame();
+        let c1 = RenderCanvasPool::acquire_exact_canvas(&mut pool, &mut host, 64, 64).unwrap();
+        let c1_ptr = Rc::as_ptr(&c1);
+        drop(c1);
+
+        // Draw 2 within the SAME open deferred frame `tok0` (`tok0 == false`):
+        // `begin_frame()` MUST keep c1 pinned in `in_use`, leasing a DISTINCT canvas c2!
+        pool.begin_frame();
+        assert_eq!(pool.in_use_count(), 1, "uncommitted deferred lease must stay pinned");
+        let c2 = RenderCanvasPool::acquire_exact_canvas(&mut pool, &mut host, 64, 64).unwrap();
+        let c2_ptr = Rc::as_ptr(&c2);
+        assert_ne!(c2_ptr, c1_ptr, "multi-draw within one deferred frame must never alias");
+        assert_eq!(host.allocations, 2);
+        drop(c2);
+
+        // Once deferred replay commits (`tok0 = true`), next frame immediately reuses both!
+        tok0.store(true, Ordering::Release);
+        let tok1 = Arc::new(AtomicBool::new(false));
+        host.token = Some(Arc::clone(&tok1));
+        pool.begin_frame();
+        assert_eq!(pool.in_use_count(), 0);
+        let r1 = RenderCanvasPool::acquire_exact_canvas(&mut pool, &mut host, 64, 64).unwrap();
+        let r2 = RenderCanvasPool::acquire_exact_canvas(&mut pool, &mut host, 64, 64).unwrap();
+        assert_eq!(host.allocations, 2, "committed canvases must return cleanly to pool");
+        drop((r1, r2));
+
+        // Abandoned deferred frame: dropping `tok1` while still `false` (even with 2 canvases
+        // referencing it via `Weak`) MUST immediately unpin both on the next `begin_frame()`!
+        host.token = None;
+        drop(tok1);
+        pool.begin_frame();
+        assert_eq!(
+            pool.in_use_count(),
+            0,
+            "abandoned deferred frame must never leak pinned canvases"
+        );
+        let r3 = RenderCanvasPool::acquire_exact_canvas(&mut pool, &mut host, 64, 64).unwrap();
+        assert_eq!(host.allocations, 2);
+        drop(r3);
+    }
+
+    #[test]
+    fn oversized_pooled_outputs_settle_back_to_exact_dimensions_and_reclaim_excess_vram() {
+        // 1. Moderate shrink (1024x1024 -> steady 960x960): reuses during transient
+        //    frames 1..29, then settles to exact 960x960 on frame 30 and evicts 1024x1024.
+        let mut pool = OffscreenTargetPool::new();
+        let mut host = CountingHost { allocations: 0 };
+        pool.begin_frame();
+        let (big, bw, bh) = pool.acquire_bucketed(&mut host, 1024, 1024, 4096).unwrap();
+        assert_eq!((bw, bh), (1024, 1024));
+        drop(big);
+        for frame in 1..OVERSIZED_SETTLE_EXACT_FRAMES {
+            pool.begin_frame();
+            let (c, cw, ch) = pool.acquire_bucketed(&mut host, 960, 960, 4096).unwrap();
+            assert_eq!((cw, ch), (1024, 1024), "frame {frame} should reuse oversized backing");
+            assert_eq!(host.allocations, 1);
+            drop(c);
+        }
+        // Frame 30: settled -> allocates exact 960x960 and evicts oversized 1024x1024!
+        pool.begin_frame();
+        let (exact, ew, eh) = pool.acquire_bucketed(&mut host, 960, 960, 4096).unwrap();
+        assert_eq!((ew, eh), (960, 960), "settled resize must return to exact dimensions");
+        assert_eq!(host.allocations, 2);
+        assert_eq!(pool.retained_count(), 1, "settled oversized 1024x1024 must be evicted");
+        assert_eq!(pool.total_bytes(), 960 * 960 * 4);
+        let exact_ptr = Rc::as_ptr(&exact);
+        drop(exact);
+        // Frame 31+: exact fast-path reuse with 0 allocs!
+        pool.begin_frame();
+        let (steady, sw, sh) = pool.acquire_bucketed(&mut host, 960, 960, 4096).unwrap();
+        assert_eq!((sw, sh), (960, 960));
+        assert_eq!(Rc::as_ptr(&steady), exact_ptr);
+        assert_eq!(host.allocations, 2);
+        drop(steady);
+
+        // 2. Dramatic shrink (> 2x area & >= 256 KiB excess within +128px slack:
+        //    256x1024 = 1 MiB -> 128x896 = 448 KiB) settles promptly in
+        //    OVERSIZED_FAST_SETTLE_EXACT_FRAMES (4) frames!
+        let mut fast_pool = OffscreenTargetPool::new();
+        let mut fast_host = CountingHost { allocations: 0 };
+        fast_pool.begin_frame();
+        let (f_big, _, _) = fast_pool
+            .acquire_bucketed(&mut fast_host, 256, 1024, 4096)
+            .unwrap();
+        drop(f_big);
+        for frame in 1..OVERSIZED_FAST_SETTLE_EXACT_FRAMES {
+            fast_pool.begin_frame();
+            let (c, cw, ch) = fast_pool
+                .acquire_bucketed(&mut fast_host, 128, 896, 4096)
+                .unwrap();
+            assert_eq!(
+                (cw, ch),
+                (256, 1024),
+                "frame {frame} should reuse before fast-settle threshold"
+            );
+            drop(c);
+        }
+        fast_pool.begin_frame();
+        let (f_ex, ew2, eh2) = fast_pool
+            .acquire_bucketed(&mut fast_host, 128, 896, 4096)
+            .unwrap();
+        assert_eq!((ew2, eh2), (128, 896), "fast settle must shrink in 4 steady frames");
+        assert_eq!(fast_pool.retained_count(), 1);
+        assert_eq!(fast_pool.total_bytes(), 128 * 896 * 4);
+        drop(f_ex);
     }
 }

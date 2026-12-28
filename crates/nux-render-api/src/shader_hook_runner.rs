@@ -1056,6 +1056,19 @@ impl ShaderHookSurfaceState {
         self.cached_group1.clear();
     }
 
+    /// Returns `true` when this surface holds cached Group 1 bind groups that
+    /// may retain user texture images or wrapped texture views.
+    #[inline]
+    pub fn has_cached_user_textures(&self) -> bool {
+        !self.cached_group1.is_empty()
+    }
+
+    /// Releases cached Group 1 bind groups (and any retained user image assets /
+    /// wrapped user texture views) without discarding Group 0 UBOs.
+    pub fn release_user_texture_caches(&mut self) {
+        self.cached_group1.clear();
+    }
+
     fn clear_gpu_resources(&mut self) {
         self.clear_bind_group_caches();
         self.front = None;
@@ -8386,5 +8399,19 @@ mod tests {
                 "frame {frame_i}: 40 pooled shader outputs must incur 0 color-view LRU thrash"
             );
         }
+
+        // Regression (Round 3 P2 #3): Transient pooled shader with cached Group 1
+        // user textures reports `has_cached_user_textures() == true` even with 0
+        // retained targets, and `release_user_texture_caches()` frees them cleanly.
+        assert!(!many_states[0].has_retained_targets());
+        assert!(
+            many_states[0].has_cached_user_textures(),
+            "transient pooled shader with user texture must report cached Group 1 user textures"
+        );
+        many_states[0].release_user_texture_caches();
+        assert!(
+            !many_states[0].has_cached_user_textures(),
+            "release_user_texture_caches must drop cached Group 1 user textures on sleep"
+        );
     }
 }

@@ -1286,6 +1286,15 @@ impl FilterSurfaceState {
             .map(|out| (out.active_width, out.active_height))
     }
 
+    /// Returns `true` when this surface retains any GPU resources (retained
+    /// output target, UBOs, or cached BindGroups).
+    #[inline]
+    pub fn has_gpu_resources(&self) -> bool {
+        self.output.is_some()
+            || !self.ubos.is_empty()
+            || !self.bg_cache.borrow().cached_bind_groups.is_empty()
+    }
+
     /// Backing GPU texture dimensions of `state.output`, if allocated.
     pub fn output_backing_dimensions(&self) -> Option<(u32, u32)> {
         self.output.as_ref().map(|out| (out.width, out.height))
@@ -3362,6 +3371,12 @@ fn prepare_filter_targets<'p>(
     // live backings never exceed `retained_budget`.
     let live_scratch_bytes = scratch.retained_bytes();
     let output_budget = retained_budget.saturating_sub(live_scratch_bytes);
+    let exact_output_bytes = rgba_bytes(output_req.0, output_req.1);
+    if exact_output_bytes > output_budget {
+        return Err(format!(
+            "css_filter output ({exact_output_bytes} bytes) + live scratch ({live_scratch_bytes} bytes) exceeds {retained_budget} byte budget"
+        ));
+    }
 
     // Prepare output target: lease transient output from `output_pool` when
     // `!retain_output`, falling back cleanly to `state.output` if pool is full
@@ -6473,6 +6488,62 @@ mod tests {
                     "failed scratch allocation must still retire and sweep already-replaced scratch BGs"
                 );
                 err_cache.clear();
+            }
+
+            // -----------------------------------------------------------------
+            // 15. Regression (Round 3 P2 #2): When earlier sibling scratch is
+            //     still live this frame (`used_this_frame == true`), a later
+            //     filter whose exact source + output + live scratch exceeds
+            //     64 MiB MUST be rejected cleanly instead of blowing past cap!
+            // -----------------------------------------------------------------
+            {
+                let mut cap_cache = FilterGpuCache::new();
+                let mut cap_pool = SimpleTestPool::new();
+                let mut st_blur_2k = FilterSurfaceState::default();
+                let mut st_cm_2600 = FilterSurfaceState::default();
+                let src_2k = make_canvas(2048, 2048, 8700);
+                let src_2600 = make_canvas(2600, 2600, 8701);
+                let spec_cm = CssFilterSpec {
+                    blur_px: 0.0,
+                    color_matrix: ColorMatrix5x4::saturate(0.8),
+                    drop_shadow: None,
+                    min_decimation_k: 0,
+                };
+                cap_pool.begin_frame();
+                cap_cache.begin_frame();
+                let tok_c0 = Arc::new(AtomicBool::new(false));
+                *token_slot.borrow_mut() = Some(Arc::clone(&tok_c0));
+                // Sibling 1: 2048x2048 full-res blur -> 16 MiB ping_a live this frame!
+                let o1 = cap_cache
+                    .execute_element_filter_with_pool(
+                        &mut factory,
+                        &mut st_blur_2k,
+                        &src_2k,
+                        None,
+                        &spec_k0,
+                        Some(&mut cap_pool),
+                        false,
+                    )
+                    .expect("2048x2048 k=0 blur fits in 64 MiB")
+                    .expect("out");
+                // Sibling 2: 2600x2600 color-matrix (27.04 MB src + 27.04 MB out +
+                // 16.78 MB live ping_a = 70.86 MB > 64 MiB) MUST return Err!
+                let res2 = cap_cache.execute_element_filter_with_pool(
+                    &mut factory,
+                    &mut st_cm_2600,
+                    &src_2600,
+                    None,
+                    &spec_cm,
+                    Some(&mut cap_pool),
+                    false,
+                );
+                assert!(
+                    res2.is_err(),
+                    "exact output exceeding remaining budget after live same-frame scratch must be rejected"
+                );
+                tok_c0.store(true, Ordering::Release);
+                drop(o1);
+                cap_cache.clear();
             }
         }
     }
