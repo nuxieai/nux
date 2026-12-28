@@ -1314,6 +1314,9 @@ pub(super) struct Emit<'p> {
     /// components reached under an ancestor `color=` or `color-scheme=`.
     inherited_props: Vec<InheritedProps>,
     view_regions: HashMap<(ComponentId, Span), primer_plan::RegionId>,
+    /// Each `for` loop lowered on a component: `(enclosing_comp, for_span)` ->
+    /// `(for_region, row_component)` (authored or synthesized by `lower_for`).
+    view_fors: HashMap<(ComponentId, Span), (primer_plan::RegionId, ComponentId)>,
     /// Each use, by its component's row and where it is written: the
     /// region that shows it, the arm, and the component it shows.
     view_uses: HashMap<(ComponentId, Span), (primer_plan::RegionId, u32, ComponentId)>,
@@ -2029,6 +2032,7 @@ impl<'p> Emit<'p> {
             flight_keys: Vec::new(),
             inherited_props: vec![InheritedProps::default(); program.components.len()], // unmetered: one per component
             view_regions: HashMap::new(),
+            view_fors: HashMap::new(),
             view_uses: HashMap::new(),
             view_slot_fills: HashMap::new(),
             view_children: HashMap::new(),

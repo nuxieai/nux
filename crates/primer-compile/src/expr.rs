@@ -491,6 +491,62 @@ impl Cursor {
         Ok((value, self.since(start)))
     }
 
+    /// Whether the next tokens begin a `key=` row selector on a test step
+    /// (distinct from `key "Enter"` in `type`).
+    pub fn at_key_clause(&self) -> bool {
+        self.at_assignment() && self.first_name() == Some(words::KEY)
+    }
+
+    /// Parses one literal row key (`"pro"`, `1`, `-2`, `true`, `false`, `500ms`, `-2s`, `1.5s`).
+    pub fn plain_key(&mut self) -> Read<crate::syntax::PlainKey> {
+        let what = "a row key literal (quoted text, number, boolean, or duration)";
+        let start = self.here();
+        if self.at_text() {
+            let text = self.text(what)?;
+            return Ok(crate::syntax::PlainKey {
+                span: text.span,
+                kind: crate::syntax::PlainKeyKind::Text(text.text),
+            });
+        }
+        if self.eat_word(words::TRUE) {
+            return Ok(crate::syntax::PlainKey {
+                span: self.since(start),
+                kind: crate::syntax::PlainKeyKind::Bool(true),
+            });
+        }
+        if self.eat_word(words::FALSE) {
+            return Ok(crate::syntax::PlainKey {
+                span: self.since(start),
+                kind: crate::syntax::PlainKeyKind::Bool(false),
+            });
+        }
+        if self.at_signed_number() {
+            let (n, span) = self.signed_number(SYNTAX_EXPECTED, what)?;
+            return Ok(crate::syntax::PlainKey {
+                span,
+                kind: crate::syntax::PlainKeyKind::Number(n),
+            });
+        }
+        if matches!(self.peek(0), Some(Token::Duration(..) | Token::Time(..))) {
+            let duration = self.take_time(what)?;
+            return Ok(crate::syntax::PlainKey {
+                span: duration.span,
+                kind: crate::syntax::PlainKeyKind::Duration { duration, negative: false },
+            });
+        }
+        if self.mark_at(0, words::MINUS)
+            && matches!(self.peek(1), Some(Token::Duration(..) | Token::Time(..)))
+        {
+            self.advance();
+            let duration = self.take_time(what)?;
+            return Ok(crate::syntax::PlainKey {
+                span: self.since(start),
+                kind: crate::syntax::PlainKeyKind::Duration { duration, negative: true },
+            });
+        }
+        Err(self.expected(SYNTAX_EXPECTED, what))
+    }
+
     /// Whether the next tokens begin a pacing clause (`hold=`,
     /// `duration=`, `at=`, or `from=`).
     pub fn at_pacing_word(&self) -> bool {

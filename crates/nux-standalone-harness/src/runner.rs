@@ -15,8 +15,8 @@ use nux_machine::{
 use primer_compile::syntax::Span;
 use primer_compile::{
     Act, CalledValue, Compare, CompiledTest, Element, ElementOn, HostRead, HostRow, IfSide,
-    NextTime, ReadIs, ReadPart, ReplyParts, RootRow, SentValue, ShapeName, StateRead, Stated,
-    StepTiming, SwipeDirection, TestKind, TestSettings, Typed, Words,
+    NextTime, ReadIs, ReadPart, ReplyParts, RootRow, RowKeyLiteral, SentValue, ShapeName,
+    StateRead, Stated, StepTiming, SwipeDirection, TestKind, TestSettings, Typed, WithinKey, Words,
 };
 use primer_folder::{
     Built, NeedsScreen, TestFailure, TestRunner, Tested, TestedProperty, TestedValue, Written,
@@ -2624,28 +2624,70 @@ impl<'a> StandaloneSession<'a> {
                 continue;
             }
             let path = path_of(on);
-            let mut nested_hidden = false;
-            for (depth, side) in &on.nested_under {
-                let prefix = path.get(..*depth).unwrap_or(&path);
-                if let Some((side, showing)) = self.hidden(instance, prefix, core::slice::from_ref(side)) {
-                    first_err.get_or_insert_with(|| vec![describe_under(&element.id, side, showing)]);
-                    nested_hidden = true;
+            let mut failed = false;
+            // Walk step-by-step so an enclosing guard at depth `d` is checked
+            // only once `path[..d]` exists, and a missing `Key::Row` reports
+            // the live keys currently rendered in that `for` region instead of
+            // a misleading inner-guard failure.
+            for d in 0..path.len() {
+                if d > 0 {
+                    let prefix = &path[..d];
+                    for (guard_depth, side) in &on.nested_under {
+                        if *guard_depth == d
+                            && let Some((side, showing)) =
+                                self.hidden(instance, prefix, core::slice::from_ref(side))
+                        {
+                            first_err.get_or_insert_with(|| {
+                                vec![describe_under(&element.id, side, showing)]
+                            });
+                            failed = true;
+                            break;
+                        }
+                    }
+                    if failed {
+                        break;
+                    }
+                }
+                if node_at(self.view(), instance, &path[..=d]).is_none() {
+                    if let Key::Row(want) = &path[d].key {
+                        let diag = describe_missing_row_key(
+                            self.view(),
+                            instance,
+                            &element.id,
+                            &path[..d],
+                            path[d].region,
+                            want,
+                        );
+                        first_err.get_or_insert_with(|| vec![diag]);
+                    } else {
+                        let top_name = self.component_name(component);
+                        first_err.get_or_insert_with(|| {
+                            vec![format!(
+                                "`{}` is not there: the component on top is `{top_name}`, and `{}` is on {}",
+                                element.id,
+                                element.id,
+                                listed(&screens())
+                            )]
+                        });
+                    }
+                    failed = true;
                     break;
                 }
             }
-            if nested_hidden {
+            if failed {
                 continue;
             }
-            if !path.is_empty() && node_at(self.view(), instance, &path).is_none() {
-                let top_name = self.component_name(component);
-                first_err.get_or_insert_with(|| {
-                    vec![format!(
-                        "`{}` is not there: the component on top is `{top_name}`, and `{}` is on {}",
-                        element.id,
-                        element.id,
-                        listed(&screens())
-                    )]
-                });
+            for (guard_depth, side) in &on.nested_under {
+                if *guard_depth >= path.len()
+                    && let Some((side, showing)) =
+                        self.hidden(instance, &path, core::slice::from_ref(side))
+                {
+                    first_err.get_or_insert_with(|| vec![describe_under(&element.id, side, showing)]);
+                    failed = true;
+                    break;
+                }
+            }
+            if failed {
                 continue;
             }
             return Ok((on, instance));
@@ -3608,9 +3650,65 @@ fn path_of(on: &ElementOn) -> Vec<Step> {
         .iter()
         .map(|within| Step {
             region: within.region,
-            key: Key::Arm(within.arm),
+            key: match &within.key {
+                WithinKey::Arm(arm) => Key::Arm(*arm),
+                WithinKey::Row(key) => Key::Row(key.to_value()),
+            },
         })
         .collect()
+}
+
+fn format_row_key_value(value: &Value) -> String {
+    match value {
+        Value::Text(t) => RowKeyLiteral::Text(t.to_string()).format_primer(),
+        Value::Number(n) => RowKeyLiteral::number(n.get())
+            .map_or_else(|| format!("{}", n.get()), |k| k.format_primer()),
+        Value::Bool(b) => RowKeyLiteral::Bool(*b).format_primer(),
+        Value::Duration(ms) => RowKeyLiteral::Duration(*ms).format_primer(),
+        Value::Moment(ms) => format!("moment({ms})"),
+        other => format!("{other:?}"),
+    }
+}
+
+fn describe_missing_row_key(
+    view: &View,
+    instance: Instance,
+    element_id: &str,
+    parent_path: &[Step],
+    region: RegionId,
+    want: &Value,
+) -> String {
+    let want_text = format_row_key_value(want);
+    let present: Vec<String> = view
+        .of(instance)
+        .and_then(|held| {
+            let parent = if parent_path.is_empty() {
+                None
+            } else {
+                node_at(view, instance, parent_path)?.0
+            };
+            Some(
+                held.nested
+                    .iter()
+                    .filter(|n| n.parent == parent && n.step.region == region)
+                    .filter_map(|n| match &n.step.key {
+                        Key::Row(k) => Some(format!("`{}`", format_row_key_value(k))),
+                        Key::Arm(_) => None,
+                    })
+                    .collect(),
+            )
+        })
+        .unwrap_or_default();
+    if present.is_empty() {
+        format!(
+            "`{element_id}` with `key={want_text}` is not there: the `for` list has no rows"
+        )
+    } else {
+        format!(
+            "`{element_id}` with `key={want_text}` is not there: no row has key `{want_text}` (present keys: {})",
+            present.join(", ")
+        )
+    }
 }
 
 fn describe_under(element: &str, side: &IfSide, showing: Option<u32>) -> String {

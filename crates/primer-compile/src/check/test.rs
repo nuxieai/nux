@@ -80,9 +80,9 @@ use super::types::{bare, is_poison, poison};
 use super::headings::IdPlace;
 use super::{Checker, Cx, Item, Member, Site};
 use crate::checked::{
-    AsWritten, Call, CalledField, Chosen, Compared, ComponentId, ElementDecl, EnumId, FileId, ElementOn, Expr, ExprKind, ExternId, Field, GivenKey, Held, HeldPart, HeldRead, HostKey, Key, Leads,
-    Content, Read, ReadIs, SendId, SentField, ShapeId, ShownCase, TestDecl, TestDoes, TestElement, TestSettings, TestStepDecl, TextLine, Ty, Typed, Under,
-    UseDecl, ViewNode,
+    AsWritten, Call, CalledField, CheckedStep, Chosen, Compared, ComponentId, ElementDecl, EnumId, FileId, ElementOn, Expr, ExprKind, ExternId, Field, GivenKey, Held, HeldPart, HeldRead, HostKey, Key, Leads,
+    Content, Read, ReadIs, RowKeyLiteral, SendId, SentField, ShapeId, ShownCase, TestDecl, TestDoes, TestElement, TestSettings, TestStepDecl, TextLine, Ty, Typed, Under,
+    ViewNode,
 };
 use crate::limits::MAX_TEST_DEVICES;
 use crate::refusals::{self as ids, Edit, Raised, Remedy, Seen, WHOLE_FILE, Written};
@@ -117,12 +117,55 @@ enum AnswerAgainst {
     Stated(Vec<Ty>),
 }
 
-/// What a step's `id` names in a view: an element, the instance a use
-/// makes, or each row of a `for`, the instances its use makes.
-enum Target<'v> {
-    Element(&'v ElementDecl),
-    Use(&'v UseDecl),
-    Row,
+/// One descent step collected while walking a presented screen's view tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RawStep {
+    UseComponent { span: Span },
+    UseSlot { span: Span },
+    ForRow { span: Span, into_slot: bool },
+}
+
+/// One candidate match for a test step's targeted element `id` on a presented screen.
+struct Candidate {
+    screen: usize,
+    view: usize,
+    element: Span,
+    tag: syn::Name,
+    lines: Vec<TextLine>,
+    input: Option<(u32, bool)>,
+    has_swiperight: bool,
+    has_swipeleft: bool,
+    has_swipeup: bool,
+    has_swipedown: bool,
+    has_drag_timeline: bool,
+    scroll_axis: crate::checked::ScrollAxis,
+    scroll_snap: crate::checked::ScrollSnap,
+    focusable: bool,
+    steps: Vec<RawStep>,
+    scopes: Vec<String>,
+    under: Vec<(usize, usize, Under)>,
+    for_keys: Vec<Ty>,
+}
+
+/// Reason a candidate's enclosing `for` loops did not match `key=...`.
+enum KeyMismatch {
+    MissingKey,
+    OutsideFor,
+    WrongCount { expected: usize, got: usize, span: Span },
+    MomentUnsupported { span: Span },
+    BadEnumMember { span: Span, value: String, members: Vec<String> },
+    TypeMismatch { span: Span, expected: String, got: String },
+}
+
+/// Whether `want_scopes` appears in `cand_scopes` as an ordered subsequence.
+fn scopes_match(cand_scopes: &[String], want_scopes: &[syn::Text]) -> bool {
+    let mut iter = cand_scopes.iter();
+    for want in want_scopes {
+        if !iter.any(|s| s == &want.text) {
+            return false;
+        }
+    }
+    true
 }
 
 impl<'a> Checker<'a> {
@@ -650,9 +693,9 @@ impl<'a> Checker<'a> {
                     Some(TestDoes::Wait(*length))
                 }
             }
-            syn::Does::Tap { id, twice: false } => self.tapped(file, presented, id),
-            syn::Does::Tap { id, twice: true } => self.tapped_twice(file, presented, id),
-            syn::Does::Press(id) => self.pressed(file, presented, id),
+            syn::Does::Tap { target, twice: false } => self.tapped(file, presented, target, is_take),
+            syn::Does::Tap { target, twice: true } => self.tapped_twice(file, presented, target, is_take),
+            syn::Does::Press(target) => self.pressed(file, presented, target, is_take),
             syn::Does::PressKey(key) => {
                 if is_take {
                     self.refuse(
@@ -667,7 +710,7 @@ impl<'a> Checker<'a> {
                 self.meter.charge(key.text.len());
                 Some(TestDoes::PressKey(key.text.clone()))
             }
-            syn::Does::Focus(id) => {
+            syn::Does::Focus(target) => {
                 if is_take {
                     self.refuse(
                         file,
@@ -678,9 +721,9 @@ impl<'a> Checker<'a> {
                     );
                     return None;
                 }
-                self.focused_step(file, presented, id, true)
+                self.focused_step(file, presented, target, true, is_take)
             }
-            syn::Does::Blur(id) => {
+            syn::Does::Blur(target) => {
                 if is_take {
                     self.refuse(
                         file,
@@ -691,11 +734,11 @@ impl<'a> Checker<'a> {
                     );
                     return None;
                 }
-                self.focused_step(file, presented, id, false)
+                self.focused_step(file, presented, target, false, is_take)
             }
-            syn::Does::Type { id, typed } => self.typed_step(file, presented, id, typed),
-            syn::Does::Slide { id, value } => self.slide_step(file, presented, id, *value),
-            syn::Does::Select { id, value } => self.select_step(file, presented, id, value),
+            syn::Does::Type { target, typed } => self.typed_step(file, presented, target, typed, is_take),
+            syn::Does::Slide { target, value } => self.slide_step(file, presented, target, *value, is_take),
+            syn::Does::Select { target, value } => self.select_step(file, presented, target, value, is_take),
             syn::Does::AppCloses => Some(TestDoes::AppCloses),
             syn::Does::AppOpens => Some(TestDoes::AppOpens),
             syn::Does::Offline => Some(TestDoes::Offline),
@@ -710,11 +753,11 @@ impl<'a> Checker<'a> {
             syn::Does::Fails { send, code, fields } => self.fails(site, file, send, code.as_ref(), kept_fields(fields), None),
             syn::Does::Swipe => self.swipe_step(file, step.span).then_some(TestDoes::Swipe),
             syn::Does::SwipeBack => Some(TestDoes::SwipeBack),
-            syn::Does::SwipeElement { id, direction, share } => self.swiped_element(file, presented, id, *direction, *share),
-            syn::Does::Flick { id, direction } => self.flicked(file, presented, id, *direction),
-            syn::Does::Scroll { id, x, y } => self.scrolled(file, presented, id, *x, *y),
-            syn::Does::ScrollTo { id, target } => self.scrolled_to(file, presented, id, *target),
-            syn::Does::Drag { id, x, y } => self.dragged(file, presented, id, *x, *y),
+            syn::Does::SwipeElement { target, direction, share } => self.swiped_element(file, presented, target, *direction, *share, is_take),
+            syn::Does::Flick { target, direction } => self.flicked(file, presented, target, *direction, is_take),
+            syn::Does::Scroll { target, x, y } => self.scrolled(file, presented, target, *x, *y, is_take),
+            syn::Does::ScrollTo { element, target } => self.scrolled_to(file, presented, element, *target, is_take),
+            syn::Does::Drag { target, x, y } => self.dragged(file, presented, target, *x, *y, is_take),
             syn::Does::PullSheet { x, y } => (self.root_unsure() || self.pull_sheet_step(file, step.span)).then_some(TestDoes::PullSheet { x: *x, y: *y }),
             syn::Does::Back => Some(TestDoes::Back),
             syn::Does::Navigate { address, refused } => self.navigate_step(root, file, step.span, address, *refused),
@@ -726,11 +769,11 @@ impl<'a> Checker<'a> {
             syn::Does::ExpectState { read, equal, value } => self.expected_state(root, file, site, step.span, read, *equal, value),
             syn::Does::ExpectSaved { read, equal, value } => self.expected_saved(root, file, site, read, *equal, value),
             syn::Does::ExpectAsked { not, ask } => self.expected_asked(file, site, *not, ask),
-            syn::Does::ExpectText { id, value } => self.expected_text(file, presented, id, value),
-            syn::Does::ExpectHas(id) => self.test_element(file, presented, id).map(TestDoes::ExpectHas),
-            syn::Does::ExpectMissing(id) => self.test_element(file, presented, id).map(TestDoes::ExpectMissing),
+            syn::Does::ExpectText { target, value } => self.expected_text(file, presented, target, value, is_take),
+            syn::Does::ExpectHas(target) => self.test_element(file, presented, target, is_take).map(TestDoes::ExpectHas),
+            syn::Does::ExpectMissing(target) => self.test_element(file, presented, target, is_take).map(TestDoes::ExpectMissing),
             syn::Does::ExpectFocused(None) => Some(TestDoes::ExpectFocused(None)),
-            syn::Does::ExpectFocused(Some(id)) => self.test_element(file, presented, id).map(|el| TestDoes::ExpectFocused(Some(el))),
+            syn::Does::ExpectFocused(Some(target)) => self.test_element(file, presented, target, is_take).map(|el| TestDoes::ExpectFocused(Some(el))),
             syn::Does::ExpectSent { send, fields, paths } => {
                 let (send, fields) = self.expected_sent(site, file, send, kept_fields(fields), kept_paths(paths), None)?;
                 Some(TestDoes::ExpectSent { send, fields })
@@ -1987,126 +2030,437 @@ impl<'a> Checker<'a> {
     /// step carries; `expect text` also reads the lines
     /// [`Self::text_lines`] reads.
     ///
-    /// The `id` is at most a name long (the reader holds it to that), so
-    /// each lookup of it, one for each component presented, is one unit; each
-    /// view it is found in is walked once.
-    fn test_element(&mut self, file: usize, presented: &[usize], id: &'a syn::Text) -> Option<TestElement> {
-        let mut on = Vec::new();
-        // Whether a presented component's view gave the `id` to an element
-        // a refusal then left out of the view (a side of an `if` that holds
-        // two): the mistake is refused there already.
-        let mut left_out = false;
-        for component in self.meter.each(presented.iter().copied()) {
-            let Some(info) = self.components.get(component) else { continue };
-            match info.ids.get(id.text.as_str()) {
-                None => continue,
-                Some(IdPlace::Tag { tag, .. } | IdPlace::HostTag { tag, .. }) => {
-                    let tag = tag.clone();
-                    self.step_names_tag(file, id, &tag);
-                    return None;
-                }
-                Some(_) => {}
-            }
-            let mut under = Vec::new();
-            let mut slot_uses = Vec::new();
-            let (element, view, slot_use_count, uses) = match self.find_element(&info.view, &id.text, &mut under, &mut slot_uses) {
-                Some(Target::Element(element)) => {
-                    let count = slot_uses.len();
-                    (element, component, count, slot_uses)
-                }
-                Some(Target::Use(used)) => {
-                    // Whether a component on the way had a line the
-                    // reader refused, which may be where the top of its
-                    // view is: the mistake is refused there already.
-                    let refused_in_part = core::cell::Cell::new(false);
-                    let lead = crate::checked::leads(
-                        self.meter,
-                        |at| {
-                            if self.incomplete_component(at) {
-                                refused_in_part.set(true);
-                            }
-                            self.components.get(at).map(|info| info.view.as_slice())
-                        },
-                        used,
-                    );
-                    if refused_in_part.get() {
-                        return None;
-                    }
-                    match lead {
-                        Leads::Element(element, view, mut lead_uses) => {
-                            let count = slot_uses.len();
-                            slot_uses.append(&mut lead_uses);
-                            (element, view, count, slot_uses)
-                        }
-                        // Refused where the use is (`view.use_one_root` for `NoElement`,
-                        // `view.uses_itself` for `Cycle`), or as `limit.work`.
-                        Leads::NoElement | Leads::Cycle | Leads::Spent => return None,
-                    }
-                }
-                Some(Target::Row) => {
-                    if !self.incomplete_component(component) {
-                        self.step_names_row(file, id);
-                    }
-                    return None;
-                }
-                None => {
-                    left_out = true;
-                    continue;
-                }
-            };
-            let lines = self.text_lines(element);
-            // An `input` refused in part takes any text and any key: what
-            // was refused is the refusal.
-            let input = (element.tag.text == words::INPUT)
-                .then(|| element.input.as_ref().map_or((words::MAXLENGTH_MOST, true), |input| (input.maxlength, input.submit.is_some())));
-            let has_swiperight = element.swiperight.is_some();
-            let has_swipeleft = element.swipeleft.is_some();
-            let has_swipeup = element.swipeup.is_some();
-            let has_swipedown = element.swipedown.is_some();
-            let has_drag_timeline = element.drag_timeline.is_some();
-            let scroll_axis = element.scroll_axis;
-            let scroll_snap = element.scroll.as_ref().map_or(crate::checked::ScrollSnap::None, |s| s.snap);
-            let focusable = matches!(
-                element.tag.text.as_str(),
-                words::INPUT | words::BUTTON | words::TOGGLE | words::SLIDER | words::SELECT
+    /// Resolves `"<id>" [in "<scope>" ...] [key=<lit>[, <lit>...]]` across all
+    /// presented screen components, descending into nested `Use` components and
+    /// keyed `For` loops (both inline and component-row) with filter-first
+    /// matching (`in` scopes → `key=` compatibility → per-screen ambiguity).
+    fn test_element(&mut self, file: usize, presented: &[usize], target: &'a syn::ElementTarget, is_take: bool) -> Option<TestElement> {
+        let id = &target.id;
+        // 0. `take` recordings lower into PRMR v4 bare-ID steps, so qualified
+        //    `in` / `key=` selectors are refused with `test.qualified_in_take`.
+        if is_take && (!target.scopes.is_empty() || !target.keys.is_empty()) {
+            let at = target
+                .scopes
+                .first()
+                .map(|s| s.span)
+                .or_else(|| target.keys.first().map(|k| k.span))
+                .unwrap_or(id.span);
+            let message = "`in` and `key=` selectors are supported in `test` blocks, not in `take` recordings".to_owned();
+            let fix = Remedy::written(
+                Written::QualifiedInTake,
+                "Use a unique bare element `id` in `take`, or move this qualified step into a `test` block.".to_owned(),
             );
-            on.push(ElementOn {
-                component: ComponentId(component),
-                uses,
-                slot_uses: slot_use_count,
-                view: ComponentId(view),
-                element: element.span,
-                tag: element.tag.clone(),
-                under,
-                lines,
-                input,
-                has_swiperight,
-                has_swipeleft,
-                has_swipeup,
-                has_swipedown,
-                has_drag_timeline,
-                scroll_axis,
-                scroll_snap,
-                focusable,
-            });
-        }
-        // A line the reader refused, in the root's routes or in a component
-        // they present, may be where the element is.
-        if on.is_empty() && (left_out || self.read_refused && self.may_hold_id()) {
+            self.refuse(file, at, ids::TEST_QUALIFIED_IN_TAKE, message, fix);
             return None;
         }
-        if on.is_empty() {
+
+        let mut candidates: Vec<Candidate> = Vec::new();
+        let mut left_out = false;
+        let mut refused_in_part = false;
+        let mut tag_hit: Option<String> = None;
+        let mut visited_ids: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
+        for component in self.meter.each(presented.iter().copied()) {
+            let Some(info) = self.components.get(component) else { continue };
+            let mut active_comps = vec![component];
+            let mut steps = Vec::new();
+            let mut scopes = Vec::new();
+            let mut under = Vec::new();
+            let mut for_keys = Vec::new();
+            self.note_component_ids(component, &id.text, &mut visited_ids, &mut tag_hit, &mut left_out);
+            self.collect_candidates(
+                component,
+                component,
+                &info.view,
+                &id.text,
+                &mut active_comps,
+                &mut steps,
+                &mut scopes,
+                &mut under,
+                &mut for_keys,
+                &mut candidates,
+                &mut refused_in_part,
+                &mut left_out,
+                &mut tag_hit,
+                &mut visited_ids,
+            );
+        }
+
+        // 1. Existence check.
+        if candidates.is_empty() {
+            if let Some(tag) = tag_hit {
+                self.step_names_tag(file, id, &tag);
+                return None;
+            }
+            if left_out || refused_in_part || (self.read_refused && self.may_hold_id()) {
+                return None;
+            }
             self.unknown_id(file, presented, id);
             return None;
         }
+
+        // In `take`, bare-ID PRMR v4 playback cannot distinguish a standalone
+        // element from a `for` row sharing the same `id` on the same screen, so
+        // check per-screen ambiguity across all raw candidates BEFORE key-depth
+        // filtering.
+        if is_take && !self.check_screen_ambiguity(file, id, &candidates, true) {
+            return None;
+        }
+
+        // 2. Scope filter (`in "<scope>"` ordered subsequence match).
+        let scoped: Vec<Candidate> = if target.scopes.is_empty() {
+            candidates
+        } else {
+            let pre_scope_labels: Vec<String> = {
+                let mut seen = std::collections::BTreeSet::new();
+                for cand in &candidates {
+                    if !cand.scopes.is_empty() {
+                        let chain = cand
+                            .scopes
+                            .iter()
+                            .map(|s| format!("\"{s}\""))
+                            .collect::<Vec<_>>()
+                            .join(" -> ");
+                        seen.insert(chain);
+                    }
+                }
+                seen.into_iter().collect()
+            };
+            let matched: Vec<Candidate> = candidates
+                .into_iter()
+                .filter(|cand| scopes_match(&cand.scopes, &target.scopes))
+                .collect();
+            if matched.is_empty() {
+                let bad_scope = &target.scopes[0];
+                let avail = if pre_scope_labels.is_empty() {
+                    format!("`{}` has no enclosing component `id` scopes", id.text)
+                } else {
+                    format!(
+                        "available enclosing scopes for `{}`: {}",
+                        id.text,
+                        pre_scope_labels.join(", ")
+                    )
+                };
+                let message = format!(
+                    "no `{}` sits inside scope `{}`; {avail}",
+                    id.text, bad_scope.text
+                );
+                let fix = Remedy::written(
+                    Written::UnknownScope,
+                    "Use one of the enclosing component `id`s above, or add `id=\"...\"` to the enclosing component use.".to_owned(),
+                );
+                self.refuse(file, bad_scope.span, ids::TEST_UNKNOWN_SCOPE, message, fix);
+                return None;
+            }
+            matched
+        };
+
+        // 3. Key compatibility filter (`key=<lit>[, <lit>...]`).
+        let mut compatible: Vec<(Candidate, Vec<RowKeyLiteral>)> = Vec::new();
+        let mut mismatches: Vec<KeyMismatch> = Vec::new();
+        let any_inside_for = scoped.iter().any(|c| !c.for_keys.is_empty());
+        let all_outside_for = scoped.iter().all(|c| c.for_keys.is_empty());
+        for cand in scoped {
+            match self.match_keys(&cand.for_keys, &target.keys) {
+                Ok(keys) => compatible.push((cand, keys)),
+                Err(mismatch) => mismatches.push(mismatch),
+            }
+        }
+        if compatible.is_empty() {
+            if target.keys.is_empty() && any_inside_for {
+                if !refused_in_part {
+                    self.step_names_row(file, id);
+                }
+                return None;
+            }
+            if !target.keys.is_empty() && all_outside_for {
+                let at = target.keys[0].span;
+                let message = format!(
+                    "`key=` was written for `{}`, which is not inside a `{}` loop",
+                    id.text, words::FOR
+                );
+                let fix = Remedy::written(
+                    Written::KeyOutsideFor,
+                    format!("Remove `key=...` from this step, or place `{}` inside a keyed `{}` loop.", id.text, words::FOR),
+                );
+                self.refuse(file, at, ids::TEST_KEY_OUTSIDE_FOR, message, fix);
+                return None;
+            }
+            // Type / count / enum-member / moment mismatch.
+            let first = mismatches.into_iter().find(|m| !matches!(m, KeyMismatch::MissingKey | KeyMismatch::OutsideFor));
+            match first {
+                Some(KeyMismatch::WrongCount { expected, got, span }) => {
+                    let message = format!(
+                        "`{}` sits inside {expected} nested `{}` loop(s), so `key=` expects {expected} literal(s), found {got}",
+                        id.text, words::FOR
+                    );
+                    let fix = Remedy::written(
+                        Written::KeyTypeMismatch,
+                        format!("Write {expected} comma-separated literal key(s) matching each enclosing `{}` loop, outermost first.", words::FOR),
+                    );
+                    self.refuse(file, span, ids::TEST_KEY_TYPE_MISMATCH, message, fix);
+                }
+                Some(KeyMismatch::MomentUnsupported { span }) => {
+                    let message = format!(
+                        "`{}` is inside a `{}` keyed by `moment`, which cannot be written as a `key=` literal",
+                        id.text, words::FOR
+                    );
+                    let fix = Remedy::written(
+                        Written::KeyTypeMismatch,
+                        "Key the `for` loop by a `string`, `enum`, `number`, `boolean`, or `duration` field to target a row with `key=`.".to_owned(),
+                    );
+                    self.refuse(file, span, ids::TEST_KEY_TYPE_MISMATCH, message, fix);
+                }
+                Some(KeyMismatch::BadEnumMember { span, value, members }) => {
+                    let choices = members.iter().map(|m| format!("`\"{m}\"`")).collect::<Vec<_>>().join(", ");
+                    let message = format!(
+                        "`\"{value}\"` is not a member of the enclosing `{}` key enum (expected one of {choices})",
+                        words::FOR
+                    );
+                    let fix = Remedy::written(
+                        Written::KeyTypeMismatch,
+                        format!("Use one of the declared enum members: {choices}."),
+                    );
+                    self.refuse(file, span, ids::TEST_KEY_TYPE_MISMATCH, message, fix);
+                }
+                Some(KeyMismatch::TypeMismatch { span, expected, got }) => {
+                    let message = format!(
+                        "`key=` literal has type `{got}`, but the enclosing `{}` loop's `key=` has type `{expected}`",
+                        words::FOR
+                    );
+                    let fix = Remedy::written(
+                        Written::KeyTypeMismatch,
+                        format!("Write a `{expected}` literal in `key=` to match the `{}` loop.", words::FOR),
+                    );
+                    self.refuse(file, span, ids::TEST_KEY_TYPE_MISMATCH, message, fix);
+                }
+                _ => {
+                    self.step_names_row(file, id);
+                }
+            }
+            return None;
+        }
+
+        // 4. Per-screen ambiguity check among compatible candidates.
+        let compat_refs: Vec<&Candidate> = compatible.iter().map(|(c, _)| c).collect();
+        if !self.check_screen_ambiguity_refs(file, id, &compat_refs, false) {
+            return None;
+        }
+
+        // 5. Lower compatible candidates into `ElementOn` entries.
+        let element_keys = compatible.first().map(|(_, k)| k.clone()).unwrap_or_default();
+        let mut on = Vec::with_capacity(compatible.len());
+        for (cand, resolved_keys) in compatible {
+            let mut key_idx = 0usize;
+            let mut steps = Vec::with_capacity(cand.steps.len());
+            for raw in cand.steps {
+                match raw {
+                    RawStep::UseComponent { span } => steps.push(CheckedStep::UseComponent { span }),
+                    RawStep::UseSlot { span } => steps.push(CheckedStep::UseSlot { span }),
+                    RawStep::ForRow { span, into_slot } => {
+                        let key = resolved_keys.get(key_idx).cloned().unwrap_or_else(|| RowKeyLiteral::Text(String::new()));
+                        key_idx = key_idx.saturating_add(1);
+                        steps.push(CheckedStep::ForRow { span, key, into_slot });
+                    }
+                }
+            }
+            let under = cand
+                .under
+                .into_iter()
+                .map(|(depth, comp, u)| (depth, ComponentId(comp), u))
+                .collect();
+            on.push(ElementOn {
+                component: ComponentId(cand.screen),
+                steps,
+                view: ComponentId(cand.view),
+                element: cand.element,
+                tag: cand.tag,
+                under,
+                lines: cand.lines,
+                input: cand.input,
+                has_swiperight: cand.has_swiperight,
+                has_swipeleft: cand.has_swipeleft,
+                has_swipeup: cand.has_swipeup,
+                has_swipedown: cand.has_swipedown,
+                has_drag_timeline: cand.has_drag_timeline,
+                scroll_axis: cand.scroll_axis,
+                scroll_snap: cand.scroll_snap,
+                focusable: cand.focusable,
+            });
+        }
         self.meter.charge(id.text.len());
-        Some(TestElement { id: id.clone(), on })
+        let scopes = target.scopes.iter().map(|s| s.text.clone()).collect();
+        Some(TestElement { id: id.clone(), scopes, keys: element_keys, on })
+    }
+
+    fn note_component_ids(
+        &self,
+        comp: usize,
+        id: &str,
+        visited_ids: &mut std::collections::HashSet<usize>,
+        tag_hit: &mut Option<String>,
+        left_out: &mut bool,
+    ) {
+        if !visited_ids.insert(comp) {
+            return;
+        }
+        let Some(info) = self.components.get(comp) else { return };
+        match info.ids.get(id) {
+            Some(IdPlace::Tag { tag, .. } | IdPlace::HostTag { tag, .. }) => {
+                if tag_hit.is_none() {
+                    *tag_hit = Some(tag.clone());
+                }
+            }
+            Some(_) => {
+                *left_out = true;
+            }
+            None => {}
+        }
+    }
+
+    fn check_screen_ambiguity(&mut self, file: usize, id: &'a syn::Text, candidates: &[Candidate], is_take: bool) -> bool {
+        let refs: Vec<&Candidate> = candidates.iter().collect();
+        self.check_screen_ambiguity_refs(file, id, &refs, is_take)
+    }
+
+    fn check_screen_ambiguity_refs(&mut self, file: usize, id: &'a syn::Text, candidates: &[&Candidate], is_take: bool) -> bool {
+        let mut by_screen: std::collections::BTreeMap<usize, Vec<&Candidate>> = std::collections::BTreeMap::new();
+        for cand in candidates {
+            by_screen.entry(cand.screen).or_default().push(*cand);
+        }
+        for (screen, group) in by_screen {
+            if group.len() > 1 {
+                let screen_name = self.components.get(screen).map_or("?", |c| c.syntax.name.text.as_str());
+                let distinct_scopes: Vec<String> = {
+                    let mut seen = std::collections::BTreeSet::new();
+                    for cand in &group {
+                        if !cand.scopes.is_empty() {
+                            let s = cand
+                                .scopes
+                                .iter()
+                                .map(|n| format!("`in \"{n}\"`"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            seen.insert(s);
+                        }
+                    }
+                    seen.into_iter().collect()
+                };
+                let (message, fix_text) = if is_take {
+                    (
+                        format!(
+                            "`{}` matches {} elements on `{screen_name}`, and a `take` step requires a unique `id` on each screen",
+                            id.text,
+                            group.len()
+                        ),
+                        "Give each element on the screen a distinct `id`, or write the disambiguated assertion in a `test` block.".to_owned(),
+                    )
+                } else if distinct_scopes.len() >= group.len() {
+                    (
+                        format!(
+                            "`{}` matches {} elements on `{screen_name}` ({})",
+                            id.text,
+                            group.len(),
+                            distinct_scopes.join(", ")
+                        ),
+                        format!("Narrow the step with one of: {}.", distinct_scopes.join(", ")),
+                    )
+                } else {
+                    (
+                        format!(
+                            "`{}` matches {} elements on `{screen_name}`",
+                            id.text,
+                            group.len()
+                        ),
+                        "Add a distinct `id=\"...\"` to each enclosing component use and disambiguate with `in \"<scope>\"`.".to_owned(),
+                    )
+                };
+                let fix = Remedy::written(Written::AmbiguousId, fix_text);
+                self.refuse(file, id.span, ids::TEST_AMBIGUOUS_ID, message, fix);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn match_keys(&self, for_keys: &[Ty], want_keys: &[syn::PlainKey]) -> Result<Vec<RowKeyLiteral>, KeyMismatch> {
+        if for_keys.len() != want_keys.len() {
+            if want_keys.is_empty() {
+                return Err(KeyMismatch::MissingKey);
+            }
+            if for_keys.is_empty() {
+                return Err(KeyMismatch::OutsideFor);
+            }
+            return Err(KeyMismatch::WrongCount {
+                expected: for_keys.len(),
+                got: want_keys.len(),
+                span: want_keys[0].span,
+            });
+        }
+        let mut out = Vec::with_capacity(want_keys.len());
+        for (ty, plain) in for_keys.iter().zip(want_keys.iter()) {
+            match (ty, &plain.kind) {
+                (Ty::Moment, _) => {
+                    return Err(KeyMismatch::MomentUnsupported { span: plain.span });
+                }
+                (Ty::Text, syn::PlainKeyKind::Text(s)) => {
+                    out.push(RowKeyLiteral::Text(s.clone()));
+                }
+                (Ty::Enum(enum_id), syn::PlainKeyKind::Text(s)) => {
+                    if self.member_of(*enum_id, s).is_some() {
+                        out.push(RowKeyLiteral::Text(s.clone()));
+                    } else {
+                        return Err(KeyMismatch::BadEnumMember {
+                            span: plain.span,
+                            value: s.clone(),
+                            members: self.written_members(*enum_id).to_vec(),
+                        });
+                    }
+                }
+                (Ty::Number, syn::PlainKeyKind::Number(n)) => match RowKeyLiteral::number(*n) {
+                    Some(lit) => out.push(lit),
+                    None => {
+                        return Err(KeyMismatch::TypeMismatch {
+                            span: plain.span,
+                            expected: "number".to_owned(),
+                            got: "non-finite number".to_owned(),
+                        });
+                    }
+                },
+                (Ty::Boolean, syn::PlainKeyKind::Bool(b)) => {
+                    out.push(RowKeyLiteral::Bool(*b));
+                }
+                (Ty::Duration, syn::PlainKeyKind::Duration { duration, negative }) => {
+                    out.push(RowKeyLiteral::from_duration(duration, *negative));
+                }
+                (expected_ty, got_kind) => {
+                    let expected = match expected_ty {
+                        Ty::Text => "string".to_owned(),
+                        Ty::Enum(_) => "enum".to_owned(),
+                        Ty::Number => "number".to_owned(),
+                        Ty::Boolean => "boolean".to_owned(),
+                        Ty::Duration => "duration".to_owned(),
+                        other => format!("{other:?}"),
+                    };
+                    let got = match got_kind {
+                        syn::PlainKeyKind::Text(_) => "string",
+                        syn::PlainKeyKind::Number(_) => "number",
+                        syn::PlainKeyKind::Bool(_) => "boolean",
+                        syn::PlainKeyKind::Duration { .. } => "duration",
+                    }
+                    .to_owned();
+                    return Err(KeyMismatch::TypeMismatch { span: plain.span, expected, got });
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// `tap "id"`: the element, never an `input`, which is typed into
     /// (`test.tap_input`).
-    fn tapped(&mut self, file: usize, presented: &[usize], id: &'a syn::Text) -> Option<TestDoes> {
-        let element = self.test_element(file, presented, id)?;
+    fn tapped(&mut self, file: usize, presented: &[usize], target: &'a syn::ElementTarget, is_take: bool) -> Option<TestDoes> {
+        let element = self.test_element(file, presented, target, is_take)?;
+        let id = &target.id;
         if let Some(on) = self.meter.each(&element.on).find(|on| on.input.is_some()) {
             let message = format!("`{}` is an `{}`, so a tap on it starts typing and runs no action", id.text, words::INPUT);
             self.on_element(file, id, on, ids::TEST_TAP_INPUT, message);
@@ -2116,8 +2470,9 @@ impl<'a> Checker<'a> {
     }
 
     /// `tap "id" twice`: the element, never an `input` (`test.tap_input`).
-    fn tapped_twice(&mut self, file: usize, presented: &[usize], id: &'a syn::Text) -> Option<TestDoes> {
-        let element = self.test_element(file, presented, id)?;
+    fn tapped_twice(&mut self, file: usize, presented: &[usize], target: &'a syn::ElementTarget, is_take: bool) -> Option<TestDoes> {
+        let element = self.test_element(file, presented, target, is_take)?;
+        let id = &target.id;
         if let Some(on) = self.meter.each(&element.on).find(|on| on.input.is_some()) {
             let message = format!("`{}` is an `{}`, so tapping it starts typing and runs no action", id.text, words::INPUT);
             self.on_element(file, id, on, ids::TEST_TAP_INPUT, message);
@@ -2128,8 +2483,9 @@ impl<'a> Checker<'a> {
 
     /// `press "id"`: long press on the element, never an `input`
     /// (`test.tap_input`).
-    fn pressed(&mut self, file: usize, presented: &[usize], id: &'a syn::Text) -> Option<TestDoes> {
-        let element = self.test_element(file, presented, id)?;
+    fn pressed(&mut self, file: usize, presented: &[usize], target: &'a syn::ElementTarget, is_take: bool) -> Option<TestDoes> {
+        let element = self.test_element(file, presented, target, is_take)?;
+        let id = &target.id;
         if let Some(on) = self.meter.each(&element.on).find(|on| on.input.is_some()) {
             let message = format!("`{}` is an `{}`, so pressing it starts typing and runs no action", id.text, words::INPUT);
             self.on_element(file, id, on, ids::TEST_TAP_INPUT, message);
@@ -2140,8 +2496,9 @@ impl<'a> Checker<'a> {
 
     /// `focus "<id>"` / `blur "<id>"`: resolves the control and checks it is
     /// a built-in focusable control (`input`, `button`, `toggle`, `slider`, `select`).
-    fn focused_step(&mut self, file: usize, presented: &[usize], id: &'a syn::Text, focus: bool) -> Option<TestDoes> {
-        let element = self.test_element(file, presented, id)?;
+    fn focused_step(&mut self, file: usize, presented: &[usize], target: &'a syn::ElementTarget, focus: bool, is_take: bool) -> Option<TestDoes> {
+        let element = self.test_element(file, presented, target, is_take)?;
+        let id = &target.id;
         if !self.meter.each(&element.on).any(|on| on.focusable || self.incomplete_component(on.view.0)) {
             if let Some(on) = element.on.first() {
                 let verb = if focus { words::FOCUS } else { words::BLUR };
@@ -2164,10 +2521,12 @@ impl<'a> Checker<'a> {
         &mut self,
         file: usize,
         presented: &[usize],
-        id: &'a syn::Text,
+        target: &'a syn::ElementTarget,
         direction: SwipeDirection,
         share: Option<(f64, Span)>,
+        is_take: bool,
     ) -> Option<TestDoes> {
+        let id = &target.id;
         let share_value = match share {
             Some((value, span)) => {
                 if !value.is_finite() || value <= 0.0 || value > 1.0 {
@@ -2179,7 +2538,7 @@ impl<'a> Checker<'a> {
             }
             None => take_clock::DEFAULT_SWIPE_SHARE,
         };
-        let element = self.test_element(file, presented, id)?;
+        let element = self.test_element(file, presented, target, is_take)?;
         let (attr, side) = match direction {
             SwipeDirection::Right => (words::SWIPERIGHT, "right"),
             SwipeDirection::Left => (words::SWIPELEFT, "left"),
@@ -2220,15 +2579,16 @@ impl<'a> Checker<'a> {
     }
 
     /// `flick "<id>" up|down|left|right`: resolves the element.
-    fn flicked(&mut self, file: usize, presented: &[usize], id: &'a syn::Text, direction: SwipeDirection) -> Option<TestDoes> {
-        let element = self.test_element(file, presented, id)?;
+    fn flicked(&mut self, file: usize, presented: &[usize], target: &'a syn::ElementTarget, direction: SwipeDirection, is_take: bool) -> Option<TestDoes> {
+        let element = self.test_element(file, presented, target, is_take)?;
         Some(TestDoes::Flick { element, direction })
     }
 
     /// `scroll "<id>" by <x> <y>`: resolves the element and checks it is
     /// a `scroll` (`step.scroll_target`).
-    fn scrolled(&mut self, file: usize, presented: &[usize], id: &'a syn::Text, x: f64, y: f64) -> Option<TestDoes> {
-        let element = self.test_element(file, presented, id)?;
+    fn scrolled(&mut self, file: usize, presented: &[usize], target: &'a syn::ElementTarget, x: f64, y: f64, is_take: bool) -> Option<TestDoes> {
+        let element = self.test_element(file, presented, target, is_take)?;
+        let id = &target.id;
         let any_scroll = self.meter.each(&element.on).any(|on| on.tag.text == words::SCROLL || self.incomplete_component(on.view.0));
         if !any_scroll {
             if let Some(first) = element.on.first() {
@@ -2242,8 +2602,9 @@ impl<'a> Checker<'a> {
 
     /// `scroll "<id>" to <target>`: resolves the element and checks it is
     /// a `scroll` (`step.scroll_target`).
-    fn scrolled_to(&mut self, file: usize, presented: &[usize], id: &'a syn::Text, target: f64) -> Option<TestDoes> {
-        let element = self.test_element(file, presented, id)?;
+    fn scrolled_to(&mut self, file: usize, presented: &[usize], target_el: &'a syn::ElementTarget, target: f64, is_take: bool) -> Option<TestDoes> {
+        let element = self.test_element(file, presented, target_el, is_take)?;
+        let id = &target_el.id;
         let any_scroll = self.meter.each(&element.on).any(|on| on.tag.text == words::SCROLL || self.incomplete_component(on.view.0));
         if !any_scroll {
             if let Some(first) = element.on.first() {
@@ -2257,8 +2618,9 @@ impl<'a> Checker<'a> {
 
     /// `drag "<id>" by <x> <y>`: resolves the element and checks it has
     /// `-primer-drag-timeline=` (`step.drag_target`).
-    fn dragged(&mut self, file: usize, presented: &[usize], id: &'a syn::Text, x: f64, y: f64) -> Option<TestDoes> {
-        let element = self.test_element(file, presented, id)?;
+    fn dragged(&mut self, file: usize, presented: &[usize], target: &'a syn::ElementTarget, x: f64, y: f64, is_take: bool) -> Option<TestDoes> {
+        let element = self.test_element(file, presented, target, is_take)?;
+        let id = &target.id;
         let any_drag = self.meter.each(&element.on).any(|on| on.has_drag_timeline || self.incomplete_component(on.view.0));
         if !any_drag {
             if let Some(first) = element.on.first() {
@@ -2275,7 +2637,8 @@ impl<'a> Checker<'a> {
     /// on every component that has it (`test.typed_length`), or Return, the
     /// one key (`test.key`), into an `input` with a `submit=`
     /// (`test.no_submit`).
-    fn typed_step(&mut self, file: usize, presented: &[usize], id: &'a syn::Text, typed: &'a syn::Typed) -> Option<TestDoes> {
+    fn typed_step(&mut self, file: usize, presented: &[usize], target: &'a syn::ElementTarget, typed: &'a syn::Typed, is_take: bool) -> Option<TestDoes> {
+        let id = &target.id;
         if let syn::Typed::Key(key) = typed {
             self.meter.charge(key.text.len());
             if key.text != words::ENTER {
@@ -2284,7 +2647,7 @@ impl<'a> Checker<'a> {
                 return None;
             }
         }
-        let element = self.test_element(file, presented, id)?;
+        let element = self.test_element(file, presented, target, is_take)?;
         if let Some(on) = self.meter.each(&element.on).find(|on| on.input.is_none()) {
             let message = format!("`{}` is a `{}`, and only an `{}` takes typed text", id.text, on.tag.text, words::INPUT);
             self.on_element(file, id, on, ids::TEST_TYPE_TARGET, message);
@@ -2318,8 +2681,9 @@ impl<'a> Checker<'a> {
     }
 
     /// `slide "vol" 75`: sets a `slider` to `value`.
-    fn slide_step(&mut self, file: usize, presented: &[usize], id: &'a syn::Text, value: (f64, Span)) -> Option<TestDoes> {
-        let element = self.test_element(file, presented, id)?;
+    fn slide_step(&mut self, file: usize, presented: &[usize], target: &'a syn::ElementTarget, value: (f64, Span), is_take: bool) -> Option<TestDoes> {
+        let element = self.test_element(file, presented, target, is_take)?;
+        let id = &target.id;
         if let Some(on) = self.meter.each(&element.on).find(|on| on.tag.text != words::SLIDER) {
             let message = format!("`{}` is a `{}`, and only a `{}` takes `{}`", id.text, on.tag.text, words::SLIDER, words::SLIDE);
             self.on_element(file, id, on, ids::TEST_TYPE_TARGET, message);
@@ -2329,8 +2693,9 @@ impl<'a> Checker<'a> {
     }
 
     /// `select "plan" "pro"`: chooses an option on a `select`.
-    fn select_step(&mut self, file: usize, presented: &[usize], id: &'a syn::Text, value: &'a syn::Text) -> Option<TestDoes> {
-        let element = self.test_element(file, presented, id)?;
+    fn select_step(&mut self, file: usize, presented: &[usize], target: &'a syn::ElementTarget, value: &'a syn::Text, is_take: bool) -> Option<TestDoes> {
+        let element = self.test_element(file, presented, target, is_take)?;
+        let id = &target.id;
         if let Some(on) = self.meter.each(&element.on).find(|on| on.tag.text != words::SELECT) {
             let message = format!("`{}` is a `{}`, and only a `{}` takes `{}`", id.text, on.tag.text, words::SELECT, words::SELECT);
             self.on_element(file, id, on, ids::TEST_TYPE_TARGET, message);
@@ -2355,115 +2720,441 @@ impl<'a> Checker<'a> {
         Seen { file, at: on.tag.span, note: format!("`{}` is written here", id.text) }
     }
 
-    /// The element of `nodes` with the `id`, or the use that names its
-    /// instance so, and each view `if` above it (pushed to `under`,
-    /// outermost first). The reader bounds how deep a view goes
-    /// ([`crate::limits::MAX_LEVELS`]), so the walk is as deep as that at
-    /// most, and it visits each element once.
-    fn find_element<'v>(&self, nodes: &'v [ViewNode], id: &str, under: &mut Vec<Under>, slot_uses: &mut Vec<Span>) -> Option<Target<'v>> {
-        for node in self.meter.each(nodes) {
-            if let Some(found) = self.found_in(node, id, under, slot_uses) {
-                return Some(found);
-            }
+    fn make_candidate(
+        &self,
+        screen: usize,
+        view: usize,
+        element: &ElementDecl,
+        steps: Vec<RawStep>,
+        scopes: Vec<String>,
+        under: Vec<(usize, usize, Under)>,
+        for_keys: Vec<Ty>,
+    ) -> Candidate {
+        let lines = self.text_lines(element);
+        let input = (element.tag.text == words::INPUT)
+            .then(|| element.input.as_ref().map_or((words::MAXLENGTH_MOST, true), |input| (input.maxlength, input.submit.is_some())));
+        let focusable = matches!(
+            element.tag.text.as_str(),
+            words::INPUT | words::BUTTON | words::TOGGLE | words::SLIDER | words::SELECT
+        );
+        Candidate {
+            screen,
+            view,
+            element: element.span,
+            tag: element.tag.clone(),
+            lines,
+            input,
+            has_swiperight: element.swiperight.is_some(),
+            has_swipeleft: element.swipeleft.is_some(),
+            has_swipeup: element.swipeup.is_some(),
+            has_swipedown: element.swipedown.is_some(),
+            has_drag_timeline: element.drag_timeline.is_some(),
+            scroll_axis: element.scroll_axis,
+            scroll_snap: element.scroll.as_ref().map_or(crate::checked::ScrollSnap::None, |s| s.snap),
+            focusable,
+            steps,
+            scopes,
+            under,
+            for_keys,
         }
-        None
     }
 
-    /// `node` when it has the `id`, else what of its own it has it: an
-    /// element's children, a use's passed slot children, or a side of an `if`.
-    /// A `for`'s use names every row.
-    fn found_in<'v>(&self, node: &'v ViewNode, id: &str, under: &mut Vec<Under>, slot_uses: &mut Vec<Span>) -> Option<Target<'v>> {
+    /// Recursively collects every candidate matching `id` across `nodes`,
+    /// descending into `ViewNode::Use` (target lead element, slot children,
+    /// and used component's `view`), `ViewNode::For` (both `!inline` component
+    /// rows and `inline` bodies), `ViewNode::If`, and `ViewNode::Match`.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_candidates(
+        &self,
+        screen: usize,
+        comp: usize,
+        nodes: &[ViewNode],
+        id: &str,
+        active_comps: &mut Vec<usize>,
+        steps: &mut Vec<RawStep>,
+        scopes: &mut Vec<String>,
+        under: &mut Vec<(usize, usize, Under)>,
+        for_keys: &mut Vec<Ty>,
+        out: &mut Vec<Candidate>,
+        refused_in_part: &mut bool,
+        left_out: &mut bool,
+        tag_hit: &mut Option<String>,
+        visited_ids: &mut std::collections::HashSet<usize>,
+    ) {
+        for node in self.meter.each(nodes) {
+            self.collect_candidate_node(
+                screen,
+                comp,
+                node,
+                id,
+                active_comps,
+                steps,
+                scopes,
+                under,
+                for_keys,
+                out,
+                refused_in_part,
+                left_out,
+                tag_hit,
+                visited_ids,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_candidate_node(
+        &self,
+        screen: usize,
+        comp: usize,
+        node: &ViewNode,
+        id: &str,
+        active_comps: &mut Vec<usize>,
+        steps: &mut Vec<RawStep>,
+        scopes: &mut Vec<String>,
+        under: &mut Vec<(usize, usize, Under)>,
+        for_keys: &mut Vec<Ty>,
+        out: &mut Vec<Candidate>,
+        refused_in_part: &mut bool,
+        left_out: &mut bool,
+        tag_hit: &mut Option<String>,
+        visited_ids: &mut std::collections::HashSet<usize>,
+    ) {
+        let push_unique = |out: &mut Vec<Candidate>, cand: Candidate| {
+            let duplicate = out.iter().any(|existing| {
+                existing.screen == cand.screen
+                    && existing.view == cand.view
+                    && existing.element == cand.element
+                    && existing.steps == cand.steps
+            });
+            if !duplicate {
+                out.push(cand);
+            }
+        };
+
         match node {
             ViewNode::Element(element) => {
                 if element.id.as_ref().is_some_and(|named| named.text == id) {
-                    self.meter.charge(under.len());
-                    return Some(Target::Element(element));
+                    self.meter.charge(steps.len().saturating_add(under.len()).saturating_add(scopes.len()).saturating_add(1));
+                    let cand = self.make_candidate(
+                        screen,
+                        comp,
+                        element,
+                        steps.clone(),
+                        scopes.clone(),
+                        under.clone(),
+                        for_keys.clone(),
+                    );
+                    push_unique(out, cand);
                 }
-                self.find_element(&element.children, id, under, slot_uses)
+                self.collect_candidates(
+                    screen,
+                    comp,
+                    &element.children,
+                    id,
+                    active_comps,
+                    steps,
+                    scopes,
+                    under,
+                    for_keys,
+                    out,
+                    refused_in_part,
+                    left_out,
+                    tag_hit,
+                    visited_ids,
+                );
             }
             ViewNode::Use(used) => {
                 if used.id.as_ref().is_some_and(|named| named.text == id) {
-                    self.meter.charge(under.len());
-                    return Some(Target::Use(used));
-                }
-                if !used.children.is_empty() {
-                    slot_uses.push(used.span);
-                    if let Some(found) = self.find_element(&used.children, id, under, slot_uses) {
-                        return Some(found);
+                    let part_refused = core::cell::Cell::new(false);
+                    let lead = crate::checked::leads(
+                        self.meter,
+                        |at| {
+                            if self.incomplete_component(at) {
+                                part_refused.set(true);
+                            }
+                            self.components.get(at).map(|info| info.view.as_slice())
+                        },
+                        used,
+                    );
+                    if part_refused.get() {
+                        *refused_in_part = true;
+                    } else {
+                        match lead {
+                            Leads::Element(element, view, lead_uses) => {
+                                let mut cand_steps = steps.clone();
+                                for span in lead_uses {
+                                    cand_steps.push(RawStep::UseComponent { span });
+                                }
+                                self.meter.charge(cand_steps.len().saturating_add(under.len()).saturating_add(scopes.len()).saturating_add(1));
+                                let cand = self.make_candidate(
+                                    screen,
+                                    view,
+                                    element,
+                                    cand_steps,
+                                    scopes.clone(),
+                                    under.clone(),
+                                    for_keys.clone(),
+                                );
+                                push_unique(out, cand);
+                            }
+                            Leads::NoElement | Leads::Cycle | Leads::Spent => {
+                                *refused_in_part = true;
+                            }
+                        }
                     }
-                    slot_uses.pop();
                 }
-                None
+                let pushed_scope = if let Some(named) = &used.id {
+                    scopes.push(named.text.clone());
+                    true
+                } else {
+                    false
+                };
+                if !used.children.is_empty() {
+                    steps.push(RawStep::UseSlot { span: used.span });
+                    self.collect_candidates(
+                        screen,
+                        comp,
+                        &used.children,
+                        id,
+                        active_comps,
+                        steps,
+                        scopes,
+                        under,
+                        for_keys,
+                        out,
+                        refused_in_part,
+                        left_out,
+                        tag_hit,
+                        visited_ids,
+                    );
+                    steps.pop();
+                }
+                let target_comp = used.component.0;
+                if !active_comps.contains(&target_comp)
+                    && active_comps.len() < crate::limits::MAX_LEVELS
+                    && let Some(child_info) = self.components.get(target_comp)
+                {
+                    if self.incomplete_component(target_comp) {
+                        *refused_in_part = true;
+                    }
+                    self.note_component_ids(target_comp, id, visited_ids, tag_hit, left_out);
+                    active_comps.push(target_comp);
+                    steps.push(RawStep::UseComponent { span: used.span });
+                    self.collect_candidates(
+                        screen,
+                        target_comp,
+                        &child_info.view,
+                        id,
+                        active_comps,
+                        steps,
+                        scopes,
+                        under,
+                        for_keys,
+                        out,
+                        refused_in_part,
+                        left_out,
+                        tag_hit,
+                        visited_ids,
+                    );
+                    steps.pop();
+                    active_comps.pop();
+                }
+                if pushed_scope {
+                    scopes.pop();
+                }
             }
             ViewNode::For(row) => {
+                for_keys.push(row.key.ty.clone());
                 if row.inline {
-                    self.inline_for_has_id(&row.body, id).then_some(Target::Row)
+                    steps.push(RawStep::ForRow { span: row.span, into_slot: false });
+                    self.collect_candidates(
+                        screen,
+                        comp,
+                        &row.body,
+                        id,
+                        active_comps,
+                        steps,
+                        scopes,
+                        under,
+                        for_keys,
+                        out,
+                        refused_in_part,
+                        left_out,
+                        tag_hit,
+                        visited_ids,
+                    );
+                    steps.pop();
                 } else {
-                    row.row.id.as_ref().is_some_and(|named| named.text == id).then_some(Target::Row)
+                    if row.row.id.as_ref().is_some_and(|named| named.text == id) {
+                        let part_refused = core::cell::Cell::new(false);
+                        let lead = crate::checked::leads(
+                            self.meter,
+                            |at| {
+                                if self.incomplete_component(at) {
+                                    part_refused.set(true);
+                                }
+                                self.components.get(at).map(|info| info.view.as_slice())
+                            },
+                            &row.row,
+                        );
+                        if part_refused.get() {
+                            *refused_in_part = true;
+                        } else {
+                            match lead {
+                                Leads::Element(element, view, lead_uses) => {
+                                    let mut cand_steps = steps.clone();
+                                    // First step enters the `for` region by row key, followed
+                                    // by any inner component wrapper uses from `leads`.
+                                    cand_steps.push(RawStep::ForRow { span: row.span, into_slot: false });
+                                    for span in lead_uses.into_iter().skip(1) {
+                                        cand_steps.push(RawStep::UseComponent { span });
+                                    }
+                                    self.meter.charge(cand_steps.len().saturating_add(under.len()).saturating_add(scopes.len()).saturating_add(1));
+                                    let cand = self.make_candidate(
+                                        screen,
+                                        view,
+                                        element,
+                                        cand_steps,
+                                        scopes.clone(),
+                                        under.clone(),
+                                        for_keys.clone(),
+                                    );
+                                    push_unique(out, cand);
+                                }
+                                Leads::NoElement | Leads::Cycle | Leads::Spent => {
+                                    *refused_in_part = true;
+                                }
+                            }
+                        }
+                    }
+                    let pushed_scope = if let Some(named) = &row.row.id {
+                        scopes.push(named.text.clone());
+                        true
+                    } else {
+                        false
+                    };
+                    if !row.row.children.is_empty() {
+                        steps.push(RawStep::ForRow { span: row.span, into_slot: true });
+                        self.collect_candidates(
+                            screen,
+                            comp,
+                            &row.row.children,
+                            id,
+                            active_comps,
+                            steps,
+                            scopes,
+                            under,
+                            for_keys,
+                            out,
+                            refused_in_part,
+                            left_out,
+                            tag_hit,
+                            visited_ids,
+                        );
+                        steps.pop();
+                    }
+                    let row_comp = row.row.component.0;
+                    if !active_comps.contains(&row_comp)
+                        && active_comps.len() < crate::limits::MAX_LEVELS
+                        && let Some(row_info) = self.components.get(row_comp)
+                    {
+                        if self.incomplete_component(row_comp) {
+                            *refused_in_part = true;
+                        }
+                        self.note_component_ids(row_comp, id, visited_ids, tag_hit, left_out);
+                        active_comps.push(row_comp);
+                        steps.push(RawStep::ForRow { span: row.span, into_slot: false });
+                        self.collect_candidates(
+                            screen,
+                            row_comp,
+                            &row_info.view,
+                            id,
+                            active_comps,
+                            steps,
+                            scopes,
+                            under,
+                            for_keys,
+                            out,
+                            refused_in_part,
+                            left_out,
+                            tag_hit,
+                            visited_ids,
+                        );
+                        steps.pop();
+                        active_comps.pop();
+                    }
+                    if pushed_scope {
+                        scopes.pop();
+                    }
                 }
+                for_keys.pop();
             }
-            ViewNode::Children { .. } => None,
+            ViewNode::Children { .. } => {}
             ViewNode::If { span, written, then, otherwise, .. } => {
-                under.push(Under { span: *span, arm: 0, condition: written.clone(), case: None, chain: Vec::new() });
-                if let Some(found) = self.found_in(then, id, under, slot_uses) {
-                    return Some(found);
-                }
+                let depth = steps.len();
+                under.push((depth, comp, Under { span: *span, arm: 0, condition: written.clone(), case: None, chain: Vec::new() }));
+                self.collect_candidate_node(
+                    screen,
+                    comp,
+                    then,
+                    id,
+                    active_comps,
+                    steps,
+                    scopes,
+                    under,
+                    for_keys,
+                    out,
+                    refused_in_part,
+                    left_out,
+                    tag_hit,
+                    visited_ids,
+                );
                 under.pop();
                 if let Some(otherwise) = otherwise {
-                    under.push(Under { span: *span, arm: 1, condition: written.clone(), case: None, chain: Vec::new() });
-                    if let Some(found) = self.found_in(otherwise, id, under, slot_uses) {
-                        return Some(found);
-                    }
+                    under.push((depth, comp, Under { span: *span, arm: 1, condition: written.clone(), case: None, chain: Vec::new() }));
+                    self.collect_candidate_node(
+                        screen,
+                        comp,
+                        otherwise,
+                        id,
+                        active_comps,
+                        steps,
+                        scopes,
+                        under,
+                        for_keys,
+                        out,
+                        refused_in_part,
+                        left_out,
+                        tag_hit,
+                        visited_ids,
+                    );
                     under.pop();
                 }
-                None
             }
             ViewNode::Match { span, chosen, cases, .. } => {
+                let depth = steps.len();
                 for (arm, case) in self.meter.each(cases.iter().enumerate()) {
-                    under.push(self.under_case(*span, chosen, cases, arm, case));
-                    if let Some(found) = self.found_in(&case.shows, id, under, slot_uses) {
-                        return Some(found);
-                    }
+                    under.push((depth, comp, self.under_case(*span, chosen, cases, arm, case)));
+                    self.collect_candidate_node(
+                        screen,
+                        comp,
+                        &case.shows,
+                        id,
+                        active_comps,
+                        steps,
+                        scopes,
+                        under,
+                        for_keys,
+                        out,
+                        refused_in_part,
+                        left_out,
+                        tag_hit,
+                        visited_ids,
+                    );
                     under.pop();
                 }
-                None
             }
         }
-    }
-
-    /// Whether any node inside an inline `for` body carries `id`.
-    fn inline_for_has_id(&self, nodes: &[ViewNode], id: &str) -> bool {
-        for node in self.meter.each(nodes) {
-            let found = match node {
-                ViewNode::Element(element) => {
-                    element.id.as_ref().is_some_and(|named| named.text == id)
-                        || self.inline_for_has_id(&element.children, id)
-                }
-                ViewNode::Use(used) => {
-                    used.id.as_ref().is_some_and(|named| named.text == id)
-                        || self.inline_for_has_id(&used.children, id)
-                }
-                ViewNode::For(row) => {
-                    if row.inline {
-                        self.inline_for_has_id(&row.body, id)
-                    } else {
-                        row.row.id.as_ref().is_some_and(|named| named.text == id)
-                    }
-                }
-                ViewNode::If { then, otherwise, .. } => {
-                    self.inline_for_has_id(core::slice::from_ref(then.as_ref()), id)
-                        || otherwise.as_deref().is_some_and(|side| self.inline_for_has_id(core::slice::from_ref(side), id))
-                }
-                ViewNode::Match { cases, .. } => {
-                    self.meter.each(cases).any(|case| self.inline_for_has_id(core::slice::from_ref(&case.shows), id))
-                }
-                ViewNode::Children { .. } => false,
-            };
-            if found {
-                return true;
-            }
-        }
-        false
     }
 
     /// The side `case`, at `arm` among `cases`, of the view's `match` or
@@ -2493,21 +3184,28 @@ impl<'a> Checker<'a> {
         self.refuse(file, id.span, ids::TEST_NOT_BUILT, message, fix);
     }
 
-    /// Refuses a step that names each row of a `for`, by the `id` of the
-    /// use beneath it (`test.not_built`): a step acts on one element, and
-    /// that `id` names as many as the list has items.
+    /// Refuses a step that names each row of a `for` without `key=...`
+    /// (`test.not_built`): a step acts on one row, picked by `key=...`.
     fn step_names_row(&mut self, file: usize, id: &'a syn::Text) {
-        let message = format!("`{}` names every row of a `{}`, and a step acts on one element", id.text, words::FOR);
-        let fix = Remedy::written(Written::RowStep, format!("Name an element outside the `{}`, and test a row through the state and the calls it makes.", words::FOR));
+        let message = format!("`{}` sits inside a `{}` loop, so a test step needs `key=...` to pick one row", id.text, words::FOR);
+        let fix = Remedy::written(
+            Written::RowStep,
+            format!("Add `key=<row-key>` after `\"{}\"` to target one row of the `{}` loop.", id.text, words::FOR),
+        );
         self.refuse(file, id.span, ids::TEST_NOT_BUILT, message, fix);
     }
 
-    /// Refuses an `id` no component presented has, naming those spelled near
-    /// it.
+    /// Refuses an `id` no component presented (nor any nested component it uses)
+    /// has, naming those spelled near it.
     fn unknown_id(&mut self, file: usize, presented: &[usize], id: &'a syn::Text) {
-        // Each `id` of each component presented, in the order written.
+        // Each `id` of each component presented and every nested component it uses.
+        let mut reachable = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for component in self.meter.each(presented.iter().copied()) {
+            self.collect_reachable_components(component, &mut seen, &mut reachable);
+        }
         let pick = self.pick(&id.text, |visit| {
-            for component in self.meter.each(presented.iter().copied()) {
+            for component in self.meter.each(reachable.iter().copied()) {
                 if let Some(nodes) = self.components.get(component).and_then(|info| info.view_syntax) {
                     self.ids_in(nodes, visit);
                 }
@@ -2526,6 +3224,47 @@ impl<'a> Checker<'a> {
         ];
         let fix = Remedy::one_of(Written::UnknownId, "", &ways, ".");
         self.refuse(file, id.span, ids::TEST_UNKNOWN_ID, message, fix);
+    }
+
+    fn collect_reachable_components(&self, comp: usize, seen: &mut std::collections::HashSet<usize>, out: &mut Vec<usize>) {
+        if !seen.insert(comp) {
+            return;
+        }
+        out.push(comp);
+        let Some(info) = self.components.get(comp) else { return };
+        self.collect_child_components(&info.view, seen, out);
+    }
+
+    fn collect_child_components(&self, nodes: &[ViewNode], seen: &mut std::collections::HashSet<usize>, out: &mut Vec<usize>) {
+        for node in self.meter.each(nodes) {
+            match node {
+                ViewNode::Element(el) => self.collect_child_components(&el.children, seen, out),
+                ViewNode::Use(used) => {
+                    self.collect_child_components(&used.children, seen, out);
+                    self.collect_reachable_components(used.component.0, seen, out);
+                }
+                ViewNode::For(row) => {
+                    if row.inline {
+                        self.collect_child_components(&row.body, seen, out);
+                    } else {
+                        self.collect_child_components(&row.row.children, seen, out);
+                        self.collect_reachable_components(row.row.component.0, seen, out);
+                    }
+                }
+                ViewNode::If { then, otherwise, .. } => {
+                    self.collect_child_components(core::slice::from_ref(then.as_ref()), seen, out);
+                    if let Some(otherwise) = otherwise {
+                        self.collect_child_components(core::slice::from_ref(otherwise.as_ref()), seen, out);
+                    }
+                }
+                ViewNode::Match { cases, .. } => {
+                    for case in self.meter.each(cases) {
+                        self.collect_child_components(core::slice::from_ref(&case.shows), seen, out);
+                    }
+                }
+                ViewNode::Children { .. } => {}
+            }
+        }
     }
 
     /// Each `id` written in `nodes` and below, as written, in order.
@@ -2647,8 +3386,9 @@ impl<'a> Checker<'a> {
     /// `expect text "id" == "words"`: the element, and the words written
     /// out after `==`, as text in quotes. An element whose text is no line
     /// at all, on every component that has it, is refused (`test.no_text`).
-    fn expected_text(&mut self, file: usize, presented: &[usize], id: &'a syn::Text, value: &'a syn::Expr) -> Option<TestDoes> {
-        let element = self.test_element(file, presented, id)?;
+    fn expected_text(&mut self, file: usize, presented: &[usize], target: &'a syn::ElementTarget, value: &'a syn::Expr, is_take: bool) -> Option<TestDoes> {
+        let element = self.test_element(file, presented, target, is_take)?;
+        let id = &target.id;
         let words = match &value.kind {
             syn::ExprKind::Text(text) => Some(text.clone()),
             syn::ExprKind::Template(parts) => self.meter.each(parts.iter()).try_fold(String::new(), |mut words, part| match part {

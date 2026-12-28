@@ -86,9 +86,8 @@ fn infer_snippet_context(trimmed: &str) -> BlockContext {
         | "slot" | "view" | "animator" => BlockContext::Component,
         "let" | "if" | "else" | "match" | "case" | "return" | "refresh" | "go" | "back"
         | "dismiss" | "exit" | "clear" | "haptic" => BlockContext::CodeBlock,
-        "given" | "expect" | "tap" | "press" | "swipe" | "wait" | "focus" | "blur" => {
-            BlockContext::TestOrTake
-        }
+        "given" | "expect" | "tap" | "press" | "swipe" | "wait" | "focus" | "blur" | "slide"
+        | "select" | "flick" | "scroll" | "drag" => BlockContext::TestOrTake,
         _ => BlockContext::CodeBlock,
     }
 }

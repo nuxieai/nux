@@ -1173,3 +1173,86 @@ test "mixed duration shape"
     );
 }
 
+#[test]
+fn explore_repro_preserves_in_scope_and_key_selectors() {
+    let main_pr = r#"shape Plan
+  id: string
+  label: string
+
+shape Receipt
+  status: enum<"completed", "failed">
+
+send checkout(plan: string): Receipt needs client
+
+routes nav
+  shop "/"
+
+event client opened()
+
+component App
+  state busy = false
+  mutation order: Receipt latest then on_done
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("shop"))
+
+  action buy(plan: string)
+    if not busy
+      busy = true
+      send order = checkout(plan)
+
+  action on_done(r: Receipt)
+    busy = false
+
+  view
+    for e in stack(nav) key=e.id
+      Shop(buy=buy)
+
+component Shop
+  props
+    buy: action(string)
+
+  state plans = [Plan(id="pro", label="Pro"), Plan(id="max", label="Max")]
+
+  view
+    column
+      for p in plans key=p.id
+        PlanRow(label=p.label, buy=buy(p.id)) id="row"
+
+component PlanRow
+  props
+    label: string
+    buy: action
+
+  view
+    column
+      button id="buy_btn" press=buy
+        text label
+"#;
+
+    let test_pr = r#"test "buy keyed row settles"
+  event opened
+  tap "buy_btn" in "row" key="pro"
+  checkout answers status="completed"
+  expect state busy == false
+"#;
+
+    let files = [("main.pr", main_pr), ("main.test.pr", test_pr)];
+    let built = compile_and_assert_passing(&files);
+    let report = explore_folder(&built, &files, ROOT, None, ExploreOptions::default());
+    let stuck = report
+        .findings
+        .iter()
+        .find(|f| matches!(&f.kind, ExploreFindingKind::StuckAfterFailure { .. }))
+        .expect("expected StuckAfterFailure on keyed row button");
+    assert!(stuck.repro_verified);
+    assert!(
+        stuck.repro_test.contains("tap \"buy_btn\" in \"row\" key=\"pro\""),
+        "repro must preserve `in` and `key=` selectors:\n{}",
+        stuck.repro_test
+    );
+}
+

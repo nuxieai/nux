@@ -2258,6 +2258,31 @@ pub enum Typed {
     Key(Text),
 }
 
+/// One literal value in a test step's `key=<lit>[, <lit>...]` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlainKey {
+    pub span: Span,
+    pub kind: PlainKeyKind,
+}
+
+/// The literal payload of a [`PlainKey`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlainKeyKind {
+    Text(String),
+    Number(f64),
+    Bool(bool),
+    Duration { duration: Duration, negative: bool },
+}
+
+/// An element target in a test step:
+/// `"<id>" [in "<scope>" ...] [key=<lit>[, <lit>...]]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElementTarget {
+    pub id: Text,
+    pub scopes: Vec<Text>,
+    pub keys: Vec<PlainKey>,
+}
+
 /// What a step of a test does or expects.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Does {
@@ -2277,38 +2302,38 @@ pub enum Does {
     /// `wait 1s`: pauses the take's own clock.
     Wait(Duration),
     /// `tap "close"` or `tap "close" twice`.
-    Tap { id: Text, twice: bool },
+    Tap { target: ElementTarget, twice: bool },
     /// `press "card"`: long press on an element.
-    Press(Text),
+    Press(ElementTarget),
     /// `press key "Escape"`: presses a keyboard key (dismisses topmost overlay on `"Escape"`).
     PressKey(Text),
     /// `focus "email"`: moves keyboard focus to a focusable control.
-    Focus(Text),
+    Focus(ElementTarget),
     /// `blur "email"`: moves keyboard focus away from a focused control.
-    Blur(Text),
+    Blur(ElementTarget),
     /// `type "name" "ada"`, `type "name" key "Enter"`: an `input` by its
     /// `id`, and what is typed into it.
-    Type { id: Text, typed: Typed },
+    Type { target: ElementTarget, typed: Typed },
     /// `slide "vol" 75`: moves a `slider` to a numeric value.
-    Slide { id: Text, value: (f64, Span) },
+    Slide { target: ElementTarget, value: (f64, Span) },
     /// `select "plan" "pro"`: chooses an option value on a `select`.
-    Select { id: Text, value: Text },
+    Select { target: ElementTarget, value: Text },
     /// `swipe`: the sheet on top is swiped down.
     Swipe,
     /// `swipe back`: the pushed page on top is swiped from the edge.
     SwipeBack,
     /// `swipe "card" right 0.7`: swipes an element in a direction,
     /// optionally with a share of its box (0 to 1).
-    SwipeElement { id: Text, direction: SwipeDirection, share: Option<(f64, Span)> },
+    SwipeElement { target: ElementTarget, direction: SwipeDirection, share: Option<(f64, Span)> },
     /// `flick "feed" up`: ballistic flick of an element in a direction.
-    Flick { id: Text, direction: SwipeDirection },
+    Flick { target: ElementTarget, direction: SwipeDirection },
     /// `scroll "feed" by 0 -240`: scrolls a `scroll` element by x and y points.
-    Scroll { id: Text, x: f64, y: f64 },
+    Scroll { target: ElementTarget, x: f64, y: f64 },
     /// `scroll "pages" to 2`: scrolls a `scroll` element to a 0-based snap index
     /// (for snapped scrolls) or offset in points (for non-snapped scrolls).
-    ScrollTo { id: Text, target: f64 },
+    ScrollTo { element: ElementTarget, target: f64 },
     /// `drag "card" by 120 0`: drags an element along its drag timeline.
-    Drag { id: Text, x: f64, y: f64 },
+    Drag { target: ElementTarget, x: f64, y: f64 },
     /// `pull sheet by 0 180`: pulls the sheet on top by x and y points.
     PullSheet { x: f64, y: f64 },
     /// `back`: the platform's own back action on the top page or sheet.
@@ -2344,13 +2369,13 @@ pub enum Does {
     ExpectAsked { not: bool, ask: Expr },
     /// `expect text "title" == "Choose a plan"`: an element by its `id`,
     /// and the words it shows.
-    ExpectText { id: Text, value: Expr },
+    ExpectText { target: ElementTarget, value: Expr },
     /// `expect has "error"`.
-    ExpectHas(Text),
+    ExpectHas(ElementTarget),
     /// `expect missing "error"`.
-    ExpectMissing(Text),
+    ExpectMissing(ElementTarget),
     /// `expect focused "email"` or `expect focused none`.
-    ExpectFocused(Option<Text>),
+    ExpectFocused(Option<ElementTarget>),
     /// `offline`.
     Offline,
     /// `online`.

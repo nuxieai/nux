@@ -13,8 +13,8 @@ pub(crate) const WRITTEN: &[&str] = &["TagStep", "RowStep"];
 pub const TEST_NOT_BUILT: Kind = Kind {
     id: "test.not_built",
     unit: Unit::Place,
-    rule: "A step that names an element by its `id` acts on one element of the component on top: one its component's own view writes, not a use of a component whose view starts with an `if` or a `match`, and not the rows of a `for`, which are as many as its list.",
-    fix: "Name an element the component's own view writes with its `id`, and check a row or a use through the state and the calls it makes.",
+    rule: "A test step acts on one element: never a non-drawable tag, and never a `for` row without `key=...` to pick which row.",
+    fix: "Add `key=...` to pick one row of the `for` loop, or name a drawable element outside it.",
     wrong: wrong_in(tested!("\
 shape Plan
   id: string
@@ -100,9 +100,9 @@ component Row
     button press=choose
       text title
 ", "\
-test \"a tap closes\"
+test \"a tap on a row closes\"
   event started
-  tap \"close\"
+  tap \"row\" key=\"y\"
   expect ended
 "),
 };

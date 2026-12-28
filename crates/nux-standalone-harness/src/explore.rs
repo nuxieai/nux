@@ -1398,6 +1398,7 @@ impl<'a> StoryExplorer<'a> {
         if changed_anything {
             return;
         }
+        let target_text = format_element_target(el);
         let dedup = (
             depth,
             step_line,
@@ -1406,16 +1407,13 @@ impl<'a> StoryExplorer<'a> {
                 "{}:{}:{}:{outcome_code}",
                 Self::target_dedup_tag(call.target),
                 ext_name,
-                el.id
+                target_text
             ),
         );
         if !self.seen_keys.insert(dedup) {
             return;
         }
-        let tap_step = format!(
-            "tap {}",
-            primer_compile::words::quoted(&el.id).unwrap_or_else(|| format!("\"{}\"", el.id))
-        );
+        let tap_step = format!("tap {target_text}");
         let expect_step = format!("expect called {ext_name}");
         let repro = format_repro_test(
             &format!(
@@ -1654,6 +1652,7 @@ impl<'a> StoryExplorer<'a> {
                     .map_or(0, |m| m.waiting.len())
                     > before_waiting;
                 if issued_same_ext || queued_more {
+                    let target_text = format_element_target(el);
                     let dedup = (
                         depth,
                         step_line,
@@ -1662,14 +1661,11 @@ impl<'a> StoryExplorer<'a> {
                             "{}:{}:{}",
                             Self::target_dedup_tag(call.target),
                             ext_name,
-                            el.id
+                            target_text
                         ),
                     );
                     if self.seen_keys.insert(dedup) {
-                        let tap_step = format!(
-                            "tap {}",
-                            primer_compile::words::quoted(&el.id).unwrap_or_else(|| format!("\"{}\"", el.id))
-                        );
+                        let tap_step = format!("tap {target_text}");
                         let expect_step = format!("expect not called {ext_name}");
                         let extra: Vec<String> = if issued_same_ext {
                             vec![tap_step, expect_step]
@@ -2066,4 +2062,25 @@ pub fn explore_folder(
             Compiled::Refused(_) => None,
         }
     })
+}
+
+fn format_element_target(el: &Element) -> String {
+    let mut out = primer_compile::words::quoted(&el.id)
+        .unwrap_or_else(|| format!("\"{}\"", el.id));
+    for scope in &el.scopes {
+        let q = primer_compile::words::quoted(scope)
+            .unwrap_or_else(|| format!("\"{scope}\""));
+        out.push_str(" in ");
+        out.push_str(&q);
+    }
+    if !el.keys.is_empty() {
+        out.push_str(" key=");
+        for (idx, key) in el.keys.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&key.format_primer());
+        }
+    }
+    out
 }

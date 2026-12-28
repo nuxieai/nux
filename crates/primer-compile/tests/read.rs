@@ -786,7 +786,7 @@ test \"she comes back\"
     assert_eq!(test.name.text, "she comes back");
     assert_eq!(test.span, span(1, 1, 14, 15));
     let steps: Vec<&Does> = test.steps.iter().map(|step| &step.does).collect();
-    let [Does::Given { read, value }, Does::Given { read: paid, .. }, Does::ClockTo(nine), Does::ClockBy(two_days), Does::Heard { event, fields }, Does::Tap { id: tap, twice: false }, Does::AppCloses, Does::AppOpens, Does::ExpectRoute(None), Does::ExpectRoute(Some(offer)), Does::ExpectOwed(owed), Does::ExpectHeld(held), Does::ExpectEnded] =
+    let [Does::Given { read, value }, Does::Given { read: paid, .. }, Does::ClockTo(nine), Does::ClockBy(two_days), Does::Heard { event, fields }, Does::Tap { target: tap, twice: false }, Does::AppCloses, Does::AppOpens, Does::ExpectRoute(None), Does::ExpectRoute(Some(offer)), Does::ExpectOwed(owed), Does::ExpectHeld(held), Does::ExpectEnded] =
         steps.as_slice()
     else {
         panic!("{steps:?}")
@@ -796,7 +796,7 @@ test \"she comes back\"
     assert_eq!((nine.hour, nine.minute, nine.span), (9, 0, span(4, 12, 4, 17)));
     assert_eq!((two_days.count, two_days.unit, two_days.span), (2, Unit::Days, span(5, 10, 5, 12)));
     assert_eq!((event.text.as_str(), fields.len()), ("onboarding_completed", 0));
-    assert_eq!(tap.text, "close");
+    assert_eq!(tap.id.text, "close");
     assert_eq!(offer.text, "offer");
     assert_eq!(owed.text, "show_offer");
     assert_eq!(held.side, Side::Client);

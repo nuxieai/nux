@@ -1811,6 +1811,12 @@ impl<'p> Emit<'p> {
                         self.hidden_bound(id, rows.list, semantics::HIDDEN_KEY, &heard, hidden, None, cx);
                     }
                     self.view_regions.insert((id, rows.decl.span), region);
+                    self.view_fors.insert((id, rows.decl.span), (region, component));
+                    if let Some(slot_comp_checked) = rows.decl.row.slot_target.or_else(|| rows.decl.row.slot_fill.as_ref().map(|(c, _)| *c))
+                        && let Some(Some(slot_comp)) = self.components.get(slot_comp_checked.0).copied()
+                    {
+                        self.view_slot_fills.insert((id, rows.decl.span), slot_comp);
+                    }
                     fors.push(ForViewed { list: rows.list, object: rows.object, region, component, placed: rows.placed });
                 }
                 Region::Children(children) => {

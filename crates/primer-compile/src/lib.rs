@@ -121,7 +121,7 @@ pub enum AssetKind {
 pub use check::near as near_name;
 pub use check::{reserved_for_answered_sends, reserved_for_any, reserved_for_types};
 pub use emit::test::{
-    Act, Answered, CalledValue, Compare, CompiledTest, Conversion, Element, ElementOn, HostRead, HostRow, IfSide, NextTime, ReadIs, ReadPart, ReplyParts, RootRow, SentValue, ShapeName, StateRead, Stated, TestKind, TestSettings, TestStep, TextPart, Typed, Within, Words,
+    Act, Answered, CalledValue, Compare, CompiledTest, Conversion, Element, ElementOn, HostRead, HostRow, IfSide, NextTime, ReadIs, ReadPart, ReplyParts, RootRow, RowKeyLiteral, SentValue, ShapeName, StateRead, Stated, TestKind, TestSettings, TestStep, TextPart, Typed, Within, WithinKey, Words,
 };
 pub use emit::recording::{
     CompiledRecording, RecordingArtboard, RecordingAttribute, RecordingBoxAttribute, RecordingBoxValue, RecordingCurve, RecordingHeldProgress, RecordingKey, RecordingNumberKey, RecordingParent,

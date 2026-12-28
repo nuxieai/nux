@@ -24,7 +24,7 @@ use crate::refusals::{
     TASK_EVERY_TIME, TASK_LENGTH, TASK_SCHEDULE, TASK_WHEN, TAKE_PLACE, PREVIEW_PLACE, PERSON_PLACE, PERSON_BODY, TEST_PREFER, TEST_SIZE, TEST_TEXT_SIZE, TEST_UNKNOWN_STEP, TRANSFERABLE_ON_USE, VALUE_UNQUOTED, WHOLE_FILE,
 };
 use crate::syntax::{
-    Action, Animator, AnimatorLine, AnimatorLineKind, Asked, Attribute, BlendEntry, Broken, Case, Comment, Component, Declaration, Derive, Does, Duration, Element,
+    Action, Animator, AnimatorLine, AnimatorLineKind, Asked, Attribute, BlendEntry, Broken, Case, Comment, Component, Declaration, Derive, Does, Duration, Element, ElementTarget,
     Event, FailsCode, Expr, ExprKind, Field, File, Font, FontFace, Frame, FrameAt, Function, Goal, GoalLimit, GoalLimitKind, GoalTarget, Haptic, HapticBody, HapticTrack, Heading, HeadingAttribute, HeadingValue, Keyframes, Hearing, Layer, Limit, Made, Member, Mode, Move, ModeAt, Mutation, Name, Need, NeedsClause, Node, Nodes, Operation, OperationCase, OperationStep, OperationSteps, Parsed, Person, PersonGiven, Pos, Preference, Refused, Resource, RouteSurface, RouteTable, Preview,
      Runs, Schedule, Send, SendBody, Shape, Span, State, Step, StepPacing, StepPacingKind, Steps, Style, StylePart, TableRow, Tag, TagEvent, Take, Task, Test, TestStep, Text, Theme, ThemeToken,
     StepCase, ThenAt, TypeAlias, Typed, Unit, Use, UseName, NodeCase, Chooses, Chooser, CaseWritten, CaseLines, Binds, Operator,
@@ -5361,29 +5361,29 @@ fn test_step_read(line: &Line) -> Read<TestStep> {
         }
         Some(StepWord::Tap) => {
             cursor.expect_word(words::TAP)?;
-            let id = cursor.quoted_name("an element's `id` in quotes")?;
+            let target = element_target(&mut cursor, "an element's `id` in quotes")?;
             let twice = cursor.eat_word(words::TWICE);
-            Does::Tap { id, twice }
+            Does::Tap { target, twice }
         }
         Some(StepWord::Press) => {
             cursor.expect_word(words::PRESS)?;
             if cursor.eat_word(words::KEY) {
                 Does::PressKey(cursor.text("a key name in quotes, such as `\"Escape\"`")?)
             } else {
-                Does::Press(cursor.quoted_name("an element's `id` in quotes")?)
+                Does::Press(element_target(&mut cursor, "an element's `id` in quotes")?)
             }
         }
         Some(StepWord::Focus) => {
             cursor.expect_word(words::FOCUS)?;
-            Does::Focus(cursor.quoted_name("a focusable control's `id` in quotes")?)
+            Does::Focus(element_target(&mut cursor, "a focusable control's `id` in quotes")?)
         }
         Some(StepWord::Blur) => {
             cursor.expect_word(words::BLUR)?;
-            Does::Blur(cursor.quoted_name("a focusable control's `id` in quotes")?)
+            Does::Blur(element_target(&mut cursor, "a focusable control's `id` in quotes")?)
         }
         Some(StepWord::Type) => {
             cursor.expect_word(words::TYPE)?;
-            let id = cursor.quoted_name("an `input`'s `id` in quotes")?;
+            let target = element_target(&mut cursor, "an `input`'s `id` in quotes")?;
             let typed = if cursor.eat_word(words::KEY) {
                 Typed::Key(cursor.text("the key in quotes: `\"Enter\"`")?)
             } else if cursor.at_text() {
@@ -5392,33 +5392,33 @@ fn test_step_read(line: &Line) -> Read<TestStep> {
                 let what = format!("the text typed, in quotes, or `{} \"{}\"`", words::KEY, words::ENTER);
                 return Err(cursor.expected(SYNTAX_EXPECTED, &what));
             };
-            Does::Type { id, typed }
+            Does::Type { target, typed }
         }
         Some(StepWord::Slide) => {
             cursor.expect_word(words::SLIDE)?;
-            let id = cursor.quoted_name("a `slider`'s `id` in quotes")?;
+            let target = element_target(&mut cursor, "a `slider`'s `id` in quotes")?;
             let value = cursor.signed_number(SYNTAX_EXPECTED, "a number value for the `slider`")?;
-            Does::Slide { id, value }
+            Does::Slide { target, value }
         }
         Some(StepWord::Select) => {
             cursor.expect_word(words::SELECT)?;
-            let id = cursor.quoted_name("a `select`'s `id` in quotes")?;
+            let target = element_target(&mut cursor, "a `select`'s `id` in quotes")?;
             let value = cursor.text("the chosen option's `value` in quotes")?;
-            Does::Select { id, value }
+            Does::Select { target, value }
         }
         Some(StepWord::Swipe) => {
             cursor.expect_word(words::SWIPE)?;
             if cursor.eat_word(words::BACK) {
                 Does::SwipeBack
             } else if cursor.at_text() {
-                let id = cursor.quoted_name("an element's `id` in quotes")?;
+                let target = element_target(&mut cursor, "an element's `id` in quotes")?;
                 let direction = swipe_direction(&mut cursor)?;
                 let share = if cursor.at_signed_number() {
                     Some(cursor.signed_number(SYNTAX_EXPECTED, "a share of the element's box from 0 to 1")?)
                 } else {
                     None
                 };
-                Does::SwipeElement { id, direction, share }
+                Does::SwipeElement { target, direction, share }
             } else if cursor.done() || cursor.at_pacing_word() {
                 Does::Swipe
             } else {
@@ -5428,30 +5428,30 @@ fn test_step_read(line: &Line) -> Read<TestStep> {
         }
         Some(StepWord::Flick) => {
             cursor.expect_word(words::FLICK)?;
-            let id = cursor.quoted_name("an element's `id` in quotes")?;
+            let target = element_target(&mut cursor, "an element's `id` in quotes")?;
             let direction = swipe_direction(&mut cursor)?;
-            Does::Flick { id, direction }
+            Does::Flick { target, direction }
         }
         Some(StepWord::Scroll) => {
             cursor.expect_word(words::SCROLL)?;
-            let id = cursor.quoted_name("a `scroll` element's `id` in quotes")?;
+            let element = element_target(&mut cursor, "a `scroll` element's `id` in quotes")?;
             if cursor.eat_word(words::TO) {
                 let (target, _) = cursor.signed_number(SYNTAX_EXPECTED, "a 0-based snap index or scroll offset, such as `2`")?;
-                Does::ScrollTo { id, target }
+                Does::ScrollTo { element, target }
             } else {
                 cursor.expect_word(words::BY)?;
                 let (x, _) = cursor.signed_number(SYNTAX_EXPECTED, "a horizontal distance in points, such as `0`")?;
                 let (y, _) = cursor.signed_number(SYNTAX_EXPECTED, "a vertical distance in points, such as `-240`")?;
-                Does::Scroll { id, x, y }
+                Does::Scroll { target: element, x, y }
             }
         }
         Some(StepWord::Drag) => {
             cursor.expect_word(words::DRAG)?;
-            let id = cursor.quoted_name("an element's `id` in quotes")?;
+            let target = element_target(&mut cursor, "an element's `id` in quotes")?;
             cursor.expect_word(words::BY)?;
             let (x, _) = cursor.signed_number(SYNTAX_EXPECTED, "a horizontal distance in points, such as `120`")?;
             let (y, _) = cursor.signed_number(SYNTAX_EXPECTED, "a vertical distance in points, such as `0`")?;
-            Does::Drag { id, x, y }
+            Does::Drag { target, x, y }
         }
         Some(StepWord::Pull) => {
             cursor.expect_word(words::PULL)?;
@@ -5553,6 +5553,25 @@ fn test_step_read(line: &Line) -> Read<TestStep> {
     let pacing = step_pacing(&mut cursor)?;
     cursor.finish()?;
     Ok(TestStep { span: line.own(), does, pacing, comments: noted(line) })
+}
+
+/// Element target in a test step: `"<id>" [in "<scope>" ...] [key=<lit>[, <lit>...]]`.
+fn element_target(cursor: &mut Cursor, what: &str) -> Read<ElementTarget> {
+    let id = cursor.quoted_name(what)?;
+    let mut scopes = Vec::new();
+    while cursor.eat_word(words::IN) {
+        scopes.push(cursor.quoted_name("an enclosing component's `id` in quotes")?);
+    }
+    let mut keys = Vec::new();
+    if cursor.at_key_clause() {
+        cursor.expect_word(words::KEY)?;
+        cursor.expect(words::EQUALS)?;
+        keys.push(cursor.plain_key()?);
+        while cursor.eat(words::COMMA) {
+            keys.push(cursor.plain_key()?);
+        }
+    }
+    Ok(ElementTarget { id, scopes, keys })
 }
 
 /// Direction after `swipe "<id>"` or `flick "<id>"`: `up`, `down`,
@@ -5802,7 +5821,7 @@ fn expectation(cursor: &mut Cursor) -> Read<Does> {
         return Ok(Does::ExpectSaved { read, equal: equal_to, value });
     }
     if cursor.eat_word(words::TEXT) {
-        let id = cursor.quoted_name("an element's `id` in quotes")?;
+        let target = element_target(cursor, "an element's `id` in quotes")?;
         let equal = words::spelled(crate::syntax::Operator::Equal);
         if !cursor.eat(equal) || cursor.done() {
             // A mark from another language is answered as that mark is.
@@ -5810,22 +5829,22 @@ fn expectation(cursor: &mut Cursor) -> Read<Does> {
             if refused.id != SYNTAX_EXPECTED.id {
                 return Err(refused);
             }
-            return Err(Refused::expect_text_form(refused.at, &id.text));
+            return Err(Refused::expect_text_form(refused.at, &target.id.text));
         }
         let value = cursor.expression()?;
-        return Ok(Does::ExpectText { id, value });
+        return Ok(Does::ExpectText { target, value });
     }
     if cursor.eat_word(words::HAS) {
-        return Ok(Does::ExpectHas(cursor.quoted_name("an element's `id` in quotes")?));
+        return Ok(Does::ExpectHas(element_target(cursor, "an element's `id` in quotes")?));
     }
     if cursor.eat_word(words::MISSING) {
-        return Ok(Does::ExpectMissing(cursor.quoted_name("an element's `id` in quotes")?));
+        return Ok(Does::ExpectMissing(element_target(cursor, "an element's `id` in quotes")?));
     }
     if cursor.eat_word(words::FOCUSED) {
         if cursor.eat_word(words::NONE) {
             return Ok(Does::ExpectFocused(None));
         }
-        return Ok(Does::ExpectFocused(Some(cursor.quoted_name("a focusable control's `id` in quotes")?)));
+        return Ok(Does::ExpectFocused(Some(element_target(cursor, "a focusable control's `id` in quotes")?)));
     }
     if cursor.eat_word(words::SENT) {
         let send = made_name(cursor, Made::Sent, false)?;
