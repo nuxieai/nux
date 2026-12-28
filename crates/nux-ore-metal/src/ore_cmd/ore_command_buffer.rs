@@ -35,6 +35,9 @@ pub struct OreCommandBuffer {
     bytes: CommandByteStream,
     recordingThread: RecordingThread,
     pendingDestroys: DestroyQueue,
+    /// Byte length of the pure-destroy prefix emitted by `drainDestroysAtReset`
+    /// that has not yet been copied out by `takeResetDestroysPrefix`.
+    resetDestroysEnd: usize,
     keepAlive: Vec<AnyResourceHandle>,
     /// Opaque owners kept beside what the recording captured, keyed by
     /// address so each is kept once, dropped by `reset`. The recorder never
@@ -153,9 +156,28 @@ impl OreCommandBuffer {
             }
         }
     }
+    pub fn drainDestroysAtReset(&mut self) {
+        debug_assert!(self.bytes.command_bytes().is_empty());
+        self.drainDestroys();
+        self.resetDestroysEnd = self.bytes.command_bytes().len();
+    }
+    pub fn takeResetDestroysPrefix(&mut self) -> Vec<u8> {
+        let end = self
+            .resetDestroysEnd
+            .min(self.bytes.command_bytes().len());
+        self.resetDestroysEnd = 0;
+        if end == 0 {
+            return Vec::new();
+        }
+        self.bytes
+            .command_bytes()
+            .get(..end)
+            .map_or_else(Vec::new, <[u8]>::to_vec)
+    }
     pub fn hoistNestedRenderPass(&mut self, outerBegin: usize, innerBegin: usize) -> usize {
         self.recordingThread.check();
         assert!(outerBegin < innerBegin && innerBegin <= self.command_bytes().len());
+        self.resetDestroysEnd = self.resetDestroysEnd.min(outerBegin);
         let mut kept = Vec::new();
         let mut outer = Vec::new();
         let mut depth = -1;
@@ -188,6 +210,7 @@ impl OreCommandBuffer {
     pub fn reset(&mut self) {
         self.recordingThread.check();
         self.bytes.clear_bytes();
+        self.resetDestroysEnd = 0;
         self.keepAlive.clear();
         self.ownerIndex.clear();
         self.owners.clear();

@@ -68,6 +68,11 @@ macro_rules! impl_wire_pod {
     };
 }
 
+/// Maximum empty backing capacity retained across frames so steady-state frames
+/// avoid churn while frame-0 image/mesh upload spikes return memory to the OS.
+const MAX_RETAINED_COMMAND_CAPACITY: usize = 256 * 1024;
+const MAX_RETAINED_BLOB_CAPACITY: usize = 1024 * 1024;
+
 #[derive(Default, Clone)]
 pub struct CommandByteStream {
     commands: Vec<u8>,
@@ -104,7 +109,13 @@ impl CommandByteStream {
     }
     pub fn clear_bytes(&mut self) {
         self.commands.clear();
+        if self.commands.capacity() > MAX_RETAINED_COMMAND_CAPACITY {
+            self.commands = Vec::new();
+        }
         self.blobs.clear();
+        if self.blobs.capacity() > MAX_RETAINED_BLOB_CAPACITY {
+            self.blobs = Vec::new();
+        }
     }
 }
 
@@ -210,3 +221,39 @@ macro_rules! wire_pod {
     };
 }
 pub use crate::wire_pod;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_bytes_retains_steady_state_and_releases_oversized_buffers() {
+        let mut stream = CommandByteStream::default();
+        let small = vec![0xABu8; 4096];
+        let _ = stream.append_blob(&small);
+        stream.write_raw(&small);
+        let small_blob_cap = stream.blobs.capacity();
+        let small_cmd_cap = stream.commands.capacity();
+        assert!(small_blob_cap >= small.len());
+        assert!(small_cmd_cap >= small.len());
+
+        stream.clear_bytes();
+        assert!(stream.empty());
+        assert!(stream.blob_bytes().is_empty());
+        assert_eq!(stream.blobs.capacity(), small_blob_cap);
+        assert_eq!(stream.commands.capacity(), small_cmd_cap);
+
+        let oversized_blob = vec![0xCDu8; MAX_RETAINED_BLOB_CAPACITY + 64];
+        let oversized_cmds = vec![0xEFu8; MAX_RETAINED_COMMAND_CAPACITY + 64];
+        let _ = stream.append_blob(&oversized_blob);
+        stream.write_raw(&oversized_cmds);
+        assert!(stream.blobs.capacity() > MAX_RETAINED_BLOB_CAPACITY);
+        assert!(stream.commands.capacity() > MAX_RETAINED_COMMAND_CAPACITY);
+
+        stream.clear_bytes();
+        assert!(stream.empty());
+        assert!(stream.blob_bytes().is_empty());
+        assert_eq!(stream.blobs.capacity(), 0);
+        assert_eq!(stream.commands.capacity(), 0);
+    }
+}

@@ -16,6 +16,9 @@ pub struct RenderCommandBuffer {
     stream: CommandByteStream,
     recording_thread: RecordingThread,
     pending_destroys: Mutex<Vec<PendingDestroy>>,
+    /// Byte length of the pure-destroy prefix emitted by `drain_destroys_at_reset`
+    /// that has not yet been copied out by `take_reset_destroys_prefix`.
+    reset_destroys_end: usize,
     frame_id: u32,
     recorder_live: bool,
 }
@@ -25,6 +28,7 @@ impl Default for RenderCommandBuffer {
             stream: CommandByteStream::default(),
             recording_thread: RecordingThread::default(),
             pending_destroys: Mutex::new(Vec::new()),
+            reset_destroys_end: 0,
             frame_id: 0,
             recorder_live: true,
         }
@@ -85,8 +89,27 @@ impl RenderCommandBuffer {
             }
         }
     }
+    pub fn drain_destroys_at_reset(&mut self) {
+        debug_assert!(self.stream.command_bytes().is_empty());
+        self.drain_destroys();
+        self.reset_destroys_end = self.stream.command_bytes().len();
+    }
+    pub fn take_reset_destroys_prefix(&mut self) -> Vec<u8> {
+        let end = self
+            .reset_destroys_end
+            .min(self.stream.command_bytes().len());
+        self.reset_destroys_end = 0;
+        if end == 0 {
+            return Vec::new();
+        }
+        self.stream
+            .command_bytes()
+            .get(..end)
+            .map_or_else(Vec::new, <[u8]>::to_vec)
+    }
     pub fn reset(&mut self) {
         self.stream.clear_bytes();
+        self.reset_destroys_end = 0;
         self.frame_id = self.frame_id.wrapping_add(1);
     }
     pub fn frame_id(&self) -> u32 {

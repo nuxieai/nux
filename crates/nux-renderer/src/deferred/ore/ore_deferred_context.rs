@@ -225,7 +225,7 @@ impl DeferredOreContext {
         self.render.borrow_mut().reset();
         self.targetWrapped = false;
         self.targetDrawn = false;
-        self.render.borrow_mut().drainDestroys();
+        self.render.borrow_mut().drainDestroysAtReset();
         let mut real = self.realResources.borrow_mut();
         real.ids.clear();
         real.objects.clear();

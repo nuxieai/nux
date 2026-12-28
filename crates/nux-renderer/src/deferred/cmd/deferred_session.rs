@@ -1025,23 +1025,45 @@ impl DeferredSession {
             reset_shadow(shadow);
         }
     }
-    // Drain idle-session destroys without ending the frame. Return only the
-    // newly appended tails; keep them in both streams for generation-safe replay.
+    // Drain idle-session destroys without ending the frame. Return any
+    // unconsumed pure-destroy prefix emitted by `reset_frame` plus newly
+    // appended destroy tails; keep them in both streams for generation-safe
+    // replay without exposing interleaved non-destroy commands.
     pub fn take_pending_destroys(&mut self) -> PendingDestroyBytes {
+        self.factory.borrow_mut().prune_dead_images();
         let buffer = self.command_buffer();
         let ore_stream = self.ore_context.borrow().stream();
-        let begin = buffer.lock().unwrap().command_bytes().len();
-        let ore_begin = ore_stream.borrow().command_bytes().len();
-        buffer.lock().unwrap().drain_destroys();
-        self.ore_context.borrow_mut().drain_pending_destroys();
+        let commands = {
+            let mut buffer = buffer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut commands = buffer.take_reset_destroys_prefix();
+            let begin = buffer.command_bytes().len();
+            buffer.drain_destroys();
+            if let Some(tail) = buffer.command_bytes().get(begin..) {
+                commands.extend_from_slice(tail);
+            }
+            commands
+        };
+        let ore_commands = {
+            let mut stream = ore_stream.borrow_mut();
+            let mut ore_commands = stream.takeResetDestroysPrefix();
+            let ore_begin = stream.command_bytes().len();
+            stream.drainDestroys();
+            if let Some(tail) = stream.command_bytes().get(ore_begin..) {
+                ore_commands.extend_from_slice(tail);
+            }
+            ore_commands
+        };
         // An idle session has no replay in flight to hand these to.
         drop(self.canvas_retirer.take());
-        let commands = buffer.lock().unwrap().command_bytes()[begin..].to_vec();
-        let ore_commands = ore_stream.borrow().command_bytes()[ore_begin..].to_vec();
         PendingDestroyBytes {
             commands,
             ore_commands,
         }
+    }
+    pub fn live_image_cache_len(&self) -> usize {
+        self.factory.borrow().live_image_cache_len()
     }
     pub fn stream_bytes(&self) -> u64 {
         let buffer = self.command_buffer();
