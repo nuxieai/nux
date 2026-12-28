@@ -18,8 +18,9 @@
 //! another thread), so it is refunded when that value is dropped, wherever.
 
 use std::cell::RefCell;
+use std::marker::PhantomData;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::luau::{Error, Lua, Result};
@@ -29,11 +30,66 @@ use crate::luau::{Error, Lua, Result};
 pub const DEFAULT_SCRIPT_HOST_MEMORY_BYTES: usize = super::DEFAULT_SCRIPT_VM_MEMORY_BYTES;
 
 type Reconciler = Arc<dyn Fn() + Send + Sync>;
-type LocalReconciler = Rc<RefCell<dyn FnMut(usize) -> bool>>;
+type LocalReconciler = Rc<RefCell<dyn FnMut(&HostMemoryBudget, usize) -> bool>>;
+
+struct LocalReconcilerEntry {
+    id: u64,
+    budget: Weak<BudgetState>,
+    hook: LocalReconciler,
+}
+
+static NEXT_LOCAL_RECONCILER_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
-    static LOCAL_RECONCILERS: RefCell<Vec<(Weak<BudgetState>, LocalReconciler)>> =
+    static LOCAL_RECONCILERS: RefCell<Vec<LocalReconcilerEntry>> =
         const { RefCell::new(Vec::new()) };
+}
+
+fn partition_local_reconcilers(
+    list: &mut Vec<LocalReconcilerEntry>,
+    mut should_remove: impl FnMut(&LocalReconcilerEntry) -> bool,
+) -> Vec<LocalReconcilerEntry> {
+    let existing = std::mem::take(list);
+    let mut removed = Vec::new();
+    for entry in existing {
+        if should_remove(&entry) {
+            removed.push(entry);
+        } else {
+            list.push(entry);
+        }
+    }
+    removed
+}
+
+fn prune_local_reconcilers(remove_id: Option<u64>) {
+    let removed = LOCAL_RECONCILERS
+        .try_with(|cell| {
+            cell.try_borrow_mut()
+                .ok()
+                .map(|mut list| {
+                    partition_local_reconcilers(&mut list, |entry| {
+                        entry.budget.strong_count() == 0
+                            || remove_id.is_some_and(|id| entry.id == id)
+                    })
+                })
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    drop(removed);
+}
+
+/// RAII handle that unregisters a VM-thread-local reconciler on drop so closed
+/// VMs leave zero dead entries in `LOCAL_RECONCILERS`.
+#[must_use]
+pub(crate) struct LocalReconcilerGuard {
+    id: u64,
+    _not_send: PhantomData<Rc<()>>,
+}
+
+impl Drop for LocalReconcilerGuard {
+    fn drop(&mut self) {
+        prune_local_reconcilers(Some(self.id));
+    }
 }
 
 struct BudgetState {
@@ -41,6 +97,22 @@ struct BudgetState {
     used: AtomicUsize,
     reconciling: AtomicBool,
     reconcilers: Mutex<Vec<Reconciler>>,
+}
+
+impl Drop for BudgetState {
+    fn drop(&mut self) {
+        prune_local_reconcilers(None);
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct BudgetWeak(Weak<BudgetState>);
+
+#[cfg(test)]
+impl BudgetWeak {
+    pub(crate) fn strong_count(&self) -> usize {
+        self.0.strong_count()
+    }
 }
 
 /// The host memory one script VM's bindings may hold, in bytes.
@@ -67,17 +139,55 @@ impl HostMemoryBudget {
     /// Registers a VM-thread-local reconciler (e.g., for `!Send` `Rc<RefCell<...>>`
     /// render caches) keyed by a `Weak` reference to this budget so every
     /// host-memory consumer in the VM reclaims idle cached resources before
-    /// failing with `budget_exceeded`. Returning `false` from `hook` (or
-    /// dropping this budget) auto-prunes the entry.
-    pub(crate) fn add_local_reconciler(&self, hook: impl FnMut(usize) -> bool + 'static) {
+    /// failing with `budget_exceeded`.
+    ///
+    /// The callback receives `&HostMemoryBudget` directly and MUST NOT capture
+    /// a strong `HostMemoryBudget` clone (which would keep `BudgetState` alive
+    /// in thread-local storage). Dropping the returned [`LocalReconcilerGuard`],
+    /// returning `false` from `hook`, or dropping this budget prunes the entry.
+    pub(crate) fn add_local_reconciler(
+        &self,
+        hook: impl FnMut(&HostMemoryBudget, usize) -> bool + 'static,
+    ) -> LocalReconcilerGuard {
+        let id = NEXT_LOCAL_RECONCILER_ID.fetch_add(1, Ordering::Relaxed);
         let weak = Arc::downgrade(&self.0);
-        let entry: LocalReconciler = Rc::new(RefCell::new(hook));
-        let _ = LOCAL_RECONCILERS.try_with(|cell| {
-            if let Ok(mut list) = cell.try_borrow_mut() {
-                list.retain(|(b, _)| b.strong_count() > 0);
-                list.push((weak, entry));
-            }
-        });
+        let hook: LocalReconciler = Rc::new(RefCell::new(hook));
+        let entry = LocalReconcilerEntry {
+            id,
+            budget: weak,
+            hook,
+        };
+        let removed = LOCAL_RECONCILERS
+            .try_with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .map(|mut list| {
+                        let removed = partition_local_reconcilers(&mut list, |entry| {
+                            entry.budget.strong_count() == 0
+                        });
+                        list.push(entry);
+                        removed
+                    })
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        drop(removed);
+        LocalReconcilerGuard {
+            id,
+            _not_send: PhantomData,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn downgrade_for_test(&self) -> BudgetWeak {
+        BudgetWeak(Arc::downgrade(&self.0))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_reconciler_count() -> usize {
+        LOCAL_RECONCILERS
+            .try_with(|cell| cell.try_borrow().map(|list| list.len()).unwrap_or(0))
+            .unwrap_or(0)
     }
 
     fn reconcile(&self, needed_bytes: usize) {
@@ -105,42 +215,46 @@ impl HostMemoryBudget {
         for hook in hooks {
             hook();
         }
-        let local_hooks: Vec<LocalReconciler> = LOCAL_RECONCILERS
+        let local_hooks: Vec<(u64, LocalReconciler)> = LOCAL_RECONCILERS
             .try_with(|cell| {
                 cell.try_borrow()
                     .ok()
                     .map(|list| {
                         list.iter()
-                            .filter_map(|(weak, hook)| {
-                                weak.upgrade()
+                            .filter_map(|entry| {
+                                entry
+                                    .budget
+                                    .upgrade()
                                     .is_some_and(|live| Arc::ptr_eq(&live, &self.0))
-                                    .then(|| Rc::clone(hook))
+                                    .then(|| (entry.id, Rc::clone(&entry.hook)))
                             })
                             .collect()
                     })
                     .unwrap_or_default()
             })
             .unwrap_or_default();
-        let mut any_dead = false;
-        for hook in &local_hooks {
+        let mut dead_ids = Vec::new();
+        for (id, hook) in &local_hooks {
             if let Ok(mut f) = hook.try_borrow_mut()
-                && !f(needed_bytes)
+                && !f(self, needed_bytes)
             {
-                any_dead = true;
+                dead_ids.push(*id);
             }
         }
-        if any_dead {
-            let _ = LOCAL_RECONCILERS.try_with(|cell| {
-                if let Ok(mut list) = cell.try_borrow_mut() {
-                    list.retain(|(weak, hook)| {
-                        weak.strong_count() > 0
-                            && !local_hooks.iter().any(|h| {
-                                Rc::ptr_eq(h, hook)
-                                    && h.try_borrow_mut().is_ok_and(|mut f| !f(0))
+        if !dead_ids.is_empty() {
+            let removed = LOCAL_RECONCILERS
+                .try_with(|cell| {
+                    cell.try_borrow_mut()
+                        .ok()
+                        .map(|mut list| {
+                            partition_local_reconcilers(&mut list, |entry| {
+                                entry.budget.strong_count() == 0 || dead_ids.contains(&entry.id)
                             })
-                    });
-                }
-            });
+                        })
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+            drop(removed);
         }
     }
 
@@ -891,5 +1005,107 @@ mod binding_tests {
         // reconciler, frees the released 80-byte hold, and succeeds.
         budget.charge(60).unwrap();
         assert_eq!(budget.used(), 60);
+    }
+
+    #[test]
+    fn opening_and_dropping_scripted_vms_releases_budget_and_local_reconcilers() {
+        use crate::NoopScriptHost;
+        use crate::contract::ScriptInstance;
+
+        std::thread::spawn(|| {
+            assert_eq!(HostMemoryBudget::local_reconciler_count(), 0);
+
+            // 1. Sequential open + draw (populating PathCache/PaintCache + charges)
+            //    + drop must release every BudgetState and shrink LOCAL_RECONCILERS to 0.
+            let mut sequential_weaks = Vec::new();
+            for _ in 0..8 {
+                let vm = Vm::with_budget(1024 * 1024);
+                let weak = HostMemoryBudget::for_lua(vm.vm.lua())
+                    .unwrap()
+                    .downgrade_for_test();
+                assert!(weak.strong_count() >= 1);
+                assert_eq!(HostMemoryBudget::local_reconciler_count(), 1);
+
+                let chunk = vm
+                    .vm
+                    .load(
+                        "reconciler-lifecycle",
+                        r#"
+                        local paint = Paint.with({ color = 0xff112233 })
+                        return function(_)
+                            return {
+                                draw = function(self, renderer)
+                                    local p = Path.new()
+                                    p:moveTo(Vector.xy(0, 0))
+                                    p:lineTo(Vector.xy(10, 0))
+                                    p:lineTo(Vector.xy(10, 10))
+                                    p:close()
+                                    renderer:drawPath(p, paint)
+                                end,
+                            }
+                        end
+                        "#,
+                    )
+                    .unwrap();
+                let generator: crate::luau::Function = chunk.call(()).unwrap();
+                let tbl: crate::luau::Table = generator.call(crate::luau::Value::Nil).unwrap();
+                let mut instance = vm.vm.script_instance_from_table(tbl);
+                let mut host = NoopScriptHost;
+                let mut factory = vm._factory;
+                for _ in 0..2 {
+                    vm.vm.advance_render_frame();
+                    let mut renderer = factory.borrow().make_renderer();
+                    instance
+                        .call_draw(&mut factory, &mut renderer, &mut host)
+                        .unwrap();
+                    vm.vm.lua().gc_collect().unwrap();
+                }
+                assert!(
+                    HostMemoryBudget::for_lua(vm.vm.lua()).unwrap().used() > 0,
+                    "drawing paths should populate charged PathCache entries"
+                );
+                drop(instance);
+                drop(generator);
+                drop(chunk);
+                drop(vm.vm);
+                drop(factory);
+
+                assert_eq!(
+                    weak.strong_count(),
+                    0,
+                    "BudgetState strong count must drop to 0 when ScriptVm closes"
+                );
+                assert_eq!(
+                    HostMemoryBudget::local_reconciler_count(),
+                    0,
+                    "LOCAL_RECONCILERS must shrink back to 0 when ScriptVm closes"
+                );
+                sequential_weaks.push(weak);
+            }
+            assert!(sequential_weaks.iter().all(|w| w.strong_count() == 0));
+
+            // 2. Multiple concurrent VMs on the same thread register one entry each
+            //    and cleanly release both BudgetState and LOCAL_RECONCILERS on drop.
+            let vm1 = Vm::with_budget(256 * 1024);
+            let vm2 = Vm::with_budget(256 * 1024);
+            let weak1 = HostMemoryBudget::for_lua(vm1.vm.lua())
+                .unwrap()
+                .downgrade_for_test();
+            let weak2 = HostMemoryBudget::for_lua(vm2.vm.lua())
+                .unwrap()
+                .downgrade_for_test();
+            assert_eq!(HostMemoryBudget::local_reconciler_count(), 2);
+
+            drop(vm1);
+            assert_eq!(weak1.strong_count(), 0);
+            assert!(weak2.strong_count() >= 1);
+            assert_eq!(HostMemoryBudget::local_reconciler_count(), 1);
+
+            drop(vm2);
+            assert_eq!(weak2.strong_count(), 0);
+            assert_eq!(HostMemoryBudget::local_reconciler_count(), 0);
+        })
+        .join()
+        .unwrap();
     }
 }

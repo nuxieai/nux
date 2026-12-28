@@ -9,6 +9,7 @@ use std::{
 };
 
 use super::command_server::PersistentRenderContext;
+use super::host_memory_budget::LocalReconcilerGuard;
 use super::lua_canvas::ScriptedCanvas;
 use super::lua_paint::PaintCache;
 use super::lua_path::PathCache;
@@ -33,7 +34,7 @@ struct BindingsFastState {
     has_factory_frame_id: Cell<bool>,
     factory_epoch: Cell<u64>,
     next_factory_epoch: Cell<u64>,
-    reconciler_installed: Cell<bool>,
+    local_reconciler: RefCell<Option<LocalReconcilerGuard>>,
 }
 
 impl Default for BindingsFastState {
@@ -47,7 +48,7 @@ impl Default for BindingsFastState {
             has_factory_frame_id: Cell::new(false),
             factory_epoch: Cell::new(0),
             next_factory_epoch: Cell::new(1),
-            reconciler_installed: Cell::new(false),
+            local_reconciler: RefCell::new(None),
         }
     }
 }
@@ -232,12 +233,13 @@ impl RendererBindings {
         lua.with_vm(|vm| {
             let mut install = || -> std::result::Result<(), crate::luau::vm::Error> {
                 vm.set_app_data(self.clone());
-                if !self.fast.reconciler_installed.replace(true) {
+                if let Ok(mut guard_slot) = self.fast.local_reconciler.try_borrow_mut()
+                    && guard_slot.is_none()
+                {
                     let budget = super::host_memory_budget::HostMemoryBudget::for_vm(vm);
                     let weak_paths = Rc::downgrade(&self.path_cache);
                     let weak_paints = Rc::downgrade(&self.paint_cache);
-                    let budget_for_hook = budget.clone();
-                    budget.add_local_reconciler(move |needed_bytes| {
+                    *guard_slot = Some(budget.add_local_reconciler(move |budget, needed_bytes| {
                         let paths_opt = weak_paths.upgrade();
                         let paints_opt = weak_paints.upgrade();
                         if paths_opt.is_none() && paints_opt.is_none() {
@@ -249,16 +251,11 @@ impl RendererBindings {
                         if let Some(paths) = paths_opt {
                             let evicted = paths
                                 .try_borrow_mut()
-                                .map(|mut cache| {
-                                    cache.evict_for_budget(needed_bytes, &budget_for_hook)
-                                })
+                                .map(|mut cache| cache.evict_for_budget(needed_bytes, budget))
                                 .unwrap_or_default();
                             drop(evicted);
                         }
-                        if budget_for_hook
-                            .limit()
-                            .saturating_sub(budget_for_hook.used())
-                            < needed_bytes
+                        if budget.limit().saturating_sub(budget.used()) < needed_bytes
                             && let Some(paints) = paints_opt
                         {
                             let evicted = paints
@@ -268,7 +265,7 @@ impl RendererBindings {
                             drop(evicted);
                         }
                         true
-                    });
+                    }));
                 }
                 super::lua_color::install_vm(vm)?;
                 super::lua_mat2d::install_vm(vm)?;

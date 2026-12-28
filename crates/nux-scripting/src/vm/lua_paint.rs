@@ -258,11 +258,11 @@ impl PaintCache {
     pub(super) fn evict_retained_gradients(&mut self) -> Vec<RetiredPaint> {
         let mut evicted = Vec::new();
         let mut i = 0usize;
-        while i < self.free_pool.len() {
-            if self.free_pool[i].retained_gradient.is_some() {
+        while let Some(entry) = self.free_pool.get(i) {
+            if entry.retained_gradient.is_some() {
                 evicted.push(RetiredPaint::from_entry(self.free_pool.swap_remove(i)));
             } else {
-                i += 1;
+                i = i.saturating_add(1);
             }
         }
         evicted
@@ -4859,6 +4859,376 @@ mod host_ctx_regression_tests {
             draws[1].contains("shader=0"),
             "frame 2 Paint.new() must NOT inherit serialized shader=1: {}",
             draws[1]
+        );
+    }
+
+    #[test]
+    fn serialized_recycled_color_after_gradient_emits_color_after_shader() {
+        use crate::NoopScriptHost;
+        use crate::contract::ScriptInstance;
+        use nux_render_api::serialized_replay::{
+            SerializedReplayHooks, replay_serialized_commands,
+        };
+        use nux_render_api::{
+            BlendMode, ColorInt, Factory, FillRule, ImageDecodeError, ImageSampler, Mat2D,
+            NullFactory, RawPath, RenderBuffer, RenderBufferFlags, RenderBufferType, RenderImage,
+            RenderPaint, RenderPaintStyle, RenderPath, RenderShader, Renderer, SerializingFactory,
+            StrokeCap, StrokeJoin,
+        };
+        use std::any::Any;
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum PaintOp {
+            Shader(Option<u64>),
+            Color(ColorInt),
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum ActiveSource {
+            Solid(ColorInt),
+            Shader(u64),
+        }
+
+        #[derive(Clone)]
+        struct ReplayShader(u64);
+        impl RenderShader for ReplayShader {
+            fn retain_shader(&self) -> Rc<dyn RenderShader> {
+                Rc::new(self.clone())
+            }
+            fn shader_identity(&self) -> usize {
+                self.0 as usize
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        /// Models `RiveRenderPaint` on serialized replay while recording every
+        /// `SHADER` and `COLOR` command in stream order.
+        struct ImmediateReplayPaint {
+            id: usize,
+            active: ActiveSource,
+            ops: Rc<RefCell<Vec<(usize, PaintOp)>>>,
+        }
+        impl RenderPaint for ImmediateReplayPaint {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn style(&mut self, _: RenderPaintStyle) {}
+            fn color(&mut self, value: ColorInt) {
+                self.active = ActiveSource::Solid(value);
+                self.ops.borrow_mut().push((self.id, PaintOp::Color(value)));
+            }
+            fn thickness(&mut self, _: f32) {}
+            fn join(&mut self, _: StrokeJoin) {}
+            fn cap(&mut self, _: StrokeCap) {}
+            fn feather(&mut self, _: f32) {}
+            fn blend_mode(&mut self, _: BlendMode) {}
+            fn shader(&mut self, shader: Option<&dyn RenderShader>) {
+                let id = shader.map(|s| {
+                    s.as_any()
+                        .downcast_ref::<ReplayShader>()
+                        .expect("ReplayShader")
+                        .0
+                });
+                self.active = match id {
+                    Some(shader_id) => ActiveSource::Shader(shader_id),
+                    None => ActiveSource::Solid(0xff00_0000),
+                };
+                self.ops.borrow_mut().push((self.id, PaintOp::Shader(id)));
+            }
+            fn shader_transform(&mut self, _: Mat2D) {}
+            fn invalidate_stroke(&mut self) {}
+        }
+
+        struct ReplayFactory {
+            inner: NullFactory,
+            next_paint: usize,
+            next_shader: u64,
+            ops: Rc<RefCell<Vec<(usize, PaintOp)>>>,
+        }
+        impl Factory for ReplayFactory {
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                _: f32,
+                _: f32,
+                _: f32,
+                _: f32,
+                _: &[ColorInt],
+                _: &[f32],
+            ) -> Box<dyn RenderShader> {
+                let id = self.next_shader;
+                self.next_shader += 1;
+                Box::new(ReplayShader(id))
+            }
+            fn make_radial_gradient(
+                &mut self,
+                _: f32,
+                _: f32,
+                _: f32,
+                _: &[ColorInt],
+                _: &[f32],
+            ) -> Box<dyn RenderShader> {
+                let id = self.next_shader;
+                self.next_shader += 1;
+                Box::new(ReplayShader(id))
+            }
+            fn make_render_path(&mut self, p: RawPath, r: FillRule) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(p, r)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+                let id = self.next_paint;
+                self.next_paint += 1;
+                Box::new(ImmediateReplayPaint {
+                    id,
+                    active: ActiveSource::Solid(0xff00_0000),
+                    ops: Rc::clone(&self.ops),
+                })
+            }
+            fn decode_image(
+                &mut self,
+                b: &[u8],
+            ) -> std::result::Result<Box<dyn RenderImage>, ImageDecodeError> {
+                self.inner.decode_image(b)
+            }
+        }
+
+        struct ReplayRenderer {
+            ops: Rc<RefCell<Vec<(usize, PaintOp)>>>,
+            draws: Vec<(usize, ActiveSource, Vec<PaintOp>)>,
+            cursor: usize,
+        }
+        impl Renderer for ReplayRenderer {
+            fn save(&mut self) {}
+            fn restore(&mut self) {}
+            fn transform(&mut self, _: Mat2D) {}
+            fn draw_path(&mut self, _: &dyn RenderPath, paint: &dyn RenderPaint) {
+                let paint = paint
+                    .as_any()
+                    .downcast_ref::<ImmediateReplayPaint>()
+                    .expect("ImmediateReplayPaint");
+                let ops = self.ops.borrow();
+                let frame_ops: Vec<PaintOp> = ops[self.cursor..]
+                    .iter()
+                    .filter(|(id, _)| *id == paint.id)
+                    .map(|(_, op)| op.clone())
+                    .collect();
+                self.cursor = ops.len();
+                self.draws.push((paint.id, paint.active, frame_ops));
+            }
+            fn clip_path(&mut self, _: &dyn RenderPath) {}
+            fn draw_image(
+                &mut self,
+                _: Option<&dyn RenderImage>,
+                _: ImageSampler,
+                _: BlendMode,
+                _: f32,
+            ) {
+            }
+            fn draw_image_mesh(
+                &mut self,
+                _: Option<&dyn RenderImage>,
+                _: ImageSampler,
+                _: Option<&dyn RenderBuffer>,
+                _: Option<&dyn RenderBuffer>,
+                _: Option<&dyn RenderBuffer>,
+                _: u32,
+                _: u32,
+                _: BlendMode,
+                _: f32,
+            ) {
+            }
+            fn modulate_opacity(&mut self, _: f32) {}
+        }
+
+        let vm = ScriptVm::new();
+        let mut ser_factory = PersistentFactory::new(SerializingFactory::new());
+        vm.install_render_factory(&mut ser_factory).unwrap();
+        vm.install_rive_globals().unwrap();
+
+        let chunk = vm
+            .load(
+                "serialized-recycled-color-after-gradient",
+                r#"
+                local tri = Path.new()
+                tri:moveTo(Vector.xy(0, 0))
+                tri:lineTo(Vector.xy(10, 0))
+                tri:lineTo(Vector.xy(0, 10))
+                tri:close()
+
+                local g1 = Gradient.linear(Vector.xy(0, 0), Vector.xy(10, 0), {
+                    { position = 0, color = 0xffff0000 },
+                    { position = 1, color = 0xff0000ff },
+                })
+                local g2 = Gradient.linear(Vector.xy(0, 0), Vector.xy(10, 0), {
+                    { position = 0, color = 0xff00ff00 },
+                    { position = 1, color = 0xff0000ff },
+                })
+
+                local function last_key(tbl)
+                    local last = ""
+                    for k, _ in pairs(tbl) do
+                        if k == "color" or k == "gradient" then
+                            last = k
+                        end
+                    end
+                    return last
+                end
+
+                -- Construct tables where `pairs()` deterministically visits
+                -- `gradient` before `color` (color_after_gradient == true),
+                -- and one where `color` is visited before `gradient`.
+                local function make_color_after_gradient(grad, col)
+                    for pad = 0, 16 do
+                        local t = {}
+                        for j = 1, pad do
+                            t["k" .. j] = j
+                        end
+                        t.gradient = grad
+                        t.color = col
+                        if last_key(t) == "color" then
+                            return t
+                        end
+                    end
+                    error("failed to construct color-after-gradient table")
+                end
+
+                local function make_gradient_after_color(grad, col)
+                    for pad = 0, 16 do
+                        local t = {}
+                        for j = 1, pad do
+                            t["p" .. j] = j
+                        end
+                        t.color = col
+                        t.gradient = grad
+                        if last_key(t) == "gradient" then
+                            return t
+                        end
+                    end
+                    error("failed to construct gradient-after-color table")
+                end
+
+                local SAME_COLOR = 0xff112233
+                local t_f1 = make_color_after_gradient(g1, SAME_COLOR)
+                local t_f2 = make_color_after_gradient(g2, SAME_COLOR)
+                local t_f3 = make_color_after_gradient(g1, SAME_COLOR)
+                local t_f4 = make_gradient_after_color(g1, SAME_COLOR)
+                local t_f5 = make_color_after_gradient(g1, SAME_COLOR)
+
+                local frame = 0
+                return function(_)
+                    return {
+                        draw = function(self, renderer)
+                            frame += 1
+                            local def = if frame == 1 then t_f1
+                                elseif frame == 2 then t_f2
+                                elseif frame == 3 then t_f3
+                                elseif frame == 4 then t_f4
+                                else t_f5
+                            local p = Paint.with(def)
+                            renderer:drawPath(tri, p)
+                        end,
+                    }
+                end
+                "#,
+            )
+            .unwrap();
+        let generator: crate::luau::Function = chunk.call(()).unwrap();
+        let tbl: crate::luau::Table = generator.call(crate::luau::Value::Nil).unwrap();
+        let mut instance = vm.script_instance_from_table(tbl);
+        let mut host = NoopScriptHost;
+
+        for _ in 0..5 {
+            ser_factory.borrow_mut().add_frame();
+            let mut renderer = ser_factory.borrow().make_renderer();
+            instance
+                .call_draw(&mut ser_factory, &mut renderer, &mut host)
+                .unwrap();
+            vm.lua().gc_collect().unwrap();
+        }
+
+        let bytes = ser_factory.borrow().bytes().to_vec();
+        let ops = Rc::new(RefCell::new(Vec::new()));
+        let mut replay_factory = ReplayFactory {
+            inner: NullFactory::new(),
+            next_paint: 0,
+            next_shader: 0,
+            ops: Rc::clone(&ops),
+        };
+        let mut replay_renderer = ReplayRenderer {
+            ops: Rc::clone(&ops),
+            draws: Vec::new(),
+            cursor: 0,
+        };
+        let mut hooks = SerializedReplayHooks::default();
+        assert!(replay_serialized_commands(
+            &bytes,
+            &mut replay_factory,
+            &mut replay_renderer,
+            &mut hooks
+        ));
+
+        assert_eq!(
+            replay_factory.next_paint, 1,
+            "all 5 frames must recycle the single SerializingRenderPaint handle"
+        );
+        assert_eq!(replay_renderer.draws.len(), 5);
+
+        let same_color = 0xff11_2233;
+        // Frame 1: fresh color_after_gradient(g1, SAME_COLOR) -> Shader(0) then Color(SAME_COLOR).
+        assert_eq!(replay_renderer.draws[0].1, ActiveSource::Solid(same_color));
+        assert_eq!(
+            replay_renderer.draws[0].2.last(),
+            Some(&PaintOp::Color(same_color))
+        );
+        // Frame 2: recycled color_after_gradient(g2, SAME_COLOR) with same key.color!
+        assert_eq!(replay_renderer.draws[1].1, ActiveSource::Solid(same_color));
+        let f2_ops = &replay_renderer.draws[1].2;
+        let f2_shader_idx = f2_ops
+            .iter()
+            .rposition(|op| matches!(op, PaintOp::Shader(Some(1))))
+            .expect("frame 2 must emit gradient g2 shader");
+        let f2_color_idx = f2_ops
+            .iter()
+            .rposition(|op| *op == PaintOp::Color(same_color))
+            .expect("frame 2 must emit color override after g2 shader");
+        assert!(
+            f2_color_idx > f2_shader_idx,
+            "frame 2 must emit COLOR after SHADER(1), got {f2_ops:?}"
+        );
+        // Frame 3: recycled color_after_gradient(g1, SAME_COLOR) with same key.color!
+        assert_eq!(replay_renderer.draws[2].1, ActiveSource::Solid(same_color));
+        let f3_ops = &replay_renderer.draws[2].2;
+        let f3_shader_idx = f3_ops
+            .iter()
+            .rposition(|op| matches!(op, PaintOp::Shader(Some(0))))
+            .expect("frame 3 must emit gradient g1 shader");
+        let f3_color_idx = f3_ops
+            .iter()
+            .rposition(|op| *op == PaintOp::Color(same_color))
+            .expect("frame 3 must emit color override after g1 shader");
+        assert!(
+            f3_color_idx > f3_shader_idx,
+            "frame 3 must emit COLOR after SHADER(0), got {f3_ops:?}"
+        );
+        // Frame 4: recycled gradient_after_color(g1, SAME_COLOR) -> active shader g1.
+        assert_eq!(replay_renderer.draws[3].1, ActiveSource::Shader(0));
+        // Frame 5: recycled color_after_gradient(g1, SAME_COLOR) after active g1 -> Color(SAME_COLOR)!
+        assert_eq!(replay_renderer.draws[4].1, ActiveSource::Solid(same_color));
+        assert_eq!(
+            replay_renderer.draws[4].2.last(),
+            Some(&PaintOp::Color(same_color))
         );
     }
 
