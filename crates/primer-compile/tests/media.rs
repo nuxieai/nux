@@ -5071,12 +5071,17 @@ component Screen
   props
     card: MediaCard
     default_card: MediaCard = MediaCard()
+    default_cards: MediaCard[] = [MediaCard()]
+    direct_icon: string = MediaCard().icon
     banner: string = opt() ?? "assets/other.png"
   view
     column
       image card.cover width=100 height=100
       image default_card.icon width=40 height=40
+      image direct_icon width=40 height=40
       image banner width=100 height=100
+      for row in default_cards key=row.label
+        image row.icon width=40 height=40
 "#;
     let eval_files = [("main.pr", eval_main)];
     let eval_assets = [
