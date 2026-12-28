@@ -1,5 +1,6 @@
 //! renderer/cmd/render_replay.hpp at e949498e.
 pub use super::deferred_cmd::{replay_render_commands, retry_pending_paint_images};
+use super::image_decode_pool::PredecodeBatch;
 use super::render_commands::ResourceKind;
 use nux_render_api::*;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
@@ -33,6 +34,8 @@ pub struct ReplayHooks<'a> {
     pub stats: Option<&'a mut ReplayStats>,
     /// Save depths shared across segments replayed into the same real renderer.
     pub open_saves: Option<Rc<RefCell<HashMap<usize, u32>>>>,
+    /// Optional speculatively pre-decoded RGBA8 image jobs for the current frame.
+    pub predecoded_images: Option<&'a PredecodeBatch>,
 }
 
 pub struct Resident<T: Clone> {

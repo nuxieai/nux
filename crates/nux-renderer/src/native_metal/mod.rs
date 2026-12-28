@@ -1208,6 +1208,27 @@ impl Factory for NativeMetalFactory {
             .ok_or(ImageDecodeError)
     }
 
+    fn supports_decoded_rgba8_upload(&self) -> bool {
+        cfg!(feature = "rive-decoders") && nux_image_codec::HAS_BUILT_IN_IMAGE_DECODER
+    }
+
+    fn upload_decoded_rgba8_image(
+        &mut self,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+        let mechanical = self.mechanical_context().map_err(|_| ImageDecodeError)?;
+        let domain = mechanical.borrow().resource_domain();
+        let image = mechanical
+            .borrow_mut()
+            .upload_decoded_rgba8_image_handle(width, height, pixels);
+        image
+            .map(|image| image.with_execution_domain(domain, Rc::clone(&mechanical) as Rc<dyn Any>))
+            .map(|image| Box::new(image) as Box<dyn RenderImage>)
+            .ok_or(ImageDecodeError)
+    }
+
     fn make_render_canvas(
         &mut self,
         width: u32,

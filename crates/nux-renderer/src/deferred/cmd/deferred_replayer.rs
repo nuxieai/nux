@@ -7,6 +7,7 @@ use super::{
         collect_sampled_canvases,
     },
     gpu_census::{GpuCensus, take_gpu_census},
+    image_decode_pool::PredecodeBatch,
     render_handle::{CANVAS_HANDLE_FLAG, CANVAS_HANDLE_MASK, INVALID_RENDER_HANDLE},
     render_replay::*,
 };
@@ -111,6 +112,7 @@ pub struct DeferredFrame {
     pub retired_canvas_backings: Vec<super::deferred_canvas::RetiredCanvasBacking>,
     pub content_canvases: HashMap<u32, RenderCanvasHandle>,
     pub canvas_images: Vec<Rc<dyn RenderImage>>,
+    pub predecoded_images: Option<Arc<PredecodeBatch>>,
     pub commands: Vec<u8>,
     pub blobs: Vec<u8>,
     pub ore_commands: Vec<u8>,
@@ -140,6 +142,7 @@ pub fn snapshot_frame(session: &mut DeferredSession) -> DeferredFrame {
         ore_commands: stream.command_bytes().to_vec(),
         ore_blobs: stream.blob_bytes().to_vec(),
         canvas_images: session.canvases().borrow().images().to_vec(),
+        predecoded_images: session.clone_predecoded_images(),
         content_canvases: session.content_canvases(),
         retired_canvas_backings: session.take_retired_canvas_backings(),
         ore_reals,
@@ -218,6 +221,7 @@ impl DeferredReplayer {
         let stream = ore.stream();
         let stream = stream.borrow();
         let reals = ore.realResources();
+        let predecoded_images = session.clone_predecoded_images();
         let ok = self.replay(
             buffer.command_bytes(),
             buffer.blob_bytes(),
@@ -230,6 +234,7 @@ impl DeferredReplayer {
             &segments,
             ore.caps(),
             ore.drawnTargetSize(),
+            predecoded_images.as_deref(),
         );
         commit_token.store(ok, Ordering::Release);
     }
@@ -246,9 +251,11 @@ impl DeferredReplayer {
             &frame.segments,
             &frame.ore_caps,
             frame.ore_target_size,
+            frame.predecoded_images.as_deref(),
         );
         frame.frame_commit_token.store(ok, Ordering::Release);
     }
+    #[allow(clippy::too_many_arguments)]
     fn replay(
         &mut self,
         commands: &[u8],
@@ -262,6 +269,7 @@ impl DeferredReplayer {
         segments: &[DeferredSegment],
         ore_caps: &ReplayCaps,
         ore_target_size: u32,
+        predecoded_images: Option<&PredecodeBatch>,
     ) -> bool {
         self.stats = ReplayStats::default();
         let target = if ore_target_size != 0 && sink.ore_context().is_some() {
@@ -299,6 +307,7 @@ impl DeferredReplayer {
             })),
             stats: Some(&mut self.stats),
             open_saves: Some(open_saves.clone()),
+            predecoded_images,
             begin_canvas_content: Some(Box::new(|id, clear_color| {
                 let mut open = open_content.borrow_mut();
                 if id == open.0 {
@@ -330,6 +339,7 @@ impl DeferredReplayer {
             &mut self.table,
             &mut hooks,
         );
+        hooks.predecoded_images = None;
         hooks.filter = ReplayFilter::Draws;
         let has_interleaved = segments
             .iter()

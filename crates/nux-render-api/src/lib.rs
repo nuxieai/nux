@@ -3414,6 +3414,28 @@ pub trait Factory {
     fn make_render_paint(&mut self) -> Box<dyn RenderPaint>;
     fn decode_image(&mut self, data: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError>;
 
+    /// Returns `true` when this factory can upload pre-decoded premultiplied
+    /// RGBA8 pixels directly with the same texture format and mipmap policy as
+    /// [`Self::decode_image`].
+    ///
+    /// Deferred replay checks this before parallelizing CPU image decoding
+    /// across worker threads so custom/callback/mock factories keep receiving
+    /// raw encoded bytes via [`Self::decode_image`].
+    fn supports_decoded_rgba8_upload(&self) -> bool {
+        false
+    }
+
+    /// Upload tightly-packed premultiplied RGBA8 pixels with the exact texture
+    /// format and mipmap policy used by [`Self::decode_image`].
+    fn upload_decoded_rgba8_image(
+        &mut self,
+        _width: u32,
+        _height: u32,
+        _pixels: &[u8],
+    ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+        Err(ImageDecodeError)
+    }
+
     /// Allocate the exact renderer-owned image/target pair used by the pinned
     /// Lua `Canvas` binding. Zero extents are handled by that binding and never
     /// reach this seam.
@@ -3657,6 +3679,17 @@ impl Factory for PersistentFactoryContext {
     fn decode_image(&mut self, data: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
         self.with_factory(|factory| factory.decode_image(data))
     }
+    fn supports_decoded_rgba8_upload(&self) -> bool {
+        self.with_factory(|factory| factory.supports_decoded_rgba8_upload())
+    }
+    fn upload_decoded_rgba8_image(
+        &mut self,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+        self.with_factory(|factory| factory.upload_decoded_rgba8_image(width, height, pixels))
+    }
     fn decode_font(&mut self, data: &[u8]) -> Result<DecodedFont, FontDecodeError> {
         self.with_factory(|factory| factory.decode_font(data))
     }
@@ -3831,6 +3864,20 @@ impl<F: Factory + 'static> Factory for PersistentFactory<F> {
 
     fn decode_image(&mut self, data: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
         self.borrow_mut().decode_image(data)
+    }
+
+    fn supports_decoded_rgba8_upload(&self) -> bool {
+        self.borrow().supports_decoded_rgba8_upload()
+    }
+
+    fn upload_decoded_rgba8_image(
+        &mut self,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+        self.borrow_mut()
+            .upload_decoded_rgba8_image(width, height, pixels)
     }
 
     fn make_render_canvas(

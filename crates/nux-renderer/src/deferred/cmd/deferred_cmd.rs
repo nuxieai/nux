@@ -1,6 +1,9 @@
 //! renderer/src/deferred_cmd.cpp at e949498e.
 use super::{
     command_stream::{CommandReader, WirePod},
+    image_decode_pool::{
+        BatchDecodeDescriptor, BatchImagePredecoder, PredecodeBatch, TakePredecoded, is_ktx2_bytes,
+    },
     render_commands::*,
     render_handle::*,
     render_replay::*,
@@ -239,6 +242,42 @@ pub fn replay_render_commands(
     );
 }
 
+fn collect_batch_decode_descriptors<'a>(
+    commands: &'a [u8],
+    blobs: &'a [u8],
+    predecoded: Option<&PredecodeBatch>,
+) -> Vec<BatchDecodeDescriptor<'a>> {
+    let mut reader = CommandReader::new(commands, blobs);
+    let mut descriptors = Vec::new();
+    let mut ordinal = 0usize;
+    while let Some(kind) = reader.next_u8() {
+        let Some(command) = RenderCmd::from_byte(kind) else {
+            break;
+        };
+        if command == RenderCmd::DecodeImage {
+            let c: DecodeImagePod = reader.read();
+            if reader.overrun() {
+                break;
+            }
+            let encoded = reader.blob_at(c.blob_offset, c.byte_count);
+            let already_predecoded =
+                predecoded.is_some_and(|batch| batch.has_active(c.id, c.generation));
+            if !already_predecoded && !encoded.is_empty() && !is_ktx2_bytes(encoded) {
+                descriptors.push(BatchDecodeDescriptor {
+                    ordinal,
+                    width: c.width,
+                    height: c.height,
+                    encoded,
+                });
+            }
+            ordinal = ordinal.saturating_add(1);
+        } else {
+            reader.skip(payload_size_of(command));
+        }
+    }
+    descriptors
+}
+
 // Upstream accepts a null Factory for walks whose filter never creates
 // resources. Keep the same command decoder and side-effect filter for both.
 pub(crate) fn replay_render_commands_with_optional_factory(
@@ -249,6 +288,20 @@ pub(crate) fn replay_render_commands_with_optional_factory(
     table: &mut ResourceTable,
     hooks: &mut ReplayHooks<'_>,
 ) {
+    let mut batch_predecoder = if filter_allows(hooks.filter, RenderCmd::DecodeImage)
+        && factory
+            .as_deref()
+            .is_some_and(Factory::supports_decoded_rgba8_upload)
+    {
+        BatchImagePredecoder::start(collect_batch_decode_descriptors(
+            commands,
+            blobs,
+            hooks.predecoded_images,
+        ))
+    } else {
+        None
+    };
+    let mut decode_image_ordinal = 0usize;
     let mut reader = CommandReader::new(commands, blobs);
     let open_saves = hooks.open_saves.clone().unwrap_or_default();
     let mut current_canvas: Option<RendererOwner> = None;
@@ -400,16 +453,48 @@ pub(crate) fn replay_render_commands_with_optional_factory(
             }
             RenderCmd::DecodeImage => {
                 let c: DecodeImagePod = reader.read();
-                table.images.set(
-                    c.id,
-                    factory
-                        .as_deref_mut()
-                        .expect("resource creation requires a factory")
-                        .decode_image(reader.blob_at(c.blob_offset, c.byte_count))
-                        .ok()
-                        .map(Rc::from),
-                    c.generation,
-                );
+                let ordinal = decode_image_ordinal;
+                decode_image_ordinal = decode_image_ordinal.saturating_add(1);
+                let encoded = reader.blob_at(c.blob_offset, c.byte_count);
+                let replay_factory = factory
+                    .as_deref_mut()
+                    .expect("resource creation requires a factory");
+                let image = if replay_factory.supports_decoded_rgba8_upload()
+                    && !is_ktx2_bytes(encoded)
+                {
+                    let predecoded = match hooks.predecoded_images {
+                        Some(batch) => batch.take(c.id, c.generation),
+                        None => TakePredecoded::Unavailable,
+                    };
+                    let outcome = match predecoded {
+                        TakePredecoded::Unavailable => match batch_predecoder.as_mut() {
+                            Some(batch) => batch.take(ordinal),
+                            None => TakePredecoded::Unavailable,
+                        },
+                        other => other,
+                    };
+                    match outcome {
+                        TakePredecoded::Decoded(bitmap) => {
+                            let uploaded = replay_factory
+                                .upload_decoded_rgba8_image(
+                                    bitmap.width,
+                                    bitmap.height,
+                                    &bitmap.pixels,
+                                )
+                                .ok()
+                                .map(Rc::from);
+                            drop(bitmap);
+                            uploaded
+                        }
+                        TakePredecoded::DecodeFailed => None,
+                        TakePredecoded::Unavailable => {
+                            replay_factory.decode_image(encoded).ok().map(Rc::from)
+                        }
+                    }
+                } else {
+                    replay_factory.decode_image(encoded).ok().map(Rc::from)
+                };
+                table.images.set(c.id, image, c.generation);
             }
             RenderCmd::MakeBuffer => {
                 let c: MakeBufferPod = reader.read();
