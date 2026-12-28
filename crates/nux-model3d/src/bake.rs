@@ -766,6 +766,43 @@ impl PrimJointBounds {
     }
 }
 
+/// Zero-allocation O(morph_targets) conservative upper bound on
+/// `compute_prim_joint_bounds(prim, joint_count).heap_bytes()`, matching every
+/// vector allocation accounted by [`PrimJointBounds::heap_bytes`] so budget
+/// preflight never under-estimates CPU deformation metadata.
+pub fn estimate_prim_joint_bounds_max_heap_bytes(prim: &Primitive, joint_count: usize) -> usize {
+    if prim.positions.is_empty() || joint_count == 0 {
+        return 0;
+    }
+    let active_joint_cap = if prim.influences.is_empty() {
+        0
+    } else {
+        joint_count.min(usize::from(u16::MAX) + 1)
+    };
+    let morph_count = prim.morph_targets.len().min(MAX_GPU_MORPH_TARGETS);
+    let pos_morph_count = prim
+        .morph_targets
+        .iter()
+        .take(morph_count)
+        .filter(|mt| mt.positions.is_some())
+        .count();
+    let mut total =
+        active_joint_cap.saturating_mul(std::mem::size_of::<(u16, [f32; 3], [f32; 3])>());
+    total = total.saturating_add(
+        active_joint_cap.saturating_mul(std::mem::size_of::<(u16, [f32; 3], f32)>()),
+    );
+    total = total.saturating_add(
+        morph_count.saturating_mul(std::mem::size_of::<Vec<(u16, [f32; 3])>>()),
+    );
+    total = total.saturating_add(
+        pos_morph_count
+            .saturating_mul(active_joint_cap)
+            .saturating_mul(std::mem::size_of::<(u16, [f32; 3])>()),
+    );
+    total = total.saturating_add(morph_count.saturating_mul(std::mem::size_of::<[f32; 3]>()));
+    total
+}
+
 /// Returns a per-vertex mask marking vertices referenced by `prim.indices`
 /// (or all vertices when `prim.indices` is empty) so bounds and sorting centers
 /// ignore unreferenced vertices in shared glTF position accessors.
@@ -4246,5 +4283,51 @@ mod tests {
         assert!(pack_gpu_deform_ubo(&gd, &[], Some(&[nan_mat])).is_none());
         let too_many = vec![math::IDENTITY; MAX_GPU_SKIN_JOINTS + 1];
         assert!(pack_gpu_deform_ubo(&gd, &[], Some(&too_many)).is_none());
+
+        // 10. `estimate_prim_joint_bounds_max_heap_bytes` conservatively bounds
+        //     `compute_prim_joint_bounds(...).heap_bytes()` across empty, unskinned,
+        //     dense-skinned, and skinned+morphed primitives.
+        assert_eq!(
+            estimate_prim_joint_bounds_max_heap_bytes(&weighted_skin, 0),
+            0
+        );
+        assert_eq!(
+            estimate_prim_joint_bounds_max_heap_bytes(&weighted_skin, 2),
+            jb_weighted.heap_bytes(),
+            "dense all-joints-touched skin-only estimate must match exact heap_bytes()"
+        );
+        let mut morphed_skin = weighted_skin.clone();
+        morphed_skin.morph_targets = vec![
+            MorphTarget {
+                positions: Some(Arc::from(vec![[0.1, 0.2, 0.3]; 3])),
+                normals: None,
+                tangents: None,
+            },
+            MorphTarget {
+                positions: None,
+                normals: Some(Arc::from(vec![[0.0, 1.0, 0.0]; 3])),
+                tangents: None,
+            },
+        ];
+        let jb_morphed = compute_prim_joint_bounds(&morphed_skin, 2);
+        let est_morphed = estimate_prim_joint_bounds_max_heap_bytes(&morphed_skin, 2);
+        assert!(
+            est_morphed >= jb_morphed.heap_bytes(),
+            "conservative estimate ({est_morphed}) must be >= actual heap_bytes() ({})",
+            jb_morphed.heap_bytes()
+        );
+        assert_eq!(
+            est_morphed,
+            jb_morphed.heap_bytes(),
+            "all joints active on position morph target must match exact heap_bytes()"
+        );
+        let mut unskinned_morphed = morphed_skin;
+        unskinned_morphed.influences.clear();
+        let jb_unskinned = compute_prim_joint_bounds(&unskinned_morphed, 4);
+        assert_eq!(
+            estimate_prim_joint_bounds_max_heap_bytes(&unskinned_morphed, 4),
+            jb_unskinned.heap_bytes(),
+            "unskinned primitive with morph targets must match exact heap_bytes()"
+        );
     }
 }

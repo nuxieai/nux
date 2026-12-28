@@ -138,8 +138,22 @@ struct ModelGpuDeformCacheInner {
     allocated_bytes: usize,
 }
 
+/// Per-pass deduplication tracker for immutable CPU GPU-deformation buffers
+/// and per-joint metadata projected during `<scene3d>` MSAA budget preflight.
+///
+/// Keys use the underlying [`ModelGpuDeformCache`] identity (`cache_ptr`) rather
+/// than `asset_id` so two asset IDs registered from the same shared
+/// `Arc<BakedModel3d>` share both deduplication and the 32 MiB per-cache cap.
+#[derive(Default)]
+pub struct ModelGpuDeformCpuProjection {
+    morph: std::collections::HashSet<(usize, usize, usize)>,
+    undef: std::collections::HashSet<(usize, usize, usize)>,
+    skin: std::collections::HashSet<(usize, usize, usize, usize)>,
+    joint_bounds: std::collections::HashSet<(usize, usize, usize, usize)>,
+}
+
 /// Asset-scoped shared, byte-bounded cache of immutable GPU deformation
-/// sub-buffers (`morph_textures`, `undeformed_vbs`, `skin_vbs`).
+/// sub-buffers (`morph_textures`, `undeformed_vbs`, `skin_vbs`, `joint_bounds`).
 ///
 /// Multiple `BakedMesh` variants of the same `(mesh, primitive)` (for example,
 /// multiple nodes referencing the same morphable mesh with different rest
@@ -152,6 +166,11 @@ pub struct ModelGpuDeformCache {
 }
 
 impl ModelGpuDeformCache {
+    #[inline]
+    fn cache_identity(&self) -> usize {
+        self as *const Self as usize
+    }
+
     /// Returns the total unique CPU bytes currently allocated inside this model's
     /// GPU deformation cache (lock-free).
     pub fn allocated_bytes(&self) -> usize {
@@ -159,67 +178,86 @@ impl ModelGpuDeformCache {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Computes exact additional unique CPU bytes that would be allocated for
-    /// `bm` (0 if all sub-buffers are already shared in this cache or projected
-    /// by an earlier primitive in the same MSAA preflight pass), or `None` if
-    /// `bm` is ineligible for GPU deformation.
+    /// Computes conservative upper-bound additional unique CPU bytes that would
+    /// be allocated for `bm` (including immutable morph/undeformed/skin buffers
+    /// AND per-joint bounds/centroid metadata charged by [`Self::get_or_build`];
+    /// 0 if all sub-buffers and metadata are already shared in this cache or
+    /// projected by an earlier primitive in the same MSAA preflight pass), or
+    /// `None` if `bm` is ineligible for GPU deformation.
     pub fn estimate_additional_cpu_bytes_dedup(
         &self,
         model: &Model,
         bm: &nux_model3d::bake::BakedMesh,
-        asset_id: u32,
-        proj_morph: &mut std::collections::HashSet<(u32, usize, usize)>,
-        proj_undef: &mut std::collections::HashSet<(u32, usize, usize)>,
-        proj_skin: &mut std::collections::HashSet<(u32, usize, usize, usize)>,
+        proj: &ModelGpuDeformCpuProjection,
     ) -> Option<usize> {
         let est = nux_model3d::bake::estimate_gpu_primitive_deform_bytes(model, bm)?;
         let Ok(inner) = self.inner.lock() else {
             return None;
         };
+        let cache_id = self.cache_identity();
         let mut delta = 0usize;
         let mp_key = (bm.mesh, bm.primitive);
         if est.morph_tex_bytes > 0
             && !inner.morph_textures.contains_key(&mp_key)
-            && !proj_morph.contains(&(asset_id, bm.mesh, bm.primitive))
+            && !proj.morph.contains(&(cache_id, bm.mesh, bm.primitive))
         {
             delta = delta.saturating_add(usize::try_from(est.morph_tex_bytes).ok()?);
         }
         if est.undeformed_vb_bytes > 0
             && !inner.undeformed_vbs.contains_key(&mp_key)
-            && !proj_undef.contains(&(asset_id, bm.mesh, bm.primitive))
+            && !proj.undef.contains(&(cache_id, bm.mesh, bm.primitive))
         {
             delta = delta.saturating_add(usize::try_from(est.undeformed_vb_bytes).ok()?);
         }
         if est.skin_vb_bytes > 0
             && let Some(si) = bm.skin
             && !inner.skin_vbs.contains_key(&(bm.mesh, bm.primitive, si))
-            && !proj_skin.contains(&(asset_id, bm.mesh, bm.primitive, si))
+            && !proj.skin.contains(&(cache_id, bm.mesh, bm.primitive, si))
         {
             delta = delta.saturating_add(usize::try_from(est.skin_vb_bytes).ok()?);
+        }
+        if let Some(si) = bm.skin
+            && !inner.joint_bounds.contains_key(&(bm.mesh, bm.primitive, si))
+            && !proj
+                .joint_bounds
+                .contains(&(cache_id, bm.mesh, bm.primitive, si))
+        {
+            let prim = model
+                .meshes
+                .get(bm.mesh)
+                .and_then(|m| m.primitives.get(bm.primitive))?;
+            let skin = model.skins.get(si)?;
+            let joint_count = skin.joints.len().min(skin.inverse_bind_matrices.len());
+            let jb_bytes =
+                nux_model3d::bake::estimate_prim_joint_bounds_max_heap_bytes(prim, joint_count);
+            delta = delta.saturating_add(jb_bytes);
         }
         Some(delta)
     }
 
-    /// Marks `bm`'s unique sub-buffers as projected during MSAA preflight once
-    /// budget admission succeeds.
+    /// Marks `bm`'s unique sub-buffers and joint metadata as projected during
+    /// MSAA preflight once budget admission succeeds.
     pub fn record_projected_cpu_keys(
+        &self,
         bm: &nux_model3d::bake::BakedMesh,
         est: nux_model3d::bake::GpuDeformByteEstimate,
-        asset_id: u32,
-        proj_morph: &mut std::collections::HashSet<(u32, usize, usize)>,
-        proj_undef: &mut std::collections::HashSet<(u32, usize, usize)>,
-        proj_skin: &mut std::collections::HashSet<(u32, usize, usize, usize)>,
+        proj: &mut ModelGpuDeformCpuProjection,
     ) {
+        let cache_id = self.cache_identity();
         if est.morph_tex_bytes > 0 {
-            proj_morph.insert((asset_id, bm.mesh, bm.primitive));
+            proj.morph.insert((cache_id, bm.mesh, bm.primitive));
         }
         if est.undeformed_vb_bytes > 0 {
-            proj_undef.insert((asset_id, bm.mesh, bm.primitive));
+            proj.undef.insert((cache_id, bm.mesh, bm.primitive));
         }
         if est.skin_vb_bytes > 0
             && let Some(si) = bm.skin
         {
-            proj_skin.insert((asset_id, bm.mesh, bm.primitive, si));
+            proj.skin.insert((cache_id, bm.mesh, bm.primitive, si));
+        }
+        if let Some(si) = bm.skin {
+            proj.joint_bounds
+                .insert((cache_id, bm.mesh, bm.primitive, si));
         }
     }
 
