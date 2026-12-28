@@ -516,6 +516,27 @@ impl AnimationDef {
     fn duration_seconds(&self) -> f32 {
         (self.end_seconds() - self.start_seconds()).max(0.0)
     }
+
+    /// Seconds a state playing this at `speed` has left from `time`, or `None`
+    /// when it loops and so never ends.
+    fn seconds_left(&self, time: f32, speed: f32) -> Option<f32> {
+        if speed == 0.0 {
+            return Some(0.0);
+        }
+        match self.loop_mode {
+            LoopMode::Loop | LoopMode::PingPong => {
+                (self.duration_seconds() <= 0.0).then_some(0.0)
+            }
+            LoopMode::OneShot => {
+                let left = if speed > 0.0 {
+                    self.end_seconds() - time
+                } else {
+                    time - self.start_seconds()
+                };
+                Some(if left > 1e-5 { left / speed.abs() } else { 0.0 })
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -895,13 +916,10 @@ impl RunningPropertyTransition {
         }
     }
 
-    fn is_done(&self) -> bool {
-        let active = self.elapsed - self.delay;
-        if active < 0.0 {
-            return false;
-        }
+    /// Seconds it runs once its delay is over.
+    fn active_seconds(&self) -> f64 {
         if let Some(ivp) = self.spring_ivp {
-            return active as f64 >= ivp.rest_time;
+            return ivp.rest_time;
         }
         match self.interp {
             Some(InterpolatorDef::Spring {
@@ -912,13 +930,22 @@ impl RunningPropertyTransition {
             }) if stiffness > 0.0 => {
                 let rest = spring_rest_time(stiffness, damping, mass);
                 if rest.is_finite() {
-                    active as f64 >= rest
+                    rest
                 } else {
-                    active >= self.duration
+                    f64::from(self.duration)
                 }
             }
-            _ => active >= self.duration,
+            _ => f64::from(self.duration),
         }
+    }
+
+    fn is_done(&self) -> bool {
+        let active = self.elapsed - self.delay;
+        active >= 0.0 && f64::from(active) >= self.active_seconds()
+    }
+
+    fn seconds_left(&self) -> f32 {
+        (f64::from(self.delay - self.elapsed) + self.active_seconds()).max(0.0) as f32
     }
 }
 
@@ -932,6 +959,29 @@ pub struct SpringTransition {
     pub elapsed: f32,
     pub duration: f32,
     pub spring: InterpolatorDef,
+}
+
+impl SpringTransition {
+    /// Seconds it runs in all.
+    fn total_seconds(&self) -> f64 {
+        match self.spring {
+            InterpolatorDef::Spring {
+                stiffness,
+                damping,
+                mass,
+                ..
+            } if stiffness > 0.0 => spring_rest_time(stiffness, damping, mass),
+            _ => f64::from(self.duration.max(0.0)),
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        f64::from(self.elapsed) >= self.total_seconds()
+    }
+
+    fn seconds_left(&self) -> f32 {
+        (self.total_seconds() - f64::from(self.elapsed)).max(0.0) as f32
+    }
 }
 
 /// Typed error returned by checked state machine input accessors.
@@ -1417,105 +1467,95 @@ impl MotionTable {
                                 let Some(st) = self.sm_states.get(cur_sid) else {
                                     return false;
                                 };
-                                match &st.kind {
-                                    SmStateKind::Entry => true,
-                                    SmStateKind::Exit | SmStateKind::Any => false,
-                                    SmStateKind::Animation(aidx) => {
-                                        let Some(anim) = self.animations.get(*aidx as usize) else {
-                                            return false;
-                                        };
-                                        let eff_speed = anim.speed * st.speed;
-                                        if eff_speed == 0.0 {
-                                            return false;
-                                        }
-                                        match anim.loop_mode {
-                                            LoopMode::Loop | LoopMode::PingPong => {
-                                                anim.duration_seconds() > 0.0
-                                            }
-                                            LoopMode::OneShot => {
-                                                let start = anim.start_seconds();
-                                                let end = anim.end_seconds();
-                                                if eff_speed > 0.0 {
-                                                    layer.state_time + 1e-5 < end
-                                                } else {
-                                                    layer.state_time - 1e-5 > start
-                                                }
-                                            }
-                                        }
-                                    }
-                                    SmStateKind::Blend1D { anims, .. } => {
-                                        anims.iter().enumerate().any(|(i, ba)| {
-                                            let Some(anim) =
-                                                self.animations.get(ba.anim_idx as usize)
-                                            else {
-                                                return false;
-                                            };
-                                            let eff_speed = anim.speed * st.speed;
-                                            if eff_speed == 0.0 {
-                                                return false;
-                                            }
-                                            match anim.loop_mode {
-                                                LoopMode::Loop | LoopMode::PingPong => {
-                                                    anim.duration_seconds() > 0.0
-                                                }
-                                                LoopMode::OneShot => {
-                                                    let t = layer
-                                                        .blend_times
-                                                        .get(i)
-                                                        .copied()
-                                                        .unwrap_or_else(|| {
-                                                            state_start_time(anim, st.speed)
-                                                        });
-                                                    let start = anim.start_seconds();
-                                                    let end = anim.end_seconds();
-                                                    if eff_speed > 0.0 {
-                                                        t + 1e-5 < end
-                                                    } else {
-                                                        t - 1e-5 > start
-                                                    }
-                                                }
-                                            }
-                                        })
-                                    }
-                                    SmStateKind::BlendDirect { anims } => {
-                                        anims.iter().enumerate().any(|(i, ba)| {
-                                            let Some(anim) =
-                                                self.animations.get(ba.anim_idx as usize)
-                                            else {
-                                                return false;
-                                            };
-                                            let eff_speed = anim.speed * st.speed;
-                                            if eff_speed == 0.0 {
-                                                return false;
-                                            }
-                                            match anim.loop_mode {
-                                                LoopMode::Loop | LoopMode::PingPong => {
-                                                    anim.duration_seconds() > 0.0
-                                                }
-                                                LoopMode::OneShot => {
-                                                    let t = layer
-                                                        .blend_times
-                                                        .get(i)
-                                                        .copied()
-                                                        .unwrap_or_else(|| {
-                                                            state_start_time(anim, st.speed)
-                                                        });
-                                                    let start = anim.start_seconds();
-                                                    let end = anim.end_seconds();
-                                                    if eff_speed > 0.0 {
-                                                        t + 1e-5 < end
-                                                    } else {
-                                                        t - 1e-5 > start
-                                                    }
-                                                }
-                                            }
-                                        })
-                                    }
-                                }
+                                let (left, loops) = self.state_left(st, layer);
+                                matches!(st.kind, SmStateKind::Entry) || loops || left > 0.0
                             })
                         }
                     }
             })
+    }
+
+    /// The longest any animation `st` plays has left on `layer`'s clocks, and
+    /// whether one of them loops and so never ends.
+    fn state_left(&self, st: &SmStateDef, layer: &SmLayerRuntime) -> (f32, bool) {
+        let (mut longest, mut loops) = (0.0f32, false);
+        let mut count = |aidx: u32, time: Option<f32>| {
+            let Some(anim) = self.animations.get(aidx as usize) else {
+                return;
+            };
+            let time = time.unwrap_or_else(|| state_start_time(anim, st.speed));
+            match anim.seconds_left(time, anim.speed * st.speed) {
+                Some(left) => longest = longest.max(left),
+                None => loops = true,
+            }
+        };
+        match &st.kind {
+            SmStateKind::Animation(aidx) => count(*aidx, Some(layer.state_time)),
+            SmStateKind::Blend1D { anims, .. } => {
+                for (i, one) in anims.iter().enumerate() {
+                    count(one.anim_idx, layer.blend_times.get(i).copied());
+                }
+            }
+            SmStateKind::BlendDirect { anims } => {
+                for (i, one) in anims.iter().enumerate() {
+                    count(one.anim_idx, layer.blend_times.get(i).copied());
+                }
+            }
+            SmStateKind::Entry | SmStateKind::Any | SmStateKind::Exit => {}
+        }
+        (longest, loops)
+    }
+
+    /// Seconds until every running motion that ends has ended, or `None` when
+    /// none is running: loops, follows and held layers never end by
+    /// themselves, so they count for nothing.
+    ///
+    /// A layer counts the state it is in. One that waits before it plays has
+    /// its play still to come once the wait is stepped, so a caller that wants
+    /// the end asks again until this is `None`.
+    pub fn seconds_to_end(&self) -> Option<f32> {
+        let transitions = self
+            .running_prop_transitions
+            .iter()
+            .map(RunningPropertyTransition::seconds_left)
+            .chain(self.transitions.iter().map(SpringTransition::seconds_left));
+        let playing = self
+            .playing
+            .iter()
+            .filter(|motion| motion.alive && !motion.asleep)
+            .filter_map(|motion| match &motion.kind {
+                PlayingKind::Animation {
+                    def_idx,
+                    time,
+                    direction,
+                    finished: false,
+                    ..
+                } => {
+                    let anim = self.animations.get(*def_idx)?;
+                    let speed = anim.speed.abs() * direction;
+                    (speed != 0.0).then(|| anim.seconds_left(*time, speed))?
+                }
+                PlayingKind::Animation { .. } | PlayingKind::Follow { .. } => None,
+                PlayingKind::StateMachine { started: false, .. } => Some(0.0),
+                PlayingKind::StateMachine { layers, .. } => layers
+                    .iter()
+                    .filter(|layer| !layer.owes_pose)
+                    .map(|layer| {
+                        let mix = layer
+                            .from_state
+                            .map_or(0.0, |_| layer.mix_duration - layer.mix_elapsed);
+                        layer
+                            .current_state
+                            .and_then(|sid| self.sm_states.get(sid))
+                            .map_or(mix, |st| self.state_left(st, layer).0.max(mix))
+                    })
+                    .filter(|left| *left > 0.0)
+                    .reduce(f32::max),
+            });
+        transitions
+            .chain(playing)
+            .filter(|left| left.is_finite())
+            .reduce(f32::max)
     }
 
     /// Return `(width_keyed, height_keyed)` for a compiled or uncompiled
@@ -4532,18 +4572,7 @@ impl MotionTable {
                 property: tr.property,
                 value: MotionValue::Number(value),
             });
-            let done = match tr.spring {
-                InterpolatorDef::Spring {
-                    stiffness,
-                    damping,
-                    mass,
-                    ..
-                } if stiffness > 0.0 => {
-                    tr.elapsed as f64 >= spring_rest_time(stiffness, damping, mass)
-                }
-                _ => factor >= 1.0,
-            };
-            if done {
+            if tr.is_done() {
                 self.transitions.swap_remove(ti);
             } else {
                 ti += 1;
@@ -7543,6 +7572,119 @@ mod tests {
         assert!(table.has_property_transition_for(target, 37));
         table.retire_property_transition(id_a);
         assert!(!table.has_property_transition_for(target, 37));
+    }
+
+    /// A machine playing as motion 100: it waits two seconds, then plays for
+    /// three, or round and round when `forever`.
+    fn waits_then_plays(forever: bool) -> MotionTable {
+        const ANIMATIONS: [(CommandId, u32); 2] = [(1, 120), (2, 180)];
+        const ENTRY: CommandId = 12;
+        const STATES: [CommandId; 2] = [14, 15];
+        let mut table = MotionTable::new();
+        for (id, frames) in ANIMATIONS {
+            assert!(table.create_part(id, MotionPart::Animation, None));
+            for (property, value) in [
+                (PROP_ANIM_FPS, 60),
+                (PROP_ANIM_DURATION, frames),
+                (PROP_ANIM_LOOP, u32::from(forever && id == 2)),
+            ] {
+                assert!(table.set_part_property(id, property, BorrowedValue::Unsigned(value)));
+            }
+        }
+        assert!(table.create_part(10, MotionPart::StateMachine, None));
+        assert!(table.create_part(11, MotionPart::SmLayer, Some(10)));
+        assert!(table.create_part(ENTRY, MotionPart::EntryState, Some(11)));
+        for (state, (animation, _)) in STATES.into_iter().zip(ANIMATIONS) {
+            assert!(table.create_part(state, MotionPart::AnimState, Some(11)));
+            assert!(table.set_part_property(
+                state,
+                PROP_ANIM_STATE_ANIMATION_ID,
+                BorrowedValue::Id(crate::id::ObjectRef::Id(animation)),
+            ));
+        }
+        for (id, from, to) in [(16, ENTRY, STATES[0]), (17, STATES[0], STATES[1])] {
+            assert!(table.create_part(id, MotionPart::Transition, Some(from)));
+            assert!(table.set_part_property(
+                id,
+                PROP_TRANSITION_STATE_TO_ID,
+                BorrowedValue::Id(crate::id::ObjectRef::Id(to)),
+            ));
+        }
+        for (property, value) in [
+            (
+                PROP_TRANSITION_FLAGS,
+                TRANSITION_FLAG_ENABLE_EXIT_TIME | TRANSITION_FLAG_EXIT_TIME_IS_PERCENTAGE,
+            ),
+            (PROP_TRANSITION_EXIT_TIME, 100),
+        ] {
+            assert!(table.set_part_property(17, property, BorrowedValue::Unsigned(value)));
+        }
+        assert!(table.play(100, 10, Vec::new(), None));
+        table
+    }
+
+    #[test]
+    fn seconds_to_end_counts_what_ends_and_leaves_loops_out() {
+        let step = |table: &mut MotionTable, dt: f32| {
+            let _ = table.advance(
+                dt,
+                &TreeTable::new(1),
+                &mut HapticQueue::new(),
+                |_, _| None,
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+        };
+        let near = |table: &MotionTable, seconds: f32| {
+            let left = table.seconds_to_end().expect("something is still to end");
+            assert!((left - seconds).abs() < 1e-3, "{left} is not {seconds}");
+        };
+        assert_eq!(MotionTable::new().seconds_to_end(), None);
+
+        // The wait, then the play that starts as it ends, then nothing.
+        let mut once = waits_then_plays(false);
+        assert_eq!(once.seconds_to_end(), Some(0.0), "not begun");
+        step(&mut once, 0.0);
+        near(&once, 2.0);
+        step(&mut once, 0.5);
+        near(&once, 1.5);
+        step(&mut once, 1.5);
+        near(&once, 3.0);
+        step(&mut once, 3.0);
+        assert_eq!(once.seconds_to_end(), None);
+        assert!(!once.has_active_time_motions());
+
+        // The wait before a loop ends. The loop does not.
+        let mut forever = waits_then_plays(true);
+        step(&mut forever, 0.0);
+        near(&forever, 2.0);
+        step(&mut forever, 2.5);
+        assert_eq!(forever.seconds_to_end(), None);
+        assert!(forever.has_active_time_motions());
+
+        // A property on its way to a new value, delay and all.
+        let mut table = MotionTable::new();
+        let id = table.alloc_property_transition(NodeIdx(100), NodeIdx(10), 0);
+        for (property, value) in [
+            (PROP_PROP_TRANSITION_KEY, BorrowedValue::Unsigned(18)),
+            (PROP_PROP_TRANSITION_DURATION, BorrowedValue::Number(0.5)),
+            (PROP_PROP_TRANSITION_DELAY, BorrowedValue::Number(0.25)),
+        ] {
+            assert!(table.set_property_transition_property(id, property, value));
+        }
+        let started = table.try_start_property_transition(
+            NodeIdx(10),
+            18,
+            TransitionValue::Number(0.0),
+            TransitionValue::Number(1.0),
+            1,
+            false,
+            true,
+        );
+        assert!(started.is_some());
+        near(&table, 0.75);
+        step(&mut table, 0.75);
+        assert_eq!(table.seconds_to_end(), None);
     }
 
     #[test]
