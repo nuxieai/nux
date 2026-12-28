@@ -2536,3 +2536,778 @@ fn deferred_session_scene3d_cached_bg1_reuses_backed_images_and_recovers_cleanly
     assert_eq!(bound_bg1.borrow().len(), 9);
     assert_eq!(bound_bg1.borrow().last().copied(), Some(third_bg1_handle));
 }
+
+#[test]
+fn scene3d_deferred_replay_multi_draw_dynamic_ubo_slab_zero_warm_allocs_and_distinct_offsets() {
+    use nux_ore_metal::bind_group::validateSetBindGroup;
+    use nux_ore_metal::bind_group_layout::validateBindGroupDesc;
+    use nux_ore_metal::buffer::{Buffer, BufferApi, BufferUpdateError};
+    use nux_ore_metal::context::{
+        ActiveRenderPass, CanvasTextureInfo, Context, ContextApi, FrameDescriptor, ReplayCaps,
+        ShaderTarget,
+    };
+    use nux_ore_metal::gpu_resource::{
+        AnyResourceHandle, GPUResource, GpuResourcePayload, ResourceHandle,
+    };
+    use nux_ore_metal::ore_cmd::ore_deferred_resource::{
+        DeferredBindGroup, DeferredBindGroupLayout, DeferredPipeline, DeferredSampler,
+        DeferredShaderModule, DeferredTexture, DeferredTextureView,
+    };
+    use nux_ore_metal::render_pass::RenderPassApi;
+    use nux_ore_metal::types::{
+        BindGroupDesc, BindGroupLayoutDesc, BufferDesc, BufferUsage, Features, IndexFormat,
+        PipelineDesc, RenderPassDesc, SamplerDesc, ShaderModuleDesc, TextureDesc, TextureFormat,
+        TextureViewDesc, TextureViewDimension,
+    };
+    use nux_render_api::{
+        ColorInt, DeferredCanvasHost, DeferredCanvasHostHandle, FillRule, ImageDecodeError,
+        NullFactory, NullRenderer, OreContextHandle, PersistentFactoryContext, RawPath,
+        RenderBuffer, RenderBufferFlags, RenderBufferType, RenderCanvas, RenderCanvasError,
+        RenderCanvasFrame, RenderCanvasFrameMode, RenderCanvasHandle, RenderImage, RenderPaint,
+        RenderPath, RenderShader, Renderer, SCENE3D_UBO_BYTE_SIZE, SCENE3D_UBO_RING_SLOTS,
+    };
+    use nux_renderer::deferred::cmd::deferred_replayer::{
+        DeferredFrameSink, DeferredReplayer, take_frame,
+    };
+    use nux_renderer::deferred::cmd::deferred_session::DeferredSession;
+    use nux_renderer::deferred::cmd::render_replay::RendererOwner;
+    use std::any::Any;
+    use std::cell::Cell;
+    use std::collections::{HashMap, HashSet};
+    use std::ffi::c_void;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[repr(C)]
+    struct ReplayBackingBuffer {
+        base: Buffer,
+        id: u32,
+        bytes: Rc<RefCell<Vec<u8>>>,
+    }
+    unsafe impl GpuResourcePayload for ReplayBackingBuffer {
+        fn gpu_resource(&self) -> &GPUResource {
+            self.base.gpu_resource()
+        }
+        fn gpu_resource_mut(&mut self) -> &mut GPUResource {
+            self.base.gpu_resource_mut()
+        }
+    }
+    impl BufferApi for ReplayBackingBuffer {
+        fn size(&self) -> u32 {
+            self.base.size()
+        }
+        fn usage(&self) -> BufferUsage {
+            self.base.usage()
+        }
+        fn update(&self, data: &[u8], size: u32, offset: u32) -> Result<(), BufferUpdateError> {
+            let end = offset
+                .checked_add(size)
+                .ok_or(BufferUpdateError::RangeOverflow)?;
+            if end > self.base.size() {
+                return Err(BufferUpdateError::RangeOutOfBounds);
+            }
+            let src = data
+                .get(..size as usize)
+                .ok_or(BufferUpdateError::SourceTooShort)?;
+            let mut guard = self.bytes.borrow_mut();
+            let dst = guard
+                .get_mut(offset as usize..end as usize)
+                .ok_or(BufferUpdateError::RangeOutOfBounds)?;
+            dst.copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    struct Bg0SlabInfo {
+        buf_id: u32,
+        bytes: Rc<RefCell<Vec<u8>>>,
+        base_offset: u32,
+        bound_size: u32,
+    }
+
+    struct ReplayedDraw {
+        buf_id: u32,
+        dyn_offset: u32,
+        ubo_bytes: Vec<u8>,
+    }
+
+    struct DummyActivePass;
+    impl ActiveRenderPass for DummyActivePass {
+        fn isFinished(&self) -> bool {
+            false
+        }
+        fn finish(&self) {}
+    }
+
+    struct ValidatingReplayPass {
+        bg0_map: Rc<RefCell<HashMap<usize, Bg0SlabInfo>>>,
+        draws: Rc<RefCell<Vec<ReplayedDraw>>>,
+        cur_bg0: Option<(Bg0SlabInfo, u32)>,
+    }
+    impl RenderPassApi for ValidatingReplayPass {
+        fn asAny(&self) -> &dyn Any {
+            self
+        }
+        fn asAnyMut(&mut self) -> &mut dyn Any {
+            self
+        }
+        fn intoAny(self: Box<Self>) -> Box<dyn Any> {
+            self
+        }
+        fn activeToken(&self) -> std::rc::Weak<dyn ActiveRenderPass> {
+            std::rc::Weak::<DummyActivePass>::new()
+        }
+        fn setPipeline(&mut self, _: Option<&AnyResourceHandle>) {}
+        fn setVertexBuffer(&mut self, _: u32, _: Option<&AnyResourceHandle>, _: u32) {}
+        fn setIndexBuffer(&mut self, _: Option<&AnyResourceHandle>, _: IndexFormat, _: u32) {}
+        fn setBindGroup(
+            &mut self,
+            group_index: u32,
+            bg: Option<&AnyResourceHandle>,
+            offsets: Option<&[u32]>,
+            count: u32,
+        ) {
+            let bg = bg.expect("replayed bind group");
+            let mut err = String::new();
+            assert!(
+                validateSetBindGroup(
+                    group_index,
+                    bg.bindGroupBase(),
+                    offsets,
+                    count,
+                    256,
+                    Some(&mut err),
+                ),
+                "replayed validateSetBindGroup failed: {err}"
+            );
+            if group_index == 0
+                && let Some(info) = self.bg0_map.borrow().get(&bg.allocation_identity()).cloned()
+            {
+                assert_eq!(
+                    count, 1,
+                    "replayed Scene3D Group 0 must pass exactly 1 dynamic offset"
+                );
+                let off = *offsets
+                    .and_then(|s| s.first())
+                    .expect("replayed dynamic offsets");
+                assert_eq!(
+                    off.checked_rem(256),
+                    Some(0),
+                    "replayed dynamic offset must be 256B aligned"
+                );
+                self.cur_bg0 = Some((info, off));
+            }
+        }
+        fn setViewport(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+        fn setScissorRect(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+        fn setStencilReference(&mut self, _: u32) {}
+        fn setBlendColor(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+        fn draw(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+        fn drawIndexed(&mut self, _: u32, _: u32, _: u32, _: i32, _: u32) {
+            let (info, off) = self.cur_bg0.as_ref().expect("replayed Group 0 bound");
+            let start = info.base_offset.saturating_add(*off) as usize;
+            let end = start.saturating_add(info.bound_size as usize);
+            let guard = info.bytes.borrow();
+            let ubo_bytes = guard
+                .get(start..end)
+                .expect("replayed UBO range in bounds")
+                .to_vec();
+            self.draws.borrow_mut().push(ReplayedDraw {
+                buf_id: info.buf_id,
+                dyn_offset: *off,
+                ubo_bytes,
+            });
+        }
+        fn finish(&mut self) {}
+        fn validate(&self) {}
+    }
+
+    type ReplayBufferMap = Rc<RefCell<HashMap<u32, Rc<RefCell<Vec<u8>>>>>>;
+    struct SlabReplaySpy {
+        base: Context,
+        next_id: u32,
+        saw_dynamic_group0_layout: Rc<Cell<bool>>,
+        slab_allocs: Rc<Cell<usize>>,
+        bg0_allocs: Rc<Cell<usize>>,
+        buffers_by_id: ReplayBufferMap,
+        bg0_map: Rc<RefCell<HashMap<usize, Bg0SlabInfo>>>,
+        draws: Rc<RefCell<Vec<ReplayedDraw>>>,
+    }
+    impl SlabReplaySpy {
+        fn alloc(&mut self) -> u32 {
+            let id = self.next_id;
+            self.next_id = self.next_id.saturating_add(1);
+            id
+        }
+    }
+    #[allow(non_snake_case)]
+    impl ContextApi for SlabReplaySpy {
+        fn contextBase(&self) -> &Context {
+            &self.base
+        }
+        fn isRecording(&self) -> bool {
+            false
+        }
+        fn featuresKnown(&self) -> bool {
+            true
+        }
+        fn features(&self) -> Features {
+            self.base.features()
+        }
+        fn lastError(&self) -> String {
+            self.base.lastError()
+        }
+        fn clearLastError(&self) {
+            self.base.clearLastError();
+        }
+        fn setLastError(&self, m: &str) {
+            self.base.setLastError(m);
+        }
+        fn makeBuffer(&mut self, desc: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+            let id = self.alloc();
+            if desc.label == Some("nux.scene3d.ubo_slab") {
+                self.slab_allocs.set(self.slab_allocs.get().saturating_add(1));
+            }
+            let mut data = vec![0u8; desc.size as usize];
+            if let Some(src) = desc.data {
+                let n = src.len().min(data.len());
+                if let (Some(dst), Some(src_slice)) = (data.get_mut(..n), src.get(..n)) {
+                    dst.copy_from_slice(src_slice);
+                }
+            }
+            let bytes = Rc::new(RefCell::new(data));
+            self.buffers_by_id
+                .borrow_mut()
+                .insert(id, Rc::clone(&bytes));
+            Some(
+                ResourceHandle::new_buffer(
+                    None,
+                    ReplayBackingBuffer {
+                        base: nux_ore_metal::new_buffer_backend_base_without_manager(desc.size, desc.usage),
+                        id,
+                        bytes,
+                    },
+                )
+                .erase(),
+            )
+        }
+        fn makeTexture(&mut self, desc: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+            let h = self.alloc();
+            Some(
+                ResourceHandle::new_texture(None, DeferredTexture::new(h, 1, None, None, desc))
+                    .erase(),
+            )
+        }
+        fn makeTextureViewImpl(&mut self, desc: &TextureViewDesc<'_>) -> Option<AnyResourceHandle> {
+            let h = self.alloc();
+            Some(
+                ResourceHandle::new(
+                    None,
+                    DeferredTextureView::new(h, 1, None, None, desc.texture.cloned(), desc),
+                )
+                .erase(),
+            )
+        }
+        fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+            let h = self.alloc();
+            Some(ResourceHandle::new(None, DeferredSampler::new(h, 1, None, None)).erase())
+        }
+        fn makeShaderModule(&mut self, desc: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+            let h = self.alloc();
+            let mut m = DeferredShaderModule::new(h, 1, None, None);
+            if desc.bindingMapBytes.is_some() && desc.bindingMapSize > 0 {
+                m.base.applyBindingMapFromDesc(desc);
+            }
+            Some(ResourceHandle::new(None, m).erase())
+        }
+        fn makeBindGroupLayout(
+            &mut self,
+            desc: &BindGroupLayoutDesc<'_>,
+        ) -> Option<AnyResourceHandle> {
+            let h = self.alloc();
+            let layout =
+                ResourceHandle::new(None, DeferredBindGroupLayout::new(h, 1, None, None, desc))
+                    .erase();
+            if desc.groupIndex == 0
+                && layout
+                    .bindGroupLayoutBase()
+                    .is_some_and(|b| b.hasDynamicOffset(0))
+            {
+                self.saw_dynamic_group0_layout.set(true);
+            }
+            Some(layout)
+        }
+        fn makePipeline(
+            &mut self,
+            desc: &PipelineDesc<'_>,
+            _: Option<&mut String>,
+        ) -> Option<AnyResourceHandle> {
+            let h = self.alloc();
+            let p = DeferredPipeline::new(h, 1, None, None, desc)?;
+            Some(ResourceHandle::new(None, p).erase())
+        }
+        fn makeBindGroup(&mut self, desc: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+            let mut err = String::new();
+            assert!(
+                validateBindGroupDesc(desc, Some(&mut err)),
+                "replayed validateBindGroupDesc failed for {:?}: {err}",
+                desc.label
+            );
+            let h = self.alloc();
+            let bg = ResourceHandle::new(None, DeferredBindGroup::new(h, 1, None, None, desc))
+                .erase();
+            if desc.label == Some("nux.scene3d.bg0") {
+                self.bg0_allocs.set(self.bg0_allocs.get().saturating_add(1));
+                let ubo = desc.ubos.first().expect("bg0 UBO entry");
+                assert_eq!(
+                    ubo.size, SCENE3D_UBO_BYTE_SIZE as u32,
+                    "replayed Scene3D Group 0 UBO entry must bind exact SCENE3D_UBO_BYTE_SIZE"
+                );
+                let backing = ubo
+                    .buffer
+                    .expect("bg0 UBO buffer")
+                    .downcast_ref::<ReplayBackingBuffer>()
+                    .expect("ReplayBackingBuffer");
+                self.bg0_map.borrow_mut().insert(
+                    bg.allocation_identity(),
+                    Bg0SlabInfo {
+                        buf_id: backing.id,
+                        bytes: Rc::clone(&backing.bytes),
+                        base_offset: ubo.offset,
+                        bound_size: ubo.size,
+                    },
+                );
+            }
+            Some(bg)
+        }
+        fn beginRenderPass(
+            &mut self,
+            _: &RenderPassDesc<'_>,
+            _: Option<&mut String>,
+        ) -> Option<Box<dyn RenderPassApi>> {
+            Some(Box::new(ValidatingReplayPass {
+                bg0_map: Rc::clone(&self.bg0_map),
+                draws: Rc::clone(&self.draws),
+                cur_bg0: None,
+            }))
+        }
+        fn beginFrame(&mut self, _: &FrameDescriptor) {}
+        fn endFrame(&mut self) {}
+        fn waitForGPU(&mut self) {}
+        unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+            let tex = self.makeTexture(&TextureDesc {
+                width: 64,
+                height: 64,
+                depthOrArrayLayers: 1,
+                format: TextureFormat::rgba8unorm,
+                renderTarget: true,
+                numMipmaps: 1,
+                sampleCount: 1,
+                ..TextureDesc::default()
+            })?;
+            self.makeTextureViewImpl(&TextureViewDesc {
+                texture: Some(&tex),
+                dimension: TextureViewDimension::texture2D,
+                baseMipLevel: 0,
+                mipCount: 1,
+                baseLayer: 0,
+                layerCount: 1,
+                ..TextureViewDesc::default()
+            })
+        }
+        unsafe fn wrapRiveTexture(
+            &mut self,
+            _: *mut c_void,
+            w: u32,
+            h: u32,
+        ) -> Option<AnyResourceHandle> {
+            let tex = self.makeTexture(&TextureDesc {
+                width: w.max(1),
+                height: h.max(1),
+                depthOrArrayLayers: 1,
+                format: TextureFormat::rgba8unorm,
+                renderTarget: true,
+                numMipmaps: 1,
+                sampleCount: 1,
+                ..TextureDesc::default()
+            })?;
+            self.makeTextureViewImpl(&TextureViewDesc {
+                texture: Some(&tex),
+                dimension: TextureViewDimension::texture2D,
+                baseMipLevel: 0,
+                mipCount: 1,
+                baseLayer: 0,
+                layerCount: 1,
+                ..TextureViewDesc::default()
+            })
+        }
+        fn shaderTarget(&self) -> ShaderTarget {
+            ShaderTarget::wgsl
+        }
+    }
+
+    struct DummyCanvas(u32, u32, Rc<dyn RenderImage>);
+    impl RenderCanvas for DummyCanvas {
+        fn width(&self) -> u32 {
+            self.0
+        }
+        fn height(&self) -> u32 {
+            self.1
+        }
+        fn is_backed(&self) -> bool {
+            true
+        }
+        fn render_image(&self) -> Rc<dyn RenderImage> {
+            Rc::clone(&self.2)
+        }
+        fn ore_texture_info(&self) -> Option<CanvasTextureInfo> {
+            Some(CanvasTextureInfo {
+                canvas: std::ptr::dangling_mut::<c_void>(),
+                texture: 2usize as *mut c_void,
+                width: self.0,
+                height: self.1,
+                owner: None,
+            })
+        }
+        fn begin_frame_with_mode(
+            &mut self,
+            _: ColorInt,
+            _: RenderCanvasFrameMode,
+        ) -> Result<Box<dyn RenderCanvasFrame>, RenderCanvasError> {
+            Err(RenderCanvasError::unsupported())
+        }
+    }
+
+    struct SessionCanvasHost {
+        session: DeferredSession,
+    }
+    impl DeferredCanvasHost for SessionCanvasHost {
+        fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
+            let img: Rc<dyn RenderImage> =
+                Rc::from(NullFactory::new().decode_image(&[]).expect("null image"));
+            Some(Rc::new(RefCell::new(Box::new(DummyCanvas(w, h, img)))))
+        }
+        fn content_canvas_image(
+            &mut self,
+            canvas: &RenderCanvasHandle,
+        ) -> Option<Rc<dyn RenderImage>> {
+            self.session.content_canvas_image(canvas)
+        }
+        fn begin_canvas_content(
+            &mut self,
+            canvas: RenderCanvasHandle,
+            clear_color: ColorInt,
+        ) -> Option<Box<dyn Renderer>> {
+            self.session.begin_canvas_content(canvas, clear_color)
+        }
+        fn end_canvas_content(&mut self, canvas: &RenderCanvasHandle) {
+            self.session.end_canvas_content(canvas);
+        }
+        fn supports_interleaved_ore(&self) -> bool {
+            self.session.supports_interleaved_ore()
+        }
+        fn is_recording_canvas_content(&self) -> Option<bool> {
+            self.session.is_recording_canvas_content()
+        }
+        fn deferred_frame_commit_token(&self) -> Option<Arc<AtomicBool>> {
+            self.session.deferred_frame_commit_token()
+        }
+        fn resume_canvas_content(
+            &mut self,
+            canvas: RenderCanvasHandle,
+        ) -> Option<Box<dyn Renderer>> {
+            self.session.resume_canvas_content(canvas)
+        }
+        fn flush_interleaved_ore(&mut self) {
+            self.session.flush_interleaved_ore();
+        }
+        fn begin_independent_ore(&self) -> Option<u32> {
+            self.session.begin_independent_ore()
+        }
+        fn hoist_independent_ore(
+            &mut self,
+            output_canvas: &RenderCanvasHandle,
+            ore_begin: Option<u32>,
+        ) {
+            self.session.hoist_independent_ore(output_canvas, ore_begin);
+        }
+    }
+
+    struct SessionFactory {
+        session: DeferredSession,
+        host: DeferredCanvasHostHandle,
+    }
+    impl Factory for SessionFactory {
+        fn ore(&mut self) -> Option<OreContextHandle> {
+            self.session.ore()
+        }
+        fn gpu_canvas_shader_profile(&self) -> nux_render_api::GpuCanvasShaderProfile {
+            self.session.gpu_canvas_shader_profile()
+        }
+        fn make_render_canvas(
+            &mut self,
+            width: u32,
+            height: u32,
+        ) -> Result<Box<dyn RenderCanvas>, RenderCanvasError> {
+            let img: Rc<dyn RenderImage> =
+                Rc::from(NullFactory::new().decode_image(&[]).expect("null image"));
+            Ok(Box::new(DummyCanvas(width, height, img)))
+        }
+        fn canvas_content_host(&mut self) -> Option<DeferredCanvasHostHandle> {
+            Some(Rc::clone(&self.host))
+        }
+        fn make_render_buffer(
+            &mut self,
+            t: RenderBufferType,
+            f: RenderBufferFlags,
+            s: usize,
+        ) -> Box<dyn RenderBuffer> {
+            self.session.make_render_buffer(t, f, s)
+        }
+        fn make_linear_gradient(
+            &mut self,
+            sx: f32,
+            sy: f32,
+            ex: f32,
+            ey: f32,
+            c: &[ColorInt],
+            s: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.session.make_linear_gradient(sx, sy, ex, ey, c, s)
+        }
+        fn make_radial_gradient(
+            &mut self,
+            cx: f32,
+            cy: f32,
+            r: f32,
+            c: &[ColorInt],
+            s: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.session.make_radial_gradient(cx, cy, r, c, s)
+        }
+        fn make_render_path(&mut self, p: RawPath, f: FillRule) -> Box<dyn RenderPath> {
+            self.session.make_render_path(p, f)
+        }
+        fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+            self.session.make_empty_render_path()
+        }
+        fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+            self.session.make_render_paint()
+        }
+        fn decode_image(&mut self, bytes: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+            self.session.decode_image(bytes)
+        }
+    }
+
+    struct ReplaySink {
+        factory: PersistentFactory<NullFactory>,
+        ore: OreContextHandle,
+    }
+    impl DeferredFrameSink for ReplaySink {
+        fn factory(&mut self) -> PersistentFactoryContext {
+            self.factory
+                .persistent_context()
+                .expect("replay factory context")
+        }
+        fn render_context(&mut self) -> Option<PersistentFactoryContext> {
+            self.factory.persistent_context()
+        }
+        fn ore_context(&mut self) -> Option<OreContextHandle> {
+            Some(Rc::clone(&self.ore))
+        }
+        fn begin_screen_frame(&mut self, _: u64) -> Option<RendererOwner> {
+            Some(Rc::new(RefCell::new(Box::new(NullRenderer))))
+        }
+    }
+
+    let caps = ReplayCaps {
+        features: Features::default(),
+        featuresKnown: true,
+        shaderTarget: ShaderTarget::wgsl,
+        canvasTargetFormat: TextureFormat::rgba8unorm,
+    };
+    let mut session = DeferredSession::with_caps(caps);
+    let host: DeferredCanvasHostHandle = Rc::new(RefCell::new(SessionCanvasHost {
+        session: session.clone(),
+    }));
+    let mut factory = SessionFactory {
+        session: session.clone(),
+        host,
+    };
+
+    let saw_dynamic_group0_layout = Rc::new(Cell::new(false));
+    let slab_allocs = Rc::new(Cell::new(0usize));
+    let bg0_allocs = Rc::new(Cell::new(0usize));
+    let buffers_by_id = Rc::new(RefCell::new(HashMap::new()));
+    let bg0_map = Rc::new(RefCell::new(HashMap::new()));
+    let draws = Rc::new(RefCell::new(Vec::new()));
+    let replay_ore: OreContextHandle = Rc::new(RefCell::new(SlabReplaySpy {
+        base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+        next_id: 1,
+        saw_dynamic_group0_layout: Rc::clone(&saw_dynamic_group0_layout),
+        slab_allocs: Rc::clone(&slab_allocs),
+        bg0_allocs: Rc::clone(&bg0_allocs),
+        buffers_by_id: Rc::clone(&buffers_by_id),
+        bg0_map: Rc::clone(&bg0_map),
+        draws: Rc::clone(&draws),
+    }));
+    let mut sink = ReplaySink {
+        factory: PersistentFactory::new(NullFactory::new()),
+        ore: replay_ore,
+    };
+    let mut replayer = DeferredReplayer::default();
+
+    const ENTITY_COUNT: usize = 220;
+    let mut scene = Scene::with_size(256.0, 256.0);
+    let s3d_script = format!(
+        r#"
+        return function(scene)
+            local box = Mesh3D.box(0.2, 0.2, 0.2)
+            local ents = {{}}
+            for i = 1, {ENTITY_COUNT} do
+                local e = scene:spawn(box)
+                e:setPosition((i % 20) * 0.4 - 4.0, math.floor(i / 20) * 0.4 - 2.0, -5.0 - i * 0.01)
+                e:setTint((i % 17) / 16.0, ((i * 7) % 19) / 18.0, ((i * 13) % 23) / 22.0, 1.0)
+                ents[i] = e
+            end
+            local t = 0.0
+            return {{
+                advance = function(self, dt)
+                    t = t + dt
+                    for i = 1, {ENTITY_COUNT} do
+                        ents[i]:setEuler(0.0, t + i * 0.03, 0.0)
+                    end
+                    return true
+                end,
+            }}
+        end
+    "#
+    );
+    scene.register_script_bytecode(30, "s3d_220_draws.luau", compile_luau(&s3d_script));
+
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+        .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+        .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+        .set_number(
+            ObjectRef::Id(2),
+            css_keys::WIDTH_KIND.saturating_add(1),
+            256.0,
+        )
+        .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+        .set_number(
+            ObjectRef::Id(2),
+            css_keys::HEIGHT_KIND.saturating_add(1),
+            256.0,
+        )
+        .create(3, TYPE_SCENE3D, Some(ObjectRef::Id(1)), None)
+        .set_unsigned(ObjectRef::Id(3), PROP_SCENE3D_SCRIPT_ASSET_ID, 30);
+    scene
+        .apply_command_buffer(&b.finish())
+        .expect("mount 220-draw scene3d");
+
+    let mut prev_snapshots: Vec<(u32, Vec<u8>)> = Vec::new();
+    for frame in 0..10usize {
+        draws.borrow_mut().clear();
+        let slabs_before = slab_allocs.get();
+        let bg0_before = bg0_allocs.get();
+
+        let _ = scene.step(0.016);
+        {
+            let mut renderer = session.make_screen_renderer(0);
+            let _ = scene.draw(renderer.as_mut(), &mut factory);
+        }
+        let out_frame = take_frame(&mut session);
+        replayer.replay_frame(&out_frame, &mut sink);
+        assert!(
+            out_frame.frame_commit_token.load(Ordering::Acquire),
+            "frame {frame} must commit cleanly"
+        );
+
+        let frame_draws = draws.borrow();
+        assert_eq!(
+            frame_draws.len(),
+            ENTITY_COUNT,
+            "frame {frame} must replay all {ENTITY_COUNT} draws"
+        );
+        let distinct_offsets: HashSet<u32> = frame_draws.iter().map(|d| d.dyn_offset).collect();
+        assert_eq!(
+            distinct_offsets.len(),
+            ENTITY_COUNT,
+            "every draw must receive a distinct 256B-aligned dynamic offset"
+        );
+        let distinct_payloads: HashSet<&[u8]> =
+            frame_draws.iter().map(|d| d.ubo_bytes.as_slice()).collect();
+        assert_eq!(
+            distinct_payloads.len(),
+            ENTITY_COUNT,
+            "every replayed draw must read its own distinct per-draw uniform payload"
+        );
+
+        if frame >= SCENE3D_UBO_RING_SLOTS {
+            assert_eq!(
+                slab_allocs.get(),
+                slabs_before,
+                "frame {frame} must perform 0 warm UBO slab allocations after ring warmup"
+            );
+            assert_eq!(
+                bg0_allocs.get(),
+                bg0_before,
+                "frame {frame} must perform 0 warm Group 0 BindGroup allocations after ring warmup"
+            );
+        }
+
+        let cur_buf_id = frame_draws
+            .first()
+            .expect("at least one replayed draw")
+            .buf_id;
+        assert!(
+            frame_draws.iter().all(|d| d.buf_id == cur_buf_id),
+            "all 220 draws (~169 KiB) must pack into a single <=1 MiB UBO slab chunk"
+        );
+        for &(prev_buf_id, ref prev_bytes) in prev_snapshots
+            .iter()
+            .rev()
+            .take(SCENE3D_UBO_RING_SLOTS.saturating_sub(1))
+        {
+            assert_ne!(
+                cur_buf_id, prev_buf_id,
+                "frame {frame} must use a different replayed slab buffer than prior in-flight frames"
+            );
+            let live = buffers_by_id
+                .borrow()
+                .get(&prev_buf_id)
+                .cloned()
+                .expect("prior replayed slab buffer");
+            assert_eq!(
+                live.borrow().as_slice(),
+                prev_bytes.as_slice(),
+                "frame {frame} must not clobber in-flight frame's replayed UBO slab bytes"
+            );
+        }
+        let cur_snap = buffers_by_id
+            .borrow()
+            .get(&cur_buf_id)
+            .cloned()
+            .expect("current replayed slab buffer")
+            .borrow()
+            .clone();
+        prev_snapshots.push((cur_buf_id, cur_snap));
+    }
+
+    assert!(
+        saw_dynamic_group0_layout.get(),
+        "DeferredReplayer must replay Group 0 BindGroupLayout with hasDynamicOffset = true"
+    );
+    assert_eq!(
+        slab_allocs.get(),
+        SCENE3D_UBO_RING_SLOTS,
+        "220 draws across 10 deferred frames must allocate exactly {SCENE3D_UBO_RING_SLOTS} UBO slabs total"
+    );
+    assert_eq!(
+        bg0_allocs.get(),
+        SCENE3D_UBO_RING_SLOTS,
+        "220 draws across 10 deferred frames must allocate exactly {SCENE3D_UBO_RING_SLOTS} Group 0 BindGroups total"
+    );
+}
