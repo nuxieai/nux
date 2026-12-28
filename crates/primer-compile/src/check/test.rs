@@ -118,12 +118,15 @@ enum AnswerAgainst {
 }
 
 /// One descent step collected while walking a presented screen's view tree.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum RawStep {
     UseComponent { span: Span },
-    UseSlot { span: Span },
-    ForRow { span: Span, into_slot: bool },
+    UseSlot { span: Span, receiver_key_count: usize, receiver_shape: usize },
+    ForRow { span: Span, into_slot: bool, receiver_key_count: usize, receiver_shape: usize },
 }
+
+/// Deduplication key for one physical element placement on a presented screen.
+type CandidateKey = (usize, usize, Span, Vec<RawStep>);
 
 /// One candidate match for a test step's targeted element `id` on a presented screen.
 struct Candidate {
@@ -142,7 +145,10 @@ struct Candidate {
     scroll_snap: crate::checked::ScrollSnap,
     focusable: bool,
     steps: Vec<RawStep>,
-    scopes: Vec<String>,
+    /// All enclosing component `id` scope chains that reach this exact physical
+    /// element (e.g. a component use `Card id="buy"` whose root element is
+    /// `button id="buy"` is reachable both unscoped and under `["buy"]`).
+    scope_chains: Vec<Vec<String>>,
     under: Vec<(usize, usize, Under)>,
     for_keys: Vec<Ty>,
 }
@@ -155,17 +161,6 @@ enum KeyMismatch {
     MomentUnsupported { span: Span },
     BadEnumMember { span: Span, value: String, members: Vec<String> },
     TypeMismatch { span: Span, expected: String, got: String },
-}
-
-/// Whether `want_scopes` appears in `cand_scopes` as an ordered subsequence.
-fn scopes_match(cand_scopes: &[String], want_scopes: &[syn::Text]) -> bool {
-    let mut iter = cand_scopes.iter();
-    for want in want_scopes {
-        if !iter.any(|s| s == &want.text) {
-            return false;
-        }
-    }
-    true
 }
 
 impl<'a> Checker<'a> {
@@ -2055,6 +2050,7 @@ impl<'a> Checker<'a> {
         }
 
         let mut candidates: Vec<Candidate> = Vec::new();
+        let mut cand_index: HashMap<CandidateKey, usize> = HashMap::new();
         let mut left_out = false;
         let mut refused_in_part = false;
         let mut tag_hit: Option<String> = None;
@@ -2079,6 +2075,7 @@ impl<'a> Checker<'a> {
                 &mut under,
                 &mut for_keys,
                 &mut candidates,
+                &mut cand_index,
                 &mut refused_in_part,
                 &mut left_out,
                 &mut tag_hit,
@@ -2107,50 +2104,92 @@ impl<'a> Checker<'a> {
             return None;
         }
 
-        // 2. Scope filter (`in "<scope>"` ordered subsequence match).
+        // 2. Progressive scope filter (`in "<scope>"` ordered subsequence match)
+        //    so a failing later qualifier blames that qualifier and lists the
+        //    remaining nested scopes under the matched prefix.
         let scoped: Vec<Candidate> = if target.scopes.is_empty() {
             candidates
         } else {
-            let pre_scope_labels: Vec<String> = {
-                let mut seen = std::collections::BTreeSet::new();
-                for cand in &candidates {
-                    if !cand.scopes.is_empty() {
-                        let chain = cand
-                            .scopes
-                            .iter()
-                            .map(|s| format!("\"{s}\""))
-                            .collect::<Vec<_>>()
-                            .join(" -> ");
-                        seen.insert(chain);
+            let mut active: Vec<(usize, Vec<Option<usize>>)> = Vec::new();
+            for (cand_idx, cand) in self.meter.each(candidates.iter().enumerate()) {
+                let cursors: Vec<Option<usize>> = self.meter.each(cand.scope_chains.iter()).map(|_| Some(0)).collect();
+                active.push((cand_idx, cursors));
+            }
+            for (step_idx, want) in self.meter.each(target.scopes.iter().enumerate()) {
+                let mut next_active: Vec<(usize, Vec<Option<usize>>)> = Vec::new();
+                for (cand_idx, cursors) in self.meter.each(&active) {
+                    let cand = &candidates[*cand_idx];
+                    let mut next_cursors: Vec<Option<usize>> = Vec::new();
+                    let mut any_match = false;
+                    for (chain, cursor) in self.meter.each(cand.scope_chains.iter().zip(cursors.iter())) {
+                        let advanced = if let Some(pos) = *cursor {
+                            let found = self
+                                .meter
+                                .each(chain[pos..].iter().enumerate())
+                                .find_map(|(rel, s)| (s == &want.text).then_some(pos.saturating_add(rel).saturating_add(1)));
+                            if found.is_some() {
+                                any_match = true;
+                            }
+                            found
+                        } else {
+                            None
+                        };
+                        next_cursors.push(advanced);
+                    }
+                    if any_match {
+                        next_active.push((*cand_idx, next_cursors));
                     }
                 }
-                seen.into_iter().collect()
-            };
-            let matched: Vec<Candidate> = candidates
-                .into_iter()
-                .filter(|cand| scopes_match(&cand.scopes, &target.scopes))
-                .collect();
-            if matched.is_empty() {
-                let bad_scope = &target.scopes[0];
-                let avail = if pre_scope_labels.is_empty() {
-                    format!("`{}` has no enclosing component `id` scopes", id.text)
-                } else {
-                    format!(
-                        "available enclosing scopes for `{}`: {}",
-                        id.text,
-                        pre_scope_labels.join(", ")
-                    )
-                };
-                let message = format!(
-                    "no `{}` sits inside scope `{}`; {avail}",
-                    id.text, bad_scope.text
-                );
-                let fix = Remedy::written(
-                    Written::UnknownScope,
-                    "Use one of the enclosing component `id`s above, or add `id=\"...\"` to the enclosing component use.".to_owned(),
-                );
-                self.refuse(file, bad_scope.span, ids::TEST_UNKNOWN_SCOPE, message, fix);
-                return None;
+                if next_active.is_empty() {
+                    let mut seen = std::collections::BTreeSet::new();
+                    for (cand_idx, cursors) in self.meter.each(&active) {
+                        let cand = &candidates[*cand_idx];
+                        for (chain, cursor) in self.meter.each(cand.scope_chains.iter().zip(cursors.iter())) {
+                            if let Some(pos) = *cursor
+                                && pos < chain.len()
+                            {
+                                let parts: Vec<String> = self.meter.each(&chain[pos..]).map(|s| format!("\"{s}\"")).collect();
+                                self.meter.charge(parts.len().saturating_add(1));
+                                seen.insert(parts.join(" -> "));
+                            }
+                        }
+                    }
+                    let labels: Vec<String> = self.meter.each(seen).collect();
+                    self.meter.charge(labels.len().saturating_add(1));
+                    let joined = labels.join(", ");
+                    let message = if step_idx == 0 {
+                        let avail = if labels.is_empty() {
+                            format!("`{}` has no enclosing component `id` scopes", id.text)
+                        } else {
+                            format!("available enclosing scopes for `{}`: {joined}", id.text)
+                        };
+                        format!("no `{}` sits inside scope `{}`; {avail}", id.text, want.text)
+                    } else {
+                        let avail = if labels.is_empty() {
+                            "no further enclosing component `id` scopes sit inside the preceding `in` scope(s)".to_owned()
+                        } else {
+                            format!("available nested scopes under the preceding `in` scope(s): {joined}")
+                        };
+                        format!("no `{}` sits inside scope `{}` under the preceding `in` scope(s); {avail}", id.text, want.text)
+                    };
+                    let fix = Remedy::written(
+                        Written::UnknownScope,
+                        "Use one of the enclosing component `id`s above, or add `id=\"...\"` to the enclosing component use.".to_owned(),
+                    );
+                    self.refuse(file, want.span, ids::TEST_UNKNOWN_SCOPE, message, fix);
+                    return None;
+                }
+                active = next_active;
+            }
+            let mut keep: Vec<bool> = self.meter.each(0..candidates.len()).map(|_| false).collect();
+            for (cand_idx, _) in self.meter.each(&active) {
+                keep[*cand_idx] = true;
+            }
+            let mut matched = Vec::new();
+            for (cand, kept) in self.meter.each(candidates.into_iter().zip(keep)) {
+                if kept {
+                    matched.push(cand);
+                }
             }
             matched
         };
@@ -2158,9 +2197,9 @@ impl<'a> Checker<'a> {
         // 3. Key compatibility filter (`key=<lit>[, <lit>...]`).
         let mut compatible: Vec<(Candidate, Vec<RowKeyLiteral>)> = Vec::new();
         let mut mismatches: Vec<KeyMismatch> = Vec::new();
-        let any_inside_for = scoped.iter().any(|c| !c.for_keys.is_empty());
-        let all_outside_for = scoped.iter().all(|c| c.for_keys.is_empty());
-        for cand in scoped {
+        let any_inside_for = self.meter.each(&scoped).any(|c| !c.for_keys.is_empty());
+        let all_outside_for = self.meter.each(&scoped).all(|c| c.for_keys.is_empty());
+        for cand in self.meter.each(scoped) {
             match self.match_keys(&cand.for_keys, &target.keys) {
                 Ok(keys) => compatible.push((cand, keys)),
                 Err(mismatch) => mismatches.push(mismatch),
@@ -2169,7 +2208,7 @@ impl<'a> Checker<'a> {
         if compatible.is_empty() {
             if target.keys.is_empty() && any_inside_for {
                 if !refused_in_part {
-                    self.step_names_row(file, id);
+                    self.step_names_row(file, id, is_take);
                 }
                 return None;
             }
@@ -2186,87 +2225,99 @@ impl<'a> Checker<'a> {
                 self.refuse(file, at, ids::TEST_KEY_OUTSIDE_FOR, message, fix);
                 return None;
             }
-            // Type / count / enum-member / moment mismatch.
-            let first = mismatches.into_iter().find(|m| !matches!(m, KeyMismatch::MissingKey | KeyMismatch::OutsideFor));
-            match first {
-                Some(KeyMismatch::WrongCount { expected, got, span }) => {
-                    let message = format!(
+            // Type / count / enum-member / moment mismatch — build the refusal
+            // at a single source site so the place tag appears once.
+            let first = self
+                .meter
+                .each(mismatches)
+                .find(|m| !matches!(m, KeyMismatch::MissingKey | KeyMismatch::OutsideFor));
+            let mismatch_diag = match first {
+                Some(KeyMismatch::WrongCount { expected, got, span }) => Some((
+                    span,
+                    format!(
                         "`{}` sits inside {expected} nested `{}` loop(s), so `key=` expects {expected} literal(s), found {got}",
                         id.text, words::FOR
-                    );
-                    let fix = Remedy::written(
-                        Written::KeyTypeMismatch,
-                        format!("Write {expected} comma-separated literal key(s) matching each enclosing `{}` loop, outermost first.", words::FOR),
-                    );
-                    self.refuse(file, span, ids::TEST_KEY_TYPE_MISMATCH, message, fix);
-                }
-                Some(KeyMismatch::MomentUnsupported { span }) => {
-                    let message = format!(
+                    ),
+                    format!("Write {expected} comma-separated literal key(s) matching each enclosing `{}` loop, outermost first.", words::FOR),
+                )),
+                Some(KeyMismatch::MomentUnsupported { span }) => Some((
+                    span,
+                    format!(
                         "`{}` is inside a `{}` keyed by `moment`, which cannot be written as a `key=` literal",
                         id.text, words::FOR
-                    );
-                    let fix = Remedy::written(
-                        Written::KeyTypeMismatch,
-                        "Key the `for` loop by a `string`, `enum`, `number`, `boolean`, or `duration` field to target a row with `key=`.".to_owned(),
-                    );
-                    self.refuse(file, span, ids::TEST_KEY_TYPE_MISMATCH, message, fix);
-                }
+                    ),
+                    "Key the `for` loop by a `string`, `enum`, `number`, `boolean`, or `duration` field to target a row with `key=`.".to_owned(),
+                )),
                 Some(KeyMismatch::BadEnumMember { span, value, members }) => {
-                    let choices = members.iter().map(|m| format!("`\"{m}\"`")).collect::<Vec<_>>().join(", ");
-                    let message = format!(
-                        "`\"{value}\"` is not a member of the enclosing `{}` key enum (expected one of {choices})",
-                        words::FOR
-                    );
-                    let fix = Remedy::written(
-                        Written::KeyTypeMismatch,
+                    let quoted: Vec<String> = self.meter.each(&members).map(|m| format!("`\"{m}\"`")).collect();
+                    self.meter.charge(quoted.len().saturating_add(1));
+                    let choices = quoted.join(", ");
+                    Some((
+                        span,
+                        format!(
+                            "`\"{value}\"` is not a member of the enclosing `{}` key enum (expected one of {choices})",
+                            words::FOR
+                        ),
                         format!("Use one of the declared enum members: {choices}."),
-                    );
-                    self.refuse(file, span, ids::TEST_KEY_TYPE_MISMATCH, message, fix);
+                    ))
                 }
-                Some(KeyMismatch::TypeMismatch { span, expected, got }) => {
-                    let message = format!(
+                Some(KeyMismatch::TypeMismatch { span, expected, got }) => Some((
+                    span,
+                    format!(
                         "`key=` literal has type `{got}`, but the enclosing `{}` loop's `key=` has type `{expected}`",
                         words::FOR
-                    );
-                    let fix = Remedy::written(
-                        Written::KeyTypeMismatch,
-                        format!("Write a `{expected}` literal in `key=` to match the `{}` loop.", words::FOR),
-                    );
-                    self.refuse(file, span, ids::TEST_KEY_TYPE_MISMATCH, message, fix);
-                }
-                _ => {
-                    self.step_names_row(file, id);
-                }
+                    ),
+                    format!("Write a `{expected}` literal in `key=` to match the `{}` loop.", words::FOR),
+                )),
+                _ => None,
+            };
+            if let Some((span, message, fix_text)) = mismatch_diag {
+                let fix = Remedy::written(Written::KeyTypeMismatch, fix_text);
+                self.refuse(file, span, ids::TEST_KEY_TYPE_MISMATCH, message, fix);
+            } else {
+                self.step_names_row(file, id, is_take);
             }
             return None;
         }
 
         // 4. Per-screen ambiguity check among compatible candidates.
-        let compat_refs: Vec<&Candidate> = compatible.iter().map(|(c, _)| c).collect();
+        let compat_refs: Vec<&Candidate> = self.meter.each(&compatible).map(|(c, _)| c).collect();
         if !self.check_screen_ambiguity_refs(file, id, &compat_refs, false) {
             return None;
         }
 
         // 5. Lower compatible candidates into `ElementOn` entries.
         let element_keys = compatible.first().map(|(_, k)| k.clone()).unwrap_or_default();
+        self.meter.charge(compatible.len());
         let mut on = Vec::with_capacity(compatible.len());
-        for (cand, resolved_keys) in compatible {
+        for (cand, resolved_keys) in self.meter.each(compatible) {
             let mut key_idx = 0usize;
+            self.meter.charge(cand.steps.len());
             let mut steps = Vec::with_capacity(cand.steps.len());
-            for raw in cand.steps {
+            for raw in self.meter.each(cand.steps) {
                 match raw {
                     RawStep::UseComponent { span } => steps.push(CheckedStep::UseComponent { span }),
-                    RawStep::UseSlot { span } => steps.push(CheckedStep::UseSlot { span }),
-                    RawStep::ForRow { span, into_slot } => {
+                    RawStep::UseSlot { span, receiver_key_count, .. } => {
+                        let end = key_idx.saturating_add(receiver_key_count).min(resolved_keys.len());
+                        self.meter.charge(end.saturating_sub(key_idx));
+                        let receiver_keys = resolved_keys[key_idx..end].to_vec();
+                        key_idx = end;
+                        steps.push(CheckedStep::UseSlot { span, receiver_keys });
+                    }
+                    RawStep::ForRow { span, into_slot, receiver_key_count, .. } => {
                         let key = resolved_keys.get(key_idx).cloned().unwrap_or_else(|| RowKeyLiteral::Text(String::new()));
                         key_idx = key_idx.saturating_add(1);
-                        steps.push(CheckedStep::ForRow { span, key, into_slot });
+                        let end = key_idx.saturating_add(receiver_key_count).min(resolved_keys.len());
+                        self.meter.charge(end.saturating_sub(key_idx));
+                        let receiver_keys = resolved_keys[key_idx..end].to_vec();
+                        key_idx = end;
+                        steps.push(CheckedStep::ForRow { span, key, into_slot, receiver_keys });
                     }
                 }
             }
-            let under = cand
-                .under
-                .into_iter()
+            let under = self
+                .meter
+                .each(cand.under)
                 .map(|(depth, comp, u)| (depth, ComponentId(comp), u))
                 .collect();
             on.push(ElementOn {
@@ -2289,7 +2340,7 @@ impl<'a> Checker<'a> {
             });
         }
         self.meter.charge(id.text.len());
-        let scopes = target.scopes.iter().map(|s| s.text.clone()).collect();
+        let scopes = self.meter.each(&target.scopes).map(|s| s.text.clone()).collect();
         Some(TestElement { id: id.clone(), scopes, keys: element_keys, on })
     }
 
@@ -2319,33 +2370,37 @@ impl<'a> Checker<'a> {
     }
 
     fn check_screen_ambiguity(&mut self, file: usize, id: &'a syn::Text, candidates: &[Candidate], is_take: bool) -> bool {
-        let refs: Vec<&Candidate> = candidates.iter().collect();
+        let refs: Vec<&Candidate> = self.meter.each(candidates).collect();
         self.check_screen_ambiguity_refs(file, id, &refs, is_take)
     }
 
     fn check_screen_ambiguity_refs(&mut self, file: usize, id: &'a syn::Text, candidates: &[&Candidate], is_take: bool) -> bool {
         let mut by_screen: std::collections::BTreeMap<usize, Vec<&Candidate>> = std::collections::BTreeMap::new();
-        for cand in candidates {
+        for cand in self.meter.each(candidates) {
             by_screen.entry(cand.screen).or_default().push(*cand);
         }
-        for (screen, group) in by_screen {
+        for (screen, group) in self.meter.each(by_screen) {
             if group.len() > 1 {
                 let screen_name = self.components.get(screen).map_or("?", |c| c.syntax.name.text.as_str());
                 let distinct_scopes: Vec<String> = {
                     let mut seen = std::collections::BTreeSet::new();
-                    for cand in &group {
-                        if !cand.scopes.is_empty() {
-                            let s = cand
-                                .scopes
-                                .iter()
-                                .map(|n| format!("`in \"{n}\"`"))
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            seen.insert(s);
+                    for cand in self.meter.each(&group) {
+                        // Pick the most specific non-empty scope chain for this candidate.
+                        if let Some(best) = self
+                            .meter
+                            .each(&cand.scope_chains)
+                            .filter(|chain| !chain.is_empty())
+                            .max_by_key(|chain| chain.len())
+                        {
+                            let parts: Vec<String> = self.meter.each(best).map(|n| format!("`in \"{n}\"`")).collect();
+                            self.meter.charge(parts.len().saturating_add(1));
+                            seen.insert(parts.join(" "));
                         }
                     }
-                    seen.into_iter().collect()
+                    self.meter.each(seen).collect()
                 };
+                self.meter.charge(distinct_scopes.len().saturating_add(1));
+                let joined_scopes = distinct_scopes.join(", ");
                 let (message, fix_text) = if is_take {
                     (
                         format!(
@@ -2358,12 +2413,11 @@ impl<'a> Checker<'a> {
                 } else if distinct_scopes.len() >= group.len() {
                     (
                         format!(
-                            "`{}` matches {} elements on `{screen_name}` ({})",
+                            "`{}` matches {} elements on `{screen_name}` ({joined_scopes})",
                             id.text,
                             group.len(),
-                            distinct_scopes.join(", ")
                         ),
-                        format!("Narrow the step with one of: {}.", distinct_scopes.join(", ")),
+                        format!("Narrow the step with one of: {joined_scopes}."),
                     )
                 } else {
                     (
@@ -2397,8 +2451,9 @@ impl<'a> Checker<'a> {
                 span: want_keys[0].span,
             });
         }
+        self.meter.charge(want_keys.len());
         let mut out = Vec::with_capacity(want_keys.len());
-        for (ty, plain) in for_keys.iter().zip(want_keys.iter()) {
+        for (ty, plain) in self.meter.each(for_keys.iter().zip(want_keys.iter())) {
             match (ty, &plain.kind) {
                 (Ty::Moment, _) => {
                     return Err(KeyMismatch::MomentUnsupported { span: plain.span });
@@ -2410,10 +2465,12 @@ impl<'a> Checker<'a> {
                     if self.member_of(*enum_id, s).is_some() {
                         out.push(RowKeyLiteral::Text(s.clone()));
                     } else {
+                        let written = self.written_members(*enum_id);
+                        self.meter.charge(written.len());
                         return Err(KeyMismatch::BadEnumMember {
                             span: plain.span,
                             value: s.clone(),
-                            members: self.written_members(*enum_id).to_vec(),
+                            members: written.to_vec(), // unmetered: charged above
                         });
                     }
                 }
@@ -2753,10 +2810,162 @@ impl<'a> Checker<'a> {
             scroll_snap: element.scroll.as_ref().map_or(crate::checked::ScrollSnap::None, |s| s.snap),
             focusable,
             steps,
-            scopes,
+            scope_chains: vec![scopes],
             under,
             for_keys,
         }
+    }
+
+    /// Inserts `cand` into `out` in O(1) via `cand_index`, merging `scope_chains`
+    /// when the exact same physical element placement is reached through another
+    /// scope chain (e.g. a component use `Card id="buy"` whose root is `button id="buy"`).
+    fn record_candidate(
+        &self,
+        out: &mut Vec<Candidate>,
+        cand_index: &mut HashMap<CandidateKey, usize>,
+        cand: Candidate,
+    ) {
+        let key: CandidateKey = (cand.screen, cand.view, cand.element, cand.steps.clone());
+        if let Some(&existing_idx) = cand_index.get(&key) {
+            let existing = &mut out[existing_idx];
+            for chain in self.meter.each(cand.scope_chains) {
+                if !self.meter.each(&existing.scope_chains).any(|c| c == &chain) {
+                    self.meter.charge(chain.len().saturating_add(1));
+                    existing.scope_chains.push(chain);
+                }
+            }
+        } else {
+            let idx = out.len();
+            cand_index.insert(key, idx);
+            out.push(cand);
+        }
+    }
+
+    /// Distinct enclosing `for`-loop key type lists surrounding `ViewNode::Children`
+    /// inside receiver component `comp` (recursively across forwarding `Use` and `For`
+    /// nodes). Returns `[vec![]]` when `comp` declares `slot` without rendering `children`.
+    fn receiver_slot_for_keys(&self, comp: usize) -> Vec<Vec<Ty>> {
+        let mut out: Vec<Vec<Ty>> = Vec::new();
+        let mut cur_keys: Vec<Ty> = Vec::new();
+        let mut visited: Vec<usize> = Vec::new();
+        self.collect_receiver_slot_for_keys(comp, &mut cur_keys, &mut visited, &mut out);
+        if out.is_empty() {
+            out.push(Vec::new());
+        }
+        out
+    }
+
+    fn collect_receiver_slot_for_keys(
+        &self,
+        comp: usize,
+        cur_keys: &mut Vec<Ty>,
+        visited: &mut Vec<usize>,
+        out: &mut Vec<Vec<Ty>>,
+    ) {
+        self.meter.charge(visited.len().saturating_add(1));
+        if visited.contains(&comp) || visited.len() >= crate::limits::MAX_LEVELS || out.len() >= 16 {
+            return;
+        }
+        let Some(info) = self.components.get(comp) else { return };
+        visited.push(comp);
+        self.scan_receiver_slot_for_keys(&info.view, cur_keys, visited, out);
+        visited.pop();
+    }
+
+    fn scan_receiver_slot_for_keys(
+        &self,
+        nodes: &[ViewNode],
+        cur_keys: &mut Vec<Ty>,
+        visited: &mut Vec<usize>,
+        out: &mut Vec<Vec<Ty>>,
+    ) {
+        for node in self.meter.each(nodes) {
+            if out.len() >= 16 {
+                break;
+            }
+            match node {
+                ViewNode::Children { .. } => {
+                    if !self.meter.each(out.iter()).any(|existing| existing == cur_keys) {
+                        self.meter.charge(cur_keys.len().saturating_add(1));
+                        out.push(cur_keys.clone());
+                    }
+                }
+                ViewNode::Element(el) => {
+                    self.scan_receiver_slot_for_keys(&el.children, cur_keys, visited, out);
+                }
+                ViewNode::If { then, otherwise, .. } => {
+                    self.scan_receiver_slot_for_keys(core::slice::from_ref(then.as_ref()), cur_keys, visited, out);
+                    if let Some(otherwise) = otherwise {
+                        self.scan_receiver_slot_for_keys(core::slice::from_ref(otherwise.as_ref()), cur_keys, visited, out);
+                    }
+                }
+                ViewNode::Match { cases, .. } => {
+                    for case in self.meter.each(cases) {
+                        self.scan_receiver_slot_for_keys(core::slice::from_ref(&case.shows), cur_keys, visited, out);
+                    }
+                }
+                ViewNode::Use(used) => {
+                    if self.nodes_contain_children(&used.children) {
+                        let mut outer_shapes = Vec::new();
+                        let mut outer_cur = Vec::new();
+                        self.collect_receiver_slot_for_keys(used.component.0, &mut outer_cur, visited, &mut outer_shapes);
+                        for outer in self.meter.each(outer_shapes) {
+                            let saved = cur_keys.len();
+                            self.meter.charge(outer.len());
+                            cur_keys.extend(outer);
+                            self.scan_receiver_slot_for_keys(&used.children, cur_keys, visited, out);
+                            cur_keys.truncate(saved);
+                        }
+                    }
+                }
+                ViewNode::For(row) => {
+                    cur_keys.push(row.key.ty.clone());
+                    if row.inline {
+                        self.scan_receiver_slot_for_keys(&row.body, cur_keys, visited, out);
+                    } else if self.nodes_contain_children(&row.row.children) {
+                        let mut outer_shapes = Vec::new();
+                        let mut outer_cur = Vec::new();
+                        self.collect_receiver_slot_for_keys(row.row.component.0, &mut outer_cur, visited, &mut outer_shapes);
+                        for outer in self.meter.each(outer_shapes) {
+                            let saved = cur_keys.len();
+                            self.meter.charge(outer.len());
+                            cur_keys.extend(outer);
+                            self.scan_receiver_slot_for_keys(&row.row.children, cur_keys, visited, out);
+                            cur_keys.truncate(saved);
+                        }
+                    }
+                    cur_keys.pop();
+                }
+            }
+        }
+    }
+
+    fn nodes_contain_children(&self, nodes: &[ViewNode]) -> bool {
+        for node in self.meter.each(nodes) {
+            let found = match node {
+                ViewNode::Children { .. } => true,
+                ViewNode::Element(el) => self.nodes_contain_children(&el.children),
+                ViewNode::If { then, otherwise, .. } => {
+                    self.nodes_contain_children(core::slice::from_ref(then.as_ref()))
+                        || otherwise.as_ref().is_some_and(|o| self.nodes_contain_children(core::slice::from_ref(o.as_ref())))
+                }
+                ViewNode::Match { cases, .. } => {
+                    self.meter.each(cases).any(|case| self.nodes_contain_children(core::slice::from_ref(&case.shows)))
+                }
+                ViewNode::Use(used) => self.nodes_contain_children(&used.children),
+                ViewNode::For(row) => {
+                    if row.inline {
+                        self.nodes_contain_children(&row.body)
+                    } else {
+                        self.nodes_contain_children(&row.row.children)
+                    }
+                }
+            };
+            if found {
+                return true;
+            }
+        }
+        false
     }
 
     /// Recursively collects every candidate matching `id` across `nodes`,
@@ -2776,6 +2985,7 @@ impl<'a> Checker<'a> {
         under: &mut Vec<(usize, usize, Under)>,
         for_keys: &mut Vec<Ty>,
         out: &mut Vec<Candidate>,
+        cand_index: &mut HashMap<CandidateKey, usize>,
         refused_in_part: &mut bool,
         left_out: &mut bool,
         tag_hit: &mut Option<String>,
@@ -2793,6 +3003,7 @@ impl<'a> Checker<'a> {
                 under,
                 for_keys,
                 out,
+                cand_index,
                 refused_in_part,
                 left_out,
                 tag_hit,
@@ -2814,23 +3025,12 @@ impl<'a> Checker<'a> {
         under: &mut Vec<(usize, usize, Under)>,
         for_keys: &mut Vec<Ty>,
         out: &mut Vec<Candidate>,
+        cand_index: &mut HashMap<CandidateKey, usize>,
         refused_in_part: &mut bool,
         left_out: &mut bool,
         tag_hit: &mut Option<String>,
         visited_ids: &mut std::collections::HashSet<usize>,
     ) {
-        let push_unique = |out: &mut Vec<Candidate>, cand: Candidate| {
-            let duplicate = out.iter().any(|existing| {
-                existing.screen == cand.screen
-                    && existing.view == cand.view
-                    && existing.element == cand.element
-                    && existing.steps == cand.steps
-            });
-            if !duplicate {
-                out.push(cand);
-            }
-        };
-
         match node {
             ViewNode::Element(element) => {
                 if element.id.as_ref().is_some_and(|named| named.text == id) {
@@ -2844,7 +3044,7 @@ impl<'a> Checker<'a> {
                         under.clone(),
                         for_keys.clone(),
                     );
-                    push_unique(out, cand);
+                    self.record_candidate(out, cand_index, cand);
                 }
                 self.collect_candidates(
                     screen,
@@ -2857,6 +3057,7 @@ impl<'a> Checker<'a> {
                     under,
                     for_keys,
                     out,
+                    cand_index,
                     refused_in_part,
                     left_out,
                     tag_hit,
@@ -2882,7 +3083,7 @@ impl<'a> Checker<'a> {
                         match lead {
                             Leads::Element(element, view, lead_uses) => {
                                 let mut cand_steps = steps.clone();
-                                for span in lead_uses {
+                                for span in self.meter.each(lead_uses) {
                                     cand_steps.push(RawStep::UseComponent { span });
                                 }
                                 self.meter.charge(cand_steps.len().saturating_add(under.len()).saturating_add(scopes.len()).saturating_add(1));
@@ -2895,7 +3096,7 @@ impl<'a> Checker<'a> {
                                     under.clone(),
                                     for_keys.clone(),
                                 );
-                                push_unique(out, cand);
+                                self.record_candidate(out, cand_index, cand);
                             }
                             Leads::NoElement | Leads::Cycle | Leads::Spent => {
                                 *refused_in_part = true;
@@ -2910,24 +3111,37 @@ impl<'a> Checker<'a> {
                     false
                 };
                 if !used.children.is_empty() {
-                    steps.push(RawStep::UseSlot { span: used.span });
-                    self.collect_candidates(
-                        screen,
-                        comp,
-                        &used.children,
-                        id,
-                        active_comps,
-                        steps,
-                        scopes,
-                        under,
-                        for_keys,
-                        out,
-                        refused_in_part,
-                        left_out,
-                        tag_hit,
-                        visited_ids,
-                    );
-                    steps.pop();
+                    let recv_key_shapes = self.receiver_slot_for_keys(used.component.0);
+                    for (shape_idx, recv_keys) in self.meter.each(recv_key_shapes.into_iter().enumerate()) {
+                        let recv_key_count = recv_keys.len();
+                        let saved_keys = for_keys.len();
+                        self.meter.charge(recv_key_count);
+                        for_keys.extend(recv_keys);
+                        steps.push(RawStep::UseSlot {
+                            span: used.span,
+                            receiver_key_count: recv_key_count,
+                            receiver_shape: shape_idx,
+                        });
+                        self.collect_candidates(
+                            screen,
+                            comp,
+                            &used.children,
+                            id,
+                            active_comps,
+                            steps,
+                            scopes,
+                            under,
+                            for_keys,
+                            out,
+                            cand_index,
+                            refused_in_part,
+                            left_out,
+                            tag_hit,
+                            visited_ids,
+                        );
+                        steps.pop();
+                        for_keys.truncate(saved_keys);
+                    }
                 }
                 let target_comp = used.component.0;
                 if !active_comps.contains(&target_comp)
@@ -2951,6 +3165,7 @@ impl<'a> Checker<'a> {
                         under,
                         for_keys,
                         out,
+                        cand_index,
                         refused_in_part,
                         left_out,
                         tag_hit,
@@ -2966,7 +3181,12 @@ impl<'a> Checker<'a> {
             ViewNode::For(row) => {
                 for_keys.push(row.key.ty.clone());
                 if row.inline {
-                    steps.push(RawStep::ForRow { span: row.span, into_slot: false });
+                    steps.push(RawStep::ForRow {
+                        span: row.span,
+                        into_slot: false,
+                        receiver_key_count: 0,
+                        receiver_shape: 0,
+                    });
                     self.collect_candidates(
                         screen,
                         comp,
@@ -2978,6 +3198,7 @@ impl<'a> Checker<'a> {
                         under,
                         for_keys,
                         out,
+                        cand_index,
                         refused_in_part,
                         left_out,
                         tag_hit,
@@ -3005,8 +3226,13 @@ impl<'a> Checker<'a> {
                                     let mut cand_steps = steps.clone();
                                     // First step enters the `for` region by row key, followed
                                     // by any inner component wrapper uses from `leads`.
-                                    cand_steps.push(RawStep::ForRow { span: row.span, into_slot: false });
-                                    for span in lead_uses.into_iter().skip(1) {
+                                    cand_steps.push(RawStep::ForRow {
+                                        span: row.span,
+                                        into_slot: false,
+                                        receiver_key_count: 0,
+                                        receiver_shape: 0,
+                                    });
+                                    for span in self.meter.each(lead_uses.into_iter().skip(1)) {
                                         cand_steps.push(RawStep::UseComponent { span });
                                     }
                                     self.meter.charge(cand_steps.len().saturating_add(under.len()).saturating_add(scopes.len()).saturating_add(1));
@@ -3019,7 +3245,7 @@ impl<'a> Checker<'a> {
                                         under.clone(),
                                         for_keys.clone(),
                                     );
-                                    push_unique(out, cand);
+                                    self.record_candidate(out, cand_index, cand);
                                 }
                                 Leads::NoElement | Leads::Cycle | Leads::Spent => {
                                     *refused_in_part = true;
@@ -3034,24 +3260,38 @@ impl<'a> Checker<'a> {
                         false
                     };
                     if !row.row.children.is_empty() {
-                        steps.push(RawStep::ForRow { span: row.span, into_slot: true });
-                        self.collect_candidates(
-                            screen,
-                            comp,
-                            &row.row.children,
-                            id,
-                            active_comps,
-                            steps,
-                            scopes,
-                            under,
-                            for_keys,
-                            out,
-                            refused_in_part,
-                            left_out,
-                            tag_hit,
-                            visited_ids,
-                        );
-                        steps.pop();
+                        let recv_key_shapes = self.receiver_slot_for_keys(row.row.component.0);
+                        for (shape_idx, recv_keys) in self.meter.each(recv_key_shapes.into_iter().enumerate()) {
+                            let recv_key_count = recv_keys.len();
+                            let saved_keys = for_keys.len();
+                            self.meter.charge(recv_key_count);
+                            for_keys.extend(recv_keys);
+                            steps.push(RawStep::ForRow {
+                                span: row.span,
+                                into_slot: true,
+                                receiver_key_count: recv_key_count,
+                                receiver_shape: shape_idx,
+                            });
+                            self.collect_candidates(
+                                screen,
+                                comp,
+                                &row.row.children,
+                                id,
+                                active_comps,
+                                steps,
+                                scopes,
+                                under,
+                                for_keys,
+                                out,
+                                cand_index,
+                                refused_in_part,
+                                left_out,
+                                tag_hit,
+                                visited_ids,
+                            );
+                            steps.pop();
+                            for_keys.truncate(saved_keys);
+                        }
                     }
                     let row_comp = row.row.component.0;
                     if !active_comps.contains(&row_comp)
@@ -3063,7 +3303,12 @@ impl<'a> Checker<'a> {
                         }
                         self.note_component_ids(row_comp, id, visited_ids, tag_hit, left_out);
                         active_comps.push(row_comp);
-                        steps.push(RawStep::ForRow { span: row.span, into_slot: false });
+                        steps.push(RawStep::ForRow {
+                            span: row.span,
+                            into_slot: false,
+                            receiver_key_count: 0,
+                            receiver_shape: 0,
+                        });
                         self.collect_candidates(
                             screen,
                             row_comp,
@@ -3075,6 +3320,7 @@ impl<'a> Checker<'a> {
                             under,
                             for_keys,
                             out,
+                            cand_index,
                             refused_in_part,
                             left_out,
                             tag_hit,
@@ -3104,6 +3350,7 @@ impl<'a> Checker<'a> {
                     under,
                     for_keys,
                     out,
+                    cand_index,
                     refused_in_part,
                     left_out,
                     tag_hit,
@@ -3123,6 +3370,7 @@ impl<'a> Checker<'a> {
                         under,
                         for_keys,
                         out,
+                        cand_index,
                         refused_in_part,
                         left_out,
                         tag_hit,
@@ -3146,6 +3394,7 @@ impl<'a> Checker<'a> {
                         under,
                         for_keys,
                         out,
+                        cand_index,
                         refused_in_part,
                         left_out,
                         tag_hit,
@@ -3185,13 +3434,21 @@ impl<'a> Checker<'a> {
     }
 
     /// Refuses a step that names each row of a `for` without `key=...`
-    /// (`test.not_built`): a step acts on one row, picked by `key=...`.
-    fn step_names_row(&mut self, file: usize, id: &'a syn::Text) {
-        let message = format!("`{}` sits inside a `{}` loop, so a test step needs `key=...` to pick one row", id.text, words::FOR);
-        let fix = Remedy::written(
-            Written::RowStep,
-            format!("Add `key=<row-key>` after `\"{}\"` to target one row of the `{}` loop.", id.text, words::FOR),
-        );
+    /// (`test.not_built`): a step acts on one row, picked by `key=...` in a
+    /// `test`, or targets a unique non-row element in a `take`.
+    fn step_names_row(&mut self, file: usize, id: &'a syn::Text, is_take: bool) {
+        let (message, fix_text) = if is_take {
+            (
+                format!("`{}` sits inside a `{}` loop, which a `take` step cannot target by row key", id.text, words::FOR),
+                format!("Target a unique element outside the `{}` loop, or move this step into a `test` block with `key=<row-key>`.", words::FOR),
+            )
+        } else {
+            (
+                format!("`{}` sits inside a `{}` loop, so a test step needs `key=...` to pick one row", id.text, words::FOR),
+                format!("Add `key=<row-key>` after `\"{}\"` to target one row of the `{}` loop.", id.text, words::FOR),
+            )
+        };
+        let fix = Remedy::written(Written::RowStep, fix_text);
         self.refuse(file, id.span, ids::TEST_NOT_BUILT, message, fix);
     }
 
