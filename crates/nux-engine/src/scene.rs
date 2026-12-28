@@ -39482,7 +39482,8 @@ mod tests {
             canvases_made: Rc<Cell<usize>>,
             captures_begun: Rc<Cell<usize>>,
             interleaved_flushes: Rc<Cell<usize>>,
-            commit_token: Rc<RefCell<Option<Arc<std::sync::atomic::AtomicBool>>>>,
+            commit_token: Rc<RefCell<Option<Arc<nux_render_api::DeferredFrameCommitToken>>>>,
+            drawn_canvas_ptrs: Rc<RefCell<Vec<usize>>>,
         }
         impl DeferredCanvasHost for CountingHost {
             fn supports_interleaved_ore(&self) -> bool {
@@ -39490,7 +39491,7 @@ mod tests {
             }
             fn deferred_frame_commit_token(
                 &self,
-            ) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+            ) -> Option<Arc<nux_render_api::DeferredFrameCommitToken>> {
                 self.commit_token.borrow().clone()
             }
             fn flush_interleaved_ore(&mut self) {
@@ -39518,6 +39519,9 @@ mod tests {
                 &mut self,
                 canvas: &RenderCanvasHandle,
             ) -> Option<Rc<dyn RenderImage>> {
+                self.drawn_canvas_ptrs
+                    .borrow_mut()
+                    .push(Rc::as_ptr(canvas) as usize);
                 Some(canvas.borrow().render_image())
             }
         }
@@ -39531,7 +39535,8 @@ mod tests {
             pipelines_made: Rc<Cell<usize>>,
             captures_begun: Rc<Cell<usize>>,
             interleaved_flushes: Rc<Cell<usize>>,
-            commit_token: Rc<RefCell<Option<Arc<std::sync::atomic::AtomicBool>>>>,
+            commit_token: Rc<RefCell<Option<Arc<nux_render_api::DeferredFrameCommitToken>>>>,
+            drawn_canvas_ptrs: Rc<RefCell<Vec<usize>>>,
         }
         impl CountingOreFactory {
             fn new_with_ore(ore: OreContextHandle, ore_passes: Rc<Cell<usize>>, pipelines_made: Rc<Cell<usize>>) -> Self {
@@ -39539,12 +39544,14 @@ mod tests {
                 let captures_begun = Rc::new(Cell::new(0));
                 let interleaved_flushes = Rc::new(Cell::new(0));
                 let commit_token = Rc::new(RefCell::new(None));
+                let drawn_canvas_ptrs = Rc::new(RefCell::new(Vec::new()));
                 let host: DeferredCanvasHostHandle = Rc::new(RefCell::new(CountingHost {
                     inner: RecordingFactory::new(),
                     canvases_made: Rc::clone(&canvases_made),
                     captures_begun: Rc::clone(&captures_begun),
                     interleaved_flushes: Rc::clone(&interleaved_flushes),
                     commit_token: Rc::clone(&commit_token),
+                    drawn_canvas_ptrs: Rc::clone(&drawn_canvas_ptrs),
                 }));
                 Self {
                     inner: RecordingFactory::new(),
@@ -39556,6 +39563,7 @@ mod tests {
                     captures_begun,
                     interleaved_flushes,
                     commit_token,
+                    drawn_canvas_ptrs,
                 }
             }
             fn new() -> Self {
@@ -40280,7 +40288,7 @@ mod tests {
         cold_scene.advance(0.0);
 
         // Cold Frame 0 compiles ORE pipelines into an abandoned deferred frame (`tok0 == false`).
-        let tok0 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tok0 = Arc::new(nux_render_api::DeferredFrameCommitToken::new_pending());
         *factory.commit_token.borrow_mut() = Some(Arc::clone(&tok0));
         factory.reset_counters();
         assert_eq!(cold_scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits, 0);
@@ -40288,7 +40296,7 @@ mod tests {
 
         // Retry Frame 1 sees `tok0 == false` from previous frame -> MUST clear `gpu_cache` and
         // re-emit pipeline creation commands so Frame 1 is self-contained!
-        let tok1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tok1 = Arc::new(nux_render_api::DeferredFrameCommitToken::new_pending());
         *factory.commit_token.borrow_mut() = Some(Arc::clone(&tok1));
         factory.reset_counters();
         assert_eq!(
@@ -40303,8 +40311,8 @@ mod tests {
         assert!(factory.ore_passes.get() > 0);
 
         // Once Frame 1 replays cleanly (`tok1 == true`), Frame 2 hits cache with 0 pipeline rebuilds!
-        tok1.store(true, std::sync::atomic::Ordering::Release);
-        let tok2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tok1.mark_committed();
+        let tok2 = Arc::new(nux_render_api::DeferredFrameCommitToken::new_pending());
         *factory.commit_token.borrow_mut() = Some(Arc::clone(&tok2));
         factory.reset_counters();
         assert_eq!(cold_scene.draw(&mut renderer, &mut factory).draw.static_filter_cache_hits, 1);
@@ -40420,7 +40428,7 @@ mod tests {
         // Warm pipelines on factory A (`tok_a == true`), then render a brand-new uncommitted filter
         // (`tok_uncommitted == false`) and mutate its `saturate` before retry -> uncommitted
         // surface must be cleared immediately on invalidation rather than retained as stale!
-        let tok_warm = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let tok_warm = Arc::new(nux_render_api::DeferredFrameCommitToken::new_committed());
         *factory.commit_token.borrow_mut() = Some(Arc::clone(&tok_warm));
         let mut warm_scene = Scene::with_size(200.0, 200.0);
         warm_scene.set_pixel_ratio(1.0);
@@ -40451,7 +40459,7 @@ mod tests {
         let _ = warm_scene.draw(&mut renderer, &mut factory);
         assert!(warm_scene.filters.total_retained_gpu_bytes() > 0);
         // Now trigger an uncommitted re-render (`tok_bad == false`) and mutate saturate before retry.
-        let tok_bad = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tok_bad = Arc::new(nux_render_api::DeferredFrameCommitToken::new_pending());
         *factory.commit_token.borrow_mut() = Some(Arc::clone(&tok_bad));
         let mut b_mut1 = NxcbBuilder::new();
         b_mut1.set_number(ObjectRef::Id(3), PROP_FILTER_SATURATE, 0.5);
@@ -40470,7 +40478,7 @@ mod tests {
         // Switching to a replacement ORE context on an abandoned frame must track the new
         // pipeline generation's commit token and recreate pipelines on retry!
         let mut factory_b = CountingOreFactory::new();
-        let tok_b0 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tok_b0 = Arc::new(nux_render_api::DeferredFrameCommitToken::new_pending());
         *factory_b.commit_token.borrow_mut() = Some(Arc::clone(&tok_b0));
         factory_b.reset_counters();
         let _ = warm_scene.draw(&mut renderer, &mut factory_b);
@@ -40479,7 +40487,7 @@ mod tests {
             "switching ORE contexts must compile replacement pipelines"
         );
         // Retry on factory_b after `tok_b0` was abandoned -> MUST recreate pipelines again!
-        let tok_b1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tok_b1 = Arc::new(nux_render_api::DeferredFrameCommitToken::new_pending());
         *factory_b.commit_token.borrow_mut() = Some(Arc::clone(&tok_b1));
         factory_b.reset_counters();
         let _ = warm_scene.draw(&mut renderer, &mut factory_b);
@@ -40888,6 +40896,510 @@ mod tests {
             );
             assert_eq!(sl_scene.draw_order.target_pool().retained_count(), 0);
             assert_eq!(sl_scene.draw_order.output_pool().retained_count(), 0);
+        }
+
+        // --- 19. Regression (Bug #1 P1): Deferred warm static filter cache hit followed
+        //         by same-frame eviction/sleep and a second same-sized output lease MUST
+        //         NOT alias or overwrite the first draw's backing before commit! ---
+        {
+            let mut alias_scene = Scene::with_size(200.0, 200.0);
+            alias_scene.set_pixel_ratio(1.0);
+            alias_scene.register_named_image(1, "warm_static", StubImg::new(80, 80));
+            let mut ba = NxcbBuilder::new();
+            // Branch 1 (id 10): static leaf-image filter (80x80).
+            ba.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 80.0)
+                .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 80.0)
+                .set_unsigned(ObjectRef::Id(11), css_keys::OVERFLOW_X, 2)
+                .set_unsigned(ObjectRef::Id(11), css_keys::OVERFLOW_Y, 2)
+                .create(12, TYPE_BOX_FILTER, Some(ObjectRef::Id(10)), None)
+                .set_number(ObjectRef::Id(12), PROP_FILTER_SATURATE, 0.7)
+                .create(13, TYPE_IMAGE, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(13), PROP_IMAGE_ASSET_ID, 1)
+                .create(14, TYPE_LAYOUT_PARTICIPANT, Some(ObjectRef::Id(13)), None)
+                .create(15, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(13)), None)
+                .set_unsigned(ObjectRef::Id(15), css_keys::WIDTH_KIND, 2)
+                .set_number(ObjectRef::Id(15), css_keys::WIDTH_KIND + 1, 100.0)
+                .set_unsigned(ObjectRef::Id(15), css_keys::HEIGHT_KIND, 2)
+                .set_number(ObjectRef::Id(15), css_keys::HEIGHT_KIND + 1, 100.0)
+                // Branch 2 (id 20, initially asleep): transient same-sized 80x80 filtered box.
+                .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+                .set_unsigned(ObjectRef::Id(21), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 80.0)
+                .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 80.0)
+                .create(22, TYPE_BOX_FILTER, Some(ObjectRef::Id(20)), None)
+                .set_number(ObjectRef::Id(22), PROP_FILTER_SATURATE, 0.4)
+                .create(23, TYPE_FILL, Some(ObjectRef::Id(20)), None)
+                .create(24, TYPE_SOLID_COLOR, Some(ObjectRef::Id(23)), None)
+                .set_color(ObjectRef::Id(24), PROP_SOLID_COLOR_VALUE, 0xFFCC_3355)
+                .sleep(true, &[ObjectRef::Id(20)]);
+            alias_scene.apply_command_buffer(&ba.finish()).expect("alias scene");
+            alias_scene.advance(0.0);
+
+            let mut d_fac = CountingOreFactory::new();
+            // Frame 0: warm static filter 10 and commit!
+            let g0 = nux_render_api::DeferredFrameProducerGuard::new();
+            let tok0 = g0.token();
+            *d_fac.commit_token.borrow_mut() = Some(Arc::clone(&tok0));
+            let f0 = alias_scene.draw(&mut renderer, &mut d_fac);
+            assert_eq!(f0.draw.filters_applied, 1);
+            assert_eq!(alias_scene.filters.cached_static_image_count(), 1);
+            tok0.mark_committed();
+            drop(g0);
+
+            // Open deferred Frame 1 (`tok1` pending / uncommitted):
+            // Draw 1 hits the warm static filter cache (screen draw_image holds only
+            // RenderImage, so canvas strong_count == 1!).
+            let g1 = nux_render_api::DeferredFrameProducerGuard::new();
+            let tok1 = g1.token();
+            *d_fac.commit_token.borrow_mut() = Some(Arc::clone(&tok1));
+            d_fac.drawn_canvas_ptrs.borrow_mut().clear();
+            let f1_hit = alias_scene.draw(&mut renderer, &mut d_fac);
+            assert_eq!(f1_hit.draw.static_filter_cache_hits, 1);
+            let first_draw_canvas_ptr = *d_fac
+                .drawn_canvas_ptrs
+                .borrow()
+                .last()
+                .expect("warm static filter hit must record drawn canvas");
+
+            // Later in the SAME open deferred frame `tok1`, branch 10 sleeps while
+            // branch 20 wakes (recycling branch 10's retained 80x80 canvas into
+            // `output_pool` with `strong_count == 1`). Because `tok1` is still in
+            // flight, `recycle_retained_canvas` MUST keep it in `in_use`!
+            let mut swap_cmd = NxcbBuilder::new();
+            swap_cmd
+                .sleep(false, &[ObjectRef::Id(20)])
+                .sleep(true, &[ObjectRef::Id(10)]);
+            alias_scene
+                .apply_command_buffer(&swap_cmd.finish())
+                .expect("swap branches");
+            alias_scene.advance(0.0);
+            assert!(
+                alias_scene.draw_order.output_pool().in_use_count() >= 1,
+                "recycled retained canvas sampled during open deferred frame must enter in_use"
+            );
+
+            // Second draw in the SAME open deferred frame `tok1` renders same-sized
+            // 80x80 branch 20: MUST lease a DISTINCT canvas, never aliasing `first_draw_canvas_ptr`!
+            d_fac.drawn_canvas_ptrs.borrow_mut().clear();
+            let f1_second = alias_scene.draw(&mut renderer, &mut d_fac);
+            assert_eq!(f1_second.draw.filters_applied, 1);
+            let second_draw_canvas_ptr = *d_fac
+                .drawn_canvas_ptrs
+                .borrow()
+                .last()
+                .expect("second same-sized filter must record drawn canvas");
+            assert_ne!(
+                second_draw_canvas_ptr, first_draw_canvas_ptr,
+                "same-frame eviction/sleep after warm static filter cache hit must NEVER alias or overwrite the first draw's backing before commit"
+            );
+
+            // Commit `tok1` -> on Frame 2, the recycled canvas returns to `available` cleanly!
+            tok1.mark_committed();
+            drop(g1);
+            let g2 = nux_render_api::DeferredFrameProducerGuard::new();
+            let tok2 = g2.token();
+            *d_fac.commit_token.borrow_mut() = Some(Arc::clone(&tok2));
+            let allocs_before_f2 = d_fac.canvases_made.get();
+            let f2 = alias_scene.draw(&mut renderer, &mut d_fac);
+            assert_eq!(f2.draw.filters_applied, 1);
+            assert_eq!(
+                d_fac.canvases_made.get(),
+                allocs_before_f2,
+                "after deferred frame commits, recycled canvas must reuse with 0 allocations"
+            );
+            tok2.mark_committed();
+            drop(g2);
+
+            // Dedicated 2-image LRU budget eviction test (`enforce_cache_budget`) within
+            // ONE open deferred frame: budget fits only 1 static 80x80 filter (25,600 B).
+            // Warm Image 1 on Frame A (committed). Open deferred Frame B (`tokb` pending):
+            // Pass 1 hits Image 1 warm cache; Pass 2 (same open `tokb`, so `frame_counter`
+            // advances and Image 1 becomes a prior-frame LRU victim while `tokb` is STILL OPEN!)
+            // renders Image 2 (80x80) which LRU-evicts Image 1 into `output_pool`, and
+            // Filter 30 (transient 80x80) then leases from `output_pool` -> MUST NOT alias
+            // Image 1's canvas!
+            let mut lru_scene = Scene::with_size(300.0, 200.0);
+            lru_scene.set_pixel_ratio(1.0);
+            lru_scene.filters.set_max_cache_bytes(80 * 80 * 4);
+            lru_scene.register_named_image(1, "lru_1", StubImg::new(80, 80));
+            lru_scene.register_named_image(2, "lru_2", StubImg::new(80, 80));
+            let mut bl = NxcbBuilder::new();
+            for (base, aid, asleep) in [(10u64, 1u32, false), (20u64, 2u32, true)] {
+                bl.create(base, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                    .create(base + 1, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(base)), None)
+                    .set_unsigned(ObjectRef::Id(base + 1), css_keys::DISPLAY, 1)
+                    .set_unsigned(ObjectRef::Id(base + 1), css_keys::WIDTH_KIND, 1)
+                    .set_number(ObjectRef::Id(base + 1), css_keys::WIDTH_KIND + 1, 80.0)
+                    .set_unsigned(ObjectRef::Id(base + 1), css_keys::HEIGHT_KIND, 1)
+                    .set_number(ObjectRef::Id(base + 1), css_keys::HEIGHT_KIND + 1, 80.0)
+                    .set_unsigned(ObjectRef::Id(base + 1), css_keys::OVERFLOW_X, 2)
+                    .set_unsigned(ObjectRef::Id(base + 1), css_keys::OVERFLOW_Y, 2)
+                    .create(base + 2, TYPE_BOX_FILTER, Some(ObjectRef::Id(base)), None)
+                    .set_number(ObjectRef::Id(base + 2), PROP_FILTER_SATURATE, 0.7)
+                    .create(base + 3, TYPE_IMAGE, Some(ObjectRef::Id(base)), None)
+                    .set_unsigned(ObjectRef::Id(base + 3), PROP_IMAGE_ASSET_ID, aid)
+                    .create(base + 4, TYPE_LAYOUT_PARTICIPANT, Some(ObjectRef::Id(base + 3)), None)
+                    .create(base + 5, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(base + 3)), None)
+                    .set_unsigned(ObjectRef::Id(base + 5), css_keys::WIDTH_KIND, 2)
+                    .set_number(ObjectRef::Id(base + 5), css_keys::WIDTH_KIND + 1, 100.0)
+                    .set_unsigned(ObjectRef::Id(base + 5), css_keys::HEIGHT_KIND, 2)
+                    .set_number(ObjectRef::Id(base + 5), css_keys::HEIGHT_KIND + 1, 100.0);
+                if asleep {
+                    bl.sleep(true, &[ObjectRef::Id(base)]);
+                }
+            }
+            bl.create(30, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(31, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(30)), None)
+                .set_unsigned(ObjectRef::Id(31), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(31), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(31), css_keys::WIDTH_KIND + 1, 80.0)
+                .set_unsigned(ObjectRef::Id(31), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(31), css_keys::HEIGHT_KIND + 1, 80.0)
+                .create(32, TYPE_BOX_FILTER, Some(ObjectRef::Id(30)), None)
+                .set_number(ObjectRef::Id(32), PROP_FILTER_SATURATE, 0.3)
+                .create(33, TYPE_FILL, Some(ObjectRef::Id(30)), None)
+                .create(34, TYPE_SOLID_COLOR, Some(ObjectRef::Id(33)), None)
+                .set_color(ObjectRef::Id(34), PROP_SOLID_COLOR_VALUE, 0xFF99_44AA)
+                .sleep(true, &[ObjectRef::Id(30)]);
+            lru_scene.apply_command_buffer(&bl.finish()).expect("lru scene");
+            lru_scene.advance(0.0);
+
+            let mut lru_fac = CountingOreFactory::new();
+            // Frame A: warm Image 1 and commit.
+            let ga = nux_render_api::DeferredFrameProducerGuard::new();
+            let toka = ga.token();
+            *lru_fac.commit_token.borrow_mut() = Some(Arc::clone(&toka));
+            let _ = lru_scene.draw(&mut renderer, &mut lru_fac);
+            assert_eq!(lru_scene.filters.cached_static_image_count(), 1);
+            toka.mark_committed();
+            drop(ga);
+
+            // Open deferred Frame B (`tokb` pending):
+            // Pass 1: warm cache hit on Image 1.
+            let gb = nux_render_api::DeferredFrameProducerGuard::new();
+            let tokb = gb.token();
+            *lru_fac.commit_token.borrow_mut() = Some(Arc::clone(&tokb));
+            lru_fac.drawn_canvas_ptrs.borrow_mut().clear();
+            let hb1 = lru_scene.draw(&mut renderer, &mut lru_fac);
+            assert_eq!(hb1.draw.static_filter_cache_hits, 1);
+            let img1_ptr = *lru_fac
+                .drawn_canvas_ptrs
+                .borrow()
+                .last()
+                .expect("img1 drawn ptr");
+
+            // Pass 2 (SAME open deferred frame `tokb`): hide Image 1 (opacity=0, NOT
+            // slept, so it stays in static_image_cache as a prior-frame LRU victim!)
+            // and wake Image 2 (80x80) + transient Filter 30 (80x80).
+            // Image 2's `enforce_cache_budget` LRU-evicts Image 1 into `output_pool`,
+            // then Filter 30 leases an 80x80 output from `output_pool`!
+            let mut lru_step = NxcbBuilder::new();
+            lru_step
+                .set_number(ObjectRef::Id(10), PROP_OPACITY, 0.0)
+                .sleep(false, &[ObjectRef::Id(20)])
+                .sleep(false, &[ObjectRef::Id(30)]);
+            lru_scene
+                .apply_command_buffer(&lru_step.finish())
+                .expect("lru step");
+            lru_scene.advance(0.0);
+            lru_fac.drawn_canvas_ptrs.borrow_mut().clear();
+            let hb2 = lru_scene.draw(&mut renderer, &mut lru_fac);
+            assert_eq!(hb2.draw.filters_applied, 2);
+            let drawn_in_pass2 = lru_fac.drawn_canvas_ptrs.borrow().clone();
+            assert!(
+                !drawn_in_pass2.contains(&img1_ptr),
+                "LRU-evicted warm static filter canvas ({img1_ptr:#x}) must NEVER be leased/overwritten in the same open deferred frame (pass2={drawn_in_pass2:?})"
+            );
+            tokb.mark_committed();
+            drop(gb);
+        }
+
+        // --- 20. Regression (Bug #1 P1 — static shader): Deferred warm static shader
+        //         cache hit followed by same-frame sleep and same-sized output lease
+        //         MUST NOT alias or overwrite the first draw's backing before commit! ---
+        {
+            use crate::shader::{PROP_SHADER_DRAWABLE_ASSET_ID, TYPE_SHADER_DRAWABLE};
+            use nux_render_api::shader_asset::{
+                RSTB_MAGIC, RSTB_VERSION, WGSL_BINDING_MAP_TARGET, WGSL_SOURCE_TARGET,
+            };
+            use nux_render_api::{
+                Material3dFlags, NUX_INTERFACE_SECTION, ShaderGeometryKind, ShaderHookKind,
+                ShaderInterface, ShaderReadFlags, encode_shader_interface,
+            };
+
+            let mut sh_scene = Scene::with_size(200.0, 200.0);
+            sh_scene.set_pixel_ratio(1.0);
+            let static_iface = ShaderInterface {
+                hook_kind: ShaderHookKind::Surface,
+                geometry: ShaderGeometryKind::Quad,
+                reads: ShaderReadFlags::default(),
+                material_flags: Material3dFlags::default(),
+                ubo_size: 0,
+                fields: Vec::new(),
+                textures: Vec::new(),
+                passes: Vec::new(),
+            };
+            let rstb = {
+                let nxif = encode_shader_interface(&static_iface).expect("encode NXIF");
+                let mut wgsl = vec![2u8];
+                for (stage, name) in [(0u8, b"vs_main" as &[u8]), (1u8, b"fs_main" as &[u8])] {
+                    wgsl.push(stage);
+                    wgsl.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                    wgsl.extend_from_slice(name);
+                    wgsl.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                    wgsl.extend_from_slice(name);
+                }
+                let src = b"// static shader deferred lease regression";
+                wgsl.extend_from_slice(&(src.len() as u32).to_le_bytes());
+                wgsl.extend_from_slice(src);
+                // Minimal WGSL binding map (group 0 binding 0 = frame UBO).
+                let mut bmap = Vec::with_capacity(12 + 18);
+                bmap.extend_from_slice(&[3u8, 2, 18, 0]);
+                bmap.extend_from_slice(&1u32.to_le_bytes());
+                bmap.extend_from_slice(&[0u8, 0, 0, 0]);
+                bmap.extend_from_slice(&[0u8, 0, 0, 3, 0]);
+                bmap.extend_from_slice(&0u16.to_le_bytes());
+                bmap.extend_from_slice(&0u16.to_le_bytes());
+                bmap.extend_from_slice(&u16::MAX.to_le_bytes());
+                bmap.extend_from_slice(&[0u8, 0, 0]);
+                bmap.extend_from_slice(&0u32.to_le_bytes());
+
+                let variants: &[(u8, &[u8])] = &[
+                    (WGSL_SOURCE_TARGET, &wgsl),
+                    (WGSL_BINDING_MAP_TARGET, &bmap),
+                ];
+                let sections: &[(u8, &[u8])] = &[(NUX_INTERFACE_SECTION, &nxif)];
+                let mut out = vec![0u8];
+                out.extend_from_slice(&RSTB_MAGIC.to_le_bytes());
+                out.extend_from_slice(&RSTB_VERSION.to_le_bytes());
+                out.push(variants.len() as u8);
+                out.push(sections.len() as u8);
+                let mut off = 0u32;
+                for &(t, blob) in variants {
+                    out.push(t);
+                    out.extend_from_slice(&off.to_le_bytes());
+                    out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+                    off += blob.len() as u32;
+                }
+                for &(tag, payload) in sections {
+                    out.push(tag);
+                    out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+                    out.extend_from_slice(payload);
+                }
+                for &(_, blob) in variants {
+                    out.extend_from_slice(blob);
+                }
+                out
+            };
+            sh_scene
+                .register_shader_asset(77, "static_quad", rstb)
+                .expect("register static shader");
+
+            let mut bs = NxcbBuilder::new();
+            // Branch 1 (id 10): static 80x80 ShaderDrawable (caches its retained front canvas).
+            bs.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 80.0)
+                .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 80.0)
+                .create(12, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(12), PROP_SHADER_DRAWABLE_ASSET_ID, 77)
+                // Branch 2 (id 20, initially asleep): transient same-sized 80x80 filtered box.
+                .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+                .set_unsigned(ObjectRef::Id(21), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 80.0)
+                .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 80.0)
+                .create(22, TYPE_BOX_FILTER, Some(ObjectRef::Id(20)), None)
+                .set_number(ObjectRef::Id(22), PROP_FILTER_SATURATE, 0.5)
+                .create(23, TYPE_FILL, Some(ObjectRef::Id(20)), None)
+                .create(24, TYPE_SOLID_COLOR, Some(ObjectRef::Id(23)), None)
+                .set_color(ObjectRef::Id(24), PROP_SOLID_COLOR_VALUE, 0xFF33_88EE)
+                .sleep(true, &[ObjectRef::Id(20)]);
+            sh_scene.apply_command_buffer(&bs.finish()).expect("sh scene");
+            sh_scene.advance(0.0);
+
+            let mut sh_fac = CountingOreFactory::new_wgsl();
+            let g0 = nux_render_api::DeferredFrameProducerGuard::new();
+            let tok0 = g0.token();
+            *sh_fac.commit_token.borrow_mut() = Some(Arc::clone(&tok0));
+            let _ = sh_scene.draw(&mut renderer, &mut sh_fac);
+            let shader_id = crate::id::ShaderId(
+                sh_scene
+                    .tree
+                    .payload(sh_scene.resolve_ref(ObjectRef::Id(12)).expect("sh12")),
+            );
+            let cached_shader_ptr = Rc::as_ptr(
+                sh_scene
+                    .shaders
+                    .shader(shader_id)
+                    .and_then(|e| e.surface_state.current_canvas())
+                    .expect("static shader must retain cached front canvas"),
+            ) as usize;
+            tok0.mark_committed();
+            drop(g0);
+
+            // Open deferred Frame 1 (`tok1` pending): warm static shader cache hit (0 ORE passes!).
+            let g1 = nux_render_api::DeferredFrameProducerGuard::new();
+            let tok1 = g1.token();
+            *sh_fac.commit_token.borrow_mut() = Some(Arc::clone(&tok1));
+            sh_fac.reset_counters();
+            let _ = sh_scene.draw(&mut renderer, &mut sh_fac);
+            assert_eq!(
+                sh_fac.ore_passes.get(),
+                0,
+                "warm static shader cache hit must skip ORE pass"
+            );
+
+            // Sleep branch 10 & wake branch 20 in the SAME open deferred frame `tok1`.
+            let mut swap_sh = NxcbBuilder::new();
+            swap_sh
+                .sleep(false, &[ObjectRef::Id(20)])
+                .sleep(true, &[ObjectRef::Id(10)]);
+            sh_scene
+                .apply_command_buffer(&swap_sh.finish())
+                .expect("swap shader -> filter");
+            sh_scene.advance(0.0);
+            assert_eq!(
+                sh_scene.draw_order.output_pool().in_use_count(),
+                1,
+                "slept warm static shader canvas must stay pinned in in_use until tok1 commits"
+            );
+
+            // Same-sized 80x80 filter output in `tok1` MUST lease a distinct canvas!
+            sh_fac.drawn_canvas_ptrs.borrow_mut().clear();
+            let st_f = sh_scene.draw(&mut renderer, &mut sh_fac);
+            assert_eq!(st_f.draw.filters_applied, 1);
+            let filter_out_ptr = *sh_fac
+                .drawn_canvas_ptrs
+                .borrow()
+                .last()
+                .expect("filter must record drawn canvas");
+            assert_ne!(
+                filter_out_ptr, cached_shader_ptr,
+                "warm static shader canvas recycled mid-frame must NEVER be aliased before deferred commit"
+            );
+            tok1.mark_committed();
+            drop(g1);
+        }
+
+        // --- 21. Regression (Bug #3 P2): Abandoned deferred frame MUST NOT indefinitely
+        //         pin pooled capture/output canvases when a filter entry is culled! ---
+        {
+            let mut ab_scene = Scene::with_size(200.0, 200.0);
+            ab_scene.set_pixel_ratio(1.0);
+            ab_scene.register_named_image(1, "ab_img", StubImg::new(64, 64));
+            let mut bab = NxcbBuilder::new();
+            // Filter 1 (id 10): transient pooled vector blur (retained_bytes() == 0).
+            bab.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 64.0)
+                .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 64.0)
+                .create(12, TYPE_BOX_FILTER, Some(ObjectRef::Id(10)), None)
+                .set_number(ObjectRef::Id(12), PROP_FILTER_BLUR, 4.0)
+                .create(13, TYPE_FILL, Some(ObjectRef::Id(10)), None)
+                .create(14, TYPE_SOLID_COLOR, Some(ObjectRef::Id(13)), None)
+                .set_color(ObjectRef::Id(14), PROP_SOLID_COLOR_VALUE, 0xFF44_77CC)
+                // Filter 2 (id 20): static cached leaf-image filter (retains strong commit token).
+                .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+                .set_unsigned(ObjectRef::Id(21), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 64.0)
+                .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 64.0)
+                .set_unsigned(ObjectRef::Id(21), css_keys::OVERFLOW_X, 2)
+                .set_unsigned(ObjectRef::Id(21), css_keys::OVERFLOW_Y, 2)
+                .create(22, TYPE_BOX_FILTER, Some(ObjectRef::Id(20)), None)
+                .set_number(ObjectRef::Id(22), PROP_FILTER_SATURATE, 0.6)
+                .create(23, TYPE_IMAGE, Some(ObjectRef::Id(20)), None)
+                .set_unsigned(ObjectRef::Id(23), PROP_IMAGE_ASSET_ID, 1)
+                .create(24, TYPE_LAYOUT_PARTICIPANT, Some(ObjectRef::Id(23)), None)
+                .create(25, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(23)), None)
+                .set_unsigned(ObjectRef::Id(25), css_keys::WIDTH_KIND, 2)
+                .set_number(ObjectRef::Id(25), css_keys::WIDTH_KIND + 1, 100.0)
+                .set_unsigned(ObjectRef::Id(25), css_keys::HEIGHT_KIND, 2)
+                .set_number(ObjectRef::Id(25), css_keys::HEIGHT_KIND + 1, 100.0);
+            ab_scene.apply_command_buffer(&bab.finish()).expect("ab scene");
+            ab_scene.advance(0.0);
+
+            let mut ab_fac = CountingOreFactory::new();
+            let guard_ab = nux_render_api::DeferredFrameProducerGuard::new();
+            let tok_ab = guard_ab.token();
+            *ab_fac.commit_token.borrow_mut() = Some(Arc::clone(&tok_ab));
+            let st0 = ab_scene.draw(&mut renderer, &mut ab_fac);
+            assert_eq!(st0.draw.filters_applied, 2);
+
+            let transient_fid = FilterId(
+                ab_scene
+                    .tree
+                    .payload(ab_scene.resolve_ref(ObjectRef::Id(12)).expect("f12")),
+            );
+            let retained_fid = FilterId(
+                ab_scene
+                    .tree
+                    .payload(ab_scene.resolve_ref(ObjectRef::Id(22)).expect("f22")),
+            );
+            assert!(
+                !ab_scene.filters.entry_has_surface_commit_token(transient_fid),
+                "transient pooled filter entry (retained_bytes == 0) must not retain a strong surface commit token"
+            );
+            assert!(
+                ab_scene.filters.entry_has_surface_commit_token(retained_fid),
+                "retained static filter entry must still track its surface commit token"
+            );
+            assert!(ab_scene.draw_order.target_pool().in_use_count() >= 2);
+            assert!(ab_scene.draw_order.output_pool().in_use_count() >= 1);
+
+            // Abandon Frame 0 (drop producer guard without committing) AND cull BOTH
+            // filter nodes via opacity=0 so their caches retain strong `Arc`s to `tok_ab`!
+            *ab_fac.commit_token.borrow_mut() = None;
+            drop(guard_ab);
+            assert!(tok_ab.is_abandoned());
+            assert!(!tok_ab.is_in_flight());
+            assert!(!tok_ab.is_committed());
+
+            let mut cull = NxcbBuilder::new();
+            cull.set_number(ObjectRef::Id(10), PROP_OPACITY, 0.0)
+                .set_number(ObjectRef::Id(20), PROP_OPACITY, 0.0);
+            ab_scene.apply_command_buffer(&cull.finish()).expect("cull");
+            ab_scene.advance(0.0);
+
+            // Next frame: ALL pooled capture & output canvases from abandoned Frame 0
+            // MUST release immediately (`in_use_count == 0`), even while culled filter
+            // entries & pipelines still hold strong `Arc<DeferredFrameCommitToken>`s!
+            let guard_next = nux_render_api::DeferredFrameProducerGuard::new();
+            let tok_next = guard_next.token();
+            *ab_fac.commit_token.borrow_mut() = Some(Arc::clone(&tok_next));
+            let st1 = ab_scene.draw(&mut renderer, &mut ab_fac);
+            assert_eq!(st1.draw.filters_applied, 0);
+            assert_eq!(
+                ab_scene.draw_order.target_pool().in_use_count(),
+                0,
+                "all capture canvases from abandoned deferred frame must release immediately on next frame"
+            );
+            assert_eq!(
+                ab_scene.draw_order.output_pool().in_use_count(),
+                0,
+                "all output canvases from abandoned deferred frame must release immediately on next frame"
+            );
+            drop(tok_ab);
+            drop(guard_next);
         }
     }
 

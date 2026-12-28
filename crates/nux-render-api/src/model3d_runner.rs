@@ -9,7 +9,6 @@ use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use crate::compact_hash_map::{CompactU64HashMap, SliceSlotInterner};
 
@@ -33,8 +32,9 @@ use crate::shader_hook_runner::{
     ensure_ubo_pool, make_ore_bind_group, make_ore_buffer, make_render_target_texture_and_view,
 };
 use crate::{
-    Factory, GpuCanvasShaderArtifact, GpuCanvasShaderEntrySelection, GpuCanvasShaderProfile,
-    GpuCanvasShaderProvenance, GpuCanvasShaderStage, OreContextHandle, RenderCanvasHandle,
+    DeferredFrameCommitToken, Factory, GpuCanvasShaderArtifact, GpuCanvasShaderEntrySelection,
+    GpuCanvasShaderProfile, GpuCanvasShaderProvenance, GpuCanvasShaderStage, OreContextHandle,
+    RenderCanvasHandle,
 };
 
 const MODEL3D_LABEL: &str = "nuxie.model3d.pbr";
@@ -190,20 +190,28 @@ pub struct Model3dPassParams<'a> {
 
 #[inline]
 fn is_deform_token_uncommitted(
-    prev: Option<&Arc<AtomicBool>>,
-    current_token: Option<&Arc<AtomicBool>>,
+    prev: Option<&Arc<DeferredFrameCommitToken>>,
+    current_token: Option<&Arc<DeferredFrameCommitToken>>,
 ) -> bool {
     let Some(prev) = prev else {
         return false;
     };
     let same_frame = current_token.is_some_and(|cur| Arc::ptr_eq(prev, cur));
-    !same_frame && !prev.load(AtomicOrdering::Acquire)
+    !same_frame && !prev.is_committed()
 }
 
 pub(crate) struct UploadedSharedDeformBase {
-    pub(crate) undeformed_vertex_buffer: Option<(AnyResourceHandle, u64, Option<Arc<AtomicBool>>)>,
-    pub(crate) morph_texture:
-        Option<(AnyResourceHandle, AnyResourceHandle, u64, Option<Arc<AtomicBool>>)>,
+    pub(crate) undeformed_vertex_buffer: Option<(
+        AnyResourceHandle,
+        u64,
+        Option<Arc<DeferredFrameCommitToken>>,
+    )>,
+    pub(crate) morph_texture: Option<(
+        AnyResourceHandle,
+        AnyResourceHandle,
+        u64,
+        Option<Arc<DeferredFrameCommitToken>>,
+    )>,
     pub(crate) undef_ref_count: u32,
     pub(crate) morph_ref_count: u32,
 }
@@ -217,7 +225,7 @@ pub(crate) struct UploadedPrimitiveDeform {
     pub(crate) morph_texture: Option<(AnyResourceHandle, AnyResourceHandle)>,
     pub(crate) vertex_count: u32,
     pub(crate) gpu_bytes: u64,
-    pub(crate) commit_token: Option<Arc<AtomicBool>>,
+    pub(crate) commit_token: Option<Arc<DeferredFrameCommitToken>>,
 }
 
 pub(crate) struct UploadedPrimitive {
@@ -367,7 +375,7 @@ pub(crate) fn upload_primitive_deform_into_asset(
     asset: &mut UploadedModelAsset,
     prim_index: usize,
     deform: &Model3dPrimitiveDeformData<'_>,
-    commit_token: Option<Arc<AtomicBool>>,
+    commit_token: Option<Arc<DeferredFrameCommitToken>>,
 ) -> Result<u64, String> {
     let skin_bytes_len = deform.skin_vertex_bytes.map_or(0u64, |b| b.len() as u64);
     let needs_undeformed_vb = deform
@@ -739,7 +747,7 @@ impl UploadedModelAsset {
     /// abandoned deferred frame whose commit token never committed.
     pub(crate) fn evict_uncommitted_deform_resources(
         &mut self,
-        current_token: Option<&Arc<AtomicBool>>,
+        current_token: Option<&Arc<DeferredFrameCommitToken>>,
     ) -> u64 {
         let mut freed = 0u64;
         // Step 1: Drop any `prim.deform` recorded in an uncommitted frame.

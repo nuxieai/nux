@@ -72,9 +72,10 @@ pub use nxif::{
     decode_shader_interface, encode_shader_interface, parse_pass_prev_read, plan_multipass_dag,
 };
 pub use routing::{
-    CanvasDomainTag, DeferredCanvasHost, DeferredCanvasHostHandle, OreContextHandle,
-    RenderCanvasHandle, RenderCanvasPool, WeakOreContextHandle, canvas_texture_info,
-    canvas_texture_owner, stable_ore_weak, weak_ore_matches,
+    CanvasDomainTag, DeferredCanvasHost, DeferredCanvasHostHandle, DeferredFrameCommitToken,
+    DeferredFrameProducerGuard, OreContextHandle, RenderCanvasHandle, RenderCanvasPool,
+    WeakOreContextHandle, canvas_texture_info, canvas_texture_owner, stable_ore_weak,
+    weak_ore_matches,
 };
 pub use scene3d_runner::{
     CustomMaterialPrepareSpec, CustomMaterialVariantSpec, MAX_SCENE3D_AGGREGATE_GPU_BYTES,

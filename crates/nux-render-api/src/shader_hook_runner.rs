@@ -9,8 +9,8 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak as SyncWeak};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
@@ -43,11 +43,11 @@ use crate::shader_asset::{
     decode_binding_map, decode_per_entry_glsl, decode_whole_module_wgsl,
 };
 use crate::{
-    Factory, GpuCanvasAppleMetalShader, GpuCanvasShaderArtifact, GpuCanvasShaderEntrySelection,
-    GpuCanvasShaderProfile, GpuCanvasShaderProvenance, GpuCanvasShaderStage,
-    GpuCanvasVulkanSpirVShader, GpuCanvasWebGl2Shader, OreContextHandle, RenderCanvasHandle,
-    RenderCanvasPool, RenderImage, WeakOreContextHandle, canvas_texture_info, stable_ore_weak,
-    weak_ore_matches,
+    DeferredFrameCommitToken, Factory, GpuCanvasAppleMetalShader, GpuCanvasShaderArtifact,
+    GpuCanvasShaderEntrySelection, GpuCanvasShaderProfile, GpuCanvasShaderProvenance,
+    GpuCanvasShaderStage, GpuCanvasVulkanSpirVShader, GpuCanvasWebGl2Shader, OreContextHandle,
+    RenderCanvasHandle, RenderCanvasPool, RenderImage, WeakOreContextHandle, canvas_texture_info,
+    stable_ore_weak, weak_ore_matches,
 };
 
 const HOOK_LABEL: &str = "nuxie.shader.hook";
@@ -415,7 +415,7 @@ pub(crate) fn ore_resource_key(handle: &AnyResourceHandle) -> OreResourceKey {
 #[inline]
 pub(crate) fn can_cache_deferred_bg(
     is_recording: bool,
-    current_token: Option<&Arc<AtomicBool>>,
+    current_token: Option<&Arc<DeferredFrameCommitToken>>,
 ) -> bool {
     !is_recording || current_token.is_some()
 }
@@ -433,7 +433,7 @@ pub(crate) fn can_cache_deferred_bg(
 #[inline]
 pub(crate) fn can_cache_canvas_sample_views(
     ctx: &dyn ContextApi,
-    current_token: Option<&Arc<AtomicBool>>,
+    current_token: Option<&Arc<DeferredFrameCommitToken>>,
 ) -> bool {
     can_cache_deferred_bg(ctx.isRecording(), current_token)
         && ctx.shaderTarget() != ShaderTarget::spirv
@@ -452,7 +452,7 @@ pub(crate) struct CachedCanvasSampleView {
     image_identity: usize,
     width: u32,
     height: u32,
-    commit_token: Option<Arc<AtomicBool>>,
+    commit_token: Option<Arc<DeferredFrameCommitToken>>,
 }
 
 /// Weakly registered observer stored on `OreContext::sharedCache` so pooled
@@ -488,7 +488,7 @@ pub fn notify_pooled_canvas_evicted() {
 pub(crate) struct SharedCanvasBindGroupRegistry {
     sweepers: Vec<(usize, Weak<dyn DeadCanvasCacheSweeper>)>,
     index_by_id: HashMap<usize, usize>,
-    last_sweep_token: Option<std::sync::Weak<AtomicBool>>,
+    last_sweep_token: Option<SyncWeak<DeferredFrameCommitToken>>,
     last_sweep_frame_id: Option<u64>,
     last_eviction_sweep_epoch: u64,
     immediate_cursor: usize,
@@ -609,7 +609,7 @@ pub fn sweep_dead_canvas_bind_groups_if_evicted(ore: &OreContextHandle) {
 
 pub(crate) fn maybe_sweep_dead_canvas_bind_groups_for_frame(
     ore: &OreContextHandle,
-    current_token: Option<&Arc<AtomicBool>>,
+    current_token: Option<&Arc<DeferredFrameCommitToken>>,
     render_frame_id: Option<u64>,
 ) {
     let epoch = pooled_canvas_eviction_epoch();
@@ -658,7 +658,7 @@ pub(crate) fn maybe_sweep_dead_canvas_bind_groups_for_frame(
 pub(crate) fn prune_cached_canvas_views(
     entries: &mut Vec<CachedCanvasSampleView>,
     is_recording: bool,
-    current_token: Option<&Arc<AtomicBool>>,
+    current_token: Option<&Arc<DeferredFrameCommitToken>>,
 ) {
     if !can_cache_deferred_bg(is_recording, current_token) {
         entries.clear();
@@ -706,7 +706,7 @@ pub(crate) fn insert_cached_canvas_view(
     max_entries: usize,
     canvas: &RenderCanvasHandle,
     view: AnyResourceHandle,
-    commit_token: Option<Arc<AtomicBool>>,
+    commit_token: Option<Arc<DeferredFrameCommitToken>>,
 ) {
     let (width, height, image_identity) = {
         let c = canvas.borrow();
@@ -755,7 +755,7 @@ impl SharedCanvasViewCache {
         &mut self,
         is_recording: bool,
         can_cache_views: bool,
-        current_token: Option<&Arc<AtomicBool>>,
+        current_token: Option<&Arc<DeferredFrameCommitToken>>,
     ) {
         if !can_cache_views {
             self.clear();
@@ -797,7 +797,7 @@ pub(crate) fn resolve_cached_canvas_color_view(
     canvas: &RenderCanvasHandle,
     is_recording: bool,
     can_cache_views: bool,
-    commit_token: Option<&Arc<AtomicBool>>,
+    commit_token: Option<&Arc<DeferredFrameCommitToken>>,
     err_msg: &str,
 ) -> Result<AnyResourceHandle, String> {
     factory.ensure_canvas_backing(canvas);
@@ -845,11 +845,12 @@ pub(crate) fn recycle_retained_target<'p>(
         view,
         canvas,
         domain,
+        last_deferred_token,
         ..
     } = target;
     drop(view);
     if let Some(p) = pool {
-        p.recycle_retained_canvas(canvas, Some(&domain));
+        p.recycle_retained_canvas(canvas, Some(&domain), last_deferred_token);
     }
 }
 
@@ -870,11 +871,23 @@ pub(crate) struct RetainedTarget {
     pub(crate) view: AnyResourceHandle,
     pub(crate) canvas: RenderCanvasHandle,
     pub(crate) domain: crate::CanvasDomainTag,
+    /// Non-owning handle to the most recent deferred frame that wrote or
+    /// sampled this retained canvas, preserved across `recycle_retained_canvas`
+    /// so an eviction/sleep/retire mid-frame never hands an in-flight canvas
+    /// back to `available` before screen replay completes.
+    pub(crate) last_deferred_token: Option<SyncWeak<DeferredFrameCommitToken>>,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) active_width: u32,
     pub(crate) active_height: u32,
     pub(crate) shrink_streak: u16,
+}
+
+impl RetainedTarget {
+    #[inline]
+    pub(crate) fn record_deferred_use(&mut self, token: &Arc<DeferredFrameCommitToken>) {
+        self.last_deferred_token = Some(Arc::downgrade(token));
+    }
 }
 
 const MAX_GROUP1_USER_TEXTURES: usize = 7;
@@ -899,7 +912,7 @@ struct CachedGroup0Entry {
     bind_group: AnyResourceHandle,
     _wrapped_views: Vec<AnyResourceHandle>,
     canvas_weaks: Vec<WeakRenderCanvas>,
-    commit_token: Option<Arc<AtomicBool>>,
+    commit_token: Option<Arc<DeferredFrameCommitToken>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -928,7 +941,7 @@ struct CachedGroup1Entry {
     bind_group: AnyResourceHandle,
     _wrapped_views: Vec<(u8, AnyResourceHandle)>,
     _retained_images: Vec<Rc<dyn RenderImage>>,
-    commit_token: Option<Arc<AtomicBool>>,
+    commit_token: Option<Arc<DeferredFrameCommitToken>>,
 }
 
 struct RetainedDepthTarget {
@@ -989,7 +1002,7 @@ pub struct ShaderHookSurfaceState {
     last_asset_id: Option<u32>,
     ore: Option<WeakOreContextHandle>,
     ore_format: Option<TextureFormat>,
-    resources_commit_token: Option<Arc<AtomicBool>>,
+    resources_commit_token: Option<Arc<DeferredFrameCommitToken>>,
     bg_sweeper_registry: Option<Weak<RefCell<SharedCanvasBindGroupRegistry>>>,
     // Consumer-before-producer drop order:
     // 1. Group 0 bind groups + wrapped canvas sample views (weakly registered on OreContext)
@@ -1125,6 +1138,23 @@ impl ShaderHookSurfaceState {
         slot.as_ref().map(|t| &t.canvas)
     }
 
+    /// Records that the currently active deferred frame sampled this surface's
+    /// retained output canvas (e.g. a warm static shader cache hit), keeping it
+    /// leased in `in_use` if later evicted, slept, or retired in the same frame.
+    pub fn record_deferred_use(&mut self, token: Option<&Arc<DeferredFrameCommitToken>>) {
+        let Some(tok) = token else {
+            return;
+        };
+        let slot = if self.last_rendered_in_prev {
+            &mut self.prev
+        } else {
+            &mut self.front
+        };
+        if let Some(target) = slot.as_mut() {
+            target.record_deferred_use(tok);
+        }
+    }
+
     /// Returns the active rendered pixel dimensions `(width, height)` inside the
     /// current backing canvas (which may be smaller than the backing texture when
     /// sub-viewport capacity reuse is active).
@@ -1243,14 +1273,14 @@ pub const DEFAULT_SHARED_SHADER_HOOK_CACHE_CAPACITY: usize = 128;
 
 #[inline]
 pub(crate) fn deferred_token_live(
-    entry: Option<&Arc<AtomicBool>>,
-    current: Option<&Arc<AtomicBool>>,
+    entry: Option<&Arc<DeferredFrameCommitToken>>,
+    current: Option<&Arc<DeferredFrameCommitToken>>,
 ) -> bool {
     match (entry, current) {
         (None, None) => true,
         (None, Some(_)) => false,
-        (Some(prev), Some(cur)) => prev.load(Ordering::Acquire) || Arc::ptr_eq(prev, cur),
-        (Some(prev), None) => prev.load(Ordering::Acquire),
+        (Some(prev), Some(cur)) => prev.is_committed() || Arc::ptr_eq(prev, cur),
+        (Some(prev), None) => prev.is_committed(),
     }
 }
 
@@ -1268,11 +1298,14 @@ struct SharedHookPipelineKey {
 
 struct SharedHookPipelineEntry {
     compiled: Rc<CompiledHookPipeline>,
-    commit_token: Option<Arc<AtomicBool>>,
+    commit_token: Option<Arc<DeferredFrameCommitToken>>,
 }
 
-type CachedSamplerEntry = (AnyResourceHandle, Option<Arc<AtomicBool>>);
-type CachedFallbackTexEntry = ((AnyResourceHandle, AnyResourceHandle), Option<Arc<AtomicBool>>);
+type CachedSamplerEntry = (AnyResourceHandle, Option<Arc<DeferredFrameCommitToken>>);
+type CachedFallbackTexEntry = (
+    (AnyResourceHandle, AnyResourceHandle),
+    Option<Arc<DeferredFrameCommitToken>>,
+);
 
 struct SharedShaderHookCache {
     max_entries: usize,
@@ -1295,7 +1328,7 @@ impl Default for SharedShaderHookCache {
 }
 
 impl SharedShaderHookCache {
-    fn prune_abandoned(&mut self, current_token: Option<&Arc<AtomicBool>>) -> bool {
+    fn prune_abandoned(&mut self, current_token: Option<&Arc<DeferredFrameCommitToken>>) -> bool {
         let mut pruned = false;
         let before = self.entries.len();
         self.entries
@@ -1338,8 +1371,8 @@ impl SharedShaderHookCache {
     fn get(
         &mut self,
         key: &SharedHookPipelineKey,
-        current_token: Option<&Arc<AtomicBool>>,
-    ) -> Option<(Rc<CompiledHookPipeline>, Option<Arc<AtomicBool>>)> {
+        current_token: Option<&Arc<DeferredFrameCommitToken>>,
+    ) -> Option<(Rc<CompiledHookPipeline>, Option<Arc<DeferredFrameCommitToken>>)> {
         let found = self.entries.get(key).and_then(|entry| {
             deferred_token_live(entry.commit_token.as_ref(), current_token)
                 .then(|| (Rc::clone(&entry.compiled), entry.commit_token.clone()))
@@ -1357,7 +1390,7 @@ impl SharedShaderHookCache {
         &mut self,
         key: SharedHookPipelineKey,
         compiled: Rc<CompiledHookPipeline>,
-        commit_token: Option<Arc<AtomicBool>>,
+        commit_token: Option<Arc<DeferredFrameCommitToken>>,
     ) {
         if self.max_entries == 0 {
             return;
@@ -1432,7 +1465,7 @@ fn shared_artifact_identity(
 struct LocalPipelineEntry {
     key: HookPipelineKey,
     compiled: Rc<CompiledHookPipeline>,
-    commit_token: Option<Arc<AtomicBool>>,
+    commit_token: Option<Arc<DeferredFrameCommitToken>>,
 }
 
 struct AssetPipelines {
@@ -1444,7 +1477,7 @@ impl AssetPipelines {
     fn get(
         &self,
         key: &HookPipelineKey,
-        current_token: Option<&Arc<AtomicBool>>,
+        current_token: Option<&Arc<DeferredFrameCommitToken>>,
     ) -> Option<Rc<CompiledHookPipeline>> {
         if &self.first.key == key {
             return deferred_token_live(self.first.commit_token.as_ref(), current_token)
@@ -1518,7 +1551,7 @@ impl ShaderHookGpuCache {
     fn get_pipeline(
         &self,
         key: &HookPipelineKey,
-        current_token: Option<&Arc<AtomicBool>>,
+        current_token: Option<&Arc<DeferredFrameCommitToken>>,
     ) -> Option<Rc<CompiledHookPipeline>> {
         self.pipelines
             .get(&u64::from(key.asset_id))
@@ -1529,7 +1562,7 @@ impl ShaderHookGpuCache {
         &mut self,
         key: HookPipelineKey,
         compiled: Rc<CompiledHookPipeline>,
-        commit_token: Option<Arc<AtomicBool>>,
+        commit_token: Option<Arc<DeferredFrameCommitToken>>,
     ) {
         let asset_key = u64::from(key.asset_id);
         let entry = LocalPipelineEntry {
@@ -1589,7 +1622,7 @@ impl ShaderHookGpuCache {
     fn resolve_or_compile_pipeline(
         &mut self,
         ore: &OreContextHandle,
-        current_token: Option<&Arc<AtomicBool>>,
+        current_token: Option<&Arc<DeferredFrameCommitToken>>,
         local_key: HookPipelineKey,
         artifact_id: Option<([u8; 32], usize)>,
         asset_id: u32,
@@ -4032,12 +4065,18 @@ pub(crate) fn apply_retained_target_decision_with_pool<'p>(
     decision: BucketedTargetDecision,
     mut pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
 ) -> Result<bool, String> {
+    let current_token = factory
+        .canvas_content_host()
+        .and_then(|h| h.borrow().deferred_frame_commit_token());
     match decision {
         BucketedTargetDecision::Reuse { new_shrink_streak } => {
             if let Some(t) = slot.as_mut() {
                 t.active_width = width;
                 t.active_height = height;
                 t.shrink_streak = new_shrink_streak;
+                if let Some(tok) = current_token.as_ref() {
+                    t.record_deferred_use(tok);
+                }
                 factory.ensure_canvas_backing(&t.canvas);
                 return Ok(false);
             }
@@ -4078,7 +4117,7 @@ pub(crate) fn apply_retained_target_decision_with_pool<'p>(
             let info = canvas_texture_info(&canvas);
             let Some(view) = (unsafe { ore.borrow_mut().wrapCanvasTextureInfo(info) }) else {
                 if let Some(p) = pool.as_deref_mut() {
-                    p.recycle_retained_canvas(canvas, Some(&domain));
+                    p.recycle_retained_canvas(canvas, Some(&domain), None);
                 }
                 return Err("shader hook render canvas could not be wrapped".to_owned());
             };
@@ -4086,6 +4125,7 @@ pub(crate) fn apply_retained_target_decision_with_pool<'p>(
                 canvas,
                 view,
                 domain,
+                last_deferred_token: current_token.as_ref().map(Arc::downgrade),
                 width: final_bw,
                 height: final_bh,
                 active_width: width,
@@ -6319,7 +6359,7 @@ mod tests {
         }
 
         struct TokenHost {
-            token: Rc<RefCell<Option<Arc<AtomicBool>>>>,
+            token: Rc<RefCell<Option<Arc<DeferredFrameCommitToken>>>>,
         }
         impl crate::DeferredCanvasHost for TokenHost {
             fn make_content_canvas(&mut self, _: u32, _: u32) -> Option<RenderCanvasHandle> {
@@ -6339,7 +6379,7 @@ mod tests {
                 None
             }
             fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {}
-            fn deferred_frame_commit_token(&self) -> Option<Arc<AtomicBool>> {
+            fn deferred_frame_commit_token(&self) -> Option<Arc<DeferredFrameCommitToken>> {
                 self.token.borrow().clone()
             }
         }
@@ -6469,7 +6509,8 @@ mod tests {
             pipeline_compiles: Rc::clone(&pipes),
             next_id: 1,
         }));
-        let token_slot: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::new(RefCell::new(None));
+        let token_slot: Rc<RefCell<Option<Arc<DeferredFrameCommitToken>>>> =
+            Rc::new(RefCell::new(None));
         let host: crate::DeferredCanvasHostHandle = Rc::new(RefCell::new(TokenHost {
             token: Rc::clone(&token_slot),
         }));
@@ -6526,7 +6567,7 @@ mod tests {
 
         // Deferred commit-token abandonment safety: abandoned Frame 0 entry must NOT be
         // reused on Frame 1, while committed Frame 1 entry IS reused across Route 4!
-        let tok0 = Arc::new(AtomicBool::new(false));
+        let tok0 = Arc::new(DeferredFrameCommitToken::new_pending());
         *token_slot.borrow_mut() = Some(Arc::clone(&tok0));
         let mut def1 = ShaderHookGpuCache::new();
         def1.prewarm_asset(&mut fac, 1, &rstb_a, None, &iface_a, false);
@@ -6534,14 +6575,14 @@ mod tests {
         assert_eq!(after_tok0, 5);
 
         // Abandon tok0 -> Frame 1 (tok1) must recompile.
-        let tok1 = Arc::new(AtomicBool::new(false));
+        let tok1 = Arc::new(DeferredFrameCommitToken::new_pending());
         *token_slot.borrow_mut() = Some(Arc::clone(&tok1));
         def1.prewarm_asset(&mut fac, 1, &rstb_a, None, &iface_a, false);
         assert_eq!(pipes.get(), 6, "abandoned deferred shader pipeline must recompile");
 
         // Commit tok1 -> brand-new Route 4 on Frame 2 (tok2) hits shared cache with 0 compiles!
-        tok1.store(true, Ordering::Release);
-        let tok2 = Arc::new(AtomicBool::new(false));
+        tok1.mark_committed();
+        let tok2 = Arc::new(DeferredFrameCommitToken::new_pending());
         *token_slot.borrow_mut() = Some(Arc::clone(&tok2));
         let mut def2 = ShaderHookGpuCache::new();
         def2.prewarm_asset(&mut fac, 999, &rstb_a, None, &iface_a, false);
@@ -6571,7 +6612,6 @@ mod tests {
         };
         use std::cell::{Cell, RefCell};
         use std::ffi::c_void;
-        use std::sync::atomic::Ordering;
 
         struct NoopActivePass;
         #[allow(non_snake_case)]
@@ -6975,7 +7015,7 @@ mod tests {
         }
 
         struct TokenHost {
-            token: Rc<RefCell<Option<Arc<AtomicBool>>>>,
+            token: Rc<RefCell<Option<Arc<DeferredFrameCommitToken>>>>,
         }
         impl crate::DeferredCanvasHost for TokenHost {
             fn make_content_canvas(&mut self, w: u32, h: u32) -> Option<RenderCanvasHandle> {
@@ -6995,7 +7035,7 @@ mod tests {
                 None
             }
             fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {}
-            fn deferred_frame_commit_token(&self) -> Option<Arc<AtomicBool>> {
+            fn deferred_frame_commit_token(&self) -> Option<Arc<DeferredFrameCommitToken>> {
                 self.token.borrow().clone()
             }
         }
@@ -7341,7 +7381,8 @@ mod tests {
             stats: Rc::clone(&stats),
             stream: Rc::clone(&drop_stream.stream),
         }));
-        let token_slot: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::new(RefCell::new(None));
+        let token_slot: Rc<RefCell<Option<Arc<DeferredFrameCommitToken>>>> =
+            Rc::new(RefCell::new(None));
         let host: crate::DeferredCanvasHostHandle = Rc::new(RefCell::new(TokenHost {
             token: Rc::clone(&token_slot),
         }));
@@ -7402,7 +7443,7 @@ mod tests {
         };
 
         // 1. Abandoned Frame 0 (tok0 stays false) -> Frame 1 MUST rebuild Group 0 & Group 1!
-        let tok0 = Arc::new(AtomicBool::new(false));
+        let tok0 = Arc::new(DeferredFrameCommitToken::new_pending());
         *token_slot.borrow_mut() = Some(Arc::clone(&tok0));
         let _ = run_layer(&mut cache, &mut factory, &mut state, &layer_canvas, &imm_img);
         assert_eq!(
@@ -7415,7 +7456,7 @@ mod tests {
         assert_eq!(stats.borrow().wrap_canvas, 1);
         assert_eq!(stats.borrow().wrap_image, 1);
 
-        let tok1 = Arc::new(AtomicBool::new(false));
+        let tok1 = Arc::new(DeferredFrameCommitToken::new_pending());
         *token_slot.borrow_mut() = Some(Arc::clone(&tok1));
         let _ = run_layer(&mut cache, &mut factory, &mut state, &layer_canvas, &imm_img);
         assert_eq!(stats.borrow().bg0_allocs, 2, "abandoned f0 must rebuild bg0");
@@ -7425,12 +7466,12 @@ mod tests {
 
         // 2. Commit Frame 1 (`tok1 = true`) -> warm Frames 2..4 hit BOTH Group 0 AND Group 1
         //    with ZERO wraps and ZERO BindGroup allocations!
-        tok1.store(true, Ordering::Release);
+        tok1.mark_committed();
         for _ in 0..3 {
-            let tok_w = Arc::new(AtomicBool::new(false));
+            let tok_w = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok_w));
             let _ = run_layer(&mut cache, &mut factory, &mut state, &layer_canvas, &imm_img);
-            tok_w.store(true, Ordering::Release);
+            tok_w.mark_committed();
             assert_eq!(Rc::strong_count(&layer_canvas), 1);
         }
         assert_eq!(
@@ -7449,10 +7490,10 @@ mod tests {
         // 3. Generation bump on same `(image_identity, deferred_id)` invalidates Group 1 cleanly!
         let mut imm_img_gen2 = imm_img.clone();
         imm_img_gen2.deferred_gen = Some(2);
-        let tok_gen2 = Arc::new(AtomicBool::new(false));
+        let tok_gen2 = Arc::new(DeferredFrameCommitToken::new_pending());
         *token_slot.borrow_mut() = Some(Arc::clone(&tok_gen2));
         let _ = run_layer(&mut cache, &mut factory, &mut state, &layer_canvas, &imm_img_gen2);
-        tok_gen2.store(true, Ordering::Release);
+        tok_gen2.mark_committed();
         assert_eq!(stats.borrow().bg0_allocs, 2, "Group 0 still hits");
         assert_eq!(stats.borrow().bg1_allocs, 3, "generation bump must rebuild Group 1");
         assert_eq!(stats.borrow().wrap_image, 3);
@@ -7468,10 +7509,10 @@ mod tests {
             size_state: crate::RenderImageSizeState::default(),
         };
         for _ in 0..2 {
-            let tok_m = Arc::new(AtomicBool::new(false));
+            let tok_m = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok_m));
             let _ = run_layer(&mut cache, &mut factory, &mut state, &layer_canvas, &mut_img);
-            tok_m.store(true, Ordering::Release);
+            tok_m.mark_committed();
         }
         assert_eq!(stats.borrow().bg0_allocs, 2, "Group 0 still hits");
         assert_eq!(stats.borrow().bg1_allocs, 5, "mutable deferred user image must never cache bg1");
@@ -7509,7 +7550,7 @@ mod tests {
         let mut fb_state = ShaderHookSurfaceState::default();
         let bg0_before_fb = stats.borrow().bg0_allocs;
         for frame_idx in 0..7usize {
-            let tok_fb = Arc::new(AtomicBool::new(false));
+            let tok_fb = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok_fb));
             let params = ShaderHookPassParams {
                 asset_id: 2,
@@ -7534,7 +7575,7 @@ mod tests {
                 .execute_pass(&mut factory, &mut fb_state, &params)
                 .expect("feedback pass")
                 .expect("feedback canvas");
-            tok_fb.store(true, Ordering::Release);
+            tok_fb.mark_committed();
             if frame_idx == 2 {
                 assert_eq!(
                     stats.borrow().bg0_allocs - bg0_before_fb,
@@ -7581,7 +7622,7 @@ mod tests {
         let mut mp_state = ShaderHookSurfaceState::default();
         let bg0_before_mp = stats.borrow().bg0_allocs;
         for frame_idx in 0..4usize {
-            let tok_mp = Arc::new(AtomicBool::new(false));
+            let tok_mp = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok_mp));
             let params = ShaderHookPassParams {
                 asset_id: 3,
@@ -7606,7 +7647,7 @@ mod tests {
                 .execute_pass(&mut factory, &mut mp_state, &params)
                 .expect("multipass")
                 .expect("multipass out");
-            tok_mp.store(true, Ordering::Release);
+            tok_mp.mark_committed();
             if frame_idx == 0 {
                 assert_eq!(
                     stats.borrow().bg0_allocs - bg0_before_mp,
@@ -7661,7 +7702,7 @@ mod tests {
         let foreign_before_mp = stats.borrow().wrap_foreign;
         let bg1_before_mp = stats.borrow().bg1_allocs;
         for _ in 0..2 {
-            let tok_mpu = Arc::new(AtomicBool::new(false));
+            let tok_mpu = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok_mpu));
             let user_tex = [ShaderHookTextureBinding {
                 binding: 1,
@@ -7690,7 +7731,7 @@ mod tests {
                 .execute_pass(&mut factory, &mut mp_user_state, &params)
                 .expect("multipass uncached user tex")
                 .expect("out");
-            tok_mpu.store(true, Ordering::Release);
+            tok_mpu.mark_committed();
             assert!(
                 mp_user_state.cached_group1.is_empty(),
                 "mutable multi-pass user texture must retain zero cross-frame Group 1 entries"
@@ -7713,10 +7754,10 @@ mod tests {
         //    sibling surface execution in the next frame!
         let mut culled_state = ShaderHookSurfaceState::default();
         let culled_layer = make_canvas(128, 128, 5501);
-        let tok_c0 = Arc::new(AtomicBool::new(false));
+        let tok_c0 = Arc::new(DeferredFrameCommitToken::new_pending());
         *token_slot.borrow_mut() = Some(Arc::clone(&tok_c0));
         let _ = run_layer(&mut cache, &mut factory, &mut culled_state, &culled_layer, &imm_img);
-        tok_c0.store(true, Ordering::Release);
+        tok_c0.mark_committed();
         let (culled_bg0_id, culled_view_id, culled_tex_id) = {
             let s = stats.borrow();
             (s.last_bg0_id, s.last_canvas_view_id, s.last_canvas_tex_id)
@@ -7742,10 +7783,10 @@ mod tests {
 
         // Also verify automatic sweep when a DIFFERENT sibling surface executes on the next frame!
         let culled_layer2 = make_canvas(128, 128, 5502);
-        let tok_c1 = Arc::new(AtomicBool::new(false));
+        let tok_c1 = Arc::new(DeferredFrameCommitToken::new_pending());
         *token_slot.borrow_mut() = Some(Arc::clone(&tok_c1));
         let _ = run_layer(&mut cache, &mut factory, &mut culled_state, &culled_layer2, &imm_img);
-        tok_c1.store(true, Ordering::Release);
+        tok_c1.mark_committed();
         let (culled_bg0_id2, culled_view_id2, culled_tex_id2) = {
             let s = stats.borrow();
             (s.last_bg0_id, s.last_canvas_view_id, s.last_canvas_tex_id)
@@ -7753,10 +7794,10 @@ mod tests {
         let _ = drop_stream.take_destroyed_handles();
         drop(culled_layer2);
         // Sibling `state` executes on a new frame token; `culled_state` is never touched!
-        let tok_sibling = Arc::new(AtomicBool::new(false));
+        let tok_sibling = Arc::new(DeferredFrameCommitToken::new_pending());
         *token_slot.borrow_mut() = Some(Arc::clone(&tok_sibling));
         let _ = run_layer(&mut cache, &mut factory, &mut state, &layer_canvas, &imm_img);
-        tok_sibling.store(true, Ordering::Release);
+        tok_sibling.mark_committed();
         let destroyed2 = drop_stream.take_destroyed_handles();
         assert!(
             destroyed2.contains(&culled_bg0_id2)
@@ -7769,10 +7810,10 @@ mod tests {
         let mut live_layers = Vec::new();
         for i in 0..30usize {
             let lc = make_canvas(128, 128, 6000 + i);
-            let tok = Arc::new(AtomicBool::new(false));
+            let tok = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok));
             let _ = run_layer(&mut cache, &mut factory, &mut state, &lc, &imm_img);
-            tok.store(true, Ordering::Release);
+            tok.mark_committed();
             live_layers.push(lc);
             assert!(state.group0_cache.borrow().cached_canvas_views.len() <= MAX_CACHED_HOOK_CANVAS_VIEWS);
             assert!(state.group0_cache.borrow().cached_group0.len() <= MAX_CACHED_GROUP0_ENTRIES);
@@ -7807,7 +7848,8 @@ mod tests {
             stats: Rc::clone(&imm_stats),
             stream: Rc::clone(&imm_stream.stream),
         }));
-        let imm_token_slot: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::new(RefCell::new(None));
+        let imm_token_slot: Rc<RefCell<Option<Arc<DeferredFrameCommitToken>>>> =
+            Rc::new(RefCell::new(None));
         let imm_host: crate::DeferredCanvasHostHandle = Rc::new(RefCell::new(TokenHost {
             token: Rc::clone(&imm_token_slot),
         }));
@@ -7936,7 +7978,7 @@ mod tests {
         let mut lp_state = ShaderHookSurfaceState::default();
         let good_layer = make_canvas(64, 64, 9201);
         let bad_layer = make_canvas(77, 64, 9202);
-        let tok_lp0 = Arc::new(AtomicBool::new(false));
+        let tok_lp0 = Arc::new(DeferredFrameCommitToken::new_pending());
         *token_slot.borrow_mut() = Some(Arc::clone(&tok_lp0));
         let lp_params0 = ShaderHookPassParams {
             asset_id: 21,
@@ -7960,12 +8002,12 @@ mod tests {
         let _ = cache
             .execute_pass(&mut factory, &mut lp_state, &lp_params0)
             .expect("lp f0");
-        tok_lp0.store(true, Ordering::Release);
+        tok_lp0.mark_committed();
         assert!(lp_state.prev_valid);
 
         stats.borrow_mut().fail_canvas_wrap_width = Some(77);
         let wraps_before_fallback = stats.borrow().wrap_canvas;
-        let tok_lp1 = Arc::new(AtomicBool::new(false));
+        let tok_lp1 = Arc::new(DeferredFrameCommitToken::new_pending());
         *token_slot.borrow_mut() = Some(Arc::clone(&tok_lp1));
         let lp_params1 = ShaderHookPassParams {
             layer_canvas: Some(&bad_layer),
@@ -7974,7 +8016,7 @@ mod tests {
         let _ = cache
             .execute_pass(&mut factory, &mut lp_state, &lp_params1)
             .expect("lp f1 fallback to prev");
-        tok_lp1.store(true, Ordering::Release);
+        tok_lp1.mark_committed();
         stats.borrow_mut().fail_canvas_wrap_width = None;
         assert_eq!(
             stats.borrow().wrap_canvas,
@@ -7990,10 +8032,10 @@ mod tests {
         // (b) Replacing a cached Group 1 user image with one whose wrap fails MUST evict
         //     the superseded cached entry (dropping the old image & view) instead of pinning it!
         let mut g1_evict_state = ShaderHookSurfaceState::default();
-        let tok_g1a = Arc::new(AtomicBool::new(false));
+        let tok_g1a = Arc::new(DeferredFrameCommitToken::new_pending());
         *token_slot.borrow_mut() = Some(Arc::clone(&tok_g1a));
         let _ = run_layer(&mut cache, &mut factory, &mut g1_evict_state, &good_layer, &imm_img);
-        tok_g1a.store(true, Ordering::Release);
+        tok_g1a.mark_committed();
         assert!(
             g1_evict_state
                 .cached_group1
@@ -8011,7 +8053,7 @@ mod tests {
             size_state: crate::RenderImageSizeState::default(),
         };
         stats.borrow_mut().fail_image_wrap_id = Some(999);
-        let tok_g1b = Arc::new(AtomicBool::new(false));
+        let tok_g1b = Arc::new(DeferredFrameCommitToken::new_pending());
         *token_slot.borrow_mut() = Some(Arc::clone(&tok_g1b));
         let _ = run_layer(
             &mut cache,
@@ -8020,7 +8062,7 @@ mod tests {
             &good_layer,
             &broken_img,
         );
-        tok_g1b.store(true, Ordering::Release);
+        tok_g1b.mark_committed();
         stats.borrow_mut().fail_image_wrap_id = None;
         assert!(
             g1_evict_state
@@ -8035,10 +8077,10 @@ mod tests {
         //     releases dead canvases only once `notify_pooled_canvas_evicted()` advances epoch!
         let mut reset_state = ShaderHookSurfaceState::default();
         let reset_layer = make_canvas(64, 64, 9301);
-        let tok_r0 = Arc::new(AtomicBool::new(false));
+        let tok_r0 = Arc::new(DeferredFrameCommitToken::new_pending());
         *token_slot.borrow_mut() = Some(Arc::clone(&tok_r0));
         let _ = run_layer(&mut cache, &mut factory, &mut reset_state, &reset_layer, &imm_img);
-        tok_r0.store(true, Ordering::Release);
+        tok_r0.mark_committed();
         let (r_bg0, r_view, r_tex) = {
             let s = stats.borrow();
             (s.last_bg0_id, s.last_canvas_view_id, s.last_canvas_tex_id)
@@ -8046,10 +8088,10 @@ mod tests {
         // Reset shared caches on `ore` (dropping the old SharedCanvasBindGroupRegistry).
         ore.borrow().contextBase().clearSharedCaches();
         // Next warm frame hits cached Group 0 AND re-registers in the replacement registry!
-        let tok_r1 = Arc::new(AtomicBool::new(false));
+        let tok_r1 = Arc::new(DeferredFrameCommitToken::new_pending());
         *token_slot.borrow_mut() = Some(Arc::clone(&tok_r1));
         let _ = run_layer(&mut cache, &mut factory, &mut reset_state, &reset_layer, &imm_img);
-        tok_r1.store(true, Ordering::Release);
+        tok_r1.mark_committed();
         let _ = drop_stream.take_destroyed_handles();
         drop(reset_layer);
         // Eviction-gated sweep triggers immediately once pool notifies eviction!
@@ -8155,8 +8197,13 @@ mod tests {
                 &mut self,
                 canvas: RenderCanvasHandle,
                 _domain: Option<&crate::CanvasDomainTag>,
+                commit_token: Option<SyncWeak<DeferredFrameCommitToken>>,
             ) {
-                if Rc::strong_count(&canvas) == 1 {
+                let in_flight = commit_token
+                    .as_ref()
+                    .and_then(SyncWeak::upgrade)
+                    .is_some_and(|t| t.is_in_flight());
+                if Rc::strong_count(&canvas) == 1 && !in_flight {
                     self.available.push(canvas);
                 } else {
                     self.in_use.push(canvas);
@@ -8177,7 +8224,7 @@ mod tests {
 
         // Frame 0: warm 4 transient pooled ShaderEffect passes.
         hook_pool.begin_frame();
-        let tok_p0 = Arc::new(AtomicBool::new(false));
+        let tok_p0 = Arc::new(DeferredFrameCommitToken::new_pending());
         *token_slot.borrow_mut() = Some(Arc::clone(&tok_p0));
         let mut f0_ptrs = Vec::new();
         {
@@ -8210,7 +8257,7 @@ mod tests {
                 f0_ptrs.push(Rc::as_ptr(&out.canvas));
                 outs.push(out.canvas);
             }
-            tok_p0.store(true, Ordering::Release);
+            tok_p0.mark_committed();
             drop(outs);
         }
         assert_eq!(hook_pool.allocs, 4);
@@ -8220,7 +8267,7 @@ mod tests {
         // MUST incur 0 new canvas allocs and 0 new color-view wraps!
         for _ in 1..=3 {
             hook_pool.begin_frame();
-            let tok = Arc::new(AtomicBool::new(false));
+            let tok = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok));
             let mut outs = Vec::new();
             let mut ptrs = Vec::new();
@@ -8258,7 +8305,7 @@ mod tests {
                 ptrs.push(Rc::as_ptr(&out.canvas));
                 outs.push(out.canvas);
             }
-            tok.store(true, Ordering::Release);
+            tok.mark_committed();
             assert_eq!(ptrs, f0_ptrs, "mounted siblings must reuse exact pooled canvases");
             drop(outs);
         }
@@ -8275,7 +8322,7 @@ mod tests {
         hook_pool.begin_frame();
         let allocs_before_fb = hook_pool.allocs;
         for frame_i in 0..2 {
-            let tok = Arc::new(AtomicBool::new(false));
+            let tok = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok));
             let params = ShaderHookPassParams {
                 asset_id: 1,
@@ -8300,7 +8347,7 @@ mod tests {
                 .execute_pass_with_pool(&mut factory, &mut fb_state, &params, Some(&mut hook_pool), true)
                 .expect("feedback pass")
                 .expect("feedback output");
-            tok.store(true, Ordering::Release);
+            tok.mark_committed();
             assert!(fb_state.prev_valid, "frame {frame_i}: nux_prev feedback must stay valid");
         }
         assert_eq!(
@@ -8325,7 +8372,7 @@ mod tests {
         let dims_cycle = [(64u32, 64u32), (80, 80), (96, 96)];
         // Warm Frame 0: 40 shaders allocate 40 pooled canvases + wrap 40 color views.
         many_pool.begin_frame();
-        let tok_m0 = Arc::new(AtomicBool::new(false));
+        let tok_m0 = Arc::new(DeferredFrameCommitToken::new_pending());
         *token_slot.borrow_mut() = Some(Arc::clone(&tok_m0));
         let mut m0_outs = Vec::new();
         for (i, st) in many_states.iter_mut().enumerate() {
@@ -8355,13 +8402,13 @@ mod tests {
                 .expect("out");
             m0_outs.push(out.canvas);
         }
-        tok_m0.store(true, Ordering::Release);
+        tok_m0.mark_committed();
         drop(m0_outs);
         let wraps_after_40 = stats.borrow().wrap_canvas_color;
         // Frames 1..=2 in identical order: 0 new color-view wraps (no >32 LRU thrash!).
         for frame_i in 1..=2 {
             many_pool.begin_frame();
-            let tok = Arc::new(AtomicBool::new(false));
+            let tok = Arc::new(DeferredFrameCommitToken::new_pending());
             *token_slot.borrow_mut() = Some(Arc::clone(&tok));
             let mut outs = Vec::new();
             for (i, st) in many_states.iter_mut().enumerate() {
@@ -8391,7 +8438,7 @@ mod tests {
                     .expect("out");
                 outs.push(out.canvas);
             }
-            tok.store(true, Ordering::Release);
+            tok.mark_committed();
             drop(outs);
             assert_eq!(
                 stats.borrow().wrap_canvas_color,
