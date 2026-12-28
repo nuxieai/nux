@@ -99,12 +99,30 @@ test "probe completes"
         explore["findings"][0]["kind"].as_str(),
         Some("silent_transport_failure")
     );
+    assert_eq!(explore["findings"][0]["severity"].as_str(), Some("error"));
+    assert_eq!(
+        explore["findings"][0]["category"].as_str(),
+        Some("silent_mutation_failure")
+    );
+    assert_eq!(
+        explore["findings"][0]["trigger"].as_str(),
+        Some("user_action")
+    );
+    assert_eq!(
+        explore["findings"][0]["codes"],
+        serde_json::json!(["offline", "timeout"])
+    );
+    assert_eq!(explore["counts"]["error"].as_u64(), Some(1));
+    assert_eq!(explore["counts"]["warning"].as_u64(), Some(0));
+    assert_eq!(explore["counts"]["info"].as_u64(), Some(0));
+    assert_eq!(explore["stories"][0]["counts"]["error"].as_u64(), Some(1));
     assert_eq!(explore["findings"][0]["repro_verified"].as_bool(), Some(true));
 
     // 2. `--strict-explore` exits 1 when findings exist.
     let (code, strict_out) = run_args(&["test", dir_str, "--explore", "--strict-explore"]);
     assert_eq!(code, REFUSED, "--strict-explore must exit 1 on findings:\n{strict_out}");
-    assert!(strict_out.contains("silent_transport_failure"));
+    assert!(strict_out.contains("error:silent_mutation_failure"));
+    assert!(strict_out.contains("1 error, 0 warnings, 0 advisories"));
 
     // 3. `--fail-on-truncated` exits 1 when enum outcome cap truncates (3x3=9 > 4).
     let (code, trunc_out) = run_args(&[
@@ -176,4 +194,182 @@ test "probe completes"
 
     let _ = fs::remove_dir_all(&nested_dir);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explore_cli_min_severity_and_only_mutations_flags() {
+    // 1. Quiet background read (info advisory only):
+    //    - default `--strict-explore` (--min-severity warning) exits 0
+    //    - `--strict-explore --min-severity info` exits 1 with full repro
+    //    - `--only-mutations` reports zero findings
+    let info_dir = temp_dir("info-only");
+    let info_main = r#"
+use product from "nux/store"
+
+routes nav
+  offer "/"
+
+event client opened()
+
+component App
+  resource yearly = product(ios="app.yearly")
+  state chosen = false
+  derive price = yearly.price == "" ? "$49.99" : yearly.price
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("offer"))
+
+  action pick
+    chosen = true
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "offer"
+        Offer(price=price, pick=pick)
+
+component Offer
+  props
+    price: string
+    pick: action
+
+  view
+    column
+      text price id="price"
+      button id="pick" press=pick
+        text "Continue"
+"#;
+    let info_test = r#"
+test "offer loads"
+  event opened
+  product answers id="app.yearly" title="Yearly" price="$59.99" period="year" per_month="$4.99" owned=false offer=none offer_period=none offer_units=none offer_periods=none offer_price=none offer_eligible=none
+  expect text "price" == "$59.99"
+"#;
+    fs::write(info_dir.join("main.pr"), info_main).unwrap();
+    fs::write(info_dir.join("main.test.pr"), info_test).unwrap();
+    let info_str = info_dir.to_str().unwrap();
+
+    let (code, default_strict) = run_args(&["test", info_str, "--explore", "--strict-explore"]);
+    assert_eq!(
+        code, CLEAN,
+        "info-only advisory must NOT fail default --strict-explore:\n{default_strict}"
+    );
+    assert!(default_strict.contains("0 errors, 0 warnings, 1 advisory"));
+    assert!(default_strict.contains("below --min-severity warning"));
+    assert!(!default_strict.contains("test \"explore:"));
+
+    let (code, info_strict) = run_args(&[
+        "test",
+        info_str,
+        "--explore",
+        "--strict-explore",
+        "--min-severity",
+        "info",
+    ]);
+    assert_eq!(
+        code, REFUSED,
+        "--min-severity info --strict-explore must exit 1 on info advisory:\n{info_strict}"
+    );
+    assert!(info_strict.contains("[info:quiet_background_read]"));
+    assert!(info_strict.contains("test \"explore:"));
+
+    let (code, only_mut_json) =
+        run_args(&["test", info_str, "--explore", "--only-mutations", "--json"]);
+    assert_eq!(code, CLEAN, "--only-mutations must exit 0:\n{only_mut_json}");
+    let parsed_mut: serde_json::Value = serde_json::from_str(&only_mut_json).unwrap();
+    assert_eq!(parsed_mut["explore"]["counts"]["info"].as_u64(), Some(0));
+    assert!(parsed_mut["explore"]["findings"].as_array().unwrap().is_empty());
+
+    // 2. Blocking initial read (warning, no error):
+    //    - default `--strict-explore` (--min-severity warning) exits 1
+    //    - `--strict-explore --min-severity error` exits 0
+    //    - `--strict-explore --only-mutations` exits 0
+    let warn_dir = temp_dir("warn-only");
+    let warn_main = r#"
+shape Profile
+  name: string
+
+source load_profile(): Profile  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource profile = load_profile()
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(name=profile.name)
+
+component Home
+  props
+    name: string
+
+  view
+    column
+      text name id="name"
+"#;
+    let warn_test = r#"
+test "home route opens"
+  event opened
+  expect route home
+"#;
+    fs::write(warn_dir.join("main.pr"), warn_main).unwrap();
+    fs::write(warn_dir.join("main.test.pr"), warn_test).unwrap();
+    let warn_str = warn_dir.to_str().unwrap();
+
+    let (code, warn_strict) = run_args(&["test", warn_str, "--explore", "--strict-explore"]);
+    assert_eq!(
+        code, REFUSED,
+        "blocking read warning must fail default --strict-explore:\n{warn_strict}"
+    );
+    assert!(warn_strict.contains("[warning:blocking_read_failure]"));
+
+    let (code, err_strict) = run_args(&[
+        "test",
+        warn_str,
+        "--explore",
+        "--strict-explore",
+        "--min-severity",
+        "error",
+    ]);
+    assert_eq!(
+        code, CLEAN,
+        "--min-severity error --strict-explore must exit 0 when only warning exists:\n{err_strict}"
+    );
+    assert!(err_strict.contains("below --min-severity error"));
+
+    let (code, only_mut_strict) = run_args(&[
+        "test",
+        warn_str,
+        "--explore",
+        "--strict-explore",
+        "--only-mutations",
+    ]);
+    assert_eq!(
+        code, CLEAN,
+        "--only-mutations --strict-explore must skip blocking reads:\n{only_mut_strict}"
+    );
+
+    // 3. Invalid flag combinations exit 2 (WRONG).
+    let (code, _) = run_args(&["test", warn_str, "--min-severity", "warning"]);
+    assert_eq!(code, WRONG, "--min-severity without --explore must exit 2");
+    let (code, _) = run_args(&["test", warn_str, "--only-mutations"]);
+    assert_eq!(code, WRONG, "--only-mutations without --explore must exit 2");
+    let (code, _) = run_args(&["test", warn_str, "--explore", "--min-severity", "critical"]);
+    assert_eq!(code, WRONG, "invalid --min-severity value must exit 2");
+
+    let _ = fs::remove_dir_all(&warn_dir);
+    let _ = fs::remove_dir_all(&info_dir);
 }

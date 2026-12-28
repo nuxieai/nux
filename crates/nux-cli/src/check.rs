@@ -96,13 +96,16 @@ pub(crate) const USAGE: &str = concat!(
 pub(crate) const TEST_USAGE: &str = "  nux test <folder> [--json] [--root <name>] [--filter <pattern>] [--lib <pkg>=<dir>]...
            [--standalone | --platform <standalone|nuxie>]
            [--explore [--strict-explore] [--fail-on-truncated]
+            [--min-severity <error|warning|info>] [--only-mutations]
             [--max-depth <n>] [--max-branches <n>] [--max-enum-outcomes <n>]]
       Compiles the folder as nux check does (resolving media.lock assets under
       .nuxie/media/ when present), runs its tests and takes (filtered by
       --filter <pattern> when given), and lists each test's outcome.
       Pass --explore to run bounded deterministic failure-path exploration
       across passing stories (advisory by default; --strict-explore exits 1 on
-      findings, --fail-on-truncated exits 1 if any exploration budget truncates).
+      findings at or above --min-severity [default: warning], --only-mutations
+      skips resource reads, and --fail-on-truncated exits 1 if any exploration
+      budget truncates).
       Exits 0 when the program compiles and all selected tests pass, 1 when it
       is refused, a test fails, --filter matches no test, or strict explore
       gates fail, and 2 when the command itself is wrong.
@@ -130,8 +133,12 @@ pub(crate) const PLATFORM_FLAG: &str = "--platform";
 pub(crate) const STRICT_MEDIA_FLAG: &str = "--strict-media";
 /// Enables bounded deterministic failure-path exploration in `nux test`.
 pub(crate) const EXPLORE_FLAG: &str = "--explore";
-/// Causes `nux test --explore` to exit 1 when any exploration finding is emitted.
+/// Causes `nux test --explore` to exit 1 when any exploration finding at or above `--min-severity` is emitted.
 pub(crate) const STRICT_EXPLORE_FLAG: &str = "--strict-explore";
+/// Minimum severity tier (`error`, `warning`, `info`) for full repro output and `--strict-explore` gating.
+pub(crate) const MIN_SEVERITY_FLAG: &str = "--min-severity";
+/// Skips `resource` read exploration during `nux test --explore` to focus on `mutation` gaps.
+pub(crate) const ONLY_MUTATIONS_FLAG: &str = "--only-mutations";
 /// Causes `nux test --explore` to exit 1 when any exploration budget truncates.
 pub(crate) const FAIL_ON_TRUNCATED_FLAG: &str = "--fail-on-truncated";
 /// Max recursion depth for `nux test --explore` (default 2).
@@ -147,6 +154,7 @@ pub(crate) struct ExploreConfig {
     pub(crate) options: nux_standalone_harness::ExploreOptions,
     pub(crate) strict_explore: bool,
     pub(crate) fail_on_truncated: bool,
+    pub(crate) min_severity: nux_standalone_harness::ExploreSeverity,
 }
 
 /// Parses a `--platform <value>` argument into [`TargetPlatform`].
@@ -625,10 +633,9 @@ impl Checked {
                 {
                     false
                 } else if options.strict_explore
-                    && options
-                        .explore_report
-                        .as_ref()
-                        .is_some_and(nux_standalone_harness::ExploreReport::has_findings)
+                    && options.explore_report.as_ref().is_some_and(|report| {
+                        report.has_findings_at_or_above(options.explore_min_severity)
+                    })
                 {
                     false
                 } else if options.fail_on_truncated
@@ -1295,6 +1302,10 @@ pub(crate) fn compiled_with_libraries_and_runner(
                             media_steps,
                             explore_report,
                             strict_explore: explore.is_some_and(|cfg| cfg.strict_explore),
+                            explore_min_severity: explore
+                                .map_or(nux_standalone_harness::ExploreSeverity::Warning, |cfg| {
+                                    cfg.min_severity
+                                }),
                             fail_on_truncated: explore.is_some_and(|cfg| cfg.fail_on_truncated),
                         };
                         Outcome::Tested(tested, built.warnings, media_summary, report)
@@ -1419,6 +1430,8 @@ fn asked(args: &[OsString], command_name: &str, allow_explore: bool) -> Result<A
     let mut explore_flag = false;
     let mut strict_explore = false;
     let mut fail_on_truncated = false;
+    let mut only_mutations = false;
+    let mut min_severity: Option<nux_standalone_harness::ExploreSeverity> = None;
     let mut max_depth: Option<usize> = None;
     let mut max_branches: Option<usize> = None;
     let mut max_enum_outcomes: Option<usize> = None;
@@ -1449,6 +1462,39 @@ fn asked(args: &[OsString], command_name: &str, allow_explore: bool) -> Result<A
                 return Err(twice(FAIL_ON_TRUNCATED_FLAG));
             }
             fail_on_truncated = true;
+        } else if allow_explore && arg == ONLY_MUTATIONS_FLAG {
+            if only_mutations {
+                return Err(twice(ONLY_MUTATIONS_FLAG));
+            }
+            only_mutations = true;
+        } else if allow_explore && arg == MIN_SEVERITY_FLAG {
+            if min_severity.is_some() {
+                return Err(twice(MIN_SEVERITY_FLAG));
+            }
+            match rest.next().filter(|value| !is_flag(value)) {
+                Some(value) => {
+                    let raw = lossy(value);
+                    match nux_standalone_harness::ExploreSeverity::parse(&raw) {
+                        Some(level) => min_severity = Some(level),
+                        None => {
+                            return Err(Said::about_line(
+                                &said::BAD_VALUE,
+                                format!(
+                                    "`{MIN_SEVERITY_FLAG}` takes `error`, `warning`, or `info`, not `{raw}`"
+                                ),
+                            ));
+                        }
+                    }
+                }
+                None => {
+                    return Err(Said::about_line(
+                        &said::NO_VALUE,
+                        format!(
+                            "`{MIN_SEVERITY_FLAG}` has no severity (`error`, `warning`, or `info`) after it"
+                        ),
+                    ));
+                }
+            }
         } else if allow_explore && arg == MAX_DEPTH_FLAG {
             if max_depth.is_some() {
                 return Err(twice(MAX_DEPTH_FLAG));
@@ -1574,6 +1620,10 @@ fn asked(args: &[OsString], command_name: &str, allow_explore: bool) -> Result<A
             Some(STRICT_EXPLORE_FLAG)
         } else if fail_on_truncated {
             Some(FAIL_ON_TRUNCATED_FLAG)
+        } else if only_mutations {
+            Some(ONLY_MUTATIONS_FLAG)
+        } else if min_severity.is_some() {
+            Some(MIN_SEVERITY_FLAG)
         } else if max_depth.is_some() {
             Some(MAX_DEPTH_FLAG)
         } else if max_branches.is_some() {
@@ -1601,10 +1651,12 @@ fn asked(args: &[OsString], command_name: &str, allow_explore: bool) -> Result<A
         if let Some(v) = max_enum_outcomes {
             options.max_enum_outcomes = v;
         }
+        options.only_mutations = only_mutations;
         ExploreConfig {
             options,
             strict_explore,
             fail_on_truncated,
+            min_severity: min_severity.unwrap_or(nux_standalone_harness::ExploreSeverity::Warning),
         }
     });
     let Some(folder) = folder else {

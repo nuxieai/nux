@@ -74,8 +74,10 @@ pub(crate) struct ReportOptions {
     pub(crate) media_steps: Vec<MediaStep>,
     /// Optional bounded failure-path exploration report (`nux test --explore`).
     pub(crate) explore_report: Option<nux_standalone_harness::ExploreReport>,
-    /// Fail when `explore_report` reports any finding (`--strict-explore`).
+    /// Fail when `explore_report` reports any finding at or above `explore_min_severity` (`--strict-explore`).
     pub(crate) strict_explore: bool,
+    /// Minimum severity tier for full repro output and `--strict-explore` gating (`--min-severity`).
+    pub(crate) explore_min_severity: nux_standalone_harness::ExploreSeverity,
     /// Fail when `explore_report` truncated any search budget (`--fail-on-truncated`).
     pub(crate) fail_on_truncated: bool,
 }
@@ -195,7 +197,7 @@ pub(crate) fn text(
         }
     }
     if let Some(explore) = &options.explore_report {
-        out.push_str(&explore.text());
+        out.push_str(&explore.text_with_min_severity(options.explore_min_severity));
     }
     out
 }

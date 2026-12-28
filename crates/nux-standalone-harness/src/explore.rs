@@ -60,6 +60,7 @@ pub struct ExploreOptions {
     pub max_depth: usize,
     pub max_branches: usize,
     pub max_enum_outcomes: usize,
+    pub only_mutations: bool,
 }
 
 impl Default for ExploreOptions {
@@ -68,7 +69,124 @@ impl Default for ExploreOptions {
             max_depth: DEFAULT_MAX_DEPTH,
             max_branches: DEFAULT_MAX_BRANCHES,
             max_enum_outcomes: DEFAULT_MAX_ENUM_OUTCOMES,
+            only_mutations: false,
         }
+    }
+}
+
+/// Severity tier for one failure-path finding, ordered `Info < Warning < Error`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExploreSeverity {
+    Info,
+    #[default]
+    Warning,
+    Error,
+}
+
+impl ExploreSeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExploreSeverity::Info => "info",
+            ExploreSeverity::Warning => "warning",
+            ExploreSeverity::Error => "error",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "error" => Some(ExploreSeverity::Error),
+            "warning" => Some(ExploreSeverity::Warning),
+            "info" => Some(ExploreSeverity::Info),
+            _ => None,
+        }
+    }
+}
+
+/// Actionable intent category for one failure-path finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExploreCategory {
+    FaultOnOutcome,
+    SilentMutationFailure,
+    DuplicateCallWhilePending,
+    StuckAfterFailure,
+    BlockingReadFailure,
+    QuietBackgroundRead,
+}
+
+impl ExploreCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExploreCategory::FaultOnOutcome => "fault_on_outcome",
+            ExploreCategory::SilentMutationFailure => "silent_mutation_failure",
+            ExploreCategory::DuplicateCallWhilePending => "duplicate_call_while_pending",
+            ExploreCategory::StuckAfterFailure => "stuck_after_failure",
+            ExploreCategory::BlockingReadFailure => "blocking_read_failure",
+            ExploreCategory::QuietBackgroundRead => "quiet_background_read",
+        }
+    }
+
+    pub fn severity(self) -> ExploreSeverity {
+        match self {
+            ExploreCategory::FaultOnOutcome
+            | ExploreCategory::SilentMutationFailure
+            | ExploreCategory::DuplicateCallWhilePending
+            | ExploreCategory::StuckAfterFailure => ExploreSeverity::Error,
+            ExploreCategory::BlockingReadFailure => ExploreSeverity::Warning,
+            ExploreCategory::QuietBackgroundRead => ExploreSeverity::Info,
+        }
+    }
+}
+
+/// Whether the explored host call originated from a direct user action or a background read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExploreTrigger {
+    UserAction,
+    BackgroundRead,
+}
+
+impl ExploreTrigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExploreTrigger::UserAction => "user_action",
+            ExploreTrigger::BackgroundRead => "background_read",
+        }
+    }
+}
+
+/// Per-severity finding counts for a story or full exploration report.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExploreCounts {
+    pub error: usize,
+    pub warning: usize,
+    pub info: usize,
+}
+
+impl ExploreCounts {
+    pub fn from_findings(findings: &[ExploreFinding]) -> Self {
+        let mut counts = Self::default();
+        for finding in findings {
+            match finding.severity {
+                ExploreSeverity::Error => counts.error = counts.error.saturating_add(1),
+                ExploreSeverity::Warning => counts.warning = counts.warning.saturating_add(1),
+                ExploreSeverity::Info => counts.info = counts.info.saturating_add(1),
+            }
+        }
+        counts
+    }
+
+    pub fn has_at_or_above(self, min_severity: ExploreSeverity) -> bool {
+        match min_severity {
+            ExploreSeverity::Error => self.error > 0,
+            ExploreSeverity::Warning => self.error > 0 || self.warning > 0,
+            ExploreSeverity::Info => self.error > 0 || self.warning > 0 || self.info > 0,
+        }
+    }
+
+    fn json_object(self) -> String {
+        format!(
+            "{{\"error\":{},\"warning\":{},\"info\":{}}}",
+            self.error, self.warning, self.info
+        )
     }
 }
 
@@ -115,6 +233,10 @@ pub struct ExploreFinding {
     pub file: String,
     pub line: u32,
     pub depth: usize,
+    pub severity: ExploreSeverity,
+    pub category: ExploreCategory,
+    pub trigger: ExploreTrigger,
+    pub codes: Vec<String>,
     pub kind: ExploreFindingKind,
     pub summary: String,
     pub repro_test: String,
@@ -133,6 +255,12 @@ pub struct StoryExploreReport {
     pub findings: Vec<ExploreFinding>,
 }
 
+impl StoryExploreReport {
+    pub fn counts(&self) -> ExploreCounts {
+        ExploreCounts::from_findings(&self.findings)
+    }
+}
+
 /// Aggregate exploration report across all selected passing stories.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExploreReport {
@@ -143,35 +271,111 @@ pub struct ExploreReport {
     pub findings: Vec<ExploreFinding>,
 }
 
+fn pluralize(count: usize, one: &str, many: &str) -> String {
+    if count == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{count} {many}")
+    }
+}
+
+fn format_codes_summary(codes: &[String]) -> String {
+    codes
+        .iter()
+        .map(|code| format!("\"{code}\""))
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
 impl ExploreReport {
+    pub fn counts(&self) -> ExploreCounts {
+        ExploreCounts::from_findings(&self.findings)
+    }
+
     pub fn has_findings(&self) -> bool {
         !self.findings.is_empty()
     }
 
-    /// Renders a concise human-readable exploration summary with repro snippets.
+    pub fn has_findings_at_or_above(&self, min_severity: ExploreSeverity) -> bool {
+        self.counts().has_at_or_above(min_severity)
+    }
+
+    /// Renders a human-readable exploration summary using the default
+    /// `warning` minimum severity threshold.
     pub fn text(&self) -> String {
+        self.text_with_min_severity(ExploreSeverity::Warning)
+    }
+
+    /// Renders a human-readable exploration summary, printing full repro
+    /// snippets grouped by severity tier for findings `>= min_severity` and
+    /// compact one-liners for lower-severity advisories.
+    pub fn text_with_min_severity(&self, min_severity: ExploreSeverity) -> String {
+        let counts = self.counts();
         let mut out = String::new();
         let _ = writeln!(
             out,
-            "\nexplore: {} branch(es) across {} story/stories ({} finding(s), {} non-oldest skipped{})",
+            "\nexplore: {} branch(es) across {} story/stories ({}, {}, {}; {} non-oldest skipped{})",
             self.total_explored_branches,
             self.stories.len(),
-            self.findings.len(),
+            pluralize(counts.error, "error", "errors"),
+            pluralize(counts.warning, "warning", "warnings"),
+            pluralize(counts.info, "advisory", "advisories"),
             self.total_skipped_non_oldest,
             if self.any_truncated { ", truncated" } else { "" },
         );
-        for finding in &self.findings {
+        for tier in [
+            ExploreSeverity::Error,
+            ExploreSeverity::Warning,
+            ExploreSeverity::Info,
+        ] {
+            if tier < min_severity {
+                continue;
+            }
+            for finding in self.findings.iter().filter(|f| f.severity == tier) {
+                let _ = writeln!(
+                    out,
+                    "\n  [{}:{}] {}:{} ({}): {}",
+                    finding.severity.as_str(),
+                    finding.category.as_str(),
+                    finding.file,
+                    finding.line,
+                    finding.test,
+                    finding.summary
+                );
+                for line in finding.repro_test.lines() {
+                    let _ = writeln!(out, "    {line}");
+                }
+            }
+        }
+        let filtered: Vec<&ExploreFinding> = self
+            .findings
+            .iter()
+            .filter(|f| f.severity < min_severity)
+            .collect();
+        if !filtered.is_empty() {
+            let hint_tier = if filtered.iter().any(|f| f.severity == ExploreSeverity::Info) {
+                "info"
+            } else {
+                "warning"
+            };
             let _ = writeln!(
                 out,
-                "\n  [{}] {}:{} ({}): {}",
-                finding.kind.tag(),
-                finding.file,
-                finding.line,
-                finding.test,
-                finding.summary
+                "\n  below --min-severity {} (re-run with `--min-severity {hint_tier}` for repros):",
+                min_severity.as_str()
             );
-            for line in finding.repro_test.lines() {
-                let _ = writeln!(out, "    {line}");
+            for tier in [ExploreSeverity::Warning, ExploreSeverity::Info] {
+                for finding in filtered.iter().filter(|f| f.severity == tier) {
+                    let _ = writeln!(
+                        out,
+                        "    [{}:{}] {}:{} ({}): {}",
+                        finding.severity.as_str(),
+                        finding.category.as_str(),
+                        finding.file,
+                        finding.line,
+                        finding.test,
+                        finding.summary
+                    );
+                }
             }
         }
         out
@@ -179,10 +383,12 @@ impl ExploreReport {
 
     /// Renders the `"explore": { ... }` JSON object value (without outer key).
     pub fn json_object(&self) -> String {
+        let counts = self.counts();
         let stories_json: Vec<String> = self
             .stories
             .iter()
             .map(|story| {
+                let story_counts = story.counts();
                 let reason = story
                     .truncation_reason
                     .as_deref()
@@ -190,23 +396,25 @@ impl ExploreReport {
                 let findings_json: Vec<String> =
                     story.findings.iter().map(finding_json).collect();
                 format!(
-                    "{{\"test\":{},\"file\":{},\"explored_branches\":{},\"skipped_non_oldest\":{},\"truncated\":{},\"truncation_reason\":{},\"findings\":[{}]}}",
+                    "{{\"test\":{},\"file\":{},\"explored_branches\":{},\"skipped_non_oldest\":{},\"truncated\":{},\"truncation_reason\":{},\"counts\":{},\"findings\":[{}]}}",
                     json_string(&story.test),
                     json_string(&story.file),
                     story.explored_branches,
                     story.skipped_non_oldest,
                     story.truncated,
                     reason,
+                    story_counts.json_object(),
                     findings_json.join(","),
                 )
             })
             .collect();
         let all_findings_json: Vec<String> = self.findings.iter().map(finding_json).collect();
         format!(
-            "{{\"explored_branches\":{},\"skipped_non_oldest\":{},\"truncated\":{},\"stories\":[{}],\"findings\":[{}]}}",
+            "{{\"explored_branches\":{},\"skipped_non_oldest\":{},\"truncated\":{},\"counts\":{},\"stories\":[{}],\"findings\":[{}]}}",
             self.total_explored_branches,
             self.total_skipped_non_oldest,
             self.any_truncated,
+            counts.json_object(),
             stories_json.join(","),
             all_findings_json.join(","),
         )
@@ -256,8 +464,13 @@ fn finding_json(finding: &ExploreFinding) -> String {
             json_string(fault_code),
         ),
     };
+    let codes_json: Vec<String> = finding.codes.iter().map(|c| json_string(c)).collect();
     format!(
-        "{{\"kind\":{},\"test\":{},\"file\":{},\"line\":{},\"depth\":{},\"summary\":{},\"repro_test\":{},\"repro_verified\":{}{}}}",
+        "{{\"severity\":{},\"category\":{},\"trigger\":{},\"codes\":[{}],\"kind\":{},\"test\":{},\"file\":{},\"line\":{},\"depth\":{},\"summary\":{},\"repro_test\":{},\"repro_verified\":{}{}}}",
+        json_string(finding.severity.as_str()),
+        json_string(finding.category.as_str()),
+        json_string(finding.trigger.as_str()),
+        codes_json.join(","),
         json_string(finding.kind.tag()),
         json_string(&finding.test),
         json_string(&finding.file),
@@ -1308,6 +1521,8 @@ impl<'a> StoryExplorer<'a> {
         step_line: u32,
         ext_name: &str,
         outcome_label: &str,
+        trigger: ExploreTrigger,
+        codes: Vec<String>,
         prefix_lines: &[String],
         trigger_step: String,
         fault_code: FaultCode,
@@ -1317,10 +1532,11 @@ impl<'a> StoryExplorer<'a> {
             step_line,
             "fault_on_outcome",
             format!(
-                "{}:{}:{}",
+                "{}:{}:{}:{}",
                 Self::target_dedup_tag(call.target),
                 ext_name,
-                outcome_label
+                outcome_label,
+                prefix_lines.join("\n")
             ),
         );
         if !self.seen_keys.insert(dedup) {
@@ -1333,11 +1549,16 @@ impl<'a> StoryExplorer<'a> {
             &[trigger_step],
         );
         if verify_fault_repro(self.built, &repro, fault_code, self.compile_repro) {
+            let category = ExploreCategory::FaultOnOutcome;
             self.findings.push(ExploreFinding {
                 test: self.test.name.clone(),
                 file: self.test.file.clone(),
                 line: step_line,
                 depth,
+                severity: category.severity(),
+                category,
+                trigger,
+                codes,
                 summary: format!(
                     "`{ext_name}` ({outcome_label}) ended in runtime fault `{}`",
                     fault_code.as_str()
@@ -1354,25 +1575,22 @@ impl<'a> StoryExplorer<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn probe_retry_after_outcome(
+    fn probe_retry_stuck_candidate(
         &mut self,
         dispatched: &StandaloneSession<'_>,
         settled: &StandaloneSession<'_>,
         before_ids: &BTreeSet<u64>,
-        call: PendingCall,
-        depth: usize,
-        step_line: u32,
         ext_name: &str,
         call_checked_prefix: &[String],
         el: &Element,
         outcome_step: &str,
         outcome_code: &str,
-    ) {
+    ) -> Option<(String, String)> {
         if settled.ended().is_some()
             || settled.stack_routes() != dispatched.stack_routes()
             || !settled.has_element(el)
         {
-            return;
+            return None;
         }
         // If settling the failure/outcome dispatched a recovery/fallback host
         // call that is still in-flight, do not falsely classify the control as
@@ -1381,38 +1599,24 @@ impl<'a> StoryExplorer<'a> {
             .iter()
             .any(|c| !before_ids.contains(&c.id.counter));
         if recovery_in_flight {
-            return;
+            return None;
         }
         if !self.try_consume_branch() {
-            return;
+            return None;
         }
         let before_ui = live_ui_snapshot(settled);
         let mut retry_branch = settled.clone();
         if retry_branch.tap_element(el).is_err() {
-            return;
+            return None;
         }
         let reissued = retry_branch.calls_made.len() > settled.calls_made.len();
         let changed_anything = reissued
             || has_imperative_settlement_effect(settled, &retry_branch)
             || live_ui_snapshot(&retry_branch) != before_ui;
         if changed_anything {
-            return;
+            return None;
         }
         let target_text = format_element_target(el);
-        let dedup = (
-            depth,
-            step_line,
-            "stuck_after_failure",
-            format!(
-                "{}:{}:{}:{outcome_code}",
-                Self::target_dedup_tag(call.target),
-                ext_name,
-                target_text
-            ),
-        );
-        if !self.seen_keys.insert(dedup) {
-            return;
-        }
         let tap_step = format!("tap {target_text}");
         let expect_step = format!("expect called {ext_name}");
         let repro = format_repro_test(
@@ -1424,25 +1628,65 @@ impl<'a> StoryExplorer<'a> {
             call_checked_prefix,
             &[outcome_step.to_owned(), tap_step, expect_step],
         );
-        if verify_failing_repro(self.built, &repro, self.compile_repro) {
-            self.findings.push(ExploreFinding {
-                test: self.test.name.clone(),
-                file: self.test.file.clone(),
-                line: step_line,
-                depth,
-                summary: format!(
-                    "control `{}` is stuck after `{ext_name}` settles `{outcome_code}` (retrying does nothing)",
-                    el.id
-                ),
-                kind: ExploreFindingKind::StuckAfterFailure {
-                    extern_name: ext_name.to_owned(),
-                    control_id: el.id.clone(),
-                    code: outcome_code.to_owned(),
-                },
-                repro_test: repro,
-                repro_verified: true,
-            });
+        verify_failing_repro(self.built, &repro, self.compile_repro)
+            .then(|| (outcome_code.to_owned(), repro))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_stuck_finding(
+        &mut self,
+        call: PendingCall,
+        depth: usize,
+        step_line: u32,
+        ext_name: &str,
+        prefix_lines: &[String],
+        el: &Element,
+        dedup_group: &str,
+        verified: Vec<(String, String)>,
+    ) {
+        let Some((primary_code, primary_repro)) = verified.first().cloned() else {
+            return;
+        };
+        let target_text = format_element_target(el);
+        let dedup = (
+            depth,
+            step_line,
+            "stuck_after_failure",
+            format!(
+                "{}:{}:{}:{dedup_group}:{}",
+                Self::target_dedup_tag(call.target),
+                ext_name,
+                target_text,
+                prefix_lines.join("\n")
+            ),
+        );
+        if !self.seen_keys.insert(dedup) {
+            return;
         }
+        let codes: Vec<String> = verified.into_iter().map(|(code, _)| code).collect();
+        let codes_str = format_codes_summary(&codes);
+        let category = ExploreCategory::StuckAfterFailure;
+        self.findings.push(ExploreFinding {
+            test: self.test.name.clone(),
+            file: self.test.file.clone(),
+            line: step_line,
+            depth,
+            severity: category.severity(),
+            category,
+            trigger: ExploreTrigger::UserAction,
+            codes,
+            summary: format!(
+                "control `{}` is stuck after `{ext_name}` settles {codes_str} (retrying does nothing)",
+                el.id
+            ),
+            kind: ExploreFindingKind::StuckAfterFailure {
+                extern_name: ext_name.to_owned(),
+                control_id: el.id.clone(),
+                code: primary_code,
+            },
+            repro_test: primary_repro,
+            repro_verified: true,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1461,6 +1705,7 @@ impl<'a> StoryExplorer<'a> {
         let new_calls: Vec<PendingCall> = collect_pending_calls(branch)
             .into_iter()
             .filter(|c| !before_ids.contains(&c.id.counter))
+            .filter(|c| !(self.options.only_mutations && matches!(c.target, PendingTarget::Read(_))))
             .collect();
         if new_calls.is_empty() {
             return;
@@ -1490,6 +1735,7 @@ impl<'a> StoryExplorer<'a> {
                 recovery_element,
                 recovery_expect_extern,
                 true,
+                false,
             );
         }
     }
@@ -1506,7 +1752,12 @@ impl<'a> StoryExplorer<'a> {
         trigger_element: Option<&Element>,
         retry_expect_extern: Option<&str>,
         triggered_by_user: bool,
+        direct_user_refresh: bool,
     ) {
+        if self.options.only_mutations && matches!(call.target, PendingTarget::Read(_)) {
+            return;
+        }
+
         let plan = self.built.loaded_plan();
         let ext_name = extern_name(plan, call.ext);
 
@@ -1522,10 +1773,22 @@ impl<'a> StoryExplorer<'a> {
             .map(|c| c.id.counter)
             .collect();
 
-        // Determine whether a Read should be checked for silent transport failure:
-        // Mutations are ALWAYS checked; Reads are checked when either user-triggered,
-        // answered/failed later in the story, or visibly observed while pending.
-        let check_silent_failure = match call.target {
+        let call_trigger = match call.target {
+            PendingTarget::Mutation(_) => ExploreTrigger::UserAction,
+            PendingTarget::Read(_) => {
+                if direct_user_refresh {
+                    ExploreTrigger::UserAction
+                } else {
+                    ExploreTrigger::BackgroundRead
+                }
+            }
+        };
+
+        // Eligibility gate for quiet background reads: reads that are not
+        // blocking and not direct user refreshes still surface `info`
+        // advisories when user-triggered, answered/failed later in the story,
+        // or visibly observed via `pending(read)`.
+        let read_advisory_eligible = match call.target {
             PendingTarget::Mutation(_) => true,
             PendingTarget::Read(_) => {
                 triggered_by_user
@@ -1535,11 +1798,22 @@ impl<'a> StoryExplorer<'a> {
             }
         };
 
-        // 1. Transport failures: `fails "offline"` (code 0) and `fails "timeout"` (code 1).
+        // 1. Transport failures: probe both `fails "offline"` (code 0) and
+        //    `fails "timeout"` (code 1) first so identical findings within
+        //    this single dispatched call collapse into one finding carrying
+        //    `codes: ["offline", "timeout"]`.
         let mut settled_failures: Vec<(&'static str, String, StandaloneSession<'_>)> = Vec::new();
+        let mut silent_candidates: Vec<(
+            &'static str,
+            String,
+            ExploreCategory,
+            Option<&'static str>,
+        )> = Vec::new();
+        let mut budget_exhausted = false;
         for (code_idx, code_name) in [(0usize, "offline"), (1usize, "timeout")] {
             if !self.try_consume_branch() {
-                return;
+                budget_exhausted = true;
+                break;
             }
             let mut branch = dispatched.clone();
             if branch.fail_call(call.ext, code_idx, "", "").is_err() {
@@ -1553,72 +1827,158 @@ impl<'a> StoryExplorer<'a> {
                     step_line,
                     &ext_name,
                     &format!("fails \"{code_name}\""),
+                    call_trigger,
+                    vec![code_name.to_owned()],
                     prefix_lines,
                     fail_step,
                     fault_code,
                 );
                 continue;
             }
-            settled_failures.push((code_name, fail_step.clone(), branch.clone()));
-            if check_silent_failure
-                && is_silent_transport_failure(dispatched, &branch, call.target)
-            {
-                let dedup = (
-                    depth,
-                    step_line,
-                    "silent_transport_failure",
-                    format!(
-                        "{}:{}:{code_name}",
-                        Self::target_dedup_tag(call.target),
-                        ext_name
-                    ),
-                );
-                if self.seen_keys.insert(dedup) {
-                    let repro = format_repro_test(
-                        &format!("explore: {} — {ext_name} fails {code_name}", self.test.name),
-                        &self.test.settings,
-                        prefix_lines,
-                        &[fail_step.clone()],
-                    );
-                    if verify_silent_failure_repro(
-                        self.built,
-                        &repro,
-                        call.target,
-                        self.compile_repro,
-                    ) {
-                        let target_name = call.target.name(plan);
-                        let target_kind = call.target.kind_str();
-                        self.findings.push(ExploreFinding {
-                            test: self.test.name.clone(),
-                            file: self.test.file.clone(),
-                            line: step_line,
-                            depth,
-                            summary: format!(
-                                "`{ext_name}` ({target_kind} `{target_name}`) fails \"{code_name}\" with no `else` effect, visible UI change, or reactive failure UI"
-                            ),
-                            kind: ExploreFindingKind::SilentTransportFailure {
-                                extern_name: ext_name.clone(),
-                                code: code_name.to_owned(),
-                                target_kind,
-                                target_name,
-                            },
-                            repro_test: repro,
-                            repro_verified: true,
-                        });
+            match call.target {
+                PendingTarget::Mutation(_) => {
+                    if is_silent_transport_failure(dispatched, &branch, call.target) {
+                        silent_candidates.push((
+                            code_name,
+                            fail_step.clone(),
+                            ExploreCategory::SilentMutationFailure,
+                            None,
+                        ));
+                    }
+                }
+                PendingTarget::Read(_) => {
+                    let blocking_reason = branch.blocking_read_reason();
+                    let is_blocking = blocking_reason.is_some() || direct_user_refresh;
+                    if is_blocking {
+                        if is_silent_transport_failure(dispatched, &branch, call.target) {
+                            silent_candidates.push((
+                                code_name,
+                                fail_step.clone(),
+                                ExploreCategory::BlockingReadFailure,
+                                blocking_reason,
+                            ));
+                        }
+                    } else if read_advisory_eligible
+                        && is_silent_transport_failure(dispatched, &branch, call.target)
+                    {
+                        silent_candidates.push((
+                            code_name,
+                            fail_step.clone(),
+                            ExploreCategory::QuietBackgroundRead,
+                            None,
+                        ));
                     }
                 }
             }
-            // Explore follow-up calls dispatched by `else` handlers up to `max_depth`,
-            // preserving the initiating control so deferred stuck-control probes run
-            // once the fallback/recovery call settles.
+            settled_failures.push((code_name, fail_step, branch));
+        }
+
+        // Collapse verified silent transport failures by category within this
+        // single dispatched call invocation.
+        let mut grouped_categories: Vec<ExploreCategory> = Vec::new();
+        for &(_, _, cat, _) in &silent_candidates {
+            if !grouped_categories.contains(&cat) {
+                grouped_categories.push(cat);
+            }
+        }
+        for category in grouped_categories {
+            let mut verified: Vec<(&'static str, String, Option<&'static str>)> = Vec::new();
+            for &(code_name, ref fail_step, cat, blocking_reason) in &silent_candidates {
+                if cat != category {
+                    continue;
+                }
+                let repro = format_repro_test(
+                    &format!("explore: {} — {ext_name} fails {code_name}", self.test.name),
+                    &self.test.settings,
+                    prefix_lines,
+                    &[fail_step.clone()],
+                );
+                if verify_silent_failure_repro(self.built, &repro, call.target, self.compile_repro) {
+                    verified.push((code_name, repro, blocking_reason));
+                }
+            }
+            let Some((primary_code, primary_repro, blocking_reason)) = verified.first().cloned()
+            else {
+                continue;
+            };
+            let dedup = (
+                depth,
+                step_line,
+                category.as_str(),
+                format!(
+                    "{}:{}:{}",
+                    Self::target_dedup_tag(call.target),
+                    ext_name,
+                    prefix_lines.join("\n")
+                ),
+            );
+            if !self.seen_keys.insert(dedup) {
+                continue;
+            }
+            let codes: Vec<String> = verified.iter().map(|(c, _, _)| (*c).to_owned()).collect();
+            let codes_str = format_codes_summary(&codes);
+            let target_name = call.target.name(plan);
+            let target_kind = call.target.kind_str();
+            let summary = match category {
+                ExploreCategory::SilentMutationFailure => format!(
+                    "`{ext_name}` ({target_kind} `{target_name}`) fails {codes_str} with no `else` effect, visible UI change, or reactive failure UI"
+                ),
+                ExploreCategory::BlockingReadFailure => match (blocking_reason, direct_user_refresh)
+                {
+                    (Some(reason), true) => format!(
+                        "`{ext_name}` ({target_kind} `{target_name}`) fails {codes_str} on direct user refresh and leaves {reason}"
+                    ),
+                    (Some(reason), false) => format!(
+                        "`{ext_name}` ({target_kind} `{target_name}`) fails {codes_str} silently and leaves {reason}"
+                    ),
+                    (None, _) => format!(
+                        "`{ext_name}` ({target_kind} `{target_name}`) fails {codes_str} silently on direct user refresh"
+                    ),
+                },
+                ExploreCategory::QuietBackgroundRead => format!(
+                    "`{ext_name}` ({target_kind} `{target_name}`) fails {codes_str} quietly while the active screen retains fallback content and usable controls"
+                ),
+                _ => format!(
+                    "`{ext_name}` ({target_kind} `{target_name}`) fails {codes_str} silently"
+                ),
+            };
+            self.findings.push(ExploreFinding {
+                test: self.test.name.clone(),
+                file: self.test.file.clone(),
+                line: step_line,
+                depth,
+                severity: category.severity(),
+                category,
+                trigger: call_trigger,
+                codes,
+                summary,
+                kind: ExploreFindingKind::SilentTransportFailure {
+                    extern_name: ext_name.clone(),
+                    code: primary_code.to_owned(),
+                    target_kind,
+                    target_name,
+                },
+                repro_test: primary_repro,
+                repro_verified: true,
+            });
+        }
+
+        if budget_exhausted {
+            return;
+        }
+
+        // Explore follow-up calls dispatched by `else` handlers up to `max_depth`,
+        // preserving the initiating control so deferred stuck-control probes run
+        // once the fallback/recovery call settles.
+        for (_, fail_step, branch) in &settled_failures {
             self.explore_followup_calls(
-                &branch,
+                branch,
                 &before_ids,
                 depth,
                 step_line,
                 prefix_lines,
                 call_checked_prefix,
-                &fail_step,
+                fail_step,
                 trigger_element,
                 Some(retry_expect_extern.unwrap_or(ext_name.as_str())),
             );
@@ -1658,10 +2018,11 @@ impl<'a> StoryExplorer<'a> {
                         step_line,
                         "duplicate_call_while_pending",
                         format!(
-                            "{}:{}:{}",
+                            "{}:{}:{}:{}",
                             Self::target_dedup_tag(call.target),
                             ext_name,
-                            target_text
+                            target_text,
+                            prefix_lines.join("\n")
                         ),
                     );
                     if self.seen_keys.insert(dedup) {
@@ -1688,11 +2049,16 @@ impl<'a> StoryExplorer<'a> {
                             &extra,
                         );
                         if verify_failing_repro(self.built, &repro, self.compile_repro) {
+                            let category = ExploreCategory::DuplicateCallWhilePending;
                             self.findings.push(ExploreFinding {
                                 test: self.test.name.clone(),
                                 file: self.test.file.clone(),
                                 line: step_line,
                                 depth,
+                                severity: category.severity(),
+                                category,
+                                trigger: ExploreTrigger::UserAction,
+                                codes: Vec::new(),
                                 summary: format!(
                                     "tapping `{}` again while `{ext_name}` is pending triggers a duplicate call",
                                     el.id
@@ -1710,22 +2076,36 @@ impl<'a> StoryExplorer<'a> {
             }
         }
 
-        // 3. Retry-tap after transport failures (offline & timeout) to detect stuck controls.
+        // 3. Retry-tap after transport failures (offline & timeout) to detect
+        //    stuck controls, collapsing identical offline/timeout stuck findings
+        //    into one finding carrying `codes: ["offline", "timeout"]`.
         let expect_ext = retry_expect_extern.unwrap_or(ext_name.as_str());
         if let (PendingTarget::Mutation(_), Some(el)) = (call.target, trigger_element) {
+            let mut stuck_verified: Vec<(String, String)> = Vec::new();
             for (code_name, fail_step, settled) in &settled_failures {
-                self.probe_retry_after_outcome(
+                if let Some(hit) = self.probe_retry_stuck_candidate(
                     dispatched,
                     settled,
                     &before_ids,
-                    call,
-                    depth,
-                    step_line,
                     expect_ext,
                     call_checked_prefix,
                     el,
                     fail_step,
                     code_name,
+                ) {
+                    stuck_verified.push(hit);
+                }
+            }
+            if !stuck_verified.is_empty() {
+                self.record_stuck_finding(
+                    call,
+                    depth,
+                    step_line,
+                    expect_ext,
+                    prefix_lines,
+                    el,
+                    "transport",
+                    stuck_verified,
                 );
             }
         }
@@ -1771,6 +2151,8 @@ impl<'a> StoryExplorer<'a> {
                         step_line,
                         &ext_name,
                         &outcome.summary,
+                        call_trigger,
+                        Vec::new(),
                         prefix_lines,
                         answer_step,
                         fault_code,
@@ -1781,19 +2163,26 @@ impl<'a> StoryExplorer<'a> {
                 // Probe retry recovery after canceled enum outcomes (e.g. `status="canceled"`).
                 if outcome.is_canceled
                     && let (PendingTarget::Mutation(_), Some(el)) = (call.target, trigger_element)
-                {
-                    self.probe_retry_after_outcome(
+                    && let Some(hit) = self.probe_retry_stuck_candidate(
                         dispatched,
                         &enum_branch,
                         &before_ids,
-                        call,
-                        depth,
-                        step_line,
                         expect_ext,
                         call_checked_prefix,
                         el,
                         &answer_step,
                         "canceled",
+                    )
+                {
+                    self.record_stuck_finding(
+                        call,
+                        depth,
+                        step_line,
+                        expect_ext,
+                        prefix_lines,
+                        el,
+                        &format!("canceled:{}", outcome.summary),
+                        vec![hit],
                     );
                 }
 
@@ -1944,8 +2333,15 @@ fn explore_story(
                 | Act::Type { .. }
                 | Act::Slide { .. }
                 | Act::Select { .. }
+                | Act::Swipe
+                | Act::SwipeBack
                 | Act::SwipeElement { .. }
+                | Act::Flick { .. }
+                | Act::Scroll { .. }
                 | Act::ScrollTo { .. }
+                | Act::Drag { .. }
+                | Act::PullSheet { .. }
+                | Act::Back
         );
         let prefix_lines =
             extract_prefix_lines_with_checkpoints(source, test, written.span.end.line, &[], "");
@@ -1973,6 +2369,7 @@ fn explore_story(
                 &call_checked_prefix,
                 trigger_element,
                 None,
+                triggered_by_user,
                 triggered_by_user,
             );
         }

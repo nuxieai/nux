@@ -1495,6 +1495,78 @@ impl<'a> StandaloneSession<'a> {
         false
     }
 
+    /// Returns a human-readable blocking reason when the active top screen is
+    /// unusable after a silent resource read failure: no active screen on the
+    /// stack, completely empty visible text, or all live interactive controls
+    /// disabled.
+    pub(crate) fn blocking_read_reason(&self) -> Option<&'static str> {
+        const PROP_TEXT_RUN_TEXT: u16 = 268; // TextValueRunBase::textPropertyKey
+        const INTERACTIVE_EVENTS: &[&str] = &[
+            TAP,
+            CHANGE,
+            SUBMIT,
+            "swiperight",
+            "swipeleft",
+            "swipeup",
+            "swipedown",
+            primer_plan::DISMISS_EVENT,
+        ];
+
+        if self.ended().is_some() {
+            return None;
+        }
+        let Some((top_instance, components)) = self.live_top_components() else {
+            return Some("no active screen on the stack");
+        };
+        let Some(scene) = self.engine.scene(top_instance) else {
+            return Some("no visible text on the active screen");
+        };
+        let has_visible_text = scene.made.iter().any(|made| {
+            self.engine.live(top_instance, &made.at)
+                && made.properties.iter().any(|(prop, val)| {
+                    *prop == PROP_TEXT_RUN_TEXT
+                        && matches!(val, CommandValue::Text(s) if !s.trim().is_empty())
+                })
+        });
+        if !has_visible_text {
+            return Some("no visible text on the active screen");
+        }
+
+        let tables = self.plan.tables();
+        let mut total_controls = 0usize;
+        let mut disabled_controls = 0usize;
+        for (path, comp) in &components {
+            let mut objects: std::collections::BTreeSet<ObjectId> = std::collections::BTreeSet::new();
+            for island in &tables.islands {
+                if island.component == *comp
+                    && self.object_live_in(top_instance, path, *comp, island.object)
+                {
+                    objects.insert(island.object);
+                }
+            }
+            for handler in &tables.handlers {
+                if handler.component == *comp
+                    && tables
+                        .string(handler.event)
+                        .is_some_and(|ev| INTERACTIVE_EVENTS.contains(&ev))
+                    && self.object_live_in(top_instance, path, *comp, handler.object)
+                {
+                    objects.insert(handler.object);
+                }
+            }
+            for object in objects {
+                total_controls = total_controls.saturating_add(1);
+                if self.control_is_disabled(top_instance, path, *comp, object) {
+                    disabled_controls = disabled_controls.saturating_add(1);
+                }
+            }
+        }
+        if total_controls > 0 && disabled_controls == total_controls {
+            return Some("all interactive controls on the active screen are disabled");
+        }
+        None
+    }
+
     fn fire_object_handler(
         &mut self,
         instance: Instance,
