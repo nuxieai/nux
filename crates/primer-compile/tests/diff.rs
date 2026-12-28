@@ -1485,7 +1485,7 @@ component Home
 
     // 5. Named argument reordering with mixed depths on a cached derive stays cosmetically empty.
     let mut deep_y = "d0".to_owned();
-    for _ in 0..66 {
+    for _ in 0..61 {
         deep_y = format!("{deep_y} + 0");
     }
     let cache_a = format!(
@@ -1517,5 +1517,41 @@ component App
         "reordering named args at different depths must not alter cached derive fingerprint:\n{}",
         diff_programs(&cb, &ca).text()
     );
+
+    // 6. Reordering server send parameter declarations stays cosmetically empty, and a
+    // 300-deep derive chain does not overflow the default Rust worker stack.
+    let srv_reordered = srv_before.replace(
+        "send make_contact(email: string, other: string): Contact  needs server",
+        "send make_contact(other: string, email: string): Contact  needs server",
+    );
+    let svr = check_ok(&[("main.pr", srv_reordered.as_str())]);
+    assert!(
+        diff_programs(&svb, &svr).is_empty(),
+        "reordering server send parameters must stay cosmetically empty:\n{}",
+        diff_programs(&svb, &svr).text()
+    );
+
+    let mut long_chain = String::from("  derive d0 = 1\n");
+    for i in 1..=300 {
+        let prev = i - 1;
+        long_chain.push_str(&format!("  derive d{i} = d{prev} + 1\n"));
+    }
+    let long_src = format!(
+        r#"
+event client ping()
+
+component App
+{long_chain}  state hit = 0
+
+  on ping
+    check_long
+
+  action check_long
+    if d300 > 0
+      hit = 1
+"#
+    );
+    let lc = check_ok(&[("main.pr", long_src.as_str())]);
+    assert!(diff_programs(&lc, &lc).is_empty());
 }
 

@@ -2632,6 +2632,26 @@ impl<'a> Extractor<'a> {
             visited_steps,
             acc,
         );
+        let params = match of {
+            StepsOf::Extern(e) => self.extern_params(e),
+            StepsOf::Send(s) => self.send_params(s),
+        };
+        let mut named_args: Vec<(String, String)> = bound_params
+            .iter()
+            .enumerate()
+            .map(|(idx, val)| {
+                let name = params
+                    .get(idx)
+                    .map_or_else(|| format!("${idx}"), |f| f.name.text.clone());
+                (name, val.clone())
+            })
+            .collect();
+        named_args.sort_by(|a, b| a.0.cmp(&b.0));
+        let canonical_args = named_args
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let answer_fp = decl.answer.as_ref().map(|answer| {
             self.collect_expr_resource_needs(
                 self.checked.root,
@@ -2646,7 +2666,7 @@ impl<'a> Extractor<'a> {
                 &BTreeMap::new(),
                 answer,
             );
-            let effect = format!("steps_answer({body_name}({})={ans_fp})", bound_params.join(","));
+            let effect = format!("steps_answer({body_name}({canonical_args})={ans_fp})");
             if branch_path.is_empty() {
                 acc.guards.insert(effect);
             } else {
@@ -3725,9 +3745,12 @@ impl<'a> Extractor<'a> {
                 Read::Derive(idx) => {
                     if let Some(cached) = visited.derive_cache.get(&(comp_id, *idx)) {
                         cached.clone()
-                    } else if visited.derives.insert((comp_id, *idx)) {
+                    } else if visited.derives.len().saturating_add(visited.facts.len()) < 48
+                        && visited.derives.insert((comp_id, *idx))
+                    {
                         // Always normalize closed derive bodies from depth 0 so the
-                        // cached fingerprint never depends on caller traversal order.
+                        // cached fingerprint never depends on caller traversal order,
+                        // while capping nested declaration depth against stack overflow.
                         let res = comp.and_then(|c| c.derives.get(*idx)).map_or_else(
                             || "derive:?".to_owned(),
                             |d| {
@@ -3763,9 +3786,12 @@ impl<'a> Extractor<'a> {
                 Read::Fact(fid) => {
                     if let Some(cached) = visited.fact_cache.get(fid) {
                         cached.clone()
-                    } else if visited.facts.insert(*fid) {
+                    } else if visited.derives.len().saturating_add(visited.facts.len()) < 48
+                        && visited.facts.insert(*fid)
+                    {
                         // Always normalize closed fact bodies from depth 0 so the
-                        // cached fingerprint never depends on caller traversal order.
+                        // cached fingerprint never depends on caller traversal order,
+                        // while capping nested declaration depth against stack overflow.
                         let res = self.checked.facts.get(fid.0).map_or_else(
                             || "fact:?".to_owned(),
                             |f| {
@@ -4390,7 +4416,9 @@ impl<'a> Extractor<'a> {
                     if let Some(&cached) = visited.derive_hashes.get(&(comp_id, *idx)) {
                         mix(hash, b"DRV:");
                         mix(hash, &cached.to_le_bytes());
-                    } else if visited.derives.insert((comp_id, *idx)) {
+                    } else if visited.derives.len().saturating_add(visited.facts.len()) < 48
+                        && visited.derives.insert((comp_id, *idx))
+                    {
                         let mut dh = 0xcbf2_9ce4_8422_2325_u64;
                         if let Some(d) = comp.and_then(|c| c.derives.get(*idx)) {
                             self.hash_expr(
@@ -4434,7 +4462,9 @@ impl<'a> Extractor<'a> {
                     if let Some(&cached) = visited.fact_hashes.get(fid) {
                         mix(hash, b"FACT:");
                         mix(hash, &cached.to_le_bytes());
-                    } else if visited.facts.insert(*fid) {
+                    } else if visited.derives.len().saturating_add(visited.facts.len()) < 48
+                        && visited.facts.insert(*fid)
+                    {
                         let mut fh = 0xcbf2_9ce4_8422_2325_u64;
                         if let Some(f) = self.checked.facts.get(fid.0) {
                             self.hash_expr(
