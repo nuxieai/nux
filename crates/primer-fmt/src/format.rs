@@ -1570,7 +1570,14 @@ fn find_wrappable_group(
                             && !is_decl_param_open(tokens, i)
                             && only_rendered.chars().count() <= 24
                             && is_simple_packable_item(only, &only_rendered);
-                        (is_list_literal || (is_call && !is_short_simple_single_call_arg))
+                        let is_grouping_with_nested_group = open_m == "("
+                            && !is_call
+                            && only.iter().any(|t| {
+                                t.kind == TokKind::Mark && (t.text == "(" || t.text == "[")
+                            });
+                        (is_list_literal
+                            || is_grouping_with_nested_group
+                            || (is_call && !is_short_simple_single_call_arg))
                             && only_len < whole_len
                     }
                 } else {
@@ -1645,15 +1652,14 @@ fn is_simple_packable_item(item: &[RawToken], rendered: &str) -> bool {
     if is_simple_atom(item) {
         return true;
     }
-    if item.len() >= 3
-        && item[0].kind == TokKind::Name
-        && item[1].kind == TokKind::Mark
-        && item[1].text == "="
-        && is_simple_atom(&item[2..])
-    {
-        return true;
-    }
-    false
+    matches!(
+        item,
+        [name, eq, value @ ..]
+            if name.kind == TokKind::Name
+                && eq.kind == TokKind::Mark
+                && eq.text == "="
+                && is_simple_atom(value)
+    )
 }
 
 /// Whether a wrapped `(...)` or `[...]` group with `>= 2` items should be
