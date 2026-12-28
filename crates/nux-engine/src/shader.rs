@@ -1758,6 +1758,13 @@ impl ShaderTable {
         false
     }
 
+    /// Sweeps dead-canvas BindGroup and wrapped-view caches registered on the
+    /// active ORE context so pooled canvases evicted from `OffscreenTargetPool`
+    /// release their native GPU textures immediately even on culled surfaces.
+    pub fn sweep_dead_canvas_caches(&self) {
+        self.gpu_cache.sweep_dead_canvas_caches();
+    }
+
     /// Releases cached GPU render targets (front, feedback `prev`, multi-pass
     /// intermediates, depth buffer, child `ShaderPass` states, glyph states,
     /// and `ShaderEffect` layer capture canvas) for one shader instance.

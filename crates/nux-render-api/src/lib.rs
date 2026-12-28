@@ -95,7 +95,7 @@ pub use shader_hook_runner::{
     build_paint_quad_vertices, compute_glyph_uv, estimate_multipass_target_bytes,
     geometry_from_params, hook_pipeline_depth_stencil, hook_render_pass_depth_attachment,
     multipass_target_dimensions, pack_paint_meta_ubo, prewarm_builtin_scene3d_shaders,
-    prewarm_builtin_scene3d_shaders_for_samples,
+    prewarm_builtin_scene3d_shaders_for_samples, sweep_dead_canvas_bind_groups,
 };
 
 // C++ owns this counter on Artboard, but its SerializingFactory also advances

@@ -21,7 +21,8 @@
 //!    `(dx, dy)`, tints with shadow color, and composites sharp source over the
 //!    shadow in one pass.
 
-use std::rc::Rc;
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -40,12 +41,13 @@ use crate::authored_ore_shader::{ExactGpuCanvasShaderOccurrence, profile_for_tar
 use crate::model3d_runner::decode_builtin_verified_artifact;
 use crate::scene3d_runner::resolve_prewarm_ore;
 use crate::shader_hook_runner::{
-    BucketedTargetDecision, CachedCanvasSampleView, CapacityReusePolicy, OreResourceKey,
-    RetainedTarget, WeakRenderCanvas, apply_retained_target_decision,
+    BucketedTargetDecision, CachedCanvasSampleView, CapacityReusePolicy, DeadCanvasCacheSweeper,
+    OreResourceKey, RetainedTarget, WeakRenderCanvas, apply_retained_target_decision,
     can_cache_canvas_sample_views, can_cache_deferred_bg, deferred_token_live, ensure_ubo_pool,
     insert_cached_canvas_view, lookup_cached_canvas_view, make_ore_bind_group,
-    make_render_target_texture_and_view, ore_resource_key, plan_bucketed_target,
-    prune_cached_canvas_views, wrap_canvas_for_sampling,
+    make_render_target_texture_and_view, maybe_sweep_dead_canvas_bind_groups_for_frame,
+    ore_resource_key, plan_bucketed_target, prune_cached_canvas_views, register_canvas_bg_sweeper,
+    sweep_dead_canvas_bind_groups, wrap_canvas_for_sampling,
 };
 use crate::{
     ColorInt, Factory, GpuCanvasShaderArtifact, GpuCanvasShaderEntrySelection,
@@ -709,18 +711,40 @@ struct ScratchTex {
     shrink_streak: u16,
 }
 
+#[derive(Default)]
+struct FilterCanvasBgCache {
+    // Consumer-before-producer drop order:
+    // 1. Cached bind groups (reference UBOs, scratch views, wrapped canvas views)
+    cached_bind_groups: Vec<CachedFilterBgEntry>,
+    // 2. Wrapped source/scene canvas sample views (weak-keyed, zero pool pinning)
+    cached_canvas_views: Vec<CachedCanvasSampleView>,
+}
+
+impl DeadCanvasCacheSweeper for RefCell<FilterCanvasBgCache> {
+    fn sweep_dead_canvases(&self) {
+        if let Ok(mut cache) = self.try_borrow_mut() {
+            // Consumer-before-producer: drop dead-canvas bind groups before wrapped views.
+            cache
+                .cached_bind_groups
+                .retain(|entry| entry.canvas_weaks_alive());
+            cache
+                .cached_canvas_views
+                .retain(|entry| entry.canvas.strong_count() > 0);
+        }
+    }
+}
+
 /// Per-element retained output and intermediate scratch targets for CSS filters.
 #[derive(Default)]
 pub struct FilterSurfaceState {
     ore: Option<WeakOreContextHandle>,
     ore_format: Option<TextureFormat>,
     resources_commit_token: Option<Arc<AtomicBool>>,
+    bg_sweeper_registered: bool,
     // Consumer-before-producer drop order:
-    // 1. Cached bind groups (reference UBOs, scratch views, wrapped canvas views)
-    cached_bind_groups: Vec<CachedFilterBgEntry>,
-    // 2. Wrapped source/scene canvas sample views (weak-keyed, zero pool pinning)
-    cached_canvas_views: Vec<CachedCanvasSampleView>,
-    // 3. Retained output target, intermediate scratch textures, and UBO pool
+    // 1. Cached bind groups + wrapped canvas sample views (weakly registered on OreContext)
+    bg_cache: Rc<RefCell<FilterCanvasBgCache>>,
+    // 2. Retained output target, intermediate scratch textures, and UBO pool
     output: Option<RetainedTarget>,
     downsample_chain: Vec<ScratchTex>,
     ping_a: Option<ScratchTex>,
@@ -731,8 +755,11 @@ pub struct FilterSurfaceState {
 
 impl FilterSurfaceState {
     pub fn clear(&mut self) {
-        self.cached_bind_groups.clear();
-        self.cached_canvas_views.clear();
+        {
+            let mut bg = self.bg_cache.borrow_mut();
+            bg.cached_bind_groups.clear();
+            bg.cached_canvas_views.clear();
+        }
         self.output = None;
         self.downsample_chain.clear();
         self.ping_a = None;
@@ -742,6 +769,15 @@ impl FilterSurfaceState {
         self.ore = None;
         self.ore_format = None;
         self.resources_commit_token = None;
+        self.bg_sweeper_registered = false;
+    }
+
+    fn ensure_sweeper_registered(&mut self, ore: &OreContextHandle) {
+        if !self.bg_sweeper_registered {
+            let weak: Weak<dyn DeadCanvasCacheSweeper> = Rc::downgrade(&self.bg_cache) as _;
+            register_canvas_bg_sweeper(ore, weak);
+            self.bg_sweeper_registered = true;
+        }
     }
 
     fn ensure_ore(&mut self, ore: &OreContextHandle, format: TextureFormat) {
@@ -777,17 +813,18 @@ impl FilterSurfaceState {
             self.ore_format = ore_format;
             return;
         }
+        let mut bg = self.bg_cache.borrow_mut();
         if !can_cache_deferred_bg(is_recording, current_token) {
-            self.cached_bind_groups.clear();
-            self.cached_canvas_views.clear();
+            bg.cached_bind_groups.clear();
+            bg.cached_canvas_views.clear();
             return;
         }
-        self.cached_bind_groups.retain(|entry| {
+        bg.cached_bind_groups.retain(|entry| {
             entry.key.sampler == sampler_key
                 && deferred_token_live(entry.commit_token.as_ref(), effective_token)
                 && entry.canvas_weaks_alive()
         });
-        prune_cached_canvas_views(&mut self.cached_canvas_views, is_recording, current_token);
+        prune_cached_canvas_views(&mut bg.cached_canvas_views, is_recording, current_token);
     }
 
     /// Active rendered pixel dimensions inside `state.output`, if allocated.
@@ -829,8 +866,11 @@ impl FilterSurfaceState {
     /// Releases intermediate blur/drop-shadow scratch textures while keeping the
     /// retained `output` canvas intact.
     pub fn release_scratch(&mut self) {
-        self.cached_bind_groups.clear();
-        self.cached_canvas_views.clear();
+        {
+            let mut bg = self.bg_cache.borrow_mut();
+            bg.cached_bind_groups.clear();
+            bg.cached_canvas_views.clear();
+        }
         self.downsample_chain.clear();
         self.ping_a = None;
         self.ping_b = None;
@@ -998,6 +1038,15 @@ impl FilterGpuCache {
         self.ore = None;
         self.pipelines = None;
         self.pipelines_commit_token = None;
+    }
+
+    /// Sweeps dead-canvas BindGroup and sample-view caches registered on the
+    /// active `OreContext`, immediately releasing native GPU textures for
+    /// evicted pooled canvases even on culled or idle surfaces.
+    pub fn sweep_dead_canvas_caches(&self) {
+        if let Some(ore) = self.ore.as_ref().and_then(Weak::upgrade) {
+            sweep_dead_canvas_bind_groups(&ore);
+        }
     }
 
     #[inline]
@@ -1283,6 +1332,7 @@ impl FilterGpuCache {
             .canvas_content_host()
             .and_then(|h| h.borrow().deferred_frame_commit_token());
         let (_, target_format) = self.ensure_pipelines(&ore, current_token.as_ref())?;
+        maybe_sweep_dead_canvas_bind_groups_for_frame(&ore, current_token.as_ref());
         let (is_recording, can_cache_canvas_views) = {
             let ctx = ore.borrow();
             (
@@ -1490,8 +1540,9 @@ impl FilterGpuCache {
         }
 
         if let Some(view) = pending_canvas_view {
+            state.ensure_sweeper_registered(&ore);
             insert_cached_canvas_view(
-                &mut state.cached_canvas_views,
+                &mut state.bg_cache.borrow_mut().cached_canvas_views,
                 MAX_CACHED_FILTER_CANVAS_VIEWS,
                 source_canvas,
                 view,
@@ -1572,6 +1623,7 @@ impl FilterGpuCache {
             .canvas_content_host()
             .and_then(|h| h.borrow().deferred_frame_commit_token());
         let (_, target_format) = self.ensure_pipelines(&ore, current_token.as_ref())?;
+        maybe_sweep_dead_canvas_bind_groups_for_frame(&ore, current_token.as_ref());
         let (is_recording, can_cache_canvas_views) = {
             let ctx = ore.borrow();
             (
@@ -1685,8 +1737,9 @@ impl FilterGpuCache {
         }
 
         if let Some(view) = pending_canvas_view {
+            state.ensure_sweeper_registered(&ore);
             insert_cached_canvas_view(
-                &mut state.cached_canvas_views,
+                &mut state.bg_cache.borrow_mut().cached_canvas_views,
                 MAX_CACHED_FILTER_CANVAS_VIEWS,
                 scene_canvas,
                 view,
@@ -1738,7 +1791,7 @@ fn resolve_filter_canvas_input(
 ) -> Result<(FilterTexInput, Option<AnyResourceHandle>), String> {
     if bg_ctx.can_cache_canvas_views
         && let Some(hit) = lookup_cached_canvas_view(
-            &mut state.cached_canvas_views,
+            &mut state.bg_cache.borrow_mut().cached_canvas_views,
             canvas,
             bg_ctx.is_recording,
         )
@@ -1986,16 +2039,25 @@ fn run_filter_tex_pass(
             aux_view: aux_input.map(|a| ore_resource_key(&a.view)),
             sampler: ore_resource_key(sampler),
         };
-        if entry_cacheable
-            && let Some(pos) = state
+        let cached_bg = if entry_cacheable {
+            let mut bg_cache = state.bg_cache.borrow_mut();
+            if let Some(pos) = bg_cache
                 .cached_bind_groups
                 .iter()
                 .position(|e| e.key == bg_key)
-        {
-            if pos != 0 {
-                state.cached_bind_groups[..=pos].rotate_right(1);
+            {
+                if pos != 0 {
+                    bg_cache.cached_bind_groups[..=pos].rotate_right(1);
+                }
+                Some(bg_cache.cached_bind_groups[0].bind_group.clone())
+            } else {
+                None
             }
-            state.cached_bind_groups[0].bind_group.clone()
+        } else {
+            None
+        };
+        if let Some(bg) = cached_bg {
+            bg
         } else {
             let ubo_entries = [UBOEntry {
                 slot: 0,
@@ -2094,17 +2156,21 @@ fn run_filter_tex_pass(
         dst_backing_h,
     )?;
     if let Some(entry) = pending_entry {
-        if let Some(pos) = state
+        if entry.canvas_weaks.iter().any(Option::is_some) {
+            state.ensure_sweeper_registered(ore);
+        }
+        let mut bg_cache = state.bg_cache.borrow_mut();
+        if let Some(pos) = bg_cache
             .cached_bind_groups
             .iter()
             .position(|e| e.key == entry.key)
         {
-            state.cached_bind_groups.remove(pos);
+            bg_cache.cached_bind_groups.remove(pos);
         }
-        while state.cached_bind_groups.len() >= MAX_CACHED_FILTER_BGS {
-            state.cached_bind_groups.pop();
+        while bg_cache.cached_bind_groups.len() >= MAX_CACHED_FILTER_BGS {
+            bg_cache.cached_bind_groups.pop();
         }
-        state.cached_bind_groups.insert(0, entry);
+        bg_cache.cached_bind_groups.insert(0, entry);
     }
     Ok(())
 }
@@ -2382,6 +2448,8 @@ fn prepare_filter_targets(
         || (ping_b_req.is_none() && state.ping_b.is_some());
     if dropping_unused_scratch {
         state
+            .bg_cache
+            .borrow_mut()
             .cached_bind_groups
             .retain(|entry| !entry.uses_scratch_view());
     }
@@ -2486,6 +2554,8 @@ fn prepare_filter_targets(
         .any(|d| matches!(d, BucketedTargetDecision::Allocate { .. }));
     if reallocating_existing_scratch {
         state
+            .bg_cache
+            .borrow_mut()
             .cached_bind_groups
             .retain(|entry| !entry.uses_scratch_view());
     }
@@ -3669,6 +3739,34 @@ mod tests {
             wrap_canvas_sample: usize,
             draws: Rc<Cell<usize>>,
             next_id: u32,
+            last_canvas_tex_id: u32,
+            last_canvas_view_id: u32,
+            last_bg_id: u32,
+        }
+
+        struct RegisteredStream {
+            stream: nux_ore_metal::ore_cmd::ore_command_buffer::SharedOreCommandBuffer,
+            identity: usize,
+        }
+        impl RegisteredStream {
+            fn new() -> Self {
+                let stream = Rc::new(RefCell::new(
+                    nux_ore_metal::ore_cmd::ore_command_buffer::OreCommandBuffer::default(),
+                ));
+                let identity = stream.borrow().recorderIdentity();
+                nux_ore_metal::cmd::live_recorder_registry::register_recorder(identity);
+                Self { stream, identity }
+            }
+            fn take_destroyed_handles(&self) -> Vec<u32> {
+                let q = self.stream.borrow().destroyQueue().upgrade().unwrap();
+                let mut guard = q.lock().unwrap();
+                guard.drain(..).map(|d| d.handle).collect()
+            }
+        }
+        impl Drop for RegisteredStream {
+            fn drop(&mut self) {
+                nux_ore_metal::cmd::live_recorder_registry::unregister_recorder(self.identity);
+            }
         }
 
         struct BgSpyOre {
@@ -3676,6 +3774,7 @@ mod tests {
             target: ShaderTarget,
             recording: bool,
             stats: Rc<RefCell<SpyStats>>,
+            stream: nux_ore_metal::ore_cmd::ore_command_buffer::SharedOreCommandBuffer,
         }
         impl BgSpyOre {
             fn alloc(&self) -> u32 {
@@ -3719,7 +3818,7 @@ mod tests {
                 Some(
                     ResourceHandle::new_texture(
                         None,
-                        DeferredTexture::new(id, 1, None, None, desc),
+                        DeferredTexture::new(id, 1, Some(&self.stream), None, desc),
                     )
                     .erase(),
                 )
@@ -3732,7 +3831,14 @@ mod tests {
                 Some(
                     ResourceHandle::new(
                         None,
-                        DeferredTextureView::new(id, 1, None, None, desc.texture.cloned(), desc),
+                        DeferredTextureView::new(
+                            id,
+                            1,
+                            Some(&self.stream),
+                            None,
+                            desc.texture.cloned(),
+                            desc,
+                        ),
                     )
                     .erase(),
                 )
@@ -3769,11 +3875,18 @@ mod tests {
                     .map(|p| ResourceHandle::new(None, p).erase())
             }
             fn makeBindGroup(&mut self, desc: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
-                self.stats.borrow_mut().bind_groups += 1;
                 let id = self.alloc();
+                {
+                    let mut s = self.stats.borrow_mut();
+                    s.bind_groups += 1;
+                    s.last_bg_id = id;
+                }
                 Some(
-                    ResourceHandle::new(None, DeferredBindGroup::new(id, 1, None, None, desc))
-                        .erase(),
+                    ResourceHandle::new(
+                        None,
+                        DeferredBindGroup::new(id, 1, Some(&self.stream), None, desc),
+                    )
+                    .erase(),
                 )
             }
             fn beginRenderPass(
@@ -3800,7 +3913,8 @@ mod tests {
                     sampleCount: 1,
                     ..TextureDesc::default()
                 })?;
-                self.makeTextureViewImpl(&TextureViewDesc {
+                self.stats.borrow_mut().last_canvas_tex_id = ore_resource_key(&tex).deferred_handle;
+                let view = self.makeTextureViewImpl(&TextureViewDesc {
                     texture: Some(&tex),
                     dimension: TextureViewDimension::texture2D,
                     aspect: TextureAspect::all,
@@ -3808,7 +3922,9 @@ mod tests {
                     mipCount: 1,
                     baseLayer: 0,
                     layerCount: 1,
-                })
+                })?;
+                self.stats.borrow_mut().last_canvas_view_id = ore_resource_key(&view).deferred_handle;
+                Some(view)
             }
             #[allow(unsafe_code)]
             unsafe fn wrapCanvasTextureInfo(
@@ -4034,191 +4150,258 @@ mod tests {
             }
         }
 
-        let target = if cfg!(target_os = "ios")
-            && !cfg!(any(
-                feature = "builtin-shaders-all",
-                feature = "builtin-shaders-wgsl"
-            ))
-        {
-            ShaderTarget::msl
-        } else {
-            ShaderTarget::wgsl
-        };
-        let stats = Rc::new(RefCell::new(SpyStats::default()));
-        let ore: OreContextHandle = Rc::new(RefCell::new(BgSpyOre {
-            base: nux_ore_metal::new_context_backend_base(Features::default(), None),
-            target,
-            recording: true,
-            stats: Rc::clone(&stats),
-        }));
+        let (_, embedded_profiles) = expected_embedded_slice_and_profiles();
+        let non_vulkan_target = embedded_profiles.iter().find_map(|p| match p {
+            GpuCanvasShaderProfile::WebGpu => Some(ShaderTarget::wgsl),
+            GpuCanvasShaderProfile::TrustedAppleMetal => Some(ShaderTarget::msl),
+            GpuCanvasShaderProfile::WebGl2 => Some(ShaderTarget::glsl),
+            GpuCanvasShaderProfile::TrustedVulkanSpirV => None,
+        });
         let token_slot: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::new(RefCell::new(None));
         let host: crate::DeferredCanvasHostHandle = Rc::new(RefCell::new(TokenHost {
             token: Rc::clone(&token_slot),
         }));
-        let mut factory = TestFactory {
-            inner: crate::NullFactory,
-            ore: Rc::clone(&ore),
-            host: Rc::clone(&host),
-            next_canvas_id: 10,
-        };
-        let mut cache = FilterGpuCache::new();
-        let mut state = FilterSurfaceState::default();
-        let blur_shadow_spec = CssFilterSpec {
-            blur_px: 12.0,
-            color_matrix: ColorMatrix5x4::saturate(1.2),
-            drop_shadow: Some(DropShadowSpec {
-                offset_x_px: 2.0,
-                offset_y_px: 4.0,
-                blur_px: 6.0,
-                color: 0x8000_0000,
-            }),
-            min_decimation_k: 0,
-        };
-        let src_a = make_canvas(128, 128, 1001);
 
-        // 1. Sessionless deferred (recording=true, token=None) MUST NOT cache BGs or canvas views.
-        let _ = cache
-            .execute_element_filter(&mut factory, &mut state, &src_a, None, &blur_shadow_spec)
-            .expect("sessionless f0");
-        assert!(state.cached_bind_groups.is_empty());
-        assert!(state.cached_canvas_views.is_empty());
+        if let Some(target) = non_vulkan_target {
+            let drop_stream = RegisteredStream::new();
+            let stats = Rc::new(RefCell::new(SpyStats::default()));
+            let ore: OreContextHandle = Rc::new(RefCell::new(BgSpyOre {
+                base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+                target,
+                recording: true,
+                stats: Rc::clone(&stats),
+                stream: Rc::clone(&drop_stream.stream),
+            }));
+            let mut factory = TestFactory {
+                inner: crate::NullFactory,
+                ore: Rc::clone(&ore),
+                host: Rc::clone(&host),
+                next_canvas_id: 10,
+            };
+            let mut cache = FilterGpuCache::new();
+            let mut state = FilterSurfaceState::default();
+            let blur_shadow_spec = CssFilterSpec {
+                blur_px: 12.0,
+                color_matrix: ColorMatrix5x4::saturate(1.2),
+                drop_shadow: Some(DropShadowSpec {
+                    offset_x_px: 2.0,
+                    offset_y_px: 4.0,
+                    blur_px: 6.0,
+                    color: 0x8000_0000,
+                }),
+                min_decimation_k: 0,
+            };
+            let src_a = make_canvas(128, 128, 1001);
 
-        // 2. Cold Frame 0 with commit token: wraps src_a once and creates pass BGs.
-        let tok0 = Arc::new(AtomicBool::new(false));
-        *token_slot.borrow_mut() = Some(Arc::clone(&tok0));
-        let _ = cache
-            .execute_element_filter(&mut factory, &mut state, &src_a, None, &blur_shadow_spec)
-            .expect("cold f0");
-        assert_eq!(
-            Rc::strong_count(&src_a),
-            1,
-            "FilterSurfaceState must only hold Weak ref to pooled source canvas"
-        );
-        let bgs_after_f0 = stats.borrow().bind_groups;
-        let wraps_after_f0 = stats.borrow().wrap_canvas_sample;
-        let draws_after_f0 = stats.borrow().draws.get();
-        assert!(bgs_after_f0 > 0);
-        assert!(draws_after_f0 > 0);
-
-        // 3. Abandon Frame 0 (tok0 stays false) -> Frame 1 MUST evict & rebuild all BGs and views!
-        let tok1 = Arc::new(AtomicBool::new(false));
-        *token_slot.borrow_mut() = Some(Arc::clone(&tok1));
-        let _ = cache
-            .execute_element_filter(&mut factory, &mut state, &src_a, None, &blur_shadow_spec)
-            .expect("retry f1");
-        assert!(
-            stats.borrow().bind_groups > bgs_after_f0,
-            "abandoned deferred frame must rebuild filter bind groups"
-        );
-        assert!(
-            stats.borrow().wrap_canvas_sample > wraps_after_f0,
-            "abandoned deferred frame must re-wrap source canvas"
-        );
-
-        // 4. Commit Frame 1 (`tok1 = true`) -> warm Frames 2..5 hit cache with ZERO BGs and ZERO wraps!
-        tok1.store(true, Ordering::Release);
-        let bgs_warm_base = stats.borrow().bind_groups;
-        let wraps_warm_base = stats.borrow().wrap_canvas_sample;
-        let draws_warm_base = stats.borrow().draws.get();
-        for _ in 0..4 {
-            let tok_w = Arc::new(AtomicBool::new(false));
-            *token_slot.borrow_mut() = Some(Arc::clone(&tok_w));
+            // 1. Sessionless deferred (recording=true, token=None) MUST NOT cache BGs or canvas views.
             let _ = cache
                 .execute_element_filter(&mut factory, &mut state, &src_a, None, &blur_shadow_spec)
-                .expect("warm frame");
-            tok_w.store(true, Ordering::Release);
+                .expect("sessionless f0");
+            assert!(state.bg_cache.borrow().cached_bind_groups.is_empty());
+            assert!(state.bg_cache.borrow().cached_canvas_views.is_empty());
+
+            // 2. Cold Frame 0 with commit token: wraps src_a once and creates pass BGs.
+            let tok0 = Arc::new(AtomicBool::new(false));
+            *token_slot.borrow_mut() = Some(Arc::clone(&tok0));
+            let _ = cache
+                .execute_element_filter(&mut factory, &mut state, &src_a, None, &blur_shadow_spec)
+                .expect("cold f0");
             assert_eq!(
                 Rc::strong_count(&src_a),
                 1,
-                "warm cache hits must never pin pooled source canvas"
+                "FilterSurfaceState must only hold Weak ref to pooled source canvas"
             );
-        }
-        assert_eq!(
-            stats.borrow().bind_groups,
-            bgs_warm_base,
-            "steady-state warm FilterRunner frames must allocate 0 new BindGroups"
-        );
-        assert_eq!(
-            stats.borrow().wrap_canvas_sample,
-            wraps_warm_base,
-            "steady-state warm FilterRunner frames must do 0 source canvas wraps"
-        );
-        assert!(
-            stats.borrow().draws.get() > draws_warm_base,
-            "warm FilterRunner frames must still execute draws"
-        );
+            let bgs_after_f0 = stats.borrow().bind_groups;
+            let wraps_after_f0 = stats.borrow().wrap_canvas_sample;
+            let draws_after_f0 = stats.borrow().draws.get();
+            assert!(bgs_after_f0 > 0);
+            assert!(draws_after_f0 > 0);
 
-        // 5. Replacing/dropping source canvas and resizing scratch targets invalidates cleanly!
-        let src_b = make_canvas(256, 256, 1002);
-        let tok_resize = Arc::new(AtomicBool::new(false));
-        *token_slot.borrow_mut() = Some(Arc::clone(&tok_resize));
-        let _ = cache
-            .execute_element_filter(&mut factory, &mut state, &src_b, None, &blur_shadow_spec)
-            .expect("resized f");
-        tok_resize.store(true, Ordering::Release);
-        assert!(
-            stats.borrow().bind_groups > bgs_warm_base,
-            "resized/replaced source canvas must rebuild BindGroups cleanly"
-        );
-        drop(src_a);
-        let tok_after_drop = Arc::new(AtomicBool::new(false));
-        *token_slot.borrow_mut() = Some(Arc::clone(&tok_after_drop));
-        let bgs_before_b_warm = stats.borrow().bind_groups;
-        let _ = cache
-            .execute_element_filter(&mut factory, &mut state, &src_b, None, &blur_shadow_spec)
-            .expect("warm src_b");
-        tok_after_drop.store(true, Ordering::Release);
-        assert_eq!(
-            stats.borrow().bind_groups,
-            bgs_before_b_warm,
-            "warm frame after pruning dropped canvas must hit src_b cache with 0 BGs"
-        );
-        assert_eq!(
-            state.cached_canvas_views.len(),
-            1,
-            "dropped canvas weak view must be pruned immediately"
-        );
-
-        // 6. Strict LRU bounds under churn (30 distinct canvases) + clean scratch/teardown drop!
-        let cm_only = CssFilterSpec {
-            blur_px: 0.0,
-            color_matrix: ColorMatrix5x4::brightness(1.1),
-            drop_shadow: None,
-            min_decimation_k: 0,
-        };
-        let mut live_canvases = Vec::new();
-        for i in 0..30usize {
-            let c = make_canvas(64, 64, 2000 + i);
-            let tok = Arc::new(AtomicBool::new(false));
-            *token_slot.borrow_mut() = Some(Arc::clone(&tok));
+            // 3. Abandon Frame 0 (tok0 stays false) -> Frame 1 MUST evict & rebuild all BGs and views!
+            let tok1 = Arc::new(AtomicBool::new(false));
+            *token_slot.borrow_mut() = Some(Arc::clone(&tok1));
             let _ = cache
-                .execute_element_filter(&mut factory, &mut state, &c, None, &cm_only)
-                .expect("churn");
-            tok.store(true, Ordering::Release);
-            live_canvases.push(c);
-            assert!(state.cached_canvas_views.len() <= MAX_CACHED_FILTER_CANVAS_VIEWS);
-            assert!(state.cached_bind_groups.len() <= MAX_CACHED_FILTER_BGS);
-        }
-        state.release_scratch();
-        assert!(state.cached_bind_groups.is_empty());
-        assert!(state.cached_canvas_views.is_empty());
-        state.clear();
-        assert!(state.output_canvas().is_none());
+                .execute_element_filter(&mut factory, &mut state, &src_a, None, &blur_shadow_spec)
+                .expect("retry f1");
+            assert!(
+                stats.borrow().bind_groups > bgs_after_f0,
+                "abandoned deferred frame must rebuild filter bind groups"
+            );
+            assert!(
+                stats.borrow().wrap_canvas_sample > wraps_after_f0,
+                "abandoned deferred frame must re-wrap source canvas"
+            );
 
-        // 7. Vulkan (`ShaderTarget::spirv`): never caches canvas sample views (preserving
+            // 4. Commit Frame 1 (`tok1 = true`) -> warm Frames 2..5 hit cache with ZERO BGs and ZERO wraps!
+            tok1.store(true, Ordering::Release);
+            let bgs_warm_base = stats.borrow().bind_groups;
+            let wraps_warm_base = stats.borrow().wrap_canvas_sample;
+            let draws_warm_base = stats.borrow().draws.get();
+            for _ in 0..4 {
+                let tok_w = Arc::new(AtomicBool::new(false));
+                *token_slot.borrow_mut() = Some(Arc::clone(&tok_w));
+                let _ = cache
+                    .execute_element_filter(&mut factory, &mut state, &src_a, None, &blur_shadow_spec)
+                    .expect("warm frame");
+                tok_w.store(true, Ordering::Release);
+                assert_eq!(
+                    Rc::strong_count(&src_a),
+                    1,
+                    "warm cache hits must never pin pooled source canvas"
+                );
+            }
+            assert_eq!(
+                stats.borrow().bind_groups,
+                bgs_warm_base,
+                "steady-state warm FilterRunner frames must allocate 0 new BindGroups"
+            );
+            assert_eq!(
+                stats.borrow().wrap_canvas_sample,
+                wraps_warm_base,
+                "steady-state warm FilterRunner frames must do 0 source canvas wraps"
+            );
+            assert!(
+                stats.borrow().draws.get() > draws_warm_base,
+                "warm FilterRunner frames must still execute draws"
+            );
+
+            // 5. Replacing/dropping source canvas and resizing scratch targets invalidates cleanly!
+            let src_b = make_canvas(256, 256, 1002);
+            let tok_resize = Arc::new(AtomicBool::new(false));
+            *token_slot.borrow_mut() = Some(Arc::clone(&tok_resize));
+            let _ = cache
+                .execute_element_filter(&mut factory, &mut state, &src_b, None, &blur_shadow_spec)
+                .expect("resized f");
+            tok_resize.store(true, Ordering::Release);
+            assert!(
+                stats.borrow().bind_groups > bgs_warm_base,
+                "resized/replaced source canvas must rebuild BindGroups cleanly"
+            );
+            drop(src_a);
+            let tok_after_drop = Arc::new(AtomicBool::new(false));
+            *token_slot.borrow_mut() = Some(Arc::clone(&tok_after_drop));
+            let bgs_before_b_warm = stats.borrow().bind_groups;
+            let _ = cache
+                .execute_element_filter(&mut factory, &mut state, &src_b, None, &blur_shadow_spec)
+                .expect("warm src_b");
+            tok_after_drop.store(true, Ordering::Release);
+            assert_eq!(
+                stats.borrow().bind_groups,
+                bgs_before_b_warm,
+                "warm frame after pruning dropped canvas must hit src_b cache with 0 BGs"
+            );
+            assert_eq!(
+                state.bg_cache.borrow().cached_canvas_views.len(),
+                1,
+                "dropped canvas weak view must be pruned immediately"
+            );
+
+            // 6. Culled/idle FilterSurfaceState eviction safety: dropping a pooled source canvas
+            //    while the caching surface never executes again MUST release BindGroup ->
+            //    TextureView -> native Texture immediately on sweep AND on sibling execution!
+            let cm_only = CssFilterSpec {
+                blur_px: 0.0,
+                color_matrix: ColorMatrix5x4::brightness(1.1),
+                drop_shadow: None,
+                min_decimation_k: 0,
+            };
+            let mut culled_state = FilterSurfaceState::default();
+            let culled_src = make_canvas(96, 96, 1501);
+            let tok_c0 = Arc::new(AtomicBool::new(false));
+            *token_slot.borrow_mut() = Some(Arc::clone(&tok_c0));
+            let _ = cache
+                .execute_element_filter(&mut factory, &mut culled_state, &culled_src, None, &cm_only)
+                .expect("culled filter f0");
+            tok_c0.store(true, Ordering::Release);
+            let (culled_bg_id, culled_view_id, culled_tex_id) = {
+                let s = stats.borrow();
+                (s.last_bg_id, s.last_canvas_view_id, s.last_canvas_tex_id)
+            };
+            let _ = drop_stream.take_destroyed_handles();
+            drop(culled_src);
+            sweep_dead_canvas_bind_groups(&ore);
+            let destroyed = drop_stream.take_destroyed_handles();
+            let bg_pos = destroyed.iter().position(|&h| h == culled_bg_id);
+            let view_pos = destroyed.iter().position(|&h| h == culled_view_id);
+            let tex_pos = destroyed.iter().position(|&h| h == culled_tex_id);
+            assert!(
+                bg_pos.is_some() && view_pos.is_some() && tex_pos.is_some(),
+                "sweep must immediately release culled filter surface bg/view/tex; destroyed={destroyed:?}"
+            );
+            assert!(
+                bg_pos.unwrap() < view_pos.unwrap() && view_pos.unwrap() < tex_pos.unwrap(),
+                "dead-canvas sweep must drop BindGroup -> TextureView -> Texture in order; destroyed={destroyed:?}"
+            );
+            assert!(culled_state.bg_cache.borrow().cached_bind_groups.is_empty());
+            assert!(culled_state.bg_cache.borrow().cached_canvas_views.is_empty());
+
+            // Also verify auto-sweep when a sibling filter executes on the next frame!
+            let culled_src2 = make_canvas(96, 96, 1502);
+            let tok_c1 = Arc::new(AtomicBool::new(false));
+            *token_slot.borrow_mut() = Some(Arc::clone(&tok_c1));
+            let _ = cache
+                .execute_element_filter(&mut factory, &mut culled_state, &culled_src2, None, &cm_only)
+                .expect("culled filter f1");
+            tok_c1.store(true, Ordering::Release);
+            let (culled_bg_id2, culled_view_id2, culled_tex_id2) = {
+                let s = stats.borrow();
+                (s.last_bg_id, s.last_canvas_view_id, s.last_canvas_tex_id)
+            };
+            let _ = drop_stream.take_destroyed_handles();
+            drop(culled_src2);
+            let tok_sib = Arc::new(AtomicBool::new(false));
+            *token_slot.borrow_mut() = Some(Arc::clone(&tok_sib));
+            let _ = cache
+                .execute_element_filter(&mut factory, &mut state, &src_b, None, &blur_shadow_spec)
+                .expect("sibling filter");
+            tok_sib.store(true, Ordering::Release);
+            let destroyed2 = drop_stream.take_destroyed_handles();
+            assert!(
+                destroyed2.contains(&culled_bg_id2)
+                    && destroyed2.contains(&culled_view_id2)
+                    && destroyed2.contains(&culled_tex_id2),
+                "sibling filter on next frame must auto-sweep culled filter surface's dead canvas backing"
+            );
+
+            // 7. Strict LRU bounds under churn (30 distinct canvases) + clean scratch/teardown drop!
+            let mut live_canvases = Vec::new();
+            for i in 0..30usize {
+                let c = make_canvas(64, 64, 2000 + i);
+                let tok = Arc::new(AtomicBool::new(false));
+                *token_slot.borrow_mut() = Some(Arc::clone(&tok));
+                let _ = cache
+                    .execute_element_filter(&mut factory, &mut state, &c, None, &cm_only)
+                    .expect("churn");
+                tok.store(true, Ordering::Release);
+                live_canvases.push(c);
+                assert!(state.bg_cache.borrow().cached_canvas_views.len() <= MAX_CACHED_FILTER_CANVAS_VIEWS);
+                assert!(state.bg_cache.borrow().cached_bind_groups.len() <= MAX_CACHED_FILTER_BGS);
+            }
+            state.release_scratch();
+            assert!(state.bg_cache.borrow().cached_bind_groups.is_empty());
+            assert!(state.bg_cache.borrow().cached_canvas_views.is_empty());
+            state.clear();
+            assert!(state.output_canvas().is_none());
+        }
+
+        // 8. Vulkan (`ShaderTarget::spirv`): never caches canvas sample views (preserving
         //    `prepareForFragmentShaderRead`), while still caching internal scratch BGs!
-        if cfg!(any(
-            feature = "builtin-shaders-all",
-            all(not(target_arch = "wasm32"), not(target_os = "ios"))
-        )) {
+        if embedded_profiles.contains(&GpuCanvasShaderProfile::TrustedVulkanSpirV) {
+            let vk_stream = RegisteredStream::new();
             let vk_stats = Rc::new(RefCell::new(SpyStats::default()));
             let vk_ore: OreContextHandle = Rc::new(RefCell::new(BgSpyOre {
                 base: nux_ore_metal::new_context_backend_base(Features::default(), None),
                 target: ShaderTarget::spirv,
                 recording: true,
                 stats: Rc::clone(&vk_stats),
+                stream: Rc::clone(&vk_stream.stream),
             }));
-            factory.ore = Rc::clone(&vk_ore);
+            let mut factory = TestFactory {
+                inner: crate::NullFactory,
+                ore: Rc::clone(&vk_ore),
+                host: Rc::clone(&host),
+                next_canvas_id: 100,
+            };
             let mut vk_cache = FilterGpuCache::new();
             let mut vk_state = FilterSurfaceState::default();
             let blur_only = CssFilterSpec {
@@ -4237,7 +4420,7 @@ mod tests {
             let vk_bgs_f0 = vk_stats.borrow().bind_groups;
             let vk_wraps_f0 = vk_stats.borrow().wrap_canvas_sample;
             assert!(vk_bgs_f0 >= 3, "blur k>=1 uses >=3 passes");
-            assert!(vk_state.cached_canvas_views.is_empty());
+            assert!(vk_state.bg_cache.borrow().cached_canvas_views.is_empty());
 
             let tok_vk1 = Arc::new(AtomicBool::new(false));
             *token_slot.borrow_mut() = Some(Arc::clone(&tok_vk1));

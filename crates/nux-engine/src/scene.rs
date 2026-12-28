@@ -2710,6 +2710,8 @@ impl Scene {
             self.shaders.release_asleep_targets(&self.tree);
             self.filters.release_asleep_targets(&self.tree);
             self.draw_order.clear_target_pool();
+            self.filters.sweep_dead_canvas_caches();
+            self.shaders.sweep_dead_canvas_caches();
             if self.scene3d.release_sleeping_targets(&self.tree) {
                 self.drain_scene3d_events_ordered();
                 self.revision = self.revision.saturating_add(1);
@@ -6738,6 +6740,9 @@ impl Scene {
             renderer,
             factory,
         );
+        if let Some(ore) = factory.ore() {
+            nux_render_api::sweep_dead_canvas_bind_groups(&ore);
+        }
         FrameDrawStats {
             shapes,
             texts,
@@ -6762,7 +6767,7 @@ impl Scene {
             .shapes
             .rebuild_dirty(&self.tree, &self.transforms, &self.rigs, factory);
         let texts = self.texts.rebuild_dirty(factory);
-        let draw = self.draw_order.draw_into_backdrop_root(
+        let result = self.draw_order.draw_into_backdrop_root(
             backdrop,
             &self.tree,
             &self.transforms,
@@ -6779,7 +6784,11 @@ impl Scene {
             &self.input,
             &self.flights,
             factory,
-        )?;
+        );
+        if let Some(ore) = factory.ore() {
+            nux_render_api::sweep_dead_canvas_bind_groups(&ore);
+        }
+        let draw = result?;
         Ok(FrameDrawStats {
             shapes,
             texts,
@@ -9308,6 +9317,8 @@ impl Scene {
                         self.shaders.release_asleep_targets(&self.tree);
                         self.filters.release_asleep_targets(&self.tree);
                         self.draw_order.clear_target_pool();
+                        self.filters.sweep_dead_canvas_caches();
+                        self.shaders.sweep_dead_canvas_caches();
                         if self.scene3d.release_sleeping_targets(&self.tree) {
                             self.drain_scene3d_events_ordered();
                             self.revision = self.revision.saturating_add(1);
