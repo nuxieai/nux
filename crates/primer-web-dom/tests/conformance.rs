@@ -1467,6 +1467,64 @@ component Second
     assert!(custom_bundle.styles_css.contains("@keyframes pr-kf-f0"));
 }
 
+#[test]
+fn e_presented_and_generalized_presentationend_emit_reactive_settled_entries_js() {
+    // Route using `e.presented` WITHOUT `presentationend=` must still wire `onPresentationEnd` + `settledEntries`.
+    let bare_pr = r##"routes nav
+  pack "/"
+
+event client opened()
+
+component App
+  state reduced = false
+  on opened
+    begin
+  action begin
+    nav = push(nav, path("pack"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "pack"
+        Pack(presented=e.presented, active=(e.presented and not reduced)) presentation="cover"
+
+component Pack
+  props
+    presented: boolean
+    active: boolean
+  view
+    column
+      if presented
+        text "live"
+      else
+        text "rising"
+      if active
+        text "active"
+"##;
+    let bare_plan = compile_source(&[("main.pr", bare_pr)], "main");
+    let bare_bundle = compile_plan(&bare_plan).expect("e.presented without presentationend= compiles to web DOM");
+    assert!(bare_bundle.module_js.contains("const settledEntries ="));
+    assert!(bare_bundle.module_js.contains("const isEntryPresented ="));
+    assert!(bare_bundle.module_js.contains("const markEntryPresented ="));
+    assert!(bare_bundle.module_js.contains("isEntryPresented("));
+    assert!(bare_bundle.module_js.contains("routerEntries("));
+    assert!(bare_bundle.module_js.contains("onPresentationEnd: (entry, route) => { markEntryPresented(entry);"));
+    assert!(!bare_bundle.module_js.contains("route.presentationEnd"));
+
+    // Route combining BOTH `e.presented` AND `presentationend=` on native `"cover"`.
+    let both_pr = bare_pr
+        .replace(
+            "  action begin\n    nav = push(nav, path(\"pack\"))",
+            "  state chimes = 0\n  action begin\n    nav = push(nav, path(\"pack\"))\n  action play_chime\n    chimes = chimes + 1",
+        )
+        .replace(
+            "presentation=\"cover\"",
+            "presentation=\"cover\" presentationend=play_chime",
+        );
+    let both_plan = compile_source(&[("main.pr", &both_pr)], "main");
+    let both_bundle = compile_plan(&both_plan).expect("e.presented + presentationend= on cover compiles to web DOM");
+    assert!(both_bundle.module_js.contains("markEntryPresented(entry); if (typeof route.presentationEnd === \"number\""));
+    assert!(both_bundle.module_js.contains("presentationEnd:"));
+}
+
 fn compile_app_source(source: &str, host_modules: &[&str]) -> primer_web_dom::WebDomBundle {
     let opts = primer_compile::CheckOptions {
         catalog: primer_compile::CatalogSpec::STANDALONE,

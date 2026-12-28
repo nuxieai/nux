@@ -1105,6 +1105,9 @@ fn assemble_module_js(
         .code
         .iter()
         .any(|instr| matches!(instr, primer_plan::Instr::SinceFact(_)));
+    let uses_entry_presented = tables.code.iter().any(|instr| {
+        matches!(instr, primer_plan::Instr::Router(primer_plan::RouterOp::EntryPresented))
+    });
 
     // createExperience factory
     factory_body.push_str("  function createExperience(ctx) {\n");
@@ -1112,6 +1115,25 @@ fn assemble_module_js(
     let _ = writeln!(factory_body, "    const endedSig = {sig_sym}(false);");
     let _ = writeln!(factory_body, "    const hereSig = {sig_sym}(true);");
     let _ = writeln!(factory_body, "    const clearSig = {sig_sym}(true);");
+    if uses_entry_presented {
+        let id_sym = ctx.use_rt("routerEntryId");
+        let entries_sym = ctx.use_rt("routerEntries");
+        let _ = writeln!(factory_body, "    const settledEntries = {sig_sym}(new Set());");
+        if let Some(router) = tables.router {
+            let r_slot = router.slot.index();
+            let _ = writeln!(
+                factory_body,
+                "    const isEntryPresented = (entry, peek) => {{ const id = {id_sym}(entry); const settled = peek ? settledEntries.peek() : settledEntries(); const nav = peek ? slots[{r_slot}].peek() : slots[{r_slot}](); return settled.has(id) && {entries_sym}(nav).some((live) => {id_sym}(live) === id); }};"
+            );
+            let _ = writeln!(
+                factory_body,
+                "    const markEntryPresented = (entry) => {{ const id = {id_sym}(entry); const liveIds = new Set({entries_sym}(slots[{r_slot}].peek()).map((live) => {id_sym}(live))); if (!liveIds.has(id)) return; const cur = settledEntries.peek(); const next = new Set(); for (const prevId of cur) {{ if (liveIds.has(prevId)) next.add(prevId); }} next.add(id); if (next.size !== cur.size || !cur.has(id)) settledEntries.set(next); }};"
+            );
+        } else {
+            factory_body.push_str("    const isEntryPresented = () => false;\n");
+            factory_body.push_str("    const markEntryPresented = () => {};\n");
+        }
+    }
     factory_body.push_str("    const factTimes = new Map();\n");
     if uses_since_fact {
         let none_sym = ctx.use_rt("NONE");
@@ -1124,6 +1146,9 @@ fn assemble_module_js(
     }
     factory_body.push_str("    const exitExperience = () => {\n");
     factory_body.push_str("      endedSig.set(true);\n");
+    if uses_entry_presented {
+        factory_body.push_str("      settledEntries.set(new Set());\n");
+    }
     if let Some(router) = tables.router {
         let r_slot = router.slot.index();
         let empty_sym = ctx.use_rt("routerEmpty");
@@ -1135,10 +1160,16 @@ fn assemble_module_js(
     factory_body.push_str("    };\n");
     factory_body.push_str("    const dismissExperience = (reason) => {\n");
     factory_body.push_str("      endedSig.set(true);\n");
+    if uses_entry_presented {
+        factory_body.push_str("      settledEntries.set(new Set());\n");
+    }
     factory_body.push_str("      host.onDismiss?.(reason);\n");
     factory_body.push_str("    };\n");
     factory_body.push_str("    const answerRecord = (_val) => {\n");
     factory_body.push_str("      endedSig.set(true);\n");
+    if uses_entry_presented {
+        factory_body.push_str("      settledEntries.set(new Set());\n");
+    }
     factory_body.push_str("    };\n\n");
 
     // Host facts & resources
@@ -1752,9 +1783,20 @@ fn emit_root_view(tables: &Tables, ctx: &mut EmitCtx, out: &mut String) {
             .stack_routes
             .iter()
             .any(|sr| sr.presentationend.is_some());
-        if has_pres_end {
-            out.push_str(
-                "  }, { onPresentationEnd: (_entry, route) => { if (typeof route.presentationEnd === \"number\" && actions[route.presentationEnd]) actions[route.presentationEnd](); } });\n\n",
+        let uses_entry_presented = tables.code.iter().any(|instr| {
+            matches!(instr, primer_plan::Instr::Router(primer_plan::RouterOp::EntryPresented))
+        });
+        if has_pres_end || uses_entry_presented {
+            let mut body = String::new();
+            if uses_entry_presented {
+                body.push_str("markEntryPresented(entry); ");
+            }
+            if has_pres_end {
+                body.push_str("if (typeof route.presentationEnd === \"number\" && actions[route.presentationEnd]) actions[route.presentationEnd](); ");
+            }
+            let _ = writeln!(
+                out,
+                "  }}, {{ onPresentationEnd: (entry, route) => {{ {body}}} }});\n"
             );
         } else {
             out.push_str("  });\n\n");

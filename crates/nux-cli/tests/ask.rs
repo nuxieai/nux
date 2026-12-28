@@ -2346,3 +2346,193 @@ component Page
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn primer_ask_applies_viewport_to_routes_created_by_presentationend() {
+    let dir = std::env::temp_dir().join(format!(
+        "primer-ask-presentationend-viewport-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(
+        dir.join("main.pr"),
+        r#"routes nav
+  splash "/"
+  target "/target"
+
+event client opened()
+
+component App
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("splash"))
+
+  action go_target
+    nav = replace(nav, path("target"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "splash"
+        Splash()  presentation="cover" presentationend=go_target
+      if e.name == "target"
+        Target(presented=e.presented)  presentation="cover"
+
+component Splash
+  view
+    box id="splash_box" width=50 height=50
+
+component Target
+  props
+    presented: boolean
+  view
+    column
+      if presented
+        box id="viewport_box" width="env(width)" height="env(height)"
+"#,
+    )
+    .expect("write main.pr");
+
+    let dir_str = dir.to_string_lossy().into_owned();
+    let mut out = Vec::new();
+    let code = run(
+        &os(&[
+            "ask",
+            &dir_str,
+            "--viewport",
+            "420x700",
+            "--bounds",
+            "viewport_box",
+            "--json",
+        ]),
+        &mut out,
+    );
+    assert_eq!(code, CLEAN, "ask failed: {}", String::from_utf8_lossy(&out));
+    let json: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
+    let w = json["width"].as_f64().unwrap();
+    let h = json["height"].as_f64().unwrap();
+    assert!((w - 420.0).abs() < 0.5, "expected viewport width 420 on route pushed by presentationend, got {json}");
+    assert!((h - 700.0).abs() < 0.5, "expected viewport height 700 on route pushed by presentationend, got {json}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn primer_ask_reconciles_native_page_switches_on_press_and_wake_settlement() {
+    let dir = std::env::temp_dir().join(format!(
+        "primer-ask-page-switch-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(
+        dir.join("main.pr"),
+        r#"routes nav
+  home "/"
+  splash "/splash"
+  target "/target"
+
+event client opened()
+
+component App
+  state armed = false
+
+  on opened
+    start
+
+  task delayed_open  when armed  needs ui
+    after(100ms, open_splash)
+
+  action start
+    nav = push(nav, path("home"))
+
+  action open_splash
+    nav = push(nav, path("splash"))
+
+  action arm_wake
+    armed = true
+
+  action replace_with_target
+    nav = replace(nav, path("target"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(go=open_splash, arm=arm_wake)  presentation="cover"
+      if e.name == "splash"
+        Splash()  presentation="cover" presentationend=replace_with_target
+      if e.name == "target"
+        Target(presented=e.presented)  presentation="cover"
+
+component Home
+  props
+    go: action
+    arm: action
+  view
+    column width="100%" height="100%" gap=12
+      button id="go_btn" width=200 height=60 press=go
+        text "Go"
+      button id="arm_btn" width=200 height=60 press=arm
+        text "Arm"
+
+component Splash
+  view
+    column
+      box id="splash_a" width=40 height=40
+      box id="splash_b" width=40 height=40
+
+component Target
+  props
+    presented: boolean
+  view
+    column
+      if presented
+        box id="target_box" width="env(width)" height="env(height)"
+"#,
+    )
+    .expect("write main.pr");
+
+    let dir_str = dir.to_string_lossy().into_owned();
+
+    // 1. Tap path: tapping `go_btn` pushes native `splash`, whose `presentationend=` replaces it with `target`.
+    let mut tap_out = Vec::new();
+    let tap_code = run(
+        &os(&[
+            "ask",
+            &dir_str,
+            "--viewport",
+            "410x690",
+            "--eval",
+            r#"{"element":"target_box","read":"bounds","steps":[{"tap":"go_btn"}]}"#,
+            "--json",
+        ]),
+        &mut tap_out,
+    );
+    assert_eq!(tap_code, CLEAN, "tap page-switch ask failed: {}", String::from_utf8_lossy(&tap_out));
+    let tap_json: serde_json::Value = serde_json::from_slice(&tap_out).expect("valid tap json");
+    assert!((tap_json["width"].as_f64().unwrap() - 410.0).abs() < 0.5, "got {tap_json}");
+    assert!((tap_json["height"].as_f64().unwrap() - 690.0).abs() < 0.5, "got {tap_json}");
+
+    // 2. Wake path: tapping `arm_btn` then advancing 0.2s fires the 100ms task that pushes `splash` -> `target`.
+    let mut wake_out = Vec::new();
+    let wake_code = run(
+        &os(&[
+            "ask",
+            &dir_str,
+            "--viewport",
+            "380x640",
+            "--eval",
+            r#"{"element":"target_box","read":"bounds","steps":[{"tap":"arm_btn"},{"wait":0.2}]}"#,
+            "--json",
+        ]),
+        &mut wake_out,
+    );
+    assert_eq!(wake_code, CLEAN, "wake page-switch ask failed: {}", String::from_utf8_lossy(&wake_out));
+    let wake_json: serde_json::Value = serde_json::from_slice(&wake_out).expect("valid wake json");
+    assert!((wake_json["width"].as_f64().unwrap() - 380.0).abs() < 0.5, "got {wake_json}");
+    assert!((wake_json["height"].as_f64().unwrap() - 640.0).abs() < 0.5, "got {wake_json}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

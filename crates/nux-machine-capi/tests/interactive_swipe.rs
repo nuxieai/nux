@@ -481,3 +481,114 @@ component SheetPage
         assert_eq!(nux_machine_session_free(single), NUX_MACHINE_OK);
     }
 }
+
+#[test]
+fn capi_presentation_settled_flips_e_presented_and_dispatches_presentationend_at_most_once() {
+    let plan = build_plan(
+        r##"
+routes nav
+  pack "/"
+  sheet "/sheet"
+  overlay "/overlay"
+
+event client started()
+
+component App
+  state settled_log = ""
+  state pack_settled_count = 0
+  state sheet_settled_count = 0
+  derive top_presented = top(nav)?.presented ?? false
+
+  on started
+    open_pack
+
+  action open_pack
+    nav = push(nav, path("pack"))
+
+  action on_pack_settled
+    pack_settled_count = pack_settled_count + 1
+    settled_log = `${settled_log}pack,`
+
+  action on_sheet_settled
+    sheet_settled_count = sheet_settled_count + 1
+    settled_log = `${settled_log}sheet,`
+
+  action close_all
+    nav = empty(nav)
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "pack"
+        Pack(presented=e.presented, close=close_all) presentation="cover" presentationend=on_pack_settled
+      if e.name == "sheet"
+        Sheet(presented=e.presented) presentation="sheet" swipe=none presentationend=on_sheet_settled
+      if e.name == "overlay"
+        Overlay(presented=e.presented) presentation="none"
+
+component Pack
+  props
+    presented: boolean
+    close: action
+  view
+    column
+      if presented
+        text "live" id="status_live"
+      else
+        text "rising" id="status_rising"
+      button id="close" press=close
+        text "Close"
+
+component Sheet
+  props
+    presented: boolean
+  view
+    column
+      text "Sheet"
+
+component Overlay
+  props
+    presented: boolean
+  view
+    column
+      text "Overlay"
+"##,
+    );
+
+    unsafe {
+        // Null session returns NUX_MACHINE_NULL_ARGUMENT.
+        assert_eq!(
+            nux_machine_presentation_settled(ptr::null_mut(), 1, 1, 100),
+            NUX_MACHINE_NULL_ARGUMENT
+        );
+
+        let s = open_session(&plan);
+        start_event(s, "started", 100);
+        assert_eq!(presented_count(s), 1);
+
+        let mut journey = 0u64;
+        let mut instance = 0u64;
+        let mut route = NuxMachineStr { ptr: ptr::null(), len: 0 };
+        let mut presentation = 0u32;
+        assert_eq!(
+            nux_machine_presented(s, 0, &mut journey, &mut instance, &mut route, &mut presentation),
+            NUX_MACHINE_OK
+        );
+        assert_eq!(number_slot(s, "pack_settled_count"), 0.0);
+
+        // Stale journey and unknown instance are idempotent OK no-ops.
+        assert_eq!(nux_machine_presentation_settled(s, journey + 99, instance, 150), NUX_MACHINE_OK);
+        assert_eq!(nux_machine_presentation_settled(s, journey, instance + 99, 150), NUX_MACHINE_OK);
+        assert_eq!(number_slot(s, "pack_settled_count"), 0.0);
+
+        // Settling entry 0 fires `presentationend=` exactly once.
+        assert_eq!(nux_machine_presentation_settled(s, journey, instance, 200), NUX_MACHINE_OK);
+        assert_eq!(number_slot(s, "pack_settled_count"), 1.0);
+
+        // Duplicate call is an idempotent no-op.
+        assert_eq!(nux_machine_presentation_settled(s, journey, instance, 250), NUX_MACHINE_OK);
+        assert_eq!(number_slot(s, "pack_settled_count"), 1.0);
+
+        assert_eq!(nux_machine_session_free(s), NUX_MACHINE_OK);
+    }
+}

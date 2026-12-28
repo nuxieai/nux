@@ -5,7 +5,7 @@
 //! `text.size`, `path.length`, `inputs`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -665,6 +665,73 @@ struct PendingDriver {
     current_t_ms: Rc<Cell<f64>>,
     ops: Rc<RefCell<Vec<Operation>>>,
     action_haptics: Rc<RefCell<Vec<(f64, ActionHaptic)>>>,
+    page_switch: Rc<RefCell<Option<Vec<Operation>>>>,
+}
+
+struct PageReconciler<'a> {
+    file: &'a EngineFile,
+    script_host: Rc<RefCell<EngineScriptHost>>,
+    script_factory: Rc<RefCell<Box<dyn Factory>>>,
+    plan: Rc<Plan>,
+    machine: Rc<RefCell<Option<MachineState>>>,
+    now_ms: Rc<Cell<i64>>,
+    current_t_ms: Rc<Cell<f64>>,
+    pending: Rc<RefCell<Vec<Operation>>>,
+    pending_haptics: Rc<RefCell<Vec<(f64, ActionHaptic)>>>,
+    page_switch: Rc<RefCell<Option<Vec<Operation>>>>,
+    reduce_motion: Cell<bool>,
+}
+
+impl<'a> PageReconciler<'a> {
+    fn attach_driver(&self, player: &mut EnginePlayer) {
+        player.set_driver(Some(Box::new(PendingDriver {
+            plan: Rc::clone(&self.plan),
+            machine: Rc::clone(&self.machine),
+            now_ms: Rc::clone(&self.now_ms),
+            current_t_ms: Rc::clone(&self.current_t_ms),
+            ops: Rc::clone(&self.pending),
+            action_haptics: Rc::clone(&self.pending_haptics),
+            page_switch: Rc::clone(&self.page_switch),
+        })));
+    }
+
+    fn apply_pending_page_switch(
+        &self,
+        player: &mut EnginePlayer,
+        time_ms: f64,
+        mut sink: Option<&mut StepEventsSink>,
+    ) -> Result<(), String> {
+        const MAX_PAGE_SWITCHES: usize = 8;
+        for _ in 0..MAX_PAGE_SWITCHES {
+            let Some(switch_ops) = self.page_switch.borrow_mut().take() else {
+                break;
+            };
+            let script_backend: Box<dyn nux::engine::ExternalScriptBackend> = Box::new(
+                EngineScriptBackend::new(
+                    Rc::clone(&self.script_host),
+                    Rc::clone(&self.script_factory),
+                ),
+            );
+            let mut fresh = self
+                .file
+                .instantiate_with_script_backend(0, Some(script_backend))
+                .map_err(|err| format!("failed to instantiate scene: {err:?}"))?;
+            fresh.scene.set_reduce_motion(self.reduce_motion.get());
+            self.attach_driver(&mut fresh);
+            *self.pending.borrow_mut() = switch_ops;
+            *player = fresh;
+            let out = player
+                .step(&EngineStepInput { dt: 0.0, ..EngineStepInput::default() })
+                .map_err(|e| format!("engine step failed: {e:?}"))?;
+            if let Some(s) = sink.as_deref_mut() {
+                s.drain_driver_haptics(&self.pending_haptics);
+                s.record(time_ms, out);
+            } else {
+                self.pending_haptics.borrow_mut().clear();
+            }
+        }
+        Ok(())
+    }
 }
 
 impl EngineDriver for PendingDriver {
@@ -796,19 +863,44 @@ impl EngineDriver for PendingDriver {
                             std::mem::take(&mut state.view),
                             event,
                         );
-                        let (ops, haptics, wake_update, ended) = collect_step_effects(&result.effects)?;
+                        let (mut tagged_ops, haptics, wake_update, ended) = collect_step_effects(&result.effects)?;
                         state.record = result.record;
                         state.view = result.view;
                         if let Some(next_wake) = wake_update {
                             state.next_wake = next_wake;
                         }
                         state.ended = ended;
-                        routed_ops.extend(ops);
-                        if !haptics.is_empty() {
+                        let mut all_haptics = haptics;
+                        if !state.ended {
+                            let place = state.place;
+                            let (settle_ops, settle_haptics, settle_wake, settle_ended) =
+                                settle_ask_presentations(
+                                    &self.plan,
+                                    &mut state.record,
+                                    &mut state.view,
+                                    place,
+                                    Moment(self.now_ms.get()),
+                                )?;
+                            tagged_ops.extend(settle_ops);
+                            all_haptics.extend(settle_haptics);
+                            if let Some(w) = settle_wake {
+                                state.next_wake = w;
+                            }
+                            state.ended = settle_ended;
+                        }
+                        if !all_haptics.is_empty() {
                             let time_ms = self.current_t_ms.get();
                             let mut queue = self.action_haptics.borrow_mut();
-                            for h in haptics {
+                            for h in all_haptics {
                                 queue.push((time_ms, h));
+                            }
+                        }
+                        match state.reconcile_tagged_ops(&self.plan, tagged_ops) {
+                            PageOps::Incremental(ops) => routed_ops.extend(ops),
+                            PageOps::Switch(switch_ops) => {
+                                *self.page_switch.borrow_mut() = Some(switch_ops);
+                                routed_ops.clear();
+                                break;
                             }
                         }
                     }
@@ -906,8 +998,60 @@ fn apply_written(
 struct MachineState {
     record: Record,
     view: View,
+    place: Place,
     next_wake: Option<Moment>,
     ended: bool,
+    active_page_bottom: Option<nux_machine::Instance>,
+    page_ops: HashMap<nux_machine::Instance, Vec<Operation>>,
+}
+
+enum PageOps {
+    Incremental(Vec<Operation>),
+    Switch(Vec<Operation>),
+}
+
+impl MachineState {
+    fn reconcile_tagged_ops(&mut self, plan: &Plan, tagged_ops: Vec<TaggedOperation>) -> PageOps {
+        let stack = self.record.stack();
+        let t = plan.tables();
+        let mut bottom_by_inst: HashMap<nux_machine::Instance, nux_machine::Instance> = HashMap::new();
+        let mut live_bottoms: HashSet<nux_machine::Instance> = HashSet::new();
+        for (idx, on) in stack.iter().enumerate() {
+            let b_idx = nux_machine::page::bottom(t, &stack, idx).unwrap_or(idx);
+            if let Some(bottom) = stack.get(b_idx) {
+                bottom_by_inst.insert(on.instance, bottom.instance);
+                live_bottoms.insert(bottom.instance);
+            }
+        }
+        self.page_ops.retain(|bottom, _| live_bottoms.contains(bottom));
+
+        let top_bottom = if stack.is_empty() {
+            None
+        } else {
+            let b_idx = nux_machine::page::bottom(t, &stack, stack.len().saturating_sub(1)).unwrap_or(0);
+            stack.get(b_idx).map(|on| on.instance)
+        };
+
+        let mut incremental = Vec::new();
+        for (inst, op) in tagged_ops {
+            if let Some(&bottom) = bottom_by_inst.get(&inst) {
+                self.page_ops.entry(bottom).or_default().push(op.clone());
+                if Some(bottom) == top_bottom {
+                    incremental.push(op);
+                }
+            }
+        }
+
+        if let Some(new_bottom) = top_bottom
+            && Some(new_bottom) != self.active_page_bottom
+        {
+            self.active_page_bottom = Some(new_bottom);
+            let switch_ops = self.page_ops.get(&new_bottom).cloned().unwrap_or_default();
+            PageOps::Switch(switch_ops)
+        } else {
+            PageOps::Incremental(incremental)
+        }
+    }
 }
 
 struct StartedSession {
@@ -916,19 +1060,20 @@ struct StartedSession {
     machine: Option<MachineState>,
 }
 
-fn collect_step_effects(
-    effects: &[Effect],
-) -> Result<(Vec<Operation>, Vec<ActionHaptic>, Option<Option<Moment>>, bool), String> {
+type TaggedOperation = (nux_machine::Instance, Operation);
+type CollectedStepEffects = (Vec<TaggedOperation>, Vec<ActionHaptic>, Option<Option<Moment>>, bool);
+
+fn collect_step_effects(effects: &[Effect]) -> Result<CollectedStepEffects, String> {
     let mut ops = Vec::new();
     let mut haptics = Vec::new();
     let mut wake_update = None;
     let mut ended = false;
     for effect in effects {
         match effect {
-            Effect::Scene { writes, .. } => {
+            Effect::Scene { instance, writes } => {
                 let batch = surface_operations(writes)
                     .map_err(|e| format!("could not encode scene operations: {e:?}"))?;
-                ops.extend(batch);
+                ops.extend(batch.into_iter().map(|op| (*instance, op)));
             }
             Effect::Haptic { preset, intensity } => {
                 haptics.push(ActionHaptic {
@@ -944,6 +1089,154 @@ fn collect_step_effects(
             }
             _ => {}
         }
+    }
+    Ok((ops, haptics, wake_update, ended))
+}
+
+fn apply_missing_ask_places(
+    plan: &Plan,
+    record: &mut Record,
+    view: &mut View,
+    place: Place,
+    now: Moment,
+) -> Result<CollectedStepEffects, String> {
+    let mut ops = Vec::new();
+    let mut haptics = Vec::new();
+    let mut wake_update = None;
+    let mut ended = record.ended().is_some();
+    if ended {
+        return Ok((ops, haptics, wake_update, ended));
+    }
+    let instances: Vec<_> = record
+        .stack()
+        .into_iter()
+        .map(|on| on.instance)
+        .filter(|inst| view.of(*inst).is_none_or(|iv| iv.place != place))
+        .collect();
+    for instance in instances {
+        if ended {
+            break;
+        }
+        let place_ev = Event {
+            now,
+            side: Side::Client,
+            plan: plan.name(),
+            generation: record.generation(),
+            kind: EventKind::Place { instance, place },
+        };
+        let place_res = step(plan, record.clone(), std::mem::take(view), place_ev);
+        let (place_ops, place_haptics, place_wake, place_ended) =
+            collect_step_effects(&place_res.effects)?;
+        ops.extend(place_ops);
+        haptics.extend(place_haptics);
+        if let Some(w) = place_wake {
+            wake_update = Some(w);
+        }
+        ended = place_ended;
+        *record = place_res.record;
+        *view = place_res.view;
+    }
+    Ok((ops, haptics, wake_update, ended))
+}
+
+fn settle_ask_presentations(
+    plan: &Plan,
+    record: &mut Record,
+    view: &mut View,
+    place: Place,
+    now: Moment,
+) -> Result<CollectedStepEffects, String> {
+    const MAX_SETTLE_CHAIN: usize = 16;
+    let mut ops = Vec::new();
+    let mut haptics = Vec::new();
+    let mut wake_update = None;
+    let (init_ops, init_haptics, init_wake, mut ended) =
+        apply_missing_ask_places(plan, record, view, place, now)?;
+    ops.extend(init_ops);
+    haptics.extend(init_haptics);
+    if let Some(w) = init_wake {
+        wake_update = Some(w);
+    }
+    let next_unsettled = |record: &Record| -> Option<nux_machine::Instance> {
+        record.stack().into_iter().find_map(|on| {
+            matches!(on.shown, nux_machine::Shown::Entry(_))
+                .then_some(on.instance)
+                .filter(|inst| !record.is_presentation_settled(*inst))
+        })
+    };
+    let initial_unsettled: Vec<nux_machine::Instance> = if ended {
+        Vec::new()
+    } else {
+        record
+            .stack()
+            .into_iter()
+            .filter_map(|on| {
+                matches!(on.shown, nux_machine::Shown::Entry(_))
+                    .then_some(on.instance)
+                    .filter(|inst| !record.is_presentation_settled(*inst))
+            })
+            .collect()
+    };
+    let max_total = initial_unsettled.len().saturating_add(MAX_SETTLE_CHAIN);
+    let mut chain_steps: usize = 0;
+    for _ in 0..max_total {
+        if ended {
+            break;
+        }
+        let (p_ops, p_haptics, p_wake, p_ended) =
+            apply_missing_ask_places(plan, record, view, place, now)?;
+        ops.extend(p_ops);
+        haptics.extend(p_haptics);
+        if let Some(w) = p_wake {
+            wake_update = Some(w);
+        }
+        ended = p_ended;
+        if ended {
+            break;
+        }
+        let Some(instance) = next_unsettled(record) else {
+            break;
+        };
+        if !initial_unsettled.contains(&instance) {
+            chain_steps = chain_steps.saturating_add(1);
+            if chain_steps > MAX_SETTLE_CHAIN {
+                return Err(format!(
+                    "`presentationend=` exceeded the {MAX_SETTLE_CHAIN}-step presentation settlement chain limit"
+                ));
+            }
+        }
+        let ev = Event {
+            now,
+            side: Side::Client,
+            plan: plan.name(),
+            generation: record.generation(),
+            kind: EventKind::PresentationEnd { instance },
+        };
+        let res = step(plan, record.clone(), std::mem::take(view), ev);
+        let (step_ops, step_haptics, step_wake, step_ended) = collect_step_effects(&res.effects)?;
+        ops.extend(step_ops);
+        haptics.extend(step_haptics);
+        if let Some(w) = step_wake {
+            wake_update = Some(w);
+        }
+        ended = step_ended;
+        *record = res.record;
+        *view = res.view;
+    }
+    if !ended {
+        let (p_ops, p_haptics, p_wake, p_ended) =
+            apply_missing_ask_places(plan, record, view, place, now)?;
+        ops.extend(p_ops);
+        haptics.extend(p_haptics);
+        if let Some(w) = p_wake {
+            wake_update = Some(w);
+        }
+        ended = p_ended;
+    }
+    if !ended && next_unsettled(record).is_some() {
+        return Err(format!(
+            "`presentationend=` exceeded the {MAX_SETTLE_CHAIN}-step presentation settlement chain limit"
+        ));
     }
     Ok((ops, haptics, wake_update, ended))
 }
@@ -1040,55 +1333,51 @@ fn start_session(
             kind: begun.event.kind,
         };
         let result = step(plan, record, view, event);
-        let (mut ops, mut startup_haptics, wake_update, mut ended) =
+        let (mut tagged_ops, mut startup_haptics, wake_update, mut ended) =
             collect_step_effects(&result.effects)?;
         let mut next_wake = wake_update.flatten();
         let mut cur_record = result.record;
         let mut cur_view = result.view;
-        // Inform presented instances of the viewport width/height so `env(width)`/`env(height)` match `--viewport`.
+        // Inform presented instances of the viewport width/height so `env(width)`/`env(height)` match `--viewport`,
+        // including any instances pushed or replaced recursively during automatic presentation settlement.
+        let place = Place {
+            width: primer_plan::Number::new(f64::from(viewport.0))
+                .unwrap_or(primer_plan::Number::ZERO),
+            height: primer_plan::Number::new(f64::from(viewport.1))
+                .unwrap_or(primer_plan::Number::ZERO),
+            ..Place::default()
+        };
         if !ended {
-            let place = Place {
-                width: primer_plan::Number::new(f64::from(viewport.0))
-                    .unwrap_or(primer_plan::Number::ZERO),
-                height: primer_plan::Number::new(f64::from(viewport.1))
-                    .unwrap_or(primer_plan::Number::ZERO),
-                ..Place::default()
-            };
-            let instances: Vec<_> = cur_record.stack().iter().map(|on| on.instance).collect();
-            for instance in instances {
-                if ended {
-                    break;
-                }
-                let place_ev = Event {
-                    now: Moment(0),
-                    side: Side::Client,
-                    plan: plan.name(),
-                    generation: cur_record.generation(),
-                    kind: EventKind::Place { instance, place },
-                };
-                let place_res = step(plan, cur_record, cur_view, place_ev);
-                let (place_ops, place_haptics, place_wake, place_ended) =
-                    collect_step_effects(&place_res.effects)?;
-                ops.extend(place_ops);
-                startup_haptics.extend(place_haptics);
-                if let Some(w) = place_wake {
-                    next_wake = w;
-                }
-                ended = place_ended;
-                cur_record = place_res.record;
-                cur_view = place_res.view;
+            let (settle_ops, settle_haptics, settle_wake, settle_ended) =
+                settle_ask_presentations(plan, &mut cur_record, &mut cur_view, place, Moment(0))?;
+            tagged_ops.extend(settle_ops);
+            startup_haptics.extend(settle_haptics);
+            if let Some(w) = settle_wake {
+                next_wake = w;
             }
+            ended = settle_ended;
         }
-        if !ops.is_empty() || next_wake.is_some() || !startup_haptics.is_empty() {
+        // `ask_eval` renders into a single headless `EngineFile`. Preserve
+        // operations grouped by native page bottom and return only operations
+        // belonging to the surviving top native page (and its in-scene overlays)
+        // so per-page command IDs never collide on the single scene.
+        let mut state = MachineState {
+            record: cur_record,
+            view: cur_view,
+            place,
+            next_wake,
+            ended,
+            active_page_bottom: None,
+            page_ops: HashMap::new(),
+        };
+        let ops = match state.reconcile_tagged_ops(plan, tagged_ops) {
+            PageOps::Incremental(ops) | PageOps::Switch(ops) => ops,
+        };
+        if !ops.is_empty() || state.next_wake.is_some() || !startup_haptics.is_empty() {
             return Ok(StartedSession {
                 ops,
                 startup_haptics,
-                machine: Some(MachineState {
-                    record: cur_record,
-                    view: cur_view,
-                    next_wake,
-                    ended,
-                }),
+                machine: Some(state),
             });
         }
     } else if let Some(want) = requested_event {
@@ -1366,18 +1655,19 @@ impl StepEventsSink {
 
 #[allow(clippy::too_many_arguments)]
 fn step_to(
-    plan: &Plan,
-    machine: &Rc<RefCell<Option<MachineState>>>,
-    now_ms: &Cell<i64>,
-    current_t_ms: &Cell<f64>,
-    pending: &Rc<RefCell<Vec<Operation>>>,
-    pending_haptics: &Rc<RefCell<Vec<(f64, ActionHaptic)>>>,
+    reconciler: &PageReconciler<'_>,
     player: &mut EnginePlayer,
     factory: &mut PersistentFactory<RecordingFactory>,
     current_t: &mut f64,
     target_t: f64,
     mut sink: Option<&mut StepEventsSink>,
 ) -> Result<(), String> {
+    let plan = reconciler.plan.as_ref();
+    let machine = &reconciler.machine;
+    let now_ms = &reconciler.now_ms;
+    let current_t_ms = &reconciler.current_t_ms;
+    let pending = &reconciler.pending;
+    let pending_haptics = &reconciler.pending_haptics;
     let target_ms = (target_t * 1000.0).round() as i64;
     let mut wakes_fired = 0usize;
     loop {
@@ -1409,6 +1699,7 @@ fn step_to(
             } else {
                 pending_haptics.borrow_mut().clear();
             }
+            reconciler.apply_pending_page_switch(player, *current_t * 1000.0, sink.as_deref_mut())?;
             continue;
         }
 
@@ -1417,7 +1708,7 @@ fn step_to(
             let wake_ms = wake_moment.0 as f64;
             current_t_ms.set(wake_ms);
             wakes_fired = wakes_fired.saturating_add(1);
-            let (ops, wake_haptics, same_wake) = {
+            let (page_ops, wake_haptics, same_wake) = {
                 let mut guard = machine.borrow_mut();
                 let Some(state) = guard.as_mut() else {
                     break;
@@ -1433,31 +1724,53 @@ fn step_to(
                     kind: EventKind::Wake,
                 };
                 let result = step(plan, state.record.clone(), std::mem::take(&mut state.view), event);
-                let (ops, haptics, wake_update, ended) = collect_step_effects(&result.effects)?;
+                let (mut tagged_ops, mut haptics, wake_update, ended) = collect_step_effects(&result.effects)?;
                 state.record = result.record;
                 state.view = result.view;
                 state.next_wake = wake_update.flatten();
                 state.ended = ended;
-                (ops, haptics, state.next_wake == Some(wake_moment))
+                if !state.ended {
+                    let place = state.place;
+                    let (settle_ops, settle_haptics, settle_wake, settle_ended) =
+                        settle_ask_presentations(plan, &mut state.record, &mut state.view, place, wake_moment)?;
+                    tagged_ops.extend(settle_ops);
+                    haptics.extend(settle_haptics);
+                    if let Some(w) = settle_wake {
+                        state.next_wake = w;
+                    }
+                    state.ended = settle_ended;
+                }
+                let page_ops = state.reconcile_tagged_ops(plan, tagged_ops);
+                (page_ops, haptics, state.next_wake == Some(wake_moment))
             };
             if let Some(s) = sink.as_deref_mut()
                 && !wake_haptics.is_empty()
             {
                 s.record_action_haptics(wake_ms, wake_haptics);
             }
-            if !ops.is_empty() {
-                now_ms.set(wake_moment.0);
-                current_t_ms.set(wake_ms);
-                pending.borrow_mut().extend(ops);
-                let out = player
-                    .step(&EngineStepInput { dt: 0.0, ..EngineStepInput::default() })
-                    .map_err(|e| format!("engine step failed: {e:?}"))?;
-                if let Some(s) = sink.as_deref_mut() {
-                    s.drain_driver_haptics(pending_haptics);
-                    s.record(wake_ms, out);
-                } else {
-                    pending_haptics.borrow_mut().clear();
+            match page_ops {
+                PageOps::Switch(switch_ops) => {
+                    now_ms.set(wake_moment.0);
+                    current_t_ms.set(wake_ms);
+                    *reconciler.page_switch.borrow_mut() = Some(switch_ops);
+                    reconciler.apply_pending_page_switch(player, wake_ms, sink.as_deref_mut())?;
                 }
+                PageOps::Incremental(ops) if !ops.is_empty() => {
+                    now_ms.set(wake_moment.0);
+                    current_t_ms.set(wake_ms);
+                    pending.borrow_mut().extend(ops);
+                    let out = player
+                        .step(&EngineStepInput { dt: 0.0, ..EngineStepInput::default() })
+                        .map_err(|e| format!("engine step failed: {e:?}"))?;
+                    if let Some(s) = sink.as_deref_mut() {
+                        s.drain_driver_haptics(pending_haptics);
+                        s.record(wake_ms, out);
+                    } else {
+                        pending_haptics.borrow_mut().clear();
+                    }
+                    reconciler.apply_pending_page_switch(player, wake_ms, sink.as_deref_mut())?;
+                }
+                PageOps::Incremental(_) => {}
             }
             if same_wake {
                 // Stop firing identical zero-progress wakes, but finish advancing to `target_t`.
@@ -1723,18 +2036,19 @@ fn resolve_element_point(
 fn execute_eval_step(
     step_idx: usize,
     eval_step: &EvalStep,
-    plan: &Plan,
-    machine: &Rc<RefCell<Option<MachineState>>>,
-    now_ms: &Cell<i64>,
-    current_t_ms: &Cell<f64>,
-    pending: &Rc<RefCell<Vec<Operation>>>,
-    pending_haptics: &Rc<RefCell<Vec<(f64, ActionHaptic)>>>,
+    reconciler: &PageReconciler<'_>,
     player: &mut EnginePlayer,
     factory: &mut PersistentFactory<RecordingFactory>,
     current_t: &mut f64,
     read_texts: &[String],
     all_haptics: &mut Vec<HapticEventReport>,
 ) -> Result<JsonValue, String> {
+    let plan = reconciler.plan.as_ref();
+    let machine = &reconciler.machine;
+    let now_ms = &reconciler.now_ms;
+    let current_t_ms = &reconciler.current_t_ms;
+    let pending = &reconciler.pending;
+    let pending_haptics = &reconciler.pending_haptics;
     let mut result = Map::new();
     result.insert("step".to_owned(), JsonValue::Number(Number::from(step_idx)));
     let mut sink = StepEventsSink::default();
@@ -1759,6 +2073,7 @@ fn execute_eval_step(
             let mut consumed = down.taken_pointer;
             sink.drain_driver_haptics(pending_haptics);
             sink.record(step_ms, down);
+            reconciler.apply_pending_page_switch(player, step_ms, Some(&mut sink))?;
 
             let up = player
                 .step(&EngineStepInput {
@@ -1775,6 +2090,7 @@ fn execute_eval_step(
             consumed |= up.taken_pointer;
             sink.drain_driver_haptics(pending_haptics);
             sink.record(step_ms, up);
+            reconciler.apply_pending_page_switch(player, step_ms, Some(&mut sink))?;
 
             let mut renderer = factory.borrow().make_renderer();
             let _ = player.scene.draw(&mut renderer, factory);
@@ -1810,6 +2126,7 @@ fn execute_eval_step(
             let mut consumed = down.taken_pointer;
             sink.drain_driver_haptics(pending_haptics);
             sink.record(step_ms, down);
+            reconciler.apply_pending_page_switch(player, step_ms, Some(&mut sink))?;
 
             let up = player
                 .step(&EngineStepInput {
@@ -1826,6 +2143,7 @@ fn execute_eval_step(
             consumed |= up.taken_pointer;
             sink.drain_driver_haptics(pending_haptics);
             sink.record(step_ms, up);
+            reconciler.apply_pending_page_switch(player, step_ms, Some(&mut sink))?;
 
             let mut renderer = factory.borrow().make_renderer();
             let _ = player.scene.draw(&mut renderer, factory);
@@ -1862,6 +2180,7 @@ fn execute_eval_step(
             let consumed = out.taken_pointer;
             sink.drain_driver_haptics(pending_haptics);
             sink.record(step_ms, out);
+            reconciler.apply_pending_page_switch(player, step_ms, Some(&mut sink))?;
             let mut renderer = factory.borrow().make_renderer();
             let _ = player.scene.draw(&mut renderer, factory);
 
@@ -1915,6 +2234,7 @@ fn execute_eval_step(
             let consumed = out.taken_pointer;
             sink.drain_driver_haptics(pending_haptics);
             sink.record(substep_start_ms, out);
+            reconciler.apply_pending_page_switch(player, *current_t * 1000.0, Some(&mut sink))?;
             let mut renderer = factory.borrow().make_renderer();
             let _ = player.scene.draw(&mut renderer, factory);
 
@@ -1959,6 +2279,7 @@ fn execute_eval_step(
             let consumed = out.taken_pointer;
             sink.drain_driver_haptics(pending_haptics);
             sink.record(step_ms, out);
+            reconciler.apply_pending_page_switch(player, step_ms, Some(&mut sink))?;
             let mut renderer = factory.borrow().make_renderer();
             let _ = player.scene.draw(&mut renderer, factory);
 
@@ -1992,6 +2313,7 @@ fn execute_eval_step(
             let consumed = out.taken_pointer;
             sink.drain_driver_haptics(pending_haptics);
             sink.record(step_ms, out);
+            reconciler.apply_pending_page_switch(player, step_ms, Some(&mut sink))?;
             let mut renderer = factory.borrow().make_renderer();
             let _ = player.scene.draw(&mut renderer, factory);
 
@@ -2005,12 +2327,7 @@ fn execute_eval_step(
                 ));
             }
             step_to(
-                plan,
-                machine,
-                now_ms,
-                current_t_ms,
-                pending,
-                pending_haptics,
+                reconciler,
                 player,
                 factory,
                 current_t,
@@ -2028,12 +2345,7 @@ fn execute_eval_step(
                 ));
             }
             step_to(
-                plan,
-                machine,
-                now_ms,
-                current_t_ms,
-                pending,
-                pending_haptics,
+                reconciler,
                 player,
                 factory,
                 current_t,
@@ -2048,7 +2360,7 @@ fn execute_eval_step(
             let mut new_dark = *dark;
             let step_ms = *current_t * 1000.0;
             current_t_ms.set(step_ms);
-            let (ops, env_haptics) = {
+            let (page_ops, env_haptics) = {
                 let mut guard = machine.borrow_mut();
                 if let Some(state) = guard.as_mut()
                     && !state.ended
@@ -2075,32 +2387,43 @@ fn execute_eval_step(
                         std::mem::take(&mut state.view),
                         ev,
                     );
-                    let (ops, haptics, wake_update, ended) = collect_step_effects(&res.effects)?;
+                    let (tagged_ops, haptics, wake_update, ended) = collect_step_effects(&res.effects)?;
                     state.record = res.record;
                     state.view = res.view;
                     if let Some(next_wake) = wake_update {
                         state.next_wake = next_wake;
                     }
                     state.ended = ended;
-                    (ops, haptics)
+                    let page_ops = state.reconcile_tagged_ops(plan, tagged_ops);
+                    (page_ops, haptics)
                 } else {
-                    (Vec::new(), Vec::new())
+                    (PageOps::Incremental(Vec::new()), Vec::new())
                 }
             };
             if !env_haptics.is_empty() {
                 sink.record_action_haptics(step_ms, env_haptics);
             }
             if let Some(rm) = new_rm {
+                reconciler.reduce_motion.set(rm);
                 player.scene.set_reduce_motion(rm);
             }
-            if !ops.is_empty() {
-                pending.borrow_mut().extend(ops);
+            match page_ops {
+                PageOps::Switch(switch_ops) => {
+                    *reconciler.page_switch.borrow_mut() = Some(switch_ops);
+                    reconciler.apply_pending_page_switch(player, step_ms, Some(&mut sink))?;
+                }
+                PageOps::Incremental(ops) => {
+                    if !ops.is_empty() {
+                        pending.borrow_mut().extend(ops);
+                    }
+                    let out = player
+                        .step(&EngineStepInput { dt: 0.0, ..EngineStepInput::default() })
+                        .map_err(|e| format!("engine step failed: {e:?}"))?;
+                    sink.drain_driver_haptics(pending_haptics);
+                    sink.record(step_ms, out);
+                    reconciler.apply_pending_page_switch(player, step_ms, Some(&mut sink))?;
+                }
             }
-            let out = player
-                .step(&EngineStepInput { dt: 0.0, ..EngineStepInput::default() })
-                .map_err(|e| format!("engine step failed: {e:?}"))?;
-            sink.drain_driver_haptics(pending_haptics);
-            sink.record(step_ms, out);
             let mut renderer = factory.borrow().make_renderer();
             let _ = player.scene.draw(&mut renderer, factory);
 
@@ -2741,7 +3064,7 @@ pub(crate) fn run_eval(
         }
     };
     let script_backend: Box<dyn nux::engine::ExternalScriptBackend> = Box::new(
-        EngineScriptBackend::new(Rc::clone(&script_host), script_factory),
+        EngineScriptBackend::new(Rc::clone(&script_host), Rc::clone(&script_factory)),
     );
     let mut player = match file.instantiate_with_script_backend(0, Some(script_backend)) {
         Ok(player) => player,
@@ -2756,14 +3079,21 @@ pub(crate) fn run_eval(
     let shared_current_t_ms = Rc::new(Cell::new(0.0f64));
     let pending = Rc::new(RefCell::new(ops));
     let pending_haptics: Rc<RefCell<Vec<(f64, ActionHaptic)>>> = Rc::new(RefCell::new(Vec::new()));
-    player.set_driver(Some(Box::new(PendingDriver {
+    let page_switch: Rc<RefCell<Option<Vec<Operation>>>> = Rc::new(RefCell::new(None));
+    let reconciler = PageReconciler {
+        file: &file,
+        script_host: Rc::clone(&script_host),
+        script_factory: Rc::clone(&script_factory),
         plan: Rc::clone(&shared_plan),
         machine: Rc::clone(&shared_machine),
         now_ms: Rc::clone(&shared_now_ms),
         current_t_ms: Rc::clone(&shared_current_t_ms),
-        ops: Rc::clone(&pending),
-        action_haptics: Rc::clone(&pending_haptics),
-    })));
+        pending: Rc::clone(&pending),
+        pending_haptics: Rc::clone(&pending_haptics),
+        page_switch: Rc::clone(&page_switch),
+        reduce_motion: Cell::new(query.reduce_motion),
+    };
+    reconciler.attach_driver(&mut player);
 
     let mut eval_sink = StepEventsSink::default();
     if !startup_haptics.is_empty() {
@@ -2781,6 +3111,9 @@ pub(crate) fn run_eval(
     };
     eval_sink.drain_driver_haptics(&pending_haptics);
     eval_sink.record(0.0, mount_out);
+    if let Err(msg) = reconciler.apply_pending_page_switch(&mut player, 0.0, Some(&mut eval_sink)) {
+        return emit_eval_error(out, emit_json, &msg);
+    }
 
     let mut current_t = 0.0f64;
     let mut step_results: Vec<JsonValue> = Vec::with_capacity(query.steps.len());
@@ -2793,12 +3126,7 @@ pub(crate) fn run_eval(
             match execute_eval_step(
                 step_idx,
                 eval_step,
-                plan,
-                &shared_machine,
-                &shared_now_ms,
-                &shared_current_t_ms,
-                &pending,
-                &pending_haptics,
+                &reconciler,
                 &mut player,
                 &mut factory,
                 &mut current_t,
@@ -2846,12 +3174,7 @@ pub(crate) fn run_eval(
     for (orig_idx, target_t) in indexed_times {
         let haptics_before = haptics_cursor;
         if let Err(msg) = step_to(
-            plan,
-            &shared_machine,
-            &shared_now_ms,
-            &shared_current_t_ms,
-            &pending,
-            &pending_haptics,
+            &reconciler,
             &mut player,
             &mut factory,
             &mut current_t,

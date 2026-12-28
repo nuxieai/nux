@@ -4357,6 +4357,22 @@ pub unsafe extern "C" fn nux_machine_presentation_end_native_interactive(
 }
 
 /// # Safety
+/// `session` must be NULL or a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_machine_presentation_settled(
+    session: *mut NuxMachineSession,
+    journey: u64,
+    instance: u64,
+    now: i64,
+) -> u32 {
+    ffi_guard(|| {
+        delivering(session, |delivery| {
+            code(delivery.presentation_settled(session::Presentation { journey, instance }, now))
+        })
+    })
+}
+
+/// # Safety
 /// `session` must be NULL or a live session; every out pointer valid for a
 /// write.
 #[unsafe(no_mangle)]

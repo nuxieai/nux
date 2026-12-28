@@ -325,6 +325,7 @@ pub(crate) fn outside_within(
             stamps: &[],
         }),
         environment: None,
+        settled_presentations: &[],
     };
     let out = evaluate(t, code, &reads, None, budget)?;
     Ok(match out.value {

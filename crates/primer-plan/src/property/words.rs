@@ -25,7 +25,7 @@ pub const SWIPEUP: &str = "swipeup";
 pub const SWIPEDOWN: &str = "swipedown";
 /// `transitionend=settled`: the action an element runs when its `transition=` settles.
 pub const TRANSITIONEND: &str = "transitionend";
-/// `presentationend=arrived`: the action run when a `custom` or `fade` presentation lands.
+/// `presentationend=arrived`: the action run when a route's presentation settles.
 pub const PRESENTATIONEND: &str = "presentationend";
 /// `presentation-timing="380ms -primer-spring(0.2)"`: enter/exit timing on `custom` or `fade` routes.
 pub const PRESENTATION_TIMING: &str = "presentation-timing";

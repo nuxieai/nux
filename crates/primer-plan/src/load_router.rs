@@ -1185,7 +1185,7 @@ pub(crate) fn check_router_code(
                     RouterOp::Path { .. } => &[],
                     RouterOp::Push | RouterOp::Replace | RouterOp::Go | RouterOp::Open => &[Tag::Router, Tag::Place],
                     RouterOp::Back | RouterOp::Empty | RouterOp::Top | RouterOp::Depth => &[Tag::Router],
-                    RouterOp::EntryId | RouterOp::EntryRoute | RouterOp::EntryParam(_) | RouterOp::Query(_) => &[Tag::Entry],
+                    RouterOp::EntryId | RouterOp::EntryRoute | RouterOp::EntryParam(_) | RouterOp::EntryPresented | RouterOp::Query(_) => &[Tag::Entry],
                 };
                 // A place's parameters are plain values: `want` is empty and
                 // nothing popped may be the router's own.
@@ -1208,7 +1208,7 @@ pub(crate) fn check_router_code(
                     | RouterOp::Open => Some(Tag::Router),
                     RouterOp::Path { .. } => Some(Tag::Place),
                     RouterOp::Top => Some(Tag::Some(Box::new(Tag::Entry))),
-                    RouterOp::Depth | RouterOp::EntryId | RouterOp::EntryRoute | RouterOp::EntryParam(_) | RouterOp::Query(_) => None,
+                    RouterOp::Depth | RouterOp::EntryId | RouterOp::EntryRoute | RouterOp::EntryParam(_) | RouterOp::EntryPresented | RouterOp::Query(_) => None,
                 };
             }
             Instr::Jump(target) => {

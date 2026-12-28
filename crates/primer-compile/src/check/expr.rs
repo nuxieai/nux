@@ -5495,6 +5495,7 @@ pub(super) fn origin(kind: &ExprKind) -> Origin {
             // What identifies an entry.
             out::Field::Entry(EntryField::Id) => Origin::Never,
             out::Field::Entry(EntryField::Name) => Origin::Never,
+            out::Field::Entry(EntryField::Presented) => Origin::Never,
             out::Field::Entry(EntryField::Param { name: _, at: _ }) => Origin::Never,
         },
         ExprKind::Index { of: _, index: _ } => Origin::May,

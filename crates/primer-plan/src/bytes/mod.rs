@@ -426,7 +426,7 @@
 //! then its count, a `u16`; 3 `router_push`; 4 `router_back`;
 //! 5 `router_empty`; 6 `router_replace`; 7 `router_go`; 8 `router_top`;
 //! 9 `router_depth`; 10 `entry_id`; 11 `entry_route`; 12 `entry_param`: a
-//! `u16`; 13 `router_open`; 14 `router_query`: a string.
+//! `u16`; 13 `router_open`; 14 `router_query`: a string; 15 `entry_presented`.
 //!
 //! Which fact `since` reads: 1 `here`, 2 `clear`: nothing more. 3 a host
 //! fact: its fact row. 4 a derive marked as a fact: its derive row.
@@ -536,8 +536,11 @@ pub use write::Writer;
 /// `AnsweredBy::Function { tool, function }` (tag 4) for `W54`
 /// `needs cloud, functions.<tool>.<fn>` externs; version 39 extends
 /// `MutationRow` with `then_takes_value`, `else_action`, and
-/// `else_takes_failure`, and adds `Builtin::{ParseDigits, ParseInt, ParseNumber}`.
-pub const PLAN_FORMAT_VERSION: u16 = 39;
+/// `else_takes_failure`, and adds `Builtin::{ParseDigits, ParseInt, ParseNumber}`;
+/// version 40 adds `RouterOp::EntryPresented` (tag 15) for reactive
+/// `e.presented` and generalizes `presentationend=` across all six
+/// `presentation=` modes (UNIV-8989).
+pub const PLAN_FORMAT_VERSION: u16 = 40;
 
 /// The first four bytes of a plan.
 pub const PLAN_MAGIC: [u8; 4] = *b"PRMP";

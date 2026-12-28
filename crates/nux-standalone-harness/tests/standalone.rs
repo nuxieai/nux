@@ -1539,3 +1539,242 @@ test "missing realtime capability blocks action reading live_tick until provided
     let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
     assert!(passed(&tested), "nuxie-realtime failures:\n{}", failures.join("\n\n"));
 }
+
+#[test]
+fn presentationend_and_e_presented_auto_settle_across_all_modes_and_enforce_chain_cap() {
+    // 1. All 6 presentation modes + `e.presented` (with and without `presentationend=`) + nested `open(...)` bottom-to-top!
+    let main = r#"routes nav
+  root "/"
+  child "/child"
+    grand "/grand"
+  sheet "/sheet"
+  fade "/fade"
+  custom "/custom"
+  cut "/cut"
+
+event client opened()
+
+component App
+  state log = ""
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("root"))
+
+  action open_nested
+    nav = open(nav, path("grand"))
+
+  action push_sheet
+    nav = push(nav, path("sheet"))
+
+  action push_fade
+    nav = push(nav, path("fade"))
+
+  action push_custom
+    nav = push(nav, path("custom"))
+
+  action push_cut
+    nav = push(nav, path("cut"))
+
+  action pop_one
+    nav = back(nav)
+
+  action on_root
+    log = `${log}root,`
+
+  action on_child
+    log = `${log}child,`
+
+  action on_grand
+    log = `${log}grand,`
+
+  action on_sheet
+    log = `${log}sheet,`
+
+  action on_fade
+    log = `${log}fade,`
+
+  action on_custom
+    log = `${log}custom,`
+
+  action on_cut
+    log = `${log}cut,`
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "root"
+        Page(label="root", presented=e.presented, go_nested=open_nested, go_sheet=push_sheet, go_fade=push_fade, go_custom=push_custom, go_cut=push_cut, go_back=pop_one) presentation="cover" presentationend=on_root
+      if e.name == "child"
+        Page(label="child", presented=e.presented, go_nested=open_nested, go_sheet=push_sheet, go_fade=push_fade, go_custom=push_custom, go_cut=push_cut, go_back=pop_one) presentation="push" presentationend=on_child
+      if e.name == "grand"
+        Page(label="grand", presented=e.presented, go_nested=open_nested, go_sheet=push_sheet, go_fade=push_fade, go_custom=push_custom, go_cut=push_cut, go_back=pop_one) presentation="none" presentationend=on_grand
+      if e.name == "sheet"
+        BarePage(presented=e.presented, go_back=pop_one) presentation="sheet" swipe=none presentationend=on_sheet
+      if e.name == "fade"
+        BarePage(presented=e.presented, go_back=pop_one) presentation="fade" presentationend=on_fade
+      if e.name == "custom"
+        BarePage(presented=e.presented, go_back=pop_one) presentation="custom" presentationend=on_custom
+      if e.name == "cut"
+        BarePage(presented=e.presented, go_back=pop_one) presentation="none"
+
+component Page
+  props
+    label: string
+    presented: boolean
+    go_nested: action
+    go_sheet: action
+    go_fade: action
+    go_custom: action
+    go_cut: action
+    go_back: action
+  view
+    column
+      if presented
+        text `${label}:live` id="status_live"
+      else
+        text `${label}:rising` id="status_rising"
+      button id="nested" press=go_nested
+        text "Nested"
+      button id="sheet" press=go_sheet
+        text "Sheet"
+      button id="fade" press=go_fade
+        text "Fade"
+      button id="custom" press=go_custom
+        text "Custom"
+      button id="cut" press=go_cut
+        text "Cut"
+      button id="back" press=go_back
+        text "Back"
+
+component BarePage
+  props
+    presented: boolean
+    go_back: action
+  view
+    column
+      if presented
+        text "bare:live" id="bare_live"
+      else
+        text "bare:rising" id="bare_rising"
+      button id="back" press=go_back
+        text "Back"
+"#;
+    let test_file = r#"test "all 6 presentation modes and e.presented settle deterministically bottom-to-top"
+  event opened
+  expect route root
+  expect state log == "root,"
+  expect text "status_live" == "root:live"
+  tap "nested"
+  expect route grand
+  expect state log == "root,child,grand,"
+  expect text "status_live" == "grand:live"
+  tap "back"
+  expect route child
+  expect state log == "root,child,grand,"
+  expect text "status_live" == "child:live"
+  tap "sheet"
+  expect route sheet
+  expect state log == "root,child,grand,sheet,"
+  expect text "bare_live" == "bare:live"
+  tap "back"
+  tap "fade"
+  expect route fade
+  expect state log == "root,child,grand,sheet,fade,"
+  tap "back"
+  tap "custom"
+  expect route custom
+  expect state log == "root,child,grand,sheet,fade,custom,"
+  tap "back"
+  tap "cut"
+  expect route cut
+  expect text "bare_live" == "bare:live"
+"#;
+    let files = [("main.pr", main), ("main.test.pr", test_file)];
+    let Compiled::Built(built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("presentationend standalone test must compile");
+    };
+    let tested = test_folder(&built, &files, "presentationend-all-modes");
+    let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&tested), "presentationend-all-modes failures:\n{}", failures.join("\n\n"));
+
+    // 2. Cyclic `presentationend=` hits the 16-step settlement chain cap cleanly.
+    let cycle_main = r#"routes nav
+  a "/"
+  b "/b"
+
+event client opened()
+
+component App
+  on opened
+    go_a
+  action go_a
+    nav = replace(nav, path("a"))
+  action go_b
+    nav = replace(nav, path("b"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "a"
+        Leaf presentation="cover" presentationend=go_b
+      if e.name == "b"
+        Leaf presentation="cover" presentationend=go_a
+
+component Leaf
+  view
+    text "loop"
+"#;
+    let cycle_test = r#"test "cyclic presentationend hits cap"
+  event opened
+  expect route a
+"#;
+    let cycle_files = [("main.pr", cycle_main), ("main.test.pr", cycle_test)];
+    let Compiled::Built(cycle_built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &cycle_files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("cyclic presentationend test must compile");
+    };
+    let cycle_tested = test_folder(&cycle_built, &cycle_files, "presentationend-cycle");
+    assert!(!passed(&cycle_tested), "cyclic presentationend= must fail cleanly at the 16-step cap");
+    let msg = cycle_tested[0].failure.as_ref().expect("expected failure").to_string();
+    assert!(msg.contains("16-step"), "expected 16-step chain cap error, got:\n{msg}");
+
+    // 3. A legal 20-entry nested `open(...)` chain (exceeding 16, within `MAX_PRESENTED = 32`)
+    //    settles all 20 entries cleanly bottom-to-top without tripping the cyclic chain cap!
+    let mut deep_routes = String::from("routes nav\n");
+    let mut deep_rows = String::new();
+    for i in 0..20usize {
+        let indent = "  ".repeat(i + 1);
+        deep_routes.push_str(&format!("{indent}r{i} \"/r{i}\"\n"));
+        deep_rows.push_str(&format!(
+            "      if e.name == \"r{i}\"\n        DeepPage(presented=e.presented) presentation=\"push\" presentationend=on_step\n"
+        ));
+    }
+    let deep_main = format!(
+        "{deep_routes}\nevent client opened()\n\ncomponent App\n  state count = 0\n  on opened\n    open_deep\n  action open_deep\n    nav = open(nav, path(\"r19\"))\n  action on_step\n    count = count + 1\n  view\n    for e in stack(nav) key=e.id\n{deep_rows}\ncomponent DeepPage\n  props\n    presented: boolean\n  view\n    if presented\n      text \"deep:live\" id=\"deep_live\"\n    else\n      text \"deep:rising\" id=\"deep_rising\"\n"
+    );
+    let deep_test = "test \"20-entry open chain settles all 20 entries cleanly\"\n  event opened\n  expect route r19\n  expect state count == 20\n  expect text \"deep_live\" == \"deep:live\"\n";
+    let deep_files = [("main.pr", deep_main.as_str()), ("main.test.pr", deep_test)];
+    let Compiled::Built(deep_built) = compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &deep_files,
+        assets: &[],
+        drawings: &[],
+    }) else {
+        panic!("20-entry nested open test must compile");
+    };
+    let deep_tested = test_folder(&deep_built, &deep_files, "presentationend-deep-20");
+    let deep_failures: Vec<String> = deep_tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&deep_tested), "20-entry nested open failures:\n{}", deep_failures.join("\n\n"));
+}

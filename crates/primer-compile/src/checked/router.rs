@@ -59,7 +59,7 @@ pub struct StackRouteDecl {
     pub presentation_at: Option<Span>,
     pub detents: Vec<Detent>,
     pub swipe: SwipeDecl,
-    /// Optional 0-arg root action run when a `presentation="custom"` or `presentation="fade"` route finishes landing (`presentationend=`).
+    /// Optional 0-arg root action run when a route's presentation finishes settling (`presentationend=`).
     pub presentationend: Option<usize>,
     /// Optional explicit enter/exit timing for `presentation="custom"` or `presentation="fade"` (`presentation-timing=`).
     pub timing: Option<primer_plan::PresentationTiming>,

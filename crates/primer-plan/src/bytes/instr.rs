@@ -111,6 +111,7 @@ mod router_tag {
     pub(super) const ENTRY_PARAM: u8 = 12;
     pub(super) const OPEN: u8 = 13;
     pub(super) const QUERY: u8 = 14;
+    pub(super) const ENTRY_PRESENTED: u8 = 15;
 }
 
 /// An instruction: its tag, then what its case carries.
@@ -493,6 +494,7 @@ fn write_router_op(w: &mut W, op: RouterOp) {
             w.u8(router_tag::ENTRY_PARAM);
             w.u16(position);
         }
+        RouterOp::EntryPresented => w.u8(router_tag::ENTRY_PRESENTED),
         RouterOp::Query(name) => {
             w.u8(router_tag::QUERY);
             write_id(w, name);
@@ -519,6 +521,7 @@ fn read_router_op(r: &mut R<'_>) -> ReadResult<RouterOp> {
         router_tag::ENTRY_ID => RouterOp::EntryId,
         router_tag::ENTRY_ROUTE => RouterOp::EntryRoute,
         router_tag::ENTRY_PARAM => RouterOp::EntryParam(r.u16()?),
+        router_tag::ENTRY_PRESENTED => RouterOp::EntryPresented,
         router_tag::QUERY => RouterOp::Query(read_id(r)?),
         found => return r.unknown(TagTable::RouterOp, found),
     })

@@ -141,6 +141,7 @@ fn every_instruction() -> Vec<Instr> {
             RouterOp::EntryId,
             RouterOp::EntryRoute,
             RouterOp::EntryParam(53),
+            RouterOp::EntryPresented,
             RouterOp::Query(StrId(54)),
         ]
         .map(Instr::Router),

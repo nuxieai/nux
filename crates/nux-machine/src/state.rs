@@ -25,7 +25,7 @@ use crate::effect::CallId;
 use crate::event::{Failure, FailureCode};
 
 use crate::eval::{Budget, Env, Reads, RunResult, Seen, Trip, TripKind, World, evaluate, evaluate_body, evaluate_body_and_spend};
-use crate::event::Moment;
+use crate::event::{Instance, Moment};
 use crate::fault::{Body, Fault};
 use crate::time::{Mark, earliest};
 
@@ -63,6 +63,11 @@ pub struct State {
     /// their measure while its `when` holds, `None` while it is false.
     /// Never saved; an ended record keeps none.
     pub(crate) asking: Vec<Option<(Value, Measure)>>,
+    /// Live router stack instances whose presentation has settled on screen
+    /// (sorted ascending, deduplicated, ephemeral — never persisted in
+    /// [`crate::Saved`]). Powers `e.presented` and at-most-once
+    /// `EventKind::PresentationEnd` dispatch.
+    pub(crate) settled_presentations: Vec<Instance>,
 }
 
 /// One asked read's facts in the record, one per read row. They change
@@ -568,6 +573,53 @@ impl State {
         self.asking.get(read.index()).is_some_and(Option::is_some)
     }
 
+    /// Whether `instance`'s presentation has settled (`e.presented == true`).
+    pub(crate) fn is_presentation_settled(&self, instance: Instance) -> bool {
+        self.settled_presentations.binary_search(&instance).is_ok()
+    }
+
+    /// Mark `instance`'s presentation settled; returns `true` when newly
+    /// inserted.
+    pub(crate) fn mark_presentation_settled(&mut self, instance: Instance) -> bool {
+        match self.settled_presentations.binary_search(&instance) {
+            Ok(_) => false,
+            Err(at) => {
+                self.settled_presentations.insert(at, instance);
+                true
+            }
+        }
+    }
+
+    /// Remove `instance` from `settled_presentations` when it leaves the stack.
+    pub(crate) fn remove_settled_presentation(&mut self, instance: Instance) {
+        if let Ok(at) = self.settled_presentations.binary_search(&instance) {
+            self.settled_presentations.remove(at);
+        }
+    }
+
+    /// Keep only instances still present in `live`. Returns `true` if any
+    /// previously settled instance was removed.
+    pub(crate) fn retain_settled_presentations(&mut self, live: &[Instance]) -> bool {
+        let before = self.settled_presentations.len();
+        self.settled_presentations.retain(|inst| live.contains(inst));
+        self.settled_presentations.len() != before
+    }
+
+    /// Prune `settled_presentations` against the live entries currently stored
+    /// in `router_slot`. Returns `true` if any previously settled instance left
+    /// the stack so reactive `Read::EntryPresented` dependents can invalidate.
+    pub(crate) fn prune_settled_presentations(&mut self, router_slot: SlotId) -> bool {
+        if self.settled_presentations.is_empty() {
+            return false;
+        }
+        let live: Vec<Instance> = self
+            .slots
+            .get(router_slot.index())
+            .map(|val| crate::router::entries(val).into_iter().map(|entry| entry.instance).collect())
+            .unwrap_or_default();
+        self.retain_settled_presentations(&live)
+    }
+
     /// What a body reads over this state: its values with their measures
     /// and marks, its mutations, and with an `env` the world.
     pub(crate) fn reads<'a>(
@@ -598,6 +650,7 @@ impl State {
                 stamps: &self.stamps,
             }),
             environment: None,
+            settled_presentations: &self.settled_presentations,
         }
     }
 }
@@ -813,6 +866,7 @@ pub(crate) fn build(
         mutations: mutations.unwrap_or_else(|| vec![MutationRecord::default(); t.mutations.len()]),
         reads: reads.unwrap_or_else(|| vec![ReadRecord::default(); t.reads.len()]),
         asking: Vec::new(),
+        settled_presentations: Vec::new(),
     };
     if derives && held.answers.is_empty() {
         state.rework(t, env, false, budget)?;
@@ -912,6 +966,7 @@ fn recompute_rows(
                 derives_not_known: &not_known.derives,
                 reads_not_known: &not_known.reads,
                 world: env.map(|env| World { env, stamps: &stamps }),
+                settled_presentations: &state.settled_presentations,
                 ..Reads::NOTHING
             };
             let (worked, worked_seen, read_seen, unknown) = match arguments(t, id, read, &reads, budget) {
@@ -949,6 +1004,7 @@ fn recompute_rows(
                 derives_not_known: &not_known.derives,
                 reads_not_known: &not_known.reads,
                 world: env.map(|env| World { env, stamps: &stamps }),
+                settled_presentations: &state.settled_presentations,
                 ..Reads::NOTHING
             };
             let out = evaluate_body_and_spend(t, derive.body, &reads, body, budget)?;

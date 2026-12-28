@@ -218,6 +218,8 @@ pub enum Read {
     Own(u16),
     Prop(u16),
     Env(EnvField),
+    /// Whether a stack entry's presentation has settled (`e.presented`).
+    EntryPresented,
 }
 
 impl Plan {
@@ -2407,6 +2409,7 @@ fn check_bodies(t: &Tables, bodies: &[Reference], made: &Made, placed: &[bool], 
     if server {
         steps.resize_with(t.actions.len(), Default::default);
     }
+    let mut condition_reads: Vec<(&Reference, Vec<Read>)> = Vec::new();
     for &reference in &references {
         let code = reference.code;
         let summary = match current {
@@ -2433,6 +2436,10 @@ fn check_bodies(t: &Tables, bodies: &[Reference], made: &Made, placed: &[bool], 
             }
         }
         check_owner(t, reference, summary, made, placed, site_objects, meter)?;
+        if matches!(reference.owner, Owner::Condition | Owner::Outside) {
+            meter.charge(summary.read_set.len().saturating_add(1), reference.table, reference.row)?;
+            condition_reads.push((reference, summary.read_set.clone()));
+        }
         if let Owner::Action(action) = reference.owner {
             if let Some(presents) = marks.presents.get_mut(action.index()) {
                 *presents =
@@ -2495,6 +2502,59 @@ fn check_bodies(t: &Tables, bodies: &[Reference], made: &Made, placed: &[bool], 
         }
     }
     marks.given_moments_work = given_moments_work;
+    // Ephemeral presentation settlement (`e.presented`) is not saved in `Saved`
+    // checkpoints and resets to `false` on `Record::load`. Fact derives
+    // (`row.fact`), task/exit conditions (`Owner::Condition`), and outside
+    // conditions (`Owner::Outside`) must not depend on `Read::EntryPresented`
+    // directly or transitively so valid checkpoints always reload cleanly.
+    let mut read_presented = vec![false; t.reads.len()];
+    let mut derive_presented = vec![false; t.derives.len()];
+    let mut read_idx = 0usize;
+    for row in 0..=t.derives.len() {
+        while t.reads.get(read_idx).is_some_and(|r| r.position as usize <= row) {
+            let reads = marks.ask_reads.get(read_idx).map_or(&[][..], Vec::as_slice);
+            meter.charge(reads.len().saturating_add(1), Table::Reads, read_idx)?;
+            let uses = reads.iter().any(|r| match *r {
+                Read::EntryPresented => true,
+                Read::Derive(d) => derive_presented.get(d.index()).copied().unwrap_or(false),
+                Read::Asked(r2) => read_presented.get(r2.index()).copied().unwrap_or(false),
+                _ => false,
+            });
+            if let Some(slot) = read_presented.get_mut(read_idx) {
+                *slot = uses;
+            }
+            read_idx = read_idx.saturating_add(1);
+        }
+        let Some(derive) = t.derives.get(row) else {
+            break;
+        };
+        let reads = marks.derive_reads.get(row).map_or(&[][..], Vec::as_slice);
+        meter.charge(reads.len().saturating_add(1), Table::Derives, row)?;
+        let uses = reads.iter().any(|r| match *r {
+            Read::EntryPresented => true,
+            Read::Derive(d) => derive_presented.get(d.index()).copied().unwrap_or(false),
+            Read::Asked(r2) => read_presented.get(r2.index()).copied().unwrap_or(false),
+            _ => false,
+        });
+        if let Some(slot) = derive_presented.get_mut(row) {
+            *slot = uses;
+        }
+        if derive.fact && uses {
+            return meter.fail(Table::Derives, row, "body", Problem::ReadNotAllowed);
+        }
+    }
+    for (reference, reads) in condition_reads {
+        meter.charge(reads.len().saturating_add(1), reference.table, reference.row)?;
+        let uses = reads.iter().any(|r| match *r {
+            Read::EntryPresented => true,
+            Read::Derive(d) => derive_presented.get(d.index()).copied().unwrap_or(false),
+            Read::Asked(r2) => read_presented.get(r2.index()).copied().unwrap_or(false),
+            _ => false,
+        });
+        if uses {
+            return reference.fail(meter, None, Problem::ReadNotAllowed);
+        }
+    }
     if server {
         check_answers(t, &steps, meter)?;
     }
@@ -3618,6 +3678,10 @@ impl BodyChecker<'_> {
                 Some(_) => Ok(()),
             },
             Instr::Router(RouterOp::Query(name)) if t.string(name).is_none() => fail(Problem::OutOfRange),
+            Instr::Router(RouterOp::EntryPresented) => {
+                s.reads.push((Read::EntryPresented, pc));
+                Ok(())
+            }
             Instr::Router(op) => {
                 if op.grows() {
                     s.first_grow.get_or_insert(pc);

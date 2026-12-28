@@ -3904,4 +3904,126 @@ mod rules {
         b_params.task_within(t, 1_000).task_else(t, bad_else);
         expect(&malformed(b_params.finish()), Table::Tasks, 0, "else", None, Problem::WrongCount);
     }
+
+    #[test]
+    fn entry_presented_loads_tracks_reads_dumps_and_refuses_non_entry() {
+        use primer_plan::{Builder, DeriveId, Plan, Presentation, Problem, Provides, Read, RouterOp, StackPropId, Table, TaskSchedule};
+
+        let mut b = Builder::new("app", "epresented", 1);
+        let nav = b.router("nav");
+        let bool_ty = b.boolean();
+        let page = b.component("Page");
+        b.value_prop(page, "presented", bool_ty);
+        let home = b.stack_route("home", "/", &[], page, Presentation::Cover);
+        b.stack_fill_value(home, 0, |e| {
+            e.param(0).entry_presented();
+        });
+        let top_settled = b.derive("top_settled", bool_ty, |e| {
+            let missing = e.label();
+            let done = e.label();
+            e.slot(nav)
+                .router_top()
+                .jump_if_none(missing)
+                .entry_presented()
+                .jump(done)
+                .place(missing)
+                .boolean(false)
+                .place(done);
+        });
+        let start = b.action("start", &[], &[nav], |e| {
+            e.change_router(nav, RouterOp::Push, |e| {
+                e.path(home, 0);
+            });
+        });
+        b.entry(start, &[]);
+        let tables = b.finish();
+        assert!(tables.dump().contains("entry_presented"), "dump must name entry_presented");
+        let plan = Plan::load(tables, &Provides::nothing()).expect("EntryPresented plan loads");
+        assert!(plan.stack_prop_reads(StackPropId(0)).contains(&Read::EntryPresented));
+        assert!(plan.derive_reads(top_settled).contains(&Read::EntryPresented));
+        assert_eq!(top_settled, DeriveId(0));
+
+        // Refused when operand is not a `Tag::Entry`.
+        let mut bad = Builder::new("app", "epresented_bad", 1);
+        let _nav = bad.router("nav");
+        let bool_ty = bad.boolean();
+        bad.derive("bad", bool_ty, |e| {
+            e.number(1.0).entry_presented();
+        });
+        expect(&malformed(bad.finish()), Table::Derives, 0, "body", Some(1), Problem::RouterMisused);
+
+        // Refused in a fact derive (direct and transitive via non-fact derive).
+        let mut fact_direct = Builder::new("app", "epresented_fact", 1);
+        let nav = fact_direct.router("nav");
+        fact_direct.derive_fact("f", |e| {
+            let missing = e.label();
+            let done = e.label();
+            e.slot(nav)
+                .router_top()
+                .jump_if_none(missing)
+                .entry_presented()
+                .jump(done)
+                .place(missing)
+                .boolean(false)
+                .place(done);
+        });
+        expect(&malformed(fact_direct.finish()), Table::Derives, 0, "body", None, Problem::ReadNotAllowed);
+
+        let mut fact_trans = Builder::new("app", "epresented_fact_trans", 1);
+        let nav = fact_trans.router("nav");
+        let bool_ty = fact_trans.boolean();
+        let d = fact_trans.derive("d", bool_ty, |e| {
+            let missing = e.label();
+            let done = e.label();
+            e.slot(nav)
+                .router_top()
+                .jump_if_none(missing)
+                .entry_presented()
+                .jump(done)
+                .place(missing)
+                .boolean(false)
+                .place(done);
+        });
+        fact_trans.derive_fact("f", |e| {
+            e.derive(d);
+        });
+        expect(&malformed(fact_trans.finish()), Table::Derives, 1, "body", None, Problem::ReadNotAllowed);
+
+        // Refused in a task `when` condition (transitive via derive) and in an entry `exit` condition.
+        let mut task_trans = Builder::new("app", "epresented_task", 1);
+        let nav = task_trans.router("nav");
+        let bool_ty = task_trans.boolean();
+        let d = task_trans.derive("d", bool_ty, |e| {
+            let missing = e.label();
+            let done = e.label();
+            e.slot(nav)
+                .router_top()
+                .jump_if_none(missing)
+                .entry_presented()
+                .jump(done)
+                .place(missing)
+                .boolean(false)
+                .place(done);
+        });
+        let noop = task_trans.action("noop", &[], &[], |_| {});
+        task_trans.task("t", |e| { e.derive(d); }, TaskSchedule::Change, noop);
+        expect(&malformed(task_trans.finish()), Table::Tasks, 0, "when", None, Problem::ReadNotAllowed);
+
+        let mut exit_direct = Builder::new("app", "epresented_exit", 1);
+        let nav = exit_direct.router("nav");
+        let noop = exit_direct.action("noop", &[], &[], |_| {});
+        exit_direct.entry(noop, &[&|e| {
+            let missing = e.label();
+            let done = e.label();
+            e.slot(nav)
+                .router_top()
+                .jump_if_none(missing)
+                .entry_presented()
+                .jump(done)
+                .place(missing)
+                .boolean(false)
+                .place(done);
+        }]);
+        expect(&malformed(exit_direct.finish()), Table::Exits, 0, "condition", None, Problem::ReadNotAllowed);
+    }
 }

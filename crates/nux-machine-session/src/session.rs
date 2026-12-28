@@ -710,10 +710,19 @@ pub struct Session {
     /// `PROP_TRANSITION_DRAG_MODE`/`TRAVEL` per live in-scene route instance so
     /// unchanged frames emit zero redundant drag-config ops.
     last_transition_drag: CompactMap<u64, (u32, u32)>,
-    /// Entering `custom` or `fade` instances whose transition just landed in
-    /// this round and should deliver `EventKind::PresentationEnd` if their
-    /// route defines `presentationend=`.
-    pending_presentation_ends: Vec<Instance>,
+    /// Instances (in-scene rows that cut/landed/were interrupted, or native
+    /// pages held behind an unsettled native ancestor) waiting to deliver
+    /// `EventKind::PresentationEnd` once unblocked in bottom-to-top order.
+    pub(crate) pending_presentation_ends: Vec<Instance>,
+    /// Live router stack instances whose presentation has already settled
+    /// (native or in-scene), enforcing at-most-once settlement per mounted
+    /// `Instance(u64)`.
+    pub(crate) settled_presentations: CompactSet<u64>,
+    /// Live native-page bottom instances (`bottom == instance`) whose host
+    /// presentation has not yet settled via `Delivery::presentation_settled`.
+    /// Gates descendant in-scene and native settlements so bottom-to-top order
+    /// always holds.
+    pub(crate) unsettled_native_pages: CompactSet<u64>,
     /// Per-page next monotonic command ID high-water mark for command-created
     /// `LiveFlight` records on empty surfaces, synchronized with
     /// `nux-machine`'s shared `InstanceView::next_id` sequence on each native
@@ -1396,7 +1405,6 @@ fn should_queue_behind_interactive(kind: &EventKind) -> bool {
         EventKind::Environment { .. }
             | EventKind::Place { .. }
             | EventKind::Carried { .. }
-            | EventKind::PresentationEnd { .. }
     )
 }
 
@@ -2880,6 +2888,8 @@ impl Session {
             bypass_interactive_fence: false,
             last_transition_drag: CompactMap::new(),
             pending_presentation_ends: Vec::new(),
+            settled_presentations: CompactSet::new(),
+            unsettled_native_pages: CompactSet::new(),
             surface_flight_next_ids: CompactMap::new(),
             surface_interrupted_flight_records: CompactMap::new(),
             surface_interrupted_flight_states: CompactMap::new(),
@@ -3666,6 +3676,8 @@ impl Session {
         self.bypass_interactive_fence = false;
         self.last_transition_drag.clear();
         self.pending_presentation_ends.clear();
+        self.settled_presentations.clear();
+        self.unsettled_native_pages.clear();
         self.surface_flight_next_ids.clear();
         self.surface_interrupted_flight_records.clear();
         self.surface_interrupted_flight_states.clear();
@@ -3962,7 +3974,11 @@ impl Session {
             if let Effect::Present { instance, .. } = effect
                 && let Some(bottom) = native_page(self.plan.tables(), presented, *instance)
             {
-                if bottom != *instance {
+                if bottom == *instance {
+                    if !self.settled_presentations.contains(&instance.0) {
+                        self.unsettled_native_pages.insert(instance.0);
+                    }
+                } else {
                     self.waiting.insert(instance.0);
                     self.surface_unmounted.insert(instance.0);
                     let t = self.plan.tables();
@@ -4100,6 +4116,10 @@ impl Session {
         retain_presented_or_leaving_map(&mut self.steps, presented, &self.leaving);
         self.begun.retain(|instance| self.steps.contains_key(instance));
         retain_presented_set(&mut self.waiting, presented);
+        retain_presented_set(&mut self.settled_presentations, presented);
+        retain_presented_set(&mut self.unsettled_native_pages, presented);
+        self.pending_presentation_ends
+            .retain(|instance| is_presented(presented, instance.0));
         retain_presented_set(&mut self.surface_unmounted, presented);
         retain_presented_map(&mut self.surface_unmounted_defs, presented);
         retain_presented_map(&mut self.surface_orphaned_defs, presented);
@@ -4355,6 +4375,8 @@ impl Session {
         self.bypass_interactive_fence = false;
         self.last_transition_drag.clear();
         self.pending_presentation_ends.clear();
+        self.settled_presentations.clear();
+        self.unsettled_native_pages.clear();
         self.surface_flight_next_ids.clear();
         self.surface_interrupted_flight_records.clear();
         self.surface_interrupted_flight_states.clear();
@@ -4820,6 +4842,9 @@ impl Session {
         if played == Played::Cut {
             self.finish_surface_fade(presentation.instance, true, false, true);
             self.end_interrupted_surface_flights(at.page.0);
+            if phase == Phase::Entering && at.left.is_none() {
+                self.enqueue_pending_presentation_end(Instance(presentation.instance));
+            }
             return Ok(false);
         }
         if phase == Phase::Idle {
@@ -4831,6 +4856,9 @@ impl Session {
         let Some(component) = at.left.or_else(|| self.component_of(Instance(presentation.instance))) else {
             self.finish_surface_fade(presentation.instance, at.left.is_none(), false, true);
             self.end_interrupted_surface_flights(at.page.0);
+            if phase == Phase::Entering && at.left.is_none() {
+                self.enqueue_pending_presentation_end(Instance(presentation.instance));
+            }
             return Ok(false);
         };
         let timing = self.presentation_timing(presentation, &at);
@@ -4838,6 +4866,9 @@ impl Session {
         let Some(active_half) = active_half.filter(|h| h.duration_ms > 0) else {
             self.finish_surface_fade(presentation.instance, at.left.is_none(), false, true);
             self.end_interrupted_surface_flights(at.page.0);
+            if phase == Phase::Entering && at.left.is_none() {
+                self.enqueue_pending_presentation_end(Instance(presentation.instance));
+            }
             return Ok(false);
         };
         let duration_ms = active_half.duration_ms;
@@ -5659,6 +5690,15 @@ impl Session {
             true,
             sleep_under_for_peers,
         );
+        // If an interactive swipe-back interrupted an entering fade and then
+        // cancelled back to rest (`1.0`), ensure the still-mounted in-scene
+        // top entry finishes settling once.
+        if !self.settled_presentations.contains(&back.top_id)
+            && !self.leaving.contains_key(&back.top_id)
+            && self.in_scene(Instance(back.top_id))
+        {
+            self.enqueue_pending_presentation_end(Instance(back.top_id));
+        }
     }
 
     fn dispatch_interactive_action(&mut self, action: InteractiveAction, already_settled_top: bool) -> Result<(), Status> {
@@ -5807,8 +5847,11 @@ impl Session {
     }
 
     fn drain_queued_external(&mut self) -> Result<(), Status> {
-        if self.is_interactive_fenced() || self.queued_external.is_empty() {
+        if self.is_interactive_fenced() {
             return Ok(());
+        }
+        if self.queued_external.is_empty() {
+            return self.deliver_pending_presentation_ends();
         }
         let queued = mem::take(&mut self.queued_external);
         let prev_bypass = self.bypass_interactive_fence;
@@ -5826,12 +5869,20 @@ impl Session {
                     result = Err(err);
                     break;
                 }
+            } else if let EventKind::PresentationEnd { instance } = ev.kind {
+                if let Err(err) = self.settle_queued_presentation_end(instance, ev.now) {
+                    result = Err(err);
+                    break;
+                }
             } else if let Err(err) = self.deliver_on_side_inner(ev.kind, ev.side, ev.now, false) {
                 result = Err(err);
                 break;
             }
         }
         self.bypass_interactive_fence = prev_bypass;
+        if result.is_ok() {
+            result = self.deliver_pending_presentation_ends();
+        }
         result
     }
 
@@ -6031,6 +6082,21 @@ impl Session {
             restore_opacity,
             peer_sleep_under,
         );
+        // When force-finishing an entering in-scene `SurfaceFade` on a route
+        // that stays mounted (e.g. another route pushed on top or `Phase::Idle`
+        // cut to rest), mark its half entered and enqueue `PresentationEnd` so
+        // it never stays stranded with `e.presented == false`.
+        if prev.half == Half::Entered
+            && restore_opacity
+            && !self.settled_presentations.contains(&instance)
+            && !self.leaving.contains_key(&instance)
+            && on_stack(self.device.alive.copy.as_ref())
+                .iter()
+                .any(|on| on.instance.0 == instance)
+        {
+            self.halves.insert(instance, Half::Entered);
+            self.enqueue_pending_presentation_end(Instance(instance));
+        }
         true
     }
 
@@ -6444,7 +6510,7 @@ impl Session {
             self.apply_page(page.instance, apply)?;
             self.page_applied(page.instance);
             if !self.pending_interactive_commits.is_empty()
-                || !self.pending_presentation_ends.is_empty()
+                || self.has_unblocked_pending_presentation_ends()
                 || (!self.is_interactive_fenced() && !self.queued_external.is_empty())
             {
                 let _ = self.deliver_pending_interactive_commits()?;
@@ -6464,24 +6530,377 @@ impl Session {
         Ok(())
     }
 
-    /// Deliver `EventKind::PresentationEnd` for any entering `custom` or `fade`
-    /// presentation that landed during this round, when its route is still live
-    /// and declares `presentationend=`.
-    fn deliver_pending_presentation_ends(&mut self) -> Result<(), Status> {
-        let pending = mem::take(&mut self.pending_presentation_ends);
-        for instance in pending {
+    fn enqueue_pending_presentation_end(&mut self, instance: Instance) {
+        if !self.settled_presentations.contains(&instance.0)
+            && !self.pending_presentation_ends.contains(&instance)
+        {
+            self.pending_presentation_ends.push(instance);
+        }
+    }
+
+    fn has_unsettled_native_ancestor(&self, stack: &[OnStack], target_idx: usize) -> bool {
+        stack
+            .get(..target_idx)
+            .unwrap_or_default()
+            .iter()
+            .any(|below| self.unsettled_native_pages.contains(&below.instance.0))
+    }
+
+    fn is_backward_timestamp(&self, now: Moment) -> bool {
+        let now = self.standalone_now(now);
+        self.device
+            .alive
+            .copy
+            .as_ref()
+            .and_then(Record::now)
+            .is_some_and(|rec_now| now < rec_now)
+    }
+
+    /// Whether `stack[target_idx]` must wait behind an unsettled ancestor:
+    /// - Every entry waits behind any unsettled native page beneath it.
+    /// - An in-scene entry also waits behind any unsettled in-scene ancestor
+    ///   beneath it that is still waiting for its first `write_phase` or still
+    ///   running an unfinished entering `SurfaceFade`, so out-of-order phase
+    ///   writes never settle an in-scene ancestor before its own transition.
+    fn is_blocked_for_settlement(&self, stack: &[nux_machine::OnStack], target_idx: usize) -> bool {
+        if self.has_unsettled_native_ancestor(stack, target_idx) {
+            return true;
+        }
+        let Some(target) = stack.get(target_idx) else {
+            return false;
+        };
+        let t = self.plan.tables();
+        if native_page(t, stack, target.instance) == Some(target.instance) {
+            return false;
+        }
+        stack
+            .get(..target_idx)
+            .unwrap_or_default()
+            .iter()
+            .any(|below| {
+                !self.settled_presentations.contains(&below.instance.0)
+                    && native_page(t, stack, below.instance) != Some(below.instance)
+                    && matches!(below.shown, nux_machine::Shown::Entry(_))
+                    && (self.waiting.contains(&below.instance.0)
+                        || self
+                            .surface_fades
+                            .get(&below.instance.0)
+                            .is_some_and(|fade| !fade.completed))
+            })
+    }
+
+    fn has_unblocked_pending_presentation_ends(&self) -> bool {
+        if self.pending_presentation_ends.is_empty() || self.ended.is_some() || !self.record_open() {
+            return false;
+        }
+        if self.is_interactive_fenced() && !self.bypass_interactive_fence {
+            return false;
+        }
+        let stack = on_stack(self.device.alive.copy.as_ref());
+        self.pending_presentation_ends.iter().any(|&instance| {
+            !self.settled_presentations.contains(&instance.0)
+                && stack
+                    .iter()
+                    .position(|on| on.instance == instance)
+                    .is_some_and(|idx| !self.is_blocked_for_settlement(&stack, idx))
+        })
+    }
+
+    fn queue_presentation_end_behind_interactive(&mut self, instance: Instance, now: Moment) {
+        let already_queued = self.queued_external.iter().any(|ev| {
+            matches!(ev.kind, EventKind::PresentationEnd { instance: queued } if queued == instance)
+        });
+        if !already_queued {
+            self.queued_external.push_back(QueuedExternalEvent {
+                kind: EventKind::PresentationEnd { instance },
+                side: Side::Client,
+                now: self.standalone_now(now),
+            });
+        }
+    }
+
+    /// Whether the machine accepted `EventKind::PresentationEnd { instance }`:
+    /// either the record ended/closed, `instance` left the stack during its
+    /// `presentationend=` action, or `Record::is_presentation_settled` is now
+    /// `true`. Returns `false` if `step::check` silently rejected the event
+    /// (for example due to a backward timestamp) so session bookkeeping never
+    /// diverges from `Record`.
+    fn record_accepted_presentation_end(&self, instance: Instance) -> bool {
+        if self.ended.is_some() || !self.record_open() {
+            return true;
+        }
+        self.device.alive.copy.as_ref().is_some_and(|record| {
+            record.is_presentation_settled(instance)
+                || !record.stack().iter().any(|on| on.instance == instance)
+        })
+    }
+
+    /// Force-settle any still-unsettled in-scene ancestors strictly beneath
+    /// `target` in bottom-to-top order. Returns `Ok(true)` when all ancestors
+    /// settled (or none were pending), `Ok(false)` if the machine declined an
+    /// ancestor settlement (e.g. backward timestamp) so callers stop without
+    /// overtaking that ancestor.
+    fn force_settle_in_scene_ancestors_beneath(&mut self, target: Instance, now: Moment) -> Result<bool, Status> {
+        const MAX_ANCESTOR_SETTLES: usize = 64;
+        for _ in 0..MAX_ANCESTOR_SETTLES {
             if self.ended.is_some() || !self.record_open() {
+                return Ok(true);
+            }
+            let stack = on_stack(self.device.alive.copy.as_ref());
+            let Some(target_idx) = stack.iter().position(|on| on.instance == target) else {
+                return Ok(true);
+            };
+            let t = self.plan.tables();
+            let ancestor = stack
+                .get(..target_idx)
+                .unwrap_or_default()
+                .iter()
+                .find(|below| {
+                    !self.settled_presentations.contains(&below.instance.0)
+                        && native_page(t, &stack, below.instance) != Some(below.instance)
+                        && matches!(below.shown, nux_machine::Shown::Entry(_))
+                })
+                .map(|below| below.instance);
+            let Some(anc) = ancestor else {
+                return Ok(true);
+            };
+            self.scene_report(EventKind::PresentationEnd { instance: anc }, None, now)?;
+            if !self.record_accepted_presentation_end(anc) {
+                return Ok(false);
+            }
+            self.pending_presentation_ends.retain(|i| *i != anc);
+            let still_live = on_stack(self.device.alive.copy.as_ref())
+                .iter()
+                .any(|on| on.instance == anc);
+            if still_live {
+                self.settled_presentations.insert(anc.0);
+                if self.surface_fades.contains_key(&anc.0) {
+                    self.finish_surface_fade(anc.0, true, false, true);
+                    self.halves.insert(anc.0, Half::Entered);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn settle_native_page(&mut self, target: Instance, now: Moment) -> Result<bool, Status> {
+        if self.ended.is_some() || !self.record_open() {
+            return Ok(false);
+        }
+        if self.is_backward_timestamp(now) {
+            return Ok(false);
+        }
+        let now = self.standalone_now(now);
+        self.now = self.now.max(now);
+        let stack = on_stack(self.device.alive.copy.as_ref());
+        let Some(target_idx) = stack.iter().position(|on| on.instance == target) else {
+            self.pending_presentation_ends.retain(|i| *i != target);
+            return Ok(false);
+        };
+        if native_page(self.plan.tables(), &stack, target) != Some(target) {
+            return Ok(false);
+        }
+        if self.settled_presentations.contains(&target.0) {
+            self.pending_presentation_ends.retain(|i| *i != target);
+            return Ok(false);
+        }
+        if self.has_unsettled_native_ancestor(&stack, target_idx) {
+            self.enqueue_pending_presentation_end(target);
+            return Ok(false);
+        }
+        if !self.force_settle_in_scene_ancestors_beneath(target, now)? {
+            return Ok(false);
+        }
+        if self.ended.is_some() || !self.record_open() {
+            return Ok(true);
+        }
+        let stack_now = on_stack(self.device.alive.copy.as_ref());
+        let Some(entry) = stack_now.iter().find(|on| on.instance == target).copied() else {
+            self.pending_presentation_ends.retain(|i| *i != target);
+            return Ok(true);
+        };
+        if native_page(self.plan.tables(), &stack_now, target) != Some(target)
+            || self.settled_presentations.contains(&target.0)
+        {
+            return Ok(false);
+        }
+        if matches!(entry.shown, nux_machine::Shown::Entry(_)) {
+            self.scene_report(EventKind::PresentationEnd { instance: target }, None, now)?;
+            if !self.record_accepted_presentation_end(target) {
+                return Ok(false);
+            }
+        }
+        self.unsettled_native_pages.remove(&target.0);
+        self.pending_presentation_ends.retain(|i| *i != target);
+        if on_stack(self.device.alive.copy.as_ref())
+            .iter()
+            .any(|on| on.instance == target)
+        {
+            self.settled_presentations.insert(target.0);
+        }
+        self.deliver_pending_presentation_ends()?;
+        Ok(true)
+    }
+
+    fn settle_in_scene_instance(&mut self, target: Instance, now: Moment) -> Result<bool, Status> {
+        if self.ended.is_some() || !self.record_open() {
+            return Ok(false);
+        }
+        let now = self.standalone_now(now);
+        let stack = on_stack(self.device.alive.copy.as_ref());
+        let Some(target_idx) = stack.iter().position(|on| on.instance == target) else {
+            self.pending_presentation_ends.retain(|i| *i != target);
+            return Ok(false);
+        };
+        if self.settled_presentations.contains(&target.0) {
+            self.pending_presentation_ends.retain(|i| *i != target);
+            return Ok(false);
+        }
+        if self.is_blocked_for_settlement(&stack, target_idx) {
+            self.enqueue_pending_presentation_end(target);
+            return Ok(false);
+        }
+        if !self.force_settle_in_scene_ancestors_beneath(target, now)? {
+            return Ok(false);
+        }
+        if self.ended.is_some() || !self.record_open() {
+            return Ok(true);
+        }
+        let stack_now = on_stack(self.device.alive.copy.as_ref());
+        let Some(entry) = stack_now.iter().find(|on| on.instance == target).copied() else {
+            self.pending_presentation_ends.retain(|i| *i != target);
+            return Ok(true);
+        };
+        if self.settled_presentations.contains(&target.0) {
+            return Ok(false);
+        }
+        if matches!(entry.shown, nux_machine::Shown::Entry(_)) {
+            self.scene_report(EventKind::PresentationEnd { instance: target }, None, now)?;
+            if !self.record_accepted_presentation_end(target) {
+                return Ok(false);
+            }
+        }
+        self.pending_presentation_ends.retain(|i| *i != target);
+        if on_stack(self.device.alive.copy.as_ref())
+            .iter()
+            .any(|on| on.instance == target)
+        {
+            self.settled_presentations.insert(target.0);
+        }
+        Ok(true)
+    }
+
+    fn effective_presentation_end_now(&self, requested: Moment) -> Moment {
+        let min_now = self
+            .device
+            .alive
+            .copy
+            .as_ref()
+            .and_then(Record::now)
+            .map_or(self.now, |rec_now| rec_now.max(self.now));
+        self.standalone_now(requested).max(min_now)
+    }
+
+    fn settle_queued_presentation_end(&mut self, instance: Instance, now: Moment) -> Result<(), Status> {
+        if self.ended.is_some() || !self.record_open() {
+            return Ok(());
+        }
+        let stack = on_stack(self.device.alive.copy.as_ref());
+        if !stack.iter().any(|on| on.instance == instance) {
+            return Ok(());
+        }
+        // A settlement queued behind an interactive fence may have been overtaken
+        // by an unfenced event (such as `Environment` or `Place`) that advanced
+        // the record clock; replay it at a valid non-decreasing timestamp so
+        // fenced settlements are never dropped as stale.
+        let replay_now = self.effective_presentation_end_now(now);
+        let settled = if native_page(self.plan.tables(), &stack, instance) == Some(instance) {
+            self.settle_native_page(instance, replay_now)?
+        } else {
+            let ok = self.settle_in_scene_instance(instance, replay_now)?;
+            self.deliver_pending_presentation_ends()?;
+            ok
+        };
+        if !settled
+            && !self.settled_presentations.contains(&instance.0)
+            && on_stack(self.device.alive.copy.as_ref())
+                .iter()
+                .any(|on| on.instance == instance)
+            && !self.pending_presentation_ends.contains(&instance)
+        {
+            self.pending_presentation_ends.push(instance);
+        }
+        Ok(())
+    }
+
+    fn presentation_settled_inner(&mut self, presentation: Presentation, now: Moment) -> Result<(), Status> {
+        if self.ended.is_some() {
+            return Err(Status::Ended);
+        }
+        if !self.record_open() || presentation.journey != self.journey {
+            return Ok(());
+        }
+        if self.is_backward_timestamp(now) {
+            return Ok(());
+        }
+        let instance = Instance(presentation.instance);
+        let stack = on_stack(self.device.alive.copy.as_ref());
+        if !stack.iter().any(|on| on.instance == instance) {
+            return Ok(());
+        }
+        if native_page(self.plan.tables(), &stack, instance) != Some(instance) {
+            return Ok(());
+        }
+        if self.settled_presentations.contains(&instance.0) {
+            return Ok(());
+        }
+        if self.is_interactive_fenced() && !self.bypass_interactive_fence {
+            self.queue_presentation_end_behind_interactive(instance, now);
+            return Ok(());
+        }
+        let _ = self.settle_native_page(instance, now)?;
+        Ok(())
+    }
+
+    /// Deliver `EventKind::PresentationEnd` in strict bottom-to-top stack order
+    /// for all unblocked queued instances (in-scene cuts/fades and held native
+    /// descendants), keeping entries blocked behind an unsettled native ancestor
+    /// in `pending_presentation_ends`.
+    fn deliver_pending_presentation_ends(&mut self) -> Result<(), Status> {
+        const MAX_PENDING_SETTLES: usize = 64;
+        for _ in 0..MAX_PENDING_SETTLES {
+            if self.ended.is_some() || !self.record_open() || self.pending_presentation_ends.is_empty() {
                 break;
             }
-            let has_presentationend = {
-                let stack = on_stack(self.device.alive.copy.as_ref());
-                stack.iter().find(|on| on.instance == instance).is_some_and(|on| match on.shown {
-                    nux_machine::Shown::Entry(route) => self.plan.tables().stack_routes.get(route.index()).is_some_and(|r| r.presentationend.is_some()),
-                    nux_machine::Shown::Route(_) => false,
+            let stack = on_stack(self.device.alive.copy.as_ref());
+            self.pending_presentation_ends.retain(|instance| {
+                !self.settled_presentations.contains(&instance.0)
+                    && stack.iter().any(|on| on.instance == *instance)
+            });
+            let next = self
+                .pending_presentation_ends
+                .iter()
+                .filter_map(|&instance| {
+                    let idx = stack.iter().position(|on| on.instance == instance)?;
+                    (!self.is_blocked_for_settlement(&stack, idx)).then_some((idx, instance))
                 })
+                .min_by_key(|&(idx, _)| idx);
+            let Some((_, instance)) = next else {
+                break;
             };
-            if has_presentationend {
-                self.scene_report(EventKind::PresentationEnd { instance }, None, self.now)?;
+            if self.is_interactive_fenced() && !self.bypass_interactive_fence {
+                self.pending_presentation_ends.retain(|i| *i != instance);
+                self.queue_presentation_end_behind_interactive(instance, self.now);
+                continue;
+            }
+            let settle_now = self.effective_presentation_end_now(self.now);
+            let progressed = if native_page(self.plan.tables(), &stack, instance) == Some(instance) {
+                self.settle_native_page(instance, settle_now)?
+            } else {
+                self.settle_in_scene_instance(instance, settle_now)?
+            };
+            if !progressed {
+                break;
             }
         }
         Ok(())
@@ -7454,7 +7873,7 @@ impl Session {
                     if committed {
                         self.halves.insert(row_id, half);
                         if half == Half::Entered {
-                            self.pending_presentation_ends.push(Instance(row_id));
+                            self.enqueue_pending_presentation_end(Instance(row_id));
                         }
                     } else {
                         self.finish_surface_fade(row_id, false, false, false);
@@ -9395,6 +9814,15 @@ impl Delivery<'_> {
             )
         })
         .0
+    }
+
+    /// Report that the native presentation for `presentation` has settled on
+    /// screen. Flips `e.presented` to `true` and dispatches `presentationend=`
+    /// at most once per mounted instance (and drains any held descendants in
+    /// strict bottom-to-top order). Stale, non-native, or duplicate calls are
+    /// idempotent no-ops; returns [`Status::Ended`] if the session has ended.
+    pub fn presentation_settled(self, presentation: Presentation, now: i64) -> Result<(), Status> {
+        self.run(|s| s.presentation_settled_inner(presentation, Moment(now))).0
     }
 
     /// An address the root hears, opened at `now`: the `navigate` event.
@@ -18580,6 +19008,7 @@ component Second
             s.delivery().unwrap().start("started", 100).unwrap();
             let first = s.presented(0).unwrap().presentation;
             s.round(first, true, &[], &mut |_| true).unwrap();
+            s.delivery().unwrap().presentation_settled(first, 100).unwrap();
 
             let first_comp = s.plan.tables().stack_routes[0].component;
             let go_btn = univ_8368_created_id(&s, &names, first, first_comp, "go");
@@ -20571,6 +21000,7 @@ component Faded
         s.delivery().unwrap().start("started", 100).unwrap();
         let list = s.presented(0).unwrap().presentation;
         s.round(list, true, &[], &mut |_| true).unwrap();
+        s.delivery().unwrap().presentation_settled(list, 100).unwrap();
 
         let list_comp = s.plan.tables().stack_routes[0].component;
         let detail_comp = s.plan.tables().stack_routes[1].component;
@@ -20733,6 +21163,7 @@ component Detail
         s.delivery().unwrap().start("started", 100).unwrap();
         let list = s.presented(0).unwrap().presentation;
         s.round(list, true, &[], &mut |_| true).unwrap();
+        s.delivery().unwrap().presentation_settled(list, 100).unwrap();
 
         let list_comp = s.plan.tables().stack_routes[0].component;
         let go_detail = univ_8368_created_id(&s, &names, list, list_comp, "go_detail");
@@ -27849,5 +28280,592 @@ component Home
         session.replace_plan(plain_plan);
         assert_eq!(session.scene_component_artboard_count(), 0);
         assert_eq!(session.scene_component_artboard(0, 390.0, 844.0).expect("replaced"), None);
+    }
+
+    #[test]
+    fn univ_8989_presentationend_and_e_presented_all_six_modes_mixed_open_fencing_and_adopt() {
+        // Helper to check whether a text string was written via either reactive
+        // `Operation::SetCreated` or static `Operation::Commands` NXCB bytes.
+        fn ops_contain_text(ops: &[Operation], needle: &str) -> bool {
+            let nb = needle.as_bytes();
+            ops.iter().any(|op| match op {
+                Operation::SetCreated {
+                    value: primer_plan::property::Written::Text(s),
+                    ..
+                } => s == needle,
+                Operation::Commands { buffer, .. } => {
+                    !nb.is_empty() && buffer.windows(nb.len()).any(|w| w == nb)
+                }
+                _ => false,
+            })
+        }
+
+        // --- Part 1: Entry 0 with `presentation="custom"` & `presentation="fade"` (previously silently dropped!)
+        //     and bare `e.presented` WITHOUT `presentationend=` re-rendering props cleanly.
+        let bare_entry0_src = r##"routes nav
+  pack "/"
+
+event client opened()
+
+component App
+  state reduced = false
+  on opened
+    start
+  action start
+    nav = push(nav, path("pack"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "pack"
+        Pack(presented=e.presented, active=(e.presented and not reduced)) presentation="custom"
+
+component Pack
+  props
+    presented: boolean
+    active: boolean
+  view
+    column
+      if presented
+        text "pack:live" id="state_live"
+      else
+        text "pack:rising" id="state_rising"
+      if active
+        text "pack:active" id="active_label"
+"##;
+        {
+            let files = [("main.pr", bare_entry0_src)];
+            let (plan, _, _) = primer_compile::compile_with_scene(
+                &files,
+                "main",
+                &primer_compile::Header { app: "app", experience: "bare-e0", version: 1 },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+            let bytes = primer_plan::encode_plan(plan.tables()).expect("encode");
+            let (mut s, _) = Session::open(&bytes).expect("open");
+            s.delivery().unwrap().start("opened", 100).unwrap();
+            let p0 = s.presented(0).unwrap().presentation;
+            let mut frame0_ops = Vec::new();
+            s.round(p0, true, &[], &mut |op| {
+                frame0_ops.push(op.clone());
+                true
+            })
+            .unwrap();
+            assert!(
+                ops_contain_text(&frame0_ops, "pack:rising"),
+                "frame 0 must render e.presented == false before settlement"
+            );
+            assert!(
+                !ops_contain_text(&frame0_ops, "pack:live"),
+                "frame 0 must NOT render pack:live before settlement"
+            );
+            assert!(
+                !s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(p0.instance)),
+                "entry 0 must start unsettled"
+            );
+
+            // Settle entry 0 (`presentation="custom"`, NO `presentationend=` action!):
+            // `e.presented` must flip to `true` and emit updated scene ops for `"pack:live"` and `"pack:active"`.
+            s.delivery().unwrap().presentation_settled(p0, 200).unwrap();
+            assert!(s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(p0.instance)));
+            let mut settled_ops = Vec::new();
+            s.round(p0, true, &[], &mut |op| {
+                settled_ops.push(op.clone());
+                true
+            })
+            .unwrap();
+            assert!(ops_contain_text(&settled_ops, "pack:live"), "expected pack:live after settle");
+            assert!(ops_contain_text(&settled_ops, "pack:active"), "expected pack:active after settle");
+
+            // Hot-reload `adopt` with an updated plan preserves `e.presented == true` (never flashes back to false).
+            let updated_src = bare_entry0_src.replace("pack:active", "pack:active_v2");
+            let files2 = [("main.pr", updated_src.as_str())];
+            let (plan2, _, _) = primer_compile::compile_with_scene(
+                &files2,
+                "main",
+                &primer_compile::Header { app: "app", experience: "bare-e0", version: 2 },
+            )
+            .unwrap_or_else(|r| panic!("{}", r.text(&files2)));
+            s.adopt(plan2, &[]).expect("adopt must succeed");
+            assert!(
+                s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(p0.instance)),
+                "adopt must preserve e.presented == true on surviving settled instances"
+            );
+            assert!(s.settled_presentations.contains(&p0.instance));
+            let mut adopt_ops = Vec::new();
+            s.round(p0, true, &[], &mut |op| {
+                adopt_ops.push(op.clone());
+                true
+            })
+            .unwrap();
+            assert!(
+                !ops_contain_text(&adopt_ops, "pack:rising"),
+                "adopt must not flash back to e.presented == false"
+            );
+            assert!(
+                ops_contain_text(&adopt_ops, "pack:active_v2"),
+                "adopt must update live active text while preserving e.presented == true"
+            );
+        }
+
+        // --- Part 2: All 6 modes, mixed native/in-scene `open(...)` in BOTH directions,
+        //     out-of-order native settlement, parent-pops-child guard, duplicate/stale/non-native
+        //     idempotency, interrupted `SurfaceFade` -> `Phase::Idle`, and interactive fencing!
+        let mixed_src = r##"routes nav
+  root "/"
+    none_child "/none-child"
+    fade_parent "/fade-parent"
+      push_child "/push-child"
+  sheet_page "/sheet"
+  custom_page "/custom"
+
+event client open_root_none()
+event client open_root_none_and_pop()
+event client open_root_fade_push()
+event client open_root_fade_push_and_pop()
+event client open_root_fade_none()
+event client open_root_only()
+
+component App
+  state log = ""
+  state pop_child_on_root = false
+  state pop_child_on_fade = false
+  state extra_ticks = 0
+
+  on open_root_none
+    do_open_root_none
+
+  on open_root_none_and_pop
+    do_open_root_none_and_pop
+
+  on open_root_fade_push
+    do_open_root_fade_push
+
+  on open_root_fade_push_and_pop
+    do_open_root_fade_push_and_pop
+
+  on open_root_fade_none
+    do_open_root_fade_none
+
+  on open_root_only
+    do_open_root_only
+
+  action do_open_root_none
+    nav = open(nav, path("none_child"))
+
+  action do_open_root_none_and_pop
+    pop_child_on_root = true
+    nav = open(nav, path("none_child"))
+
+  action do_open_root_fade_push
+    nav = open(nav, path("push_child"))
+
+  action do_open_root_fade_push_and_pop
+    pop_child_on_fade = true
+    nav = open(nav, path("push_child"))
+
+  action do_open_root_fade_none
+    nav = push(push(push(nav, path("root")), path("fade_parent")), path("none_child"))
+
+  action do_open_root_only
+    nav = push(nav, path("root"))
+
+  action push_sheet
+    nav = push(nav, path("sheet_page"))
+
+  action push_custom
+    nav = push(nav, path("custom_page"))
+
+  action push_fade
+    nav = push(nav, path("fade_parent"))
+
+  action replace_root
+    nav = replace(nav, path("root"))
+
+  action go_back
+    nav = back(nav)
+
+  action arm_pop_on_root
+    pop_child_on_root = true
+
+  action arm_pop_on_fade
+    pop_child_on_fade = true
+
+  action on_root
+    log = `${log}root,`
+    if pop_child_on_root
+      nav = back(nav)
+
+  action on_none_child
+    log = `${log}none_child,`
+
+  action on_fade_parent
+    log = `${log}fade_parent,`
+    if pop_child_on_fade
+      nav = back(nav)
+
+  action on_push_child
+    log = `${log}push_child,`
+
+  action on_sheet
+    log = `${log}sheet,`
+
+  action on_custom
+    log = `${log}custom,`
+
+  action tick_extra
+    extra_ticks = extra_ticks + 1
+
+  action finish_all
+    nav = empty(nav)
+    exit
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "root"
+        Node(presented=e.presented, on_sheet=push_sheet, on_custom=push_custom, on_fade=push_fade, on_replace=replace_root, on_back=go_back, on_arm_root=arm_pop_on_root, on_arm_fade=arm_pop_on_fade, on_tick=tick_extra, on_exit=finish_all) presentation="cover" presentationend=on_root
+      if e.name == "none_child"
+        Leaf(tag="none_child", presented=e.presented, on_back=go_back) presentation="none" presentationend=on_none_child
+      if e.name == "fade_parent"
+        Leaf(tag="fade_parent", presented=e.presented, on_back=go_back) presentation="fade" presentation-timing="200ms linear" presentationend=on_fade_parent
+      if e.name == "push_child"
+        Leaf(tag="push_child", presented=e.presented, on_back=go_back) presentation="push" presentationend=on_push_child
+      if e.name == "sheet_page"
+        Leaf(tag="sheet", presented=e.presented, on_back=go_back) presentation="sheet" swipe=none presentationend=on_sheet
+      if e.name == "custom_page"
+        Leaf(tag="custom", presented=e.presented, on_back=go_back) presentation="custom" presentation-timing="200ms linear" presentationend=on_custom
+
+component Node
+  props
+    presented: boolean
+    on_sheet: action
+    on_custom: action
+    on_fade: action
+    on_replace: action
+    on_back: action
+    on_arm_root: action
+    on_arm_fade: action
+    on_tick: action
+    on_exit: action
+  view
+    column
+      if presented
+        text "root:live" id="root_live"
+      else
+        text "root:rising" id="root_rising"
+      button id="sheet" press=on_sheet
+        text "Sheet"
+      button id="custom" press=on_custom
+        text "Custom"
+      button id="fade" press=on_fade
+        text "Fade"
+      button id="replace" press=on_replace
+        text "Replace"
+      button id="back" press=on_back
+        text "Back"
+      button id="arm_root" press=on_arm_root
+        text "ArmRoot"
+      button id="arm_fade" press=on_arm_fade
+        text "ArmFade"
+      button id="tick" press=on_tick
+        text "Tick"
+      button id="exit" press=on_exit
+        text "Exit"
+
+component Leaf
+  props
+    tag: string
+    presented: boolean
+    on_back: action
+  view
+    column
+      if presented
+        text `${tag}:live` id="leaf_live"
+      else
+        text `${tag}:rising` id="leaf_rising"
+      button id="back" press=on_back
+        text "Back"
+"##;
+        let files = [("main.pr", mixed_src)];
+        let (plan, names, _) = primer_compile::compile_with_scene(
+            &files,
+            "main",
+            &primer_compile::Header { app: "app", experience: "mixed-lifecycle", version: 1 },
+        )
+        .unwrap_or_else(|r| panic!("{}", r.text(&files)));
+        let bytes = primer_plan::encode_plan(plan.tables()).expect("encode");
+
+        // 2a. Direction 1: `open` creates `[root ("cover"), none_child ("none")]`.
+        //     `none_child` cuts on `write_phase(Entering)` but MUST stay held until `presentation_settled(root)`!
+        {
+            let (mut s, _) = Session::open(&bytes).expect("open");
+            s.delivery().unwrap().start("open_root_none", 100).unwrap();
+            let root = s.presented(0).unwrap().presentation;
+            let none_child = s.presented(1).unwrap().presentation;
+
+            assert_eq!(s.write_phase(none_child, Phase::Entering), Ok(false));
+            s.round(root, true, &[], &mut |_| true).unwrap();
+            // `root` has NOT settled yet -> neither `root` nor `none_child` may fire!
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("")));
+            assert!(!s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(root.instance)));
+            assert!(!s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(none_child.instance)));
+
+            // Calling `presentation_settled` on non-native `none_child` is an idempotent no-op!
+            s.delivery().unwrap().presentation_settled(none_child, 150).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("")));
+
+            // Settling `root` with a backward timestamp (`now = 50 < 100`) is declined by the machine;
+            // session MUST NOT commit `settled_presentations` or prematurely release `none_child`, and
+            // a subsequent call at a valid timestamp (`now = 200`) MUST succeed cleanly!
+            s.delivery().unwrap().presentation_settled(root, 50).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("")));
+            assert!(!s.settled_presentations.contains(&root.instance));
+            assert!(s.unsettled_native_pages.contains(&root.instance));
+
+            // Settling `root` fires `root` FIRST, then drains `none_child` SECOND!
+            s.delivery().unwrap().presentation_settled(root, 200).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("root,none_child,")));
+            assert!(s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(root.instance)));
+            assert!(s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(none_child.instance)));
+
+            // Duplicate call is a pure no-op.
+            s.delivery().unwrap().presentation_settled(root, 210).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("root,none_child,")));
+        }
+
+        // 2b. Direction 1 (ancestor pops child): `[root, none_child]` where `root`'s `presentationend=` pops `none_child`.
+        {
+            let (mut s, _) = Session::open(&bytes).expect("open");
+            s.delivery().unwrap().start("open_root_none_and_pop", 100).unwrap();
+            let root = s.presented(0).unwrap().presentation;
+            let none_child = s.presented(1).unwrap().presentation;
+            assert_eq!(s.write_phase(none_child, Phase::Entering), Ok(false));
+            s.round(root, true, &[], &mut |_| true).unwrap();
+            s.delivery().unwrap().presentation_settled(root, 200).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("root,")), "popped child must never fire presentationend=");
+            assert_eq!(s.presented_count(), 1);
+        }
+
+        // 2c. Direction 2: `[root (settled), fade_parent (animating), push_child (native)]`:
+        //     settling `push_child` early force-finishes & settles `fade_parent` FIRST, then `push_child` SECOND!
+        {
+            let (mut s, _) = Session::open(&bytes).expect("open");
+            s.delivery().unwrap().start("open_root_fade_push", 100).unwrap();
+            let root = s.presented(0).unwrap().presentation;
+            let fade_parent = s.presented(1).unwrap().presentation;
+            let push_child = s.presented(2).unwrap().presentation;
+            s.round(root, true, &[], &mut |_| true).unwrap();
+            s.round(push_child, true, &[], &mut |_| true).unwrap();
+
+            // Settle `root` first; `fade_parent` starts its 200ms animation at t=200.
+            s.delivery().unwrap().presentation_settled(root, 200).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("root,")));
+            assert_eq!(s.write_phase(fade_parent, Phase::Entering), Ok(true));
+            s.set_now(250);
+            s.round(root, true, &[], &mut |_| true).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("root,")), "fade_parent is still mid-flight at 50/200ms");
+
+            // Now `push_child` settles at t=250 before `fade_parent` finishes:
+            // `fade_parent` MUST be force-settled FIRST, then `push_child` SECOND!
+            s.delivery().unwrap().presentation_settled(push_child, 250).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("root,fade_parent,push_child,")));
+            assert!(s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(fade_parent.instance)));
+            assert!(s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(push_child.instance)));
+        }
+
+        // 2d. Direction 3 (out-of-order native settlement): `[root (unsettled), fade_parent, push_child]`,
+        //     `presentation_settled(push_child)` arrives BEFORE `presentation_settled(root)`.
+        //     `push_child` is held until `root` settles, then settles strictly `root -> fade_parent -> push_child`!
+        {
+            let (mut s, _) = Session::open(&bytes).expect("open");
+            s.delivery().unwrap().start("open_root_fade_push", 100).unwrap();
+            let root = s.presented(0).unwrap().presentation;
+            let fade_parent = s.presented(1).unwrap().presentation;
+            let push_child = s.presented(2).unwrap().presentation;
+            s.round(root, true, &[], &mut |_| true).unwrap();
+            s.round(push_child, true, &[], &mut |_| true).unwrap();
+            assert_eq!(s.write_phase(fade_parent, Phase::Entering), Ok(true));
+            s.round(root, true, &[], &mut |_| true).unwrap();
+
+            // Out-of-order: `push_child` reports settled while `root` is still unsettled!
+            s.delivery().unwrap().presentation_settled(push_child, 150).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("")), "descendant must wait behind unsettled native ancestor");
+
+            // Now `root` settles: strict bottom-to-top `root -> fade_parent -> push_child`!
+            s.delivery().unwrap().presentation_settled(root, 200).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("root,fade_parent,push_child,")));
+        }
+
+        // 2e. Direction 2 where `fade_parent`'s `presentationend=` pops `push_child`: `push_child` must be skipped!
+        {
+            let (mut s, _) = Session::open(&bytes).expect("open");
+            s.delivery().unwrap().start("open_root_fade_push_and_pop", 100).unwrap();
+            let root = s.presented(0).unwrap().presentation;
+            let fade_parent = s.presented(1).unwrap().presentation;
+            let push_child = s.presented(2).unwrap().presentation;
+            s.round(root, true, &[], &mut |_| true).unwrap();
+            s.delivery().unwrap().presentation_settled(root, 150).unwrap();
+            assert_eq!(s.write_phase(fade_parent, Phase::Entering), Ok(true));
+            s.round(root, true, &[], &mut |_| true).unwrap();
+            s.delivery().unwrap().presentation_settled(push_child, 180).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("root,fade_parent,")));
+            assert_eq!(s.presented_count(), 2);
+        }
+
+        // 2f. Interactive fence FIFO (`UNIV-5611`), child pop non-refire, fresh push/replace reset,
+        //     interrupted `SurfaceFade` cut via `Phase::Idle`, and ended session (`Status::Ended`).
+        {
+            let (mut s, _) = Session::open(&bytes).expect("open");
+            s.delivery().unwrap().start("open_root_only", 100).unwrap();
+            let root = s.presented(0).unwrap().presentation;
+            s.round(root, true, &[], &mut |_| true).unwrap();
+
+            // Fence `root` natively: `presentation_settled(root)` queues behind fence with ZERO mutation mid-scrub!
+            s.presentation_begin_native_interactive(root).unwrap();
+            s.delivery().unwrap().presentation_settled(root, 200).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("")), "presentation_settled must queue behind interactive fence");
+            assert!(!s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(root.instance)));
+
+            // Release fence: queued `presentation_settled(root)` drains FIFO!
+            s.presentation_end_native_interactive(root).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("root,")));
+            assert!(s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(root.instance)));
+
+            // Push `"sheet"`, settle it, pop it: `root` must NOT re-fire `on_root` and keeps `e.presented == true`.
+            let root_comp = s.plan.tables().stack_routes[0].component;
+            let sheet_btn = univ_8368_created_id(&s, &names, root, root_comp, "sheet");
+            s.delivery().unwrap().scene_press(root, PressTarget::Created(sheet_btn), &[], 300).unwrap();
+            let sheet = s.presented(1).unwrap().presentation;
+            s.round(sheet, true, &[], &mut |_| true).unwrap();
+            s.delivery().unwrap().presentation_settled(sheet, 350).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("root,sheet,")));
+
+            let leaf_comp = s.plan.tables().stack_routes[4].component;
+            let sheet_back = univ_8368_created_id(&s, &names, sheet, leaf_comp, "back");
+            s.delivery().unwrap().scene_press(sheet, PressTarget::Created(sheet_back), &[], 400).unwrap();
+            assert_eq!(s.presented_count(), 1);
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("root,sheet,")));
+            assert!(s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(root.instance)));
+
+            // Push `"custom"`, interrupt mid-enter via `Phase::Idle`: must force-settle and fire `on_custom` once!
+            let custom_btn = univ_8368_created_id(&s, &names, root, root_comp, "custom");
+            s.delivery().unwrap().scene_press(root, PressTarget::Created(custom_btn), &[], 500).unwrap();
+            let custom = s.presented(1).unwrap().presentation;
+            assert_eq!(s.write_phase(custom, Phase::Entering), Ok(true));
+            s.set_now(550);
+            s.round(root, true, &[], &mut |_| true).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("root,sheet,")));
+            assert_eq!(s.write_phase(custom, Phase::Idle), Ok(true));
+            s.round(root, true, &[], &mut |_| true).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("root,sheet,custom,")));
+            assert!(s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(custom.instance)));
+
+            // Pop `"custom"`, then `replace` `root`: new `Instance` starts unsettled and fires `on_root` once!
+            let custom_back = univ_8368_created_id(&s, &names, custom, leaf_comp, "back");
+            s.delivery().unwrap().scene_press(root, PressTarget::Created(custom_back), &[], 600).unwrap();
+            let replace_btn = univ_8368_created_id(&s, &names, root, root_comp, "replace");
+            s.delivery().unwrap().scene_press(root, PressTarget::Created(replace_btn), &[], 700).unwrap();
+            let root2 = s.presented(0).unwrap().presentation;
+            assert_ne!(root2.instance, root.instance);
+            assert!(!s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(root2.instance)));
+            s.round(root2, true, &[], &mut |_| true).unwrap();
+            s.delivery().unwrap().presentation_settled(root2, 800).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("root,sheet,custom,root,")));
+
+            // Dismissing/exiting ends the session; late `presentation_settled` on ended session returns `Ok(())` when
+            // session hasn't faulted (`record_open() == false`) or `Status::Ended` after a fault!
+            let exit_btn = univ_8368_created_id(&s, &names, root2, root_comp, "exit");
+            s.delivery().unwrap().scene_press(root2, PressTarget::Created(exit_btn), &[], 900).unwrap();
+            assert_eq!(s.delivery().unwrap().presentation_settled(root2, 950), Ok(()));
+        }
+
+        // 2g. Fenced `presentation_settled(root, 200)` overtaken by an unfenced `Environment`
+        //     event at `t = 250` MUST still settle cleanly when the fence releases and unblock descendants.
+        {
+            let (mut s, _) = Session::open(&bytes).expect("open");
+            s.delivery().unwrap().start("open_root_fade_push", 100).unwrap();
+            let root = s.presented(0).unwrap().presentation;
+            let fade_parent = s.presented(1).unwrap().presentation;
+            let push_child = s.presented(2).unwrap().presentation;
+            s.round(root, true, &[], &mut |_| true).unwrap();
+            s.round(push_child, true, &[], &mut |_| true).unwrap();
+            assert_eq!(s.write_phase(fade_parent, Phase::Entering), Ok(true));
+            s.round(root, true, &[], &mut |_| true).unwrap();
+
+            // Queue `root` settlement at t=200 while fenced, then advance record clock to t=250
+            // via an unfenced `Environment` delivery before releasing the fence.
+            s.presentation_begin_native_interactive(root).unwrap();
+            s.delivery().unwrap().presentation_settled(root, 200).unwrap();
+            s.delivery().unwrap().presentation_settled(push_child, 210).unwrap();
+            s.delivery().unwrap().environment(Environment::default(), 250).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("")));
+
+            s.presentation_end_native_interactive(root).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("root,fade_parent,push_child,")));
+            assert!(s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(root.instance)));
+            assert!(s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(fade_parent.instance)));
+            assert!(s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(push_child.instance)));
+        }
+
+        // 2h. Out-of-order `write_phase` on sibling in-scene rows pushed together (`[root, fade_parent, none_child]`):
+        //     releasing `none_child` while `fade_parent` is still in `self.waiting` MUST hold `none_child`
+        //     without prematurely settling `fade_parent`; once `fade_parent` receives its own `write_phase`
+        //     and finishes its 200ms fade, both settle strictly `fade_parent -> none_child`.
+        {
+            let (mut s, _) = Session::open(&bytes).expect("open");
+            s.delivery().unwrap().start("open_root_fade_none", 100).unwrap();
+            let root = s.presented(0).unwrap().presentation;
+            let fade_row = s.presented(1).unwrap().presentation;
+            let none_row = s.presented(2).unwrap().presentation;
+            s.round(root, true, &[], &mut |_| true).unwrap();
+            s.delivery().unwrap().presentation_settled(root, 150).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("root,")));
+
+            // Release `none_row` first (out-of-order cut!) while `fade_row` is still in `self.waiting`.
+            assert_eq!(s.write_phase(none_row, Phase::Entering), Ok(false));
+            s.set_now(220);
+            s.round(root, true, &[], &mut |_| true).unwrap();
+            assert_eq!(
+                s.slot("log"),
+                Ok(SlotValue::Text("root,")),
+                "out-of-order phase write on child must not prematurely settle waiting in-scene ancestor"
+            );
+            assert!(!s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(fade_row.instance)));
+            assert!(!s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(none_row.instance)));
+
+            // Now release `fade_row` (buried `Played::Cut`): both settle strictly `fade_parent -> none_child`!
+            assert_eq!(s.write_phase(fade_row, Phase::Entering), Ok(false));
+            s.set_now(250);
+            s.round(root, true, &[], &mut |_| true).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("root,fade_parent,none_child,")));
+            assert!(s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(fade_row.instance)));
+            assert!(s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(none_row.instance)));
+        }
+
+        // 2i. Backward timestamp on a native descendant behind an unsettled native ancestor (`t = 50`
+        //     when `record.now() == 100`) MUST be rejected immediately without queueing or moving `self.now`
+        //     backward; settling the ancestor at `t = 200` must NOT settle the descendant until a valid report arrives.
+        {
+            let (mut s, _) = Session::open(&bytes).expect("open");
+            s.delivery().unwrap().start("open_root_fade_push", 100).unwrap();
+            let root = s.presented(0).unwrap().presentation;
+            let fade_parent = s.presented(1).unwrap().presentation;
+            let push_child = s.presented(2).unwrap().presentation;
+            s.round(root, true, &[], &mut |_| true).unwrap();
+            s.round(push_child, true, &[], &mut |_| true).unwrap();
+            assert_eq!(s.write_phase(fade_parent, Phase::Entering), Ok(true));
+            s.round(root, true, &[], &mut |_| true).unwrap();
+
+            // Report `push_child` with a backward timestamp `50 < 100`: must NOT enqueue!
+            s.delivery().unwrap().presentation_settled(push_child, 50).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("")));
+
+            // Settle `root` at `t = 200`: only `root` settles (not `push_child`!).
+            s.delivery().unwrap().presentation_settled(root, 200).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("root,")));
+            assert!(!s.device.alive.copy.as_ref().unwrap().is_presentation_settled(Instance(push_child.instance)));
+
+            // Now a valid report for `push_child` at `t = 250` force-settles `fade_parent` then `push_child`!
+            s.delivery().unwrap().presentation_settled(push_child, 250).unwrap();
+            assert_eq!(s.slot("log"), Ok(SlotValue::Text("root,fade_parent,push_child,")));
+        }
     }
 }

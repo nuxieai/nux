@@ -181,8 +181,10 @@ pub enum EventKind {
     /// every answer, so nothing reads some new answers beside old ones. It
     /// runs no action.
     Refreshed { answers: Vec<ReadAnswer> },
-    /// The host says a `custom` or `fade` presentation presenting `instance`
-    /// has landed. Dispatches the route's `presentationend=` action if declared.
+    /// The host or session reports that the presentation for `instance` has
+    /// settled on screen. Transitions `e.presented` from `false` to `true`
+    /// and dispatches the route's `presentationend=` action if declared, at
+    /// most once per mounted instance.
     PresentationEnd { instance: Instance },
     /// A hosted `surface="web"` session completed and returned to the native
     /// client carrying updated `persist` slots and a target default-surface

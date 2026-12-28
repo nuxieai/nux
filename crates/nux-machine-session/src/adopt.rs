@@ -7357,8 +7357,13 @@ pub(crate) fn adopt_session(
         return Ok(Vec::new());
     };
 
-    // 3. Migrate the live Record.
-    let new_record = migrate_record(old_plan, old_record, &plan, &new_idx)?;
+    // 3. Migrate the live Record, preserving ephemeral `e.presented` marks and
+    // recomputing presentation-dependent derives for surviving stack instances
+    // before route prop evaluation and component reconciliation consume them.
+    let mut new_record = migrate_record(old_plan, old_record, &plan, &new_idx)?;
+    new_record
+        .restore_settled_presentations(&plan, old_record.settled_presentations())
+        .map_err(|_| AdoptRefused::MachineRejected("failed to recompute derives after restoring presentation settlement".to_owned()))?;
 
     if new_record.ended().is_some() {
         new_device.alive.copy = Some(new_record);
@@ -7805,6 +7810,9 @@ pub(crate) fn adopt_session(
             && !dropped_engine_ids.get(&page).is_some_and(|s| s.contains(&eid))
     });
     session.remap_steps(|c| old_to_new_comp.get(&c).copied());
+    session.settled_presentations.retain(|id| new_stack.iter().any(|e| e.instance.0 == *id));
+    session.unsettled_native_pages.retain(|id| new_stack.iter().any(|e| e.instance.0 == *id));
+    session.pending_presentation_ends.retain(|inst| new_stack.iter().any(|e| e.instance == *inst));
 
     for (&bottom, &final_next) in &page_final_next {
         if let Some(entry) = session.surface_flight_next_ids.get_or_insert(bottom, 1) {
@@ -16010,6 +16018,88 @@ component Card
         assert!(
             migrate_record(&old_plan, &s1.record, &incompatible_plan, &incompatible_idx).is_err(),
             "dropping within on an owed task must refuse adoption"
+        );
+    }
+
+    #[test]
+    fn adopt_recomputes_e_presented_derives_before_initializing_new_component_slots() {
+        let v1_src = r##"
+routes nav
+  card "/"
+
+event client opened()
+
+component App
+  derive ready = top(nav)?.presented ?? false
+  on opened
+    open_card
+  action open_card
+    nav = push(nav, path("card"))
+  view
+    for e in stack(nav) key=e.id
+      Card(ready=ready) presentation="cover"
+
+component Card
+  props
+    ready: boolean
+  view
+    column id="card_col"
+      text (ready ? "ready" : "rising") id="status_txt"
+"##;
+        let v2_src = r##"
+routes nav
+  card "/"
+
+event client opened()
+
+component App
+  derive ready = top(nav)?.presented ?? false
+  on opened
+    open_card
+  action open_card
+    nav = push(nav, path("card"))
+  view
+    for e in stack(nav) key=e.id
+      Card(ready=ready) presentation="cover"
+
+component Card
+  props
+    ready: boolean
+  state latched = ready
+  view
+    column id="card_col"
+      text (latched ? "latched_true" : "latched_false") id="status_txt"
+"##;
+
+        let v1 = build_empty(v1_src, "opened");
+        let v2 = build_empty(v2_src, "opened");
+
+        let (mut session, _) = Session::open(&v1.plan_bytes).expect("open v1");
+        session.delivery().unwrap().online(true, 100).unwrap();
+        session.delivery().unwrap().start("opened", 200).unwrap();
+        let card_page = session.presented(0).expect("card page").presentation;
+
+        let mut live_scene = nux_engine::Scene::with_size(400.0, 800.0);
+        let init_ops = drain_round(&mut session, card_page);
+        apply_ops_to_live_scene(&mut live_scene, &init_ops, "epresented_adopt init");
+        assert_eq!(live_scene.collect_subtree_text(0), vec!["rising".to_owned()]);
+
+        // Settle the route so `e.presented` and root `derive ready` are `true`.
+        session.delivery().unwrap().presentation_settled(card_page, 300).unwrap();
+        let settle_ops = drain_round(&mut session, card_page);
+        apply_ops_to_live_scene(&mut live_scene, &settle_ops, "epresented_adopt settle");
+        assert_eq!(live_scene.collect_subtree_text(0), vec!["ready".to_owned()]);
+
+        // Adopt v2 which adds `state latched = ready`: `ready` MUST already be recomputed
+        // with the preserved settlement mark before `latched` initializes!
+        let pairs = pair_same_structure(&v1, &v2);
+        session.adopt(v2.plan.clone(), &pairs).expect("adopt v2");
+        let adopt_ops = drain_round(&mut session, card_page);
+        apply_ops_to_live_scene(&mut live_scene, &adopt_ops, "epresented_adopt v2");
+        assert_eq!(
+            live_scene.collect_subtree_text(0),
+            vec!["latched_true".to_owned()],
+            "newly added own slot initialized from a root derive reading e.presented must see true after adopt"
         );
     }
 }

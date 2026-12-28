@@ -144,6 +144,8 @@ pub(crate) struct Committed {
     pub writes: Vec<(SlotId, Value)>,
     pub saved_before: Vec<(SlotId, Value)>,
     pub before_writes: Vec<(SlotId, Value, Measure)>,
+    pub prev_settled: Vec<crate::event::Instance>,
+    pub presented_pruned: bool,
     pub ready: Vec<Ready>,
     pub haptics: Vec<(HapticPreset, f32)>,
     pub exits: bool,
@@ -734,6 +736,10 @@ fn transact_inner(
             previous.push((index, old, old_measure));
         }
     }
+    let prev_settled = state.settled_presentations.clone();
+    let presented_pruned = t
+        .router
+        .is_some_and(|router| state.prune_settled_presentations(router.slot));
     let result = if slot_size > MAX_STATE_SIZE {
         Err(budget.fail_body(body, end_of(row.body.len), TripKind::StateLimit))
     } else {
@@ -785,12 +791,15 @@ fn transact_inner(
                 writes,
                 saved_before,
                 before_writes,
+                prev_settled,
+                presented_pruned,
                 ready,
                 haptics,
                 exits: asked_exit || holds,
             })
         }
         Err(failed) => {
+            state.settled_presentations = prev_settled;
             for (index, old, old_measure) in previous.into_iter().rev() {
                 if let (Some(target), Some(target_measure)) =
                     (state.slots.get_mut(index), state.slot_measures.get_mut(index))

@@ -1220,6 +1220,12 @@ impl<'a> StandaloneSession<'a> {
     }
 
     fn deliver(&mut self, event: Event) -> Result<Vec<Effect>, Vec<String>> {
+        let mut effects = self.deliver_once(event)?;
+        self.auto_settle_presentations(&mut effects)?;
+        Ok(effects)
+    }
+
+    fn deliver_once(&mut self, event: Event) -> Result<Vec<Effect>, Vec<String>> {
         let Some(copy) = self.device.alive.copy.take() else {
             return Err(vec!["the Experience is not open on this device".to_owned()]);
         };
@@ -1265,6 +1271,73 @@ impl<'a> StandaloneSession<'a> {
         }
         self.apply_step_effects(&result.effects, true)?;
         Ok(result.effects)
+    }
+
+    /// Deterministically settle every newly presented live router stack entry
+    /// in strict bottom-to-top order after a step so `.test.pr` files observe
+    /// `e.presented == true` and `presentationend=` without wall-clock delays.
+    /// The initial unsettled stack (up to `MAX_PRESENTED = 32` entries from a
+    /// deep `open(...)`) settles in full, while recursively created entries
+    /// pushed/replaced by `presentationend=` actions are bounded by
+    /// `MAX_PRESENTATION_END_CHAIN` so cycles fail cleanly.
+    fn auto_settle_presentations(&mut self, effects: &mut Vec<Effect>) -> Result<(), Vec<String>> {
+        const MAX_PRESENTATION_END_CHAIN: usize = 16;
+        let next_unsettled = |record: &Record| -> Option<Instance> {
+            record.stack().into_iter().find_map(|on| {
+                matches!(on.shown, nux_machine::Shown::Entry(_))
+                    .then_some(on.instance)
+                    .filter(|inst| !record.is_presentation_settled(*inst))
+            })
+        };
+        let initial_unsettled: Vec<Instance> = self
+            .record()
+            .filter(|r| r.ended().is_none())
+            .map(|r| {
+                r.stack()
+                    .into_iter()
+                    .filter_map(|on| {
+                        matches!(on.shown, nux_machine::Shown::Entry(_))
+                            .then_some(on.instance)
+                            .filter(|inst| !r.is_presentation_settled(*inst))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let max_total = initial_unsettled.len().saturating_add(MAX_PRESENTATION_END_CHAIN);
+        let mut chain_steps: usize = 0;
+        for _ in 0..max_total {
+            let Some(record) = self.record() else {
+                return Ok(());
+            };
+            if record.ended().is_some() {
+                return Ok(());
+            }
+            let Some(instance) = next_unsettled(record) else {
+                return Ok(());
+            };
+            if !initial_unsettled.contains(&instance) {
+                chain_steps = chain_steps.saturating_add(1);
+                if chain_steps > MAX_PRESENTATION_END_CHAIN {
+                    return Err(vec![format!(
+                        "`presentationend=` exceeded the {MAX_PRESENTATION_END_CHAIN}-step presentation settlement chain limit"
+                    )]);
+                }
+            }
+            let Some(ev) = self.event_envelope(EventKind::PresentationEnd { instance }) else {
+                return Ok(());
+            };
+            let settled_effects = self.deliver_once(ev)?;
+            effects.extend(settled_effects);
+        }
+        if let Some(record) = self.record()
+            && record.ended().is_none()
+            && next_unsettled(record).is_some()
+        {
+            return Err(vec![format!(
+                "`presentationend=` exceeded the {MAX_PRESENTATION_END_CHAIN}-step presentation settlement chain limit"
+            )]);
+        }
+        Ok(())
     }
 
     fn apply_device_answer(&mut self, row: HostRow, value: &Value) -> bool {

@@ -522,6 +522,7 @@ impl Instr {
                 | RouterOp::EntryId
                 | RouterOp::EntryRoute
                 | RouterOp::EntryParam(_)
+                | RouterOp::EntryPresented
                 | RouterOp::Query(_),
             )
             | Instr::Map { .. }
@@ -653,6 +654,8 @@ pub enum RouterOp {
     /// Pop an entry; push its parameter value at this position, a text.
     /// Trips when the route has no parameter there.
     EntryParam(u16),
+    /// Pop an entry; push whether its presentation has settled (`bool`).
+    EntryPresented,
     /// Pop an entry; push the first value of the query the entry keeps
     /// under this name, a string of the pool: percent-decoded, a `+` read as
     /// a space, and any bytes that are not UTF-8 after decoding each read
@@ -678,6 +681,7 @@ impl RouterOp {
             RouterOp::EntryId => "entry_id",
             RouterOp::EntryRoute => "entry_route",
             RouterOp::EntryParam(_) => "entry_param",
+            RouterOp::EntryPresented => "entry_presented",
             RouterOp::Query(_) => "router_query",
         }
     }

@@ -2580,4 +2580,409 @@ mod open {
         let stack = opened(&plan, nav, 0);
         assert_eq!(stack, rows.iter().map(|row| (*row, values.clone())).collect::<Vec<_>>());
     }
+
+    #[test]
+    fn presentation_end_flips_e_presented_reactively_with_and_without_action_and_respects_lifecycle() {
+        use nux_machine::{
+            Counts, Effect, Event, EventKind, Held, Known, Moment, Record, RecordId, Side, Trigger, View, begin, step,
+        };
+        use primer_plan::{Builder, EntryId, Plan, Presentation, Provides, RouterOp, Value};
+
+        // Two routes:
+        // - `bare`: has NO `presentationend=` action, passes `presented=e.presented` and
+        //   `ready=(e.presented and flag)` to `Screen` (whose binding writes `presented`).
+        // - `hooked`: has `presentationend=on_hooked` which copies `top(nav)?.presented` into
+        //   slot `saw_true_in_action` and bumps `hook_count`.
+        let mut b = Builder::new("app", "e_presented_lifecycle", 1);
+        let nav = b.router("nav");
+        let bool_ty = b.boolean();
+        let num_ty = b.number();
+        let flag = b.slot("flag", bool_ty, |e| {
+            e.boolean(true);
+        });
+        let saw_true = b.slot("saw_true", bool_ty, |e| {
+            e.boolean(false);
+        });
+        let hook_count = b.slot("hook_count", num_ty, |e| {
+            e.number(0.0);
+        });
+        let top_presented = b.derive("top_presented", bool_ty, |e| {
+            let missing = e.label();
+            let done = e.label();
+            e.slot(nav)
+                .router_top()
+                .jump_if_none(missing)
+                .entry_presented()
+                .jump(done)
+                .place(missing)
+                .boolean(false)
+                .place(done);
+        });
+
+        let screen = b.component("Screen");
+        let p_pres = b.value_prop(screen, "presented", bool_ty);
+        let p_ready = b.value_prop(screen, "ready", bool_ty);
+        let obj = b.object(screen, "label");
+        b.bind(screen, obj, "presented_out", |e| {
+            e.prop(p_pres);
+        });
+        b.bind(screen, obj, "ready_out", |e| {
+            e.prop(p_ready);
+        });
+
+        let bare = b.stack_route("bare", "/", &[], screen, Presentation::Cover);
+        b.stack_fill_value(bare, p_pres, |e| {
+            e.param(0).entry_presented();
+        });
+        b.stack_fill_value(bare, p_ready, |e| {
+            let is_false = e.label();
+            let done = e.label();
+            e.param(0)
+                .entry_presented()
+                .jump_if_false(is_false)
+                .slot(flag)
+                .jump(done)
+                .place(is_false)
+                .boolean(false)
+                .place(done);
+        });
+
+        let hooked = b.stack_route("hooked", "/hooked", &[], screen, Presentation::Push);
+        b.stack_fill_value(hooked, p_pres, |e| {
+            e.param(0).entry_presented();
+        });
+        b.stack_fill_value(hooked, p_ready, |e| {
+            e.derive(top_presented);
+        });
+
+        let on_hooked = b.action("on_hooked", &[], &[saw_true, hook_count], |e| {
+            e.derive(top_presented).store(saw_true);
+            e.slot(hook_count).number(1.0).add().store(hook_count);
+        });
+        b.stack_route_presentationend(hooked, on_hooked);
+
+        let open_bare = b.action("open_bare", &[], &[nav], |e| {
+            e.change_router(nav, RouterOp::Push, |e| {
+                e.path(bare, 0);
+            });
+        });
+        let push_hooked = b.action("push_hooked", &[], &[nav], |e| {
+            e.change_router(nav, RouterOp::Push, |e| {
+                e.path(hooked, 0);
+            });
+        });
+        let pop_top = b.action("pop_top", &[], &[nav], |e| {
+            e.change_router(nav, RouterOp::Back, |_| {});
+        });
+        let replace_bare = b.action("replace_bare", &[], &[nav], |e| {
+            e.change_router(nav, RouterOp::Replace, |e| {
+                e.path(bare, 0);
+            });
+        });
+        let h_push = b.handler(screen, "push", &[], push_hooked, &[]);
+        let h_pop = b.handler(screen, "pop", &[], pop_top, &[]);
+        let h_replace = b.handler(screen, "replace", &[], replace_bare, &[]);
+        let e0 = b.entry(open_bare, &[]);
+        b.entry_on_event(e0, primer_plan::Place::Client, "opened");
+
+        let plan = Plan::load(b.finish(), &Provides::nothing()).unwrap();
+        let mut known = Known::start(plan.tables()).unwrap();
+        for fact in [nux_machine::KnownFact::Here, nux_machine::KnownFact::Clear] {
+            known.learn(nux_machine::KnownItem::Fact {
+                fact,
+                value: Value::Bool(true),
+                changed: Moment(0),
+                became_true: Some(Moment(0)),
+            });
+        }
+        let begun = begin(
+            &plan,
+            &Counts::new(&plan),
+            &known,
+            &Held::default(),
+            EntryId(0),
+            &Trigger::Event { name: "opened".to_owned(), fields: vec![] },
+            Side::Client,
+            Moment(0),
+            RecordId(1),
+            None,
+        )
+        .unwrap();
+        let res = step(&plan, begun.record, View::default(), begun.event);
+        let mut record = res.record;
+        let mut view = res.view;
+        let bare_inst_1 = record.stack()[0].instance;
+
+        // 1. Frame 0: `e.presented == false`, derive `top_presented == false`, component props `[false, false]`.
+        assert!(!record.is_presentation_settled(bare_inst_1));
+        assert_eq!(record.derive(top_presented), Some(&Value::Bool(false)));
+        assert_eq!(&view.of(bare_inst_1).unwrap().state.as_ref().unwrap().props[..2], &[Value::Bool(false), Value::Bool(false)]);
+
+        // 2. Delivering `PresentationEnd` on `bare` (which has NO `presentationend=` action!)
+        //    atomically flips `e.presented` to `true`, recomputes `top_presented`, and emits
+        //    `Effect::Scene` writes updating the live component's props to `[true, true]`.
+        let ev = Event {
+            now: Moment(10),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: record.generation(),
+            kind: EventKind::PresentationEnd { instance: bare_inst_1 },
+        };
+        let res = step(&plan, record, view, ev);
+        record = res.record;
+        view = res.view;
+        assert!(record.is_presentation_settled(bare_inst_1));
+        assert_eq!(record.derive(top_presented), Some(&Value::Bool(true)));
+        assert_eq!(&view.of(bare_inst_1).unwrap().state.as_ref().unwrap().props[..2], &[Value::Bool(true), Value::Bool(true)]);
+        assert!(
+            res.effects.iter().any(|e| matches!(e, Effect::Scene { instance, writes } if *instance == bare_inst_1 && !writes.is_empty())),
+            "settling a route without presentationend= must still emit reactive scene writes for e.presented"
+        );
+
+        // 3. Duplicate `PresentationEnd` is an idempotent no-op (zero scene writes).
+        let dup = Event {
+            now: Moment(11),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: record.generation(),
+            kind: EventKind::PresentationEnd { instance: bare_inst_1 },
+        };
+        let res = step(&plan, record, view, dup);
+        record = res.record;
+        view = res.view;
+        assert!(res.effects.is_empty(), "duplicate PresentationEnd must be a pure no-op");
+
+        // 4. Push `hooked` above `bare`: `bare` stays settled (`true`), `hooked` starts unsettled (`false`).
+        let push_ev = Event {
+            now: Moment(20),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: record.generation(),
+            kind: EventKind::Scene { instance: bare_inst_1, path: vec![], heard: nux_machine::Heard::Handler(h_push), values: vec![] },
+        };
+        let res = step(&plan, record, view, push_ev);
+        record = res.record;
+        view = res.view;
+        let hooked_inst = record.stack()[1].instance;
+        assert!(record.is_presentation_settled(bare_inst_1));
+        assert!(!record.is_presentation_settled(hooked_inst));
+        assert_eq!(record.derive(top_presented), Some(&Value::Bool(false)));
+        assert_eq!(&view.of(hooked_inst).unwrap().state.as_ref().unwrap().props[..2], &[Value::Bool(false), Value::Bool(false)]);
+
+        // 5. Settle `hooked`: `e.presented` flips BEFORE `on_hooked` runs, so `on_hooked` reads `top_presented == true`.
+        let settle_hooked = Event {
+            now: Moment(30),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: record.generation(),
+            kind: EventKind::PresentationEnd { instance: hooked_inst },
+        };
+        let res = step(&plan, record, view, settle_hooked);
+        record = res.record;
+        view = res.view;
+        assert!(record.is_presentation_settled(hooked_inst));
+        assert_eq!(record.slot(saw_true), Some(&Value::Bool(true)));
+        assert_eq!(record.slot(hook_count), Some(&Value::Number(primer_plan::Number::saturate(1.0))));
+        assert_eq!(&view.of(hooked_inst).unwrap().state.as_ref().unwrap().props[..2], &[Value::Bool(true), Value::Bool(true)]);
+
+        // 6. Pop `hooked`: `bare_inst_1` stays settled (`true`) and `hooked_inst` is pruned.
+        let pop_ev = Event {
+            now: Moment(40),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: record.generation(),
+            kind: EventKind::Scene { instance: hooked_inst, path: vec![], heard: nux_machine::Heard::Handler(h_pop), values: vec![] },
+        };
+        let res = step(&plan, record, view, pop_ev);
+        record = res.record;
+        view = res.view;
+        assert!(record.is_presentation_settled(bare_inst_1));
+        assert!(!record.is_presentation_settled(hooked_inst));
+        assert_eq!(record.derive(top_presented), Some(&Value::Bool(true)));
+        assert_eq!(&view.of(bare_inst_1).unwrap().state.as_ref().unwrap().props[..2], &[Value::Bool(true), Value::Bool(true)]);
+
+        // 7. `replace` creates a new `Instance` starting at `e.presented == false`.
+        let replace_ev = Event {
+            now: Moment(50),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: record.generation(),
+            kind: EventKind::Scene { instance: bare_inst_1, path: vec![], heard: nux_machine::Heard::Handler(h_replace), values: vec![] },
+        };
+        let res = step(&plan, record, view, replace_ev);
+        record = res.record;
+        view = res.view;
+        let bare_inst_2 = record.stack()[0].instance;
+        assert_ne!(bare_inst_2, bare_inst_1);
+        assert!(!record.is_presentation_settled(bare_inst_1));
+        assert!(!record.is_presentation_settled(bare_inst_2));
+        assert_eq!(record.derive(top_presented), Some(&Value::Bool(false)));
+        assert_eq!(&view.of(bare_inst_2).unwrap().state.as_ref().unwrap().props[..2], &[Value::Bool(false), Value::Bool(false)]);
+
+        // 8. Save + `Record::load` (process kill + restore) resets ephemeral `settled_presentations` to empty,
+        //    and `restore_settled_presentations(&plan, &[])` recomputes derives immediately when clearing marks.
+        let settle_2 = Event {
+            now: Moment(60),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: record.generation(),
+            kind: EventKind::PresentationEnd { instance: bare_inst_2 },
+        };
+        let res = step(&plan, record, view, settle_2);
+        record = res.record;
+        assert!(record.is_presentation_settled(bare_inst_2));
+        assert_eq!(record.derive(top_presented), Some(&Value::Bool(true)));
+        let mut cleared = record.clone();
+        cleared.restore_settled_presentations(&plan, &[]).unwrap();
+        assert!(!cleared.is_presentation_settled(bare_inst_2));
+        assert_eq!(
+            cleared.derive(top_presented),
+            Some(&Value::Bool(false)),
+            "clearing settled_presentations via restore_settled_presentations must recompute derives"
+        );
+        let restored = Record::load(&plan, record.save()).unwrap();
+        assert!(!restored.is_presentation_settled(bare_inst_2));
+        assert_eq!(restored.derive(top_presented), Some(&Value::Bool(false)));
+    }
+
+    /// When a settled `Entry` is kept in another root slot and then popped from
+    /// the router stack, removing its settlement mark MUST immediately recompute
+    /// dependent derives and invalidate `Read::EntryPresented` bindings in that
+    /// same step.
+    #[test]
+    fn popping_a_kept_settled_entry_invalidates_presented_derives_and_props() {
+        use nux_machine::{
+            Counts, Effect, Event, EventKind, Held, Known, Moment, RecordId, Side, Trigger, View, begin, step,
+        };
+        use primer_plan::{Builder, EntryId, Plan, Presentation, Provides, RouterOp, Value};
+
+        let mut b = Builder::new("app", "kept_entry_invalidation", 1);
+        let nav = b.router("nav");
+        let (_, entry_ty) = b.router_types();
+        let opt_entry = b.optional(entry_ty);
+        let bool_ty = b.boolean();
+        let kept = b.slot("kept", opt_entry, |e| {
+            e.none();
+        });
+        let kept_presented = b.derive("kept_presented", bool_ty, |e| {
+            let missing = e.label();
+            let done = e.label();
+            e.slot(kept)
+                .jump_if_none(missing)
+                .entry_presented()
+                .jump(done)
+                .place(missing)
+                .boolean(false)
+                .place(done);
+        });
+
+        let screen = b.component("Screen");
+        let p_kept = b.value_prop(screen, "kept_presented", bool_ty);
+        let obj = b.object(screen, "label");
+        b.bind(screen, obj, "out", |e| {
+            e.prop(p_kept);
+        });
+
+        let home = b.stack_route("home", "/", &[], screen, Presentation::Cover);
+        b.stack_fill_value(home, p_kept, |e| {
+            e.derive(kept_presented);
+        });
+        let child = b.stack_route("child", "/child", &[], screen, Presentation::Push);
+        b.stack_fill_value(child, p_kept, |e| {
+            e.derive(kept_presented);
+        });
+
+        let start = b.action("start", &[], &[nav], |e| {
+            e.router_value(nav)
+                .path(home, 0)
+                .router_push()
+                .path(child, 0)
+                .router_push()
+                .store(nav);
+        });
+        let keep_top = b.action("keep_top", &[], &[kept], |e| {
+            e.slot(nav).router_top().store(kept);
+        });
+        let pop_child = b.action("pop_child", &[], &[nav], |e| {
+            e.change_router(nav, RouterOp::Back, |_| {});
+        });
+        let h_keep = b.handler(screen, "keep", &[], keep_top, &[]);
+        let h_pop = b.handler(screen, "pop", &[], pop_child, &[]);
+        let e0 = b.entry(start, &[]);
+        b.entry_on_event(e0, primer_plan::Place::Client, "opened");
+
+        let plan = Plan::load(b.finish(), &Provides::nothing()).unwrap();
+        let mut known = Known::start(plan.tables()).unwrap();
+        for fact in [nux_machine::KnownFact::Here, nux_machine::KnownFact::Clear] {
+            known.learn(nux_machine::KnownItem::Fact {
+                fact,
+                value: Value::Bool(true),
+                changed: Moment(0),
+                became_true: Some(Moment(0)),
+            });
+        }
+        let begun = begin(
+            &plan,
+            &Counts::new(&plan),
+            &known,
+            &Held::default(),
+            EntryId(0),
+            &Trigger::Event { name: "opened".to_owned(), fields: vec![] },
+            Side::Client,
+            Moment(0),
+            RecordId(1),
+            None,
+        )
+        .unwrap();
+        let res = step(&plan, begun.record, View::default(), begun.event);
+        let mut record = res.record;
+        let mut view = res.view;
+        let home_inst = record.stack()[0].instance;
+        let child_inst = record.stack()[1].instance;
+        // Keep `child` in root slot `kept` before settling it.
+        let keep_ev = Event {
+            now: Moment(5),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: record.generation(),
+            kind: EventKind::Scene { instance: child_inst, path: vec![], heard: nux_machine::Heard::Handler(h_keep), values: vec![] },
+        };
+        let res = step(&plan, record, view, keep_ev);
+        record = res.record;
+        view = res.view;
+        assert_eq!(record.derive(kept_presented), Some(&Value::Bool(false)));
+
+        // Settle `child` (which is also stored in `kept`).
+        let settle_child = Event {
+            now: Moment(10),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: record.generation(),
+            kind: EventKind::PresentationEnd { instance: child_inst },
+        };
+        let res = step(&plan, record, view, settle_child);
+        record = res.record;
+        view = res.view;
+        assert_eq!(record.derive(kept_presented), Some(&Value::Bool(true)));
+        assert_eq!(&view.of(home_inst).unwrap().state.as_ref().unwrap().props[..1], &[Value::Bool(true)]);
+
+        // Pop `child` from `nav` while `kept` still holds the popped `Entry`:
+        // `kept_presented` derive AND `home`'s bound prop MUST flip back to `false` in the same step!
+        let pop_ev = Event {
+            now: Moment(20),
+            side: Side::Client,
+            plan: plan.name(),
+            generation: record.generation(),
+            kind: EventKind::Scene { instance: child_inst, path: vec![], heard: nux_machine::Heard::Handler(h_pop), values: vec![] },
+        };
+        let res = step(&plan, record, view, pop_ev);
+        record = res.record;
+        view = res.view;
+        assert_eq!(record.derive(kept_presented), Some(&Value::Bool(false)));
+        assert_eq!(&view.of(home_inst).unwrap().state.as_ref().unwrap().props[..1], &[Value::Bool(false)]);
+        assert!(
+            res.effects.iter().any(|e| matches!(e, Effect::Scene { instance, writes } if *instance == home_inst && !writes.is_empty())),
+            "home must receive reactive scene writes when kept_presented flips true -> false"
+        );
+    }
 }

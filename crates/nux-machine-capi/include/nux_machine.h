@@ -2602,6 +2602,13 @@ uint32_t nux_machine_presentation_begin_native_interactive(NuxMachineSession *se
 uint32_t nux_machine_presentation_end_native_interactive(NuxMachineSession *session,
                                                          uint64_t journey, uint64_t instance);
 
+// Report that the native presentation for `(journey, instance)` has settled
+// on screen. Flips `e.presented` to true and dispatches the route's
+// `presentationend=` action at most once per mounted instance; stale,
+// non-native, or duplicate calls are no-ops.
+uint32_t nux_machine_presentation_settled(NuxMachineSession *session, uint64_t journey,
+                                          uint64_t instance, int64_t now);
+
 // A pinned Ed25519 public key handed to
 // `nux_machine_verify_manifest_signature`.
 typedef struct NuxMachinePinnedKey {
