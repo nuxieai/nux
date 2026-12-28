@@ -1531,20 +1531,219 @@ impl<'a> StandaloneSession<'a> {
         res
     }
 
-    fn overlay_restore_target(
+    fn object_is_descendant_of(
         &self,
+        component: ComponentId,
+        object: ObjectId,
+        ancestor: ObjectId,
+    ) -> bool {
+        if object == ancestor {
+            return true;
+        }
+        let t = self.plan.tables();
+        let Some((target_el, target_pos)) = self.plan.made_object(component, ancestor) else {
+            return false;
+        };
+        let mut cur_obj = Some(object);
+        let mut cur_el_pos: Option<(primer_plan::ElementId, u32)> = None;
+        for _ in 0..128 {
+            if let Some(oid) = cur_obj.take() {
+                if oid == ancestor {
+                    return true;
+                }
+                if let Some((el_id, pos)) = self.plan.made_object(component, oid) {
+                    cur_el_pos = Some((el_id, pos));
+                } else {
+                    let Some(comp) = t.components.get(component.index()) else {
+                        return false;
+                    };
+                    let direct_arm = (comp.regions.start..comp.regions.end().unwrap_or(comp.regions.start))
+                        .find_map(|reg_raw| {
+                            let reg = t.regions.get(usize::try_from(reg_raw).ok()?)?;
+                            (reg.arms.start..reg.arms.end().unwrap_or(reg.arms.start)).find_map(|arm_raw| {
+                                let arm_row = t.arms.get(usize::try_from(arm_raw).ok()?)?;
+                                matches!(arm_row.shows, primer_plan::Shows::Object(o) if o == oid)
+                                    .then_some(arm_row)
+                            })
+                        });
+                    let arm_row = direct_arm.or_else(|| {
+                        let oa = t
+                            .object_arms
+                            .iter()
+                            .find(|oa| oa.component == component && oa.object == oid)?;
+                        t.arms.get(oa.arm.index())
+                    });
+                    let Some(arm_row) = arm_row else {
+                        return false;
+                    };
+                    let Some(region) = t.regions.get(arm_row.region.index()) else {
+                        return false;
+                    };
+                    if region.object == ObjectId(0) {
+                        return false;
+                    }
+                    cur_obj = Some(region.object);
+                    continue;
+                }
+            }
+            let Some((el_id, pos)) = cur_el_pos.take() else {
+                return false;
+            };
+            if el_id == target_el && pos == target_pos {
+                return true;
+            }
+            let Some(objs) = t.element_objects_of(el_id) else {
+                return false;
+            };
+            let Some(obj_row) = objs.get(pos as usize) else {
+                return false;
+            };
+            if obj_row.object == Some(ancestor) {
+                return true;
+            }
+            if let Some(parent_pos) = obj_row.parent {
+                cur_el_pos = Some((el_id, parent_pos));
+                continue;
+            }
+            let Some(el_row) = t.elements.get(el_id.index()) else {
+                return false;
+            };
+            match el_row.at {
+                primer_plan::ElementAt::Under { element, position } => {
+                    cur_el_pos = Some((element, position));
+                }
+                primer_plan::ElementAt::Arm(arm_id) => {
+                    let Some(arm_row) = t.arms.get(arm_id.index()) else {
+                        return false;
+                    };
+                    let Some(region) = t.regions.get(arm_row.region.index()) else {
+                        return false;
+                    };
+                    if region.object == ObjectId(0) {
+                        return false;
+                    }
+                    cur_obj = Some(region.object);
+                }
+                primer_plan::ElementAt::Instance { holder, .. } => {
+                    if holder == ObjectId(0) {
+                        return false;
+                    }
+                    cur_obj = Some(holder);
+                }
+            }
+        }
+        false
+    }
+
+    fn control_within_overlay(
+        &self,
+        control: &(Instance, Vec<Step>, ComponentId, ObjectId),
+        ov: &MountedOverlay,
+    ) -> bool {
+        let (ci, cp, cc, co) = control;
+        if *ci != ov.instance || cp.len() < ov.path.len() || !cp.starts_with(&ov.path) {
+            return false;
+        }
+        if cp.len() == ov.path.len() {
+            return *cc == ov.component && self.object_is_descendant_of(ov.component, *co, ov.object);
+        }
+        let Some(step) = cp.get(ov.path.len()) else {
+            return false;
+        };
+        let Some(region) = self.plan.tables().regions.get(step.region.index()) else {
+            return false;
+        };
+        region.component == ov.component && self.object_is_descendant_of(ov.component, region.object, ov.object)
+    }
+
+    fn first_focusable_in_overlay(
+        &self,
+        instance: Instance,
+        live_comps: &[(Vec<Step>, ComponentId)],
         ov: &MountedOverlay,
     ) -> Option<(Instance, Vec<Step>, ComponentId, ObjectId)> {
-        if self.control_is_focusable(ov.component, ov.anchor)
-            && self.object_live_in(ov.instance, &ov.path, ov.component, ov.anchor)
-            && !self.control_is_disabled(ov.instance, &ov.path, ov.component, ov.anchor)
-        {
-            return Some((ov.instance, ov.path.clone(), ov.component, ov.anchor));
+        let t = self.plan.tables();
+        for (path, comp) in live_comps {
+            if path.len() < ov.path.len() || !path.starts_with(&ov.path) {
+                continue;
+            }
+            if path.len() == ov.path.len() && *comp != ov.component {
+                continue;
+            }
+            if path.len() > ov.path.len() {
+                let Some(step) = path.get(ov.path.len()) else {
+                    continue;
+                };
+                let Some(region) = t.regions.get(step.region.index()) else {
+                    continue;
+                };
+                if region.component != ov.component
+                    || !self.object_is_descendant_of(ov.component, region.object, ov.object)
+                {
+                    continue;
+                }
+            }
+            for (el_idx, el) in t.elements.iter().enumerate() {
+                if el.component != *comp {
+                    continue;
+                }
+                let Ok(el_raw) = u32::try_from(el_idx) else {
+                    continue;
+                };
+                let Some(objs) = t.element_objects_of(primer_plan::ElementId(el_raw)) else {
+                    continue;
+                };
+                for obj_row in objs {
+                    let Some(oid) = obj_row.object else {
+                        continue;
+                    };
+                    if oid == ov.object && path == &ov.path {
+                        continue;
+                    }
+                    let candidate = (instance, path.clone(), *comp, oid);
+                    if self.control_within_overlay(&candidate, ov)
+                        && self.control_is_focusable(*comp, oid)
+                        && self.object_live_in(instance, path, *comp, oid)
+                        && !self.control_is_disabled(instance, path, *comp, oid)
+                    {
+                        return Some(candidate);
+                    }
+                }
+            }
+            for island in t.islands.iter().filter(|i| i.component == *comp) {
+                let candidate = (instance, path.clone(), *comp, island.object);
+                if self.control_within_overlay(&candidate, ov)
+                    && self.object_live_in(instance, path, *comp, island.object)
+                    && !self.control_is_disabled(instance, path, *comp, island.object)
+                {
+                    return Some(candidate);
+                }
+            }
         }
-        ov.trigger_focus.clone().filter(|(ri, rp, rc, ro)| {
-            self.object_live_in(*ri, rp, *rc, *ro)
-                && !self.control_is_disabled(*ri, rp, *rc, *ro)
-        })
+        None
+    }
+
+    fn overlay_restore_target_within(
+        &self,
+        ov: &MountedOverlay,
+        instance: Instance,
+        live_comps: &[(Vec<Step>, ComponentId)],
+        active_trap: Option<&MountedOverlay>,
+    ) -> Option<(Instance, Vec<Step>, ComponentId, ObjectId)> {
+        let eligible = |cand: &(Instance, Vec<Step>, ComponentId, ObjectId)| {
+            cand.0 == instance
+                && live_comps.iter().any(|(p, c)| *p == cand.1 && *c == cand.2)
+                && self.object_live_in(cand.0, &cand.1, cand.2, cand.3)
+                && !self.control_is_disabled(cand.0, &cand.1, cand.2, cand.3)
+                && active_trap.is_none_or(|trap| self.control_within_overlay(cand, trap))
+        };
+        if self.control_is_focusable(ov.component, ov.anchor) {
+            let anchor = (ov.instance, ov.path.clone(), ov.component, ov.anchor);
+            if eligible(&anchor) {
+                return Some(anchor);
+            }
+        }
+        ov.trigger_focus.clone().filter(|cand| eligible(cand))
     }
 
     fn sync_focus_and_overlays_inner(&mut self, effects: &mut Vec<Effect>) -> Result<(), Vec<String>> {
@@ -1628,14 +1827,19 @@ impl<'a> StandaloneSession<'a> {
                     focus_explicitly_set = false;
                 }
             }
+            let active_trap = self
+                .mounted_overlays
+                .iter()
+                .rev()
+                .find(|m| m.instance == instance && m.anchor_live && m.trap_focus)
+                .cloned();
+            let any_departed_on_instance = departing_overlays.iter().any(|ov| ov.instance == instance);
             let pending_overlay_restore = departing_overlays
                 .iter()
                 .rev()
                 .filter(|ov| ov.instance == instance)
                 .find_map(|ov| {
-                    self.overlay_restore_target(ov).filter(|(ri, rp, rc, _)| {
-                        *ri == instance && live_comps.iter().any(|(p, c)| p == rp && c == rc)
-                    })
+                    self.overlay_restore_target_within(ov, instance, &live_comps, active_trap.as_ref())
                 });
 
             let mut live_focus_bindings: Vec<((Instance, Vec<Step>, ComponentId, ObjectId), bool)> = Vec::new();
@@ -1703,15 +1907,19 @@ impl<'a> StandaloneSession<'a> {
                 }
             }
 
-            let has_active_trap = self
-                .mounted_overlays
-                .iter()
-                .any(|m| m.instance == instance && m.anchor_live && m.trap_focus);
-            if !focus_explicitly_set
-                && !(has_active_trap && self.focused.is_some())
-                && let Some(restore) = pending_overlay_restore
-            {
-                self.focused = Some(restore);
+            if !focus_explicitly_set {
+                if let Some(restore) = pending_overlay_restore {
+                    self.focused = Some(restore);
+                } else if any_departed_on_instance
+                    && let Some(trap) = active_trap.as_ref()
+                    && self
+                        .focused
+                        .as_ref()
+                        .is_none_or(|f| !self.control_within_overlay(f, trap))
+                    && let Some(fallback) = self.first_focusable_in_overlay(instance, &live_comps, trap)
+                {
+                    self.focused = Some(fallback);
+                }
             }
 
             if pending_unmount_dismiss.is_empty() {
@@ -4320,16 +4528,38 @@ impl<'a> StepDriver<'a> {
                             && still_mounted
                             && (session.focused.is_none() || session.focused == focus_before)
                             && let Some((top_instance, live_comps)) = session.live_top_components()
-                            && !(session
+                        {
+                            let other_active_trap = session
                                 .mounted_overlays
                                 .iter()
-                                .any(|m| m.instance == top_instance && m.anchor_live && m.trap_focus)
-                                && session.focused.is_some())
-                            && let Some(restore) = session.overlay_restore_target(&ov).filter(|(ri, rp, rc, _)| {
-                                *ri == top_instance && live_comps.iter().any(|(p, c)| p == rp && c == rc)
-                            })
-                        {
-                            session.focused = Some(restore);
+                                .rev()
+                                .find(|m| {
+                                    m.instance == top_instance
+                                        && m.anchor_live
+                                        && m.trap_focus
+                                        && !(m.instance == ov.instance
+                                            && m.path == ov.path
+                                            && m.component == ov.component
+                                            && m.object == ov.object)
+                                })
+                                .cloned();
+                            if let Some(restore) = session.overlay_restore_target_within(
+                                &ov,
+                                top_instance,
+                                &live_comps,
+                                other_active_trap.as_ref(),
+                            ) {
+                                session.focused = Some(restore);
+                            } else if let Some(trap) = other_active_trap.as_ref()
+                                && session
+                                    .focused
+                                    .as_ref()
+                                    .is_none_or(|f| !session.control_within_overlay(f, trap))
+                                && let Some(fallback) =
+                                    session.first_focusable_in_overlay(top_instance, &live_comps, trap)
+                            {
+                                session.focused = Some(fallback);
+                            }
                         }
                         delivered
                     } else if let Some((fi, fp, fc, fo)) = session.focused.clone() {
