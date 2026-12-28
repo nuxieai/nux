@@ -5,7 +5,7 @@
 use super::super::{
     deferred_replayer::{DeferredFrameSink, DeferredReplayer, snapshot_frame, take_frame},
     deferred_session::DeferredSession,
-    image_decode_pool::decode_deferred_image_rgba,
+    image_decode_pool::{decode_deferred_image_rgba, pool_in_flight_bytes_for_test},
     render_replay::RendererOwner,
 };
 use nux_render_api::*;
@@ -13,10 +13,12 @@ use std::{
     any::Any,
     cell::RefCell,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     thread::{self, ThreadId},
     time::Instant,
 };
+
+static TEST_POOL_GUARD: Mutex<()> = Mutex::new(());
 
 fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -285,6 +287,9 @@ impl Renderer for NullRenderer {
 
 #[test]
 fn multi_image_batch_decode_matches_serial_pixels_and_deterministic_order() {
+    let _guard = TEST_POOL_GUARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let pngs: Vec<Vec<u8>> = (0..8u8)
         .map(|i| make_gradient_png(64 + u32::from(i) * 8, 48 + u32::from(i) * 4, i + 1))
         .collect();
@@ -312,8 +317,11 @@ fn multi_image_batch_decode_matches_serial_pixels_and_deterministic_order() {
     assert_eq!(serial_factory.decode_calls, 8);
     assert_eq!(serial_factory.upload_calls, 0);
     if thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) > 1 {
-        assert_eq!(parallel_factory.upload_calls, 8);
-        assert_eq!(parallel_factory.decode_calls, 0);
+        // Image #0 decodes inline on the replay thread while images #1..#7
+        // decode concurrently on worker threads and upload via
+        // `upload_decoded_rgba8_image`.
+        assert_eq!(parallel_factory.decode_calls, 1);
+        assert_eq!(parallel_factory.upload_calls, 7);
     }
     assert_eq!(serial_factory.records, parallel_factory.records);
     let replay_thread = thread::current().id();
@@ -329,6 +337,9 @@ fn multi_image_batch_decode_matches_serial_pixels_and_deterministic_order() {
 
 #[test]
 fn speculative_predecode_at_registration_matches_serial_and_drains_on_replay() {
+    let _guard = TEST_POOL_GUARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let pngs: Vec<Vec<u8>> = (0..8u8)
         .map(|i| make_gradient_png(48 + u32::from(i) * 4, 32 + u32::from(i) * 4, i + 20))
         .collect();
@@ -402,6 +413,9 @@ fn speculative_predecode_at_registration_matches_serial_and_drains_on_replay() {
 
 #[test]
 fn corrupt_and_truncated_images_mixed_with_valid_fail_cleanly_with_zero_leaks() {
+    let _guard = TEST_POOL_GUARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let mut sink = CapturingSink::new(true);
     let mut session = DeferredSession::with_caps(Default::default());
     session.bind_render_context(sink.factory.persistent_context());
@@ -473,8 +487,11 @@ fn corrupt_and_truncated_images_mixed_with_valid_fail_cleanly_with_zero_leaks() 
 
 #[test]
 fn teardown_discard_and_drop_cancel_pending_predecodes_cleanly() {
-    let pngs: Vec<Vec<u8>> = (0..4u8)
-        .map(|i| make_gradient_png(128, 128, i + 40))
+    let _guard = TEST_POOL_GUARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let pngs: Vec<Vec<u8>> = (0..6u8)
+        .map(|i| make_gradient_png(512, 512, i + 40))
         .collect();
     let sink = CapturingSink::new(true);
     let mut session = DeferredSession::with_caps(Default::default());
@@ -489,7 +506,9 @@ fn teardown_discard_and_drop_cancel_pending_predecodes_cleanly() {
         .map(|batch| Arc::downgrade(&batch));
     drop(handles);
 
-    // Abandon the unreplayed recording via PR A's discard path.
+    // Abandon the unreplayed recording via PR A's discard path while workers
+    // may actively be decoding. Teardown must cancel queued work and wait for
+    // any running job to drop its buffers and budget leases synchronously.
     let pending = session.discard_unreplayed_and_take_pending_destroys();
     assert!(pending.empty() || !pending.commands.is_empty());
     assert_eq!(session.stream_bytes(), 0);
@@ -501,8 +520,13 @@ fn teardown_discard_and_drop_cancel_pending_predecodes_cleanly() {
             "PredecodeBatch must be dropped immediately on discard so all jobs cancel"
         );
     }
+    assert_eq!(
+        pool_in_flight_bytes_for_test(),
+        (0, 0),
+        "teardown discard must synchronously drain running jobs and release all pool budget"
+    );
 
-    // Also verify unbinding the render context cancels and drops pending predecodes.
+    // Also verify unbinding the render context cancels and drains pending predecodes.
     let h2 = session.decode_image(&pngs[0]).expect("record PNG");
     let weak_batch2 = session
         .clone_predecoded_images()
@@ -512,9 +536,10 @@ fn teardown_discard_and_drop_cancel_pending_predecodes_cleanly() {
     if let Some(weak) = weak_batch2 {
         assert!(weak.upgrade().is_none());
     }
+    assert_eq!(pool_in_flight_bytes_for_test(), (0, 0));
     drop(h2);
 
-    // Also verify dropping an un-replayed `DeferredFrame` drops its PredecodeBatch.
+    // Also verify dropping an un-replayed `DeferredFrame` cancels and drains its PredecodeBatch.
     session.bind_render_context(sink.factory.persistent_context());
     let h3 = session.decode_image(&pngs[1]).expect("record PNG");
     let frame = snapshot_frame(&mut session);
@@ -527,12 +552,171 @@ fn teardown_discard_and_drop_cancel_pending_predecodes_cleanly() {
             "dropping an un-replayed DeferredFrame must release PredecodeBatch"
         );
     }
+    assert_eq!(pool_in_flight_bytes_for_test(), (0, 0));
     drop(h3);
     let _ = session.discard_unreplayed_and_take_pending_destroys();
+    assert_eq!(pool_in_flight_bytes_for_test(), (0, 0));
+}
+
+#[test]
+fn decoded_budget_stays_reserved_through_gpu_upload_for_max_size_images() {
+    let _guard = TEST_POOL_GUARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    // Two 4096x4096 RGBA PNGs (64 MiB decoded each — exact pool ceiling).
+    let png_a = make_solid_png(4096, 4096, [12, 34, 56, 255]);
+    let png_b = make_solid_png(4096, 4096, [78, 90, 123, 255]);
+
+    struct BudgetObservingFactory {
+        inner: NullFactory,
+        max_observed_decoded: usize,
+        upload_calls: usize,
+        decode_calls: usize,
+        first_pixels: Vec<[u8; 4]>,
+    }
+    impl Factory for BudgetObservingFactory {
+        fn make_render_buffer(
+            &mut self,
+            buffer_type: RenderBufferType,
+            flags: RenderBufferFlags,
+            size_in_bytes: usize,
+        ) -> Box<dyn RenderBuffer> {
+            self.inner
+                .make_render_buffer(buffer_type, flags, size_in_bytes)
+        }
+        fn make_linear_gradient(
+            &mut self,
+            sx: f32,
+            sy: f32,
+            ex: f32,
+            ey: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner
+                .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+        }
+        fn make_radial_gradient(
+            &mut self,
+            cx: f32,
+            cy: f32,
+            radius: f32,
+            colors: &[ColorInt],
+            stops: &[f32],
+        ) -> Box<dyn RenderShader> {
+            self.inner
+                .make_radial_gradient(cx, cy, radius, colors, stops)
+        }
+        fn make_render_path(&mut self, path: RawPath, fill_rule: FillRule) -> Box<dyn RenderPath> {
+            self.inner.make_render_path(path, fill_rule)
+        }
+        fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+            self.inner.make_empty_render_path()
+        }
+        fn make_render_paint(&mut self) -> Box<dyn RenderPaint> {
+            self.inner.make_render_paint()
+        }
+        fn decode_image(&mut self, data: &[u8]) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+            self.decode_calls += 1;
+            let (in_flight_decoded, _) = pool_in_flight_bytes_for_test();
+            self.max_observed_decoded = self.max_observed_decoded.max(in_flight_decoded);
+            assert!(
+                in_flight_decoded <= 64 * 1024 * 1024,
+                "in-flight decoded bytes exceeded 64 MiB ceiling during inline decode: {in_flight_decoded}"
+            );
+            let decoded = decode_deferred_image_rgba(data).ok_or(ImageDecodeError)?;
+            self.first_pixels
+                .push(decoded.pixels[..4].try_into().unwrap());
+            Ok(Box::new(CapturedImage {
+                id: self.decode_calls + self.upload_calls,
+                width: decoded.width,
+                height: decoded.height,
+                size_state: RenderImageSizeState::default(),
+            }))
+        }
+        fn supports_decoded_rgba8_upload(&self) -> bool {
+            true
+        }
+        fn upload_decoded_rgba8_image(
+            &mut self,
+            width: u32,
+            height: u32,
+            pixels: &[u8],
+        ) -> Result<Box<dyn RenderImage>, ImageDecodeError> {
+            self.upload_calls += 1;
+            let (in_flight_decoded, _) = pool_in_flight_bytes_for_test();
+            self.max_observed_decoded = self.max_observed_decoded.max(in_flight_decoded);
+            assert_eq!(
+                in_flight_decoded,
+                64 * 1024 * 1024,
+                "64 MiB lease must stay reserved during GPU upload and prevent concurrent second 64 MiB decode"
+            );
+            self.first_pixels.push(pixels[..4].try_into().unwrap());
+            Ok(Box::new(CapturedImage {
+                id: self.decode_calls + self.upload_calls,
+                width,
+                height,
+                size_state: RenderImageSizeState::default(),
+            }))
+        }
+    }
+    struct BudgetSink {
+        factory: PersistentFactory<BudgetObservingFactory>,
+    }
+    impl DeferredFrameSink for BudgetSink {
+        fn factory(&mut self) -> PersistentFactoryContext {
+            self.factory.persistent_context().unwrap()
+        }
+        fn render_context(&mut self) -> Option<PersistentFactoryContext> {
+            None
+        }
+        fn ore_context(&mut self) -> Option<OreContextHandle> {
+            None
+        }
+        fn begin_screen_frame(&mut self, _target: u64) -> Option<RendererOwner> {
+            Some(Rc::new(RefCell::new(Box::new(NullRenderer))))
+        }
+    }
+
+    let mut sink = BudgetSink {
+        factory: PersistentFactory::new(BudgetObservingFactory {
+            inner: NullFactory::new(),
+            max_observed_decoded: 0,
+            upload_calls: 0,
+            decode_calls: 0,
+            first_pixels: Vec::new(),
+        }),
+    };
+    let mut session = DeferredSession::with_caps(Default::default());
+    session.bind_render_context(sink.factory.persistent_context());
+    let _a = session.decode_image(&png_a).expect("record 4096 A");
+    let _b = session.decode_image(&png_b).expect("record 4096 B");
+
+    let multi_core = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) > 1;
+    if multi_core {
+        assert_eq!(
+            session.pending_predecode_len(),
+            1,
+            "second 64 MiB image must wait rather than exceeding the 64 MiB speculative ceiling"
+        );
+    }
+
+    let frame = take_frame(&mut session);
+    let mut replayer = DeferredReplayer::default();
+    replayer.replay_frame(&frame, &mut sink);
+    assert_eq!(replayer.gpu_census().images, 2);
+    assert_eq!(
+        sink.factory.borrow().first_pixels,
+        vec![[12, 34, 56, 255], [78, 90, 123, 255]]
+    );
+    assert_eq!(pool_in_flight_bytes_for_test(), (0, 0));
 }
 
 #[test]
 fn speculative_budget_cap_spills_overflow_to_rolling_window_batch_decode() {
+    let _guard = TEST_POOL_GUARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     // 20 × 1024×1024 solid PNGs = 80 MiB decoded RGBA8 (exceeds the 64 MiB
     // speculative cap of 16 images) while compressing to only a few KB each.
     let pngs: Vec<Vec<u8>> = (0..20u8)
@@ -554,11 +738,7 @@ fn speculative_budget_cap_spills_overflow_to_rolling_window_batch_decode() {
             16,
             "speculative pre-decode must cap at 64 MiB (16 × 4 MiB)"
         );
-        let reserved = session
-            .clone_predecoded_images()
-            .expect("predecode batch")
-            .decoded_bytes_reserved();
-        assert_eq!(reserved, 64 * 1024 * 1024);
+        assert_eq!(pool_in_flight_bytes_for_test().0, 64 * 1024 * 1024);
     }
 
     let frame = take_frame(&mut session);
@@ -566,13 +746,10 @@ fn speculative_budget_cap_spills_overflow_to_rolling_window_batch_decode() {
     replayer.replay_frame(&frame, &mut parallel_sink);
 
     assert_eq!(replayer.gpu_census().images, 20);
+    assert_eq!(pool_in_flight_bytes_for_test(), (0, 0));
     if multi_core {
-        assert_eq!(
-            parallel_sink.factory.borrow().upload_calls,
-            20,
-            "16 speculative + 4 rolling-window batch images must all use upload_decoded_rgba8_image"
-        );
-        assert_eq!(parallel_sink.factory.borrow().decode_calls, 0);
+        assert_eq!(parallel_sink.factory.borrow().upload_calls, 19);
+        assert_eq!(parallel_sink.factory.borrow().decode_calls, 1);
     }
     let records = &parallel_sink.factory.borrow().records;
     assert_eq!(records.len(), 20);
@@ -586,6 +763,9 @@ fn speculative_budget_cap_spills_overflow_to_rolling_window_batch_decode() {
 #[cfg(all(feature = "renderer-metal", target_vendor = "apple"))]
 #[test]
 fn native_metal_parallel_decode_matches_serial_rendered_pixels() {
+    let _guard = TEST_POOL_GUARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     use crate::NativeMetalFactory;
 
     let pngs = [
@@ -787,6 +967,9 @@ fn native_metal_parallel_decode_matches_serial_rendered_pixels() {
 
 #[test]
 fn multi_1024px_png_parallel_decode_benchmark_sanity() {
+    let _guard = TEST_POOL_GUARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     // Load PNGs from `NUX_BENCH_PNG_DIR` when explicitly provided for local
     // profiling, otherwise generate 8 high-entropy 1024x1024 RGBA PNGs
     // exercising full deflate + PNG filter reconstruction across workers.

@@ -2,7 +2,8 @@
 use super::{
     command_stream::{CommandReader, WirePod},
     image_decode_pool::{
-        BatchDecodeDescriptor, BatchImagePredecoder, PredecodeBatch, TakePredecoded, is_ktx2_bytes,
+        BatchDecodeDescriptor, BatchImagePredecoder, PredecodeBatch, TakePredecoded,
+        has_background_decode_workers, is_ktx2_bytes, reserve_inline_decoded_budget,
     },
     render_commands::*,
     render_handle::*,
@@ -242,14 +243,19 @@ pub fn replay_render_commands(
     );
 }
 
-fn collect_batch_decode_descriptors<'a>(
+fn collect_remaining_batch_decode_descriptors<'a>(
     commands: &'a [u8],
+    start_pos: usize,
     blobs: &'a [u8],
     predecoded: Option<&PredecodeBatch>,
+    next_ordinal: usize,
 ) -> Vec<BatchDecodeDescriptor<'a>> {
-    let mut reader = CommandReader::new(commands, blobs);
+    let Some(remaining) = commands.get(start_pos..) else {
+        return Vec::new();
+    };
+    let mut reader = CommandReader::new(remaining, blobs);
     let mut descriptors = Vec::new();
-    let mut ordinal = 0usize;
+    let mut ordinal = next_ordinal;
     while let Some(kind) = reader.next_u8() {
         let Some(command) = RenderCmd::from_byte(kind) else {
             break;
@@ -288,19 +294,11 @@ pub(crate) fn replay_render_commands_with_optional_factory(
     table: &mut ResourceTable,
     hooks: &mut ReplayHooks<'_>,
 ) {
-    let mut batch_predecoder = if filter_allows(hooks.filter, RenderCmd::DecodeImage)
-        && factory
-            .as_deref()
-            .is_some_and(Factory::supports_decoded_rgba8_upload)
-    {
-        BatchImagePredecoder::start(collect_batch_decode_descriptors(
-            commands,
-            blobs,
-            hooks.predecoded_images,
-        ))
-    } else {
-        None
-    };
+    // Rolling-window parallel batch pre-decoding is initialized lazily on the
+    // first un-predecoded `RenderCmd::DecodeImage`, so steady-state frames
+    // without image decodes incur zero extra command-stream scans.
+    let mut batch_predecoder: Option<BatchImagePredecoder<'_>> = None;
+    let mut batch_initialized = false;
     let mut decode_image_ordinal = 0usize;
     let mut reader = CommandReader::new(commands, blobs);
     let open_saves = hooks.open_saves.clone().unwrap_or_default();
@@ -466,31 +464,57 @@ pub(crate) fn replay_render_commands_with_optional_factory(
                         Some(batch) => batch.take(c.id, c.generation),
                         None => TakePredecoded::Unavailable,
                     };
+                    let mut inline_lease = None;
                     let outcome = match predecoded {
-                        TakePredecoded::Unavailable => match batch_predecoder.as_mut() {
-                            Some(batch) => batch.take(ordinal),
-                            None => TakePredecoded::Unavailable,
-                        },
+                        TakePredecoded::Unavailable => {
+                            if !batch_initialized && has_background_decode_workers() {
+                                batch_initialized = true;
+                                // Reserve the current image's decoded footprint
+                                // before admitting remaining batch jobs so two
+                                // budget-sized images cannot decode concurrently.
+                                inline_lease =
+                                    reserve_inline_decoded_budget(c.width, c.height, encoded);
+                                let descriptors = collect_remaining_batch_decode_descriptors(
+                                    commands,
+                                    reader.position(),
+                                    blobs,
+                                    hooks.predecoded_images,
+                                    decode_image_ordinal,
+                                );
+                                batch_predecoder = BatchImagePredecoder::start(descriptors);
+                            }
+                            match batch_predecoder.as_mut() {
+                                Some(batch) => batch.take(ordinal),
+                                None => TakePredecoded::Unavailable,
+                            }
+                        }
                         other => other,
                     };
-                    match outcome {
-                        TakePredecoded::Decoded(bitmap) => {
+                    let uploaded = match outcome {
+                        TakePredecoded::Decoded(taken) => {
                             let uploaded = replay_factory
                                 .upload_decoded_rgba8_image(
-                                    bitmap.width,
-                                    bitmap.height,
-                                    &bitmap.pixels,
+                                    taken.bitmap.width,
+                                    taken.bitmap.height,
+                                    &taken.bitmap.pixels,
                                 )
                                 .ok()
                                 .map(Rc::from);
-                            drop(bitmap);
+                            drop(taken);
                             uploaded
                         }
                         TakePredecoded::DecodeFailed => None,
                         TakePredecoded::Unavailable => {
                             replay_factory.decode_image(encoded).ok().map(Rc::from)
                         }
+                    };
+                    drop(inline_lease);
+                    // Refill strictly after GPU upload and lease drop so the
+                    // unified 64 MiB ceiling is never exceeded across replay.
+                    if let Some(batch) = batch_predecoder.as_mut() {
+                        batch.refill_window();
                     }
+                    uploaded
                 } else {
                     replay_factory.decode_image(encoded).ok().map(Rc::from)
                 };
