@@ -244,14 +244,19 @@ fn emit_line_with_inner_comments(
     out: &mut String,
 ) {
     let orig_base = code.indent;
-    let eq_mode = code
+    let (eq_mode, line_allows_needs_clause) = code
         .pieces
         .iter()
         .find_map(|p| match p {
-            LinePiece::Code { text, .. } => tokenize(text).map(|t| line_equals_mode(&t, ctx)),
+            LinePiece::Code { text, .. } => tokenize(text).map(|t| {
+                (
+                    line_equals_mode(&t, ctx),
+                    line_can_have_needs_clause(&t, ctx),
+                )
+            }),
             LinePiece::InnerComment { .. } => None,
         })
-        .unwrap_or(EqualsMode::Attribute);
+        .unwrap_or((EqualsMode::Attribute, false));
 
     let mut prev_code_indent = base_indent;
     let mut is_first_code = true;
@@ -299,7 +304,12 @@ fn emit_line_with_inner_comments(
                     } else {
                         EqualsMode::Attribute
                     };
-                    out.push_str(&render_tokens(&toks, piece_mode, ctx));
+                    out.push_str(&render_tokens_inner(
+                        &toks,
+                        piece_mode,
+                        ctx,
+                        line_allows_needs_clause,
+                    ));
                 } else {
                     out.push_str(text.trim());
                 }
@@ -540,11 +550,13 @@ fn render_tokens_inner(
     let mut seen_top_eq = false;
     let mut last_was_spaced_eq = false;
     let mut in_needs_clause = ctx == BlockContext::Needs;
+    let mut seen_needs_clause = ctx == BlockContext::Needs;
 
     for (i, tok) in tokens.iter().enumerate() {
         let prev = i.checked_sub(1).and_then(|idx| tokens.get(idx));
         let next = tokens.get(i.saturating_add(1));
         let next2 = tokens.get(i.saturating_add(2));
+        let next3 = tokens.get(i.saturating_add(3));
 
         // Drop redundant trailing comma directly before `)`, `]`, or `}`.
         if tok.kind == TokKind::Mark
@@ -586,18 +598,34 @@ fn render_tokens_inner(
         }
 
         // Enter an inline `needs ...` capability clause ONLY on declarations
-        // that support `needs` (never in expressions such as
-        // `derive total = needs + count - 1`), and only when followed by a
-        // capability segment (`Name` or `<`).
+        // that support `needs`, at most once per line, never in expression
+        // positions (e.g. `when needs < 3`), and only when followed by a valid
+        // capability item (`Name` or tight `<placeholder>`).
+        let prev_starts_expr = prev.is_some_and(|p| match p.kind {
+            TokKind::Name => matches!(p.text.as_str(), "when" | "if" | "and" | "or" | "not"),
+            TokKind::Mark => matches!(
+                p.text.as_str(),
+                "==" | "!=" | "<" | "<=" | ">" | ">=" | "+" | "-" | "*" | "/" | "%" | "?" | ":" | "??" | "="
+            ),
+            _ => false,
+        });
+        let next_starts_capability = next.is_some_and(|n| {
+            n.kind == TokKind::Name
+                || (n.kind == TokKind::Mark
+                    && n.text == "<"
+                    && next2.is_some_and(|n2| n2.kind == TokKind::Name && !n2.had_space_before)
+                    && next3.is_some_and(|n3| n3.kind == TokKind::Mark && n3.text == ">"))
+        });
         if at_top
             && line_allows_needs_clause
+            && !seen_needs_clause
+            && !prev_starts_expr
             && tok.kind == TokKind::Name
             && tok.text == "needs"
-            && next.is_some_and(|n| {
-                n.kind == TokKind::Name || (n.kind == TokKind::Mark && n.text == "<")
-            })
+            && next_starts_capability
         {
             in_needs_clause = true;
+            seen_needs_clause = true;
         }
 
         // Classify whether this token opens a generic/placeholder `<` or closes `>`.
