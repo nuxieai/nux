@@ -550,6 +550,13 @@ pub trait ContextApi {
     fn hasSpeculativeShaderPrewarmCapacity(&self) -> bool {
         self.hasShaderPrewarmCapacity()
     }
+    /// Monotonic counter incremented whenever the backend's bounded background
+    /// shader/PSO prewarm cache evicts a cached library or pipeline entry.
+    /// Callers that memoize prewarm admission per context compare against this
+    /// generation so evicted entries can be re-admitted before warm draws.
+    fn shaderPrewarmEvictionGeneration(&self) -> u64 {
+        0
+    }
     /// Schedules asynchronous background pre-compilation of raw backend shader
     /// source bytes (and an optional canonical render pipeline hint) when
     /// supported by the backend. Returns `true` when the request was admitted

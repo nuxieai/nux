@@ -6869,10 +6869,11 @@ impl Scene {
         marker_nodes: &[NodeIdx],
         factory: &mut dyn Factory,
     ) -> Vec<InterleavedDrawOp> {
-        self.filters.prewarm_pipelines(factory);
-        self.shaders.prewarm_registered_assets(factory);
+        self.shaders.prewarm_mounted_assets(factory);
         self.scene3d.prewarm_builtin_shaders(factory);
         self.scene3d.prewarm_registered_materials(factory);
+        self.filters.prewarm_pipelines(factory);
+        self.shaders.prewarm_deferred_assets(factory);
         let _ = self
             .shapes
             .rebuild_dirty(&self.tree, &self.transforms, &self.rigs, factory);

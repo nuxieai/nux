@@ -2892,10 +2892,11 @@ fn ensure_hook_depth_target(
 
 /// Per-`OreContext` deduplication set recording which `(TextureFormat, msaa_samples)`
 /// combinations have already enqueued off-thread built-in Scene3D PBR + shadow
-/// shader prewarming on that device.
+/// shader prewarming on that device at `eviction_gen`.
 #[derive(Default)]
 struct SharedScene3dBuiltinPrewarmState {
     prewarmed_keys: Vec<(TextureFormat, u32)>,
+    eviction_gen: u64,
 }
 
 /// Enqueues asynchronous off-thread compilation of the built-in `scene3d_pbr.rstb`
@@ -2913,7 +2914,7 @@ pub fn prewarm_builtin_scene3d_shaders(
     let Some(prewarm_ore) = crate::scene3d_runner::resolve_prewarm_ore(factory) else {
         return false;
     };
-    let (supports, has_capacity, profile, target_format, max_samples) = {
+    let (supports, has_capacity, eviction_gen, profile, target_format, max_samples) = {
         let ctx = prewarm_ore.borrow();
         let ms = if ctx.featuresKnown() {
             ctx.features().maxSamples.max(1)
@@ -2923,6 +2924,7 @@ pub fn prewarm_builtin_scene3d_shaders(
         (
             ctx.supportsShaderPrewarm(),
             ctx.hasShaderPrewarmCapacity(),
+            ctx.shaderPrewarmEvictionGeneration(),
             profile_for_target(ctx.shaderTarget()),
             ctx.canvasTargetFormat(),
             ms,
@@ -2937,8 +2939,15 @@ pub fn prewarm_builtin_scene3d_shaders(
         .borrow()
         .contextBase()
         .sharedCache::<SharedScene3dBuiltinPrewarmState>();
-    if state.borrow().prewarmed_keys.contains(&key) {
-        return true;
+    {
+        let mut st = state.borrow_mut();
+        if st.eviction_gen != eviction_gen {
+            st.prewarmed_keys.clear();
+            st.eviction_gen = eviction_gen;
+        }
+        if st.prewarmed_keys.contains(&key) {
+            return true;
+        }
     }
     if !has_capacity {
         return false;
@@ -2963,11 +2972,14 @@ pub fn prewarm_builtin_scene3d_shaders(
         };
 
     let mut all_admitted = true;
+    let mut pbr_ready = false;
+    let mut shadow_ready = false;
     if let Ok(pbr_art) =
         crate::scene3d_runner::decode_builtin_scene3d_pbr_artifact(pbr_rstb, profile)
         && let Some(src) = extract_source(&pbr_art)
         && let Some(vs_entry) = pick_entry(&pbr_art, GpuCanvasShaderStage::Vertex, "vs_main")
     {
+        pbr_ready = true;
         let fs_entry = pick_entry(&pbr_art, GpuCanvasShaderStage::Fragment, "fs_main");
         let pbr_attrs: Vec<(u32, u32, VertexFormat)> = crate::model3d_runner::pbr_vertex_attributes()
             .into_iter()
@@ -3042,15 +3054,15 @@ pub fn prewarm_builtin_scene3d_shaders(
                 })
                 .map(|e| e.physical_entry_point.clone())
         {
+            let inst_attrs: Vec<(u32, u32, VertexFormat)> =
+                crate::scene3d_runner::instance_vertex_attributes()
+                    .into_iter()
+                    .map(|a| (a.shaderSlot, a.offset, a.format))
+                    .collect();
             let inst_vb_hint = ShaderPrewarmVertexBufferHint {
                 stride: crate::SCENE3D_INSTANCE_STRIDE,
                 step_mode: VertexStepMode::instance,
-                attributes: vec![
-                    (5, 0, VertexFormat::float4),
-                    (6, 16, VertexFormat::float4),
-                    (7, 32, VertexFormat::float4),
-                    (8, 48, VertexFormat::float4),
-                ],
+                attributes: inst_attrs,
             };
             let inst_hint = ShaderPrewarmPipelineHint {
                 vertex_entry: vs_inst_entry,
@@ -3082,20 +3094,22 @@ pub fn prewarm_builtin_scene3d_shaders(
         && let Some(src) = extract_source(&shadow_art)
         && let Some(vs_entry) = pick_entry(&shadow_art, GpuCanvasShaderStage::Vertex, "vs_main")
     {
+        shadow_ready = true;
         let fs_entry = pick_entry(&shadow_art, GpuCanvasShaderStage::Fragment, "fs_main");
+        let shadow_vb_hint = ShaderPrewarmVertexBufferHint {
+            stride: crate::SCENE3D_VERTEX_STRIDE,
+            step_mode: VertexStepMode::vertex,
+            attributes: vec![
+                (0, 0, VertexFormat::float3),
+                (2, 24, VertexFormat::float2),
+                (3, 32, VertexFormat::float4),
+                (4, 48, VertexFormat::float2),
+            ],
+        };
         let shadow_hint = ShaderPrewarmPipelineHint {
             vertex_entry: vs_entry,
-            fragment_entry: fs_entry,
-            vertex_buffers: vec![ShaderPrewarmVertexBufferHint {
-                stride: crate::SCENE3D_VERTEX_STRIDE,
-                step_mode: VertexStepMode::vertex,
-                attributes: vec![
-                    (0, 0, VertexFormat::float3),
-                    (2, 24, VertexFormat::float2),
-                    (3, 32, VertexFormat::float4),
-                    (4, 48, VertexFormat::float2),
-                ],
-            }],
+            fragment_entry: fs_entry.clone(),
+            vertex_buffers: vec![shadow_vb_hint.clone()],
             color_targets: vec![ColorTargetState {
                 format: TextureFormat::rgba8unorm,
                 blendEnabled: false,
@@ -3113,15 +3127,66 @@ pub fn prewarm_builtin_scene3d_shaders(
         {
             all_admitted = false;
         }
+        // `InstanceBatchEntry` defaults to `cast_shadow = true`; warm the
+        // instanced shadow PSO on the same already-admitted `scene3d_shadow.rstb`
+        // library (slots 5..=8 model matrix, matching `build_single_shadow_pipeline`).
+        if all_admitted
+            && let Some(vs_inst_entry) = shadow_art
+                .entries()
+                .iter()
+                .find(|e| {
+                    e.stage == GpuCanvasShaderStage::Vertex
+                        && e.logical_entry_point == "vs_main_instanced"
+                })
+                .map(|e| e.physical_entry_point.clone())
+        {
+            let shadow_inst_vb_hint = ShaderPrewarmVertexBufferHint {
+                stride: crate::SCENE3D_INSTANCE_STRIDE,
+                step_mode: VertexStepMode::instance,
+                attributes: vec![
+                    (5, 0, VertexFormat::float4),
+                    (6, 16, VertexFormat::float4),
+                    (7, 32, VertexFormat::float4),
+                    (8, 48, VertexFormat::float4),
+                ],
+            };
+            let shadow_inst_hint = ShaderPrewarmPipelineHint {
+                vertex_entry: vs_inst_entry,
+                fragment_entry: fs_entry,
+                vertex_buffers: vec![shadow_vb_hint, shadow_inst_vb_hint],
+                color_targets: vec![ColorTargetState {
+                    format: TextureFormat::rgba8unorm,
+                    blendEnabled: false,
+                    blend: BlendState::default(),
+                    writeMask: ColorWriteMask::all,
+                }],
+                depth_format: TextureFormat::depth32float,
+                sample_count: 1,
+                label: Some("nuxie.scene3d.shadow".to_owned()),
+                speculative: false,
+            };
+            if !prewarm_ore
+                .borrow_mut()
+                .prewarmShaderSource(src, Some(&shadow_inst_hint))
+            {
+                all_admitted = false;
+            }
+        }
     }
 
-    if all_admitted {
+    let succeeded = all_admitted && pbr_ready && shadow_ready;
+    if succeeded {
+        let final_eviction_gen = prewarm_ore.borrow().shaderPrewarmEvictionGeneration();
         let mut st = state.borrow_mut();
+        if st.eviction_gen != final_eviction_gen {
+            st.prewarmed_keys.clear();
+            st.eviction_gen = final_eviction_gen;
+        }
         if !st.prewarmed_keys.contains(&key) {
             st.prewarmed_keys.push(key);
         }
     }
-    all_admitted
+    succeeded
 }
 
 #[allow(clippy::too_many_arguments)]

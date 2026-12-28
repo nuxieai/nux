@@ -841,10 +841,12 @@ impl SharedFilterPipelineCache {
 }
 
 /// Per-`OreContext` deduplication set recording which `TextureFormat`s have
-/// already enqueued off-thread `css_filter.rstb` prewarming on that device.
+/// already enqueued off-thread `css_filter.rstb` prewarming on that device at
+/// `eviction_gen`.
 #[derive(Default)]
 struct SharedFilterPrewarmState {
     prewarmed_formats: Vec<TextureFormat>,
+    eviction_gen: u64,
 }
 
 /// Shared ORE pipeline cache for all built-in CSS `filter:` and `backdrop-filter:`
@@ -907,11 +909,12 @@ impl FilterGpuCache {
         let Some(prewarm_ore) = resolve_prewarm_ore(factory) else {
             return false;
         };
-        let (supports, has_capacity, profile, target_format) = {
+        let (supports, has_capacity, eviction_gen, profile, target_format) = {
             let ctx = prewarm_ore.borrow();
             (
                 ctx.supportsShaderPrewarm(),
                 ctx.hasShaderPrewarmCapacity(),
+                ctx.shaderPrewarmEvictionGeneration(),
                 profile_for_target(ctx.shaderTarget()),
                 ctx.canvasTargetFormat(),
             )
@@ -923,12 +926,15 @@ impl FilterGpuCache {
             .borrow()
             .contextBase()
             .sharedCache::<SharedFilterPrewarmState>();
-        if prewarm_state
-            .borrow()
-            .prewarmed_formats
-            .contains(&target_format)
         {
-            return true;
+            let mut state = prewarm_state.borrow_mut();
+            if state.eviction_gen != eviction_gen {
+                state.prewarmed_formats.clear();
+                state.eviction_gen = eviction_gen;
+            }
+            if state.prewarmed_formats.contains(&target_format) {
+                return true;
+            }
         }
         if !has_capacity {
             return false;
@@ -988,7 +994,12 @@ impl FilterGpuCache {
             }
         }
         if all_admitted {
+            let final_eviction_gen = prewarm_ore.borrow().shaderPrewarmEvictionGeneration();
             let mut state = prewarm_state.borrow_mut();
+            if state.eviction_gen != final_eviction_gen {
+                state.prewarmed_formats.clear();
+                state.eviction_gen = final_eviction_gen;
+            }
             if !state.prewarmed_formats.contains(&target_format) {
                 state.prewarmed_formats.push(target_format);
             }
@@ -2939,6 +2950,7 @@ mod tests {
             base: Context,
             supports_prewarm: bool,
             has_capacity: Rc<Cell<bool>>,
+            eviction_gen: Rc<Cell<u64>>,
             prewarm_hints: Rc<RefCell<Vec<(String, Option<String>, bool, bool)>>>,
             module_compiles: Rc<Cell<usize>>,
             pipeline_compiles: Rc<Cell<usize>>,
@@ -3061,6 +3073,9 @@ mod tests {
             fn hasShaderPrewarmCapacity(&self) -> bool {
                 self.supports_prewarm && self.has_capacity.get()
             }
+            fn shaderPrewarmEvictionGeneration(&self) -> u64 {
+                self.eviction_gen.get()
+            }
             fn prewarmShaderSource(
                 &mut self,
                 code: &[u8],
@@ -3141,6 +3156,7 @@ mod tests {
         }
 
         let has_cap = Rc::new(Cell::new(false));
+        let eviction_gen = Rc::new(Cell::new(0u64));
         let hints = Rc::new(RefCell::new(Vec::new()));
         let mods = Rc::new(Cell::new(0));
         let pipes = Rc::new(Cell::new(0));
@@ -3148,6 +3164,7 @@ mod tests {
             base: nux_ore_metal::new_context_backend_base(Features::default(), None),
             supports_prewarm: true,
             has_capacity: Rc::clone(&has_cap),
+            eviction_gen: Rc::clone(&eviction_gen),
             prewarm_hints: Rc::clone(&hints),
             module_compiles: Rc::clone(&mods),
             pipeline_compiles: Rc::clone(&pipes),
@@ -3178,6 +3195,18 @@ mod tests {
         let mut route2_cache = FilterGpuCache::new();
         assert!(route2_cache.prewarm_pipelines(&mut fac));
         assert_eq!(hints.borrow().len(), 4);
+
+        // 3b. Advancing backend eviction generation invalidates SharedFilterPrewarmState so
+        //     evicted css_filter.rstb PSOs re-admit cleanly, then settle back to O(1) no-op.
+        eviction_gen.set(1);
+        assert!(route2_cache.prewarm_pipelines(&mut fac));
+        assert_eq!(
+            hints.borrow().len(),
+            8,
+            "eviction generation advance must re-admit all 4 css_filter passes"
+        );
+        assert!(route2_cache.prewarm_pipelines(&mut fac));
+        assert_eq!(hints.borrow().len(), 8);
 
         // 4. First `ensure_pipelines` compiles once (1 module + 4 pipelines), and Route 2's
         //    fresh `FilterGpuCache` reuses the shared `OreContext` cache with 0 compiles!

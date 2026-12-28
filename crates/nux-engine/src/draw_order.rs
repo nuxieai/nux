@@ -4859,10 +4859,11 @@ impl DrawOrder {
     ) -> DrawStats {
         self.target_pool.begin_frame();
         filters.begin_frame();
-        filters.prewarm_pipelines(factory);
-        shaders.prewarm_registered_assets(factory);
+        shaders.prewarm_mounted_assets(factory);
         scene3d.prewarm_builtin_shaders(factory);
         scene3d.prewarm_registered_materials(factory);
+        filters.prewarm_pipelines(factory);
+        shaders.prewarm_deferred_assets(factory);
         let ctxs_rebuilt = self.rebuild_dirty(tree, transforms, layout, flights, shaders, filters);
         let mut stats = DrawStats {
             ctxs_rebuilt,
@@ -5052,10 +5053,11 @@ impl DrawOrder {
 
         self.target_pool.begin_frame();
         filters.begin_frame();
-        filters.prewarm_pipelines(factory);
-        shaders.prewarm_registered_assets(factory);
+        shaders.prewarm_mounted_assets(factory);
         scene3d.prewarm_builtin_shaders(factory);
         scene3d.prewarm_registered_materials(factory);
+        filters.prewarm_pipelines(factory);
+        shaders.prewarm_deferred_assets(factory);
         let ctxs_rebuilt = self.rebuild_dirty(tree, transforms, layout, flights, shaders, filters);
         let mut stats = DrawStats {
             ctxs_rebuilt,

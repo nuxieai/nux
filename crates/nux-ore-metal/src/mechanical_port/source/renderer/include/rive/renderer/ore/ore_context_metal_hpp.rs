@@ -1595,6 +1595,7 @@ pub(crate) struct MetalShaderPrewarmerInner {
     pub(crate) pipeline_lru: VecDeque<MetalPrewarmPsoKey>,
     pub(crate) queue: VecDeque<MetalPrewarmJob>,
     pub(crate) next_submit_seq: u64,
+    pub(crate) eviction_generation: Arc<AtomicU64>,
     pub(crate) shutdown: bool,
 }
 
@@ -1604,6 +1605,7 @@ pub(crate) struct MetalShaderPrewarmerState {
     pub(crate) inner: Mutex<MetalShaderPrewarmerInner>,
     pub(crate) cv: Condvar,
     pub(crate) pso_compile_count: AtomicUsize,
+    pub(crate) eviction_generation: Arc<AtomicU64>,
 }
 
 /// Bounded lazy background compiler and single-flight cache for `MTLLibrary`
