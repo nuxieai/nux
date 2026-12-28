@@ -1497,10 +1497,14 @@ impl<'a> StandaloneSession<'a> {
 
     /// Returns a human-readable blocking reason when the active top screen is
     /// unusable after a silent resource read failure: no active screen on the
-    /// stack, completely empty visible text, or all live interactive controls
-    /// disabled.
+    /// stack, completely empty visible text, or all live visible interactive
+    /// controls disabled.
     pub(crate) fn blocking_read_reason(&self) -> Option<&'static str> {
+        const PROP_OPACITY: u16 = 18; // WorldTransformComponentBase::opacityPropertyKey
         const PROP_TEXT_RUN_TEXT: u16 = 268; // TextValueRunBase::textPropertyKey
+        const PROP_TEXT_INPUT_TEXT: u16 = 817; // TextInputBase::textPropertyKey
+        const PROP_DISPLAY: u16 = 61000; // LayoutCssStyleBase::displayPropertyKey
+        const PROP_VISIBILITY: u16 = 61109; // LayoutCssStyleBase::visibilityPropertyKey
         const INTERACTIVE_EVENTS: &[&str] = &[
             TAP,
             CHANGE,
@@ -1521,25 +1525,192 @@ impl<'a> StandaloneSession<'a> {
         let Some(scene) = self.engine.scene(top_instance) else {
             return Some("no visible text on the active screen");
         };
+
+        // Group live `made` objects by physical artboard path so we can walk
+        // parent chains and sibling `LayoutCssStyle` records to determine
+        // effective visibility (`display="none"`, `opacity=0`, `visibility="hidden"`).
+        type ArtboardIndex<'a> = (
+            &'a [Step],
+            std::collections::BTreeMap<u64, &'a crate::Made>,
+            std::collections::BTreeMap<u64, Vec<&'a crate::Made>>,
+        );
+        let mut artboards: Vec<ArtboardIndex<'_>> = Vec::new();
+        for made in &scene.made {
+            if !self.engine.live(top_instance, &made.at) {
+                continue;
+            }
+            let at = made.at.as_slice();
+            let entry = match artboards.iter().position(|(p, _, _)| *p == at) {
+                Some(idx) => artboards.get_mut(idx),
+                None => {
+                    artboards.push((
+                        at,
+                        std::collections::BTreeMap::new(),
+                        std::collections::BTreeMap::new(),
+                    ));
+                    artboards.last_mut()
+                }
+            };
+            if let Some((_, by_id, css_children)) = entry {
+                by_id.insert(made.id, made);
+                if let Some(parent) = made.parent
+                    && made
+                        .properties
+                        .iter()
+                        .any(|(prop, _)| *prop == PROP_DISPLAY || *prop == PROP_VISIBILITY)
+                {
+                    css_children.entry(parent).or_default().push(made);
+                }
+            }
+        }
+
+        let is_made_visible = |at: &[Step], id: u64| -> bool {
+            let Some((_, by_id, css_children)) = artboards.iter().find(|(p, _, _)| *p == at) else {
+                return false;
+            };
+            let mut cur = Some(id);
+            let mut seen_visibility: Option<u32> = None;
+            let mut depth = 0usize;
+            while let Some(node_id) = cur {
+                if depth >= 128 {
+                    break;
+                }
+                depth = depth.saturating_add(1);
+                let Some(node) = by_id.get(&node_id) else {
+                    break;
+                };
+                for &(prop, ref val) in &node.properties {
+                    if prop == PROP_OPACITY && matches!(val, CommandValue::Number(v) if *v <= 0.0) {
+                        return false;
+                    }
+                    if prop == PROP_DISPLAY
+                        && matches!(val, CommandValue::Unsigned(d) if *d == primer_plan::property::look::DISPLAY_NONE)
+                    {
+                        return false;
+                    }
+                    if seen_visibility.is_none()
+                        && prop == PROP_VISIBILITY
+                        && let CommandValue::Unsigned(v) = val
+                    {
+                        seen_visibility = Some(*v);
+                    }
+                }
+                if let Some(styles) = css_children.get(&node_id) {
+                    for style in styles {
+                        for &(prop, ref val) in &style.properties {
+                            if prop == PROP_DISPLAY
+                                && matches!(val, CommandValue::Unsigned(d) if *d == primer_plan::property::look::DISPLAY_NONE)
+                            {
+                                return false;
+                            }
+                            if seen_visibility.is_none()
+                                && prop == PROP_VISIBILITY
+                                && let CommandValue::Unsigned(v) = val
+                            {
+                                seen_visibility = Some(*v);
+                            }
+                        }
+                    }
+                }
+                if seen_visibility == Some(primer_plan::property::look::HIDDEN) {
+                    return false;
+                }
+                cur = node.parent;
+            }
+            true
+        };
+
+        let tables = self.plan.tables();
+        let object_visually_visible = |path: &[Step], comp: ComponentId, object: ObjectId| -> bool {
+            let Some((el_id, pos)) = self.plan.made_object(comp, object) else {
+                return true;
+            };
+            let Some((_, state)) = node_at(self.view(), top_instance, path) else {
+                return false;
+            };
+            let first = if let Some(before) = self.plan.instance_place(el_id) {
+                state.made_with.and_then(|base| base.checked_add(before))
+            } else if let Some((arm, before)) = self.plan.element_place(el_id) {
+                tables.arms.get(arm.index()).and_then(|arm_row| {
+                    let region_row = tables.regions.get(arm_row.region.index())?;
+                    let comp_row = tables.components.get(comp.index())?;
+                    let reg_offset =
+                        usize::try_from(arm_row.region.0.checked_sub(comp_row.regions.start)?)
+                            .ok()?;
+                    let arm_pos = arm.0.checked_sub(region_row.arms.start)?;
+                    if state.showing.get(reg_offset).copied().flatten() != Some(arm_pos) {
+                        return None;
+                    }
+                    state.made.get(reg_offset).copied().flatten()?.checked_add(before)
+                })
+            } else {
+                None
+            };
+            let Some(made_id) = first.and_then(|base| base.checked_add(u64::from(pos))) else {
+                return true;
+            };
+            let engine_path = physical_path(tables, path);
+            is_made_visible(&engine_path, made_id)
+        };
+
+        // Track hosted nested artboard paths whose enclosing region holder is
+        // hidden in an ancestor component, so hidden sub-artboards never count
+        // as visible fallback text or controls.
+        let mut hidden_engine_paths: Vec<Vec<Step>> = Vec::new();
+        for (path, _comp) in &components {
+            for prefix_len in 0..path.len() {
+                let Some(parent_path) = path.get(..prefix_len) else {
+                    continue;
+                };
+                let Some(step) = path.get(prefix_len) else {
+                    continue;
+                };
+                if is_placed_step(tables, step) {
+                    continue;
+                }
+                let Some(region) = tables.regions.get(step.region.index()) else {
+                    continue;
+                };
+                if !object_visually_visible(parent_path, region.component, region.object) {
+                    let phys = physical_path(tables, path);
+                    if !hidden_engine_paths.contains(&phys) {
+                        hidden_engine_paths.push(phys);
+                    }
+                    break;
+                }
+            }
+        }
+        let artboard_is_visible = |at: &[Step]| -> bool {
+            !hidden_engine_paths
+                .iter()
+                .any(|hidden| at.len() >= hidden.len() && at.get(..hidden.len()) == Some(hidden.as_slice()))
+        };
+
         let has_visible_text = scene.made.iter().any(|made| {
             self.engine.live(top_instance, &made.at)
+                && artboard_is_visible(&made.at)
                 && made.properties.iter().any(|(prop, val)| {
-                    *prop == PROP_TEXT_RUN_TEXT
+                    (*prop == PROP_TEXT_RUN_TEXT || *prop == PROP_TEXT_INPUT_TEXT)
                         && matches!(val, CommandValue::Text(s) if !s.trim().is_empty())
                 })
+                && is_made_visible(&made.at, made.id)
         });
         if !has_visible_text {
             return Some("no visible text on the active screen");
         }
 
-        let tables = self.plan.tables();
         let mut total_controls = 0usize;
         let mut disabled_controls = 0usize;
         for (path, comp) in &components {
+            let engine_path = physical_path(tables, path);
+            if !artboard_is_visible(&engine_path) {
+                continue;
+            }
             let mut objects: std::collections::BTreeSet<ObjectId> = std::collections::BTreeSet::new();
             for island in &tables.islands {
                 if island.component == *comp
                     && self.object_live_in(top_instance, path, *comp, island.object)
+                    && object_visually_visible(path, *comp, island.object)
                 {
                     objects.insert(island.object);
                 }
@@ -1550,6 +1721,7 @@ impl<'a> StandaloneSession<'a> {
                         .string(handler.event)
                         .is_some_and(|ev| INTERACTIVE_EVENTS.contains(&ev))
                     && self.object_live_in(top_instance, path, *comp, handler.object)
+                    && object_visually_visible(path, *comp, handler.object)
                 {
                     objects.insert(handler.object);
                 }

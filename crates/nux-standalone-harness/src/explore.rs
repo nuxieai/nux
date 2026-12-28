@@ -1474,6 +1474,15 @@ fn verify_failing_repro(
     last_line.is_some_and(|line| failure.at.line == line)
 }
 
+fn canonical_causal_prefix(prefix_lines: &[String]) -> String {
+    prefix_lines
+        .iter()
+        .filter(|line| !line.starts_with("expect "))
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 struct StoryExplorer<'a> {
     built: &'a Built,
     test: &'a CompiledTest,
@@ -1485,7 +1494,7 @@ struct StoryExplorer<'a> {
     skipped_non_oldest: usize,
     truncated: bool,
     truncation_reason: Option<String>,
-    seen_keys: BTreeSet<(usize, u32, &'static str, String)>,
+    seen_keys: BTreeSet<(&'static str, String)>,
     findings: Vec<ExploreFinding>,
 }
 
@@ -1528,15 +1537,13 @@ impl<'a> StoryExplorer<'a> {
         fault_code: FaultCode,
     ) {
         let dedup = (
-            depth,
-            step_line,
             "fault_on_outcome",
             format!(
                 "{}:{}:{}:{}",
                 Self::target_dedup_tag(call.target),
                 ext_name,
                 outcome_label,
-                prefix_lines.join("\n")
+                canonical_causal_prefix(prefix_lines)
             ),
         );
         if !self.seen_keys.insert(dedup) {
@@ -1580,7 +1587,8 @@ impl<'a> StoryExplorer<'a> {
         dispatched: &StandaloneSession<'_>,
         settled: &StandaloneSession<'_>,
         before_ids: &BTreeSet<u64>,
-        ext_name: &str,
+        failing_ext: &str,
+        expect_ext: &str,
         call_checked_prefix: &[String],
         el: &Element,
         outcome_step: &str,
@@ -1618,10 +1626,10 @@ impl<'a> StoryExplorer<'a> {
         }
         let target_text = format_element_target(el);
         let tap_step = format!("tap {target_text}");
-        let expect_step = format!("expect called {ext_name}");
+        let expect_step = format!("expect called {expect_ext}");
         let repro = format_repro_test(
             &format!(
-                "explore: {} — retry tap '{}' after {ext_name} {outcome_code}",
+                "explore: {} — retry tap '{}' after {failing_ext} {outcome_code}",
                 self.test.name, el.id
             ),
             &self.test.settings,
@@ -1638,7 +1646,7 @@ impl<'a> StoryExplorer<'a> {
         call: PendingCall,
         depth: usize,
         step_line: u32,
-        ext_name: &str,
+        failing_ext: &str,
         prefix_lines: &[String],
         el: &Element,
         dedup_group: &str,
@@ -1649,15 +1657,13 @@ impl<'a> StoryExplorer<'a> {
         };
         let target_text = format_element_target(el);
         let dedup = (
-            depth,
-            step_line,
             "stuck_after_failure",
             format!(
                 "{}:{}:{}:{dedup_group}:{}",
                 Self::target_dedup_tag(call.target),
-                ext_name,
+                failing_ext,
                 target_text,
-                prefix_lines.join("\n")
+                canonical_causal_prefix(prefix_lines)
             ),
         );
         if !self.seen_keys.insert(dedup) {
@@ -1676,11 +1682,11 @@ impl<'a> StoryExplorer<'a> {
             trigger: ExploreTrigger::UserAction,
             codes,
             summary: format!(
-                "control `{}` is stuck after `{ext_name}` settles {codes_str} (retrying does nothing)",
+                "control `{}` is stuck after `{failing_ext}` settles {codes_str} (retrying does nothing)",
                 el.id
             ),
             kind: ExploreFindingKind::StuckAfterFailure {
-                extern_name: ext_name.to_owned(),
+                extern_name: failing_ext.to_owned(),
                 control_id: el.id.clone(),
                 code: primary_code,
             },
@@ -1902,14 +1908,12 @@ impl<'a> StoryExplorer<'a> {
                 continue;
             };
             let dedup = (
-                depth,
-                step_line,
                 category.as_str(),
                 format!(
                     "{}:{}:{}",
                     Self::target_dedup_tag(call.target),
                     ext_name,
-                    prefix_lines.join("\n")
+                    canonical_causal_prefix(prefix_lines)
                 ),
             );
             if !self.seen_keys.insert(dedup) {
@@ -2014,15 +2018,13 @@ impl<'a> StoryExplorer<'a> {
                 if issued_same_ext || queued_more {
                     let target_text = format_element_target(el);
                     let dedup = (
-                        depth,
-                        step_line,
                         "duplicate_call_while_pending",
                         format!(
                             "{}:{}:{}:{}",
                             Self::target_dedup_tag(call.target),
                             ext_name,
                             target_text,
-                            prefix_lines.join("\n")
+                            canonical_causal_prefix(prefix_lines)
                         ),
                     );
                     if self.seen_keys.insert(dedup) {
@@ -2087,6 +2089,7 @@ impl<'a> StoryExplorer<'a> {
                     dispatched,
                     settled,
                     &before_ids,
+                    &ext_name,
                     expect_ext,
                     call_checked_prefix,
                     el,
@@ -2101,7 +2104,7 @@ impl<'a> StoryExplorer<'a> {
                     call,
                     depth,
                     step_line,
-                    expect_ext,
+                    &ext_name,
                     prefix_lines,
                     el,
                     "transport",
@@ -2167,6 +2170,7 @@ impl<'a> StoryExplorer<'a> {
                         dispatched,
                         &enum_branch,
                         &before_ids,
+                        &ext_name,
                         expect_ext,
                         call_checked_prefix,
                         el,
@@ -2178,7 +2182,7 @@ impl<'a> StoryExplorer<'a> {
                         call,
                         depth,
                         step_line,
-                        expect_ext,
+                        &ext_name,
                         prefix_lines,
                         el,
                         &format!("canceled:{}", outcome.summary),
