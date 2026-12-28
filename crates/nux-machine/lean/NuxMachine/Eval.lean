@@ -109,21 +109,25 @@ namespace MutationRecord
 /-- Whether a send into it is out or waits its turn. -/
 def pending (r : MutationRecord) : Bool := !r.out.isEmpty || !r.waiting.isEmpty
 
-/-- Whether a send into it now is made at once: always, but for a `queue`
-with a send out or waiting. -/
-def makesNow (r : MutationRecord) (mode : Mode) : Bool := mode != .queue || !r.pending
+/-- Whether a send into it now is made at once: always for `newest` and
+`parallel`, and only while not pending for `drop` and `queue`. -/
+def makesNow (r : MutationRecord) (mode : Mode) : Bool :=
+  match mode with
+  | .newest | .parallel => true
+  | .drop | .queue => !r.pending
 
 /-- Whether its next waiting send is made now: nothing is out and one waits. -/
 def nextReady (r : MutationRecord) : Bool := r.out.isEmpty && !r.waiting.isEmpty
 
 /-- A send of `ext` into it: made under `id` (the newest replacing a send
-out), or, with none, waiting its turn. Either way its failure is cleared. -/
+out), ignored when `drop` is already pending, or waiting its turn under
+`queue`. Accepted sends clear any prior failure. -/
 def send (r : MutationRecord) (mode : Mode) (ext : Nat) (id : Option Id) (args : List Value) : MutationRecord :=
-  let r := { r with failure := none }
   match mode, id with
-  | .newest, some id => { r with out := [⟨id, ext⟩] }
-  | _, some id => { r with out := r.out ++ [⟨id, ext⟩] }
-  | _, none => { r with waiting := r.waiting ++ [⟨ext, args⟩] }
+  | .drop, none => r
+  | .newest, some id => { r with failure := none, out := [⟨id, ext⟩] }
+  | _, some id => { r with failure := none, out := r.out ++ [⟨id, ext⟩] }
+  | _, none => { r with failure := none, waiting := r.waiting ++ [⟨ext, args⟩] }
 
 /-- `none` assigned: value and failure cleared, the sends out let go. The
 sends waiting stay. -/

@@ -1666,6 +1666,7 @@ fn emit_mutations(tables: &Tables, ctx: &mut EmitCtx, out: &mut String) {
     for (m_idx, m) in tables.mutations.iter().enumerate() {
         let name = tables.string(m.name).unwrap_or("");
         let mode = match m.mode {
+            Mode::Drop => "drop",
             Mode::Newest => "newest",
             Mode::Queue => "queue",
             Mode::Parallel => "parallel",

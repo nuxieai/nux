@@ -1608,6 +1608,7 @@ event client code_entered()
 component Codes
   mutation redeemed: Redeemed  queue  refreshes open_code  then judge
   mutation checked: Redeemed  parallel
+  mutation previewed: Redeemed  latest
   state applied = false  persist
   state code = \"SPRING\"
   resource open_code = available(code=Code(text=code))  when code != \"\"  transient

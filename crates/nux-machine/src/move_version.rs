@@ -1319,7 +1319,9 @@ fn adapt_mutations(old_plan: &Plan, new_plan: &Plan, record: &Record) -> Vec<Mut
             }
             let shape_ok = match new_row.mode {
                 primer_plan::Mode::Parallel => true,
-                primer_plan::Mode::Newest | primer_plan::Mode::Queue => mapped_out.len() <= 1,
+                primer_plan::Mode::Drop | primer_plan::Mode::Newest | primer_plan::Mode::Queue => {
+                    mapped_out.len() <= 1
+                }
             };
             if shape_ok {
                 rec.out = mapped_out;

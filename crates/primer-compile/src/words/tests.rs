@@ -1136,6 +1136,7 @@ impl Found {
                 self.at(COLON, Place::Mark);
                 self.ty(&mutation.is);
                 match mutation.mode.map(|mode| mode.mode) {
+                    Some(syn::Mode::Latest) => self.at(LATEST, Place::Component),
                     Some(syn::Mode::Queue) => self.at(QUEUE, Place::Component),
                     Some(syn::Mode::Parallel) => self.at(PARALLEL, Place::Component),
                     None => {}

@@ -566,6 +566,98 @@ test "buy queues"
     );
 }
 
+/// Default single-flight mutations automatically ignore repeat-taps while pending
+/// (0 `DuplicateCallWhilePending`), whereas explicit `latest` still flags them.
+#[test]
+fn default_single_flight_mutation_prevents_duplicate_call_while_explicit_latest_is_flagged() {
+    let template = |mode_kw: &str| {
+        format!(
+            r#"
+use product, purchase, Purchase from "nux/store"
+
+routes nav
+  paywall "/"
+
+event client opened()
+
+component App
+  resource yearly = product(ios="app.yearly")
+  mutation order: Purchase {mode_kw} then on_done else on_fail
+  state notice = ""
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("paywall"))
+
+  action buy
+    send order = purchase(yearly)
+
+  action on_done(result: Purchase)
+    notice = "ok"
+
+  action on_fail(err: Failure)
+    notice = "offline"
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "paywall"
+        Paywall(notice=notice, buy=buy)
+
+component Paywall
+  props
+    notice: string
+    buy: action
+
+  view
+    column
+      text notice id="notice"
+      button id="buy" press=buy
+        text "Buy"
+"#
+        )
+    };
+    let test_pr = r#"
+test "buy settles"
+  given yearly.id = "app.yearly"
+  event opened
+  tap "buy"
+  purchase answers status="completed"
+"#;
+
+    let default_main = template("");
+    let default_files = [("main.pr", default_main.as_str()), ("main.test.pr", test_pr)];
+    let default_built = compile_and_assert_passing(&default_files);
+    let default_report = explore_folder(&default_built, &default_files, ROOT, None, ExploreOptions::default());
+    assert!(
+        !default_report
+            .findings
+            .iter()
+            .any(|f| matches!(f.kind, ExploreFindingKind::DuplicateCallWhilePending { .. })),
+        "default single-flight mutation must not emit DuplicateCallWhilePending, got: {:#?}",
+        default_report.findings
+    );
+
+    let latest_main = template("latest");
+    let latest_files = [("main.pr", latest_main.as_str()), ("main.test.pr", test_pr)];
+    let latest_built = compile_and_assert_passing(&latest_files);
+    let latest_report = explore_folder(&latest_built, &latest_files, ROOT, None, ExploreOptions::default());
+    assert!(
+        latest_report.findings.iter().any(|f| {
+            matches!(
+                &f.kind,
+                ExploreFindingKind::DuplicateCallWhilePending {
+                    extern_name,
+                    control_id,
+                } if extern_name == "purchase" && control_id == "buy"
+            ) && f.repro_verified
+        }),
+        "explicit `latest` mutation without guard must still emit DuplicateCallWhilePending, got: {:#?}",
+        latest_report.findings
+    );
+}
+
 /// Manual `busy` flag not cleared in `else` leaves the retry button stuck after
 /// an offline failure and must emit a verified `StuckAfterFailure`.
 #[test]

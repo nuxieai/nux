@@ -186,7 +186,7 @@ component Done
     // The root's actions are 0 to 2; the one made for a request follows:
     // `exit`.
     let granted = primer_plan::ActionId(1);
-    let checked = b.mutation("checked", checked_ty, primer_plan::Mode::Newest, Some(granted));
+    let checked = b.mutation("checked", checked_ty, primer_plan::Mode::Drop, Some(granted));
     // The router's name is named before its types are made, and its slot
     // is the first.
     b.string("nav");

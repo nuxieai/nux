@@ -1104,6 +1104,8 @@ pub struct ThenAt {
 /// What a mutation does with a second send while one is out, as written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
+    /// `latest`: a second send supersedes the one in flight, dropping the earlier answer.
+    Latest,
     /// `queue`: each send waits its turn.
     Queue,
     /// `parallel`: every send goes out at once.

@@ -130,7 +130,7 @@ impl Runs {
     fn send_into(&mut self, mutation: MutationId, mode: Mode) {
         let Some(held) = usize::try_from(mutation.0).ok().and_then(|at| self.held.get_mut(at)) else { return };
         *held = match mode {
-            Mode::Newest => 1,
+            Mode::Drop | Mode::Newest => 1,
             Mode::Queue | Mode::Parallel => held.saturating_add(1),
         };
     }
@@ -141,7 +141,7 @@ impl Runs {
     fn clear(&mut self, mutation: MutationId, mode: Mode) {
         let Some(held) = usize::try_from(mutation.0).ok().and_then(|at| self.held.get_mut(at)) else { return };
         *held = match mode {
-            Mode::Newest | Mode::Parallel => 0,
+            Mode::Drop | Mode::Newest | Mode::Parallel => 0,
             Mode::Queue => held.saturating_sub(1),
         };
     }

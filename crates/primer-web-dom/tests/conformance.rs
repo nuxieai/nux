@@ -4892,10 +4892,24 @@ component Home
     let plan = compile_source(&[("main.pr", main_pr)], "main");
     let bundle = compile_plan(&plan).expect("compile Wave 3 web-dom bundle");
     assert!(
-        bundle.module_js.contains("then: (v) => actions[")
+        bundle.module_js.contains("mode: \"drop\"")
+            && bundle.module_js.contains("then: (v) => actions[")
             && bundle.module_js.contains("onFail: (e) => actions["),
-        "expected unwrapped then/onFail mutation hooks in web-dom JS:\n{}",
+        "expected drop default mode and unwrapped then/onFail mutation hooks in web-dom JS:\n{}",
         bundle.module_js
+    );
+    // Verify explicit `latest` mode still emits `mode: "newest"` in web-dom JS.
+    let latest_pr = main_pr.replace(
+        "mutation pong: Pong  then on_pong  else on_pong_failed",
+        "mutation pong: Pong  then on_pong  else on_pong_failed\n  mutation pong_latest: Pong latest",
+    );
+    let latest_plan = compile_source(&[("main.pr", &latest_pr)], "main");
+    let latest_bundle = compile_plan(&latest_plan).expect("compile latest mode web-dom bundle");
+    assert!(
+        latest_bundle.module_js.contains("name: \"pong\", mode: \"drop\"")
+            && latest_bundle.module_js.contains("name: \"pong_latest\", mode: \"newest\""),
+        "expected drop and newest modes in web-dom JS:\n{}",
+        latest_bundle.module_js
     );
     assert!(
         bundle.module_js.contains("parseDigits(")

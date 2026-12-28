@@ -173,6 +173,7 @@ pub(crate) mod internal {
     pub(crate) use super::component::MAX;
     pub(crate) use super::component::MIN;
     pub(crate) use super::component::MINLENGTH;
+    pub(crate) use super::component::LATEST;
     pub(crate) use super::component::MUTATION;
     pub(crate) use super::component::ON;
     pub(crate) use super::component::ONCE;

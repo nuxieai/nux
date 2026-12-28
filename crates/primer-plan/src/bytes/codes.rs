@@ -100,6 +100,7 @@ pub(super) fn mode(mode: Mode) -> u8 {
         Mode::Newest => 1,
         Mode::Queue => 2,
         Mode::Parallel => 3,
+        Mode::Drop => 4,
     }
 }
 
@@ -108,6 +109,7 @@ pub(super) fn mode_of(number: u8) -> Option<Mode> {
         1 => Some(Mode::Newest),
         2 => Some(Mode::Queue),
         3 => Some(Mode::Parallel),
+        4 => Some(Mode::Drop),
         _ => None,
     }
 }
@@ -665,7 +667,7 @@ mod tests {
         both_ways(&[PlanKind::Experience, PlanKind::Server], plan_kind, plan_kind_of);
         both_ways(&[Home::Client, Home::Server, Home::Either], home, home_of);
         both_ways(&Place::ALL, place, place_of);
-        both_ways(&[Mode::Newest, Mode::Queue, Mode::Parallel], mode, mode_of);
+        both_ways(&[Mode::Drop, Mode::Newest, Mode::Queue, Mode::Parallel], mode, mode_of);
         both_ways(&[When::Changes, When::EveryFrame], when, when_of);
         both_ways(
             &[RegionKind::If, RegionKind::Hidden, RegionKind::Match, RegionKind::For, RegionKind::Use, RegionKind::Children],

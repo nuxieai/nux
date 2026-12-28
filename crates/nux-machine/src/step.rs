@@ -3654,7 +3654,9 @@ impl<'p, 'o> Stepping<'p, 'o> {
                         awaited: true,
                     });
                 }
-                self.changed.mutations = true;
+                if now || mode != primer_plan::Mode::Drop {
+                    self.changed.mutations = true;
+                }
             }
             Ready::Clear { mutation } => {
                 let at = mutation.index();

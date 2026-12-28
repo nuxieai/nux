@@ -562,7 +562,7 @@ fn every_case() -> Tables {
             by,
         })
         .collect();
-    t.mutations = [Mode::Newest, Mode::Queue, Mode::Parallel]
+    t.mutations = [Mode::Drop, Mode::Newest, Mode::Queue, Mode::Parallel]
         .into_iter()
         .map(|mode| MutationRow {
             name: StrId(0),

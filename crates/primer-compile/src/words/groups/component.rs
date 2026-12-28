@@ -45,6 +45,9 @@ pub(crate) const PERSON: &str = "person";
 /// lands, in the root.
 pub(crate) const MUTATION: &str = "mutation";
 
+/// On a `mutation`: a second send replaces the one in flight, dropping the earlier answer.
+pub(crate) const LATEST: &str = "latest";
+
 /// On a `mutation`: a second send waits its turn.
 pub(crate) const QUEUE: &str = "queue";
 
@@ -148,7 +151,8 @@ pub(crate) const WORDS: &[Word] = &[
         "Names a person Play walks the Experience as, at the top of the root file, holding `given` lines; checked by `nux check`, and never ships.",
         PERSON_EXAMPLE,
     ),
-    word(MUTATION, Place::Component, "Declares, in the root, the place the answer of a send lands: its name and the answer's shape. It reads as that shape or `none` before an answer.", PURCHASE),
+    word(MUTATION, Place::Component, "Declares a root mutation holding a send's answer (or `none`); single-flight by default unless `latest`, `queue`, or `parallel`.", PURCHASE),
+    word(LATEST, Place::Component, "On a `mutation`, a second send replaces the one in flight, dropping the earlier answer when it arrives.", HOST),
     word(QUEUE, Place::Component, "On a `mutation`, a second send waits its turn: each is made once the one before it is answered or failed.", HOST),
     word(PARALLEL, Place::Component, "On a `mutation`, every send goes out at once, and the last answer to arrive is what it holds; it takes no `then` or `else`.", HOST),
     word(THEN, Place::Component, "On a `mutation`, names a root action (0 params, or 1 matching the shape) run once each time an answer lands; not on failure.", PURCHASE),

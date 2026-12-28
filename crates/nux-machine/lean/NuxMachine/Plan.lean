@@ -341,14 +341,16 @@ structure ExternRow where
   hosts answering by library. -/
   answeredBy : AnsweredBy := .app
 
-/-- How a mutation takes a send while one is out: the newest replaces it,
-it waits its turn, or both are out. -/
+/-- How a mutation takes a send while one is out: single-flight ignores it
+(`drop`), the newest replaces it (`newest`), it waits its turn (`queue`), or
+both are out (`parallel`). -/
 inductive Mode where
-  | newest | queue | parallel
+  | drop | newest | queue | parallel
   deriving DecidableEq
 
 def Mode.name : Mode → String
-  | .newest => "newest"
+  | .drop => "drop"
+  | .newest => "latest"
   | .queue => "queue"
   | .parallel => "parallel"
 

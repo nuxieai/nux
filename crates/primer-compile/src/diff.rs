@@ -4840,7 +4840,8 @@ fn record_branch_effect(branch_path: &[String], effect: &str, acc: &mut ActionAc
 
 fn mutation_mode_str(mode: Option<Mode>) -> &'static str {
     match mode {
-        None => "latest",
+        None => "drop",
+        Some(Mode::Latest) => "latest",
         Some(Mode::Queue) => "queue",
         Some(Mode::Parallel) => "parallel",
     }
