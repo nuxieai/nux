@@ -41,7 +41,7 @@ use nux_render_api::{
     Scene3dGpuCache, Scene3dMaterialShader, Scene3dPassDraw, Scene3dPassParams,
     Scene3dSurfaceState, ShaderHookKind, ShaderHookTextureBinding, ShaderUniformValue,
     SharedModel3dAssetCache, WeakOreContextHandle, estimate_scene3d_resident_target_bytes,
-    material3d_artifact_supports_instancing, resolve_prewarm_ore,
+    material3d_artifact_supports_instancing, prewarm_builtin_scene3d_shaders, resolve_prewarm_ore,
 };
 
 use crate::haptic::{ScriptHapticRequest, push_coalesced_script_haptic};
@@ -5271,6 +5271,21 @@ impl Scene3dTable {
             | u64::from(samples.min(15))
     }
 
+    /// Enqueues asynchronous background prewarming of the built-in
+    /// `scene3d_pbr.rstb` and `scene3d_shadow.rstb` shader libraries and
+    /// canonical PSOs once per `(OreContext, TextureFormat, msaa_samples)` when
+    /// this scene contains `<scene3d>` nodes or registered `Material3d` shaders.
+    pub fn prewarm_builtin_shaders(&mut self, factory: &mut dyn Factory) {
+        if self.entries.is_empty() && self.registry.borrow().shaders_by_id.is_empty() {
+            return;
+        }
+        let _ = prewarm_builtin_scene3d_shaders(
+            factory,
+            scene3d_pbr_shader_rstb(),
+            scene3d_shadow_shader_rstb(),
+        );
+    }
+
     /// Enqueues asynchronous background compilation for registered `Material3d`
     /// shader assets not yet prewarmed on the active GPU context, ordered by:
     /// 1. Active `(blend_mode, instanced)` variants for live mounted `<scene3d>`
@@ -5331,6 +5346,7 @@ impl Scene3dTable {
         let mut secondary_alpha_specs: Vec<PrewarmCandidate> = Vec::new();
         let mut secondary_inst_specs: Vec<PrewarmCandidate> = Vec::new();
         let mut seen_keys: CompactFastU64HashSet<u64> = CompactFastU64HashSet::new();
+        let mut mounted_assets: CompactFastU64HashSet<u64> = CompactFastU64HashSet::new();
 
         // 1. Prioritize exact active `(blend_mode, instanced)` variants for live
         //    mounted `<scene3d>` materials, while queuing dynamic `AlphaBlend`
@@ -5363,6 +5379,7 @@ impl Scene3dTable {
                 if !reg.shaders_by_id.contains_key(&aid) {
                     continue;
                 }
+                mounted_assets.insert(u64::from(aid));
                 let blend_mode = Scene3dBlendMode::from_alpha_mode(
                     m.alpha_mode_override.unwrap_or(m.shader_flags.alpha_mode),
                 );
@@ -5481,14 +5498,23 @@ impl Scene3dTable {
         // 3. Append canonical `(default_blend_mode, instanced=false, device_msaa)`
         //    variants for all registered `Material3d` shaders (deduplicated
         //    strictly by packed variant key, so mounted overrides never hide
-        //    canonical defaults for other routes). Skipped in O(1) once all
-        //    canonical variants have been admitted or while speculative capacity
-        //    is blocked by higher-priority active entries.
-        let check_deferred = allow_speculative && !self.deferred_prewarm_done;
+        //    canonical defaults for other routes).
+        //    - Unmounted registered shaders (`!mounted_assets.contains(aid)`)
+        //      belong to deferred routes / conditional `<scene3d>` nodes of this
+        //      active experience, so they enqueue with `speculative = false`
+        //      (still strictly ordered after Tier 1 mounted active shaders via
+        //      FIFO `seq`) and are never starved by closed prior apps.
+        //    - Secondary non-instanced fallbacks for already-mounted batch-only
+        //      shaders remain `speculative = true` and respect `allow_speculative`.
+        let check_deferred = !self.deferred_prewarm_done;
         if check_deferred {
             let mut deferred_ids: Vec<u32> = reg.shaders_by_id.keys().collect();
             deferred_ids.sort_unstable();
             for aid in deferred_ids {
+                let is_secondary_of_mounted = mounted_assets.contains(&u64::from(aid));
+                if is_secondary_of_mounted && !allow_speculative {
+                    continue;
+                }
                 if let Some(sh) = reg.shaders_by_id.get(&aid) {
                     let flags = sh.interface.material_flags;
                     let blend_mode = Scene3dBlendMode::from_alpha_mode(flags.alpha_mode);
@@ -5499,7 +5525,7 @@ impl Scene3dTable {
                             blend_mode,
                             flags.double_sided,
                             false,
-                            true,
+                            is_secondary_of_mounted,
                             device_msaa,
                         ));
                     }
@@ -23814,5 +23840,271 @@ end
                 .contains_key(&mixed_gpu_id),
             "destroying a non-GPU-uploaded mixed-winding batch must evict its batch_polarity_cache entry"
         );
+    }
+
+    #[test]
+    fn unmounted_deferred_route_materials_and_builtins_prewarm_when_speculative_capacity_full() {
+        use nux_ore_metal::context::{
+            Context, ContextApi, FrameDescriptor, ShaderPrewarmPipelineHint, ShaderTarget,
+        };
+        use nux_ore_metal::gpu_resource::AnyResourceHandle;
+        use nux_ore_metal::render_pass::RenderPassApi;
+        use nux_ore_metal::types::{
+            BindGroupDesc, BindGroupLayoutDesc, BufferDesc, Features, PipelineDesc,
+            RenderPassDesc, SamplerDesc, ShaderModuleDesc, TextureDesc, TextureViewDesc,
+        };
+        use nux_render_api::{
+            ColorInt, FillRule, NullFactory, OreContextHandle, RenderBuffer, RenderBufferFlags,
+            RenderBufferType, RenderPath, RenderShader, ShaderGeometryKind, ShaderInterface,
+            ShaderReadFlags,
+        };
+        use std::ffi::c_void;
+
+        struct FullSpeculativeOre {
+            base: Context,
+            target: ShaderTarget,
+            calls: Rc<RefCell<Vec<(Option<String>, bool)>>>,
+        }
+        #[allow(non_snake_case)]
+        impl ContextApi for FullSpeculativeOre {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn features(&self) -> Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, msg: &str) {
+                self.base.setLastError(msg);
+            }
+            fn makeBuffer(&mut self, _: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTexture(&mut self, _: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTextureViewImpl(&mut self, _: &TextureViewDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeShaderModule(&mut self, _: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                _: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makePipeline(
+                &mut self,
+                _: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroup(&mut self, _: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                None
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            #[allow(unsafe_code)]
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                None
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                self.target
+            }
+            fn supportsShaderPrewarm(&self) -> bool {
+                true
+            }
+            fn hasShaderPrewarmCapacity(&self) -> bool {
+                true
+            }
+            fn hasSpeculativeShaderPrewarmCapacity(&self) -> bool {
+                // Simulates a long-lived renderer where Active slots were filled by prior apps.
+                false
+            }
+            fn prewarmShaderSource(
+                &mut self,
+                _: &[u8],
+                hint: Option<&ShaderPrewarmPipelineHint>,
+            ) -> bool {
+                let (label, spec) = hint.map_or((None, false), |h| (h.label.clone(), h.speculative));
+                if spec {
+                    return false;
+                }
+                self.calls.borrow_mut().push((label, spec));
+                true
+            }
+        }
+
+        struct OreFactory {
+            inner: NullFactory,
+            ore: OreContextHandle,
+        }
+        impl Factory for OreFactory {
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                Some(Rc::clone(&self.ore))
+            }
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, c, st)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, c, st)
+            }
+            fn make_render_path(
+                &mut self,
+                p: nux_render_api::RawPath,
+                fr: FillRule,
+            ) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(p, fr)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn nux_render_api::RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                b: &[u8],
+            ) -> Result<Box<dyn RenderImage>, nux_render_api::ImageDecodeError> {
+                self.inner.decode_image(b)
+            }
+        }
+
+        let target_profile = if cfg!(target_os = "ios")
+            && !cfg!(any(
+                feature = "builtin-shaders-all",
+                feature = "builtin-shaders-wgsl"
+            ))
+        {
+            ShaderTarget::msl
+        } else if cfg!(target_os = "android")
+            && !cfg!(any(
+                feature = "builtin-shaders-all",
+                feature = "builtin-shaders-wgsl"
+            ))
+        {
+            ShaderTarget::spirv
+        } else {
+            ShaderTarget::wgsl
+        };
+        let rstb = scene3d_pbr_shader_rstb();
+        #[allow(unsafe_code)]
+        let prov = unsafe {
+            nux_render_api::GpuCanvasShaderProvenance::for_verified_artifact_bytes_unchecked(rstb)
+        };
+
+        let mut tbl = Scene3dTable::new();
+        // Register an unmounted deferred-route Material3d shader (0 mounted <scene3d> nodes on Frame 0!).
+        tbl.sync_shader_asset(RegisteredShaderAsset {
+            asset_id: 77,
+            name: "clay.wgsl".to_owned(),
+            artifact_bytes: std::sync::Arc::from(rstb),
+            provenance: prov,
+            interface: ShaderInterface {
+                hook_kind: ShaderHookKind::Material3d,
+                geometry: ShaderGeometryKind::Quad,
+                reads: ShaderReadFlags::default(),
+                ubo_size: 0,
+                fields: Vec::new(),
+                textures: Vec::new(),
+                passes: Vec::new(),
+                material_flags: Material3dFlags {
+                    alpha_mode: Material3dFlags::ALPHA_OPAQUE,
+                    ..Material3dFlags::default()
+                },
+            },
+        });
+
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let ore: OreContextHandle = Rc::new(RefCell::new(FullSpeculativeOre {
+            base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+            target: target_profile,
+            calls: Rc::clone(&calls),
+        }));
+        let mut fac = OreFactory {
+            inner: NullFactory,
+            ore,
+        };
+
+        // 1. Built-in Scene3D PBR (Opaque + AlphaBlend + Instanced) + Shadow shaders prewarm once
+        //    with `speculative = false`, even before any <scene3d> is mounted!
+        tbl.prewarm_builtin_shaders(&mut fac);
+        let builtin_count = calls.borrow().len();
+        assert!(
+            builtin_count >= 3,
+            "must prewarm scene3d_pbr (opaque, alpha_blend, instanced) + scene3d_shadow"
+        );
+        assert!(
+            calls.borrow().iter().all(|(_, spec)| !*spec),
+            "built-in Scene3D prewarms must use Active priority (speculative = false)"
+        );
+        // Repeated call on same OreContext is a zero-work no-op.
+        tbl.prewarm_builtin_shaders(&mut fac);
+        assert_eq!(calls.borrow().len(), builtin_count);
+
+        // 2. Unmounted deferred-route Material3d shader STILL prewarms with `speculative = false`
+        //    even when `hasSpeculativeShaderPrewarmCapacity() == false`!
+        tbl.prewarm_registered_materials(&mut fac);
+        assert_eq!(
+            calls.borrow().len(),
+            builtin_count + 1,
+            "unmounted deferred-route Material3d shader must not be starved when speculative capacity is full"
+        );
+        assert_eq!(
+            calls.borrow().last().unwrap(),
+            &(Some("nuxie.scene3d.material".to_owned()), false)
+        );
+        assert!(tbl.deferred_prewarm_done);
     }
 }

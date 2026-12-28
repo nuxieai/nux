@@ -22,9 +22,11 @@
 //!    shadow in one pass.
 
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use nux_ore_metal::bind_group_layout::{bindingMapForEntries, makeBindGroupLayoutFromBindingMap};
-use nux_ore_metal::context::ContextApi;
+use nux_ore_metal::context::{ContextApi, ShaderPrewarmPipelineHint};
 use nux_ore_metal::gpu_resource::AnyResourceHandle;
 use nux_ore_metal::ore_cmd::ore_deferred_render_pass::beginRecordedRenderPass;
 use nux_ore_metal::types::{
@@ -36,14 +38,16 @@ use nux_ore_metal::types::{
 
 use crate::authored_ore_shader::{ExactGpuCanvasShaderOccurrence, profile_for_target};
 use crate::model3d_runner::decode_builtin_verified_artifact;
+use crate::scene3d_runner::resolve_prewarm_ore;
 use crate::shader_hook_runner::{
     BucketedTargetDecision, CapacityReusePolicy, RetainedTarget, apply_retained_target_decision,
-    ensure_ubo_pool, make_ore_bind_group, make_render_target_texture_and_view, plan_bucketed_target,
-    wrap_canvas_for_sampling,
+    deferred_token_live, ensure_ubo_pool, make_ore_bind_group,
+    make_render_target_texture_and_view, plan_bucketed_target, wrap_canvas_for_sampling,
 };
 use crate::{
     ColorInt, Factory, GpuCanvasShaderArtifact, GpuCanvasShaderEntrySelection,
     GpuCanvasShaderProfile, GpuCanvasShaderStage, OreContextHandle, RenderCanvasHandle,
+    WeakOreContextHandle, weak_ore_matches,
 };
 
 const FILTER_LABEL: &str = "nuxie.css_filter";
@@ -774,11 +778,84 @@ struct CompiledFilterPipelines {
     linear_clamp_sampler: AnyResourceHandle,
 }
 
+struct SharedFilterPipelineEntry {
+    target_format: TextureFormat,
+    pipelines: Rc<CompiledFilterPipelines>,
+    commit_token: Option<Arc<AtomicBool>>,
+}
+
+/// Bounded per-`OreContext` shared cache for the built-in 4-pass `css_filter.rstb`
+/// pipelines (at most one compiled entry per `TextureFormat`).
+#[derive(Default)]
+struct SharedFilterPipelineCache {
+    entries: Vec<SharedFilterPipelineEntry>,
+}
+
+impl SharedFilterPipelineCache {
+    fn prune_abandoned(&mut self, current_token: Option<&Arc<AtomicBool>>) -> bool {
+        let before = self.entries.len();
+        self.entries
+            .retain(|e| deferred_token_live(e.commit_token.as_ref(), current_token));
+        self.entries.len() != before
+    }
+
+    fn get(
+        &self,
+        format: TextureFormat,
+        current_token: Option<&Arc<AtomicBool>>,
+    ) -> Option<(Rc<CompiledFilterPipelines>, Option<Arc<AtomicBool>>)> {
+        self.entries
+            .iter()
+            .find(|e| {
+                e.target_format == format
+                    && deferred_token_live(e.commit_token.as_ref(), current_token)
+            })
+            .map(|e| (Rc::clone(&e.pipelines), e.commit_token.clone()))
+    }
+
+    fn upsert(
+        &mut self,
+        target_format: TextureFormat,
+        pipelines: Rc<CompiledFilterPipelines>,
+        commit_token: Option<Arc<AtomicBool>>,
+    ) {
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.target_format == target_format)
+        {
+            existing.pipelines = pipelines;
+            existing.commit_token = commit_token;
+            return;
+        }
+        // Bounded to distinct render-target formats (<= 4 in practice).
+        if self.entries.len() >= 8 {
+            self.entries.remove(0);
+        }
+        self.entries.push(SharedFilterPipelineEntry {
+            target_format,
+            pipelines,
+            commit_token,
+        });
+    }
+}
+
+/// Per-`OreContext` deduplication set recording which `TextureFormat`s have
+/// already enqueued off-thread `css_filter.rstb` prewarming on that device.
+#[derive(Default)]
+struct SharedFilterPrewarmState {
+    prewarmed_formats: Vec<TextureFormat>,
+}
+
 /// Shared ORE pipeline cache for all built-in CSS `filter:` and `backdrop-filter:`
-/// passes in a scene. Compiled once per GPU device/factory.
+/// passes in a scene, backed by an `OreContext`-shared pipeline cache and
+/// asynchronous off-thread PSO prewarming so route transitions and first blur
+/// frames incur zero warm shader/PSO compilation hitches.
 #[derive(Default)]
 pub struct FilterGpuCache {
-    pipelines: Option<CompiledFilterPipelines>,
+    ore: Option<WeakOreContextHandle>,
+    pipelines: Option<Rc<CompiledFilterPipelines>>,
+    pipelines_commit_token: Option<Arc<AtomicBool>>,
     pipeline_generation: u64,
 }
 
@@ -788,7 +865,16 @@ impl FilterGpuCache {
     }
 
     pub fn clear(&mut self) {
+        if let Some(ore) = self.ore.as_ref().and_then(std::rc::Weak::upgrade) {
+            let shared = ore
+                .borrow()
+                .contextBase()
+                .sharedCache::<SharedFilterPipelineCache>();
+            shared.borrow_mut().entries.clear();
+        }
+        self.ore = None;
         self.pipelines = None;
+        self.pipelines_commit_token = None;
     }
 
     #[inline]
@@ -797,16 +883,123 @@ impl FilterGpuCache {
     }
 
     /// Monotonic counter incremented every time [`Self::ensure_pipelines`]
-    /// compiles or replaces its ORE filter pipelines (including when switching
-    /// ORE contexts or target formats).
+    /// compiles fresh ORE filter pipelines (not incremented on shared-cache hit).
     #[inline]
     pub fn pipeline_generation(&self) -> u64 {
         self.pipeline_generation
     }
 
+    /// Deferred frame commit token associated with the active cached pipelines, if any.
+    #[inline]
+    pub fn pipelines_commit_token(&self) -> Option<Arc<AtomicBool>> {
+        self.pipelines_commit_token.clone()
+    }
+
+    /// Enqueues asynchronous off-thread compilation of the built-in
+    /// `css_filter.rstb` shader library and all 4 pass PSOs (`fs_downsample`,
+    /// `fs_gaussian`, `fs_color_matrix`, `fs_drop_shadow`) once per
+    /// `(OreContext, TextureFormat)` on backends that support background
+    /// prewarming (e.g. Apple Metal `ContextMetal`).
+    ///
+    /// Returns `true` when already prewarmed or newly admitted, and `false`
+    /// when unsupported or temporarily declined by bounded prewarm capacity.
+    pub fn prewarm_pipelines(&mut self, factory: &mut dyn Factory) -> bool {
+        let Some(prewarm_ore) = resolve_prewarm_ore(factory) else {
+            return false;
+        };
+        let (supports, has_capacity, profile, target_format) = {
+            let ctx = prewarm_ore.borrow();
+            (
+                ctx.supportsShaderPrewarm(),
+                ctx.hasShaderPrewarmCapacity(),
+                profile_for_target(ctx.shaderTarget()),
+                ctx.canvasTargetFormat(),
+            )
+        };
+        if !supports {
+            return false;
+        }
+        let prewarm_state = prewarm_ore
+            .borrow()
+            .contextBase()
+            .sharedCache::<SharedFilterPrewarmState>();
+        if prewarm_state
+            .borrow()
+            .prewarmed_formats
+            .contains(&target_format)
+        {
+            return true;
+        }
+        if !has_capacity {
+            return false;
+        }
+        let Ok(artifact) = decode_builtin_filter_artifact(builtin_css_filter_rstb(), profile)
+        else {
+            return false;
+        };
+        let source_bytes: &[u8] = match &artifact {
+            GpuCanvasShaderArtifact::TrustedAppleMetal(s) => s.source().as_bytes(),
+            GpuCanvasShaderArtifact::WebGpu(s) => s.source.as_bytes(),
+            GpuCanvasShaderArtifact::TrustedVulkanSpirV(s) => s.code(),
+            GpuCanvasShaderArtifact::WebGl2(_) => return false,
+        };
+        let pick_physical = |stage: GpuCanvasShaderStage, logical: &str| -> Option<String> {
+            artifact
+                .entries()
+                .iter()
+                .find(|e| e.stage == stage && e.logical_entry_point == logical)
+                .map(|e| e.physical_entry_point.clone())
+        };
+        let Some(vs_entry) = pick_physical(GpuCanvasShaderStage::Vertex, "vs_main") else {
+            return false;
+        };
+        const PASSES: [(&str, &str); 4] = [
+            ("fs_downsample", "nux.css_filter.down"),
+            ("fs_gaussian", "nux.css_filter.gauss"),
+            ("fs_color_matrix", "nux.css_filter.cm"),
+            ("fs_drop_shadow", "nux.css_filter.shadow"),
+        ];
+        let mut all_admitted = true;
+        for (logical_fs, label) in PASSES {
+            let Some(fs_entry) = pick_physical(GpuCanvasShaderStage::Fragment, logical_fs) else {
+                return false;
+            };
+            let hint = ShaderPrewarmPipelineHint {
+                vertex_entry: vs_entry.clone(),
+                fragment_entry: Some(fs_entry),
+                vertex_buffers: Vec::new(),
+                color_targets: vec![ColorTargetState {
+                    format: target_format,
+                    blendEnabled: false,
+                    blend: BlendState::default(),
+                    writeMask: ColorWriteMask::all,
+                }],
+                depth_format: DepthStencilState::default().format,
+                sample_count: 1,
+                label: Some(label.to_owned()),
+                speculative: false,
+            };
+            let admitted = prewarm_ore
+                .borrow_mut()
+                .prewarmShaderSource(source_bytes, Some(&hint));
+            if !admitted {
+                all_admitted = false;
+                break;
+            }
+        }
+        if all_admitted {
+            let mut state = prewarm_state.borrow_mut();
+            if !state.prewarmed_formats.contains(&target_format) {
+                state.prewarmed_formats.push(target_format);
+            }
+        }
+        all_admitted
+    }
+
     fn ensure_pipelines(
         &mut self,
         ore: &OreContextHandle,
+        current_token: Option<&Arc<AtomicBool>>,
     ) -> Result<(usize, TextureFormat), String> {
         let ore_ptr = Rc::as_ptr(ore) as *const () as usize;
         let (profile, target_format) = {
@@ -817,12 +1010,54 @@ impl FilterGpuCache {
             )
         };
         let key = (ore_ptr, target_format);
-        if self.pipelines.as_ref().is_some_and(|p| p.ore_key == key) {
+        let same_ore = self
+            .ore
+            .as_ref()
+            .is_some_and(|w| weak_ore_matches(w, ore));
+        if same_ore
+            && self.pipelines.as_ref().is_some_and(|p| p.ore_key == key)
+            && deferred_token_live(self.pipelines_commit_token.as_ref(), current_token)
+        {
             return Ok(key);
         }
-        self.pipelines = Some(compile_filter_pipelines(ore, key, profile, target_format)?);
+        let shared = ore
+            .borrow()
+            .contextBase()
+            .sharedCache::<SharedFilterPipelineCache>();
+        let pruned = shared.borrow_mut().prune_abandoned(current_token);
+        if pruned {
+            ore.borrow().clearInternedBindGroupLayouts();
+        }
+        if let Some((compiled, entry_token)) = shared.borrow().get(target_format, current_token) {
+            self.ore = Some(Rc::downgrade(ore));
+            self.pipelines = Some(compiled);
+            self.pipelines_commit_token = entry_token;
+            return Ok(key);
+        }
+        let compiled = Rc::new(compile_filter_pipelines(ore, key, profile, target_format)?);
+        shared
+            .borrow_mut()
+            .upsert(target_format, Rc::clone(&compiled), current_token.cloned());
+        self.ore = Some(Rc::downgrade(ore));
+        self.pipelines = Some(compiled);
+        self.pipelines_commit_token = current_token.cloned();
         self.pipeline_generation = self.pipeline_generation.wrapping_add(1);
         Ok(key)
+    }
+
+    /// Ensures the built-in 4-pass `css_filter.rstb` ORE pipelines are ready on
+    /// `factory.ore()`, hitting the shared `OreContext` cache (or warm backend
+    /// prewarm cache) when available. Returns `Ok(true)` when live ORE pipelines
+    /// are ready, or `Ok(false)` on headless factories without ORE.
+    pub fn ensure_pipelines_ready(&mut self, factory: &mut dyn Factory) -> Result<bool, String> {
+        let Some(ore) = factory.ore() else {
+            return Ok(false);
+        };
+        let current_token = factory
+            .canvas_content_host()
+            .and_then(|h| h.borrow().deferred_frame_commit_token());
+        let _ = self.ensure_pipelines(&ore, current_token.as_ref())?;
+        Ok(true)
     }
 
     /// Executes an element CSS `filter:` chain (`blur`, `drop-shadow`, and/or
@@ -912,7 +1147,10 @@ impl FilterGpuCache {
                 crate::shader_hook_runner::MAX_SHADER_AGGREGATE_TARGET_BYTES
             ));
         }
-        let ore_key = self.ensure_pipelines(&ore)?;
+        let current_token = factory
+            .canvas_content_host()
+            .and_then(|h| h.borrow().deferred_frame_commit_token());
+        let ore_key = self.ensure_pipelines(&ore, current_token.as_ref())?;
         state.ensure_ore_key(ore_key);
         let max_dim = factory
             .canvas_content_host()
@@ -1158,7 +1396,10 @@ impl FilterGpuCache {
             ));
         }
 
-        let ore_key = self.ensure_pipelines(&ore)?;
+        let current_token = factory
+            .canvas_content_host()
+            .and_then(|h| h.borrow().deferred_frame_commit_token());
+        let ore_key = self.ensure_pipelines(&ore, current_token.as_ref())?;
         state.ensure_ore_key(ore_key);
         let max_dim = factory
             .canvas_content_host()
@@ -2674,5 +2915,311 @@ mod tests {
         assert!(!state.should_shrink_settled_output(100));
         state.release_scratch();
         assert!(!state.has_scratch());
+    }
+
+    #[test]
+    fn filter_gpu_cache_prewarms_all_four_passes_once_and_shares_pipelines_across_routes() {
+        use nux_ore_metal::context::{
+            Context, ContextApi, FrameDescriptor, ShaderPrewarmPipelineHint, ShaderTarget,
+        };
+        use nux_ore_metal::gpu_resource::{AnyResourceHandle, ResourceHandle};
+        use nux_ore_metal::ore_cmd::ore_deferred_resource::{
+            DeferredBindGroupLayout, DeferredPipeline, DeferredSampler, DeferredShaderModule,
+        };
+        use nux_ore_metal::render_pass::RenderPassApi;
+        use nux_ore_metal::types::{
+            BindGroupDesc, BindGroupLayoutDesc, BufferDesc, Features, PipelineDesc,
+            RenderPassDesc, SamplerDesc, ShaderModuleDesc, TextureDesc, TextureViewDesc,
+        };
+        use std::cell::{Cell, RefCell};
+        use std::ffi::c_void;
+        use std::sync::atomic::Ordering;
+
+        struct FilterSpyOre {
+            base: Context,
+            supports_prewarm: bool,
+            has_capacity: Rc<Cell<bool>>,
+            prewarm_hints: Rc<RefCell<Vec<(String, Option<String>, bool, bool)>>>,
+            module_compiles: Rc<Cell<usize>>,
+            pipeline_compiles: Rc<Cell<usize>>,
+            next_id: u32,
+        }
+        impl FilterSpyOre {
+            fn alloc(&mut self) -> u32 {
+                let id = self.next_id;
+                self.next_id += 1;
+                id
+            }
+        }
+        #[allow(non_snake_case)]
+        impl ContextApi for FilterSpyOre {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn features(&self) -> Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, msg: &str) {
+                self.base.setLastError(msg);
+            }
+            fn makeBuffer(&mut self, _: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTexture(&mut self, _: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTextureViewImpl(&mut self, _: &TextureViewDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                let id = self.alloc();
+                Some(ResourceHandle::new(None, DeferredSampler::new(id, 1, None, None)).erase())
+            }
+            fn makeShaderModule(&mut self, desc: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+                self.module_compiles.set(self.module_compiles.get() + 1);
+                let id = self.alloc();
+                let mut m = DeferredShaderModule::new(id, 1, None, None);
+                if desc.bindingMapBytes.is_some() && desc.bindingMapSize > 0 {
+                    m.base.applyBindingMapFromDesc(desc);
+                }
+                Some(ResourceHandle::new(None, m).erase())
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                desc: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let id = self.alloc();
+                Some(
+                    ResourceHandle::new(None, DeferredBindGroupLayout::new(id, 1, None, None, desc))
+                        .erase(),
+                )
+            }
+            fn makePipeline(
+                &mut self,
+                desc: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                self.pipeline_compiles.set(self.pipeline_compiles.get() + 1);
+                let id = self.alloc();
+                DeferredPipeline::new(id, 1, None, None, desc)
+                    .map(|p| ResourceHandle::new(None, p).erase())
+            }
+            fn makeBindGroup(&mut self, _: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                None
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            #[allow(unsafe_code)]
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                None
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                if cfg!(target_os = "ios")
+                    && !cfg!(any(
+                        feature = "builtin-shaders-all",
+                        feature = "builtin-shaders-wgsl"
+                    ))
+                {
+                    ShaderTarget::msl
+                } else if cfg!(target_os = "android")
+                    && !cfg!(any(
+                        feature = "builtin-shaders-all",
+                        feature = "builtin-shaders-wgsl"
+                    ))
+                {
+                    ShaderTarget::spirv
+                } else {
+                    ShaderTarget::wgsl
+                }
+            }
+            fn supportsShaderPrewarm(&self) -> bool {
+                self.supports_prewarm
+            }
+            fn hasShaderPrewarmCapacity(&self) -> bool {
+                self.supports_prewarm && self.has_capacity.get()
+            }
+            fn prewarmShaderSource(
+                &mut self,
+                code: &[u8],
+                hint: Option<&ShaderPrewarmPipelineHint>,
+            ) -> bool {
+                if !self.supports_prewarm || !self.has_capacity.get() || code.is_empty() {
+                    return false;
+                }
+                if let Some(h) = hint {
+                    self.prewarm_hints.borrow_mut().push((
+                        h.vertex_entry.clone(),
+                        h.fragment_entry.clone(),
+                        h.color_targets.first().is_some_and(|c| c.blendEnabled),
+                        h.speculative,
+                    ));
+                }
+                true
+            }
+        }
+
+        struct StubFactory {
+            inner: crate::NullFactory,
+            ore: OreContextHandle,
+        }
+        impl Factory for StubFactory {
+            fn make_render_buffer(
+                &mut self,
+                t: crate::RenderBufferType,
+                f: crate::RenderBufferFlags,
+                sz: usize,
+            ) -> Box<dyn crate::RenderBuffer> {
+                self.inner.make_render_buffer(t, f, sz)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn crate::RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn crate::RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, colors, stops)
+            }
+            fn make_render_path(
+                &mut self,
+                raw: crate::RawPath,
+                rule: crate::FillRule,
+            ) -> Box<dyn crate::RenderPath> {
+                self.inner.make_render_path(raw, rule)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn crate::RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn crate::RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                bytes: &[u8],
+            ) -> Result<Box<dyn crate::RenderImage>, crate::ImageDecodeError> {
+                self.inner.decode_image(bytes)
+            }
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                Some(Rc::clone(&self.ore))
+            }
+        }
+
+        let has_cap = Rc::new(Cell::new(false));
+        let hints = Rc::new(RefCell::new(Vec::new()));
+        let mods = Rc::new(Cell::new(0));
+        let pipes = Rc::new(Cell::new(0));
+        let ore: OreContextHandle = Rc::new(RefCell::new(FilterSpyOre {
+            base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+            supports_prewarm: true,
+            has_capacity: Rc::clone(&has_cap),
+            prewarm_hints: Rc::clone(&hints),
+            module_compiles: Rc::clone(&mods),
+            pipeline_compiles: Rc::clone(&pipes),
+            next_id: 1,
+        }));
+        let mut fac = StubFactory {
+            inner: crate::NullFactory,
+            ore: Rc::clone(&ore),
+        };
+
+        // 1. Declined when bounded prewarm capacity is temporarily full -> retries cleanly.
+        let mut route1_cache = FilterGpuCache::new();
+        assert!(!route1_cache.prewarm_pipelines(&mut fac));
+        assert!(hints.borrow().is_empty());
+
+        // 2. Once capacity is available, enqueues all 4 css_filter.rstb pass PSOs
+        //    with `blendEnabled = false`, `speculative = false`, and 0 sync compiles.
+        has_cap.set(true);
+        assert!(route1_cache.prewarm_pipelines(&mut fac));
+        assert_eq!(hints.borrow().len(), 4, "must prewarm all 4 css_filter passes");
+        assert!(hints.borrow().iter().all(|(_, fs, blend, spec)| {
+            fs.is_some() && !*blend && !*spec
+        }));
+        assert_eq!(mods.get(), 0);
+        assert_eq!(pipes.get(), 0);
+
+        // 3. Repeated prewarm on Route 2 (fresh FilterGpuCache on same OreContext) is O(1) no-op.
+        let mut route2_cache = FilterGpuCache::new();
+        assert!(route2_cache.prewarm_pipelines(&mut fac));
+        assert_eq!(hints.borrow().len(), 4);
+
+        // 4. First `ensure_pipelines` compiles once (1 module + 4 pipelines), and Route 2's
+        //    fresh `FilterGpuCache` reuses the shared `OreContext` cache with 0 compiles!
+        let _ = route1_cache.ensure_pipelines(&ore, None).expect("route1");
+        assert_eq!(mods.get(), 1);
+        assert_eq!(pipes.get(), 4);
+        assert_eq!(route1_cache.pipeline_generation(), 1);
+
+        let _ = route2_cache.ensure_pipelines(&ore, None).expect("route2");
+        assert_eq!(
+            mods.get(),
+            1,
+            "Route 2 FilterGpuCache must reuse shared OreContext shader module"
+        );
+        assert_eq!(
+            pipes.get(),
+            4,
+            "Route 2 FilterGpuCache must reuse shared OreContext filter pipelines"
+        );
+        assert_eq!(route2_cache.pipeline_generation(), 0);
+
+        // 5. Deferred commit-token abandonment safety: abandoned cold frame recreates on retry,
+        //    while committed frame is shared across routes with 0 compiles!
+        let tok0 = Arc::new(AtomicBool::new(false));
+        let _ = route1_cache.ensure_pipelines(&ore, Some(&tok0)).expect("tok0");
+        let pipes_after_tok0 = pipes.get();
+        assert_eq!(pipes_after_tok0, 8, "switching to deferred token compiles deferred handles");
+
+        // Abandon tok0 (stays false); retry with tok1 MUST recompile!
+        let tok1 = Arc::new(AtomicBool::new(false));
+        let _ = route1_cache.ensure_pipelines(&ore, Some(&tok1)).expect("tok1");
+        assert_eq!(pipes.get(), 12, "abandoned deferred frame must recompile filter pipelines");
+
+        // Commit tok1 -> Route 2 on Frame 2 (tok2) hits shared cache with 0 compiles!
+        tok1.store(true, Ordering::Release);
+        let tok2 = Arc::new(AtomicBool::new(false));
+        let mut route3_cache = FilterGpuCache::new();
+        let _ = route3_cache.ensure_pipelines(&ore, Some(&tok2)).expect("tok2");
+        assert_eq!(
+            pipes.get(),
+            12,
+            "committed deferred filter pipelines must share across routes with 0 compiles"
+        );
     }
 }

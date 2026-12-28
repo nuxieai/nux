@@ -971,8 +971,17 @@ fn encode_canonical_rstb(variants: &[(u8, &[u8])], sections: &[(u8, &[u8])]) -> 
 impl GpuCanvasShaderProvenance {
     /// Whether this provenance was minted for exactly `artifact`.
     pub fn authorizes_artifact(&self, artifact: &[u8]) -> bool {
-        u64::try_from(artifact.len()).is_ok_and(|size| size == self.artifact_size)
-            && <[u8; 32]>::from(Sha256::digest(artifact)) == self.artifact_sha256
+        self.verified_digest(artifact).is_some()
+    }
+
+    /// Verifies `artifact` against this provenance in a single SHA-256 pass and
+    /// returns the verified 32-byte digest on match.
+    pub(crate) fn verified_digest(&self, artifact: &[u8]) -> Option<[u8; 32]> {
+        if u64::try_from(artifact.len()).ok() != Some(self.artifact_size) {
+            return None;
+        }
+        let digest: [u8; 32] = Sha256::digest(artifact).into();
+        (digest == self.artifact_sha256).then_some(digest)
     }
 
     /// Mint provenance for `artifact` bytes after an upper layer admitted trusted

@@ -6869,7 +6869,9 @@ impl Scene {
         marker_nodes: &[NodeIdx],
         factory: &mut dyn Factory,
     ) -> Vec<InterleavedDrawOp> {
+        self.filters.prewarm_pipelines(factory);
         self.shaders.prewarm_registered_assets(factory);
+        self.scene3d.prewarm_builtin_shaders(factory);
         self.scene3d.prewarm_registered_materials(factory);
         let _ = self
             .shapes

@@ -7,13 +7,19 @@
 //! returns `Ok(None)` cleanly.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use sha2::{Digest, Sha256};
 
 use crate::compact_hash_map::{CompactStringHashMap, CompactStringHashSet, CompactU64HashMap};
-use std::sync::Arc;
 
 use nux_ore_metal::bind_group_layout::{bindingMapForEntries, makeBindGroupLayoutFromBindingMap};
-use nux_ore_metal::context::{CanvasImageInfo, ContextApi};
+use nux_ore_metal::context::{
+    CanvasImageInfo, ContextApi, ShaderPrewarmPipelineHint, ShaderPrewarmVertexBufferHint,
+};
 use nux_ore_metal::gpu_resource::AnyResourceHandle;
 use nux_ore_metal::ore_cmd::ore_deferred_render_pass::beginRecordedRenderPass;
 use nux_ore_metal::types::{
@@ -607,30 +613,241 @@ impl ShaderHookSurfaceState {
     }
 }
 
-struct AssetPipelines {
-    first: (HookPipelineKey, CompiledHookPipeline),
-    extra: Vec<(HookPipelineKey, CompiledHookPipeline)>,
-}
+/// Default bounded LRU capacity for the per-`OreContext` shared shader-hook
+/// pipeline cache. Bounds retained compiled shader modules & ORE pipelines
+/// across multi-route transitions and repeated scenes while preventing
+/// unbounded cross-session growth.
+pub const DEFAULT_SHARED_SHADER_HOOK_CACHE_CAPACITY: usize = 128;
 
-impl AssetPipelines {
-    fn get(&self, key: &HookPipelineKey) -> Option<&CompiledHookPipeline> {
-        if &self.first.0 == key {
-            return Some(&self.first.1);
-        }
-        self.extra.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+#[inline]
+pub(crate) fn deferred_token_live(
+    entry: Option<&Arc<AtomicBool>>,
+    current: Option<&Arc<AtomicBool>>,
+) -> bool {
+    match (entry, current) {
+        (None, None) => true,
+        (None, Some(_)) => false,
+        (Some(prev), Some(cur)) => prev.load(Ordering::Acquire) || Arc::ptr_eq(prev, cur),
+        (Some(prev), None) => prev.load(Ordering::Acquire),
     }
 }
 
-/// Shared ORE pipeline & fallback-resource cache for all declarative shader
-/// hooks owned by one scene. Bucketed by `asset_id` through the shared
-/// `CompactU64HashMap<u64, _>` index so warm-cache lookups stay `O(1)` in the
-/// number of scene shader assets without emitting a separate `hashbrown`
-/// table for `HookPipelineKey`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SharedHookPipelineKey {
+    artifact_sha256: [u8; 32],
+    artifact_len: usize,
+    profile: u8,
+    format: u8,
+    geom_tag: u8,
+    depth: bool,
+    vs_entry: String,
+    fs_entry: String,
+}
+
+struct SharedHookPipelineEntry {
+    compiled: Rc<CompiledHookPipeline>,
+    commit_token: Option<Arc<AtomicBool>>,
+}
+
+type CachedSamplerEntry = (AnyResourceHandle, Option<Arc<AtomicBool>>);
+type CachedFallbackTexEntry = ((AnyResourceHandle, AnyResourceHandle), Option<Arc<AtomicBool>>);
+
+struct SharedShaderHookCache {
+    max_entries: usize,
+    entries: HashMap<SharedHookPipelineKey, SharedHookPipelineEntry>,
+    lru: VecDeque<SharedHookPipelineKey>,
+    linear_sampler: Option<CachedSamplerEntry>,
+    fallback_tex: Option<CachedFallbackTexEntry>,
+}
+
+impl Default for SharedShaderHookCache {
+    fn default() -> Self {
+        Self {
+            max_entries: DEFAULT_SHARED_SHADER_HOOK_CACHE_CAPACITY,
+            entries: HashMap::new(),
+            lru: VecDeque::new(),
+            linear_sampler: None,
+            fallback_tex: None,
+        }
+    }
+}
+
+impl SharedShaderHookCache {
+    fn prune_abandoned(&mut self, current_token: Option<&Arc<AtomicBool>>) -> bool {
+        let mut pruned = false;
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, e| deferred_token_live(e.commit_token.as_ref(), current_token));
+        if self.entries.len() != before {
+            self.lru.retain(|k| self.entries.contains_key(k));
+            pruned = true;
+        }
+        if self
+            .linear_sampler
+            .as_ref()
+            .is_some_and(|(_, tok)| !deferred_token_live(tok.as_ref(), current_token))
+        {
+            self.linear_sampler = None;
+            pruned = true;
+        }
+        if self
+            .fallback_tex
+            .as_ref()
+            .is_some_and(|(_, tok)| !deferred_token_live(tok.as_ref(), current_token))
+        {
+            self.fallback_tex = None;
+            pruned = true;
+        }
+        pruned
+    }
+
+    fn set_capacity(&mut self, max_entries: usize) {
+        self.max_entries = max_entries;
+        while self.entries.len() > self.max_entries {
+            if let Some(oldest) = self.lru.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                self.entries.clear();
+                break;
+            }
+        }
+    }
+
+    fn get(
+        &mut self,
+        key: &SharedHookPipelineKey,
+        current_token: Option<&Arc<AtomicBool>>,
+    ) -> Option<(Rc<CompiledHookPipeline>, Option<Arc<AtomicBool>>)> {
+        let found = self.entries.get(key).and_then(|entry| {
+            deferred_token_live(entry.commit_token.as_ref(), current_token)
+                .then(|| (Rc::clone(&entry.compiled), entry.commit_token.clone()))
+        });
+        if found.is_some()
+            && let Some(pos) = self.lru.iter().position(|k| k == key)
+            && let Some(moved) = self.lru.remove(pos)
+        {
+            self.lru.push_back(moved);
+        }
+        found
+    }
+
+    fn insert(
+        &mut self,
+        key: SharedHookPipelineKey,
+        compiled: Rc<CompiledHookPipeline>,
+        commit_token: Option<Arc<AtomicBool>>,
+    ) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if let Some(existing) = self.entries.get_mut(&key) {
+            existing.compiled = compiled;
+            existing.commit_token = commit_token;
+            if let Some(pos) = self.lru.iter().position(|k| k == &key)
+                && let Some(moved) = self.lru.remove(pos)
+            {
+                self.lru.push_back(moved);
+            }
+            return;
+        }
+        while self.entries.len() >= self.max_entries {
+            if let Some(oldest) = self.lru.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.entries.insert(
+            key.clone(),
+            SharedHookPipelineEntry {
+                compiled,
+                commit_token,
+            },
+        );
+        self.lru.push_back(key);
+    }
+}
+
+#[inline]
+fn profile_tag(profile: GpuCanvasShaderProfile) -> u8 {
+    match profile {
+        GpuCanvasShaderProfile::WebGpu => 0,
+        GpuCanvasShaderProfile::WebGl2 => 1,
+        GpuCanvasShaderProfile::TrustedAppleMetal => 2,
+        GpuCanvasShaderProfile::TrustedVulkanSpirV => 3,
+    }
+}
+
+/// Computes the canonical artifact content hash + length for shared-cache lookup,
+/// returning `None` when a native profile (`TrustedAppleMetal` / `TrustedVulkanSpirV`)
+/// lacks verified matching [`GpuCanvasShaderProvenance`] so unauthorized calls never
+/// hit a cached native pipeline.
+fn shared_artifact_identity(
+    artifact_bytes: &[u8],
+    provenance: Option<&GpuCanvasShaderProvenance>,
+    profile: GpuCanvasShaderProfile,
+) -> Option<([u8; 32], usize)> {
+    match profile {
+        GpuCanvasShaderProfile::TrustedAppleMetal | GpuCanvasShaderProfile::TrustedVulkanSpirV => {
+            let digest = provenance?.verified_digest(artifact_bytes)?;
+            Some((digest, artifact_bytes.len()))
+        }
+        GpuCanvasShaderProfile::WebGpu | GpuCanvasShaderProfile::WebGl2 => {
+            let mut hasher = Sha256::new();
+            let canonical_len = if artifact_bytes.starts_with(&RSTB_MAGIC.to_le_bytes()) {
+                hasher.update([0u8]);
+                hasher.update(artifact_bytes);
+                artifact_bytes.len().saturating_add(1)
+            } else {
+                hasher.update(artifact_bytes);
+                artifact_bytes.len()
+            };
+            Some((hasher.finalize().into(), canonical_len))
+        }
+    }
+}
+
+struct LocalPipelineEntry {
+    key: HookPipelineKey,
+    compiled: Rc<CompiledHookPipeline>,
+    commit_token: Option<Arc<AtomicBool>>,
+}
+
+struct AssetPipelines {
+    first: LocalPipelineEntry,
+    extra: Vec<LocalPipelineEntry>,
+}
+
+impl AssetPipelines {
+    fn get(
+        &self,
+        key: &HookPipelineKey,
+        current_token: Option<&Arc<AtomicBool>>,
+    ) -> Option<Rc<CompiledHookPipeline>> {
+        if &self.first.key == key {
+            return deferred_token_live(self.first.commit_token.as_ref(), current_token)
+                .then(|| Rc::clone(&self.first.compiled));
+        }
+        self.extra
+            .iter()
+            .find(|e| &e.key == key)
+            .and_then(|e| {
+                deferred_token_live(e.commit_token.as_ref(), current_token)
+                    .then(|| Rc::clone(&e.compiled))
+            })
+    }
+}
+
+/// ORE pipeline & fallback-resource cache for all declarative shader hooks
+/// owned by one scene, backed by a bounded LRU cache shared on `OreContext` so
+/// route transitions and repeated scenes reuse compiled shader libraries &
+/// pipelines with zero recompilation.
 #[derive(Default)]
 pub struct ShaderHookGpuCache {
+    ore: Option<WeakOreContextHandle>,
     pipelines: CompactU64HashMap<u64, AssetPipelines>,
-    linear_sampler: Option<AnyResourceHandle>,
-    fallback_tex: Option<(AnyResourceHandle, AnyResourceHandle)>,
+    linear_sampler: Option<CachedSamplerEntry>,
+    fallback_tex: Option<CachedFallbackTexEntry>,
 }
 
 impl ShaderHookGpuCache {
@@ -638,48 +855,292 @@ impl ShaderHookGpuCache {
         Self::default()
     }
 
-    /// Invalidates any cached pipeline for `asset_id` (e.g. hot-reload).
+    /// Configures the bounded LRU capacity of the shared shader-hook pipeline
+    /// cache stored on `ore`, immediately evicting excess oldest entries if lower.
+    pub fn set_shared_cache_capacity(ore: &OreContextHandle, max_entries: usize) {
+        let shared = ore
+            .borrow()
+            .contextBase()
+            .sharedCache::<SharedShaderHookCache>();
+        shared.borrow_mut().set_capacity(max_entries);
+    }
+
+    /// Returns the number of compiled shader-hook pipelines currently retained
+    /// in the bounded LRU cache shared on `ore`.
+    pub fn shared_cache_len(ore: &OreContextHandle) -> usize {
+        let shared = ore
+            .borrow()
+            .contextBase()
+            .sharedCache::<SharedShaderHookCache>();
+        shared.borrow().entries.len()
+    }
+
+    /// Invalidates any local cached pipeline for `asset_id` (e.g. hot-reload).
     pub fn invalidate_asset(&mut self, asset_id: u32) {
         self.pipelines.remove(&u64::from(asset_id));
     }
 
-    fn get_pipeline(&self, key: &HookPipelineKey) -> Option<&CompiledHookPipeline> {
-        self.pipelines
-            .get(&u64::from(key.asset_id))
-            .and_then(|bucket| bucket.get(key))
+    fn ensure_ore(&mut self, ore: &OreContextHandle) {
+        let same = self
+            .ore
+            .as_ref()
+            .is_some_and(|w| weak_ore_matches(w, ore));
+        if !same {
+            self.clear();
+            self.ore = Some(Rc::downgrade(ore));
+        }
     }
 
-    fn insert_pipeline(&mut self, key: HookPipelineKey, compiled: CompiledHookPipeline) {
+    fn get_pipeline(
+        &self,
+        key: &HookPipelineKey,
+        current_token: Option<&Arc<AtomicBool>>,
+    ) -> Option<Rc<CompiledHookPipeline>> {
+        self.pipelines
+            .get(&u64::from(key.asset_id))
+            .and_then(|bucket| bucket.get(key, current_token))
+    }
+
+    fn insert_pipeline(
+        &mut self,
+        key: HookPipelineKey,
+        compiled: Rc<CompiledHookPipeline>,
+        commit_token: Option<Arc<AtomicBool>>,
+    ) {
         let asset_key = u64::from(key.asset_id);
+        let entry = LocalPipelineEntry {
+            key,
+            compiled,
+            commit_token,
+        };
         if let Some(bucket) = self.pipelines.get_mut(&asset_key) {
-            if bucket.first.0 == key {
-                bucket.first.1 = compiled;
-            } else if let Some((_, existing)) = bucket.extra.iter_mut().find(|(k, _)| *k == key) {
-                *existing = compiled;
+            if bucket.first.key == entry.key {
+                bucket.first = entry;
+            } else if let Some(existing) = bucket.extra.iter_mut().find(|e| e.key == entry.key) {
+                *existing = entry;
             } else {
-                bucket.extra.push((key, compiled));
+                bucket.extra.push(entry);
             }
         } else {
             self.pipelines.insert(
                 asset_key,
                 AssetPipelines {
-                    first: (key, compiled),
+                    first: entry,
                     extra: Vec::new(),
                 },
             );
         }
     }
 
-    /// Clears all GPU caches (call on device loss or scene teardown).
+    /// Clears this scene's local GPU cache references (call on device loss or
+    /// scene teardown). Committed pipelines cached on `OreContext` remain
+    /// available to sibling scenes sharing that context.
     pub fn clear(&mut self) {
+        self.ore = None;
         self.pipelines.clear();
         self.linear_sampler = None;
         self.fallback_tex = None;
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_or_compile_pipeline(
+        &mut self,
+        ore: &OreContextHandle,
+        current_token: Option<&Arc<AtomicBool>>,
+        local_key: HookPipelineKey,
+        artifact_id: Option<([u8; 32], usize)>,
+        asset_id: u32,
+        artifact_bytes: &[u8],
+        provenance: Option<GpuCanvasShaderProvenance>,
+        profile: GpuCanvasShaderProfile,
+        target_format: TextureFormat,
+        geometry: ShaderHookDrawGeometry,
+        depth: bool,
+        pass_name: Option<&str>,
+        requires_quad_vs: bool,
+        fs_entry: &str,
+        exact_fs_entry: bool,
+    ) -> Result<Rc<CompiledHookPipeline>, String> {
+        if let Some(hit) = self.get_pipeline(&local_key, current_token) {
+            return Ok(hit);
+        }
+        let shared = ore
+            .borrow()
+            .contextBase()
+            .sharedCache::<SharedShaderHookCache>();
+        let pruned = shared.borrow_mut().prune_abandoned(current_token);
+        if pruned {
+            ore.borrow().clearInternedBindGroupLayouts();
+        }
+        let shared_key = artifact_id.map(|(artifact_sha256, artifact_len)| SharedHookPipelineKey {
+            artifact_sha256,
+            artifact_len,
+            profile: profile_tag(profile),
+            format: target_format as u8,
+            geom_tag: local_key.geom_tag,
+            depth: local_key.depth,
+            vs_entry: local_key.vs_entry.clone(),
+            fs_entry: local_key.fs_entry.clone(),
+        });
+        if let Some(ref skey) = shared_key
+            && let Some((compiled, entry_token)) = shared.borrow_mut().get(skey, current_token)
+        {
+            self.insert_pipeline(local_key, Rc::clone(&compiled), entry_token);
+            return Ok(compiled);
+        }
+        let compiled = Rc::new(compile_hook_pipeline(
+            ore,
+            asset_id,
+            artifact_bytes,
+            provenance,
+            profile,
+            target_format,
+            geometry,
+            depth,
+            pass_name,
+            requires_quad_vs,
+            fs_entry,
+            exact_fs_entry,
+        )?);
+        if let Some(skey) = shared_key {
+            shared
+                .borrow_mut()
+                .insert(skey, Rc::clone(&compiled), current_token.cloned());
+        }
+        self.insert_pipeline(local_key, Rc::clone(&compiled), current_token.cloned());
+        Ok(compiled)
+    }
+
+    /// Enqueues asynchronous background shader/PSO pre-compilation for a
+    /// registered non-`Material3d` shader asset when `ore` supports background
+    /// prewarming (e.g. Apple Metal `ContextMetal`).
+    ///
+    /// Returns `true` when every required pass pipeline was admitted (or the
+    /// asset is non-retryable / skipped on this backend), and `false` when
+    /// bounded prewarm capacity declined admission so the caller may retry on a
+    /// subsequent frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prewarm_asset_async(
+        ore: &OreContextHandle,
+        asset_id: u32,
+        artifact_bytes: &[u8],
+        provenance: Option<GpuCanvasShaderProvenance>,
+        interface: &ShaderInterface,
+        geometry_override: Option<ShaderGeometryKind>,
+        depth: bool,
+        speculative: bool,
+    ) -> bool {
+        if interface.hook_kind == ShaderHookKind::Material3d {
+            return true;
+        }
+        let (supports, has_capacity, profile, target_format) = {
+            let ctx = ore.borrow();
+            let cap = if speculative {
+                ctx.hasSpeculativeShaderPrewarmCapacity()
+            } else {
+                ctx.hasShaderPrewarmCapacity()
+            };
+            (
+                ctx.supportsShaderPrewarm(),
+                cap,
+                profile_for_target(ctx.shaderTarget()),
+                ctx.canvasTargetFormat(),
+            )
+        };
+        if !supports || !has_capacity {
+            return false;
+        }
+        let Ok(artifact) = decode_hook_artifact(asset_id, artifact_bytes, provenance, profile)
+        else {
+            // Corrupt, unauthorized, or unsupported artifacts are not retryable.
+            return true;
+        };
+        let source_bytes: &[u8] = match &artifact {
+            GpuCanvasShaderArtifact::TrustedAppleMetal(s) => s.source().as_bytes(),
+            GpuCanvasShaderArtifact::WebGpu(s) => s.source.as_bytes(),
+            GpuCanvasShaderArtifact::TrustedVulkanSpirV(s) => s.code(),
+            GpuCanvasShaderArtifact::WebGl2(_) => return true,
+        };
+        let effective_geometry = if interface.hook_kind == ShaderHookKind::Paint {
+            ShaderHookDrawGeometry::Paint {
+                logical_width: 1.0,
+                logical_height: 1.0,
+                glyph_meta: None,
+            }
+        } else {
+            geometry_from_params(
+                geometry_override.unwrap_or(interface.geometry),
+                16,
+                16,
+                3,
+                1,
+            )
+        };
+        let allow_depth =
+            depth && !matches!(effective_geometry, ShaderHookDrawGeometry::Paint { .. });
+
+        if interface.passes.is_empty() {
+            let Some(hint) = build_hook_prewarm_hint(
+                &artifact,
+                effective_geometry,
+                allow_depth,
+                None,
+                false,
+                "fs_main",
+                false,
+                target_format,
+                speculative,
+            ) else {
+                return true;
+            };
+            return ore
+                .borrow_mut()
+                .prewarmShaderSource(source_bytes, Some(&hint));
+        }
+
+        let Ok(plan) = interface.plan_passes() else {
+            return true;
+        };
+        for &pass_idx in &plan.execution_order {
+            let Some(spec) = interface.passes.get(pass_idx) else {
+                continue;
+            };
+            let upstream = pass_reads_upstream_pass(spec);
+            let step_geom = if upstream {
+                ShaderHookDrawGeometry::Quad
+            } else {
+                effective_geometry
+            };
+            let requires_quad_vs =
+                upstream && !matches!(effective_geometry, ShaderHookDrawGeometry::Quad);
+            let step_depth = allow_depth && !upstream;
+            let Some(hint) = build_hook_prewarm_hint(
+                &artifact,
+                step_geom,
+                step_depth,
+                Some(spec.name.as_str()),
+                requires_quad_vs,
+                spec.entry_point.as_str(),
+                true,
+                target_format,
+                speculative,
+            ) else {
+                continue;
+            };
+            let ok = ore
+                .borrow_mut()
+                .prewarmShaderSource(source_bytes, Some(&hint));
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Pre-compiles and caches ORE pipelines for a registered shader asset so
     /// mounting it later during an animation does not stall mid-frame on shader
-    /// library / pipeline creation. No-op when `factory.ore()` is `None`.
+    /// library / pipeline creation. Reuses the bounded `OreContext` shared
+    /// pipeline cache across scenes. No-op when `factory.ore()` is `None`.
     pub fn prewarm_asset(
         &mut self,
         factory: &mut dyn Factory,
@@ -689,12 +1150,40 @@ impl ShaderHookGpuCache {
         interface: &ShaderInterface,
         depth: bool,
     ) {
+        self.prewarm_asset_with_geometry(
+            factory,
+            asset_id,
+            artifact_bytes,
+            provenance,
+            interface,
+            None,
+            depth,
+        );
+    }
+
+    /// Variant of [`Self::prewarm_asset`] accepting an optional node-level
+    /// [`ShaderGeometryKind`] override.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prewarm_asset_with_geometry(
+        &mut self,
+        factory: &mut dyn Factory,
+        asset_id: u32,
+        artifact_bytes: &[u8],
+        provenance: Option<GpuCanvasShaderProvenance>,
+        interface: &ShaderInterface,
+        geometry_override: Option<ShaderGeometryKind>,
+        depth: bool,
+    ) {
         if interface.hook_kind == ShaderHookKind::Material3d {
             return;
         }
         let Some(ore) = factory.ore() else {
             return;
         };
+        self.ensure_ore(&ore);
+        let current_token = factory
+            .canvas_content_host()
+            .and_then(|h| h.borrow().deferred_frame_commit_token());
         let (profile, target_format) = {
             let ctx = ore.borrow();
             (
@@ -702,6 +1191,7 @@ impl ShaderHookGpuCache {
                 ctx.canvasTargetFormat(),
             )
         };
+        let artifact_id = shared_artifact_identity(artifact_bytes, provenance.as_ref(), profile);
         let effective_geometry = if interface.hook_kind == ShaderHookKind::Paint {
             ShaderHookDrawGeometry::Paint {
                 logical_width: 1.0,
@@ -709,9 +1199,16 @@ impl ShaderHookGpuCache {
                 glyph_meta: None,
             }
         } else {
-            geometry_from_params(interface.geometry, 16, 16, 3, 1)
+            geometry_from_params(
+                geometry_override.unwrap_or(interface.geometry),
+                16,
+                16,
+                3,
+                1,
+            )
         };
-        let allow_depth = depth && !matches!(effective_geometry, ShaderHookDrawGeometry::Paint { .. });
+        let allow_depth =
+            depth && !matches!(effective_geometry, ShaderHookDrawGeometry::Paint { .. });
         let geom_tag_for = |geom: ShaderHookDrawGeometry| -> u8 {
             match geom {
                 ShaderHookDrawGeometry::Quad => 0u8,
@@ -729,24 +1226,23 @@ impl ShaderHookGpuCache {
                 vs_entry: "vs_main".to_owned(),
                 fs_entry: "fs_main".to_owned(),
             };
-            if self.get_pipeline(&key).is_none()
-                && let Ok(compiled) = compile_hook_pipeline(
-                    &ore,
-                    asset_id,
-                    artifact_bytes,
-                    provenance,
-                    profile,
-                    target_format,
-                    effective_geometry,
-                    allow_depth,
-                    None,
-                    false,
-                    "fs_main",
-                    false,
-                )
-            {
-                self.insert_pipeline(key, compiled);
-            }
+            let _ = self.resolve_or_compile_pipeline(
+                &ore,
+                current_token.as_ref(),
+                key,
+                artifact_id,
+                asset_id,
+                artifact_bytes,
+                provenance,
+                profile,
+                target_format,
+                effective_geometry,
+                allow_depth,
+                None,
+                false,
+                "fs_main",
+                false,
+            );
             return;
         }
 
@@ -778,24 +1274,23 @@ impl ShaderHookGpuCache {
                 vs_entry: vs_cache_key,
                 fs_entry: spec.entry_point.clone(),
             };
-            if self.get_pipeline(&key).is_none()
-                && let Ok(compiled) = compile_hook_pipeline(
-                    &ore,
-                    asset_id,
-                    artifact_bytes,
-                    provenance.clone(),
-                    profile,
-                    target_format,
-                    step_geom,
-                    step_depth,
-                    Some(spec.name.as_str()),
-                    requires_quad_vs,
-                    spec.entry_point.as_str(),
-                    true,
-                )
-            {
-                self.insert_pipeline(key, compiled);
-            }
+            let _ = self.resolve_or_compile_pipeline(
+                &ore,
+                current_token.as_ref(),
+                key,
+                artifact_id,
+                asset_id,
+                artifact_bytes,
+                provenance.clone(),
+                profile,
+                target_format,
+                step_geom,
+                step_depth,
+                Some(spec.name.as_str()),
+                requires_quad_vs,
+                spec.entry_point.as_str(),
+                true,
+            );
         }
     }
 
@@ -868,6 +1363,10 @@ impl ShaderHookGpuCache {
         let Some(ore) = factory.ore() else {
             return Ok(None);
         };
+        self.ensure_ore(&ore);
+        let current_token = factory
+            .canvas_content_host()
+            .and_then(|h| h.borrow().deferred_frame_commit_token());
         let (profile, target_format) = {
             let ctx = ore.borrow();
             (
@@ -1000,7 +1499,8 @@ impl ShaderHookGpuCache {
         let final_depth = final_step.depth;
 
         // Compile/cache ORE pipelines for every reachable step before allocating targets.
-        let mut step_pipe_keys: Vec<HookPipelineKey> = Vec::with_capacity(steps.len());
+        let mut step_pipelines: Vec<Rc<CompiledHookPipeline>> = Vec::with_capacity(steps.len());
+        let mut cached_artifact_id: Option<Option<([u8; 32], usize)>> = None;
         for step in &steps {
             let vs_cache_key = if step.requires_quad_vs {
                 format!("quad:{}", step.name.unwrap_or("post"))
@@ -1016,9 +1516,21 @@ impl ShaderHookGpuCache {
                 vs_entry: vs_cache_key,
                 fs_entry: step.fs_entry.to_owned(),
             };
-            if self.get_pipeline(&key).is_none() {
-                let compiled = compile_hook_pipeline(
+            let compiled = if let Some(hit) = self.get_pipeline(&key, current_token.as_ref()) {
+                hit
+            } else {
+                let artifact_id = *cached_artifact_id.get_or_insert_with(|| {
+                    shared_artifact_identity(
+                        params.artifact_bytes,
+                        params.provenance.as_ref(),
+                        profile,
+                    )
+                });
+                self.resolve_or_compile_pipeline(
                     &ore,
+                    current_token.as_ref(),
+                    key,
+                    artifact_id,
                     params.asset_id,
                     params.artifact_bytes,
                     params.provenance.clone(),
@@ -1030,10 +1542,9 @@ impl ShaderHookGpuCache {
                     step.requires_quad_vs,
                     step.fs_entry,
                     step.exact_fs_entry,
-                )?;
-                self.insert_pipeline(key.clone(), compiled);
-            }
-            step_pipe_keys.push(key);
+                )?
+            };
+            step_pipelines.push(compiled);
         }
 
         // Ensure final front (and optional prev feedback) render canvases match final pass size.
@@ -1127,13 +1638,48 @@ impl ShaderHookGpuCache {
             }
             keys
         };
+        // Resolve shared linear sampler & 1x1 fallback texture from local cache ->
+        // OreContext shared cache -> allocate once.
+        if self
+            .linear_sampler
+            .as_ref()
+            .is_some_and(|(_, tok)| !deferred_token_live(tok.as_ref(), current_token.as_ref()))
         {
-            let mut ctx = ore.borrow_mut();
-
+            self.linear_sampler = None;
+        }
+        if self
+            .fallback_tex
+            .as_ref()
+            .is_some_and(|(_, tok)| !deferred_token_live(tok.as_ref(), current_token.as_ref()))
+        {
+            self.fallback_tex = None;
+        }
+        if self.linear_sampler.is_none() || self.fallback_tex.is_none() {
+            let shared = ore
+                .borrow()
+                .contextBase()
+                .sharedCache::<SharedShaderHookCache>();
+            let pruned = shared.borrow_mut().prune_abandoned(current_token.as_ref());
+            if pruned {
+                ore.borrow().clearInternedBindGroupLayouts();
+            }
+            if self.linear_sampler.is_none()
+                && let Some((s, tok)) = shared.borrow().linear_sampler.clone()
+                && deferred_token_live(tok.as_ref(), current_token.as_ref())
+            {
+                self.linear_sampler = Some((s, tok));
+            }
+            if self.fallback_tex.is_none()
+                && let Some((ft, tok)) = shared.borrow().fallback_tex.clone()
+                && deferred_token_live(tok.as_ref(), current_token.as_ref())
+            {
+                self.fallback_tex = Some((ft, tok));
+            }
             if self.linear_sampler.is_none() {
-                ctx.clearLastError();
-                let s = ctx
-                    .makeSampler(&SamplerDesc {
+                let s = {
+                    let mut ctx = ore.borrow_mut();
+                    ctx.clearLastError();
+                    ctx.makeSampler(&SamplerDesc {
                         minFilter: Filter::linear,
                         magFilter: Filter::linear,
                         wrapU: WrapMode::clampToEdge,
@@ -1141,16 +1687,26 @@ impl ShaderHookGpuCache {
                         maxLod: 0.0,
                         ..SamplerDesc::default()
                     })
-                    .ok_or_else(|| format!("shader hook sampler failed: {}", ctx.lastError()))?;
-                self.linear_sampler = Some(s);
+                    .ok_or_else(|| format!("shader hook sampler failed: {}", ctx.lastError()))?
+                };
+                shared.borrow_mut().linear_sampler = Some((s.clone(), current_token.clone()));
+                self.linear_sampler = Some((s, current_token.clone()));
             }
             if self.fallback_tex.is_none() {
-                self.fallback_tex = Some(crate::model3d_runner::make_solid_1x1_texture(
-                    &mut *ctx,
-                    [0, 0, 0, 0],
-                    "nux.fallback.transparent",
-                )?);
+                let ft = {
+                    let mut ctx = ore.borrow_mut();
+                    crate::model3d_runner::make_solid_1x1_texture(
+                        &mut *ctx,
+                        [0, 0, 0, 0],
+                        "nux.fallback.transparent",
+                    )?
+                };
+                shared.borrow_mut().fallback_tex = Some((ft.clone(), current_token.clone()));
+                self.fallback_tex = Some((ft, current_token.clone()));
             }
+        }
+        {
+            let mut ctx = ore.borrow_mut();
 
             // Ensure Group 0 NuxFrame UBO (64 bytes) exists and upload current frame values.
             let frame_bytes = params.frame.to_le_bytes();
@@ -1264,11 +1820,11 @@ impl ShaderHookGpuCache {
             }
         }
 
-        let sampler = self
+        let (sampler, _) = self
             .linear_sampler
             .as_ref()
             .ok_or_else(|| "missing linear sampler".to_owned())?;
-        let (_, fallback_view) = self
+        let ((_, fallback_view), _) = self
             .fallback_tex
             .as_ref()
             .ok_or_else(|| "missing fallback texture".to_owned())?;
@@ -1283,10 +1839,7 @@ impl ShaderHookGpuCache {
 
         // Execute each planned pass in topological order, binding upstream pass
         // outputs (or `nux_layer` / `nux_prev`) into Group 0 sampled texture slots.
-        for (step, pipe_key) in steps.iter().zip(step_pipe_keys.iter()) {
-            let Some(compiled) = self.get_pipeline(pipe_key) else {
-                return Ok(None);
-            };
+        for (step, compiled) in steps.iter().zip(step_pipelines.iter()) {
 
             let (group0, group1) = {
                 let mut ctx = ore.borrow_mut();
@@ -2335,6 +2888,313 @@ fn ensure_hook_depth_target(
         height,
     });
     Ok(())
+}
+
+/// Per-`OreContext` deduplication set recording which `(TextureFormat, msaa_samples)`
+/// combinations have already enqueued off-thread built-in Scene3D PBR + shadow
+/// shader prewarming on that device.
+#[derive(Default)]
+struct SharedScene3dBuiltinPrewarmState {
+    prewarmed_keys: Vec<(TextureFormat, u32)>,
+}
+
+/// Enqueues asynchronous off-thread compilation of the built-in `scene3d_pbr.rstb`
+/// and `scene3d_shadow.rstb` shader libraries and their canonical Opaque + shadow
+/// PSOs once per `(OreContext, TextureFormat, msaa_samples)` on backends that
+/// support background shader prewarming (e.g. Apple Metal `ContextMetal`).
+///
+/// Eliminates the synchronous 100–250 ms main-thread compile freeze when a
+/// conditional or secondary-route `<scene3d>` mounts on a warm frame.
+pub fn prewarm_builtin_scene3d_shaders(
+    factory: &mut dyn Factory,
+    pbr_rstb: &[u8],
+    shadow_rstb: &[u8],
+) -> bool {
+    let Some(prewarm_ore) = crate::scene3d_runner::resolve_prewarm_ore(factory) else {
+        return false;
+    };
+    let (supports, has_capacity, profile, target_format, max_samples) = {
+        let ctx = prewarm_ore.borrow();
+        let ms = if ctx.featuresKnown() {
+            ctx.features().maxSamples.max(1)
+        } else {
+            1
+        };
+        (
+            ctx.supportsShaderPrewarm(),
+            ctx.hasShaderPrewarmCapacity(),
+            profile_for_target(ctx.shaderTarget()),
+            ctx.canvasTargetFormat(),
+            ms,
+        )
+    };
+    if !supports {
+        return false;
+    }
+    let msaa_samples = if max_samples >= 4 { 4u32 } else { 1u32 };
+    let key = (target_format, msaa_samples);
+    let state = prewarm_ore
+        .borrow()
+        .contextBase()
+        .sharedCache::<SharedScene3dBuiltinPrewarmState>();
+    if state.borrow().prewarmed_keys.contains(&key) {
+        return true;
+    }
+    if !has_capacity {
+        return false;
+    }
+
+    fn extract_source(artifact: &GpuCanvasShaderArtifact) -> Option<&[u8]> {
+        match artifact {
+            GpuCanvasShaderArtifact::TrustedAppleMetal(s) => Some(s.source().as_bytes()),
+            GpuCanvasShaderArtifact::WebGpu(s) => Some(s.source.as_bytes()),
+            GpuCanvasShaderArtifact::TrustedVulkanSpirV(s) => Some(s.code()),
+            GpuCanvasShaderArtifact::WebGl2(_) => None,
+        }
+    }
+    let pick_entry =
+        |artifact: &GpuCanvasShaderArtifact, stage: GpuCanvasShaderStage, logical: &str| {
+            artifact
+                .entries()
+                .iter()
+                .find(|e| e.stage == stage && e.logical_entry_point == logical)
+                .or_else(|| artifact.entries().iter().find(|e| e.stage == stage))
+                .map(|e| e.physical_entry_point.clone())
+        };
+
+    let mut all_admitted = true;
+    if let Ok(pbr_art) =
+        crate::scene3d_runner::decode_builtin_scene3d_pbr_artifact(pbr_rstb, profile)
+        && let Some(src) = extract_source(&pbr_art)
+        && let Some(vs_entry) = pick_entry(&pbr_art, GpuCanvasShaderStage::Vertex, "vs_main")
+    {
+        let fs_entry = pick_entry(&pbr_art, GpuCanvasShaderStage::Fragment, "fs_main");
+        let pbr_attrs: Vec<(u32, u32, VertexFormat)> = crate::model3d_runner::pbr_vertex_attributes()
+            .into_iter()
+            .map(|a| (a.shaderSlot, a.offset, a.format))
+            .collect();
+        let vb_hint = ShaderPrewarmVertexBufferHint {
+            stride: crate::SCENE3D_VERTEX_STRIDE,
+            step_mode: VertexStepMode::vertex,
+            attributes: pbr_attrs,
+        };
+        let opaque_hint = ShaderPrewarmPipelineHint {
+            vertex_entry: vs_entry.clone(),
+            fragment_entry: fs_entry.clone(),
+            vertex_buffers: vec![vb_hint.clone()],
+            color_targets: vec![ColorTargetState {
+                format: target_format,
+                blendEnabled: false,
+                blend: BlendState::default(),
+                writeMask: ColorWriteMask::all,
+            }],
+            depth_format: TextureFormat::depth32float,
+            sample_count: msaa_samples,
+            label: Some("nuxie.scene3d.pbr".to_owned()),
+            speculative: false,
+        };
+        if !prewarm_ore
+            .borrow_mut()
+            .prewarmShaderSource(src, Some(&opaque_hint))
+        {
+            all_admitted = false;
+        }
+        // Also warm AlphaBlend non-instanced + Opaque instanced PBR variants on
+        // the same already-admitted `scene3d_pbr.rstb` library so transparent
+        // PBR meshes and instanced batches incur zero warm PSO compiles.
+        if all_admitted {
+            let alpha_blend_hint = ShaderPrewarmPipelineHint {
+                vertex_entry: vs_entry,
+                fragment_entry: fs_entry.clone(),
+                vertex_buffers: vec![vb_hint.clone()],
+                color_targets: vec![ColorTargetState {
+                    format: target_format,
+                    blendEnabled: true,
+                    blend: BlendState {
+                        srcColor: BlendFactor::srcAlpha,
+                        dstColor: BlendFactor::oneMinusSrcAlpha,
+                        colorOp: BlendOp::add,
+                        srcAlpha: BlendFactor::one,
+                        dstAlpha: BlendFactor::oneMinusSrcAlpha,
+                        alphaOp: BlendOp::add,
+                    },
+                    writeMask: ColorWriteMask::all,
+                }],
+                depth_format: TextureFormat::depth32float,
+                sample_count: msaa_samples,
+                label: Some("nuxie.scene3d.pbr".to_owned()),
+                speculative: false,
+            };
+            if !prewarm_ore
+                .borrow_mut()
+                .prewarmShaderSource(src, Some(&alpha_blend_hint))
+            {
+                all_admitted = false;
+            }
+        }
+        if all_admitted
+            && let Some(vs_inst_entry) = pbr_art
+                .entries()
+                .iter()
+                .find(|e| {
+                    e.stage == GpuCanvasShaderStage::Vertex
+                        && e.logical_entry_point == "vs_main_instanced"
+                })
+                .map(|e| e.physical_entry_point.clone())
+        {
+            let inst_vb_hint = ShaderPrewarmVertexBufferHint {
+                stride: crate::SCENE3D_INSTANCE_STRIDE,
+                step_mode: VertexStepMode::instance,
+                attributes: vec![
+                    (5, 0, VertexFormat::float4),
+                    (6, 16, VertexFormat::float4),
+                    (7, 32, VertexFormat::float4),
+                    (8, 48, VertexFormat::float4),
+                ],
+            };
+            let inst_hint = ShaderPrewarmPipelineHint {
+                vertex_entry: vs_inst_entry,
+                fragment_entry: fs_entry,
+                vertex_buffers: vec![vb_hint, inst_vb_hint],
+                color_targets: vec![ColorTargetState {
+                    format: target_format,
+                    blendEnabled: false,
+                    blend: BlendState::default(),
+                    writeMask: ColorWriteMask::all,
+                }],
+                depth_format: TextureFormat::depth32float,
+                sample_count: msaa_samples,
+                label: Some("nuxie.scene3d.pbr".to_owned()),
+                speculative: false,
+            };
+            if !prewarm_ore
+                .borrow_mut()
+                .prewarmShaderSource(src, Some(&inst_hint))
+            {
+                all_admitted = false;
+            }
+        }
+    }
+
+    if all_admitted
+        && let Ok(shadow_art) =
+            crate::scene3d_runner::decode_builtin_scene3d_shadow_artifact(shadow_rstb, profile)
+        && let Some(src) = extract_source(&shadow_art)
+        && let Some(vs_entry) = pick_entry(&shadow_art, GpuCanvasShaderStage::Vertex, "vs_main")
+    {
+        let fs_entry = pick_entry(&shadow_art, GpuCanvasShaderStage::Fragment, "fs_main");
+        let shadow_hint = ShaderPrewarmPipelineHint {
+            vertex_entry: vs_entry,
+            fragment_entry: fs_entry,
+            vertex_buffers: vec![ShaderPrewarmVertexBufferHint {
+                stride: crate::SCENE3D_VERTEX_STRIDE,
+                step_mode: VertexStepMode::vertex,
+                attributes: vec![
+                    (0, 0, VertexFormat::float3),
+                    (2, 24, VertexFormat::float2),
+                    (3, 32, VertexFormat::float4),
+                    (4, 48, VertexFormat::float2),
+                ],
+            }],
+            color_targets: vec![ColorTargetState {
+                format: TextureFormat::rgba8unorm,
+                blendEnabled: false,
+                blend: BlendState::default(),
+                writeMask: ColorWriteMask::all,
+            }],
+            depth_format: TextureFormat::depth32float,
+            sample_count: 1,
+            label: Some("nuxie.scene3d.shadow".to_owned()),
+            speculative: false,
+        };
+        if !prewarm_ore
+            .borrow_mut()
+            .prewarmShaderSource(src, Some(&shadow_hint))
+        {
+            all_admitted = false;
+        }
+    }
+
+    if all_admitted {
+        let mut st = state.borrow_mut();
+        if !st.prewarmed_keys.contains(&key) {
+            st.prewarmed_keys.push(key);
+        }
+    }
+    all_admitted
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_hook_prewarm_hint(
+    artifact: &GpuCanvasShaderArtifact,
+    geometry: ShaderHookDrawGeometry,
+    depth: bool,
+    pass_name: Option<&str>,
+    requires_quad_vs: bool,
+    fs_entry_name: &str,
+    exact_fs_entry: bool,
+    format: TextureFormat,
+    speculative: bool,
+) -> Option<ShaderPrewarmPipelineHint> {
+    let vs_selected = select_pass_vertex_entry(artifact.entries(), pass_name, requires_quad_vs).ok()?;
+    let fs_found = artifact.entries().iter().find(|e| {
+        e.stage == GpuCanvasShaderStage::Fragment && e.logical_entry_point == fs_entry_name
+    });
+    let fs_selected = if exact_fs_entry {
+        fs_found?
+    } else {
+        fs_found.or_else(|| {
+            artifact
+                .entries()
+                .iter()
+                .find(|e| e.stage == GpuCanvasShaderStage::Fragment)
+        })?
+    };
+    let vertex_buffers = match geometry {
+        ShaderHookDrawGeometry::Grid { .. } => vec![ShaderPrewarmVertexBufferHint {
+            stride: 16,
+            step_mode: VertexStepMode::vertex,
+            attributes: vec![
+                (0, 0, VertexFormat::float2),
+                (1, 8, VertexFormat::float2),
+            ],
+        }],
+        ShaderHookDrawGeometry::Paint { .. } => vec![ShaderPrewarmVertexBufferHint {
+            stride: PAINT_VERTEX_STRIDE,
+            step_mode: VertexStepMode::vertex,
+            attributes: vec![
+                (0, 0, VertexFormat::float2),
+                (1, 8, VertexFormat::float2),
+                (2, 16, VertexFormat::float2),
+                (3, 24, VertexFormat::float2),
+                (4, 32, VertexFormat::float2),
+            ],
+        }],
+        ShaderHookDrawGeometry::Quad | ShaderHookDrawGeometry::Custom { .. } => Vec::new(),
+    };
+    let premultiplied = BlendState {
+        srcColor: BlendFactor::one,
+        dstColor: BlendFactor::oneMinusSrcAlpha,
+        colorOp: BlendOp::add,
+        srcAlpha: BlendFactor::one,
+        dstAlpha: BlendFactor::oneMinusSrcAlpha,
+        alphaOp: BlendOp::add,
+    };
+    Some(ShaderPrewarmPipelineHint {
+        vertex_entry: vs_selected.physical_entry_point.clone(),
+        fragment_entry: Some(fs_selected.physical_entry_point.clone()),
+        vertex_buffers,
+        color_targets: vec![ColorTargetState {
+            format,
+            blendEnabled: true,
+            blend: premultiplied,
+            writeMask: ColorWriteMask::all,
+        }],
+        depth_format: hook_pipeline_depth_stencil(depth).format,
+        sample_count: 1,
+        label: Some(HOOK_LABEL.to_owned()),
+        speculative,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3846,5 +4706,360 @@ mod tests {
         };
         cache.prewarm_asset(&mut factory, 77, &[], None, &mat_iface, false);
         assert!(cache.pipelines.is_empty());
+    }
+
+    #[test]
+    fn shared_shader_hook_cache_eliminates_route_switch_recompiles_and_enforces_lru_cap() {
+        use nux_ore_metal::context::{
+            Context, ContextApi, FrameDescriptor, ShaderTarget,
+        };
+        use nux_ore_metal::gpu_resource::{AnyResourceHandle, ResourceHandle};
+        use nux_ore_metal::ore_cmd::ore_deferred_resource::{
+            DeferredBindGroupLayout, DeferredPipeline, DeferredSampler, DeferredShaderModule,
+        };
+        use nux_ore_metal::render_pass::RenderPassApi;
+        use nux_ore_metal::types::{
+            BindGroupDesc, BindGroupLayoutDesc, BufferDesc, Features, PipelineDesc,
+            RenderPassDesc, SamplerDesc, ShaderModuleDesc, TextureDesc, TextureViewDesc,
+        };
+        use std::cell::Cell;
+        use std::ffi::c_void;
+
+        struct CountingOre {
+            base: Context,
+            target: ShaderTarget,
+            module_compiles: Rc<Cell<usize>>,
+            pipeline_compiles: Rc<Cell<usize>>,
+            next_id: u32,
+        }
+        impl CountingOre {
+            fn alloc(&mut self) -> u32 {
+                let id = self.next_id;
+                self.next_id += 1;
+                id
+            }
+        }
+        #[allow(non_snake_case)]
+        impl ContextApi for CountingOre {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn features(&self) -> Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, msg: &str) {
+                self.base.setLastError(msg);
+            }
+            fn makeBuffer(&mut self, _: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTexture(&mut self, _: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTextureViewImpl(&mut self, _: &TextureViewDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                let id = self.alloc();
+                Some(ResourceHandle::new(None, DeferredSampler::new(id, 1, None, None)).erase())
+            }
+            fn makeShaderModule(&mut self, desc: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+                self.module_compiles.set(self.module_compiles.get() + 1);
+                let id = self.alloc();
+                let mut m = DeferredShaderModule::new(id, 1, None, None);
+                if desc.bindingMapBytes.is_some() && desc.bindingMapSize > 0 {
+                    m.base.applyBindingMapFromDesc(desc);
+                }
+                Some(ResourceHandle::new(None, m).erase())
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                desc: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                let id = self.alloc();
+                Some(
+                    ResourceHandle::new(None, DeferredBindGroupLayout::new(id, 1, None, None, desc))
+                        .erase(),
+                )
+            }
+            fn makePipeline(
+                &mut self,
+                desc: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                self.pipeline_compiles.set(self.pipeline_compiles.get() + 1);
+                let id = self.alloc();
+                DeferredPipeline::new(id, 1, None, None, desc)
+                    .map(|p| ResourceHandle::new(None, p).erase())
+            }
+            fn makeBindGroup(&mut self, _: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                None
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            #[allow(unsafe_code)]
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                None
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                self.target
+            }
+        }
+
+        struct TokenHost {
+            token: Rc<RefCell<Option<Arc<AtomicBool>>>>,
+        }
+        impl crate::DeferredCanvasHost for TokenHost {
+            fn make_content_canvas(&mut self, _: u32, _: u32) -> Option<RenderCanvasHandle> {
+                None
+            }
+            fn content_canvas_image(
+                &mut self,
+                _: &RenderCanvasHandle,
+            ) -> Option<Rc<dyn RenderImage>> {
+                None
+            }
+            fn begin_canvas_content(
+                &mut self,
+                _: RenderCanvasHandle,
+                _: crate::ColorInt,
+            ) -> Option<Box<dyn crate::Renderer>> {
+                None
+            }
+            fn end_canvas_content(&mut self, _: &RenderCanvasHandle) {}
+            fn deferred_frame_commit_token(&self) -> Option<Arc<AtomicBool>> {
+                self.token.borrow().clone()
+            }
+        }
+
+        struct StubFactory {
+            inner: crate::NullFactory,
+            ore: OreContextHandle,
+            host: crate::DeferredCanvasHostHandle,
+        }
+        impl Factory for StubFactory {
+            fn make_render_buffer(
+                &mut self,
+                t: crate::RenderBufferType,
+                f: crate::RenderBufferFlags,
+                sz: usize,
+            ) -> Box<dyn crate::RenderBuffer> {
+                self.inner.make_render_buffer(t, f, sz)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[crate::ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn crate::RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                colors: &[crate::ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn crate::RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, colors, stops)
+            }
+            fn make_render_path(
+                &mut self,
+                raw: crate::RawPath,
+                rule: crate::FillRule,
+            ) -> Box<dyn crate::RenderPath> {
+                self.inner.make_render_path(raw, rule)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn crate::RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn crate::RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                bytes: &[u8],
+            ) -> Result<Box<dyn crate::RenderImage>, crate::ImageDecodeError> {
+                self.inner.decode_image(bytes)
+            }
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                Some(Rc::clone(&self.ore))
+            }
+            fn canvas_content_host(&mut self) -> Option<crate::DeferredCanvasHostHandle> {
+                Some(Rc::clone(&self.host))
+            }
+        }
+
+        let build_wgsl_rstb = |tag: &str| -> (Vec<u8>, ShaderInterface) {
+            let iface = ShaderInterface {
+                hook_kind: ShaderHookKind::Surface,
+                geometry: ShaderGeometryKind::Quad,
+                reads: crate::ShaderReadFlags::default(),
+                ubo_size: 0,
+                fields: Vec::new(),
+                textures: Vec::new(),
+                passes: Vec::new(),
+                material_flags: crate::Material3dFlags::default(),
+            };
+            let nxif = crate::encode_shader_interface(&iface).unwrap();
+            let src = format!("// {tag}\n@vertex fn vs_main() {{}} @fragment fn fs_main() {{}}");
+            let mut wgsl_container = Vec::new();
+            wgsl_container.push(2u8);
+            for (stage, name) in [(0u8, b"vs_main" as &[u8]), (1u8, b"fs_main" as &[u8])] {
+                wgsl_container.push(stage);
+                wgsl_container.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                wgsl_container.extend_from_slice(name);
+                wgsl_container.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                wgsl_container.extend_from_slice(name);
+            }
+            wgsl_container.extend_from_slice(&(src.len() as u32).to_le_bytes());
+            wgsl_container.extend_from_slice(src.as_bytes());
+            let binding_map: [u8; 12] = [3, 2, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let variants: &[(u8, &[u8])] = &[
+                (WGSL_SOURCE_TARGET, wgsl_container.as_slice()),
+                (WGSL_BINDING_MAP_TARGET, binding_map.as_slice()),
+            ];
+            let sections: &[(u8, &[u8])] = &[(crate::NUX_INTERFACE_SECTION, nxif.as_slice())];
+            let mut out = vec![0u8];
+            out.extend_from_slice(&RSTB_MAGIC.to_le_bytes());
+            out.extend_from_slice(&crate::shader_asset::RSTB_VERSION.to_le_bytes());
+            out.push(variants.len() as u8);
+            out.push(sections.len() as u8);
+            let mut offset = 0u32;
+            for &(target, blob) in variants {
+                out.push(target);
+                out.extend_from_slice(&offset.to_le_bytes());
+                out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+                offset = offset.saturating_add(blob.len() as u32);
+            }
+            for &(sect_tag, payload) in sections {
+                out.push(sect_tag);
+                out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+                out.extend_from_slice(payload);
+            }
+            for &(_, blob) in variants {
+                out.extend_from_slice(blob);
+            }
+            (out, iface)
+        };
+
+        let mods = Rc::new(Cell::new(0));
+        let pipes = Rc::new(Cell::new(0));
+        let ore: OreContextHandle = Rc::new(RefCell::new(CountingOre {
+            base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+            target: ShaderTarget::wgsl,
+            module_compiles: Rc::clone(&mods),
+            pipeline_compiles: Rc::clone(&pipes),
+            next_id: 1,
+        }));
+        let token_slot: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::new(RefCell::new(None));
+        let host: crate::DeferredCanvasHostHandle = Rc::new(RefCell::new(TokenHost {
+            token: Rc::clone(&token_slot),
+        }));
+        let mut fac = StubFactory {
+            inner: crate::NullFactory,
+            ore: Rc::clone(&ore),
+            host,
+        };
+
+        let (rstb_a, iface_a) = build_wgsl_rstb("shader_a");
+        let (rstb_b, iface_b) = build_wgsl_rstb("shader_b");
+        let (rstb_c, iface_c) = build_wgsl_rstb("shader_c");
+
+        // Cap shared cache at 2 entries to verify strict LRU bounding.
+        ShaderHookGpuCache::set_shared_cache_capacity(&ore, 2);
+
+        // Route 1 compiles Shader A and Shader B.
+        let mut route1 = ShaderHookGpuCache::new();
+        route1.prewarm_asset(&mut fac, 1, &rstb_a, None, &iface_a, false);
+        route1.prewarm_asset(&mut fac, 2, &rstb_b, None, &iface_b, false);
+        assert_eq!(mods.get(), 2);
+        assert_eq!(pipes.get(), 2);
+        assert_eq!(ShaderHookGpuCache::shared_cache_len(&ore), 2);
+
+        // Route 2 (brand new ShaderHookGpuCache, DIFFERENT asset_id = 101!) hits Shader A
+        // in the shared OreContext cache with 0 shader module and 0 pipeline compiles,
+        // promoting Shader A to MRU ahead of Shader B.
+        let mut route2 = ShaderHookGpuCache::new();
+        route2.prewarm_asset(&mut fac, 101, &rstb_a, None, &iface_a, false);
+        assert_eq!(
+            mods.get(),
+            2,
+            "route switch sharing shader bytes must incur 0 shader module compiles"
+        );
+        assert_eq!(
+            pipes.get(),
+            2,
+            "route switch sharing shader bytes must incur 0 pipeline compiles"
+        );
+
+        // Inserting Shader C evicts LRU Shader B while keeping MRU Shader A cached within cap=2.
+        route2.prewarm_asset(&mut fac, 103, &rstb_c, None, &iface_c, false);
+        assert_eq!(ShaderHookGpuCache::shared_cache_len(&ore), 2);
+        assert_eq!(mods.get(), 3);
+        assert_eq!(pipes.get(), 3);
+
+        // Route 3: Shader A still hits (0 compiles), Shader B was evicted so it recompiles (+1).
+        let mut route3 = ShaderHookGpuCache::new();
+        route3.prewarm_asset(&mut fac, 201, &rstb_a, None, &iface_a, false);
+        assert_eq!(pipes.get(), 3, "MRU Shader A must survive LRU eviction");
+        route3.prewarm_asset(&mut fac, 202, &rstb_b, None, &iface_b, false);
+        assert_eq!(pipes.get(), 4, "LRU-evicted Shader B must recompile cleanly");
+        assert_eq!(ShaderHookGpuCache::shared_cache_len(&ore), 2);
+
+        // Deferred commit-token abandonment safety: abandoned Frame 0 entry must NOT be
+        // reused on Frame 1, while committed Frame 1 entry IS reused across Route 4!
+        let tok0 = Arc::new(AtomicBool::new(false));
+        *token_slot.borrow_mut() = Some(Arc::clone(&tok0));
+        let mut def1 = ShaderHookGpuCache::new();
+        def1.prewarm_asset(&mut fac, 1, &rstb_a, None, &iface_a, false);
+        let after_tok0 = pipes.get();
+        assert_eq!(after_tok0, 5);
+
+        // Abandon tok0 -> Frame 1 (tok1) must recompile.
+        let tok1 = Arc::new(AtomicBool::new(false));
+        *token_slot.borrow_mut() = Some(Arc::clone(&tok1));
+        def1.prewarm_asset(&mut fac, 1, &rstb_a, None, &iface_a, false);
+        assert_eq!(pipes.get(), 6, "abandoned deferred shader pipeline must recompile");
+
+        // Commit tok1 -> brand-new Route 4 on Frame 2 (tok2) hits shared cache with 0 compiles!
+        tok1.store(true, Ordering::Release);
+        let tok2 = Arc::new(AtomicBool::new(false));
+        *token_slot.borrow_mut() = Some(Arc::clone(&tok2));
+        let mut def2 = ShaderHookGpuCache::new();
+        def2.prewarm_asset(&mut fac, 999, &rstb_a, None, &iface_a, false);
+        assert_eq!(
+            pipes.get(),
+            6,
+            "committed deferred shader pipeline must share across routes with 0 compiles"
+        );
     }
 }

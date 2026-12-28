@@ -1433,15 +1433,19 @@ pub struct ContextMetalMembers {
 }
 
 /// Maximum cached prewarmed Metal shader libraries per `ContextMetal`.
+/// Sized to accommodate coexisting 2D shader hooks, built-in CSS filter /
+/// Scene3D shaders, and custom `Material3d` shaders across multi-route
+/// transitions while keeping memory strictly bounded.
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-pub(crate) const MAX_PREWARMED_METAL_LIBRARIES: usize = 64;
+pub(crate) const MAX_PREWARMED_METAL_LIBRARIES: usize = 128;
 
 /// Maximum cached prewarmed Metal render pipelines per `ContextMetal`.
 /// Sized at 3x `MAX_PREWARMED_METAL_LIBRARIES` so each cached shader library
 /// can retain default, instanced (`vs_main_instanced`), and dynamic
-/// `AlphaBlend` PSOs simultaneously without premature LRU eviction.
+/// `AlphaBlend` PSOs (or multi-pass / 4-pass `css_filter` PSOs) simultaneously
+/// without premature LRU eviction.
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-pub(crate) const MAX_PREWARMED_METAL_PIPELINES: usize = 192;
+pub(crate) const MAX_PREWARMED_METAL_PIPELINES: usize = 384;
 
 /// Maximum concurrent background worker threads compiling Metal shader
 /// libraries and canonical PSOs per `ContextMetal`.

@@ -88,11 +88,12 @@ pub use scene3d_runner::{
 pub use serializing::{SerializingFactory, SerializingRenderer};
 pub use shader_asset::{RstbTargetProfile, ShaderAssetError, slice_enveloped_rstb, slice_rstb};
 pub use shader_hook_runner::{
-    MAX_SHADER_AGGREGATE_TARGET_BYTES, PAINT_META_BYTE_SIZE, PAINT_VERTEX_STRIDE, PaintGlyphMeta,
-    PaintVertex, ShaderHookDrawGeometry, ShaderHookGpuCache, ShaderHookPassParams,
-    ShaderHookSurfaceState, ShaderHookTextureBinding, build_paint_quad_vertices, compute_glyph_uv,
-    estimate_multipass_target_bytes, geometry_from_params, hook_pipeline_depth_stencil,
-    hook_render_pass_depth_attachment, multipass_target_dimensions, pack_paint_meta_ubo,
+    DEFAULT_SHARED_SHADER_HOOK_CACHE_CAPACITY, MAX_SHADER_AGGREGATE_TARGET_BYTES,
+    PAINT_META_BYTE_SIZE, PAINT_VERTEX_STRIDE, PaintGlyphMeta, PaintVertex, ShaderHookDrawGeometry,
+    ShaderHookGpuCache, ShaderHookPassParams, ShaderHookSurfaceState, ShaderHookTextureBinding,
+    build_paint_quad_vertices, compute_glyph_uv, estimate_multipass_target_bytes,
+    geometry_from_params, hook_pipeline_depth_stencil, hook_render_pass_depth_attachment,
+    multipass_target_dimensions, pack_paint_meta_ubo, prewarm_builtin_scene3d_shaders,
 };
 
 // C++ owns this counter on Artboard, but its SerializingFactory also advances

@@ -598,10 +598,16 @@ struct InternedLayouts {
     values: Vec<AnyResourceHandle>,
 }
 
+#[derive(Default)]
+struct SharedContextCaches {
+    slots: HashMap<std::any::TypeId, Rc<dyn std::any::Any>>,
+}
+
 pub struct Context {
-    // Strong layout references shared by projections of this same context.
-    // Drop these before the resource manager/state and recording buffers.
+    // Strong layout and pipeline-cache references shared by projections of this
+    // same context. Drop these before the resource manager/state and recording buffers.
     internedLayouts: Rc<RefCell<InternedLayouts>>,
+    sharedCaches: Rc<RefCell<SharedContextCaches>>,
     pub(crate) state: Arc<ContextState>,
     pub(crate) openRenderPasses: Rc<OpenRenderPassRegistry>,
     ownsOpenRenderPasses: bool,
@@ -632,6 +638,7 @@ impl Context {
     pub(crate) fn shared_base(&self) -> Self {
         Self {
             internedLayouts: self.internedLayouts.clone(),
+            sharedCaches: self.sharedCaches.clone(),
             state: self.state.clone(),
             openRenderPasses: self.openRenderPasses.clone(),
             ownsOpenRenderPasses: false,
@@ -642,6 +649,29 @@ impl Context {
     }
 
     // public:
+
+    /// Returns a context-scoped shared cache of type `T`, creating it lazily
+    /// with `T::default()` on first access. Shared across all forwarding
+    /// projections (`shared_base`) of this `Context` and dropped automatically
+    /// before `ContextState` when the context tears down.
+    pub fn sharedCache<T: 'static + Default>(&self) -> Rc<RefCell<T>> {
+        let mut map = self.sharedCaches.borrow_mut();
+        let type_id = std::any::TypeId::of::<RefCell<T>>();
+        if let Some(existing) = map.slots.get(&type_id)
+            && let Ok(typed) = Rc::clone(existing).downcast::<RefCell<T>>()
+        {
+            return typed;
+        }
+        let created = Rc::new(RefCell::new(T::default()));
+        let erased: Rc<dyn std::any::Any> = created.clone();
+        map.slots.insert(type_id, erased);
+        created
+    }
+
+    /// Drops all context-scoped shared caches (e.g. on device loss or explicit reset).
+    pub fn clearSharedCaches(&self) {
+        self.sharedCaches.borrow_mut().slots.clear();
+    }
 
     pub fn findInternedBindGroupLayout(&self, layoutId: u64) -> Option<AnyResourceHandle> {
         let map = self.internedLayouts.borrow();
@@ -834,6 +864,7 @@ impl Context {
     ) -> Self {
         Self {
             internedLayouts: Rc::new(RefCell::new(InternedLayouts::default())),
+            sharedCaches: Rc::new(RefCell::new(SharedContextCaches::default())),
             state: ContextState::newWithFinalReleaseDrain(features, manager, domainFinalReleases),
             openRenderPasses: Rc::new(OpenRenderPassRegistry::default()),
             ownsOpenRenderPasses: true,

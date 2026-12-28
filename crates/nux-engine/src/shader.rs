@@ -20,7 +20,7 @@ use nux_render_api::{
     RenderCanvasHandle, RenderImage, Renderer, ShaderGeometryKind, ShaderHookDrawGeometry,
     ShaderHookGpuCache, ShaderHookKind, ShaderHookPassParams, ShaderHookSurfaceState,
     ShaderHookTextureBinding, ShaderInterface, ShaderUniformValue, WeakOreContextHandle,
-    estimate_multipass_target_bytes, geometry_from_params, weak_ore_matches,
+    estimate_multipass_target_bytes, geometry_from_params, resolve_prewarm_ore, weak_ore_matches,
 };
 
 use crate::compact_map::{
@@ -337,27 +337,49 @@ impl ShaderTable {
         (u64::from(asset_id) << 1) | u64::from(depth)
     }
 
-    /// Pre-compiles ORE pipelines for registered non-`Material3d` shader assets
-    /// not yet warmed on the active GPU context, eliminating mid-animation
-    /// pipeline compilation hitches when deferred screens mount new shaders.
+    /// Pre-compiles or asynchronously prewarms ORE pipelines for registered
+    /// non-`Material3d` shader assets not yet warmed on the active GPU context,
+    /// prioritizing live mounted shaders/passes ahead of deferred-route shaders
+    /// so Frame-0 draws compile first and route/visibility switches incur zero
+    /// warm synchronous shader/PSO stalls.
     pub fn prewarm_registered_assets(&mut self, factory: &mut dyn Factory) {
         if self.assets.is_empty() {
             return;
         }
-        let Some(ore) = factory.ore() else {
+        let Some(target_ore) = resolve_prewarm_ore(factory) else {
             return;
+        };
+        let supports_async = target_ore.borrow().supportsShaderPrewarm();
+        let identity_ore: WeakOreContextHandle = if supports_async {
+            target_ore
+                .borrow()
+                .inlineReplayContext()
+                .unwrap_or_else(|| Rc::downgrade(&target_ore))
+        } else {
+            let Some(ore) = factory.ore() else {
+                return;
+            };
+            Rc::downgrade(&ore)
         };
         let same_ore = self
             .last_prewarm_ore
             .as_ref()
-            .is_some_and(|w| weak_ore_matches(w, &ore));
+            .is_some_and(|w| w.upgrade().is_some() && std::rc::Weak::ptr_eq(w, &identity_ore));
         if !same_ore {
-            self.gpu_cache.clear();
+            if !supports_async {
+                self.gpu_cache.clear();
+            }
             self.prewarmed_assets.clear();
-            self.last_prewarm_ore = Some(Rc::downgrade(&ore));
+            self.last_prewarm_ore = Some(identity_ore);
         }
-        let mut unwarmed: Vec<(u32, bool)> = Vec::new();
-        // 1. Collect exact depth variants needed by live mounted shaders and passes.
+        if supports_async && !target_ore.borrow().hasShaderPrewarmCapacity() {
+            return;
+        }
+
+        // 1. Collect exact `(asset_id, geom_override, depth)` variants needed by
+        //    live mounted shaders and passes FIRST so background workers compile
+        //    Frame-0 visible shaders ahead of deferred routes.
+        let mut mounted: Vec<(u32, Option<ShaderGeometryKind>, bool)> = Vec::new();
         for s in &self.shaders {
             if !s.alive {
                 continue;
@@ -376,8 +398,11 @@ impl ShaderTable {
             if self.prewarmed_assets.contains(&key) {
                 continue;
             }
-            if !unwarmed.contains(&(aid, depth)) {
-                unwarmed.push((aid, depth));
+            let geom_override = (s.role != ShaderNodeRole::Paint
+                && asset.interface.hook_kind != ShaderHookKind::Paint)
+                .then_some(s.geometry_kind);
+            if !mounted.iter().any(|&(id, _, d)| id == aid && d == depth) {
+                mounted.push((aid, geom_override, depth));
             }
         }
         for p in &self.passes {
@@ -398,33 +423,67 @@ impl ShaderTable {
             if self.prewarmed_assets.contains(&key) {
                 continue;
             }
-            if !unwarmed.contains(&(aid, false)) {
-                unwarmed.push((aid, false));
+            if !mounted.iter().any(|&(id, _, d)| id == aid && !d) {
+                mounted.push((aid, None, false));
             }
         }
-        // 2. Also prewarm all remaining registered non-`Material3d` assets (such
-        // as deferred in-scene route shaders not yet mounted on Frame 0) with
-        // `depth = false`, skipping any asset already warmed or queued above.
+        mounted.sort_unstable_by_key(|&(aid, _, depth)| (aid, depth));
+
+        // 2. Collect all remaining registered non-`Material3d` assets (such as
+        //    deferred in-scene route shaders or conditional nodes not yet
+        //    mounted on Frame 0) with `depth = false`, skipping any asset
+        //    already warmed or queued above.
+        let mut deferred: Vec<(u32, Option<ShaderGeometryKind>, bool)> = Vec::new();
         for (aid, asset) in self.assets.iter() {
             if asset.interface.hook_kind == ShaderHookKind::Material3d {
                 continue;
             }
             let already_warmed = self.prewarmed_assets.contains(&Self::prewarm_key(aid, false))
                 || self.prewarmed_assets.contains(&Self::prewarm_key(aid, true))
-                || unwarmed.iter().any(|&(id, _)| id == aid);
+                || mounted.iter().any(|&(id, _, _)| id == aid);
             if !already_warmed {
-                unwarmed.push((aid, false));
+                deferred.push((aid, None, false));
             }
         }
-        unwarmed.sort_unstable();
-        for (asset_id, depth) in unwarmed {
+        deferred.sort_unstable_by_key(|&(aid, _, _)| aid);
+
+        if supports_async {
+            for (asset_id, geom_override, depth) in mounted.into_iter().chain(deferred) {
+                let admitted = if let Some(asset) = self.assets.get(&asset_id) {
+                    ShaderHookGpuCache::prewarm_asset_async(
+                        &target_ore,
+                        asset_id,
+                        &asset.artifact_bytes,
+                        asset.provenance.clone(),
+                        &asset.interface,
+                        geom_override,
+                        depth,
+                        false,
+                    )
+                } else {
+                    true
+                };
+                if admitted {
+                    self.prewarmed_assets
+                        .insert(Self::prewarm_key(asset_id, depth));
+                } else {
+                    // Bounded background prewarm queue is temporarily full; retry remaining
+                    // assets on the next frame instead of dropping them permanently.
+                    break;
+                }
+            }
+            return;
+        }
+
+        for (asset_id, geom_override, depth) in mounted.into_iter().chain(deferred) {
             if let Some(asset) = self.assets.get(&asset_id) {
-                self.gpu_cache.prewarm_asset(
+                self.gpu_cache.prewarm_asset_with_geometry(
                     factory,
                     asset_id,
                     &asset.artifact_bytes,
                     asset.provenance.clone(),
                     &asset.interface,
+                    geom_override,
                     depth,
                 );
             }
@@ -3457,5 +3516,506 @@ mod tests {
                 .as_ref()
                 .is_some_and(|w| weak_ore_matches(w, &ore2))
         );
+    }
+
+    #[test]
+    fn prewarm_registered_assets_async_prioritizes_mounted_then_deferred_and_retries_capacity() {
+        use nux_ore_metal::context::{
+            Context, ContextApi, FrameDescriptor, ShaderPrewarmPipelineHint, ShaderTarget,
+        };
+        use nux_ore_metal::gpu_resource::AnyResourceHandle;
+        use nux_ore_metal::render_pass::RenderPassApi;
+        use nux_ore_metal::types::{
+            BindGroupDesc, BindGroupLayoutDesc, BufferDesc, Features, PipelineDesc,
+            RenderPassDesc, SamplerDesc, ShaderModuleDesc, TextureDesc, TextureFormat,
+            TextureViewDesc,
+        };
+        use nux_render_api::shader_asset::{
+            RSTB_VERSION, WGSL_BINDING_MAP_TARGET, WGSL_SOURCE_TARGET,
+        };
+        use nux_render_api::{
+            ColorInt, FillRule, Material3dFlags, NUX_INTERFACE_SECTION, NullFactory, RenderBuffer,
+            RenderBufferFlags, RenderBufferType, RenderPath, RenderShader, ShaderReadFlags,
+            encode_shader_interface,
+        };
+        use std::cell::{Cell, RefCell};
+        use std::ffi::c_void;
+
+        struct AsyncPrewarmOre {
+            base: Context,
+            admit_limit: Rc<Cell<usize>>,
+            admitted: Rc<RefCell<Vec<(String, usize, bool, bool)>>>,
+            sync_module_calls: Rc<Cell<usize>>,
+        }
+        #[allow(non_snake_case)]
+        impl ContextApi for AsyncPrewarmOre {
+            fn contextBase(&self) -> &Context {
+                &self.base
+            }
+            fn features(&self) -> Features {
+                self.base.features()
+            }
+            fn lastError(&self) -> String {
+                self.base.lastError()
+            }
+            fn clearLastError(&self) {
+                self.base.clearLastError();
+            }
+            fn setLastError(&self, message: &str) {
+                self.base.setLastError(message);
+            }
+            fn makeBuffer(&mut self, _: &BufferDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTexture(&mut self, _: &TextureDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeTextureViewImpl(&mut self, _: &TextureViewDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeSampler(&mut self, _: &SamplerDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeShaderModule(&mut self, _: &ShaderModuleDesc<'_>) -> Option<AnyResourceHandle> {
+                self.sync_module_calls.set(self.sync_module_calls.get() + 1);
+                None
+            }
+            fn makeBindGroupLayout(
+                &mut self,
+                _: &BindGroupLayoutDesc<'_>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makePipeline(
+                &mut self,
+                _: &PipelineDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn makeBindGroup(&mut self, _: &BindGroupDesc<'_>) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn beginRenderPass(
+                &mut self,
+                _: &RenderPassDesc<'_>,
+                _: Option<&mut String>,
+            ) -> Option<Box<dyn RenderPassApi>> {
+                None
+            }
+            fn beginFrame(&mut self, _: &FrameDescriptor) {}
+            fn endFrame(&mut self) {}
+            fn waitForGPU(&mut self) {}
+            #[allow(unsafe_code)]
+            unsafe fn wrapCanvasTexture(&mut self, _: *mut c_void) -> Option<AnyResourceHandle> {
+                None
+            }
+            #[allow(unsafe_code)]
+            unsafe fn wrapRiveTexture(
+                &mut self,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+            ) -> Option<AnyResourceHandle> {
+                None
+            }
+            fn shaderTarget(&self) -> ShaderTarget {
+                ShaderTarget::wgsl
+            }
+            fn supportsShaderPrewarm(&self) -> bool {
+                true
+            }
+            fn hasShaderPrewarmCapacity(&self) -> bool {
+                self.admitted.borrow().len() < self.admit_limit.get()
+            }
+            fn prewarmShaderSource(
+                &mut self,
+                code: &[u8],
+                hint: Option<&ShaderPrewarmPipelineHint>,
+            ) -> bool {
+                if self.admitted.borrow().len() >= self.admit_limit.get() {
+                    return false;
+                }
+                let tag = std::str::from_utf8(code)
+                    .unwrap_or("")
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                let (vb_count, has_depth, spec) = hint.map_or((0, false, false), |h| {
+                    (
+                        h.vertex_buffers.len(),
+                        h.depth_format == TextureFormat::depth32float,
+                        h.speculative,
+                    )
+                });
+                self.admitted
+                    .borrow_mut()
+                    .push((tag, vb_count, has_depth, spec));
+                true
+            }
+        }
+
+        struct OreFactory {
+            inner: NullFactory,
+            ore: OreContextHandle,
+        }
+        impl Factory for OreFactory {
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                sz: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, sz)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner
+                    .make_linear_gradient(sx, sy, ex, ey, colors, stops)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                colors: &[ColorInt],
+                stops: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, colors, stops)
+            }
+            fn make_render_path(
+                &mut self,
+                raw: nux_render_api::RawPath,
+                rule: FillRule,
+            ) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(raw, rule)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn nux_render_api::RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                bytes: &[u8],
+            ) -> Result<Box<dyn RenderImage>, nux_render_api::ImageDecodeError> {
+                self.inner.decode_image(bytes)
+            }
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                Some(Rc::clone(&self.ore))
+            }
+        }
+
+        let build_envelope = |tag: &str, hook_kind: ShaderHookKind| -> Vec<u8> {
+            let iface = ShaderInterface {
+                hook_kind,
+                geometry: ShaderGeometryKind::Quad,
+                reads: ShaderReadFlags::default(),
+                ubo_size: 0,
+                fields: Vec::new(),
+                textures: Vec::new(),
+                passes: Vec::new(),
+                material_flags: Material3dFlags::default(),
+            };
+            let nxif = encode_shader_interface(&iface).unwrap();
+            let src = format!("// {tag}\n@vertex fn vs_main() {{}} @fragment fn fs_main() {{}}");
+            let mut wgsl_container = Vec::new();
+            wgsl_container.push(2u8);
+            for (stage, name) in [(0u8, b"vs_main" as &[u8]), (1u8, b"fs_main" as &[u8])] {
+                wgsl_container.push(stage);
+                wgsl_container.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                wgsl_container.extend_from_slice(name);
+                wgsl_container.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                wgsl_container.extend_from_slice(name);
+            }
+            wgsl_container.extend_from_slice(&(src.len() as u32).to_le_bytes());
+            wgsl_container.extend_from_slice(src.as_bytes());
+            let binding_map: [u8; 12] = [3, 2, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let variants: &[(u8, &[u8])] = &[
+                (WGSL_SOURCE_TARGET, wgsl_container.as_slice()),
+                (WGSL_BINDING_MAP_TARGET, binding_map.as_slice()),
+            ];
+            let sections: &[(u8, &[u8])] = &[(NUX_INTERFACE_SECTION, nxif.as_slice())];
+            let mut out = vec![0u8];
+            out.extend_from_slice(&RSTB_MAGIC.to_le_bytes());
+            out.extend_from_slice(&RSTB_VERSION.to_le_bytes());
+            out.push(variants.len() as u8);
+            out.push(sections.len() as u8);
+            let mut offset = 0u32;
+            for &(target, blob) in variants {
+                out.push(target);
+                out.extend_from_slice(&offset.to_le_bytes());
+                out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+                offset = offset.saturating_add(blob.len() as u32);
+            }
+            for &(sect_tag, payload) in sections {
+                out.push(sect_tag);
+                out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+                out.extend_from_slice(payload);
+            }
+            for &(_, blob) in variants {
+                out.extend_from_slice(blob);
+            }
+            out
+        };
+
+        let mut table = ShaderTable::new();
+        // Register deferred route-2 shaders with LOWER asset_ids than mounted Frame-0 shader (20)
+        // to verify mounted Frame-0 shaders are prioritized STRICTLY ahead of deferred routes.
+        table
+            .register_shader_asset(1, "route2_surface.wgsl", build_envelope("route2_surf", ShaderHookKind::Surface))
+            .unwrap();
+        table
+            .register_shader_asset(2, "route2_paint.wgsl", build_envelope("route2_paint", ShaderHookKind::Paint))
+            .unwrap();
+        table
+            .register_shader_asset(20, "frame0_grid.wgsl", build_envelope("frame0_grid", ShaderHookKind::Surface))
+            .unwrap();
+        table
+            .register_shader_asset(30, "mat3d.wgsl", build_envelope("mat3d", ShaderHookKind::Material3d))
+            .unwrap();
+
+        let s20 = table.alloc_shader(NodeIdx(20), NodeIdx::NONE, ShaderNodeRole::Surface);
+        table.set_shader_property(s20, PROP_SHADER_DRAWABLE_ASSET_ID, BorrowedValue::Unsigned(20));
+        table.set_shader_property(s20, PROP_SHADER_DRAWABLE_DEPTH, BorrowedValue::Bool(true));
+        table.set_shader_property(
+            s20,
+            PROP_SHADER_DRAWABLE_GEOMETRY_KIND,
+            BorrowedValue::Unsigned(ShaderGeometryKind::Grid as u32),
+        );
+
+        let limit = Rc::new(Cell::new(1usize));
+        let admitted = Rc::new(RefCell::new(Vec::new()));
+        let sync_calls = Rc::new(Cell::new(0usize));
+        let ore: OreContextHandle = Rc::new(RefCell::new(AsyncPrewarmOre {
+            base: nux_ore_metal::new_context_backend_base(Features::default(), None),
+            admit_limit: Rc::clone(&limit),
+            admitted: Rc::clone(&admitted),
+            sync_module_calls: Rc::clone(&sync_calls),
+        }));
+        let mut fac = OreFactory {
+            inner: NullFactory,
+            ore,
+        };
+
+        // Frame 0 with cap=1: ONLY mounted Frame-0 Grid+depth shader (20) is admitted;
+        // 0 synchronous makeShaderModule calls occur.
+        table.prewarm_registered_assets(&mut fac);
+        assert_eq!(sync_calls.get(), 0, "async backend must not compile synchronously in prewarm");
+        assert_eq!(
+            *admitted.borrow(),
+            vec![("// frame0_grid".to_owned(), 1, true, false)],
+            "live mounted Frame-0 shader must enqueue ahead of deferred route shaders"
+        );
+        assert!(table.prewarmed_assets.contains(&ShaderTable::prewarm_key(20, true)));
+        assert!(!table.prewarmed_assets.contains(&ShaderTable::prewarm_key(1, false)));
+
+        // Frame 1 opens capacity: deferred route-2 Surface (0 VBs) and Paint (1 VB) enqueue;
+        // Material3d (30) remains excluded.
+        limit.set(usize::MAX);
+        table.prewarm_registered_assets(&mut fac);
+        assert_eq!(sync_calls.get(), 0);
+        assert_eq!(
+            *admitted.borrow(),
+            vec![
+                ("// frame0_grid".to_owned(), 1, true, false),
+                ("// route2_surf".to_owned(), 0, false, false),
+                ("// route2_paint".to_owned(), 1, false, false),
+            ]
+        );
+
+        // Steady-state Frame 2 is a zero-work no-op.
+        table.prewarm_registered_assets(&mut fac);
+        assert_eq!(admitted.borrow().len(), 3);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn live_metal_filter_runner_and_multi_route_shader_hooks_incur_zero_warm_sync_pso_compiles() {
+        use nux_ore_metal::metal::context::ContextMetal;
+        use nux_render_api::{
+            ColorInt, FillRule, FilterGpuCache, GpuCanvasShaderProvenance, Material3dFlags,
+            NullFactory, RenderBuffer, RenderBufferFlags, RenderBufferType, RenderPath,
+            RenderShader, ShaderReadFlags, builtin_css_filter_rstb,
+        };
+        use std::cell::RefCell;
+
+        let Some(metal_ctx) = ContextMetal::make_system_default() else {
+            return;
+        };
+        let metal_rc: Rc<RefCell<ContextMetal>> = Rc::new(RefCell::new(*metal_ctx));
+        let ore_handle: OreContextHandle = metal_rc.clone();
+
+        struct LiveMetalFactory {
+            inner: NullFactory,
+            ore: OreContextHandle,
+        }
+        impl Factory for LiveMetalFactory {
+            fn ore(&mut self) -> Option<OreContextHandle> {
+                Some(Rc::clone(&self.ore))
+            }
+            fn make_render_buffer(
+                &mut self,
+                t: RenderBufferType,
+                f: RenderBufferFlags,
+                s: usize,
+            ) -> Box<dyn RenderBuffer> {
+                self.inner.make_render_buffer(t, f, s)
+            }
+            fn make_linear_gradient(
+                &mut self,
+                sx: f32,
+                sy: f32,
+                ex: f32,
+                ey: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_linear_gradient(sx, sy, ex, ey, c, st)
+            }
+            fn make_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                c: &[ColorInt],
+                st: &[f32],
+            ) -> Box<dyn RenderShader> {
+                self.inner.make_radial_gradient(cx, cy, r, c, st)
+            }
+            fn make_render_path(
+                &mut self,
+                p: nux_render_api::RawPath,
+                fr: FillRule,
+            ) -> Box<dyn RenderPath> {
+                self.inner.make_render_path(p, fr)
+            }
+            fn make_empty_render_path(&mut self) -> Box<dyn RenderPath> {
+                self.inner.make_empty_render_path()
+            }
+            fn make_render_paint(&mut self) -> Box<dyn nux_render_api::RenderPaint> {
+                self.inner.make_render_paint()
+            }
+            fn decode_image(
+                &mut self,
+                b: &[u8],
+            ) -> Result<Box<dyn RenderImage>, nux_render_api::ImageDecodeError> {
+                self.inner.decode_image(b)
+            }
+        }
+
+        let mut fac = LiveMetalFactory {
+            inner: NullFactory,
+            ore: Rc::clone(&ore_handle),
+        };
+
+        // 1. FilterRunner off-thread prewarm compiles all 4 css_filter.rstb PSOs off-thread.
+        let mut filter_cache_route1 = FilterGpuCache::new();
+        assert!(filter_cache_route1.prewarm_pipelines(&mut fac));
+        metal_rc.borrow().wait_for_shader_prewarm_idle();
+        let compiles_after_filter_prewarm = metal_rc.borrow().pso_compile_count();
+        assert_eq!(
+            compiles_after_filter_prewarm, 4,
+            "FilterRunner prewarm must compile all 4 css_filter.rstb Metal PSOs off-thread"
+        );
+
+        // First warm blur/filter frame on Route 1 compiles ORE wrappers against the
+        // prewarmed Metal library + 4 PSOs -> strictly ZERO synchronous Metal PSO compiles!
+        assert!(
+            filter_cache_route1
+                .ensure_pipelines_ready(&mut fac)
+                .expect("route 1 filter pipelines")
+        );
+        assert_eq!(
+            metal_rc.borrow().pso_compile_count(),
+            compiles_after_filter_prewarm,
+            "first warm FilterRunner frame after prewarm must incur 0 synchronous Metal PSO compiles"
+        );
+
+        // Route 2 brand-new FilterGpuCache on the same OreContext hits SharedFilterPipelineCache
+        // directly -> 0 ORE pipeline creations AND 0 Metal PSO compiles!
+        let mut filter_cache_route2 = FilterGpuCache::new();
+        assert!(filter_cache_route2.prewarm_pipelines(&mut fac));
+        assert!(
+            filter_cache_route2
+                .ensure_pipelines_ready(&mut fac)
+                .expect("route 2 filter pipelines")
+        );
+        assert_eq!(
+            filter_cache_route2.pipeline_generation(),
+            0,
+            "Route 2 FilterGpuCache must hit SharedFilterPipelineCache without compiling new ORE pipelines"
+        );
+        assert_eq!(
+            metal_rc.borrow().pso_compile_count(),
+            compiles_after_filter_prewarm,
+            "Route 2 FilterRunner switch must incur 0 synchronous Metal PSO compiles"
+        );
+
+        // 2. Multi-route / deferred-visibility ShaderHook off-thread prewarm on live ContextMetal:
+        //    Reuse the real embedded 4-backend `css_filter.rstb` MSL bytes wrapped with
+        //    verified provenance as a Surface shader hook (`vs_main` + `fs_downsample` fallback),
+        //    prewarm via `ShaderHookGpuCache::prewarm_asset_async`, then compile synchronously on
+        //    Route 1 AND Route 2 -> strictly 0 warm synchronous Metal PSO compiles!
+        let hook_bytes = builtin_css_filter_rstb();
+        #[allow(unsafe_code)]
+        let prov = unsafe { GpuCanvasShaderProvenance::for_verified_artifact_bytes_unchecked(hook_bytes) }
+            .expect("provenance");
+        let hook_iface = ShaderInterface {
+            hook_kind: ShaderHookKind::Surface,
+            geometry: ShaderGeometryKind::Quad,
+            reads: ShaderReadFlags::default(),
+            ubo_size: 0,
+            fields: Vec::new(),
+            textures: Vec::new(),
+            passes: Vec::new(),
+            material_flags: Material3dFlags::default(),
+        };
+        assert!(ShaderHookGpuCache::prewarm_asset_async(
+            &ore_handle,
+            10,
+            hook_bytes,
+            Some(prov.clone()),
+            &hook_iface,
+            None,
+            false,
+            false,
+        ));
+        metal_rc.borrow().wait_for_shader_prewarm_idle();
+        let compiles_after_hook_prewarm = metal_rc.borrow().pso_compile_count();
+        assert_eq!(
+            compiles_after_hook_prewarm,
+            compiles_after_filter_prewarm + 1,
+            "async hook prewarm must compile the premultiplied Surface PSO off-thread"
+        );
+
+        // Route 1 first draw compiles ORE wrapper against warm Metal PSO cache -> 0 Metal PSO compiles!
+        let mut hook_route1 = ShaderHookGpuCache::new();
+        hook_route1.prewarm_asset(&mut fac, 10, hook_bytes, Some(prov.clone()), &hook_iface, false);
+        assert_eq!(
+            metal_rc.borrow().pso_compile_count(),
+            compiles_after_hook_prewarm,
+            "first warm draw after async prewarm must incur 0 synchronous Metal PSO compiles"
+        );
+
+        // Route 2 brand-new ShaderHookGpuCache with a different asset_id hits SharedShaderHookCache
+        // on OreContext directly -> 0 Metal PSO compiles and shared_cache_len == 1!
+        let mut hook_route2 = ShaderHookGpuCache::new();
+        hook_route2.prewarm_asset(&mut fac, 99, hook_bytes, Some(prov), &hook_iface, false);
+        assert_eq!(
+            metal_rc.borrow().pso_compile_count(),
+            compiles_after_hook_prewarm,
+            "Route 2 switch must incur 0 synchronous Metal PSO compiles"
+        );
+        assert_eq!(ShaderHookGpuCache::shared_cache_len(&ore_handle), 1);
     }
 }
