@@ -5044,6 +5044,57 @@ component Mini
             host.scene.assets
         );
     }
+
+    // Evaluated defaults (including `??` and template helpers) must bundle the
+    // computed winner asset rather than only falling back to dead literal arms.
+    let eval_main = r#"fn opt(): option<string> = some("assets/hero.png")
+fn templ(): string = `assets/${"badge"}.png`
+
+shape MediaCard
+  cover: string = opt() ?? "assets/other.png"
+  icon: string = templ()
+  label: string = "hi"
+
+routes nav
+  home "/"
+
+component App
+  state runtime_label = "live"
+  view
+    for e in stack(nav) key=e.id
+      Screen(card=MediaCard(label=runtime_label))
+
+component Screen
+  props
+    card: MediaCard
+    banner: string = opt() ?? "assets/other.png"
+  view
+    column
+      image card.cover width=100 height=100
+      image card.icon width=40 height=40
+      image banner width=100 height=100
+"#;
+    let eval_files = [("main.pr", eval_main)];
+    let eval_assets = [
+        Asset { path: "assets/hero.png", kind: AssetKind::Picture { width: 100, height: 100 }, bytes: 1024 },
+        Asset { path: "assets/badge.png", kind: AssetKind::Picture { width: 40, height: 40 }, bytes: 512 },
+        Asset { path: "assets/other.png", kind: AssetKind::Picture { width: 100, height: 100 }, bytes: 1024 },
+    ];
+    let eval_checked = check_in_with_media(&eval_files, &eval_assets, &[], &[], "main")
+        .unwrap_or_else(|r| panic!("evaluated default media failed:\n{}", r.text(&eval_files)));
+    let eval_host = emit_for_host(&eval_checked, &eval_files, &HEADER).expect("emit eval host");
+    let bundled: std::collections::BTreeSet<&str> = eval_host
+        .scene
+        .assets
+        .iter()
+        .filter_map(|a| match a {
+            primer_plan::SceneAsset::Picture { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(bundled.contains("assets/hero.png"), "hero.png missing: {bundled:?}");
+    assert!(bundled.contains("assets/badge.png"), "badge.png missing: {bundled:?}");
+    assert!(!bundled.contains("assets/other.png"), "dead fallback other.png should not be bundled: {bundled:?}");
 }
 
 #[test]

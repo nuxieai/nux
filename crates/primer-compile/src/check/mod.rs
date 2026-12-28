@@ -5178,6 +5178,7 @@ impl<'a> Checker<'a> {
     ) {
         enum Work<'a> {
             Expr(&'a syn::Expr),
+            PushShadow(&'a str),
             PopShadow,
         }
         let mut work: Vec<Work<'a>> = vec![Work::Expr(expr)];
@@ -5187,6 +5188,9 @@ impl<'a> Checker<'a> {
                 return;
             }
             match item {
+                Work::PushShadow(name) => {
+                    shadowed.push(name);
+                }
                 Work::PopShadow => {
                     shadowed.pop();
                 }
@@ -5245,9 +5249,9 @@ impl<'a> Checker<'a> {
                         work.push(Work::Expr(of));
                     }
                     syn::ExprKind::Lambda { receives, value } => {
-                        shadowed.push(receives.text.as_str());
                         work.push(Work::PopShadow);
                         work.push(Work::Expr(value));
+                        work.push(Work::PushShadow(receives.text.as_str()));
                     }
                     syn::ExprKind::Binary { left, right, .. } => {
                         work.push(Work::Expr(right));
@@ -5259,12 +5263,14 @@ impl<'a> Checker<'a> {
                         work.push(Work::Expr(condition));
                     }
                     syn::ExprKind::Match { value, cases, .. } => {
-                        for case in self.meter.each(cases) {
+                        for case in self.meter.each(cases.iter().rev()) {
                             if let syn::Pattern::Some(bind) = &case.pattern {
-                                shadowed.push(bind.text.as_str());
                                 work.push(Work::PopShadow);
+                                work.push(Work::Expr(&case.value));
+                                work.push(Work::PushShadow(bind.text.as_str()));
+                            } else {
+                                work.push(Work::Expr(&case.value));
                             }
-                            work.push(Work::Expr(&case.value));
                         }
                         work.push(Work::Expr(value));
                     }
@@ -5347,138 +5353,80 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Clones a checked compile-time default expression for a call/constructor
-    /// site at `span`, rewriting spans to the site and allocating fresh
-    /// internal `Read::Matched` / `item_id` binder IDs so repeated
-    /// instantiations never collide in the emitter. Charges all copied text
-    /// and vectors to the meter before cloning and enforces `MAX_DEPTH`.
+    /// Clones a checked compile-time default expression iteratively for a
+    /// call/constructor site at `span`, rewriting spans to the site and
+    /// allocating fresh internal `Read::Matched` / `item_id` binder IDs so
+    /// repeated instantiations never collide in the emitter. Charges all
+    /// copied text and vectors to the meter before cloning and enforces
+    /// `self.typing + depth <= MAX_DEPTH` without consuming call-stack frames.
     pub(super) fn instantiate_default_expr(&mut self, file: usize, expr: &out::Expr, span: Span) -> out::Expr {
-        let mut remap: HashMap<usize, usize> = HashMap::new();
-        let mut exceeded_depth = false;
-        match self.instantiate_default_inner(expr, span, 0, &mut remap, &mut exceeded_depth) {
-            Some(instantiated) => instantiated,
-            None => {
-                if exceeded_depth {
-                    let message = format!(
-                        "an expression or a type nests at most {} levels deep, and this one goes deeper",
-                        crate::limits::MAX_DEPTH
-                    );
-                    self.refuse(file, span, ids::LIMIT_DEPTH, message, ids::LIMIT_DEPTH.remedy());
-                }
-                poisoned(span)
-            }
+        let remaining = crate::limits::MAX_DEPTH.saturating_sub(self.typing);
+        if expr_depth_exceeds(self.meter, expr, remaining) {
+            let message = format!(
+                "an expression or a type nests at most {} levels deep, and this one goes deeper",
+                crate::limits::MAX_DEPTH
+            );
+            self.refuse(file, span, ids::LIMIT_DEPTH, message, ids::LIMIT_DEPTH.remedy());
+            return poisoned(span);
         }
+        if self.meter.out() {
+            return poisoned(span);
+        }
+        self.instantiate_default_iter(expr, span).unwrap_or_else(|| poisoned(span))
     }
 
-    fn instantiate_default_inner(
-        &mut self,
-        expr: &out::Expr,
-        span: Span,
-        depth: usize,
-        remap: &mut HashMap<usize, usize>,
-        exceeded_depth: &mut bool,
-    ) -> Option<out::Expr> {
-        if depth > crate::limits::MAX_DEPTH {
-            *exceeded_depth = true;
-            return None;
+    fn instantiate_default_iter(&mut self, root: &out::Expr, span: Span) -> Option<out::Expr> {
+        enum Step<'e> {
+            Visit(&'e out::Expr),
+            PushBinder { old_id: usize, new_id: usize },
+            PopBinder,
+            Template { ty: Ty, parts: Vec<Option<String>> },
+            List { ty: Ty, len: usize },
+            Field { ty: Ty, field: out::Field },
+            Index { ty: Ty },
+            Unwrap { ty: Ty },
+            Not { ty: Ty },
+            Negative { ty: Ty },
+            As { ty: Ty },
+            Given { ty: Ty, equal: bool },
+            Binary { ty: Ty, operator: syn::Operator },
+            If { ty: Ty },
+            Match { ty: Ty, cases: Vec<(out::Pattern, Option<usize>)> },
+            FnCall { ty: Ty, function: out::FunctionId, tos: Vec<out::To> },
+            ShapeCall { ty: Ty, shape: out::ShapeId, len: usize },
+            Valid { ty: Ty, shape: out::ShapeId },
+            Problem { ty: Ty, shape: out::ShapeId, field: usize },
+            Since { ty: Ty },
+            BuiltinLength { ty: Ty },
+            BuiltinAbs { ty: Ty },
+            BuiltinRound { ty: Ty, digits: Option<u8> },
+            BuiltinSum { ty: Ty, field: Option<String> },
+            BuiltinSortBy { ty: Ty, field: String, desc: bool },
+            BuiltinMap { ty: Ty, item_id: usize },
+            BuiltinFilter { ty: Ty, item_id: usize },
+            RouterPath { ty: Ty, route: usize, len: usize },
+            RouterChange { ty: Ty, change: out::Change, has_place: bool },
+            RouterTop { ty: Ty },
+            RouterDepth { ty: Ty },
+            RouterQuery { ty: Ty, name: String },
         }
-        if !self.meter.charge(1) {
-            return None;
-        }
-        let next_depth = depth.saturating_add(1);
-        let kind = match &expr.kind {
-            out::ExprKind::Number(n) => out::ExprKind::Number(*n),
-            out::ExprKind::Boolean(b) => out::ExprKind::Boolean(*b),
-            out::ExprKind::Text(s) => {
-                if !self.meter.charge(s.len().max(1)) {
-                    return None;
-                }
-                out::ExprKind::Text(s.clone())
+
+        let mut work: Vec<Step<'_>> = vec![Step::Visit(root)];
+        let mut vals: Vec<out::Expr> = Vec::new();
+        let mut remap: HashMap<usize, usize> = HashMap::new();
+        let mut saved_remaps: Vec<(usize, Option<usize>)> = Vec::new();
+
+        while let Some(step) = work.pop() {
+            if !self.meter.charge(1) {
+                return None;
             }
-            out::ExprKind::None => out::ExprKind::None,
-            out::ExprKind::Duration(d) => out::ExprKind::Duration(syn::Duration { span, count: d.count, unit: d.unit }),
-            out::ExprKind::Refused => out::ExprKind::Refused,
-            out::ExprKind::Template(parts) => {
-                let mut out_parts = Vec::new();
-                for part in self.meter.each(parts) {
-                    out_parts.push(match part {
-                        out::Part::Text(s) => {
-                            if !self.meter.charge(s.len().max(1)) {
-                                return None;
-                            }
-                            out::Part::Text(s.clone())
-                        }
-                        out::Part::Value(v) => out::Part::Value(self.instantiate_default_inner(v, span, next_depth, remap, exceeded_depth)?),
-                    });
+            match step {
+                Step::PushBinder { old_id, new_id } => {
+                    let prev = remap.insert(old_id, new_id);
+                    saved_remaps.push((old_id, prev));
                 }
-                if self.meter.out() {
-                    return None;
-                }
-                out::ExprKind::Template(out_parts)
-            }
-            out::ExprKind::List(items) => {
-                let mut out_items = Vec::new();
-                for item in self.meter.each(items) {
-                    out_items.push(self.instantiate_default_inner(item, span, next_depth, remap, exceeded_depth)?);
-                }
-                if self.meter.out() {
-                    return None;
-                }
-                out::ExprKind::List(out_items)
-            }
-            out::ExprKind::Read(read) => out::ExprKind::Read(match read {
-                out::Read::Matched(id) => out::Read::Matched(remap.get(id).copied().unwrap_or(*id)),
-                other => other.clone(),
-            }),
-            out::ExprKind::Field { of, field } => {
-                if let out::Field::Entry(out::EntryField::Param { name, at }) = field
-                    && !self.meter.charge(name.len().saturating_add(at.len()).max(1))
-                {
-                    return None;
-                }
-                out::ExprKind::Field {
-                    of: Box::new(self.instantiate_default_inner(of, span, next_depth, remap, exceeded_depth)?),
-                    field: field.clone(),
-                }
-            }
-            out::ExprKind::Index { of, index } => out::ExprKind::Index {
-                of: Box::new(self.instantiate_default_inner(of, span, next_depth, remap, exceeded_depth)?),
-                index: Box::new(self.instantiate_default_inner(index, span, next_depth, remap, exceeded_depth)?),
-            },
-            out::ExprKind::Unwrap(of) => out::ExprKind::Unwrap(Box::new(self.instantiate_default_inner(of, span, next_depth, remap, exceeded_depth)?)),
-            out::ExprKind::Not(of) => out::ExprKind::Not(Box::new(self.instantiate_default_inner(of, span, next_depth, remap, exceeded_depth)?)),
-            out::ExprKind::Negative(of) => out::ExprKind::Negative(Box::new(self.instantiate_default_inner(of, span, next_depth, remap, exceeded_depth)?)),
-            out::ExprKind::As(of) => out::ExprKind::As(Box::new(self.instantiate_default_inner(of, span, next_depth, remap, exceeded_depth)?)),
-            out::ExprKind::Given { value, equal } => out::ExprKind::Given {
-                value: Box::new(self.instantiate_default_inner(value, span, next_depth, remap, exceeded_depth)?),
-                equal: *equal,
-            },
-            out::ExprKind::Binary { operator, left, right } => out::ExprKind::Binary {
-                operator: *operator,
-                left: Box::new(self.instantiate_default_inner(left, span, next_depth, remap, exceeded_depth)?),
-                right: Box::new(self.instantiate_default_inner(right, span, next_depth, remap, exceeded_depth)?),
-            },
-            out::ExprKind::If { condition, then, otherwise } => out::ExprKind::If {
-                condition: Box::new(self.instantiate_default_inner(condition, span, next_depth, remap, exceeded_depth)?),
-                then: Box::new(self.instantiate_default_inner(then, span, next_depth, remap, exceeded_depth)?),
-                otherwise: Box::new(self.instantiate_default_inner(otherwise, span, next_depth, remap, exceeded_depth)?),
-            },
-            out::ExprKind::Match { value, cases } => {
-                let value = Box::new(self.instantiate_default_inner(value, span, next_depth, remap, exceeded_depth)?);
-                let mut out_cases = Vec::new();
-                for case in self.meter.each(cases) {
-                    if let out::Pattern::Enum { values, .. } = &case.pattern
-                        && !self.meter.charge(values.len().max(1))
-                    {
-                        return None;
-                    }
-                    let prev_and_new = case.declares.map(|old_id| {
-                        let new_id = self.matched.len();
-                        self.matched.push(None);
-                        (old_id, remap.insert(old_id, new_id), new_id)
-                    });
-                    let case_val = self.instantiate_default_inner(&case.value, span, next_depth, remap, exceeded_depth);
-                    if let Some((old_id, prev, _)) = prev_and_new {
+                Step::PopBinder => {
+                    if let Some((old_id, prev)) = saved_remaps.pop() {
                         match prev {
                             Some(old_mapped) => {
                                 remap.insert(old_id, old_mapped);
@@ -5488,145 +5436,400 @@ impl<'a> Checker<'a> {
                             }
                         }
                     }
-                    out_cases.push(out::Case {
-                        span,
-                        pattern: case.pattern.clone(),
-                        value: case_val?,
-                        declares: prev_and_new.map(|(_, _, new_id)| new_id),
-                    });
                 }
-                if self.meter.out() {
-                    return None;
-                }
-                out::ExprKind::Match { value, cases: out_cases }
-            }
-            out::ExprKind::Call(call) => out::ExprKind::Call(self.instantiate_default_call(call, span, next_depth, remap, exceeded_depth)?),
-        };
-        Some(out::Expr { span, ty: expr.ty.clone(), kind })
-    }
-
-    fn instantiate_default_call(
-        &mut self,
-        call: &out::Call,
-        span: Span,
-        depth: usize,
-        remap: &mut HashMap<usize, usize>,
-        exceeded_depth: &mut bool,
-    ) -> Option<out::Call> {
-        match call {
-            out::Call::Function { function, arguments } => {
-                let mut out_args = Vec::new();
-                for arg in self.meter.each(arguments) {
-                    out_args.push(out::Argument {
-                        span,
-                        to: arg.to.clone(),
-                        value: self.instantiate_default_inner(&arg.value, span, depth, remap, exceeded_depth)?,
-                    });
-                }
-                if self.meter.out() {
-                    return None;
-                }
-                Some(out::Call::Function { function: *function, arguments: out_args })
-            }
-            out::Call::Shape { shape, fields } => {
-                let mut out_fields = Vec::new();
-                for field in self.meter.each(fields) {
-                    out_fields.push(self.instantiate_default_inner(field, span, depth, remap, exceeded_depth)?);
-                }
-                if self.meter.out() {
-                    return None;
-                }
-                Some(out::Call::Shape { shape: *shape, fields: out_fields })
-            }
-            out::Call::Valid { shape, of } => Some(out::Call::Valid {
-                shape: *shape,
-                of: Box::new(self.instantiate_default_inner(of, span, depth, remap, exceeded_depth)?),
-            }),
-            out::Call::Problem { shape, field, of } => Some(out::Call::Problem {
-                shape: *shape,
-                field: *field,
-                of: Box::new(self.instantiate_default_inner(of, span, depth, remap, exceeded_depth)?),
-            }),
-            out::Call::BuiltinLength(of) => Some(out::Call::BuiltinLength(Box::new(self.instantiate_default_inner(of, span, depth, remap, exceeded_depth)?))),
-            out::Call::BuiltinAbs(of) => Some(out::Call::BuiltinAbs(Box::new(self.instantiate_default_inner(of, span, depth, remap, exceeded_depth)?))),
-            out::Call::BuiltinRound { value, digits } => Some(out::Call::BuiltinRound {
-                value: Box::new(self.instantiate_default_inner(value, span, depth, remap, exceeded_depth)?),
-                digits: *digits,
-            }),
-            out::Call::BuiltinSum { list, field } => {
-                if let Some(f) = field.as_ref()
-                    && !self.meter.charge(f.len().max(1))
-                {
-                    return None;
-                }
-                Some(out::Call::BuiltinSum {
-                    list: Box::new(self.instantiate_default_inner(list, span, depth, remap, exceeded_depth)?),
-                    field: field.clone(),
-                })
-            }
-            out::Call::BuiltinSortBy { list, field, desc } => {
-                if !self.meter.charge(field.len().max(1)) {
-                    return None;
-                }
-                Some(out::Call::BuiltinSortBy {
-                    list: Box::new(self.instantiate_default_inner(list, span, depth, remap, exceeded_depth)?),
-                    field: field.clone(),
-                    desc: *desc,
-                })
-            }
-            out::Call::BuiltinMap { list, item_id, body } => {
-                let list = Box::new(self.instantiate_default_inner(list, span, depth, remap, exceeded_depth)?);
-                let new_id = self.matched.len();
-                self.matched.push(None);
-                let prev = remap.insert(*item_id, new_id);
-                let body = self.instantiate_default_inner(body, span, depth, remap, exceeded_depth);
-                match prev {
-                    Some(old_mapped) => {
-                        remap.insert(*item_id, old_mapped);
+                Step::Visit(expr) => {
+                    let ty = expr.ty.clone();
+                    match &expr.kind {
+                        out::ExprKind::Number(n) => vals.push(out::Expr { span, ty, kind: out::ExprKind::Number(*n) }),
+                        out::ExprKind::Boolean(b) => vals.push(out::Expr { span, ty, kind: out::ExprKind::Boolean(*b) }),
+                        out::ExprKind::Text(s) => {
+                            if !self.meter.charge(s.len().max(1)) {
+                                return None;
+                            }
+                            vals.push(out::Expr { span, ty, kind: out::ExprKind::Text(s.clone()) });
+                        }
+                        out::ExprKind::None => vals.push(out::Expr { span, ty, kind: out::ExprKind::None }),
+                        out::ExprKind::Duration(d) => vals.push(out::Expr {
+                            span,
+                            ty,
+                            kind: out::ExprKind::Duration(syn::Duration { span, count: d.count, unit: d.unit }),
+                        }),
+                        out::ExprKind::Refused => vals.push(out::Expr { span, ty, kind: out::ExprKind::Refused }),
+                        out::ExprKind::Read(read) => {
+                            let kind = out::ExprKind::Read(match read {
+                                out::Read::Matched(id) => out::Read::Matched(remap.get(id).copied().unwrap_or(*id)),
+                                other => other.clone(),
+                            });
+                            vals.push(out::Expr { span, ty, kind });
+                        }
+                        out::ExprKind::Template(parts) => {
+                            let mut kinds = Vec::new();
+                            let mut exprs = Vec::new();
+                            for part in self.meter.each(parts) {
+                                match part {
+                                    out::Part::Text(s) => {
+                                        if !self.meter.charge(s.len().max(1)) {
+                                            return None;
+                                        }
+                                        kinds.push(Some(s.clone()));
+                                    }
+                                    out::Part::Value(v) => {
+                                        kinds.push(None);
+                                        exprs.push(v);
+                                    }
+                                }
+                            }
+                            if self.meter.out() {
+                                return None;
+                            }
+                            work.push(Step::Template { ty, parts: kinds });
+                            for v in self.meter.each(exprs.into_iter().rev()) {
+                                work.push(Step::Visit(v));
+                            }
+                        }
+                        out::ExprKind::List(items) => {
+                            work.push(Step::List { ty, len: items.len() });
+                            for item in self.meter.each(items.iter().rev()) {
+                                work.push(Step::Visit(item));
+                            }
+                        }
+                        out::ExprKind::Field { of, field } => {
+                            if let out::Field::Entry(out::EntryField::Param { name, at }) = field
+                                && !self.meter.charge(name.len().saturating_add(at.len()).max(1))
+                            {
+                                return None;
+                            }
+                            work.push(Step::Field { ty, field: field.clone() });
+                            work.push(Step::Visit(of));
+                        }
+                        out::ExprKind::Index { of, index } => {
+                            work.push(Step::Index { ty });
+                            work.push(Step::Visit(index));
+                            work.push(Step::Visit(of));
+                        }
+                        out::ExprKind::Unwrap(of) => {
+                            work.push(Step::Unwrap { ty });
+                            work.push(Step::Visit(of));
+                        }
+                        out::ExprKind::Not(of) => {
+                            work.push(Step::Not { ty });
+                            work.push(Step::Visit(of));
+                        }
+                        out::ExprKind::Negative(of) => {
+                            work.push(Step::Negative { ty });
+                            work.push(Step::Visit(of));
+                        }
+                        out::ExprKind::As(of) => {
+                            work.push(Step::As { ty });
+                            work.push(Step::Visit(of));
+                        }
+                        out::ExprKind::Given { value, equal } => {
+                            work.push(Step::Given { ty, equal: *equal });
+                            work.push(Step::Visit(value));
+                        }
+                        out::ExprKind::Binary { operator, left, right } => {
+                            work.push(Step::Binary { ty, operator: *operator });
+                            work.push(Step::Visit(right));
+                            work.push(Step::Visit(left));
+                        }
+                        out::ExprKind::If { condition, then, otherwise } => {
+                            work.push(Step::If { ty });
+                            work.push(Step::Visit(otherwise));
+                            work.push(Step::Visit(then));
+                            work.push(Step::Visit(condition));
+                        }
+                        out::ExprKind::Match { value, cases } => {
+                            let mut case_meta = Vec::new();
+                            let mut binders: Vec<Option<(usize, usize)>> = Vec::new();
+                            for case in self.meter.each(cases) {
+                                if let out::Pattern::Enum { values, .. } = &case.pattern
+                                    && !self.meter.charge(values.len().max(1))
+                                {
+                                    return None;
+                                }
+                                let new_bind = case.declares.map(|old_id| {
+                                    let new_id = self.matched.len();
+                                    self.matched.push(None);
+                                    (old_id, new_id)
+                                });
+                                case_meta.push((case.pattern.clone(), new_bind.map(|(_, id)| id)));
+                                binders.push(new_bind);
+                            }
+                            if self.meter.out() {
+                                return None;
+                            }
+                            work.push(Step::Match { ty, cases: case_meta });
+                            for (case, bind) in self.meter.each(cases.iter().zip(binders).rev()) {
+                                if let Some((old_id, new_id)) = bind {
+                                    work.push(Step::PopBinder);
+                                    work.push(Step::Visit(&case.value));
+                                    work.push(Step::PushBinder { old_id, new_id });
+                                } else {
+                                    work.push(Step::Visit(&case.value));
+                                }
+                            }
+                            work.push(Step::Visit(value));
+                        }
+                        out::ExprKind::Call(call) => match call {
+                            out::Call::Function { function, arguments } => {
+                                let mut tos = Vec::new();
+                                for arg in self.meter.each(arguments) {
+                                    tos.push(arg.to.clone());
+                                }
+                                if self.meter.out() {
+                                    return None;
+                                }
+                                work.push(Step::FnCall { ty, function: *function, tos });
+                                for arg in self.meter.each(arguments.iter().rev()) {
+                                    work.push(Step::Visit(&arg.value));
+                                }
+                            }
+                            out::Call::Shape { shape, fields } => {
+                                work.push(Step::ShapeCall { ty, shape: *shape, len: fields.len() });
+                                for f in self.meter.each(fields.iter().rev()) {
+                                    work.push(Step::Visit(f));
+                                }
+                            }
+                            out::Call::Valid { shape, of } => {
+                                work.push(Step::Valid { ty, shape: *shape });
+                                work.push(Step::Visit(of));
+                            }
+                            out::Call::Problem { shape, field, of } => {
+                                work.push(Step::Problem { ty, shape: *shape, field: *field });
+                                work.push(Step::Visit(of));
+                            }
+                            out::Call::Since(of) => {
+                                work.push(Step::Since { ty });
+                                work.push(Step::Visit(of));
+                            }
+                            out::Call::BuiltinLength(of) => {
+                                work.push(Step::BuiltinLength { ty });
+                                work.push(Step::Visit(of));
+                            }
+                            out::Call::BuiltinAbs(of) => {
+                                work.push(Step::BuiltinAbs { ty });
+                                work.push(Step::Visit(of));
+                            }
+                            out::Call::BuiltinRound { value, digits } => {
+                                work.push(Step::BuiltinRound { ty, digits: *digits });
+                                work.push(Step::Visit(value));
+                            }
+                            out::Call::BuiltinSum { list, field } => {
+                                if let Some(f) = field.as_ref()
+                                    && !self.meter.charge(f.len().max(1))
+                                {
+                                    return None;
+                                }
+                                work.push(Step::BuiltinSum { ty, field: field.clone() });
+                                work.push(Step::Visit(list));
+                            }
+                            out::Call::BuiltinSortBy { list, field, desc } => {
+                                if !self.meter.charge(field.len().max(1)) {
+                                    return None;
+                                }
+                                work.push(Step::BuiltinSortBy { ty, field: field.clone(), desc: *desc });
+                                work.push(Step::Visit(list));
+                            }
+                            out::Call::BuiltinMap { list, item_id, body } => {
+                                let new_id = self.matched.len();
+                                self.matched.push(None);
+                                work.push(Step::BuiltinMap { ty, item_id: new_id });
+                                work.push(Step::PopBinder);
+                                work.push(Step::Visit(body));
+                                work.push(Step::PushBinder { old_id: *item_id, new_id });
+                                work.push(Step::Visit(list));
+                            }
+                            out::Call::BuiltinFilter { list, item_id, body } => {
+                                let new_id = self.matched.len();
+                                self.matched.push(None);
+                                work.push(Step::BuiltinFilter { ty, item_id: new_id });
+                                work.push(Step::PopBinder);
+                                work.push(Step::Visit(body));
+                                work.push(Step::PushBinder { old_id: *item_id, new_id });
+                                work.push(Step::Visit(list));
+                            }
+                            out::Call::Router(out::RouterCall::Path { route, values }) => {
+                                work.push(Step::RouterPath { ty, route: *route, len: values.len() });
+                                for v in self.meter.each(values.iter().rev()) {
+                                    work.push(Step::Visit(v));
+                                }
+                            }
+                            out::Call::Router(out::RouterCall::Change { change, router, place }) => {
+                                work.push(Step::RouterChange { ty, change: *change, has_place: place.is_some() });
+                                if let Some(p) = place.as_deref() {
+                                    work.push(Step::Visit(p));
+                                }
+                                work.push(Step::Visit(router));
+                            }
+                            out::Call::Router(out::RouterCall::Top { router }) => {
+                                work.push(Step::RouterTop { ty });
+                                work.push(Step::Visit(router));
+                            }
+                            out::Call::Router(out::RouterCall::Depth { router }) => {
+                                work.push(Step::RouterDepth { ty });
+                                work.push(Step::Visit(router));
+                            }
+                            out::Call::Router(out::RouterCall::Query { entry, name }) => {
+                                if !self.meter.charge(name.len().max(1)) {
+                                    return None;
+                                }
+                                work.push(Step::RouterQuery { ty, name: name.clone() });
+                                work.push(Step::Visit(entry));
+                            }
+                            other => vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(other.clone()) }),
+                        },
                     }
-                    None => {
-                        remap.remove(item_id);
+                }
+                Step::Template { ty, parts } => {
+                    let val_count = self.meter.each(&parts).filter(|p| p.is_none()).count();
+                    let start = vals.len().checked_sub(val_count)?;
+                    let mut val_iter = vals.drain(start..); // unmetered: drained slice bounded by val_count already charged on Visit
+                    let mut out_parts = Vec::new();
+                    for part in self.meter.each(parts) {
+                        out_parts.push(match part {
+                            Some(s) => out::Part::Text(s),
+                            None => out::Part::Value(val_iter.next()?),
+                        });
                     }
+                    drop(val_iter);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Template(out_parts) });
                 }
-                Some(out::Call::BuiltinMap { list, item_id: new_id, body: Box::new(body?) })
-            }
-            out::Call::BuiltinFilter { list, item_id, body } => {
-                let list = Box::new(self.instantiate_default_inner(list, span, depth, remap, exceeded_depth)?);
-                let new_id = self.matched.len();
-                self.matched.push(None);
-                let prev = remap.insert(*item_id, new_id);
-                let body = self.instantiate_default_inner(body, span, depth, remap, exceeded_depth);
-                match prev {
-                    Some(old_mapped) => {
-                        remap.insert(*item_id, old_mapped);
+                Step::List { ty, len } => {
+                    let start = vals.len().checked_sub(len)?;
+                    let items: Vec<out::Expr> = vals.drain(start..).collect(); // unmetered: drained slice bounded by len already charged on Visit
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::List(items) });
+                }
+                Step::Field { ty, field } => {
+                    let of = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Field { of, field } });
+                }
+                Step::Index { ty } => {
+                    let index = Box::new(vals.pop()?);
+                    let of = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Index { of, index } });
+                }
+                Step::Unwrap { ty } => {
+                    let of = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Unwrap(of) });
+                }
+                Step::Not { ty } => {
+                    let of = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Not(of) });
+                }
+                Step::Negative { ty } => {
+                    let of = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Negative(of) });
+                }
+                Step::As { ty } => {
+                    let of = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::As(of) });
+                }
+                Step::Given { ty, equal } => {
+                    let value = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Given { value, equal } });
+                }
+                Step::Binary { ty, operator } => {
+                    let right = Box::new(vals.pop()?);
+                    let left = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Binary { operator, left, right } });
+                }
+                Step::If { ty } => {
+                    let otherwise = Box::new(vals.pop()?);
+                    let then = Box::new(vals.pop()?);
+                    let condition = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::If { condition, then, otherwise } });
+                }
+                Step::Match { ty, cases } => {
+                    let start = vals.len().checked_sub(cases.len())?;
+                    let case_vals: Vec<out::Expr> = vals.drain(start..).collect(); // unmetered: drained slice bounded by cases.len() already charged on Visit
+                    let subject = Box::new(vals.pop()?);
+                    let mut out_cases = Vec::new();
+                    for ((pattern, declares), value) in self.meter.each(cases.into_iter().zip(case_vals)) {
+                        out_cases.push(out::Case { span, pattern, value, declares });
                     }
-                    None => {
-                        remap.remove(item_id);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Match { value: subject, cases: out_cases } });
+                }
+                Step::FnCall { ty, function, tos } => {
+                    let start = vals.len().checked_sub(tos.len())?;
+                    let arg_vals: Vec<out::Expr> = vals.drain(start..).collect(); // unmetered: drained slice bounded by tos.len() already charged on Visit
+                    let mut out_args = Vec::new();
+                    for (to, value) in self.meter.each(tos.into_iter().zip(arg_vals)) {
+                        out_args.push(out::Argument { span, to, value });
                     }
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::Function { function, arguments: out_args }) });
                 }
-                Some(out::Call::BuiltinFilter { list, item_id: new_id, body: Box::new(body?) })
+                Step::ShapeCall { ty, shape, len } => {
+                    let start = vals.len().checked_sub(len)?;
+                    let fields: Vec<out::Expr> = vals.drain(start..).collect(); // unmetered: drained slice bounded by len already charged on Visit
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::Shape { shape, fields }) });
+                }
+                Step::Valid { ty, shape } => {
+                    let of = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::Valid { shape, of }) });
+                }
+                Step::Problem { ty, shape, field } => {
+                    let of = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::Problem { shape, field, of }) });
+                }
+                Step::Since { ty } => {
+                    let of = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::Since(of)) });
+                }
+                Step::BuiltinLength { ty } => {
+                    let of = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinLength(of)) });
+                }
+                Step::BuiltinAbs { ty } => {
+                    let of = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinAbs(of)) });
+                }
+                Step::BuiltinRound { ty, digits } => {
+                    let value = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinRound { value, digits }) });
+                }
+                Step::BuiltinSum { ty, field } => {
+                    let list = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinSum { list, field }) });
+                }
+                Step::BuiltinSortBy { ty, field, desc } => {
+                    let list = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinSortBy { list, field, desc }) });
+                }
+                Step::BuiltinMap { ty, item_id } => {
+                    let body = Box::new(vals.pop()?);
+                    let list = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinMap { list, item_id, body }) });
+                }
+                Step::BuiltinFilter { ty, item_id } => {
+                    let body = Box::new(vals.pop()?);
+                    let list = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::BuiltinFilter { list, item_id, body }) });
+                }
+                Step::RouterPath { ty, route, len } => {
+                    let start = vals.len().checked_sub(len)?;
+                    let values: Vec<out::Expr> = vals.drain(start..).collect(); // unmetered: drained slice bounded by len already charged on Visit
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::Router(out::RouterCall::Path { route, values })) });
+                }
+                Step::RouterChange { ty, change, has_place } => {
+                    let place = if has_place { Some(Box::new(vals.pop()?)) } else { None };
+                    let router = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::Router(out::RouterCall::Change { change, router, place })) });
+                }
+                Step::RouterTop { ty } => {
+                    let router = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::Router(out::RouterCall::Top { router })) });
+                }
+                Step::RouterDepth { ty } => {
+                    let router = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::Router(out::RouterCall::Depth { router })) });
+                }
+                Step::RouterQuery { ty, name } => {
+                    let entry = Box::new(vals.pop()?);
+                    vals.push(out::Expr { span, ty, kind: out::ExprKind::Call(out::Call::Router(out::RouterCall::Query { entry, name })) });
+                }
             }
-            out::Call::Router(out::RouterCall::Path { route, values }) => {
-                let mut out_vals = Vec::new();
-                for val in self.meter.each(values) {
-                    out_vals.push(self.instantiate_default_inner(val, span, depth, remap, exceeded_depth)?);
-                }
-                if self.meter.out() {
-                    return None;
-                }
-                Some(out::Call::Router(out::RouterCall::Path { route: *route, values: out_vals }))
-            }
-            out::Call::Router(out::RouterCall::Query { entry, name }) => {
-                if !self.meter.charge(name.len().max(1)) {
-                    return None;
-                }
-                Some(out::Call::Router(out::RouterCall::Query {
-                    entry: Box::new(self.instantiate_default_inner(entry, span, depth, remap, exceeded_depth)?),
-                    name: name.clone(),
-                }))
-            }
-            other => Some(other.clone()),
         }
+        vals.pop()
     }
 
     /// The answer type of a send or a source. A source answers any type a

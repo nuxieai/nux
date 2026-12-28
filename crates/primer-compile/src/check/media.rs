@@ -3217,9 +3217,9 @@ impl<'a> Checker<'a> {
                                     && let Some(checked_default) = decl.defaults.get(pos).and_then(Option::as_deref)
                                     && let Some(checked_proj) = self.resolve_syn_field_proj(&checked_default.ty, field_proj)
                                 {
-                                    self.collect_checked_expr_folder_pictures_projected(
+                                    self.collect_checked_default_folder_pictures(
                                         caller,
-                                        ExprOrigin::View,
+                                        decl.file,
                                         checked_default,
                                         checked_proj,
                                         out,
@@ -3250,10 +3250,11 @@ impl<'a> Checker<'a> {
                                     if !supplied.contains(field.name.text.as_str())
                                         && let Some(checked_default) = decl.defaults.get(idx).and_then(Option::as_deref)
                                     {
-                                        self.collect_checked_expr_folder_pictures(
+                                        self.collect_checked_default_folder_pictures(
                                             caller,
-                                            ExprOrigin::View,
+                                            decl.file,
                                             checked_default,
+                                            Vec::new(),
                                             out,
                                         );
                                     }
@@ -3854,6 +3855,32 @@ impl<'a> Checker<'a> {
             }
         }
         self.collect_checked_expr_seeds_folder_pictures(seeds, Some((component, state_idx, proj)), out);
+    }
+
+    /// Evaluates a checked compile-time fixed default expression (`prop` or
+    /// `shape` field default) with an empty `Env::default()` and collects
+    /// folder pictures along `proj` from the evaluated value, falling back to
+    /// structural collection if evaluation cannot produce a concrete value.
+    fn collect_checked_default_folder_pictures(
+        &self,
+        component: usize,
+        file: usize,
+        checked_default: &Expr,
+        proj: Vec<(usize, usize)>,
+        out: &mut BTreeSet<usize>,
+    ) {
+        let env = Env::default();
+        if let Ok(val) = self.eval_expr(&env, checked_default, file) {
+            self.collect_media_value_projected_folder_pictures(&val, &proj, 0, out);
+        } else {
+            self.collect_checked_expr_folder_pictures_projected(
+                component,
+                ExprOrigin::View,
+                checked_default,
+                proj,
+                out,
+            );
+        }
     }
 
     /// Walks one checked expression under `origin` (metered, cycle-safe) and
@@ -5782,21 +5809,30 @@ impl<'a> Checker<'a> {
             let prop_name = prop.name.text.as_str();
             let given = by_name.get(prop_name).copied();
             let default_expr = target_info.prop_syntax.get(prop_idx).and_then(|f| f.default.as_ref());
+            let checked_default = target_info.prop_defaults.get(prop_idx).and_then(Option::as_deref);
+            let eval_default = |prod_only: bool| -> Option<Vec<MediaValue>> {
+                if let Some(checked) = checked_default
+                    && let Ok(val) = self.eval_expr(&Env::default(), checked, target_info.file)
+                {
+                    return Some(vec![val]);
+                }
+                default_expr.and_then(|expr| {
+                    let mut empty_locals = Vec::new();
+                    self.eval_syn_media_expr(SynMediaScope::File(target_info.file), expr, &mut empty_locals, prod_only, 0)
+                        .map(|vals| {
+                            vals.into_iter()
+                                .map(|v| self.coerce_syn_media_value(&prop.ty, v, 0))
+                                .collect::<Vec<_>>()
+                        })
+                })
+            };
             let evaluated = match given {
                 Some(expr) => self.eval_syn_media_expr(scope, expr, &mut row_locals.all, false, 0).map(|vals| {
                     vals.into_iter()
                         .map(|v| self.coerce_syn_media_value(&prop.ty, v, 0))
                         .collect::<Vec<_>>()
                 }),
-                None if default_expr.is_some() => default_expr.and_then(|expr| {
-                    let mut empty_locals = Vec::new();
-                    self.eval_syn_media_expr(SynMediaScope::File(target_info.file), expr, &mut empty_locals, false, 0)
-                        .map(|vals| {
-                            vals.into_iter()
-                                .map(|v| self.coerce_syn_media_value(&prop.ty, v, 0))
-                                .collect::<Vec<_>>()
-                        })
-                }),
+                None if default_expr.is_some() => eval_default(false),
                 None if matches!(prop.ty, Ty::Optional(_)) => Some(vec![MediaValue::None]),
                 None => None,
             };
@@ -5811,15 +5847,7 @@ impl<'a> Checker<'a> {
                                     .map(|v| self.coerce_syn_media_value(&prop.ty, v, 0))
                                     .collect::<Vec<_>>()
                             }),
-                        None if default_expr.is_some() => default_expr.and_then(|expr| {
-                            let mut empty_locals = Vec::new();
-                            self.eval_syn_media_expr(SynMediaScope::File(target_info.file), expr, &mut empty_locals, true, 0)
-                                .map(|vals| {
-                                    vals.into_iter()
-                                        .map(|v| self.coerce_syn_media_value(&prop.ty, v, 0))
-                                        .collect::<Vec<_>>()
-                                })
-                        }),
+                        None if default_expr.is_some() => eval_default(true),
                         None if matches!(prop.ty, Ty::Optional(_)) => Some(vec![MediaValue::None]),
                         None => None,
                     }
@@ -5857,12 +5885,12 @@ impl<'a> Checker<'a> {
                                     &mut found_pics,
                                 );
                             } else if given.is_none()
-                                && let Some(checked_default) = target_info.prop_defaults.get(prop_idx).and_then(Option::as_deref)
+                                && let Some(checked) = checked_default
                             {
-                                self.collect_checked_expr_folder_pictures_projected(
+                                self.collect_checked_default_folder_pictures(
                                     target,
-                                    ExprOrigin::View,
-                                    checked_default,
+                                    target_info.file,
+                                    checked,
                                     checked_proj.clone(),
                                     &mut found_pics,
                                 );
@@ -5896,12 +5924,13 @@ impl<'a> Checker<'a> {
                                 &mut found_pics,
                             );
                         } else if given.is_none()
-                            && let Some(checked_default) = target_info.prop_defaults.get(prop_idx).and_then(Option::as_deref)
+                            && let Some(checked) = checked_default
                         {
-                            self.collect_checked_expr_folder_pictures(
+                            self.collect_checked_default_folder_pictures(
                                 target,
-                                ExprOrigin::View,
-                                checked_default,
+                                target_info.file,
+                                checked,
+                                Vec::new(),
                                 &mut found_pics,
                             );
                         }
@@ -6305,12 +6334,18 @@ impl<'a> Checker<'a> {
                                 .map(|v| self.coerce_syn_media_value(&field.ty, v, 0))
                                 .collect(),
                             None if default_expr.is_some() => {
-                                let default_expr = default_expr?;
-                                let mut empty_locals = Vec::new();
-                                self.eval_syn_media_expr(SynMediaScope::File(decl.file), default_expr, &mut empty_locals, prod_only, next_depth)?
-                                    .into_iter()
-                                    .map(|v| self.coerce_syn_media_value(&field.ty, v, 0))
-                                    .collect()
+                                if let Some(checked) = decl.defaults.get(field_idx).and_then(Option::as_deref)
+                                    && let Ok(val) = self.eval_expr(&Env::default(), checked, decl.file)
+                                {
+                                    vec![val]
+                                } else {
+                                    let default_expr = default_expr?;
+                                    let mut empty_locals = Vec::new();
+                                    self.eval_syn_media_expr(SynMediaScope::File(decl.file), default_expr, &mut empty_locals, prod_only, next_depth)?
+                                        .into_iter()
+                                        .map(|v| self.coerce_syn_media_value(&field.ty, v, 0))
+                                        .collect()
+                                }
                             }
                             None if matches!(field.ty, Ty::Optional(_)) => vec![MediaValue::None],
                             None => return None,
