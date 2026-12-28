@@ -3169,4 +3169,60 @@ component App
         !read_res.refusals.is_empty(),
         "tag field default syntax must be refused by reader"
     );
+
+    // 6. Enclosing expression depth + default depth > MAX_DEPTH refuses cleanly
+    //    with `limit.depth` on a 2 MiB thread instead of overflowing the stack.
+    let mut nested = String::from("fn id(n: number): number = n\n\n");
+    for i in 0..64 {
+        nested.push_str(&format!("shape S{i}\n"));
+        if i + 1 < 64 {
+            nested.push_str(&format!("  x: number = S{}().x\n\n", i + 1));
+        } else {
+            nested.push_str("  x: number = 1\n\n");
+        }
+    }
+    let mut call_chain = String::from("S0().x");
+    for _ in 0..50 {
+        call_chain = format!("id({call_chain})");
+    }
+    nested.push_str(&format!("component App\n  derive out = {call_chain}\n"));
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || support::refused(&[("main.pr", &nested)], "main"))
+        .expect("spawn 2MiB stack thread");
+    let nested_refused = handle.join().expect("checker must not overflow 2MiB stack");
+    assert!(
+        nested_refused.iter().any(|r| r.id == "limit.depth"),
+        "expected limit.depth for 50 nested id() + 64-shape default chain, got {nested_refused:#?}"
+    );
+
+    // 7. `case some(B)` shadowing must be scoped only to its own arm, never
+    //    hiding `B()` in the match subject or sibling arms.
+    let match_shadow_ok = r#"shape A
+  x: number = match B().y { case some(B) => B, case none => 0 }
+
+shape B
+  y: option<number> = 22
+
+component App
+  derive out = A().x
+"#;
+    let plan = compile(&[("main.pr", match_shadow_ok)], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("scoped match shadow should compile:\n{r:#?}"));
+    let state = State::new(&plan).expect("state init");
+    assert_eq!(state.derive(plan_derive(&plan, "out")), Some(&Value::number(22.0).unwrap()));
+
+    let match_shadow_cycle = r#"shape A
+  x: number = match helper() { case some(helper) => helper, case none => 0 }
+
+fn helper(): option<number> = some(A().x)
+
+component App
+  derive out = A().x
+"#;
+    let cycle_refused = support::refused(&[("main.pr", match_shadow_cycle)], "main");
+    assert!(
+        cycle_refused.iter().any(|r| r.id == "type.recursive_shape"),
+        "match arm shadowing must not hide function cycle in match subject, got {cycle_refused:#?}"
+    );
 }
