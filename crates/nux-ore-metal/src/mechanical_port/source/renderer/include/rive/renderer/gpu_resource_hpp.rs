@@ -630,6 +630,8 @@ pub unsafe trait GpuResourcePayload: Any {
 pub(crate) struct BufferInfo {
     size: u32,
     usage: BufferUsage,
+    native_backing_count: usize,
+    projected_backing_count_after_update: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -734,6 +736,8 @@ unsafe fn buffer_info<T: GpuResourcePayload + BufferApi>(base: NonNull<GPUResour
     BufferInfo {
         size: payload.size(),
         usage: payload.usage(),
+        native_backing_count: payload.nativeBackingCount().max(1),
+        projected_backing_count_after_update: payload.projectedBackingCountAfterUpdate().max(1),
     }
 }
 
@@ -1169,6 +1173,16 @@ impl AnyResourceHandle {
 
     pub fn usage(&self) -> Option<BufferUsage> {
         self.bufferInfo().map(|info| info.usage)
+    }
+
+    pub fn nativeBackingCount(&self) -> usize {
+        self.bufferInfo()
+            .map_or(1, |info| info.native_backing_count)
+    }
+
+    pub fn projectedBackingCountAfterUpdate(&self) -> usize {
+        self.bufferInfo()
+            .map_or(1, |info| info.projected_backing_count_after_update)
     }
 
     pub fn width(&self) -> Option<u32> {

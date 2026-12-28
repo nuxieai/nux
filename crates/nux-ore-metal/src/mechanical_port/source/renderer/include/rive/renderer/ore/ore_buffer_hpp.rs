@@ -28,6 +28,17 @@ pub trait BufferApi {
     fn usage(&self) -> BufferUsage;
     /// Updates exactly `size` bytes from the borrowed span.
     fn update(&self, data: &[u8], size: u32, offset: u32) -> Result<(), BufferUpdateError>;
+    /// Number of live native GPU backings currently owned by this buffer
+    /// (`m_pool.len()` on Metal/Vulkan/WebGPU; `1` on non-orphaning backends).
+    fn nativeBackingCount(&self) -> usize {
+        1
+    }
+    /// Projected native GPU backing count after one `update()` call (either
+    /// `nativeBackingCount()` when an existing completed backing can be reused,
+    /// or `nativeBackingCount() + 1` when `update()` will orphan a new backing).
+    fn projectedBackingCountAfterUpdate(&self) -> usize {
+        self.nativeBackingCount()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

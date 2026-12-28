@@ -192,6 +192,26 @@ impl BufferApi for BufferVulkan {
     ) -> Result<(), BufferUpdateError> {
         BufferVulkan::update(self, data, size, offset)
     }
+
+    fn nativeBackingCount(&self) -> usize {
+        unsafe { (&*self.m_pool.get()).len().max(1) }
+    }
+
+    fn projectedBackingCountAfterUpdate(&self) -> usize {
+        let pool = unsafe { &*self.m_pool.get() };
+        let len = pool.len().max(1);
+        if !self.m_boundSinceUpdate.get() || pool.is_empty() {
+            return len;
+        }
+        let safe = self.manager().safeFrameNumber();
+        let current = self.manager().currentFrameNumber();
+        let can_reuse = pool.iter().enumerate().any(|(index, backing)| {
+            index != self.m_currentIndex.get()
+                && backing.frameStamp <= safe
+                && backing.frameStamp < current
+        });
+        if can_reuse { len } else { len + 1 }
+    }
 }
 
 #[cfg(test)]

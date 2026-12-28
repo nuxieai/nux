@@ -103,6 +103,32 @@ pub(crate) fn update(
     Ok(())
 }
 
+pub(crate) fn nativeBackingCount(buffer: &BufferWGPU) -> usize {
+    let state = buffer
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.m_pool.len().max(1)
+}
+
+pub(crate) fn projectedBackingCountAfterUpdate(buffer: &BufferWGPU) -> usize {
+    let state = buffer
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let len = state.m_pool.len().max(1);
+    if !state.m_boundSinceUpdate {
+        return len;
+    }
+    let serial = context(&state).currentFrameSerial();
+    let can_reuse = state
+        .m_pool
+        .iter()
+        .enumerate()
+        .any(|(index, backing)| index != state.m_currentIndex && backing.frameStamp != serial);
+    if can_reuse { len } else { len + 1 }
+}
+
 pub(crate) const SOURCE_FUNCTION_COUNT: usize = 3;
 pub(crate) const SOURCE_LOOP_COUNT: usize = 1;
 pub(crate) const SOURCE_CREATE_BUFFER_CALL_COUNT: usize = 1;

@@ -168,6 +168,22 @@ impl BufferApi for BufferMetal {
     fn update(&self, data: &[u8], size: u32, offset: u32) -> Result<(), BufferUpdateError> {
         BufferMetal::update(self, data, size, offset)
     }
+
+    fn nativeBackingCount(&self) -> usize {
+        self.lockState().m_pool.len().max(1)
+    }
+
+    fn projectedBackingCountAfterUpdate(&self) -> usize {
+        let state = self.lockState();
+        let len = state.m_pool.len().max(1);
+        if !state.m_boundSinceUpdate {
+            return len;
+        }
+        let can_reuse = state.m_pool.iter().enumerate().any(|(i, b)| {
+            i != state.m_currentIndex && self.m_contextState.isSerialComplete(b.serial)
+        });
+        if can_reuse { len } else { len + 1 }
+    }
 }
 
 // } // namespace rive::ore
