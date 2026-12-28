@@ -234,16 +234,13 @@ impl<'a> Expected<'a> {
     }
 
     /// Whether the place takes a plain value where its type is an option,
-    /// as the value it holds: a parameter a library declares (`shipped`
-    /// says which files are libraries), and what a test gives or expects.
-    /// Everywhere else such a value is written `some(…)`
-    /// (`option.value_needed`).
-    pub(super) fn takes_plain(&self, shipped: &dyn Fn(usize) -> bool) -> bool {
-        match self.why {
-            Why::Set(Set::Parameter(_)) => self.declared.is_some_and(|declared| shipped(declared.file)),
-            Why::Set(Set::Resource | Set::Answer { .. } | Set::Sent { .. } | Set::Called { .. } | Set::Expect { .. }) | Why::Plain(Plain::Given) => true,
-            _ => false,
-        }
+    /// lifting `T` to `some(T)`: every declared value-supply site (`props`,
+    /// `shape` fields, `fn`/`source`/`send`/`action`/`operation` arguments &
+    /// returns, `state` initializers, action assignments, and test fixtures).
+    /// Equality comparisons (`option == T`) and untyped `agree()` sites
+    /// remain strict (`option.value_needed`).
+    pub(super) fn takes_plain(&self, _shipped: &dyn Fn(usize) -> bool) -> bool {
+        matches!(self.why, Why::Set(_) | Why::Plain(Plain::Given))
     }
 }
 

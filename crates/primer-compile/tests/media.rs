@@ -4927,3 +4927,65 @@ component App
         "expected all three widened enum match prompts to expand, got {prompts:?}"
     );
 }
+
+#[test]
+fn prop_and_shape_shorthand_and_defaults_propagate_into_publish_time_media() {
+    let source = r#"use picture, Picture from "nuxie/media"
+
+shape StyleSpec
+  mood: enum<"calm", "bold"> = "calm"
+  suffix: string = "poster"
+
+routes nav
+  home "/"
+
+component App
+  state mood: enum<"calm", "bold"> = "bold"
+  derive spec = StyleSpec(mood)
+  derive default_spec = StyleSpec()
+  resource art_a = picture(model="xai/grok-imagine-image-2.0", prompt=`${spec.mood} ${spec.suffix}`)
+  resource art_b = picture(model="xai/grok-imagine-image-2.0", prompt=`${default_spec.mood} ${default_spec.suffix}`)
+
+  view
+    for e in stack(nav) key=e.id
+      Gallery(art_a, art_b)
+
+component Gallery
+  props
+    art_a: Picture
+    art_b: Picture
+    fallback_img: string = "assets/fallback.png"
+
+  view
+    column
+      image art_a.address width=120 height=120
+      image art_b.address width=120 height=120
+      image fallback_img width=120 height=120
+"#;
+    let files = [("main.pr", source)];
+    let assets = [Asset {
+        path: "assets/fallback.png",
+        kind: AssetKind::Picture { width: 120, height: 120 },
+        bytes: 1024,
+    }];
+    let checked = check_in_with_media(&files, &assets, &[], &[], "main")
+        .unwrap_or_else(|r| panic!("Wave 2 media test failed:\n{}", r.text(&files)));
+    let prompts: std::collections::BTreeSet<String> = checked
+        .media_steps
+        .iter()
+        .filter_map(|step| step.prompt.clone())
+        .collect();
+    assert!(
+        prompts.contains("calm poster") && prompts.contains("bold poster"),
+        "expected both calm poster and bold poster, got {prompts:?}"
+    );
+    let host = emit_for_host(&checked, &files, &HEADER).expect("emit host");
+    assert!(
+        host.scene
+            .assets
+            .iter()
+            .any(|a| matches!(a, primer_plan::SceneAsset::Picture { path, .. } if path == "assets/fallback.png")),
+        "default folder image prop must be bundled into scene.assets: {:?}",
+        host.scene.assets
+    );
+}

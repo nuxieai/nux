@@ -2794,10 +2794,12 @@ impl Reader<'_> {
                 }
                 let mut cursor = start(line)?;
                 let field = cursor.field()?;
+                let default = if cursor.eat(words::EQUALS) { Some(cursor.expression()?) } else { None };
                 let written = if rules { cursor.rules()? } else { Vec::new() };
                 cursor.finish()?;
                 childless(line, "a field")?;
-                Ok(Field { rules: written, comments: noted(line), ..field })
+                let span = Span::new(field.span.start, cursor.here());
+                Ok(Field { span, default, rules: written, comments: noted(line), ..field })
             })();
             let as_field = written_as_field(line);
             if let Some((start, id)) = held.filter(|_| as_field || declares(&line.text)) {

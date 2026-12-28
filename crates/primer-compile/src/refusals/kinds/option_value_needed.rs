@@ -11,7 +11,7 @@ pub(crate) const WRITTEN: &[&str] = &["ValueNeeded", "ComparedNeedsSome"];
 pub const OPTION_VALUE_NEEDED: Kind = Kind {
     id: "option.value_needed",
     unit: Unit::Place,
-    rule: "A value goes in an `option<T>` written `some(value)`, and an option is compared with `some(value)` or `none`: `picked = some(\"annual\")`, `picked == some(\"annual\")`.",
+    rule: "An `option<T>` is compared with `some(value)` or `none`, and plain values beside an option in an untyped list, `if`, or `match` are written `some(value)`: `picked == some(\"annual\")`.",
     fix: "Write the value as `some(value)`.",
     wrong: wrong(main!("\
 component App

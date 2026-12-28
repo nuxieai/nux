@@ -9,8 +9,8 @@ pub(crate) const WRITTEN: &[&str] = &["RowNeedsOne", "RowNeedsMany"];
 pub const ROUTE_PROP_NOT_GIVEN: Kind = Kind {
     id: "route.prop_not_given",
     unit: Unit::Place,
-    rule: "A row of the stack gives every prop of its component, by name, so each prop is supplied exactly once.",
-    fix: "Give it on the row. A row of the stack gives every prop of its component.",
+    rule: "A row of the stack gives every required prop of its component (those without `= default` or `option<T>`), by `name=value` or shorthand `name`.",
+    fix: "Give it on the row, or declare a default on the prop.",
     wrong: wrong(main!("\
 routes nav
   home \"/\"

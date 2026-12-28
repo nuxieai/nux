@@ -4713,3 +4713,59 @@ component Home
         bundle.module_js
     );
 }
+
+#[test]
+fn wave2_shorthand_defaults_and_optional_auto_wrapping_emit_web_dom_js() {
+    let main_pr = r#"type Tone = enum<"neutral", "accent">
+
+shape CardConfig
+  title: string = "Untitled"
+  tone: Tone = "neutral"
+  subtitle: option<string>
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state tone: Tone = "accent"
+  state selected: option<string> = "starter"
+  derive cfg = CardConfig(tone, subtitle="Popular")
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action pick
+    selected = "pro"
+
+  view
+    for e in stack(nav) key=e.id
+      Home(cfg, pick)
+
+component Home
+  props
+    cfg: CardConfig
+    pick: action
+    badge: string = "New"
+    note: option<string>
+
+  view
+    column
+      text cfg.title
+      text badge
+      text (note ?? cfg.subtitle ?? "Empty")
+      button press=pick
+        text "Select"
+"#;
+    let plan = compile_source(&[("main.pr", main_pr)], "main");
+    let bundle = compile_plan(&plan).expect("compile Wave 2 web-dom bundle");
+    assert!(
+        bundle.module_js.contains("\"Untitled\"") && bundle.module_js.contains("\"New\""),
+        "expected materialized default literals in web-dom JS:\n{}",
+        bundle.module_js
+    );
+}

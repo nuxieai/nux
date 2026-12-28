@@ -708,7 +708,7 @@ fn place(by: Written) -> Case {
             &["match size { case \"small\" => 1, case \"large\" => 2 }".into()],
         )
         .into(),
-        W::ValueNeeded => Row::main("option.value_needed", line("maybe = 2")).or(&[("maybe = 2", "maybe = some(2)")]).into(),
+        W::ValueNeeded => derive_row("option.value_needed", "true ? 2 : none", &["true ? some(2) : none".into()]).into(),
         W::ComparedNeedsSome => derive_row("option.value_needed", "maybe == 2", &["maybe == some(2)".into()]).into(),
         W::ListIndex => Case::Rows(vec![
             derive_row("list.index", "names[0]", &["first(names)".into()]).what("at 0"),

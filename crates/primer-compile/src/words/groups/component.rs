@@ -119,7 +119,7 @@ pub(crate) const PER: &str = "per";
 pub(crate) const HOST_EVENT_MARK: &str = "$";
 
 pub(crate) const WORDS: &[Word] = &[
-    word(PROPS, Place::Component, "Lists what a component is handed, one `name: type` line each, which the row of the stack or the use that shows it gives.", HELLO),
+    word(PROPS, Place::Component, "Lists inputs a component receives, one `name: type` (or `name: type = default`) line each; `option<T>` props default to `none`.", HELLO),
     word(STATE, Place::Component, "Declares a value the component holds, starting at the value after `=`; only an action of the component writes it.", STREAK),
     word(DERIVE, Place::Component, "Declares a value worked out from others; nothing writes it, and it follows what it reads.", STREAK),
     word(ACTION, Place::Component, "Declares an action: the lines beneath it run when a tap, an `on` line, a task or a mutation's `then` runs it.", HELLO),

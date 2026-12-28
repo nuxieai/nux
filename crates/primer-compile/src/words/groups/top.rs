@@ -128,7 +128,7 @@ pub(crate) const WORDS: &[Word] = &[
         "A row of `routes` named so is shown for an opened link's address that matches no route; its path has no parameters: `notfound \"/notfound\"`.",
         NAVIGATED,
     ),
-    word(SHAPE, Place::Top, "Declares a shape: a record whose fields are the `name: type` lines beneath it.", STREAK),
+    word(SHAPE, Place::Top, "Declares a record shape whose fields are `name: type` (or `name: type = default`) lines; `option<T>` fields default to `none`.", STREAK),
     word(TYPE, Place::Top, "Declares a structural compile-time alias for a type: `type Status = enum<\"draft\", \"running\">`.", TYPE_ALIASES_AND_COALESCE),
     word(RESOURCE, Place::Top, "Declares a host resource with `needs`: `resource year: Year  needs server` or `needs client`.", HOST),
     word(SEND, Place::Top, "Declares a host call or server step block: `send log(name: string, props?)  needs server`; `: Type` gives its answer.", HOST),
