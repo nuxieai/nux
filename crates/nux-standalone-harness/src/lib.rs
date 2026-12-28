@@ -25,8 +25,9 @@ mod runner;
 
 pub use engine::{Engine, Fired, Made, Node, Scene};
 pub use explore::{
-    DEFAULT_MAX_BRANCHES, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ENUM_OUTCOMES, ExploreFinding,
-    ExploreFindingKind, ExploreOptions, ExploreReport, StoryExploreReport, explore_folder,
+    DEFAULT_MAX_BRANCHES, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ENUM_OUTCOMES, ExploreCategory,
+    ExploreCounts, ExploreFinding, ExploreFindingKind, ExploreOptions, ExploreReport,
+    ExploreSeverity, ExploreTrigger, StoryExploreReport, explore_folder,
     explore_folder_with_replayer, synthetic_repro_path,
 };
 pub use properties::{

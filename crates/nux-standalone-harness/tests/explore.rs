@@ -4,7 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 use nux_standalone_harness::{
-    ExploreFindingKind, ExploreOptions, explore_folder, test_folder,
+    ExploreCategory, ExploreFindingKind, ExploreOptions, ExploreSeverity, ExploreTrigger,
+    explore_folder, test_folder,
 };
 use primer_compile::Header;
 use primer_folder::{Compiled, Folder, ROOT, compile, passed};
@@ -1254,5 +1255,678 @@ component PlanRow
         "repro must preserve `in` and `key=` selectors:\n{}",
         stuck.repro_test
     );
+}
+
+/// Per-branch `"offline"`/`"timeout"` code collapse: when both codes fail silently
+/// on the same dispatched call, ONE finding is emitted with `codes: ["offline", "timeout"]`;
+/// when `"offline"` is handled explicitly via `failure(m)?.code == "offline"`, only
+/// `codes: ["timeout"]` is emitted with a `"timeout"` repro.
+#[test]
+fn offline_and_timeout_collapse_and_split_when_only_one_is_silent() {
+    let both_silent = r#"
+use product, purchase, Purchase from "nux/store"
+
+routes nav
+  paywall "/"
+
+event client opened()
+
+component App
+  resource yearly = product(ios="app.yearly")
+  mutation order: Purchase then on_done
+  state unlocked = false
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("paywall"))
+
+  action buy
+    send order = purchase(yearly)
+
+  action on_done(result: Purchase)
+    if result.status == "completed"
+      unlocked = true
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "paywall"
+        Paywall(buy=buy)
+
+component Paywall
+  props
+    buy: action
+
+  view
+    column
+      text "Upgrade"
+      button id="buy" press=buy
+        text "Buy"
+"#;
+    let test_pr = r#"
+test "buy completes"
+  given yearly.id = "app.yearly"
+  event opened
+  tap "buy"
+  purchase answers status="completed"
+  expect state unlocked == true
+"#;
+    let files = [("main.pr", both_silent), ("main.test.pr", test_pr)];
+    let built = compile_and_assert_passing(&files);
+    let report = explore_folder(&built, &files, ROOT, None, ExploreOptions::default());
+
+    let silent_mutations: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.category == ExploreCategory::SilentMutationFailure)
+        .collect();
+    assert_eq!(
+        silent_mutations.len(),
+        1,
+        "offline and timeout on the same call must collapse into 1 finding, got: {:#?}",
+        silent_mutations
+    );
+    let f = silent_mutations[0];
+    assert_eq!(f.severity, ExploreSeverity::Error);
+    assert_eq!(f.trigger, ExploreTrigger::UserAction);
+    assert_eq!(f.codes, vec!["offline".to_owned(), "timeout".to_owned()]);
+    assert!(f.repro_verified);
+    assert!(f.repro_test.contains("purchase fails \"offline\""));
+
+    // Now handle ONLY "offline" reactively via `failure(order)?.code == "offline"`.
+    let offline_handled_timeout_silent = r#"
+use product, purchase, Purchase from "nux/store"
+
+routes nav
+  paywall "/"
+
+event client opened()
+
+component App
+  resource yearly = product(ios="app.yearly")
+  mutation order: Purchase then on_done
+  state unlocked = false
+  derive offline_msg = match failure(order) { case some(f) => f.code == "offline" ? "No internet" : "", case none => "" }
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("paywall"))
+
+  action buy
+    send order = purchase(yearly)
+
+  action on_done(result: Purchase)
+    if result.status == "completed"
+      unlocked = true
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "paywall"
+        Paywall(msg=offline_msg, buy=buy)
+
+component Paywall
+  props
+    msg: string
+    buy: action
+
+  view
+    column
+      text "Upgrade"
+      if msg != ""
+        text msg id="err"
+      button id="buy" press=buy
+        text "Buy"
+"#;
+    let files2 = [
+        ("main.pr", offline_handled_timeout_silent),
+        ("main.test.pr", test_pr),
+    ];
+    let built2 = compile_and_assert_passing(&files2);
+    let report2 = explore_folder(&built2, &files2, ROOT, None, ExploreOptions::default());
+    let silent2: Vec<_> = report2
+        .findings
+        .iter()
+        .filter(|f| f.category == ExploreCategory::SilentMutationFailure)
+        .collect();
+    assert_eq!(
+        silent2.len(),
+        1,
+        "only timeout should remain silent, got: {:#?}",
+        silent2
+    );
+    assert_eq!(silent2[0].codes, vec!["timeout".to_owned()]);
+    assert!(silent2[0].repro_verified);
+    assert!(silent2[0].repro_test.contains("purchase fails \"timeout\""));
+}
+
+/// Passing route-only story whose initial resource supplies ALL visible text on
+/// the active screen (with NO `pending(read)` binding and NO `answers` in the story)
+/// must still be classified as a `warning` (`blocking_read_failure`).
+#[test]
+fn route_only_blocking_initial_read_without_pending_binding_emits_warning() {
+    let main_pr = r#"
+shape Profile
+  name: string
+
+source load_profile(): Profile  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource profile = load_profile()
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(name=profile.name)
+
+component Home
+  props
+    name: string
+
+  view
+    column
+      text name id="name"
+"#;
+    let test_pr = r#"
+test "opens home route"
+  event opened
+  expect route home
+"#;
+    let files = [("main.pr", main_pr), ("main.test.pr", test_pr)];
+    let built = compile_and_assert_passing(&files);
+    let report = explore_folder(&built, &files, ROOT, None, ExploreOptions::default());
+
+    assert_eq!(report.findings.len(), 1, "expected 1 blocking read finding: {:#?}", report.findings);
+    let f = &report.findings[0];
+    assert_eq!(f.severity, ExploreSeverity::Warning);
+    assert_eq!(f.category, ExploreCategory::BlockingReadFailure);
+    assert_eq!(f.trigger, ExploreTrigger::BackgroundRead);
+    assert_eq!(f.codes, vec!["offline".to_owned(), "timeout".to_owned()]);
+    assert!(f.summary.contains("no visible text"), "summary should name heuristic: {}", f.summary);
+    assert!(f.repro_verified);
+    assert!(report.has_findings_at_or_above(ExploreSeverity::Warning));
+    assert!(!report.has_findings_at_or_above(ExploreSeverity::Error));
+}
+
+/// When a resource fails silently and static heading text stays visible, but EVERY
+/// interactive control on the active top screen is disabled, classify as `warning`
+/// (`blocking_read_failure`) rather than `info`.
+#[test]
+fn all_disabled_controls_on_read_failure_emits_blocking_warning() {
+    let main_pr = r#"
+use product from "nux/store"
+
+routes nav
+  offer "/"
+
+event client opened()
+
+component App
+  resource yearly = product(ios="app.yearly")
+  state tapped = false
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("offer"))
+
+  action buy
+    tapped = true
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "offer"
+        Offer(ready=yearly.price != "", buy=buy)
+
+component Offer
+  props
+    ready: boolean
+    buy: action
+
+  view
+    column
+      text "Choose a plan"
+      button id="buy" disabled=(not ready) press=buy
+        text "Subscribe"
+"#;
+    let test_pr = r#"
+test "offer opens"
+  event opened
+  expect route offer
+"#;
+    let files = [("main.pr", main_pr), ("main.test.pr", test_pr)];
+    let built = compile_and_assert_passing(&files);
+    let report = explore_folder(&built, &files, ROOT, None, ExploreOptions::default());
+
+    assert_eq!(report.findings.len(), 1, "expected 1 blocking read finding: {:#?}", report.findings);
+    let f = &report.findings[0];
+    assert_eq!(f.severity, ExploreSeverity::Warning);
+    assert_eq!(f.category, ExploreCategory::BlockingReadFailure);
+    assert!(
+        f.summary.contains("all interactive controls on the active screen are disabled"),
+        "summary should explain disabled controls: {}",
+        f.summary
+    );
+}
+
+/// Quiet background read with fallback text and usable controls emits `info`
+/// (`quiet_background_read`) and does NOT trip `has_findings_at_or_above(Warning)`.
+#[test]
+fn quiet_background_read_with_fallback_ui_emits_info_advisory() {
+    let main_pr = r#"
+use product from "nux/store"
+
+routes nav
+  offer "/"
+
+event client opened()
+
+component App
+  resource yearly = product(ios="app.yearly")
+  state picked = false
+  derive price = yearly.price == "" ? "$49.99" : yearly.price
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("offer"))
+
+  action choose
+    picked = true
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "offer"
+        Offer(price=price, choose=choose)
+
+component Offer
+  props
+    price: string
+    choose: action
+
+  view
+    column
+      text price id="price"
+      button id="choose" press=choose
+        text "Continue"
+"#;
+    let test_pr = r#"
+test "product price loads"
+  event opened
+  product answers id="app.yearly" title="Yearly" price="$59.99" period="year" per_month="$4.99" owned=false offer=none offer_period=none offer_units=none offer_periods=none offer_price=none offer_eligible=none
+  expect text "price" == "$59.99"
+"#;
+    let files = [("main.pr", main_pr), ("main.test.pr", test_pr)];
+    let built = compile_and_assert_passing(&files);
+    let report = explore_folder(&built, &files, ROOT, None, ExploreOptions::default());
+
+    assert_eq!(report.findings.len(), 1, "expected 1 collapsed info finding: {:#?}", report.findings);
+    let f = &report.findings[0];
+    assert_eq!(f.severity, ExploreSeverity::Info);
+    assert_eq!(f.category, ExploreCategory::QuietBackgroundRead);
+    assert_eq!(f.trigger, ExploreTrigger::BackgroundRead);
+    assert_eq!(f.codes, vec!["offline".to_owned(), "timeout".to_owned()]);
+    assert!(!report.has_findings_at_or_above(ExploreSeverity::Warning));
+    assert!(report.has_findings_at_or_above(ExploreSeverity::Info));
+    let counts = report.counts();
+    assert_eq!((counts.error, counts.warning, counts.info), (0, 0, 1));
+}
+
+/// Direct non-tap user refresh (e.g. `type` / `change=`) emits `warning`
+/// (`blocking_read_failure`), whereas an automatic follow-up read dispatched from
+/// a mutation `then`/`else` handler at `depth > 0` with fallback UI emits `info`
+/// (`quiet_background_read`).
+#[test]
+fn direct_non_tap_user_refresh_emits_warning_while_automatic_followup_read_emits_info() {
+    let direct_refresh_pr = r#"
+shape Feed
+  headline: string
+
+source load_feed(q: string): Feed  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state query = "top"
+  resource feed = load_feed(q=query)
+  derive title = feed.headline == "" ? "Fallback headline" : feed.headline
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action search(next: string)
+    query = next
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(title=title, query=query, search=search)
+
+component Home
+  props
+    title: string
+    query: string
+    search: action(string)
+
+  view
+    column
+      text title id="title"
+      input id="query" label="Search" value=query change=search
+"#;
+    let direct_test = r#"
+test "typing refreshes feed"
+  event opened
+  load_feed answers headline="Initial"
+  type "query" "sports"
+  load_feed answers headline="Sports"
+  expect text "title" == "Sports"
+"#;
+    let files1 = [("main.pr", direct_refresh_pr), ("main.test.pr", direct_test)];
+    let built1 = compile_and_assert_passing(&files1);
+    let report1 = explore_folder(&built1, &files1, ROOT, None, ExploreOptions::default());
+
+    assert!(
+        report1.findings.iter().any(|f| {
+            f.severity == ExploreSeverity::Info
+                && f.category == ExploreCategory::QuietBackgroundRead
+                && f.trigger == ExploreTrigger::BackgroundRead
+        }),
+        "initial load with fallback text should be quiet info advisory: {:#?}",
+        report1.findings
+    );
+    assert!(
+        report1.findings.iter().any(|f| {
+            f.severity == ExploreSeverity::Warning
+                && f.category == ExploreCategory::BlockingReadFailure
+                && f.trigger == ExploreTrigger::UserAction
+                && f.summary.contains("direct user refresh")
+        }),
+        "direct non-tap `type` refresh must be classified as warning blocking_read_failure: {:#?}",
+        report1.findings
+    );
+
+    // Automatic follow-up read dispatched from `else` handler (`depth == 1`) while
+    // the screen retains fallback content and enabled controls -> `info`, NOT `warning`.
+    let followup_read_pr = r#"
+shape Feed
+  headline: string
+
+shape SaveResult
+  ok: boolean
+
+source load_feed(): Feed  needs client
+send save_item(): SaveResult  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  resource feed = load_feed()
+  mutation saving: SaveResult then saved else save_failed
+  state notice = ""
+  derive title = feed.headline == "" ? "Fallback" : feed.headline
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action submit
+    send saving = save_item()
+
+  action saved(r: SaveResult)
+    notice = "Saved"
+
+  action save_failed(err: Failure)
+    notice = "Could not save"
+    refresh feed
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(title=title, notice=notice, submit=submit)
+
+component Home
+  props
+    title: string
+    notice: string
+    submit: action
+
+  view
+    column
+      text title id="title"
+      if notice != ""
+        text notice id="notice"
+      button id="save" press=submit
+        text "Save"
+"#;
+    let followup_test = r#"
+test "save succeeds"
+  event opened
+  load_feed answers headline="Loaded"
+  tap "save"
+  save_item answers ok=true
+  expect text "notice" == "Saved"
+"#;
+    let files2 = [("main.pr", followup_read_pr), ("main.test.pr", followup_test)];
+    let built2 = compile_and_assert_passing(&files2);
+    let report2 = explore_folder(&built2, &files2, ROOT, None, ExploreOptions::default());
+
+    let depth1_reads: Vec<_> = report2
+        .findings
+        .iter()
+        .filter(|f| f.depth == 1)
+        .collect();
+    assert!(
+        !depth1_reads.is_empty(),
+        "expected depth-1 follow-up refresh read to be explored: {:#?}",
+        report2.findings
+    );
+    assert!(
+        depth1_reads.iter().all(|f| {
+            f.severity == ExploreSeverity::Info
+                && f.category == ExploreCategory::QuietBackgroundRead
+                && f.trigger == ExploreTrigger::BackgroundRead
+        }),
+        "non-blocking automatic follow-up refresh read at depth > 0 must be `info`, not `warning`: {:#?}",
+        depth1_reads
+    );
+}
+
+/// Separate causal recovery branches at `depth == 1` dispatching the same follow-up
+/// extern must NOT be conflated by deduplication.
+#[test]
+fn separate_recovery_branches_do_not_conflate_followup_findings() {
+    let main_pr = r#"
+shape FirstOutcome
+  status: enum<"a", "b">
+
+shape FallbackOutcome
+  ok: boolean
+
+send first(): FirstOutcome  needs client
+send fallback(): FallbackOutcome  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  mutation m1: FirstOutcome then on_first else on_first_fail
+  mutation m2: FallbackOutcome then on_fallback
+  state msg = ""
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action go
+    send m1 = first()
+
+  action on_first(res: FirstOutcome)
+    if res.status == "a"
+      msg = "branch_a"
+      send m2 = fallback()
+    else
+      msg = "branch_b"
+      send m2 = fallback()
+
+  action on_first_fail(err: Failure)
+    msg = "failed"
+
+  action on_fallback(res: FallbackOutcome)
+    msg = "recovered"
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(msg=msg, go=go)
+
+component Home
+  props
+    msg: string
+    go: action
+
+  view
+    column
+      text msg id="msg"
+      button id="go" press=go
+        text "Go"
+"#;
+    let test_pr = r#"
+test "first runs fallback"
+  event opened
+  tap "go"
+  first answers status="a"
+  fallback answers ok=true
+  expect state msg == "recovered"
+"#;
+    let files = [("main.pr", main_pr), ("main.test.pr", test_pr)];
+    let built = compile_and_assert_passing(&files);
+    let report = explore_folder(&built, &files, ROOT, None, ExploreOptions::default());
+
+    let fallback_findings: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| {
+            f.depth == 1
+                && matches!(
+                    &f.kind,
+                    ExploreFindingKind::SilentTransportFailure { extern_name, .. }
+                    if extern_name == "fallback"
+                )
+        })
+        .collect();
+    assert_eq!(
+        fallback_findings.len(),
+        2,
+        "both causal enum branches (`status=\"a\"` and `status=\"b\"`) must produce distinct findings: {:#?}",
+        fallback_findings
+    );
+    assert!(fallback_findings.iter().any(|f| f.repro_test.contains("first answers status=\"a\"")));
+    assert!(fallback_findings.iter().any(|f| f.repro_test.contains("first answers status=\"b\"")));
+}
+
+/// `only_mutations: true` skips all `resource` reads (including concurrent reads)
+/// while still catching mutation failures.
+#[test]
+fn only_mutations_skips_resource_reads() {
+    let main_pr = r#"
+use product, purchase, Purchase from "nux/store"
+
+routes nav
+  paywall "/"
+
+event client opened()
+
+component App
+  resource monthly = product(ios="app.monthly")
+  resource yearly = product(ios="app.yearly")
+  mutation order: Purchase then on_done
+  state unlocked = false
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("paywall"))
+
+  action buy
+    send order = purchase(yearly)
+
+  action on_done(r: Purchase)
+    if r.status == "completed"
+      unlocked = true
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "paywall"
+        Paywall(m=monthly.price, y=yearly.price, buy=buy)
+
+component Paywall
+  props
+    m: string
+    y: string
+    buy: action
+
+  view
+    column
+      text m
+      text y
+      button id="buy" press=buy
+        text "Buy"
+"#;
+    let test_pr = r#"
+test "buy yearly"
+  event opened
+  product answers id="app.monthly" title="Monthly" price="$5" period="month" per_month="$5" owned=false offer=none offer_period=none offer_units=none offer_periods=none offer_price=none offer_eligible=none
+  product answers id="app.yearly" title="Yearly" price="$50" period="year" per_month="$4.17" owned=false offer=none offer_period=none offer_units=none offer_periods=none offer_price=none offer_eligible=none
+  tap "buy"
+  purchase answers status="completed"
+"#;
+    let files = [("main.pr", main_pr), ("main.test.pr", test_pr)];
+    let built = compile_and_assert_passing(&files);
+    let report = explore_folder(
+        &built,
+        &files,
+        ROOT,
+        None,
+        ExploreOptions {
+            only_mutations: true,
+            ..ExploreOptions::default()
+        },
+    );
+
+    assert_eq!(report.total_skipped_non_oldest, 0, "skipped reads must not bump skipped_non_oldest");
+    assert_eq!(report.findings.len(), 1, "only mutation finding expected: {:#?}", report.findings);
+    assert_eq!(report.findings[0].category, ExploreCategory::SilentMutationFailure);
+    assert_eq!(report.findings[0].severity, ExploreSeverity::Error);
 }
 
