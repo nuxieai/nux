@@ -1328,3 +1328,194 @@ component Home
     );
 }
 
+/// Regression for Round 3 review findings:
+/// 1. Nested doubling `fn twice(x) = x + x` stays compact & fast.
+/// 2. Server step answers are keyed by invocation arguments (distinct calls stay distinct).
+/// 3. View `match msg { case some(label) ... press=save(label) }` attributes resource needs.
+/// 4. Deep `depth(back(nav))` vs `depth(nav)` is distinguished under `hash_expr`.
+/// 5. Named argument reordering with mixed depths on a cached derive stays cosmetically invariant.
+#[test]
+fn round3_bounded_fn_keyed_server_answer_matched_needs_deep_router_and_order_independent_derive_cache() {
+    // 1. Nested 24x `twice(x) = x + x` in a non-nav ternary stays fast and compact.
+    let mut nested = "1".to_owned();
+    for _ in 0..24 {
+        nested = format!("twice({nested})");
+    }
+    let fn_before = format!(
+        r#"
+fn twice(x: number): number = x + x
+
+event client ping()
+
+component App
+  state count = 0
+
+  on ping
+    bump
+
+  action bump
+    count = ({nested}) > 0 ? 1 : 2
+"#
+    );
+    let fn_after = fn_before.replace("1 : 2", "2 : 1");
+    let fb = check_ok(&[("main.pr", fn_before.as_str())]);
+    let fa = check_ok(&[("main.pr", fn_after.as_str())]);
+    let d_fn = diff_programs(&fb, &fa);
+    assert!(d_fn.text().len() < 4096);
+
+    // 2. Server step answer keyed by invocation args across swapped calls.
+    let srv_before = r#"
+shape Contact
+  id: string
+
+send make_contact(email: string, other: string): Contact  needs server
+  Contact(id=email)
+
+event client ping()
+
+component App
+  mutation m1: Contact
+  mutation m2: Contact
+
+  on ping
+    run
+
+  action run
+    send m1 = make_contact(email="a", other="b")
+    send m2 = make_contact(email="b", other="a")
+"#;
+    let srv_after = srv_before.replace("Contact(id=email)", "Contact(id=other)");
+    let svb = check_ok(&[("main.pr", srv_before)]);
+    let sva = check_ok(&[("main.pr", srv_after.as_str())]);
+    assert!(
+        !diff_programs(&svb, &sva).is_empty(),
+        "server answer keyed by invocation args must detect Contact(id=email) -> Contact(id=other)"
+    );
+
+    // 3. `match msg { case some(label) button press=save(label) }` attributes resource needs.
+    let ext_a = "export resource notice: string  needs alpha.read\n";
+    let ext_b = "export resource notice: string  needs beta.read\n";
+    let matched_main = r#"
+use notice from "ext"
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state last = ""
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("home"))
+
+  action save(msg: string)
+    last = msg
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(save=save, msg=some(notice))
+
+component Home
+  props
+    save: action(string)
+    msg: option<string>
+
+  view
+    match msg
+      case some(label)
+        button id="save" press=save(label)
+          text "Save"
+      case none
+        text "Empty"
+"#;
+    let mb = check_ok(&[("main.pr", matched_main), ("ext.pr", ext_a)]);
+    let ma = check_ok(&[("main.pr", matched_main), ("ext.pr", ext_b)]);
+    let d_matched = diff_programs(&mb, &ma);
+    let save_entry = d_matched
+        .entries
+        .iter()
+        .find(|e| e.key == "view:home::#save::press")
+        .expect("matched press arg must attribute resource capability change to #save::press");
+    assert!(save_entry.added_needs.iter().any(|n| n == "beta.read"));
+
+    // 4. Deep `depth(back(nav))` vs `depth(nav)` beneath 70 additions.
+    let mut deep_nav = "depth(nav)".to_owned();
+    for _ in 0..70 {
+        deep_nav = format!("{deep_nav} + 0");
+    }
+    let router_before = format!(
+        r#"
+routes nav
+  home "/"
+
+event client ping()
+
+component App
+  state hit = 0
+
+  on ping
+    check_nav
+
+  action check_nav
+    if ({deep_nav}) > 0
+      hit = 1
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home()
+
+component Home
+  view
+    text "Home"
+"#
+    );
+    let router_after = router_before.replacen("depth(nav)", "depth(back(nav))", 1);
+    let rb = check_ok(&[("main.pr", router_before.as_str())]);
+    let ra = check_ok(&[("main.pr", router_after.as_str())]);
+    assert!(
+        !diff_programs(&rb, &ra).is_empty(),
+        "deep router operand change depth(nav) -> depth(back(nav)) must surface"
+    );
+
+    // 5. Named argument reordering with mixed depths on a cached derive stays cosmetically empty.
+    let mut deep_y = "d0".to_owned();
+    for _ in 0..66 {
+        deep_y = format!("{deep_y} + 0");
+    }
+    let cache_a = format!(
+        r#"
+fn total(x: number, y: number): number = x + y
+
+event client ping()
+
+component App
+  derive d0 = 1 + 2
+  state hit = 0
+
+  on ping
+    check_it
+
+  action check_it
+    if total(x=d0, y={deep_y}) > 0
+      hit = 1
+"#
+    );
+    let cache_b = cache_a.replace(
+        &format!("total(x=d0, y={deep_y})"),
+        &format!("total(y={deep_y}, x=d0)"),
+    );
+    let cb = check_ok(&[("main.pr", cache_a.as_str())]);
+    let ca = check_ok(&[("main.pr", cache_b.as_str())]);
+    assert!(
+        diff_programs(&cb, &ca).is_empty(),
+        "reordering named args at different depths must not alter cached derive fingerprint:\n{}",
+        diff_programs(&cb, &ca).text()
+    );
+}
+

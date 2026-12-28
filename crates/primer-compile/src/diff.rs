@@ -1014,6 +1014,7 @@ struct NormVisited {
     derives: BTreeSet<(ComponentId, usize)>,
     facts: BTreeSet<checked::FactId>,
     functions: BTreeSet<checked::FunctionId>,
+    matched: BTreeSet<usize>,
     derive_cache: BTreeMap<(ComponentId, usize), String>,
     fact_cache: BTreeMap<checked::FactId, String>,
     derive_hashes: BTreeMap<(ComponentId, usize), u64>,
@@ -2645,7 +2646,7 @@ impl<'a> Extractor<'a> {
                 &BTreeMap::new(),
                 answer,
             );
-            let effect = format!("steps_answer({body_name}={ans_fp})");
+            let effect = format!("steps_answer({body_name}({})={ans_fp})", bound_params.join(","));
             if branch_path.is_empty() {
                 acc.guards.insert(effect);
             } else {
@@ -3350,6 +3351,13 @@ impl<'a> Extractor<'a> {
                     );
                 }
             }
+            ExprKind::Read(Read::Matched(id)) => {
+                if visited.matched.insert(*id)
+                    && let Some(subj) = self.checked.matched_subject(*id)
+                {
+                    self.collect_expr_resource_needs_inner(comp_id, prop_env, subj, visited, out);
+                }
+            }
             ExprKind::Call(Call::Function { function, .. }) => {
                 if visited.functions.insert(*function)
                     && let Some(decl) = self.checked.functions.get(function.0)
@@ -3399,6 +3407,22 @@ impl<'a> Extractor<'a> {
         }
     }
 
+    fn expr_contains_nav(expr: &Expr) -> bool {
+        if matches!(
+            &expr.kind,
+            ExprKind::Call(Call::Router(RouterCall::Change { .. }))
+        ) {
+            return true;
+        }
+        let mut found = false;
+        expr.each_part(&mut |child| {
+            if !found && Self::expr_contains_nav(child) {
+                found = true;
+            }
+        });
+        found
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn collect_nav_ops(
         &self,
@@ -3410,6 +3434,9 @@ impl<'a> Extractor<'a> {
         branch_path: &[String],
         acc: &mut ActionAcc,
     ) {
+        if !Self::expr_contains_nav(expr) {
+            return;
+        }
         match &expr.kind {
             ExprKind::Call(Call::Router(RouterCall::Change { change, place, .. })) => {
                 let op_word = match change {
@@ -3626,7 +3653,7 @@ impl<'a> Extractor<'a> {
         }
         let comp = self.checked.components.get(comp_id.0);
         let root = self.checked.components.get(self.checked.root.0);
-        match &expr.kind {
+        bound_fp(match &expr.kind {
             ExprKind::Number(n) => {
                 if *n == 0.0 {
                     "0".to_owned()
@@ -3699,6 +3726,8 @@ impl<'a> Extractor<'a> {
                     if let Some(cached) = visited.derive_cache.get(&(comp_id, *idx)) {
                         cached.clone()
                     } else if visited.derives.insert((comp_id, *idx)) {
+                        // Always normalize closed derive bodies from depth 0 so the
+                        // cached fingerprint never depends on caller traversal order.
                         let res = comp.and_then(|c| c.derives.get(*idx)).map_or_else(
                             || "derive:?".to_owned(),
                             |d| {
@@ -3708,7 +3737,7 @@ impl<'a> Extractor<'a> {
                                     &[],
                                     &BTreeMap::new(),
                                     &d.value,
-                                    depth.saturating_add(1),
+                                    0,
                                     visited,
                                 ))
                             },
@@ -3735,6 +3764,8 @@ impl<'a> Extractor<'a> {
                     if let Some(cached) = visited.fact_cache.get(fid) {
                         cached.clone()
                     } else if visited.facts.insert(*fid) {
+                        // Always normalize closed fact bodies from depth 0 so the
+                        // cached fingerprint never depends on caller traversal order.
                         let res = self.checked.facts.get(fid.0).map_or_else(
                             || "fact:?".to_owned(),
                             |f| {
@@ -3744,7 +3775,7 @@ impl<'a> Extractor<'a> {
                                     &[],
                                     &BTreeMap::new(),
                                     &f.value,
-                                    depth.saturating_add(1),
+                                    0,
                                     visited,
                                 ))
                             },
@@ -4008,7 +4039,7 @@ impl<'a> Extractor<'a> {
                 visited,
             ),
             ExprKind::Refused => "<refused>".to_owned(),
-        }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4170,7 +4201,20 @@ impl<'a> Extractor<'a> {
                         format!("path({rname},{})", args.join(","))
                     }
                 }
-                RouterCall::Change { change, place, .. } => {
+                RouterCall::Change {
+                    change,
+                    router,
+                    place,
+                } => {
+                    let r = self.norm_expr_inner(
+                        comp_id,
+                        prop_env,
+                        bound_params,
+                        locals,
+                        router,
+                        depth,
+                        visited,
+                    );
                     let p = place
                         .as_deref()
                         .map(|e| {
@@ -4185,11 +4229,44 @@ impl<'a> Extractor<'a> {
                             )
                         })
                         .unwrap_or_default();
-                    format!("{change:?}({p})")
+                    format!("{change:?}({r},{p})")
                 }
-                RouterCall::Top { .. } => "top(nav)".to_owned(),
-                RouterCall::Depth { .. } => "depth(nav)".to_owned(),
-                RouterCall::Query { name, .. } => format!("query({name})"),
+                RouterCall::Top { router } => format!(
+                    "top({})",
+                    self.norm_expr_inner(
+                        comp_id,
+                        prop_env,
+                        bound_params,
+                        locals,
+                        router,
+                        depth,
+                        visited
+                    )
+                ),
+                RouterCall::Depth { router } => format!(
+                    "depth({})",
+                    self.norm_expr_inner(
+                        comp_id,
+                        prop_env,
+                        bound_params,
+                        locals,
+                        router,
+                        depth,
+                        visited
+                    )
+                ),
+                RouterCall::Query { entry, name } => format!(
+                    "query({},{name})",
+                    self.norm_expr_inner(
+                        comp_id,
+                        prop_env,
+                        bound_params,
+                        locals,
+                        entry,
+                        depth,
+                        visited
+                    )
+                ),
             },
             Call::Env(field) => format!("env({field:?})"),
             Call::BuiltinLength(e) => format!(
@@ -4614,15 +4691,30 @@ impl<'a> Extractor<'a> {
                             self.hash_expr(comp_id, prop_env, bound_params, locals, v, visited, hash);
                         }
                     }
-                    RouterCall::Change { change, place, .. } => {
+                    RouterCall::Change {
+                        change,
+                        router,
+                        place,
+                    } => {
                         mix_str(hash, b"RTR_CHG:", &format!("{change:?}"));
+                        self.hash_expr(comp_id, prop_env, bound_params, locals, router, visited, hash);
+                        mix(hash, b",");
                         if let Some(p) = place.as_deref() {
                             self.hash_expr(comp_id, prop_env, bound_params, locals, p, visited, hash);
                         }
                     }
-                    RouterCall::Top { .. } => mix(hash, b"RTR_TOP"),
-                    RouterCall::Depth { .. } => mix(hash, b"RTR_DEPTH"),
-                    RouterCall::Query { name, .. } => mix_str(hash, b"RTR_Q:", name),
+                    RouterCall::Top { router } => {
+                        mix(hash, b"RTR_TOP:");
+                        self.hash_expr(comp_id, prop_env, bound_params, locals, router, visited, hash);
+                    }
+                    RouterCall::Depth { router } => {
+                        mix(hash, b"RTR_DEPTH:");
+                        self.hash_expr(comp_id, prop_env, bound_params, locals, router, visited, hash);
+                    }
+                    RouterCall::Query { entry, name } => {
+                        mix_str(hash, b"RTR_Q:", name);
+                        self.hash_expr(comp_id, prop_env, bound_params, locals, entry, visited, hash);
+                    }
                 },
                 Call::Env(field) => mix_str(hash, b"ENV:", &format!("{field:?}")),
                 Call::BuiltinLength(e) => {
