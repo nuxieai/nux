@@ -32,6 +32,7 @@ mod ask;
 mod ask_eval;
 mod build;
 mod check;
+mod diff;
 mod explain;
 mod fix;
 mod init;
@@ -78,6 +79,7 @@ pub const COMMANDS: &[Command] =
     &[
         Command { name: "init", usage: init::USAGE, run: init::run },
         Command { name: "check", usage: check::USAGE, run: check::run },
+        Command { name: "diff", usage: diff::USAGE, run: diff::run },
         Command { name: "test", usage: check::TEST_USAGE, run: check::run_test },
         Command { name: "fix", usage: fix::USAGE, run: fix::run },
         Command { name: "migrate", usage: migrate::USAGE, run: migrate::run },
