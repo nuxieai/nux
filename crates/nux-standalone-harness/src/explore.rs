@@ -985,9 +985,39 @@ fn build_enum_outcomes(
         field_specs.push((name, field.ty));
     }
 
+    // First detect eligible enum dimensions before consuming any default-value
+    // construction budget, so large non-enum shapes never falsely report truncation.
+    let mut enum_positions: Vec<(String, usize, Vec<Value>)> = Vec::new();
+    for (pos, (name, ty)) in field_specs.iter().enumerate() {
+        match t.types.get(ty.index()) {
+            Some(TypeKind::Enum { values }) if values.len > 1 => {
+                if let Some(variants) = enum_variant_values(plan, values.iter()) {
+                    enum_positions.push((name.clone(), pos, variants));
+                }
+            }
+            Some(TypeKind::Optional(inner)) => {
+                if let Some(TypeKind::Enum { values }) = t.types.get(inner.index())
+                    && values.len > 0
+                    && let Some(inner_variants) = enum_variant_values(plan, values.iter())
+                {
+                    let mut variants = Vec::with_capacity(inner_variants.len().saturating_add(1));
+                    variants.push(Value::None);
+                    for v in inner_variants {
+                        variants.push(Value::Some(Box::new(v)));
+                    }
+                    enum_positions.push((name.clone(), pos, variants));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if enum_positions.is_empty() {
+        return empty;
+    }
+
     let mut base_values = Vec::with_capacity(field_specs.len());
     let mut base_literals: Vec<Option<String>> = Vec::with_capacity(field_specs.len());
-    let mut enum_positions: Vec<(String, usize, Vec<Value>)> = Vec::new();
     let mut default_budget = MAX_DEFAULT_VALUE_NODES;
     for (pos, (name, ty)) in field_specs.iter().enumerate() {
         let sample_val = sample
@@ -1014,32 +1044,6 @@ fn build_enum_outcomes(
         });
         base_values.push(val);
         base_literals.push(literal);
-
-        match t.types.get(ty.index()) {
-            Some(TypeKind::Enum { values }) if values.len > 1 => {
-                if let Some(variants) = enum_variant_values(plan, values.iter()) {
-                    enum_positions.push((name.clone(), pos, variants));
-                }
-            }
-            Some(TypeKind::Optional(inner)) => {
-                if let Some(TypeKind::Enum { values }) = t.types.get(inner.index())
-                    && values.len > 0
-                    && let Some(inner_variants) = enum_variant_values(plan, values.iter())
-                {
-                    let mut variants = Vec::with_capacity(inner_variants.len().saturating_add(1));
-                    variants.push(Value::None);
-                    for v in inner_variants {
-                        variants.push(Value::Some(Box::new(v)));
-                    }
-                    enum_positions.push((name.clone(), pos, variants));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if enum_positions.is_empty() {
-        return empty;
     }
 
     // Sort enum dimensions by field name so both Cartesian order and capped
@@ -1451,7 +1455,10 @@ impl<'a> StoryExplorer<'a> {
         depth: usize,
         step_line: u32,
         prefix_lines: &[String],
+        call_checked_prefix: &[String],
         extra_step: &str,
+        recovery_element: Option<&Element>,
+        recovery_expect_extern: Option<&str>,
     ) {
         let new_calls: Vec<PendingCall> = collect_pending_calls(branch)
             .into_iter()
@@ -1472,6 +1479,8 @@ impl<'a> StoryExplorer<'a> {
         }
         let mut next_prefix = prefix_lines.to_vec();
         next_prefix.push(extra_step.to_owned());
+        let mut next_checked = call_checked_prefix.to_vec();
+        next_checked.push(extra_step.to_owned());
         for next_call in new_calls {
             self.explore_pending_call(
                 branch,
@@ -1479,8 +1488,9 @@ impl<'a> StoryExplorer<'a> {
                 next_depth,
                 step_line,
                 &next_prefix,
-                &next_prefix,
-                None,
+                &next_checked,
+                recovery_element,
+                recovery_expect_extern,
                 true,
             );
         }
@@ -1496,6 +1506,7 @@ impl<'a> StoryExplorer<'a> {
         prefix_lines: &[String],
         call_checked_prefix: &[String],
         trigger_element: Option<&Element>,
+        retry_expect_extern: Option<&str>,
         triggered_by_user: bool,
     ) {
         let plan = self.built.loaded_plan();
@@ -1599,19 +1610,25 @@ impl<'a> StoryExplorer<'a> {
                     }
                 }
             }
-            // Explore follow-up calls dispatched by `else` handlers up to `max_depth`.
+            // Explore follow-up calls dispatched by `else` handlers up to `max_depth`,
+            // preserving the initiating control so deferred stuck-control probes run
+            // once the fallback/recovery call settles.
             self.explore_followup_calls(
                 &branch,
                 &before_ids,
                 depth,
                 step_line,
                 prefix_lines,
+                call_checked_prefix,
                 &fail_step,
+                trigger_element,
+                Some(retry_expect_extern.unwrap_or(ext_name.as_str())),
             );
         }
 
-        // 2. Repeat-tap while pending (for non-parallel mutations triggered by a control tap).
-        if let (PendingTarget::Mutation(mut_id), Some(el)) = (call.target, trigger_element)
+        // 2. Repeat-tap while pending (for non-parallel direct user-triggered mutations).
+        if depth == 0
+            && let (PendingTarget::Mutation(mut_id), Some(el)) = (call.target, trigger_element)
             && plan
                 .tables()
                 .mutations
@@ -1698,6 +1715,7 @@ impl<'a> StoryExplorer<'a> {
         }
 
         // 3. Retry-tap after transport failures (offline & timeout) to detect stuck controls.
+        let expect_ext = retry_expect_extern.unwrap_or(ext_name.as_str());
         if let (PendingTarget::Mutation(_), Some(el)) = (call.target, trigger_element) {
             for (code_name, fail_step, settled) in &settled_failures {
                 self.probe_retry_after_outcome(
@@ -1707,7 +1725,7 @@ impl<'a> StoryExplorer<'a> {
                     call,
                     depth,
                     step_line,
-                    &ext_name,
+                    expect_ext,
                     call_checked_prefix,
                     el,
                     fail_step,
@@ -1775,7 +1793,7 @@ impl<'a> StoryExplorer<'a> {
                         call,
                         depth,
                         step_line,
-                        &ext_name,
+                        expect_ext,
                         call_checked_prefix,
                         el,
                         &answer_step,
@@ -1790,7 +1808,10 @@ impl<'a> StoryExplorer<'a> {
                     depth,
                     step_line,
                     prefix_lines,
+                    call_checked_prefix,
                     &answer_step,
+                    trigger_element,
+                    Some(expect_ext),
                 );
             }
         }
@@ -1829,7 +1850,14 @@ fn explore_story(
                     let end_idx = step.span.end.line.saturating_sub(1) as usize;
                     let span_text = source_lines
                         .get(start_idx..=end_idx.min(source_lines.len().saturating_sub(1)))
-                        .map(|slice| slice.join("\n"))
+                        .map(|slice| {
+                            slice
+                                .iter()
+                                .copied()
+                                .filter(|line| !line.trim_start().starts_with("//"))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
                         .unwrap_or_default();
                     story_answer_samples.insert(
                         *ext,
@@ -1945,6 +1973,7 @@ fn explore_story(
                 &prefix_lines,
                 &call_checked_prefix,
                 trigger_element,
+                None,
                 triggered_by_user,
             );
         }
