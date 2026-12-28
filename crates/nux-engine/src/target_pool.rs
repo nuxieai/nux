@@ -14,8 +14,7 @@
 use std::rc::Rc;
 
 use nux_render_api::{
-    DeferredCanvasHost, Factory, PersistentFactoryContext, PersistentFactoryWeak,
-    RenderCanvasHandle, RenderCanvasPool, WeakOreContextHandle, stable_ore_weak, weak_ore_matches,
+    CanvasDomainTag, DeferredCanvasHost, Factory, RenderCanvasHandle, RenderCanvasPool,
 };
 
 /// Maximum aggregate RGBA8 backing bytes retained by the offscreen target pool
@@ -70,21 +69,10 @@ struct PooledCanvas {
     last_used_frame: u64,
 }
 
-#[derive(Default)]
-struct OffscreenPoolDomain {
-    /// Whether `sync_render_domain` has bound this pool to a factory at least once.
-    bound: bool,
-    /// Stable backing GPU render context (`factory.render_context()` or
-    /// fallback `factory.persistent_context()`).
-    render_ctx: Option<PersistentFactoryWeak>,
-    /// Stable underlying ORE context identity (`stable_ore_weak`).
-    ore: Option<WeakOreContextHandle>,
-}
-
 /// Reusable pool of offscreen [`RenderCanvasHandle`]s with per-frame lease
 /// tracking, byte-budget enforcement, and idle eviction.
 pub struct OffscreenTargetPool {
-    domain: OffscreenPoolDomain,
+    domain: Option<CanvasDomainTag>,
     available: Vec<PooledCanvas>,
     in_use: Vec<PooledCanvas>,
     total_bytes: u64,
@@ -125,7 +113,7 @@ impl OffscreenTargetPool {
     /// Creates an empty target pool with a custom aggregate byte limit.
     pub fn with_max_bytes(max_bytes: u64) -> Self {
         Self {
-            domain: OffscreenPoolDomain::default(),
+            domain: None,
             available: Vec::new(),
             in_use: Vec::new(),
             total_bytes: 0,
@@ -143,30 +131,13 @@ impl OffscreenTargetPool {
     /// any canvases allocated under a different renderer or GPU device before
     /// leasing or adopting them.
     pub fn sync_render_domain(&mut self, factory: &mut dyn Factory) {
-        let cur_ctx = factory
-            .render_context()
-            .or_else(|| factory.persistent_context());
-        let cur_ore = factory.ore();
-        if self.domain.bound {
-            let ctx_matches = match (&self.domain.render_ctx, &cur_ctx) {
-                (Some(prev), Some(cur)) => prev.matches(cur),
-                (None, None) => true,
-                _ => false,
-            };
-            let ore_matches = match (&self.domain.ore, &cur_ore) {
-                (Some(prev), Some(cur)) => weak_ore_matches(prev, cur),
-                (None, None) => true,
-                _ => false,
-            };
-            if !(ctx_matches && ore_matches) {
-                self.clear();
-            }
+        let cur = CanvasDomainTag::from_factory(factory);
+        if let Some(prev) = &self.domain
+            && !prev.matches(&cur)
+        {
+            self.clear();
         }
-        self.domain = OffscreenPoolDomain {
-            bound: true,
-            render_ctx: cur_ctx.as_ref().map(PersistentFactoryContext::downgrade),
-            ore: cur_ore.as_ref().map(stable_ore_weak),
-        };
+        self.domain = Some(cur);
     }
 
     /// Starts a new frame: returns finished prior-frame leases to the available
@@ -278,10 +249,27 @@ impl OffscreenTargetPool {
         width: u32,
         height: u32,
     ) -> Option<RenderCanvasHandle> {
+        self.acquire_with_bucket_limit(host, width, height, false)
+    }
+
+    fn acquire_with_bucket_limit(
+        &mut self,
+        host: &mut dyn DeferredCanvasHost,
+        width: u32,
+        height: u32,
+        decline_over_bucket_cap: bool,
+    ) -> Option<RenderCanvasHandle> {
         let exact_bytes = u64::from(width)
             .checked_mul(u64::from(height))
             .and_then(|px| px.checked_mul(4))?;
-        let handle = self.acquire_inner(host, width, height, exact_bytes, true)?;
+        let handle = self.acquire_inner(
+            host,
+            width,
+            height,
+            exact_bytes,
+            true,
+            decline_over_bucket_cap,
+        )?;
         self.curr_frame_exact_bytes = self.curr_frame_exact_bytes.saturating_add(exact_bytes);
         Some(handle)
     }
@@ -331,6 +319,7 @@ impl OffscreenTargetPool {
         height: u32,
         exact_bytes: u64,
         allow_slack_rescue: bool,
+        decline_over_bucket_cap: bool,
     ) -> Option<RenderCanvasHandle> {
         if width == 0 || height == 0 {
             return None;
@@ -354,6 +343,21 @@ impl OffscreenTargetPool {
             let handle = Rc::clone(&entry.canvas);
             self.in_use.push(entry);
             return Some(handle);
+        }
+
+        // For callers with a retained per-surface fallback (transient ORE filter /
+        // shader / glyph outputs via `RenderCanvasPool`), decline allocating past
+        // the reusable per-bucket cap so `begin_frame()` never enters a steady-state
+        // evict-and-reallocate loop on > 16 same-sized glyphs or cards.
+        if decline_over_bucket_cap {
+            let active_in_bucket = self
+                .in_use
+                .iter()
+                .filter(|e| e.width == width && e.height == height)
+                .count();
+            if active_in_bucket >= MAX_POOL_ENTRIES_PER_BUCKET {
+                return None;
+            }
         }
 
         // Evict least-recently-used available canvases until `needed_bytes` fits.
@@ -449,6 +453,18 @@ impl OffscreenTargetPool {
         height: u32,
         max_dim: u32,
         max_bucket_bytes: u64,
+    ) -> Option<(RenderCanvasHandle, u32, u32)> {
+        self.acquire_bucketed_with_cap_inner(host, width, height, max_dim, max_bucket_bytes, false)
+    }
+
+    fn acquire_bucketed_with_cap_inner(
+        &mut self,
+        host: &mut dyn DeferredCanvasHost,
+        width: u32,
+        height: u32,
+        max_dim: u32,
+        max_bucket_bytes: u64,
+        decline_over_bucket_cap: bool,
     ) -> Option<(RenderCanvasHandle, u32, u32)> {
         if width == 0 || height == 0 {
             return None;
@@ -623,9 +639,14 @@ impl OffscreenTargetPool {
         };
 
         let is_exact_alloc = alloc_w == width && alloc_h == height;
-        if let Some(handle) =
-            self.acquire_inner(host, alloc_w, alloc_h, exact_bytes, is_exact_alloc)
-        {
+        if let Some(handle) = self.acquire_inner(
+            host,
+            alloc_w,
+            alloc_h,
+            exact_bytes,
+            is_exact_alloc,
+            decline_over_bucket_cap,
+        ) {
             let actual_bytes = u64::from(alloc_w)
                 .saturating_mul(u64::from(alloc_h))
                 .saturating_mul(4);
@@ -636,7 +657,25 @@ impl OffscreenTargetPool {
             return Some((handle, alloc_w, alloc_h));
         }
         if !is_exact_alloc {
-            let handle = self.acquire_inner(host, width, height, exact_bytes, true)?;
+            if decline_over_bucket_cap {
+                let bucket_full = self
+                    .in_use
+                    .iter()
+                    .filter(|e| e.width == alloc_w && e.height == alloc_h)
+                    .count()
+                    >= MAX_POOL_ENTRIES_PER_BUCKET;
+                if bucket_full {
+                    return None;
+                }
+            }
+            let handle = self.acquire_inner(
+                host,
+                width,
+                height,
+                exact_bytes,
+                true,
+                decline_over_bucket_cap,
+            )?;
             self.curr_frame_exact_bytes = self.curr_frame_exact_bytes.saturating_add(exact_bytes);
             return Some((handle, width, height));
         }
@@ -722,8 +761,47 @@ impl OffscreenTargetPool {
 
     /// Recycles a retired, resized, or evicted retained canvas back into the pool
     /// (bounded by `self.max_bytes` and `MAX_POOL_ENTRIES_PER_BUCKET`), dropping
-    /// it cleanly with an eviction notification if the pool is already full.
+    /// it cleanly with an eviction notification if the pool is already full or
+    /// belongs to a different rendering domain.
     pub fn recycle_retained(&mut self, canvas: RenderCanvasHandle) {
+        self.recycle_retained_for_domain(canvas, None);
+    }
+
+    /// Like [`Self::recycle_retained`], verifying that `domain` matches this
+    /// pool's bound rendering domain before admitting `canvas` (rejecting and
+    /// dropping canvases from stale or destroyed devices/renderers).
+    pub fn recycle_retained_for_domain(
+        &mut self,
+        canvas: RenderCanvasHandle,
+        domain: Option<&CanvasDomainTag>,
+    ) {
+        if let Some(d) = domain
+            && d.is_dead()
+        {
+            drop(canvas);
+            nux_render_api::notify_pooled_canvas_evicted();
+            return;
+        }
+        match (&self.domain, domain) {
+            (Some(pool_domain), Some(canvas_domain)) => {
+                if !pool_domain.matches(canvas_domain) {
+                    drop(canvas);
+                    nux_render_api::notify_pooled_canvas_evicted();
+                    return;
+                }
+            }
+            (Some(pool_domain), None) => {
+                if pool_domain.is_bound_to_context() {
+                    drop(canvas);
+                    nux_render_api::notify_pooled_canvas_evicted();
+                    return;
+                }
+            }
+            (None, Some(canvas_domain)) => {
+                self.domain = Some(canvas_domain.clone());
+            }
+            (None, None) => {}
+        }
         let (width, height) = {
             let c = canvas.borrow();
             (c.width(), c.height())
@@ -779,7 +857,7 @@ impl OffscreenTargetPool {
     /// Releases all pooled canvases (called on `Sleep` or scene reset).
     pub fn clear(&mut self) {
         let had_entries = !self.available.is_empty() || !self.in_use.is_empty();
-        self.domain = OffscreenPoolDomain::default();
+        self.domain = None;
         self.available.clear();
         self.in_use.clear();
         self.total_bytes = 0;
@@ -824,7 +902,7 @@ impl RenderCanvasPool for OffscreenTargetPool {
         max_dim: u32,
         max_bucket_bytes: u64,
     ) -> Option<(RenderCanvasHandle, u32, u32)> {
-        self.acquire_bucketed_with_cap(host, width, height, max_dim, max_bucket_bytes)
+        self.acquire_bucketed_with_cap_inner(host, width, height, max_dim, max_bucket_bytes, true)
     }
 
     fn acquire_exact_canvas(
@@ -833,7 +911,7 @@ impl RenderCanvasPool for OffscreenTargetPool {
         width: u32,
         height: u32,
     ) -> Option<RenderCanvasHandle> {
-        self.acquire(host, width, height)
+        self.acquire_with_bucket_limit(host, width, height, true)
     }
 
     fn release_unused_canvas(&mut self, canvas: &RenderCanvasHandle) {
@@ -850,8 +928,12 @@ impl RenderCanvasPool for OffscreenTargetPool {
         self.take_retained(width, height, allow_oversized, max_bucket_bytes)
     }
 
-    fn recycle_retained_canvas(&mut self, canvas: RenderCanvasHandle) {
-        self.recycle_retained(canvas);
+    fn recycle_retained_canvas(
+        &mut self,
+        canvas: RenderCanvasHandle,
+        domain: Option<&CanvasDomainTag>,
+    ) {
+        self.recycle_retained_for_domain(canvas, domain);
     }
 }
 
@@ -1984,5 +2066,94 @@ mod tests {
         let p2_c = pool.acquire(&mut host, 64, 64).unwrap();
         assert_eq!(host.allocations, allocs_before_pf_switch + 1);
         drop(p2_c);
+
+        // 5. Regression (Round 2 P1 #1): `recycle_retained_for_domain` MUST reject
+        //    canvases tagged with a stale/mismatched or dead domain even after the
+        //    pool has already synchronized to the new domain!
+        let mut dom_pool = OffscreenTargetPool::new();
+        let tag_a = CanvasDomainTag::from_factory(&mut fac_a_direct);
+        dom_pool.sync_render_domain(&mut fac_b_direct);
+        let stale_a_canvas = host.make_content_canvas(64, 64).unwrap();
+        let stale_a_weak = Rc::downgrade(&stale_a_canvas);
+        RenderCanvasPool::recycle_retained_canvas(&mut dom_pool, stale_a_canvas, Some(&tag_a));
+        assert_eq!(
+            dom_pool.retained_count(),
+            0,
+            "stale domain-A canvas must be rejected when pool is bound to domain B"
+        );
+        assert!(
+            stale_a_weak.upgrade().is_none(),
+            "rejected stale canvas must be dropped immediately"
+        );
+        // Untagged canvas is also rejected when pool is bound to a concrete render domain.
+        let untagged_canvas = host.make_content_canvas(64, 64).unwrap();
+        let untagged_weak = Rc::downgrade(&untagged_canvas);
+        RenderCanvasPool::recycle_retained_canvas(&mut dom_pool, untagged_canvas, None);
+        assert_eq!(dom_pool.retained_count(), 0);
+        assert!(untagged_weak.upgrade().is_none());
+        // Dead-domain canvas is rejected even on an unbound pool.
+        let mut fresh_pool = OffscreenTargetPool::new();
+        let dead_tag = {
+            let mut ephem_pf = PersistentFactory::new(DomainFactory {
+                inner: NullFactory,
+                ore: None,
+            });
+            CanvasDomainTag::from_factory(&mut ephem_pf)
+        };
+        assert!(dead_tag.is_dead());
+        let dead_canvas = host.make_content_canvas(64, 64).unwrap();
+        let dead_weak = Rc::downgrade(&dead_canvas);
+        RenderCanvasPool::recycle_retained_canvas(&mut fresh_pool, dead_canvas, Some(&dead_tag));
+        assert_eq!(fresh_pool.retained_count(), 0);
+        assert!(dead_weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn output_pool_declines_leases_above_per_bucket_cap_to_prevent_glyph_churn() {
+        let mut pool = OffscreenTargetPool::new();
+        let mut host = CountingHost { allocations: 0 };
+
+        // Frame 0: 20 identical 32x32 glyph outputs via `RenderCanvasPool`:
+        // first 16 lease from the pool, 17..20 return `None` (so the caller's
+        // retained fallback holds those 4 steadily without per-frame pool churn).
+        pool.begin_frame();
+        let mut leased_0 = Vec::new();
+        let mut declined_0 = 0usize;
+        for _ in 0..20 {
+            if let Some(c) = RenderCanvasPool::acquire_exact_canvas(&mut pool, &mut host, 32, 32) {
+                leased_0.push(c);
+            } else {
+                declined_0 += 1;
+            }
+        }
+        assert_eq!(leased_0.len(), MAX_POOL_ENTRIES_PER_BUCKET);
+        assert_eq!(declined_0, 4);
+        assert_eq!(host.allocations, MAX_POOL_ENTRIES_PER_BUCKET);
+        drop(leased_0);
+
+        // Frames 1..=10: all 16 pooled canvases reuse cleanly with ZERO warm
+        // allocations and ZERO per-frame evictions!
+        for frame in 1..=10 {
+            pool.begin_frame();
+            assert_eq!(pool.retained_count(), MAX_POOL_ENTRIES_PER_BUCKET);
+            let mut leased = Vec::new();
+            let mut declined = 0usize;
+            for _ in 0..20 {
+                if let Some(c) =
+                    RenderCanvasPool::acquire_exact_canvas(&mut pool, &mut host, 32, 32)
+                {
+                    leased.push(c);
+                } else {
+                    declined += 1;
+                }
+            }
+            assert_eq!(leased.len(), MAX_POOL_ENTRIES_PER_BUCKET);
+            assert_eq!(declined, 4);
+            assert_eq!(
+                host.allocations, MAX_POOL_ENTRIES_PER_BUCKET,
+                "frame {frame}: >16 identical glyphs must incur 0 warm pool allocations"
+            );
+            drop(leased);
+        }
     }
 }

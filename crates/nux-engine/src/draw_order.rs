@@ -3380,6 +3380,14 @@ impl DrawOrder {
         &mut self.output_pool
     }
 
+    /// Synchronizes both offscreen canvas pools (`target_pool` and `output_pool`)
+    /// with `factory`'s active rendering domain.
+    #[inline]
+    pub(crate) fn sync_render_domains(&mut self, factory: &mut dyn Factory) {
+        self.target_pool.sync_render_domain(factory);
+        self.output_pool.sync_render_domain(factory);
+    }
+
     #[inline]
     pub fn is_dirty(&self, ctx: StackingCtxId) -> bool {
         self.ctxs

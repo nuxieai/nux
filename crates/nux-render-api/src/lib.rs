@@ -72,9 +72,9 @@ pub use nxif::{
     decode_shader_interface, encode_shader_interface, parse_pass_prev_read, plan_multipass_dag,
 };
 pub use routing::{
-    DeferredCanvasHost, DeferredCanvasHostHandle, OreContextHandle, RenderCanvasHandle,
-    RenderCanvasPool, WeakOreContextHandle, canvas_texture_info, canvas_texture_owner,
-    stable_ore_weak, weak_ore_matches,
+    CanvasDomainTag, DeferredCanvasHost, DeferredCanvasHostHandle, OreContextHandle,
+    RenderCanvasHandle, RenderCanvasPool, WeakOreContextHandle, canvas_texture_info,
+    canvas_texture_owner, stable_ore_weak, weak_ore_matches,
 };
 pub use scene3d_runner::{
     CustomMaterialPrepareSpec, CustomMaterialVariantSpec, MAX_SCENE3D_AGGREGATE_GPU_BYTES,
@@ -3288,6 +3288,17 @@ impl PersistentFactoryWeak {
         self.access
             .upgrade()
             .is_some_and(|live| Rc::ptr_eq(&live, &ctx.access))
+    }
+
+    pub fn ptr_eq_live(&self, other: &Self) -> bool {
+        self.access
+            .upgrade()
+            .zip(other.access.upgrade())
+            .is_some_and(|(a, b)| Rc::ptr_eq(&a, &b))
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.access.upgrade().is_some()
     }
 }
 
