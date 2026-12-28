@@ -855,4 +855,17 @@ source watch(
     assert!(fmt_commented.starts_with("use Alpha, Beta from \"models\"\n"));
     assert!(fmt_commented.contains("): string needs server, realtime.<topic>\n"));
     assert!(primer_compile::read(&fmt_commented).refusals.is_empty());
+
+    // 5. Generic return type (`option<string>`) followed by `needs` placeholder clause
+    //    must not mistake closing `>` for a comparison operator.
+    let generic_ret_needs = "\
+use Beta, Alpha from \"models\"
+
+source  watch(topic: string): option<string>  needs server, realtime.<topic>
+";
+    let fmt_generic = format_source(generic_ret_needs);
+    assert_eq!(fmt_generic, format_source(&fmt_generic));
+    assert!(fmt_generic.starts_with("use Alpha, Beta from \"models\"\n"));
+    assert!(fmt_generic.contains("source watch(topic: string): option<string> needs server, realtime.<topic>\n"));
+    assert!(primer_compile::read(&fmt_generic).refusals.is_empty());
 }

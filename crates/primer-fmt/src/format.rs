@@ -549,6 +549,7 @@ fn render_tokens_inner(
     let mut ternary_depth = 0usize;
     let mut seen_top_eq = false;
     let mut last_was_spaced_eq = false;
+    let mut last_was_generic_close = false;
     let mut in_needs_clause = ctx == BlockContext::Needs;
     let mut seen_needs_clause = ctx == BlockContext::Needs;
 
@@ -603,10 +604,12 @@ fn render_tokens_inner(
         // capability item (`Name` or tight `<placeholder>`).
         let prev_starts_expr = prev.is_some_and(|p| match p.kind {
             TokKind::Name => matches!(p.text.as_str(), "when" | "if" | "and" | "or" | "not"),
-            TokKind::Mark => matches!(
-                p.text.as_str(),
-                "==" | "!=" | "<" | "<=" | ">" | ">=" | "+" | "-" | "*" | "/" | "%" | "?" | ":" | "??" | "="
-            ),
+            TokKind::Mark => match p.text.as_str() {
+                ">" => !last_was_generic_close,
+                "==" | "!=" | "<" | "<=" | ">=" | "+" | "-" | "*" | "/" | "%" | "?" | ":" | "??"
+                | "=" => true,
+                _ => false,
+            },
             _ => false,
         });
         let next_starts_capability = next.is_some_and(|n| {
@@ -701,6 +704,7 @@ fn render_tokens_inner(
 
         out.push_str(&text);
         last_was_spaced_eq = is_spaced_eq;
+        last_was_generic_close = is_generic_close;
 
         // Update depth trackers AFTER emitting `tok`.
         if tok.kind == TokKind::Mark {
