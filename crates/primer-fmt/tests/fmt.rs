@@ -780,3 +780,43 @@ component App
     assert_eq!(fmt_cr, "event client opened()\n// trailing comment\n");
     assert_eq!(fmt_cr, format_source(&fmt_cr));
 }
+
+#[test]
+fn preserves_needs_clause_boundaries_and_needs_identifier_in_expressions() {
+    // 1. `on opened needs ui within 3d` must not glue `within 3d` into `ui`.
+    let on_within = "\
+event server opened()
+
+component App
+  state seen = false
+  on opened needs ui within 3d
+    mark
+  action mark needs ui
+    seen = true
+";
+    let fmt_on = assert_idempotent_and_compile_equivalent(on_within);
+    assert!(
+        fmt_on.contains("  on opened needs ui within 3d\n"),
+        "expected `within 3d` to remain separated from `needs ui`:\n{fmt_on}"
+    );
+
+    // 2. A state/variable named `needs` inside an expression must NOT activate
+    //    capability-clause spacing (which would turn `+ count - 1` into `+count-1`).
+    let expr_needs = "\
+event client opened()
+
+component App
+  state needs = 10
+  state count = 5
+  derive total = needs + count - 1
+  on opened
+    bump
+  action bump
+    needs = total
+";
+    let fmt_expr = assert_idempotent_and_compile_equivalent(expr_needs);
+    assert!(
+        fmt_expr.contains("  derive total = needs + count - 1\n"),
+        "expected `needs + count - 1` expression to keep normal operator spacing:\n{fmt_expr}"
+    );
+}
