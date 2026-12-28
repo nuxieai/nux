@@ -40,6 +40,19 @@ const CHANGE: &str = "change";
 const SUBMIT: &str = "submit";
 const VALUE: &str = "value";
 
+/// Screen usability state evaluated after a silent `resource` transport failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadScreenState {
+    /// Active top screen retains visible fallback content and usable controls.
+    FallbackVisible,
+    /// Navigation stack is empty only because another live startup read or
+    /// mutation is still pending.
+    TransientStartupWait,
+    /// Active top screen (or empty stack with nothing else pending) leaves the
+    /// user blocked with no usable fallback.
+    Blocking(&'static str),
+}
+
 /// Standalone pure-client [`TestRunner`] with zero server host dependency.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StandaloneTestRunner;
@@ -1495,11 +1508,12 @@ impl<'a> StandaloneSession<'a> {
         false
     }
 
-    /// Returns a human-readable blocking reason when the active top screen is
-    /// unusable after a silent resource read failure: no active screen on the
-    /// stack, completely empty visible text, or all live visible interactive
-    /// controls disabled.
-    pub(crate) fn blocking_read_reason(&self) -> Option<&'static str> {
+    /// Evaluates whether the active top screen is usable after a silent
+    /// `resource` read failure: distinguishes fallback UI, transient startup
+    /// waits with another live call still pending, and blocking states (empty
+    /// stack with nothing else pending, completely empty visible text, or all
+    /// live visible interactive controls disabled).
+    pub(crate) fn read_screen_state(&self) -> ReadScreenState {
         const PROP_OPACITY: u16 = 18; // WorldTransformComponentBase::opacityPropertyKey
         const PROP_COLOR_VALUE: u16 = 37; // SolidColorBase::colorValuePropertyKey
         const PROP_TEXT_RUN_TEXT: u16 = 268; // TextValueRunBase::textPropertyKey
@@ -1519,21 +1533,27 @@ impl<'a> StandaloneSession<'a> {
         ];
 
         if self.ended().is_some() {
-            return None;
+            return ReadScreenState::FallbackVisible;
         }
         let Some((top_instance, components)) = self.live_top_components() else {
-            // An empty navigation stack while other startup reads/mutations are
-            // still pending (e.g. waiting on `photosStatus()` before routing
+            // An empty navigation stack while other live startup reads/mutations
+            // are still pending (e.g. waiting on `photosStatus()` before routing
             // while an unrelated `product()` read fails) is a transient startup
-            // wait, not a stranded blocking failure.
-            let has_other_pending = !self.asks.is_empty()
-                || self
-                    .record()
-                    .is_some_and(|rec| rec.mutations().iter().any(|m| !m.out.is_empty()));
-            return (!has_other_pending).then_some("no active screen on the stack");
+            // wait, not a stranded blocking failure. Check live record slots
+            // (`r.out.is_some()`) rather than `self.asks` so canceled reads do
+            // not suppress genuine blocking warnings.
+            let has_other_pending = self.record().is_some_and(|rec| {
+                rec.reads().iter().any(|r| r.out.is_some())
+                    || rec.mutations().iter().any(|m| !m.out.is_empty())
+            });
+            return if has_other_pending {
+                ReadScreenState::TransientStartupWait
+            } else {
+                ReadScreenState::Blocking("no active screen on the stack")
+            };
         };
         let Some(scene) = self.engine.scene(top_instance) else {
-            return Some("no visible text on the active screen");
+            return ReadScreenState::Blocking("no visible text on the active screen");
         };
 
         // Group live `made` objects by physical artboard path so we can walk
@@ -1750,7 +1770,7 @@ impl<'a> StandaloneSession<'a> {
                 && text_paint_is_visible(&made.at, made)
         });
         if !has_visible_text {
-            return Some("no visible text on the active screen");
+            return ReadScreenState::Blocking("no visible text on the active screen");
         }
 
         let mut total_controls = 0usize;
@@ -1788,9 +1808,11 @@ impl<'a> StandaloneSession<'a> {
             }
         }
         if total_controls > 0 && disabled_controls == total_controls {
-            return Some("all interactive controls on the active screen are disabled");
+            return ReadScreenState::Blocking(
+                "all interactive controls on the active screen are disabled",
+            );
         }
-        None
+        ReadScreenState::FallbackVisible
     }
 
     fn fire_object_handler(

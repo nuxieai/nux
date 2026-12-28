@@ -2283,22 +2283,113 @@ component Welcome
 test "startup waits on gate then shows welcome"
   event opened
   check_gate answers ready=true
+  product answers id="app.yearly" title="Yearly" price="$19.99" period="year" per_month="$1.66" owned=false offer=none offer_period=none offer_units=none offer_periods=none offer_price=none offer_eligible=none
   expect route welcome
 "#;
     let files_a = [("main.pr", startup_pr), ("main.test.pr", startup_test)];
     let built_a = compile_and_assert_passing(&files_a);
     let report_a = explore_folder(&built_a, &files_a, ROOT, None, ExploreOptions::default());
+    let product_findings: Vec<_> = report_a
+        .findings
+        .iter()
+        .filter(|f| {
+            matches!(
+                &f.kind,
+                ExploreFindingKind::SilentTransportFailure { extern_name, .. }
+                if extern_name == "product"
+            )
+        })
+        .collect();
+    assert_eq!(
+        product_findings.len(),
+        1,
+        "expected 1 quiet startup-wait advisory for `product`: {:#?}",
+        report_a.findings
+    );
+    assert_eq!(product_findings[0].severity, ExploreSeverity::Info);
+    assert_eq!(product_findings[0].category, ExploreCategory::QuietBackgroundRead);
     assert!(
-        !report_a.findings.iter().any(|f| {
-            f.category == ExploreCategory::BlockingReadFailure
+        product_findings[0]
+            .summary
+            .contains("while startup is waiting on another pending call"),
+        "startup advisory must not claim an active screen exists: {}",
+        product_findings[0].summary
+    );
+
+    // (a2) Canceled conditional startup read must NOT suppress a genuine empty-stack
+    //      `blocking_read_failure` warning when `gate` fails and cancels the other read.
+    let canceled_startup_pr = r#"
+shape Gate
+  ready: boolean
+
+shape Extra
+  note: string
+
+source check_gate(): Gate  needs client
+source load_extra(): Extra  needs client
+
+routes nav
+  welcome "/"
+
+event client opened()
+
+component App
+  resource gate = check_gate()
+  resource extra = load_extra() when pending(gate)
+  state started = false
+
+  on opened
+    start
+
+  action start
+    started = true
+
+  task stay_alive when started needs ui
+    after(1h, noop)
+
+  task route_in when started and gate.ready and depth(nav) == 0 needs ui
+    change(open_welcome)
+
+  action noop
+    started = started
+
+  action open_welcome
+    nav = push(nav, path("welcome"))
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "welcome"
+        Welcome(note=extra.note)
+
+component Welcome
+  props
+    note: string
+
+  view
+    column
+      text note
+"#;
+    let canceled_test = r#"
+test "gate succeeds then opens welcome"
+  event opened
+  check_gate answers ready=true
+  expect route welcome
+"#;
+    let files_a2 = [("main.pr", canceled_startup_pr), ("main.test.pr", canceled_test)];
+    let built_a2 = compile_and_assert_passing(&files_a2);
+    let report_a2 = explore_folder(&built_a2, &files_a2, ROOT, None, ExploreOptions::default());
+    assert!(
+        report_a2.findings.iter().any(|f| {
+            f.severity == ExploreSeverity::Warning
+                && f.category == ExploreCategory::BlockingReadFailure
                 && matches!(
                     &f.kind,
                     ExploreFindingKind::SilentTransportFailure { extern_name, .. }
-                    if extern_name == "product"
+                    if extern_name == "check_gate"
                 )
         }),
-        "unrelated `product` read during transient startup wait must not emit blocking_read_failure: {:#?}",
-        report_a.findings
+        "canceled conditional read must not suppress blocking warning for `check_gate`: {:#?}",
+        report_a2.findings
     );
 
     // (b) Fully transparent text (`color=#00000000`) must not mask a blank screen.
