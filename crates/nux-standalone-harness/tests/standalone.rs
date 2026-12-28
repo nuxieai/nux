@@ -3067,8 +3067,8 @@ component DualHost
     assert!(passed(&cross_tested), "cross-file receiver loop failures:\n{}", cross_failures.join("\n\n"));
 
     // Performance/meter regression: a screen invoking a large ID-free SVG icon
-    // component 30 times with 30+ test steps must skip ID-free subtrees in O(1)
-    // and never trip `limit.work`.
+    // component 30 times with 1,500 test steps (50 rounds of 30 taps) trips
+    // `limit.work` without subtree pruning, and stays well within budget with it.
     let mut icon_branches = String::new();
     for i in 0..30 {
         icon_branches.push_str(&format!(
@@ -3076,18 +3076,22 @@ component DualHost
         ));
     }
     let mut buttons = String::new();
-    let mut taps = String::new();
     for i in 0..30 {
         buttons.push_str(&format!(
             "      button id=\"b{i}\" label=\"B{i}\" press=bump\n        HeavyIcon(idx={i})\n"
         ));
-        taps.push_str(&format!("  tap \"b{i}\"\n"));
+    }
+    let mut taps = String::new();
+    for _ in 0..50 {
+        for i in 0..30 {
+            taps.push_str(&format!("  tap \"b{i}\"\n"));
+        }
     }
     let heavy_main = format!(
         "routes nav\n  home \"/\"\n\nevent client opened()\n\ncomponent App\n  state count = 0\n  on opened\n    start\n  action start\n    nav = push(nav, path(\"home\"))\n  action bump\n    count = count + 1\n  view\n    for e in stack(nav) key=e.id\n      Home(bump=bump)\n\ncomponent Home\n  props\n    bump: action\n  view\n    column\n{buttons}\ncomponent HeavyIcon\n  props\n    idx: number\n  view\n    box width=24 height=24\n{icon_branches}"
     );
     let heavy_test = format!(
-        "test \"many taps beside heavy ID-free icon subtrees stay within work budget\"\n  event opened\n{taps}  expect state count == 30\n"
+        "test \"many taps beside heavy ID-free icon subtrees stay within work budget\"\n  event opened\n{taps}  expect state count == 1500\n"
     );
     let heavy_files = [("main.pr", heavy_main.as_str()), ("main.test.pr", heavy_test.as_str())];
     let heavy_built = match compile(&Folder {
