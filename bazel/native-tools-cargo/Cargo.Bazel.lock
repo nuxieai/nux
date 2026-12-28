@@ -1,5 +1,5 @@
 {
-  "checksum": "a78754a1bf889e9a87a6c19f54f5f64757acd4542e01b16db42259056caf5d83",
+  "checksum": "2f7356ea27883c66e9bd9b8c5a8dc9107e6c46f32c341a18a5a95753c8bd4231",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -6927,6 +6927,23 @@
       ],
       "version": "0.18.0"
     },
+    "primer-fmt 0.18.0": {
+      "common_attrs": {
+        "edition": "2024"
+      },
+      "library_target_name": "primer_fmt",
+      "name": "primer-fmt",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "primer_fmt",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "0.18.0"
+    },
     "primer-folder 0.18.0": {
       "common_attrs": {
         "deps": [
@@ -11556,6 +11573,7 @@
     "pixel-compare 0.18.0": "bazel/native-tools-cargo/pixel-compare",
     "primer-codemod 0.18.0": "bazel/native-tools-cargo/primer-codemod",
     "primer-compile 0.18.0": "bazel/native-tools-cargo/primer-compile",
+    "primer-fmt 0.18.0": "bazel/native-tools-cargo/primer-fmt",
     "primer-folder 0.18.0": "bazel/native-tools-cargo/primer-folder",
     "primer-map 0.18.0": "bazel/native-tools-cargo/primer-map",
     "primer-plan 0.18.0": "bazel/native-tools-cargo/primer-plan",

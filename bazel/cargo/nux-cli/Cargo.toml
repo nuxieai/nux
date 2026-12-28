@@ -19,6 +19,7 @@ path = "lib.rs"
 "nux-model3d" = { "path" = "../nux-model3d" }
 "nux-render-api" = { "path" = "../nux-render-api" }
 "primer-compile" = { "path" = "../primer-compile" }
+"primer-fmt" = { "path" = "../primer-fmt" }
 "primer-codemod" = { "path" = "../primer-codemod" }
 "primer-folder" = { "path" = "../primer-folder" }
 "nux-machine" = { "path" = "../nux-machine" }

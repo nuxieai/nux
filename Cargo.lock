@@ -1002,6 +1002,7 @@ dependencies = [
  "nux-standalone-harness",
  "primer-codemod",
  "primer-compile",
+ "primer-fmt",
  "primer-folder",
  "primer-plan",
  "primer-web-dom",
@@ -1498,6 +1499,7 @@ name = "primer-codemod"
 version = "0.18.0"
 dependencies = [
  "primer-compile",
+ "primer-fmt",
  "primer-plan",
 ]
 
@@ -1511,6 +1513,13 @@ dependencies = [
  "primer-map",
  "primer-plan",
  "rive-compiler-svg",
+]
+
+[[package]]
+name = "primer-fmt"
+version = "0.18.0"
+dependencies = [
+ "primer-compile",
 ]
 
 [[package]]

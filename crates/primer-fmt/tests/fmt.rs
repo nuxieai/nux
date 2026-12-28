@@ -1,0 +1,467 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+use primer_compile::{Header, compile};
+use primer_fmt::{
+    FormatOptions, check_formatted, format_line_snippet, format_source, format_source_with_options,
+};
+
+const HEADER: Header<'static> = Header {
+    app: "app",
+    experience: "fmt-test",
+    version: 1,
+};
+
+fn assert_idempotent_and_compile_equivalent(before: &str) -> String {
+    let before_plan = compile(&[("main.pr", before)], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("input failed to compile:\n{}", r.text(&[("main.pr", before)])));
+
+    let formatted = format_source(before);
+    let second = format_source(&formatted);
+    assert_eq!(
+        formatted, second,
+        "formatter is not idempotent:\n--- pass 1 ---\n{formatted}\n--- pass 2 ---\n{second}"
+    );
+    assert!(
+        check_formatted(&formatted),
+        "check_formatted returned false on formatted output"
+    );
+
+    let after_plan = compile(&[("main.pr", &formatted)], "main", &HEADER).unwrap_or_else(|r| {
+        panic!(
+            "formatted output failed to compile:\n{formatted}\n{}",
+            r.text(&[("main.pr", &formatted)])
+        )
+    });
+
+    assert_eq!(
+        before_plan.name(),
+        after_plan.name(),
+        "compiled plan hash changed after formatting!\n--- formatted ---\n{formatted}"
+    );
+    assert_eq!(
+        before_plan.dump(),
+        after_plan.dump(),
+        "compiled plan dump changed after formatting!\n--- formatted ---\n{formatted}"
+    );
+    formatted
+}
+
+#[test]
+fn normalizes_line_endings_tabs_trailing_whitespace_and_blank_lines() {
+    let src = "\r\n\r\n// file header  \r\nroutes nav\r\n\thome \"/\"\r\n\r\n\r\nevent client opened()\r\n\r\ncomponent App   \r\n\tstate count = 0  \r\n\ton opened\r\n\t\tbegin\r\n\taction begin\r\n\t\tnav = push(nav, path(\"home\"))\r\n\r\n\r\n\tview\t\r\n\t\tfor e in stack(nav) key=e.id\r\n\t\t\tif e.name == \"home\"\r\n\t\t\t\tHome   \r\n\r\ncomponent Home\r\n\tview\r\n\t\tbox\r\n\r\n\r\n";
+    let formatted = format_source(src);
+    assert_eq!(formatted, format_source(&formatted));
+    assert!(check_formatted(&formatted));
+    assert!(formatted.starts_with(
+        "// file header\nroutes nav\n  home \"/\"\n\nevent client opened()\n\ncomponent App\n  state count = 0\n"
+    ));
+    assert!(!formatted.contains('\t'));
+    assert!(!formatted.contains('\r'));
+    assert!(!formatted.contains("\n\n\n"));
+    assert!(formatted.ends_with("component Home\n  view\n    box\n"));
+    compile(&[("main.pr", &formatted)], "main", &HEADER).unwrap_or_else(|r| {
+        panic!(
+            "tab-normalized file failed to compile:\n{formatted}\n{}",
+            r.text(&[("main.pr", &formatted)])
+        )
+    });
+}
+
+#[test]
+fn whitespace_only_file_formats_to_empty() {
+    assert_eq!(format_source("   \r\n\t\n  \n"), "");
+    assert!(check_formatted(""));
+}
+
+#[test]
+fn keeps_long_use_single_line_and_sorts_imported_names() {
+    // Modeled on tools/experiments/main.pr:6-9 with >120 columns on one `use`.
+    let helper = "\
+export shape AlphaItem
+  id: string
+
+export shape BetaItem
+  id: string
+
+export shape GammaItem
+  id: string
+
+export shape DeltaItem
+  id: string
+
+export shape EpsilonItem
+  id: string
+
+export shape ZetaItem
+  id: string
+
+export shape EtaItem
+  id: string
+
+export shape ThetaItem
+  id: string
+";
+    let main_before = "\
+use ZetaItem, GammaItem as RenamedGamma, AlphaItem, ThetaItem, DeltaItem, BetaItem, EtaItem, EpsilonItem from \"models\"
+
+event client opened()
+
+component App
+  state a: option<AlphaItem> = none
+  state b: option<BetaItem> = none
+  state g: option<RenamedGamma> = none
+  state d: option<DeltaItem> = none
+  state e: option<EpsilonItem> = none
+  state z: option<ZetaItem> = none
+  state h: option<EtaItem> = none
+  state t: option<ThetaItem> = none
+  on opened
+    noop
+  action noop
+    a = none
+";
+    let before_files = [("main.pr", main_before), ("models.pr", helper)];
+    let before_plan = compile(&before_files, "main", &HEADER)
+        .unwrap_or_else(|r| panic!("input failed:\n{}", r.text(&before_files)));
+
+    let formatted_main = format_source(main_before);
+    assert_eq!(formatted_main, format_source(&formatted_main));
+    let first_line = formatted_main.lines().next().expect("has first line");
+    assert!(
+        first_line.len() > 100,
+        "expected long single-line use (>100 chars), got: {first_line}"
+    );
+    assert_eq!(
+        first_line,
+        "use AlphaItem, BetaItem, DeltaItem, EpsilonItem, EtaItem, GammaItem as RenamedGamma, ThetaItem, ZetaItem from \"models\""
+    );
+
+    let after_files = [("main.pr", formatted_main.as_str()), ("models.pr", helper)];
+    let after_plan = compile(&after_files, "main", &HEADER)
+        .unwrap_or_else(|r| panic!("formatted failed:\n{formatted_main}\n{}", r.text(&after_files)));
+    assert_eq!(before_plan.name(), after_plan.name());
+    assert_eq!(before_plan.dump(), after_plan.dump());
+}
+
+#[test]
+fn canonicalizes_declaration_and_clause_spacing() {
+    let src = "\
+routes nav
+  home \"/\"
+
+shape Purchase
+  status: string
+
+event client opened()
+send buy(sku: string): Purchase   needs   client
+
+component App
+  state  count:  number  =  0   persist
+  state  status  =  \"\"
+  mutation  bought:  Purchase   queue   then  on_bought   else  on_failed
+
+  on opened
+    begin
+
+  action begin
+    nav = push(nav, path(\"home\"))
+
+  action  start_buy
+    send  bought  =  buy( sku = \"pro\" )
+
+  action  on_bought(res:  Purchase)
+    status  =  res.status
+
+  action  on_failed
+    status  =  \"offline\"
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == \"home\"
+        Home(start_buy=start_buy)
+
+component Home
+  props
+    start_buy: action
+  view
+    button   id = \"buy\"   press = start_buy
+      text  \"Buy\"
+";
+    let formatted = assert_idempotent_and_compile_equivalent(src);
+    assert!(formatted.contains("send buy(sku: string): Purchase needs client\n"));
+    assert!(formatted.contains("  state count: number = 0 persist\n"));
+    assert!(
+        formatted.contains("  mutation bought: Purchase queue then on_bought else on_failed\n")
+    );
+    assert!(formatted.contains("    send bought = buy(sku=\"pro\")\n"));
+    assert!(formatted.contains("  action on_bought(res: Purchase)\n"));
+    assert!(formatted.contains("    button id=\"buy\" press=start_buy\n"));
+}
+
+#[test]
+fn wraps_long_component_calls_shape_constructors_and_lists_within_100_cols() {
+    let src = "\
+routes nav
+  home \"/\"
+
+event client opened()
+
+shape CardProps
+  title: string
+  subtitle: string
+  badge_label: string
+  footer_note: string
+  accent_label: string
+
+component App
+  state labels = [\"first-feature-label\", \"second-feature-label\", \"third-feature-label\", \"fourth-feature-label\", \"fifth-feature-label\"]
+  derive summary = CardProps(title=\"Unlimited Access\", subtitle=\"Sync across every device\", badge_label=\"Popular\", footer_note=\"Cancel anytime\", accent_label=\"Save 40%\")
+  on opened
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == \"home\"
+        FeatureCard(title=summary.title, subtitle=summary.subtitle, badge_label=summary.badge_label, footer_note=summary.footer_note, accent_label=summary.accent_label)
+
+component FeatureCard
+  props
+    title: string
+    subtitle: string
+    badge_label: string
+    footer_note: string
+    accent_label: string
+  view
+    column
+      text title
+      text subtitle
+      text badge_label
+      text footer_note
+      text accent_label
+";
+    let formatted = assert_idempotent_and_compile_equivalent(src);
+
+    // Every wrapped line must stay within 100 columns and obey lines.rs (`inner <= above + 2`).
+    for line in formatted.lines() {
+        assert!(
+            line.chars().count() <= 100,
+            "expected wrapped line <= 100 chars, got {} chars: {line}",
+            line.chars().count()
+        );
+    }
+    assert!(formatted.contains("  state labels = [\n    \"first-feature-label\",\n"));
+    assert!(formatted.contains("  derive summary = CardProps(\n    title=\"Unlimited Access\",\n"));
+    assert!(formatted.contains("        FeatureCard(\n          title=summary.title,\n"));
+}
+
+#[test]
+fn unwraps_short_multiline_call_back_to_single_line() {
+    let src = "\
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == \"home\"
+        Badge(
+          label=\"Pro\",
+          tone=\"good\"
+        )
+
+component Badge
+  props
+    label: string
+    tone: string
+  view
+    text label
+";
+    let formatted = assert_idempotent_and_compile_equivalent(src);
+    assert!(
+        formatted.contains("        Badge(label=\"Pro\", tone=\"good\")\n"),
+        "expected short wrapped call to unwrap:\n{formatted}"
+    );
+}
+
+#[test]
+fn preserves_comments_above_lines_inside_continuations_and_at_eof() {
+    let src = "\
+// Top banner comment
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  // State comment
+  state ready = true
+  on opened
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == \"home\"
+        // Before card
+        Card(
+          // Title comment
+          title=\"Hello\",
+          // Subtitle comment
+          subtitle=\"World\"
+        )
+
+component Card
+  props
+    title: string
+    subtitle: string
+  view
+    column
+      text title
+      text subtitle
+// Trailing EOF comment
+";
+    let formatted = assert_idempotent_and_compile_equivalent(src);
+    assert!(formatted.contains("// Top banner comment\n"));
+    assert!(formatted.contains("  // State comment\n"));
+    assert!(formatted.contains("        // Before card\n"));
+    assert!(formatted.contains("          // Title comment\n"));
+    assert!(formatted.contains("          // Subtitle comment\n"));
+    assert!(formatted.contains("// Trailing EOF comment\n"));
+}
+
+#[test]
+fn canonicalizes_match_layout_expand_and_collapse() {
+    let src = "\
+type Tier = enum<\"free\", \"pro\", \"team\">
+
+event client opened()
+
+component App
+  state tier: Tier = \"free\"
+  state picked: option<number> = none
+
+  // >2 arms inline match expands to canonical multi-line block form
+  derive tier_price = match tier { case \"free\" => 0, case \"pro\" => 9, case \"team\" => 29 }
+
+  // Short 2-arm option block match collapses to compact inline form
+  derive resolved =
+    match picked
+      case some(v) => v
+      case none => 0
+
+  on opened
+    noop
+  action noop
+    tier = \"free\"
+";
+    let formatted = assert_idempotent_and_compile_equivalent(src);
+    assert!(
+        formatted.contains(
+            "  derive tier_price =\n    match tier\n      case \"free\" => 0\n      case \"pro\" => 9\n      case \"team\" => 29\n"
+        ),
+        "expected >2-arm match to expand:\n{formatted}"
+    );
+    assert!(
+        formatted.contains(
+            "  derive resolved = match picked { case some(v) => v, case none => 0 }\n"
+        ),
+        "expected short 2-arm option match to collapse:\n{formatted}"
+    );
+}
+
+#[test]
+fn expanding_inline_match_with_long_list_subject_is_single_pass_idempotent() {
+    let src = "\
+event client opened()
+
+component App
+  state idx = 0
+  derive greeting = match [\"First really long greeting message for user one\", \"Second really long greeting message for user two\", \"Third really long greeting message\"].at(idx) { case some(v) => v, case none => \"\" }
+  on opened
+    noop
+  action noop
+    idx = 0
+";
+    let formatted = assert_idempotent_and_compile_equivalent(src);
+    assert!(
+        formatted.contains("  derive greeting =\n    match [\n"),
+        "expected long-subject match to expand and wrap in pass 1:\n{formatted}"
+    );
+}
+
+#[test]
+fn preserves_style_theme_keyframes_ternary_templates_and_vendor_attributes() {
+    let src = "\
+routes nav
+  home \"/\"
+
+event client opened()
+
+theme
+  ink = #000000
+  snow = #ffffff
+
+style Entry
+  color=\"snow\" letter-spacing=-0.55
+  ::placeholder
+    color=\"snow\"
+  :disabled
+    opacity=0.5
+
+keyframes fade
+  from opacity=1
+  to opacity=0
+
+component App
+  state count = 2
+  derive label = count > 1 ? `Items: ${count  +  1}` : \"One\"
+  on opened
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == \"home\"
+        Home(label=label)
+
+component Home
+  props
+    label: string
+  view
+    column
+      if label != \"\"
+        box -primer-exit-animation=\"fade 200ms\"
+          text (label)
+";
+    let formatted = assert_idempotent_and_compile_equivalent(src);
+    assert!(formatted.contains("  ink = #000000\n"));
+    assert!(formatted.contains("  color=\"snow\" letter-spacing=-0.55\n"));
+    assert!(formatted.contains("  ::placeholder\n"));
+    assert!(formatted.contains("  :disabled\n"));
+    assert!(formatted.contains("  derive label = count > 1 ? `Items: ${count + 1}` : \"One\"\n"));
+    assert!(formatted.contains("        box -primer-exit-animation=\"fade 200ms\"\n"));
+    assert!(formatted.contains("          text (label)\n"));
+}
+
+#[test]
+fn format_line_snippet_and_options_work() {
+    let line =
+        format_line_snippet("mutation  bought:  Purchase   then  receipt   else  receipt_failed", 2);
+    assert_eq!(
+        line,
+        "  mutation bought: Purchase then receipt else receipt_failed"
+    );
+
+    let res = format_source_with_options(
+        "event client opened()\n\ncomponent App\n  on opened\n    noop\n  action noop\n    exit\n",
+        FormatOptions { max_width: 80 },
+    );
+    assert!(!res.changed);
+}

@@ -86,6 +86,9 @@ pub struct MigrateOptions {
     pub markdown: bool,
     /// Markdown block selection options (default skips `refused=` fences).
     pub markdown_options: MarkdownOptions,
+    /// When `true`, normalize modified `.pr` files and Markdown Primer blocks
+    /// through `primer-fmt` after applying codemod edits.
+    pub format: bool,
 }
 
 /// Failure executing a [`Codemod`].
@@ -222,8 +225,13 @@ pub fn run_codemod(
             })?;
 
             if outcome.changed {
+                let final_text = if options.format {
+                    primer_fmt::format_source(&outcome.text)
+                } else {
+                    outcome.text
+                };
                 if let Some(slot) = migrated_files.get_mut(index) {
-                    slot.1 = outcome.text.clone();
+                    slot.1 = final_text.clone();
                 }
                 let labels = transform
                     .edits
@@ -234,7 +242,7 @@ pub fn run_codemod(
                     index,
                     path: path.clone(),
                     before: source.clone(),
-                    after: outcome.text,
+                    after: final_text,
                     edits_applied: outcome.applied,
                     labels,
                 });
@@ -277,10 +285,15 @@ pub fn run_codemod(
                 })?;
 
                 if outcome.changed {
+                    let final_block = if options.format {
+                        primer_fmt::format_source(&outcome.text)
+                    } else {
+                        outcome.text
+                    };
                     markdown_blocks_changed = markdown_blocks_changed.saturating_add(1);
                     total_block_edits = total_block_edits.saturating_add(outcome.applied);
                     block_labels.extend(transform.edits.iter().filter_map(|e| e.label.clone()));
-                    replacements.push((idx, outcome.text));
+                    replacements.push((idx, final_block));
                 }
             }
 
