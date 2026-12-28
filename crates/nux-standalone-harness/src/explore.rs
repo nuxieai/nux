@@ -1486,7 +1486,7 @@ enum CausalStep {
     StoryStep(usize),
     ReplyFields(String, Vec<Value>),
     ReplyOne(String, Value),
-    Fail(String, usize),
+    Fail(String, usize, String, String),
 }
 
 fn is_expect_act(act: &Act) -> bool {
@@ -1529,7 +1529,12 @@ fn causal_step_of(plan: &Plan, step_idx: usize, act: &Act) -> Option<CausalStep>
         Act::Reply { ext, reply: ReplyParts::One(value) } => {
             CausalStep::ReplyOne(extern_name(plan, *ext), value.clone())
         }
-        Act::Fail { ext, code, .. } => CausalStep::Fail(extern_name(plan, *ext), *code),
+        Act::Fail { ext, code, reason, message } => CausalStep::Fail(
+            extern_name(plan, *ext),
+            *code,
+            reason.clone(),
+            message.clone(),
+        ),
         _ => CausalStep::StoryStep(step_idx),
     })
 }
@@ -1550,8 +1555,8 @@ fn causal_key(steps: &[CausalStep]) -> String {
             CausalStep::ReplyOne(ext, val) => {
                 let _ = write!(out, "RO:{ext}:{val:?}");
             }
-            CausalStep::Fail(ext, code) => {
-                let _ = write!(out, "F:{ext}:{code}");
+            CausalStep::Fail(ext, code, reason, message) => {
+                let _ = write!(out, "F:{ext}:{code}:{reason:?}:{message:?}");
             }
         }
     }
@@ -2068,7 +2073,7 @@ impl<'a> StoryExplorer<'a> {
                 call_checked_prefix,
                 causal_steps,
                 fail_step,
-                CausalStep::Fail(ext_name.clone(), *code_idx),
+                CausalStep::Fail(ext_name.clone(), *code_idx, String::new(), String::new()),
                 trigger_element,
                 Some(retry_expect_extern.unwrap_or(ext_name.as_str())),
             );
