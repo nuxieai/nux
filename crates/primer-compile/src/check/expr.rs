@@ -3632,8 +3632,11 @@ impl<'a> Checker<'a> {
                 placeless
             }),
             syn::ExprKind::Binary { operator, left, right } => match operator {
-                Operator::Otherwise
-                | Operator::Add
+                Operator::Otherwise => {
+                    (self.placeless(cx, left, hidden) && self.placeless(cx, right, hidden))
+                        || (matches!(right.kind, syn::ExprKind::Name(_)) && self.placeless(cx, right, hidden))
+                }
+                Operator::Add
                 | Operator::Subtract
                 | Operator::Multiply
                 | Operator::Divide
@@ -3850,11 +3853,11 @@ impl<'a> Checker<'a> {
         let (left_expr, right_expr) = if left_rank > right_rank && want.is_none() {
             let right_expr = self.expr(cx, right, None);
             let left_hint = (!is_poison(&right_expr.ty)).then(|| optional(right_expr.ty.clone()));
-            let left_expr = self.expr(cx, left, left_hint.as_ref().map(Want::Hint));
+            let left_expr = self.expr(cx, left, left_hint.as_ref().map(Want::StrictHint));
             (left_expr, right_expr)
         } else {
             let left_hint = want.map(|w| optional(w.ty().clone()));
-            let left_expr = self.expr(cx, left, left_hint.as_ref().map(Want::Hint));
+            let left_expr = self.expr(cx, left, left_hint.as_ref().map(Want::StrictHint));
             let want_ty = want.map(|w| w.ty().clone()).filter(|ty| !is_poison(ty));
             let right_hint_ty = match (&left_expr.ty, want_ty) {
                 (Ty::Optional(inner), Some(w)) if !is_poison(inner) => {
@@ -3867,7 +3870,15 @@ impl<'a> Checker<'a> {
                 (Ty::Optional(inner), None) if !is_poison(inner) => Some((**inner).clone()),
                 (_, want_ty) => want_ty,
             };
-            let right_expr = self.expr(cx, right, right_hint_ty.as_ref().map(Want::Hint));
+            let right_strict = self.want_needs_some(want);
+            let right_hint = right_hint_ty.as_ref().map(|ty| {
+                if right_strict {
+                    Want::StrictHint(ty)
+                } else {
+                    Want::Hint(ty)
+                }
+            });
+            let right_expr = self.expr(cx, right, right_hint);
             (left_expr, right_expr)
         };
         if is_poison(&left_expr.ty) {

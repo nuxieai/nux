@@ -3674,6 +3674,41 @@ component App
     assert_eq!(agree_refused[0].id, "value.unquoted");
     assert_eq!(agree_refused[0].write.as_ref().map(|e| e.text.as_str()), Some("some(\"pro\")"));
 
+    // Coalescing subject (`pro ?? plan`) and strict-comparison coalescing fallback (`plan == (plan ?? pro)`)
+    // both preserve machine-applicable `some("pro")` edits.
+    let coalesce_subject_bare = app(
+        "",
+        "  state plan: option<enum<\"free\", \"pro\">> = none\n  derive pick = pro ?? plan\n",
+    );
+    let coal_subj_refused = support::refused(&[("main.pr", coalesce_subject_bare.as_str())], "main");
+    assert_eq!(coal_subj_refused.len(), 1, "{coal_subj_refused:#?}");
+    assert_eq!(coal_subj_refused[0].id, "value.unquoted");
+    assert_eq!(coal_subj_refused[0].write.as_ref().map(|e| e.text.as_str()), Some("some(\"pro\")"));
+
+    let strict_eq_coalesce_bare = app(
+        "",
+        "  state plan: option<enum<\"free\", \"pro\">> = none\n  derive eq = plan == (plan ?? pro)\n",
+    );
+    let eq_coal_refused = support::refused(&[("main.pr", strict_eq_coalesce_bare.as_str())], "main");
+    assert_eq!(eq_coal_refused.len(), 1, "{eq_coal_refused:#?}");
+    assert_eq!(eq_coal_refused[0].id, "value.unquoted");
+    assert_eq!(eq_coal_refused[0].write.as_ref().map(|e| e.text.as_str()), Some("some(\"pro\")"));
+
+    let strict_eq_none_coalesce_bare = app(
+        "",
+        "  state plan: option<enum<\"free\", \"pro\">> = none\n  derive eq = plan == (none ?? pro)\n",
+    );
+    let eq_none_coal_refused = support::refused(&[("main.pr", strict_eq_none_coalesce_bare.as_str())], "main");
+    assert_eq!(eq_none_coal_refused.len(), 1, "{eq_none_coal_refused:#?}");
+    assert_eq!(eq_none_coal_refused[0].id, "value.unquoted");
+    assert_eq!(eq_none_coal_refused[0].write.as_ref().map(|e| e.text.as_str()), Some("some(\"pro\")"));
+
+    // Plain enum comparison with coalescing fallback still compiles cleanly (`(plan ?? "pro") == "free"`).
+    compiles(&app(
+        "",
+        "  state plan: option<enum<\"free\", \"pro\">> = none\n  derive eq = (plan ?? \"pro\") == \"free\"\n",
+    ));
+
     // ---- Intentionally strict `option.value_needed` preserved ----
     let strict_cases = [
         ("option == plain", app("", "  state opt: option<string> = none\n  derive eq = opt == \"free\"\n")),
