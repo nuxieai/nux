@@ -566,6 +566,12 @@ fn create_sibling_backup(
     before_bytes: &[u8],
     perms: Option<&fs::Permissions>,
 ) -> std::io::Result<PathBuf> {
+    let current_bytes = fs::read(disk_path)?;
+    if current_bytes.as_slice() != before_bytes {
+        return Err(std::io::Error::other(
+            "file was modified on disk after compilation",
+        ));
+    }
     for attempt in 0u32..64 {
         let candidate = parent.join(format!(".nux-rename-{pid}-{idx}-bak-{attempt}.tmp"));
         match fs::hard_link(disk_path, &candidate) {
@@ -573,9 +579,9 @@ fn create_sibling_backup(
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => {
                 // Filesystem does not support hard links (or linking is disallowed
-                // for this file); fall back to an atomic sibling copy while
-                // keeping `disk_path` untouched on disk.
-                return create_staged_file(parent, pid, idx, "bak", before_bytes, perms);
+                // for this file); copy the current disk bytes into an exclusive
+                // sibling backup while keeping `disk_path` untouched on disk.
+                return create_staged_file(parent, pid, idx, "bak", &current_bytes, perms);
             }
         }
     }
@@ -866,6 +872,41 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&disk_path, fs::Permissions::from_mode(0o644));
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_folder_files_atomically_refuses_concurrent_disk_modification() {
+        let dir = std::env::temp_dir().join(format!(
+            "nux-rename-unit-concurrent-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let disk_path = dir.join("main.pr");
+        fs::write(&disk_path, "concurrently edited by user").unwrap();
+        let changes = vec![FileChange {
+            index: 0,
+            path: "main.pr".to_owned(),
+            before: "stale compiled snapshot".to_owned(),
+            after: "renamed snapshot".to_owned(),
+            edits_applied: 1,
+            labels: vec!["rename".to_owned()],
+        }];
+
+        let err = write_folder_files_atomically(&dir, &changes)
+            .expect_err("must refuse when disk contents diverged from compiled snapshot");
+        assert!(
+            err.message().contains("modified on disk"),
+            "unexpected message: {}",
+            err.message()
+        );
+        assert_eq!(
+            fs::read_to_string(&disk_path).unwrap(),
+            "concurrently edited by user",
+            "concurrent user edit must remain untouched"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
