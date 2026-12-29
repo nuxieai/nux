@@ -55,6 +55,7 @@ pub use audio::{ExternalAudioProcessorInstaller, Scene3dAudioScope};
 pub use draw_order::{
     BackdropRootDrawError, ClipEntry, DrawOp, DrawOrder, DrawStats, ExternalBackdropRoot,
     InterleavedDrawOp, MAX_BACKDROP_NESTING_DEPTH, MAX_BACKDROP_SPLITS_PER_FRAME,
+    ScreenTargetContext,
 };
 pub use filter::{
     BoxFilterEntry, FilterTable, PROP_BACKDROP_BLUR, PROP_BACKDROP_BRIGHTNESS,

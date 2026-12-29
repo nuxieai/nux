@@ -152,8 +152,55 @@ impl StaticLeafImageFilterKey {
     }
 }
 
+/// Complete invalidation key capturing every local-space visual input that
+/// affects the ORE-filtered output of a pure static leaf `<box filter="...">`
+/// (solid fills and solid/dashed/dotted borders with no child draw ops).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CachedBoxPaintLayerKey {
+    pub color: ColorInt,
+    pub blend_mode: BlendMode,
+    pub fill_rule: u8,
+    pub is_border: bool,
+    pub border_sides: u8,
+    pub border_style: u8,
+}
+
+/// Complete invalidation key capturing every local-space visual input that
+/// affects the ORE-filtered output of a pure static leaf `<box filter="...">`.
+#[derive(Clone)]
+pub(crate) struct StaticLeafBoxFilterKey {
+    pub ore_context: WeakOreContextHandle,
+    pub rect_bits: [u32; 2],
+    pub border_bits: [u32; 4],
+    pub radii_bits: [u32; 8],
+    pub box_capture_opacity_bits: u32,
+    pub paints: Vec<CachedBoxPaintLayerKey>,
+    pub capture_bounds_bits: [u32; 4],
+    pub exact_px: (u32, u32),
+    pub filter_spec: CachedCssFilterSpecKey,
+}
+
+impl StaticLeafBoxFilterKey {
+    pub(crate) fn matches(&self, ore: &OreContextHandle, other: &Self) -> bool {
+        weak_ore_matches(&self.ore_context, ore)
+            && self.rect_bits == other.rect_bits
+            && self.border_bits == other.border_bits
+            && self.radii_bits == other.radii_bits
+            && self.box_capture_opacity_bits == other.box_capture_opacity_bits
+            && self.paints == other.paints
+            && self.capture_bounds_bits == other.capture_bounds_bits
+            && self.exact_px == other.exact_px
+            && self.filter_spec == other.filter_spec
+    }
+}
+
+enum StaticFilterCacheKey {
+    LeafImage(StaticLeafImageFilterKey),
+    LeafBox(StaticLeafBoxFilterKey),
+}
+
 struct CachedLeafImageFilter {
-    key: StaticLeafImageFilterKey,
+    key: StaticFilterCacheKey,
     active_width: u32,
     active_height: u32,
     hit_streak: u16,
@@ -704,10 +751,9 @@ impl FilterTable {
         for idx in 0..self.entries.len() {
             let matches = self.entries.get(idx).is_some_and(|entry| {
                 entry.alive
-                    && entry
-                        .static_image_cache
-                        .as_ref()
-                        .is_some_and(|c| c.key.asset_id == asset_id)
+                    && entry.static_image_cache.as_ref().is_some_and(|c| {
+                        matches!(&c.key, StaticFilterCacheKey::LeafImage(k) if k.asset_id == asset_id)
+                    })
             });
             if matches {
                 self.clear_element_surface_at(idx);
@@ -755,7 +801,11 @@ impl FilterTable {
         let (active_width, active_height, hit_streak) = {
             let entry = self.entries.get_mut(idx).filter(|e| e.alive)?;
             let cached = entry.static_image_cache.as_mut()?;
-            if !cached.key.matches(ore, current_image, candidate)
+            let key_matches = match &cached.key {
+                StaticFilterCacheKey::LeafImage(k) => k.matches(ore, current_image, candidate),
+                StaticFilterCacheKey::LeafBox(_) => false,
+            };
+            if !key_matches
                 || !entry.element_surface.matches_ore_context(ore)
                 || cached.active_width != candidate.exact_px.0
                 || cached.active_height != candidate.exact_px.1
@@ -829,7 +879,131 @@ impl FilterTable {
             entry.element_surface_last_used_seq = self.cache_use_seq;
             entry.element_surface_stale = false;
             entry.static_image_cache = Some(CachedLeafImageFilter {
-                key,
+                key: StaticFilterCacheKey::LeafImage(key),
+                active_width,
+                active_height,
+                hit_streak: 0,
+                commit_token,
+            });
+        }
+        self.sync_entry_accounting(idx);
+        self.enforce_cache_budget(Some(id), pool);
+    }
+
+    /// Attempts to reuse a cached ORE element-filter output for a pure static
+    /// leaf `<box filter="...">` whose local geometry, paints, and filter spec
+    /// are unchanged since its previous committed render.
+    pub(crate) fn try_hit_static_box_filter<'p>(
+        &mut self,
+        id: FilterId,
+        ore: &OreContextHandle,
+        candidate: &StaticLeafBoxFilterKey,
+        pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+        factory: &mut dyn Factory,
+    ) -> Option<FilterPassOutput> {
+        let current_token = factory
+            .canvas_content_host()
+            .and_then(|h| h.borrow().deferred_frame_commit_token());
+        self.reconcile_deferred_pipelines(current_token.as_ref(), factory);
+        let idx = id.as_usize();
+        let uncommitted = self.entries.get(idx).is_some_and(|entry| {
+            entry.alive
+                && (entry
+                    .element_surface_commit_token
+                    .as_ref()
+                    .is_some_and(|tok| !tok.is_committed())
+                    || entry.static_image_cache.as_ref().is_some_and(|cached| {
+                        cached
+                            .commit_token
+                            .as_ref()
+                            .is_some_and(|tok| !tok.is_committed())
+                    }))
+        });
+        if uncommitted {
+            self.clear_element_surface_at_with_pool(idx, pool);
+            return None;
+        }
+        let (active_width, active_height, hit_streak) = {
+            let entry = self.entries.get_mut(idx).filter(|e| e.alive)?;
+            let cached = entry.static_image_cache.as_mut()?;
+            let key_matches = match &cached.key {
+                StaticFilterCacheKey::LeafBox(k) => k.matches(ore, candidate),
+                StaticFilterCacheKey::LeafImage(_) => false,
+            };
+            if !key_matches
+                || !entry.element_surface.matches_ore_context(ore)
+                || cached.active_width != candidate.exact_px.0
+                || cached.active_height != candidate.exact_px.1
+                || entry.element_surface.output_active_dimensions()
+                    != Some((cached.active_width, cached.active_height))
+            {
+                return None;
+            }
+            cached.hit_streak = cached.hit_streak.saturating_add(1);
+            (cached.active_width, cached.active_height, cached.hit_streak)
+        };
+        let should_shrink = self
+            .entries
+            .get(idx)
+            .is_some_and(|e| e.element_surface.should_shrink_settled_output(hit_streak));
+        if should_shrink {
+            self.clear_element_surface_at_with_pool(idx, pool);
+            return None;
+        }
+        let canvas = {
+            let entry = self.entries.get_mut(idx).filter(|e| e.alive)?;
+            if hit_streak >= STATIC_IMAGE_SCRATCH_RELEASE_HITS {
+                entry.element_surface.release_scratch();
+            }
+            entry
+                .element_surface
+                .record_deferred_use(current_token.as_ref());
+            let canvas = entry.element_surface.output_canvas()?.clone();
+            self.cache_use_seq = self.cache_use_seq.saturating_add(1);
+            entry.element_surface_last_used_frame = self.frame_counter;
+            entry.element_surface_last_used_seq = self.cache_use_seq;
+            entry.element_surface_stale = false;
+            canvas
+        };
+        self.sync_entry_accounting(idx);
+        factory.ensure_canvas_backing(&canvas);
+        Some(FilterPassOutput {
+            canvas,
+            active_width,
+            active_height,
+        })
+    }
+
+    /// Records the retained ORE output of a pure static leaf `<box filter="...">`
+    /// in the unified static element-filter cache and enforces the byte budget.
+    pub(crate) fn store_static_box_filter<'p>(
+        &mut self,
+        id: FilterId,
+        key: StaticLeafBoxFilterKey,
+        active_width: u32,
+        active_height: u32,
+        commit_token: Option<Arc<DeferredFrameCommitToken>>,
+        pool: Option<&mut (dyn RenderCanvasPool + 'p)>,
+    ) {
+        let idx = id.as_usize();
+        {
+            let Some(entry) = self.entries.get_mut(idx).filter(|e| e.alive) else {
+                return;
+            };
+            if entry.element_surface.output_canvas().is_none()
+                || entry.element_surface.output_active_dimensions()
+                    != Some((active_width, active_height))
+            {
+                entry.static_image_cache = None;
+                self.sync_entry_accounting(idx);
+                return;
+            }
+            self.cache_use_seq = self.cache_use_seq.saturating_add(1);
+            entry.element_surface_last_used_frame = self.frame_counter;
+            entry.element_surface_last_used_seq = self.cache_use_seq;
+            entry.element_surface_stale = false;
+            entry.static_image_cache = Some(CachedLeafImageFilter {
+                key: StaticFilterCacheKey::LeafBox(key),
                 active_width,
                 active_height,
                 hit_streak: 0,

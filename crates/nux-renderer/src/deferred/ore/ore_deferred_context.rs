@@ -373,6 +373,9 @@ impl ContextApi for DeferredOreContext {
     fn exposesTarget(&self) -> bool {
         self.exposesTarget
     }
+    fn targetDrawn(&self) -> bool {
+        self.targetDrawn
+    }
     fn targetView(&mut self) -> Option<AnyResourceHandle> {
         if self.targetHidden {
             return None;

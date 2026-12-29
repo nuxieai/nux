@@ -544,6 +544,18 @@ impl ScriptTable {
         self.scripts.is_empty()
     }
 
+    /// Returns `true` when at least one live script node is currently awake in
+    /// `tree` (used to skip direct-to-screen shader batching if a later
+    /// `DrawOp::Scripted` drawable could write directly into `context:gpuTarget()`).
+    pub fn has_any_awake_script(&self, tree: &TreeTable) -> bool {
+        if self.scripts.is_empty() {
+            return false;
+        }
+        self.scripts
+            .iter()
+            .any(|s| s.alive && tree.node_is_awake_in_tree(s.node))
+    }
+
     /// Register or update a committed artboard template by name for `ScriptInputArtboard`,
     /// rearming any failed uninitialized scripts bound to `template.name`.
     pub fn register_artboard_template(&mut self, template: ScriptArtboardTemplate) {

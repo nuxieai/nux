@@ -1910,6 +1910,15 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                 // occurrence after `acknowledge_presented`, or immediate post-present
                 // semantic captures fail with `HandleMismatch`.
                 let _ = engine.player.set_pixel_ratio(pixel_ratio);
+                let screen_mat = transform.map_or(nux::render_api::Mat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), |t| t);
+                engine.player.set_screen_target_context(Some(
+                    nux::engine::ScreenTargetContext {
+                        transform: screen_mat.0,
+                        width_px: state.pixel_width,
+                        height_px: state.pixel_height,
+                        clear_color: operation.clear_color,
+                    },
+                ));
                 session.record_ore_replay_marker();
                 let mut recording = session.make_screen_renderer(0);
                 recording.save();
@@ -1917,6 +1926,7 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                     recording.transform(transform);
                 }
                 engine.draw_with_renderer(recording.as_mut());
+                engine.player.set_screen_target_context(None);
                 recording.restore();
                 drop(recording);
                 drop(engine);
@@ -4197,7 +4207,18 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
                 .set_number(ObjectRef::Id(base + 4), PROP_FILTER_BLUR, 4.0)
                 .set_number(ObjectRef::Id(base + 4), PROP_FILTER_DROP_SHADOW_OFFSET_Y, 3.0)
                 .set_number(ObjectRef::Id(base + 4), PROP_FILTER_DROP_SHADOW_BLUR, 5.0)
-                .set_color(ObjectRef::Id(base + 4), PROP_FILTER_DROP_SHADOW_COLOR, 0x9000_0000);
+                .set_color(ObjectRef::Id(base + 4), PROP_FILTER_DROP_SHADOW_COLOR, 0x9000_0000)
+                // Painted child keeps each card a multi-element transient filtered subtree.
+                .create(base + 5, LAYOUT_COMPONENT, Some(ObjectRef::Id(base)), None)
+                .create(base + 6, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(base + 5)), None)
+                .set_unsigned(ObjectRef::Id(base + 6), DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(base + 6), WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(base + 6), WIDTH_KIND + 1, 16.0)
+                .set_unsigned(ObjectRef::Id(base + 6), HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(base + 6), HEIGHT_KIND + 1, 16.0)
+                .create(base + 7, FILL, Some(ObjectRef::Id(base + 5)), None)
+                .create(base + 8, SOLID_COLOR, Some(ObjectRef::Id(base + 7)), None)
+                .set_color(ObjectRef::Id(base + 8), SOLID_COLOR_VALUE, 0xFF60_B0FF);
         }
         // ShaderEffect card
         b.create(100, LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
@@ -4235,7 +4256,17 @@ fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
                 .create(base + 3, SOLID_COLOR, Some(ObjectRef::Id(base + 2)), None)
                 .set_color(ObjectRef::Id(base + 3), SOLID_COLOR_VALUE, color)
                 .create(base + 4, TYPE_BOX_FILTER, Some(ObjectRef::Id(base)), None)
-                .set_number(ObjectRef::Id(base + 4), PROP_FILTER_BLUR, 3.0);
+                .set_number(ObjectRef::Id(base + 4), PROP_FILTER_BLUR, 3.0)
+                .create(base + 5, LAYOUT_COMPONENT, Some(ObjectRef::Id(base)), None)
+                .create(base + 6, LAYOUT_CSS_STYLE, Some(ObjectRef::Id(base + 5)), None)
+                .set_unsigned(ObjectRef::Id(base + 6), DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(base + 6), WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(base + 6), WIDTH_KIND + 1, 16.0)
+                .set_unsigned(ObjectRef::Id(base + 6), HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(base + 6), HEIGHT_KIND + 1, 16.0)
+                .create(base + 7, FILL, Some(ObjectRef::Id(base + 5)), None)
+                .create(base + 8, SOLID_COLOR, Some(ObjectRef::Id(base + 7)), None)
+                .set_color(ObjectRef::Id(base + 8), SOLID_COLOR_VALUE, 0xFFFF_FFFF);
         }
         b.sleep(true, &[ObjectRef::Id(220)]);
         // Pulsing opacity isolation card (two fills -> forces PushIsolation when opacity < 1)

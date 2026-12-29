@@ -136,6 +136,9 @@ impl ContextApi for OwnedContext {
     fn exposesTarget(&self) -> bool {
         self.context.borrow().exposesTarget()
     }
+    fn targetDrawn(&self) -> bool {
+        self.context.borrow().targetDrawn()
+    }
     unsafe fn wrapImageSampleView(
         &mut self,
         image: CanvasTextureInfo,

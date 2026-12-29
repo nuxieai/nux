@@ -753,10 +753,20 @@ fn with_rendered_player<T>(
         // occurrence after `acknowledge_presented`, or immediate post-present
         // semantic captures fail with `HandleMismatch`.
         let _ = engine.player.set_pixel_ratio(pixel_ratio);
+        let screen_mat = transform.map_or(nux::render_api::Mat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), |t| t);
+        engine.player.set_screen_target_context(Some(
+            nux::engine::ScreenTargetContext {
+                transform: screen_mat.0,
+                width_px: state.pixel_width,
+                height_px: state.pixel_height,
+                clear_color,
+            },
+        ));
         if let Some(transform) = transform {
             recording.transform(transform);
         }
         engine.draw_with_renderer(recording.as_mut());
+        engine.player.set_screen_target_context(None);
     } else {
         return Err(ApiFailure::new(
             NuxStatus::RuntimeError,

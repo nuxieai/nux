@@ -1170,6 +1170,7 @@ impl Scene {
     pub fn register_image(&mut self, asset_id: u32, image: Rc<dyn RenderImage>) {
         if self.media.register_image(asset_id, Rc::clone(&image)) {
             self.filters.invalidate_asset(asset_id);
+            self.shaders.invalidate_shared_static_images();
         }
         self.scripts
             .update_image_asset_by_id(asset_id, Rc::clone(&image));
@@ -1220,6 +1221,7 @@ impl Scene {
         );
         if media_changed {
             self.filters.invalidate_asset(asset_id);
+            self.shaders.invalidate_shared_static_images();
         }
         let clean_name = (!name.is_empty()).then_some(name.clone());
         self.scripts
@@ -1263,6 +1265,7 @@ impl Scene {
             .register_image_placeholder_sized(asset_id, name.clone(), width, height);
         if media_changed {
             self.filters.invalidate_asset(asset_id);
+            self.shaders.invalidate_shared_static_images();
         }
         let clean_name = (!name.is_empty()).then_some(name.as_str());
         self.scripts
@@ -1458,6 +1461,17 @@ impl Scene {
         } else {
             false
         }
+    }
+
+    /// Supplies the host screen target transform, pixel dimensions, and clear
+    /// color for the next draw pass so leading root-level time-animated
+    /// `<shader>` layers can render directly into `ore.targetView()`.
+    ///
+    /// Callers must only set this when [`Self::draw`] is the first draw into a
+    /// fresh screen target (before any Rive or ORE screen draws); it is
+    /// automatically cleared after each draw pass.
+    pub fn set_screen_target_context(&mut self, ctx: Option<crate::draw_order::ScreenTargetContext>) {
+        self.draw_order.set_screen_target_context(ctx);
     }
 
     /// Current root artboard viewport `(width, height)`.
@@ -10070,6 +10084,7 @@ impl Scene {
 
         if batch_any_node_slept {
             if !self.has_awake_offscreen_consumer() {
+                self.shaders.clear_shared_static_cache();
                 self.filters
                     .release_asleep_targets_into_pool_with_mode(&self.tree, None, true);
                 self.draw_order.clear_target_pool();
@@ -39163,7 +39178,9 @@ mod tests {
             fn finish(&self) {}
         }
 
-        struct CountingRenderPass;
+        struct CountingRenderPass {
+            draws: Rc<Cell<usize>>,
+        }
         #[allow(non_snake_case)]
         impl nux_ore_metal::render_pass::RenderPassApi for CountingRenderPass {
             fn asAny(&self) -> &dyn Any {
@@ -39211,8 +39228,12 @@ mod tests {
             fn setScissorRect(&mut self, _: u32, _: u32, _: u32, _: u32) {}
             fn setStencilReference(&mut self, _: u32) {}
             fn setBlendColor(&mut self, _: f32, _: f32, _: f32, _: f32) {}
-            fn draw(&mut self, _: u32, _: u32, _: u32, _: u32) {}
-            fn drawIndexed(&mut self, _: u32, _: u32, _: u32, _: i32, _: u32) {}
+            fn draw(&mut self, _: u32, _: u32, _: u32, _: u32) {
+                self.draws.set(self.draws.get() + 1);
+            }
+            fn drawIndexed(&mut self, _: u32, _: u32, _: u32, _: i32, _: u32) {
+                self.draws.set(self.draws.get() + 1);
+            }
             fn finish(&mut self) {}
             fn validate(&self) {}
         }
@@ -39221,13 +39242,24 @@ mod tests {
             base: nux_ore_metal::context::Context,
             next_handle: u32,
             render_passes: Rc<Cell<usize>>,
+            ore_draws: Rc<Cell<usize>>,
+            direct_target_passes: Rc<Cell<usize>>,
+            direct_target_load_op: Rc<Cell<Option<nux_ore_metal::types::LoadOp>>>,
+            target_already_drawn: Rc<Cell<bool>>,
             pipelines_made: Rc<Cell<usize>>,
+            target_view_dims: Rc<Cell<Option<(u32, u32)>>>,
+            cached_target_view: Option<((u32, u32), nux_ore_metal::gpu_resource::AnyResourceHandle)>,
             target: nux_ore_metal::context::ShaderTarget,
         }
         impl CountingOreContext {
             fn new_with_target(
                 render_passes: Rc<Cell<usize>>,
+                ore_draws: Rc<Cell<usize>>,
+                direct_target_passes: Rc<Cell<usize>>,
+                direct_target_load_op: Rc<Cell<Option<nux_ore_metal::types::LoadOp>>>,
+                target_already_drawn: Rc<Cell<bool>>,
                 pipelines_made: Rc<Cell<usize>>,
+                target_view_dims: Rc<Cell<Option<(u32, u32)>>>,
                 target: nux_ore_metal::context::ShaderTarget,
             ) -> Self {
                 Self {
@@ -39237,16 +39269,39 @@ mod tests {
                     ),
                     next_handle: 1,
                     render_passes,
+                    ore_draws,
+                    direct_target_passes,
+                    direct_target_load_op,
+                    target_already_drawn,
                     pipelines_made,
+                    target_view_dims,
+                    cached_target_view: None,
                     target,
                 }
             }
-            fn new(render_passes: Rc<Cell<usize>>, pipelines_made: Rc<Cell<usize>>) -> Self {
+            fn new(
+                render_passes: Rc<Cell<usize>>,
+                ore_draws: Rc<Cell<usize>>,
+                direct_target_passes: Rc<Cell<usize>>,
+                direct_target_load_op: Rc<Cell<Option<nux_ore_metal::types::LoadOp>>>,
+                target_already_drawn: Rc<Cell<bool>>,
+                pipelines_made: Rc<Cell<usize>>,
+                target_view_dims: Rc<Cell<Option<(u32, u32)>>>,
+            ) -> Self {
                 #[cfg(target_vendor = "apple")]
                 let target = nux_ore_metal::context::ShaderTarget::msl;
                 #[cfg(not(target_vendor = "apple"))]
                 let target = nux_ore_metal::context::ShaderTarget::spirv;
-                Self::new_with_target(render_passes, pipelines_made, target)
+                Self::new_with_target(
+                    render_passes,
+                    ore_draws,
+                    direct_target_passes,
+                    direct_target_load_op,
+                    target_already_drawn,
+                    pipelines_made,
+                    target_view_dims,
+                    target,
+                )
             }
             fn alloc(&mut self) -> u32 {
                 let h = self.next_handle;
@@ -39407,13 +39462,58 @@ mod tests {
                     self.wrapRiveTexture(std::ptr::null_mut(), canvas.width, canvas.height)
                 }
             }
+            fn targetDrawn(&self) -> bool {
+                self.target_already_drawn.get()
+            }
+            fn targetView(&mut self) -> Option<nux_ore_metal::gpu_resource::AnyResourceHandle> {
+                let dims = self.target_view_dims.get()?;
+                if let Some((cached_dims, ref view)) = self.cached_target_view
+                    && cached_dims == dims
+                {
+                    return Some(view.clone());
+                }
+                let tex = self.makeTexture(&nux_ore_metal::types::TextureDesc {
+                    width: dims.0.max(1),
+                    height: dims.1.max(1),
+                    depthOrArrayLayers: 1,
+                    format: nux_ore_metal::types::TextureFormat::rgba8unorm,
+                    renderTarget: true,
+                    numMipmaps: 1,
+                    sampleCount: 1,
+                    ..nux_ore_metal::types::TextureDesc::default()
+                })?;
+                let view_desc = nux_ore_metal::types::TextureViewDesc {
+                    texture: Some(&tex),
+                    dimension: nux_ore_metal::types::TextureViewDimension::texture2D,
+                    aspect: nux_ore_metal::types::TextureAspect::all,
+                    baseMipLevel: 0,
+                    mipCount: 1,
+                    baseLayer: 0,
+                    layerCount: 1,
+                };
+                let view = self.makeTextureViewImpl(&view_desc)?;
+                self.cached_target_view = Some((dims, view.clone()));
+                Some(view)
+            }
             fn beginRenderPass(
                 &mut self,
-                _: &nux_ore_metal::types::RenderPassDesc<'_>,
+                desc: &nux_ore_metal::types::RenderPassDesc<'_>,
                 _: Option<&mut String>,
             ) -> Option<Box<dyn nux_ore_metal::render_pass::RenderPassApi>> {
                 self.render_passes.set(self.render_passes.get() + 1);
-                Some(Box::new(CountingRenderPass))
+                if desc.colorCount > 0
+                    && let Some(att_view) = desc.colorAttachments[0].view
+                    && let Some((_, ref tv)) = self.cached_target_view
+                    && att_view.allocation_identity() == tv.allocation_identity()
+                {
+                    self.direct_target_passes
+                        .set(self.direct_target_passes.get() + 1);
+                    self.direct_target_load_op
+                        .set(Some(desc.colorAttachments[0].loadOp));
+                }
+                Some(Box::new(CountingRenderPass {
+                    draws: Rc::clone(&self.ore_draws),
+                }))
             }
             fn beginFrame(&mut self, _: &nux_ore_metal::context::FrameDescriptor) {}
             fn endFrame(&mut self) {}
@@ -39532,14 +39632,28 @@ mod tests {
             host: DeferredCanvasHostHandle,
             canvases_made: Rc<Cell<usize>>,
             ore_passes: Rc<Cell<usize>>,
+            ore_draws: Rc<Cell<usize>>,
+            direct_target_passes: Rc<Cell<usize>>,
+            direct_target_load_op: Rc<Cell<Option<nux_ore_metal::types::LoadOp>>>,
+            target_already_drawn: Rc<Cell<bool>>,
             pipelines_made: Rc<Cell<usize>>,
+            target_view_dims: Rc<Cell<Option<(u32, u32)>>>,
             captures_begun: Rc<Cell<usize>>,
             interleaved_flushes: Rc<Cell<usize>>,
             commit_token: Rc<RefCell<Option<Arc<nux_render_api::DeferredFrameCommitToken>>>>,
             drawn_canvas_ptrs: Rc<RefCell<Vec<usize>>>,
         }
         impl CountingOreFactory {
-            fn new_with_ore(ore: OreContextHandle, ore_passes: Rc<Cell<usize>>, pipelines_made: Rc<Cell<usize>>) -> Self {
+            fn new_with_ore(
+                ore: OreContextHandle,
+                ore_passes: Rc<Cell<usize>>,
+                ore_draws: Rc<Cell<usize>>,
+                direct_target_passes: Rc<Cell<usize>>,
+                direct_target_load_op: Rc<Cell<Option<nux_ore_metal::types::LoadOp>>>,
+                target_already_drawn: Rc<Cell<bool>>,
+                pipelines_made: Rc<Cell<usize>>,
+                target_view_dims: Rc<Cell<Option<(u32, u32)>>>,
+            ) -> Self {
                 let canvases_made = Rc::new(Cell::new(0));
                 let captures_begun = Rc::new(Cell::new(0));
                 let interleaved_flushes = Rc::new(Cell::new(0));
@@ -39559,7 +39673,12 @@ mod tests {
                     host,
                     canvases_made,
                     ore_passes,
+                    ore_draws,
+                    direct_target_passes,
+                    direct_target_load_op,
+                    target_already_drawn,
                     pipelines_made,
+                    target_view_dims,
                     captures_begun,
                     interleaved_flushes,
                     commit_token,
@@ -39568,26 +39687,67 @@ mod tests {
             }
             fn new() -> Self {
                 let ore_passes = Rc::new(Cell::new(0));
+                let ore_draws = Rc::new(Cell::new(0));
+                let direct_target_passes = Rc::new(Cell::new(0));
+                let direct_target_load_op = Rc::new(Cell::new(None));
+                let target_already_drawn = Rc::new(Cell::new(false));
                 let pipelines_made = Rc::new(Cell::new(0));
+                let target_view_dims = Rc::new(Cell::new(None));
                 let ore: OreContextHandle = Rc::new(RefCell::new(CountingOreContext::new(
                     Rc::clone(&ore_passes),
+                    Rc::clone(&ore_draws),
+                    Rc::clone(&direct_target_passes),
+                    Rc::clone(&direct_target_load_op),
+                    Rc::clone(&target_already_drawn),
                     Rc::clone(&pipelines_made),
+                    Rc::clone(&target_view_dims),
                 )));
-                Self::new_with_ore(ore, ore_passes, pipelines_made)
+                Self::new_with_ore(
+                    ore,
+                    ore_passes,
+                    ore_draws,
+                    direct_target_passes,
+                    direct_target_load_op,
+                    target_already_drawn,
+                    pipelines_made,
+                    target_view_dims,
+                )
             }
             fn new_wgsl() -> Self {
                 let ore_passes = Rc::new(Cell::new(0));
+                let ore_draws = Rc::new(Cell::new(0));
+                let direct_target_passes = Rc::new(Cell::new(0));
+                let direct_target_load_op = Rc::new(Cell::new(None));
+                let target_already_drawn = Rc::new(Cell::new(false));
                 let pipelines_made = Rc::new(Cell::new(0));
+                let target_view_dims = Rc::new(Cell::new(None));
                 let ore: OreContextHandle = Rc::new(RefCell::new(CountingOreContext::new_with_target(
                     Rc::clone(&ore_passes),
+                    Rc::clone(&ore_draws),
+                    Rc::clone(&direct_target_passes),
+                    Rc::clone(&direct_target_load_op),
+                    Rc::clone(&target_already_drawn),
                     Rc::clone(&pipelines_made),
+                    Rc::clone(&target_view_dims),
                     nux_ore_metal::context::ShaderTarget::wgsl,
                 )));
-                Self::new_with_ore(ore, ore_passes, pipelines_made)
+                Self::new_with_ore(
+                    ore,
+                    ore_passes,
+                    ore_draws,
+                    direct_target_passes,
+                    direct_target_load_op,
+                    target_already_drawn,
+                    pipelines_made,
+                    target_view_dims,
+                )
             }
             fn reset_counters(&self) {
                 self.canvases_made.set(0);
                 self.ore_passes.set(0);
+                self.ore_draws.set(0);
+                self.direct_target_passes.set(0);
+                self.direct_target_load_op.set(None);
                 self.pipelines_made.set(0);
                 self.captures_begun.set(0);
                 self.interleaved_flushes.set(0);
@@ -40500,6 +40660,8 @@ mod tests {
         // --- 12. Regression (P1 #1): 3 non-static 2048x2048 color-matrix filters ---
         // Transient ORE filter outputs use dedicated `output_pool` so 3x16 MiB = 48 MiB
         // captures + 48 MiB outputs all apply cleanly without starving the 3rd capture!
+        // Each filtered box contains a painted child box so it exercises the non-static
+        // multi-element subtree filter path (distinct from the static leaf-box cache).
         let mut big_three_scene = Scene::with_size(2048.0, 2048.0);
         big_three_scene.set_pixel_ratio(1.0);
         let mut b3 = NxcbBuilder::new();
@@ -40517,7 +40679,17 @@ mod tests {
                 .set_number(ObjectRef::Id(base + 2), PROP_FILTER_SATURATE, 0.75)
                 .create(base + 3, TYPE_FILL, Some(ObjectRef::Id(base)), None)
                 .create(base + 4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(base + 3)), None)
-                .set_color(ObjectRef::Id(base + 4), PROP_SOLID_COLOR_VALUE, 0xFF33_6699);
+                .set_color(ObjectRef::Id(base + 4), PROP_SOLID_COLOR_VALUE, 0xFF33_6699)
+                .create(base + 5, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(base)), None)
+                .create(base + 6, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(base + 5)), None)
+                .set_unsigned(ObjectRef::Id(base + 6), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(base + 6), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(base + 6), css_keys::WIDTH_KIND + 1, 16.0)
+                .set_unsigned(ObjectRef::Id(base + 6), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(base + 6), css_keys::HEIGHT_KIND + 1, 16.0)
+                .create(base + 7, TYPE_FILL, Some(ObjectRef::Id(base + 5)), None)
+                .create(base + 8, TYPE_SOLID_COLOR, Some(ObjectRef::Id(base + 7)), None)
+                .set_color(ObjectRef::Id(base + 8), PROP_SOLID_COLOR_VALUE, 0xFF55_88BB);
         }
         big_three_scene.apply_command_buffer(&b3.finish()).expect("big three");
         big_three_scene.advance(0.0);
@@ -40560,7 +40732,17 @@ mod tests {
                 .set_number(ObjectRef::Id(base + 2), PROP_FILTER_BLUR, 8.0)
                 .create(base + 3, TYPE_FILL, Some(ObjectRef::Id(base)), None)
                 .create(base + 4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(base + 3)), None)
-                .set_color(ObjectRef::Id(base + 4), PROP_SOLID_COLOR_VALUE, 0xFFAA_4488);
+                .set_color(ObjectRef::Id(base + 4), PROP_SOLID_COLOR_VALUE, 0xFFAA_4488)
+                .create(base + 5, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(base)), None)
+                .create(base + 6, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(base + 5)), None)
+                .set_unsigned(ObjectRef::Id(base + 6), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(base + 6), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(base + 6), css_keys::WIDTH_KIND + 1, 16.0)
+                .set_unsigned(ObjectRef::Id(base + 6), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(base + 6), css_keys::HEIGHT_KIND + 1, 16.0)
+                .create(base + 7, TYPE_FILL, Some(ObjectRef::Id(base + 5)), None)
+                .create(base + 8, TYPE_SOLID_COLOR, Some(ObjectRef::Id(base + 7)), None)
+                .set_color(ObjectRef::Id(base + 8), PROP_SOLID_COLOR_VALUE, 0xFFCC_66AA);
         }
         ten_cards.apply_command_buffer(&b10.finish()).expect("ten cards");
         ten_cards.advance(0.0);
@@ -40779,7 +40961,17 @@ mod tests {
                 .set_number(ObjectRef::Id(3), PROP_FILTER_BLUR, 8.0)
                 .create(4, TYPE_FILL, Some(ObjectRef::Id(1)), None)
                 .create(5, TYPE_SOLID_COLOR, Some(ObjectRef::Id(4)), None)
-                .set_color(ObjectRef::Id(5), PROP_SOLID_COLOR_VALUE, 0xFF22_88CC);
+                .set_color(ObjectRef::Id(5), PROP_SOLID_COLOR_VALUE, 0xFF22_88CC)
+                .create(6, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+                .create(7, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(6)), None)
+                .set_unsigned(ObjectRef::Id(7), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(7), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(7), css_keys::WIDTH_KIND + 1, 16.0)
+                .set_unsigned(ObjectRef::Id(7), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(7), css_keys::HEIGHT_KIND + 1, 16.0)
+                .create(8, TYPE_FILL, Some(ObjectRef::Id(6)), None)
+                .create(9, TYPE_SOLID_COLOR, Some(ObjectRef::Id(8)), None)
+                .set_color(ObjectRef::Id(9), PROP_SOLID_COLOR_VALUE, 0xFF44_AAEE);
             il_scene.apply_command_buffer(&bil.finish()).expect("il scene");
             il_scene.advance(0.0);
 
@@ -40862,7 +41054,17 @@ mod tests {
                 .set_number(ObjectRef::Id(22), PROP_FILTER_BLUR, 8.0)
                 .create(23, TYPE_FILL, Some(ObjectRef::Id(20)), None)
                 .create(24, TYPE_SOLID_COLOR, Some(ObjectRef::Id(23)), None)
-                .set_color(ObjectRef::Id(24), PROP_SOLID_COLOR_VALUE, 0xFF44_99EE);
+                .set_color(ObjectRef::Id(24), PROP_SOLID_COLOR_VALUE, 0xFF44_99EE)
+                .create(25, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(20)), None)
+                .create(26, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(25)), None)
+                .set_unsigned(ObjectRef::Id(26), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(26), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(26), css_keys::WIDTH_KIND + 1, 16.0)
+                .set_unsigned(ObjectRef::Id(26), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(26), css_keys::HEIGHT_KIND + 1, 16.0)
+                .create(27, TYPE_FILL, Some(ObjectRef::Id(25)), None)
+                .create(28, TYPE_SOLID_COLOR, Some(ObjectRef::Id(27)), None)
+                .set_color(ObjectRef::Id(28), PROP_SOLID_COLOR_VALUE, 0xFF66_BBFF);
             sl_scene.apply_command_buffer(&bsl.finish()).expect("sl scene");
             sl_scene.advance(0.0);
 
@@ -40939,6 +41141,16 @@ mod tests {
                 .create(23, TYPE_FILL, Some(ObjectRef::Id(20)), None)
                 .create(24, TYPE_SOLID_COLOR, Some(ObjectRef::Id(23)), None)
                 .set_color(ObjectRef::Id(24), PROP_SOLID_COLOR_VALUE, 0xFFCC_3355)
+                .create(25, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(20)), None)
+                .create(26, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(25)), None)
+                .set_unsigned(ObjectRef::Id(26), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(26), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(26), css_keys::WIDTH_KIND + 1, 16.0)
+                .set_unsigned(ObjectRef::Id(26), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(26), css_keys::HEIGHT_KIND + 1, 16.0)
+                .create(27, TYPE_FILL, Some(ObjectRef::Id(25)), None)
+                .create(28, TYPE_SOLID_COLOR, Some(ObjectRef::Id(27)), None)
+                .set_color(ObjectRef::Id(28), PROP_SOLID_COLOR_VALUE, 0xFFEE_5577)
                 .sleep(true, &[ObjectRef::Id(20)]);
             alias_scene.apply_command_buffer(&ba.finish()).expect("alias scene");
             alias_scene.advance(0.0);
@@ -41068,6 +41280,16 @@ mod tests {
                 .create(33, TYPE_FILL, Some(ObjectRef::Id(30)), None)
                 .create(34, TYPE_SOLID_COLOR, Some(ObjectRef::Id(33)), None)
                 .set_color(ObjectRef::Id(34), PROP_SOLID_COLOR_VALUE, 0xFF99_44AA)
+                .create(35, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(30)), None)
+                .create(36, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(35)), None)
+                .set_unsigned(ObjectRef::Id(36), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(36), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(36), css_keys::WIDTH_KIND + 1, 16.0)
+                .set_unsigned(ObjectRef::Id(36), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(36), css_keys::HEIGHT_KIND + 1, 16.0)
+                .create(37, TYPE_FILL, Some(ObjectRef::Id(35)), None)
+                .create(38, TYPE_SOLID_COLOR, Some(ObjectRef::Id(37)), None)
+                .set_color(ObjectRef::Id(38), PROP_SOLID_COLOR_VALUE, 0xFFBB_66CC)
                 .sleep(true, &[ObjectRef::Id(30)]);
             lru_scene.apply_command_buffer(&bl.finish()).expect("lru scene");
             lru_scene.advance(0.0);
@@ -41269,6 +41491,9 @@ mod tests {
 
             let mut sh_scene = Scene::with_size(200.0, 200.0);
             sh_scene.set_pixel_ratio(1.0);
+            // Disable cross-node shared static shader cache here so Branch 1 exercises
+            // per-node retained target recycling into `output_pool` on sleep.
+            sh_scene.shaders.set_max_shared_static_cache_bytes(0);
             let static_iface = ShaderInterface {
                 hook_kind: ShaderHookKind::Surface,
                 geometry: ShaderGeometryKind::Quad,
@@ -41359,6 +41584,16 @@ mod tests {
                 .create(23, TYPE_FILL, Some(ObjectRef::Id(20)), None)
                 .create(24, TYPE_SOLID_COLOR, Some(ObjectRef::Id(23)), None)
                 .set_color(ObjectRef::Id(24), PROP_SOLID_COLOR_VALUE, 0xFF33_88EE)
+                .create(25, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(20)), None)
+                .create(26, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(25)), None)
+                .set_unsigned(ObjectRef::Id(26), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(26), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(26), css_keys::WIDTH_KIND + 1, 16.0)
+                .set_unsigned(ObjectRef::Id(26), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(26), css_keys::HEIGHT_KIND + 1, 16.0)
+                .create(27, TYPE_FILL, Some(ObjectRef::Id(25)), None)
+                .create(28, TYPE_SOLID_COLOR, Some(ObjectRef::Id(27)), None)
+                .set_color(ObjectRef::Id(28), PROP_SOLID_COLOR_VALUE, 0xFF55_AAFF)
                 .sleep(true, &[ObjectRef::Id(20)]);
             sh_scene.apply_command_buffer(&bs.finish()).expect("sh scene");
             sh_scene.advance(0.0);
@@ -41528,6 +41763,16 @@ mod tests {
                 .create(13, TYPE_FILL, Some(ObjectRef::Id(10)), None)
                 .create(14, TYPE_SOLID_COLOR, Some(ObjectRef::Id(13)), None)
                 .set_color(ObjectRef::Id(14), PROP_SOLID_COLOR_VALUE, 0xFF44_77CC)
+                .create(15, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+                .create(16, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(15)), None)
+                .set_unsigned(ObjectRef::Id(16), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(16), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(16), css_keys::WIDTH_KIND + 1, 16.0)
+                .set_unsigned(ObjectRef::Id(16), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(16), css_keys::HEIGHT_KIND + 1, 16.0)
+                .create(17, TYPE_FILL, Some(ObjectRef::Id(15)), None)
+                .create(18, TYPE_SOLID_COLOR, Some(ObjectRef::Id(17)), None)
+                .set_color(ObjectRef::Id(18), PROP_SOLID_COLOR_VALUE, 0xFF66_99EE)
                 // Filter 2 (id 20): static cached leaf-image filter (retains strong commit token).
                 .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
                 .create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
@@ -41613,6 +41858,917 @@ mod tests {
             );
             drop(tok_ab);
             drop(guard_next);
+        }
+
+        // --- 22. Static leaf `<box filter="blur(...)">` cache: hits across ancestor
+        //         translate/rotate/fade (even across viewport edges!), invalidates on
+        //         fill color / corner radius / blur change, and respects abandoned tokens! ---
+        {
+            let mut sb_scene = Scene::with_size(240.0, 240.0);
+            sb_scene.set_pixel_ratio(2.0);
+            let mut bsb = NxcbBuilder::new();
+            bsb.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), INSET_LEFT_KIND, 1)
+                .set_number(ObjectRef::Id(2), INSET_LEFT_KIND + 1, 20.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::INSET_TOP_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::INSET_TOP_KIND + 1, 20.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 140.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+                .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+                .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 120.0)
+                .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 80.0)
+                .create(12, TYPE_LAYOUT_STYLE, Some(ObjectRef::Id(10)), None)
+                .set_number(ObjectRef::Id(12), PROP_CORNER_RADIUS_TL, 12.0)
+                .create(13, TYPE_BOX_FILTER, Some(ObjectRef::Id(10)), None)
+                .set_number(ObjectRef::Id(13), PROP_FILTER_BLUR, 10.0)
+                .create(14, TYPE_FILL, Some(ObjectRef::Id(10)), None)
+                .create(15, TYPE_SOLID_COLOR, Some(ObjectRef::Id(14)), None)
+                .set_color(ObjectRef::Id(15), PROP_SOLID_COLOR_VALUE, 0x8000_0000);
+            sb_scene.apply_command_buffer(&bsb.finish()).expect("sb scene");
+            sb_scene.advance(0.0);
+
+            let mut sb_fac = CountingOreFactory::new();
+            let g0 = nux_render_api::DeferredFrameProducerGuard::new();
+            *sb_fac.commit_token.borrow_mut() = Some(g0.token());
+            let s0 = sb_scene.draw(&mut renderer, &mut sb_fac);
+            assert_eq!(s0.draw.filters_applied, 1);
+            assert_eq!(s0.draw.static_filter_cache_hits, 0);
+            assert_eq!(sb_scene.filters.cached_static_image_count(), 1);
+            drop(g0);
+
+            let g1 = nux_render_api::DeferredFrameProducerGuard::new();
+            *sb_fac.commit_token.borrow_mut() = Some(g1.token());
+            sb_fac.reset_counters();
+            let s1 = sb_scene.draw(&mut renderer, &mut sb_fac);
+            assert_eq!(s1.draw.static_filter_cache_hits, 0);
+            assert!(sb_fac.ore_passes.get() >= 2);
+            g1.finish(true);
+
+            let mut b_anim = NxcbBuilder::new();
+            b_anim
+                .set_number(ObjectRef::Id(2), INSET_LEFT_KIND + 1, -35.0)
+                .set_number(ObjectRef::Id(1), PROP_ROTATION, 0.18)
+                .set_number(ObjectRef::Id(10), PROP_OPACITY, 0.45);
+            sb_scene.apply_command_buffer(&b_anim.finish()).expect("sb anim");
+            sb_scene.advance(0.0);
+
+            let g2 = nux_render_api::DeferredFrameProducerGuard::new();
+            *sb_fac.commit_token.borrow_mut() = Some(g2.token());
+            sb_fac.reset_counters();
+            let s2 = sb_scene.draw(&mut renderer, &mut sb_fac);
+            assert_eq!(
+                s2.draw.static_filter_cache_hits, 1,
+                "static leaf blurred box must hit cache across ancestor translate/rotate/opacity and viewport-edge overhang"
+            );
+            assert_eq!(sb_fac.captures_begun.get(), 0);
+            assert_eq!(sb_fac.ore_passes.get(), 0);
+            assert_eq!(sb_fac.canvases_made.get(), 0);
+            g2.finish(true);
+
+            let mut b_col = NxcbBuilder::new();
+            b_col.set_color(ObjectRef::Id(15), PROP_SOLID_COLOR_VALUE, 0xCC11_2233);
+            sb_scene.apply_command_buffer(&b_col.finish()).expect("sb color");
+            sb_scene.advance(0.0);
+            let g3 = nux_render_api::DeferredFrameProducerGuard::new();
+            *sb_fac.commit_token.borrow_mut() = Some(g3.token());
+            sb_fac.reset_counters();
+            let s3 = sb_scene.draw(&mut renderer, &mut sb_fac);
+            assert_eq!(s3.draw.static_filter_cache_hits, 0);
+            assert!(sb_fac.ore_passes.get() >= 2);
+            g3.finish(true);
+
+            let mut b_rad = NxcbBuilder::new();
+            b_rad.set_number(ObjectRef::Id(12), PROP_CORNER_RADIUS_TL, 24.0);
+            sb_scene.apply_command_buffer(&b_rad.finish()).expect("sb radius");
+            sb_scene.advance(0.0);
+            let g4 = nux_render_api::DeferredFrameProducerGuard::new();
+            *sb_fac.commit_token.borrow_mut() = Some(g4.token());
+            sb_fac.reset_counters();
+            let s4 = sb_scene.draw(&mut renderer, &mut sb_fac);
+            assert_eq!(s4.draw.static_filter_cache_hits, 0);
+            assert!(sb_fac.ore_passes.get() >= 2);
+            g4.finish(true);
+        }
+
+        // --- 23. Leading direct-to-screen `<shader>` batching into ONE merged
+        //         `targetView()` ORE pass (0 offscreen canvases, 1 pass, 3 draws),
+        //         stopping cleanly on painted boxes / rounded clips / opacity < 1 /
+        //         non-origin offset / backdrop-filter! ---
+        {
+            use crate::shader::{PROP_SHADER_DRAWABLE_ASSET_ID, TYPE_SHADER_DRAWABLE};
+            use nux_render_api::shader_asset::{
+                NUX_INTERFACE_SECTION, RSTB_MAGIC, RSTB_VERSION, WGSL_BINDING_MAP_TARGET,
+                WGSL_SOURCE_TARGET,
+            };
+            use nux_render_api::{
+                Material3dFlags, ShaderGeometryKind, ShaderHookKind, ShaderInterface,
+                ShaderReadFlags, encode_shader_interface,
+            };
+
+            let make_wgsl_rstb = |iface: &ShaderInterface, tag_src: &[u8]| -> Vec<u8> {
+                let nxif = encode_shader_interface(iface).expect("encode NXIF");
+                let mut wgsl = vec![2u8];
+                for &(stage, name) in &[(0u8, "vs_main"), (1u8, "fs_main")] {
+                    wgsl.push(stage);
+                    wgsl.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                    wgsl.extend_from_slice(name.as_bytes());
+                    wgsl.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                    wgsl.extend_from_slice(name.as_bytes());
+                }
+                wgsl.extend_from_slice(&(tag_src.len() as u32).to_le_bytes());
+                wgsl.extend_from_slice(tag_src);
+                let bmap: [u8; 12] = [3, 2, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                let variants: &[(u8, &[u8])] = &[
+                    (WGSL_SOURCE_TARGET, &wgsl),
+                    (WGSL_BINDING_MAP_TARGET, &bmap),
+                ];
+                let sections: &[(u8, &[u8])] = &[(NUX_INTERFACE_SECTION, &nxif)];
+                let mut env = vec![0u8];
+                env.extend_from_slice(&RSTB_MAGIC.to_le_bytes());
+                env.extend_from_slice(&RSTB_VERSION.to_le_bytes());
+                env.push(variants.len() as u8);
+                env.push(sections.len() as u8);
+                let mut off = 0u32;
+                for &(t, blob) in variants {
+                    env.push(t);
+                    env.extend_from_slice(&off.to_le_bytes());
+                    env.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+                    off = off.saturating_add(blob.len() as u32);
+                }
+                for &(t, payload) in sections {
+                    env.push(t);
+                    env.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+                    env.extend_from_slice(payload);
+                }
+                for &(_, blob) in variants {
+                    env.extend_from_slice(blob);
+                }
+                env
+            };
+
+            let anim_iface = ShaderInterface {
+                hook_kind: ShaderHookKind::Surface,
+                geometry: ShaderGeometryKind::Quad,
+                reads: ShaderReadFlags {
+                    uses_time: true,
+                    ..ShaderReadFlags::default()
+                },
+                ubo_size: 0,
+                fields: Vec::new(),
+                textures: Vec::new(),
+                passes: Vec::new(),
+                material_flags: Material3dFlags::default(),
+            };
+
+            let mut ds_scene = Scene::with_size(200.0, 300.0);
+            ds_scene.set_pixel_ratio(2.0);
+            ds_scene
+                .register_shader_asset(1, "wave_a", make_wgsl_rstb(&anim_iface, b"// wave_a"))
+                .expect("reg wave_a");
+
+            let mut bds = NxcbBuilder::new();
+            // `create(..., parent, None)` prepends to the parent's child list, and
+            // `NxcbBuilder` expects strictly increasing IDs, so create trailing
+            // siblings first with ascending IDs -> paint order is:
+            //   1. Container 20 (`PushClipBox` + 3 stacked full-screen animated shaders 50, 40, 30)
+            //   2. Foreground painted box 10 (stops direct scan!)
+            //   3. Trailing 4th shader 1 (renders offscreen after box 10).
+            bds.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 80.0)
+                .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 80.0)
+                .create(3, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(1)), None)
+                .set_unsigned(ObjectRef::Id(3), PROP_SHADER_DRAWABLE_ASSET_ID, 1)
+                .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 40.0)
+                .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 40.0)
+                .create(12, TYPE_FILL, Some(ObjectRef::Id(10)), None)
+                .create(13, TYPE_SOLID_COLOR, Some(ObjectRef::Id(12)), None)
+                .set_color(ObjectRef::Id(13), PROP_SOLID_COLOR_VALUE, 0xFFCC_4422)
+                // Initially asleep `ScriptedDrawable` wrapper box (id 14 -> child 15) AFTER
+                // Container 20 in paint order — must not block direct batching while asleep,
+                // and MUST disable it once woken so scripted `gpuTarget()` writes cannot invert order!
+                .create(14, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+                .create(
+                    15,
+                    crate::script::TYPE_SCRIPTED_DRAWABLE,
+                    Some(ObjectRef::Id(14)),
+                    None,
+                )
+                .sleep(true, &[ObjectRef::Id(14)])
+                .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+                .set_unsigned(ObjectRef::Id(21), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(21), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(21), INSET_LEFT_KIND, 1)
+                .set_number(ObjectRef::Id(21), INSET_LEFT_KIND + 1, 0.0)
+                .set_unsigned(ObjectRef::Id(21), css_keys::INSET_TOP_KIND, 1)
+                .set_number(ObjectRef::Id(21), css_keys::INSET_TOP_KIND + 1, 0.0)
+                .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 200.0)
+                .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 300.0)
+                .set_unsigned(ObjectRef::Id(21), css_keys::OVERFLOW_X, 2)
+                .set_unsigned(ObjectRef::Id(21), css_keys::OVERFLOW_Y, 2)
+                .create(22, TYPE_LAYOUT_STYLE, Some(ObjectRef::Id(20)), None)
+                .set_number(ObjectRef::Id(22), PROP_CORNER_RADIUS_TL, 0.0);
+            for i in 0..3u64 {
+                let base = 30 + i * 10;
+                bds.create(base, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(20)), None)
+                    .create(base + 1, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(base)), None)
+                    .set_unsigned(ObjectRef::Id(base + 1), css_keys::DISPLAY, 1)
+                    .set_unsigned(ObjectRef::Id(base + 1), css_keys::POSITION, 2)
+                    .set_unsigned(ObjectRef::Id(base + 1), INSET_LEFT_KIND, 1)
+                    .set_number(ObjectRef::Id(base + 1), INSET_LEFT_KIND + 1, 0.0)
+                    .set_unsigned(ObjectRef::Id(base + 1), css_keys::INSET_TOP_KIND, 1)
+                    .set_number(ObjectRef::Id(base + 1), css_keys::INSET_TOP_KIND + 1, 0.0)
+                    .set_unsigned(ObjectRef::Id(base + 1), css_keys::WIDTH_KIND, 1)
+                    .set_number(ObjectRef::Id(base + 1), css_keys::WIDTH_KIND + 1, 200.0)
+                    .set_unsigned(ObjectRef::Id(base + 1), css_keys::HEIGHT_KIND, 1)
+                    .set_number(ObjectRef::Id(base + 1), css_keys::HEIGHT_KIND + 1, 300.0)
+                    .create(base + 2, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(base)), None)
+                    .set_unsigned(ObjectRef::Id(base + 2), PROP_SHADER_DRAWABLE_ASSET_ID, 1);
+            }
+            ds_scene.apply_command_buffer(&bds.finish()).expect("ds scene");
+            ds_scene.advance(1.0 / 60.0);
+
+            let mut ds_fac = CountingOreFactory::new_wgsl();
+            ds_fac.target_view_dims.set(Some((400, 600)));
+            ds_scene.set_screen_target_context(Some(crate::draw_order::ScreenTargetContext {
+                transform: [2.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+                width_px: 400,
+                height_px: 600,
+                clear_color: 0xFF10_1820,
+            }));
+            let s_ds = ds_scene.draw(&mut renderer, &mut ds_fac);
+            assert_eq!(s_ds.draw.shaders_drawn, 4);
+            assert_eq!(
+                ds_fac.direct_target_passes.get(),
+                1,
+                "all 3 leading animated full-screen shaders must merge into ONE direct targetView() pass"
+            );
+            assert_eq!(
+                ds_fac.direct_target_load_op.get(),
+                Some(nux_ore_metal::types::LoadOp::clear),
+                "fresh targetView() must clear before drawing direct leading shaders"
+            );
+            assert_eq!(
+                ds_fac.ore_passes.get(),
+                2,
+                "ore_draws={} canvases={}",
+                ds_fac.ore_draws.get(),
+                ds_fac.canvases_made.get()
+            );
+            assert_eq!(ds_fac.ore_draws.get(), 4);
+            assert_eq!(
+                ds_fac.canvases_made.get(),
+                1,
+                "only the 4th shader (after painted box 10) may allocate an offscreen canvas; leading 3 allocate 0"
+            );
+
+            // Regression (Round 2 P1): When a script pass already drew into `targetView()`
+            // (`targetDrawn() == true`), direct batching MUST preserve existing pixels
+            // with `LoadOp::load` instead of clearing them!
+            ds_fac.reset_counters();
+            ds_fac.target_already_drawn.set(true);
+            ds_scene.advance(1.0 / 60.0);
+            ds_scene.set_screen_target_context(Some(crate::draw_order::ScreenTargetContext {
+                transform: [2.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+                width_px: 400,
+                height_px: 600,
+                clear_color: 0xFF10_1820,
+            }));
+            let s_preserve = ds_scene.draw(&mut renderer, &mut ds_fac);
+            assert_eq!(s_preserve.draw.shaders_drawn, 4);
+            assert_eq!(ds_fac.direct_target_passes.get(), 1);
+            assert_eq!(
+                ds_fac.direct_target_load_op.get(),
+                Some(nux_ore_metal::types::LoadOp::load),
+                "already-drawn targetView() must use LoadOp::load to preserve prior script draws"
+            );
+            ds_fac.target_already_drawn.set(false);
+
+            // Giving container 20 a rounded clip MUST prevent direct batching (falls back cleanly)!
+            let mut b_round = NxcbBuilder::new();
+            b_round.set_number(ObjectRef::Id(22), PROP_CORNER_RADIUS_TL, 16.0);
+            ds_scene.apply_command_buffer(&b_round.finish()).expect("round clip");
+            ds_scene.advance(1.0 / 60.0);
+            ds_fac.reset_counters();
+            ds_scene.set_screen_target_context(Some(crate::draw_order::ScreenTargetContext {
+                transform: [2.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+                width_px: 400,
+                height_px: 600,
+                clear_color: 0xFF10_1820,
+            }));
+            let s_round = ds_scene.draw(&mut renderer, &mut ds_fac);
+            assert_eq!(s_round.draw.shaders_drawn, 4);
+            assert_eq!(
+                ds_fac.direct_target_passes.get(),
+                0,
+                "rounded PushClipBox must disable direct targetView() batching"
+            );
+            assert_eq!(ds_fac.ore_passes.get(), 4);
+
+            // Removing rounded clip and setting middle shader (id 40) opacity < 1.0 stops
+            // batching AT shader 40 (paint order in container 20 is 50 -> 40 -> 30)!
+            let mut b_op = NxcbBuilder::new();
+            b_op.set_number(ObjectRef::Id(22), PROP_CORNER_RADIUS_TL, 0.0)
+                .set_number(ObjectRef::Id(40), PROP_OPACITY, 0.5);
+            ds_scene.apply_command_buffer(&b_op.finish()).expect("shader opacity");
+            ds_scene.advance(1.0 / 60.0);
+            ds_fac.reset_counters();
+            ds_scene.set_screen_target_context(Some(crate::draw_order::ScreenTargetContext {
+                transform: [2.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+                width_px: 400,
+                height_px: 600,
+                clear_color: 0xFF10_1820,
+            }));
+            let s_op = ds_scene.draw(&mut renderer, &mut ds_fac);
+            assert_eq!(s_op.draw.shaders_drawn, 4);
+            assert_eq!(ds_fac.direct_target_passes.get(), 1);
+            assert_eq!(ds_fac.ore_passes.get(), 4, "1 direct (shader 50) + 3 offscreen (shaders 40, 30, 1)");
+
+            // Fractional physical clip boundary (e.g. 100.25px = 50.125pt @2x) MUST fall
+            // back to Rive's anti-aliased path clip rather than rounding scissor outward!
+            let mut b_frac = NxcbBuilder::new();
+            b_frac
+                .set_number(ObjectRef::Id(40), PROP_OPACITY, 1.0)
+                .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 50.125);
+            ds_scene.apply_command_buffer(&b_frac.finish()).expect("frac clip");
+            ds_scene.advance(1.0 / 60.0);
+            ds_fac.reset_counters();
+            ds_scene.set_screen_target_context(Some(crate::draw_order::ScreenTargetContext {
+                transform: [2.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+                width_px: 400,
+                height_px: 600,
+                clear_color: 0xFF10_1820,
+            }));
+            let s_frac = ds_scene.draw(&mut renderer, &mut ds_fac);
+            assert_eq!(s_frac.draw.shaders_drawn, 4);
+            assert_eq!(
+                ds_fac.direct_target_passes.get(),
+                0,
+                "fractional physical clip boundary must fall back to offscreen AA path clip"
+            );
+
+            // Non-equivalent raster dimensions (e.g. 1.005x transform on 200pt -> 402px
+            // vs offscreen 400px) MUST fall back instead of changing raster resolution!
+            let mut b_restore_clip = NxcbBuilder::new();
+            b_restore_clip.set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 200.0);
+            ds_scene.apply_command_buffer(&b_restore_clip.finish()).expect("restore clip");
+            ds_scene.advance(1.0 / 60.0);
+            ds_fac.reset_counters();
+            ds_scene.set_screen_target_context(Some(crate::draw_order::ScreenTargetContext {
+                transform: [2.01, 0.0, 0.0, 2.0, 0.0, 0.0],
+                width_px: 400,
+                height_px: 600,
+                clear_color: 0xFF10_1820,
+            }));
+            let s_scale = ds_scene.draw(&mut renderer, &mut ds_fac);
+            assert_eq!(s_scale.draw.shaders_drawn, 4);
+            assert_eq!(
+                ds_fac.direct_target_passes.get(),
+                0,
+                "non-equivalent raster scale (402px vs offscreen 400px) must fall back to offscreen path"
+            );
+
+            // Regression (Round 5 P2): Pixel-measured corner displacement must reject
+            // small shear/rotation angles (`mv[1] = 0.00009` over 200pt -> 0.018px > 1e-3px)!
+            ds_fac.reset_counters();
+            ds_scene.set_screen_target_context(Some(crate::draw_order::ScreenTargetContext {
+                transform: [2.0, 0.00009, 0.0, 2.0, 0.0, 0.0],
+                width_px: 400,
+                height_px: 600,
+                clear_color: 0xFF10_1820,
+            }));
+            let s_shear = ds_scene.draw(&mut renderer, &mut ds_fac);
+            assert_eq!(s_shear.draw.shaders_drawn, 4);
+            assert_eq!(
+                ds_fac.direct_target_passes.get(),
+                0,
+                "nonzero corner shear displacement (> 1e-3px) must fall back to offscreen path"
+            );
+
+            // Artboard viewport cropping (Round 3 P2): when physical target (500x600) is
+            // larger than artboard (200x300 @2x = 400x600) and a shader extends beyond the
+            // artboard (width=240pt -> 480px <= 500px), direct batching MUST fall back so
+            // artboard viewport clipping is preserved!
+            let mut b_over_artboard = NxcbBuilder::new();
+            b_over_artboard
+                .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 240.0)
+                .set_number(ObjectRef::Id(51), css_keys::WIDTH_KIND + 1, 240.0);
+            ds_scene
+                .apply_command_buffer(&b_over_artboard.finish())
+                .expect("over artboard");
+            ds_scene.advance(1.0 / 60.0);
+            ds_fac.reset_counters();
+            ds_fac.target_view_dims.set(Some((500, 600)));
+            ds_scene.set_screen_target_context(Some(crate::draw_order::ScreenTargetContext {
+                transform: [2.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+                width_px: 500,
+                height_px: 600,
+                clear_color: 0xFF10_1820,
+            }));
+            let s_artboard_crop = ds_scene.draw(&mut renderer, &mut ds_fac);
+            assert_eq!(s_artboard_crop.draw.shaders_drawn, 4);
+            assert_eq!(
+                ds_fac.direct_target_passes.get(),
+                0,
+                "shader extending beyond artboard viewport must fall back so artboard cropping is preserved"
+            );
+
+            // Regression (Round 4 P1): When an awake `ScriptedDrawable` exists in the
+            // scene (which may call `context:gpuTarget():beginRenderPass()` during
+            // `draw_ctx`), direct batching MUST disable so scripted GPU target ordering
+            // relative to leading shaders is preserved identically!
+            let mut b_restore_and_script = NxcbBuilder::new();
+            b_restore_and_script
+                .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 200.0)
+                .set_number(ObjectRef::Id(51), css_keys::WIDTH_KIND + 1, 200.0)
+                .sleep(false, &[ObjectRef::Id(14)]);
+            ds_scene
+                .apply_command_buffer(&b_restore_and_script.finish())
+                .expect("add scripted drawable");
+            ds_scene.advance(1.0 / 60.0);
+            ds_fac.reset_counters();
+            ds_fac.target_view_dims.set(Some((400, 600)));
+            ds_scene.set_screen_target_context(Some(crate::draw_order::ScreenTargetContext {
+                transform: [2.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+                width_px: 400,
+                height_px: 600,
+                clear_color: 0xFF10_1820,
+            }));
+            let s_scripted = ds_scene.draw(&mut renderer, &mut ds_fac);
+            assert_eq!(s_scripted.draw.shaders_drawn, 4);
+            assert_eq!(
+                ds_fac.direct_target_passes.get(),
+                0,
+                "awake ScriptedDrawable must disable direct targetView() batching to preserve scripted GPU target ordering"
+            );
+
+            // --- 24. Content-keyed `SharedStaticShaderCache`: duplicate & remounted
+            //         static `!uses_time` shaders share 1 output canvas (0 extra passes/allocs),
+            //         copy-on-write detaches on uniform mutation, asset reload invalidates,
+            //         and full sleep clears all shared entries! ---
+            let static_ubo_iface = ShaderInterface {
+                hook_kind: ShaderHookKind::Surface,
+                geometry: ShaderGeometryKind::Quad,
+                reads: ShaderReadFlags::default(),
+                ubo_size: 16,
+                fields: vec![nux_render_api::UniformField {
+                    name: "seed".to_owned(),
+                    kind: nux_render_api::UniformFieldKind::F32,
+                    byte_offset: 0,
+                    byte_size: 4,
+                    default: None,
+                    range: None,
+                }],
+                textures: Vec::new(),
+                passes: Vec::new(),
+                material_flags: Material3dFlags::default(),
+            };
+            let mut ss_scene = Scene::with_size(300.0, 200.0);
+            ss_scene.set_pixel_ratio(1.0);
+            ss_scene
+                .register_shader_asset(
+                    90,
+                    "stamp_visa",
+                    make_wgsl_rstb(&static_ubo_iface, b"// stamp_visa_v1"),
+                )
+                .expect("reg stamp_visa");
+
+            let mut bss = NxcbBuilder::new();
+            for (idx, base) in [(0u64, 10u64), (1, 20), (2, 30)] {
+                bss.create(base, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                    .create(base + 1, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(base)), None)
+                    .set_unsigned(ObjectRef::Id(base + 1), css_keys::DISPLAY, 1)
+                    .set_unsigned(ObjectRef::Id(base + 1), css_keys::POSITION, 2)
+                    .set_unsigned(ObjectRef::Id(base + 1), INSET_LEFT_KIND, 1)
+                    .set_number(ObjectRef::Id(base + 1), INSET_LEFT_KIND + 1, (idx as f32) * 90.0)
+                    .set_unsigned(ObjectRef::Id(base + 1), css_keys::WIDTH_KIND, 1)
+                    .set_number(ObjectRef::Id(base + 1), css_keys::WIDTH_KIND + 1, 80.0)
+                    .set_unsigned(ObjectRef::Id(base + 1), css_keys::HEIGHT_KIND, 1)
+                    .set_number(ObjectRef::Id(base + 1), css_keys::HEIGHT_KIND + 1, 80.0)
+                    .create(base + 2, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(base)), None)
+                    .set_unsigned(ObjectRef::Id(base + 2), PROP_SHADER_DRAWABLE_ASSET_ID, 90)
+                    .create(base + 3, crate::shader::TYPE_SHADER_INPUT_FLOAT, Some(ObjectRef::Id(base + 2)), None)
+                    .set_text(ObjectRef::Id(base + 3), crate::shader::PROP_COMPONENT_NAME, "seed")
+                    .set_number(ObjectRef::Id(base + 3), crate::shader::PROP_SHADER_INPUT_FLOAT_VALUE, 1.0);
+                if idx == 2 {
+                    bss.sleep(true, &[ObjectRef::Id(base)]);
+                }
+            }
+            ss_scene.apply_command_buffer(&bss.finish()).expect("ss scene");
+            ss_scene.advance(0.0);
+
+            let mut ss_fac = CountingOreFactory::new_wgsl();
+            let gs0 = nux_render_api::DeferredFrameProducerGuard::new();
+            *ss_fac.commit_token.borrow_mut() = Some(gs0.token());
+            let r0 = ss_scene.draw(&mut renderer, &mut ss_fac);
+            assert_eq!(r0.draw.shaders_drawn, 2);
+            assert_eq!(
+                ss_fac.ore_passes.get(),
+                1,
+                "two identical static Surface shaders must execute only 1 ORE pass via SharedStaticShaderCache"
+            );
+            assert_eq!(ss_scene.shaders.shared_static_cache_count(), 1);
+            let sid_10 = crate::id::ShaderId(
+                ss_scene
+                    .tree
+                    .payload(ss_scene.resolve_ref(ObjectRef::Id(12)).expect("sh12")),
+            );
+            let sid_20 = crate::id::ShaderId(
+                ss_scene
+                    .tree
+                    .payload(ss_scene.resolve_ref(ObjectRef::Id(22)).expect("sh22")),
+            );
+            let sid_30 = crate::id::ShaderId(
+                ss_scene
+                    .tree
+                    .payload(ss_scene.resolve_ref(ObjectRef::Id(32)).expect("sh32")),
+            );
+            let orig_shared_ptr = Rc::as_ptr(
+                ss_scene
+                    .shaders
+                    .shader(sid_20)
+                    .and_then(|e| e.surface_state.current_canvas())
+                    .expect("first producer Node 20 renders into its surface target"),
+            ) as usize;
+            assert!(
+                ss_scene.shaders.shader(sid_10).and_then(|e| e.surface_state.current_canvas()).is_none(),
+                "duplicate static shader Node 10 must reuse SharedStaticShaderCache without allocating its own surface target"
+            );
+            assert_eq!(ss_scene.shaders.shared_static_cache_canvas_ptrs(), vec![orig_shared_ptr]);
+            gs0.finish(true);
+
+            // Remount simulation: sleep Node 10 & wake fresh Node 30 -> 0 ORE passes, 0 allocs!
+            let mut b_remount = NxcbBuilder::new();
+            b_remount
+                .sleep(true, &[ObjectRef::Id(10)])
+                .sleep(false, &[ObjectRef::Id(30)]);
+            ss_scene.apply_command_buffer(&b_remount.finish()).expect("remount");
+            ss_scene.advance(0.0);
+            ss_fac.reset_counters();
+            let gs1 = nux_render_api::DeferredFrameProducerGuard::new();
+            *ss_fac.commit_token.borrow_mut() = Some(gs1.token());
+            let r1 = ss_scene.draw(&mut renderer, &mut ss_fac);
+            assert_eq!(r1.draw.shaders_drawn, 2);
+            assert_eq!(ss_fac.ore_passes.get(), 0, "remounted static shader must hit SharedStaticShaderCache with 0 ORE passes");
+            assert!(
+                ss_scene.shaders.shader(sid_30).and_then(|e| e.surface_state.current_canvas()).is_none(),
+                "remounted static shader Node 30 must reuse SharedStaticShaderCache with 0 target allocations"
+            );
+            gs1.finish(true);
+
+            // Copy-on-write safety: wake Node 10, mutate Node 20's `seed` to 2.0 (Node 20 was
+            // the original Frame 0 producer since `create(..., None)` prepended 20 ahead of 10!)
+            // -> Node 20 MUST detach a fresh canvas rather than overwriting `orig_shared_ptr`!
+            let mut b_cow = NxcbBuilder::new();
+            b_cow
+                .sleep(false, &[ObjectRef::Id(10)])
+                .set_number(ObjectRef::Id(23), crate::shader::PROP_SHADER_INPUT_FLOAT_VALUE, 2.0);
+            ss_scene.apply_command_buffer(&b_cow.finish()).expect("cow");
+            ss_scene.advance(0.0);
+            ss_fac.reset_counters();
+            let gs2 = nux_render_api::DeferredFrameProducerGuard::new();
+            *ss_fac.commit_token.borrow_mut() = Some(gs2.token());
+            let r2 = ss_scene.draw(&mut renderer, &mut ss_fac);
+            assert_eq!(r2.draw.shaders_drawn, 3);
+            assert_eq!(ss_fac.ore_passes.get(), 1, "only mutated Node 20 executes");
+            let new_node20_ptr = Rc::as_ptr(
+                ss_scene
+                    .shaders
+                    .shader(sid_20)
+                    .and_then(|e| e.surface_state.current_canvas())
+                    .expect("mutated Node 20 must own a replacement surface target"),
+            ) as usize;
+            assert_ne!(
+                new_node20_ptr, orig_shared_ptr,
+                "COW must allocate a distinct canvas for mutated producer Node 20 instead of overwriting orig_shared_ptr"
+            );
+            assert_eq!(
+                ss_scene.shaders.shared_static_cache_count(),
+                1,
+                "freshly mutated uniform must not publish to SharedStaticShaderCache until stable across consecutive frames"
+            );
+            gs2.finish(true);
+
+            // Continuous uniform mutation on Node 20 (`seed: 2.0 -> 3.0 -> 4.0`) MUST reuse
+            // `new_node20_ptr` in place with ZERO extra copy-on-write canvas allocations!
+            for next_seed in [3.0f32, 4.0f32] {
+                let mut b_anim_u = NxcbBuilder::new();
+                b_anim_u.set_number(
+                    ObjectRef::Id(23),
+                    crate::shader::PROP_SHADER_INPUT_FLOAT_VALUE,
+                    next_seed,
+                );
+                ss_scene.apply_command_buffer(&b_anim_u.finish()).expect("anim uniform");
+                ss_scene.advance(0.0);
+                ss_fac.reset_counters();
+                let gs_u = nux_render_api::DeferredFrameProducerGuard::new();
+                *ss_fac.commit_token.borrow_mut() = Some(gs_u.token());
+                let _ = ss_scene.draw(&mut renderer, &mut ss_fac);
+                let reused_ptr = Rc::as_ptr(
+                    ss_scene
+                        .shaders
+                        .shader(sid_20)
+                        .and_then(|e| e.surface_state.current_canvas())
+                        .expect("animated Node 20 target"),
+                ) as usize;
+                assert_eq!(
+                    reused_ptr, new_node20_ptr,
+                    "continuously mutating non-time uniform must reuse retained front target in place with 0 COW churn"
+                );
+                assert_eq!(ss_scene.shaders.shared_static_cache_count(), 1);
+                gs_u.finish(true);
+            }
+
+            // Once `seed = 4.0` settles (unchanged on the next frame -> warm per-node cache hit!),
+            // it promotes cleanly to `SharedStaticShaderCache` (`count == 2`) alongside `orig_shared_ptr`!
+            ss_fac.reset_counters();
+            let gs_settle = nux_render_api::DeferredFrameProducerGuard::new();
+            *ss_fac.commit_token.borrow_mut() = Some(gs_settle.token());
+            let _ = ss_scene.draw(&mut renderer, &mut ss_fac);
+            assert_eq!(ss_fac.ore_passes.get(), 0, "settled uniform hits per-node cache with 0 ORE passes");
+            let cached_ptrs = ss_scene.shaders.shared_static_cache_canvas_ptrs();
+            assert!(
+                cached_ptrs.contains(&orig_shared_ptr) && cached_ptrs.contains(&new_node20_ptr),
+                "settled uniform must promote to SharedStaticShaderCache alongside uncorrupted orig_shared_ptr"
+            );
+            assert_eq!(ss_scene.shaders.shared_static_cache_count(), 2);
+            gs_settle.finish(true);
+
+            // Regression (Round 2 P2): A continuously rendered static producer (Node 20)
+            // staying on screen past the 600-frame idle TTL MUST refresh its shared-cache
+            // residency on every local per-node hit (and restore it if evicted!), so a
+            // later duplicate never misses!
+            let mut b_sleep_others = NxcbBuilder::new();
+            b_sleep_others
+                .sleep(true, &[ObjectRef::Id(10)])
+                .sleep(true, &[ObjectRef::Id(30)]);
+            ss_scene.apply_command_buffer(&b_sleep_others.finish()).expect("sleep 10 & 30");
+            ss_scene.advance(0.0);
+            for _ in 0..605 {
+                let gs_keep = nux_render_api::DeferredFrameProducerGuard::new();
+                *ss_fac.commit_token.borrow_mut() = Some(gs_keep.token());
+                let _ = ss_scene.draw(&mut renderer, &mut ss_fac);
+                gs_keep.finish(true);
+            }
+            assert!(
+                ss_scene.shaders.shared_static_cache_canvas_ptrs().contains(&new_node20_ptr),
+                "continuously rendered static producer must refresh SharedStaticShaderCache residency across >600 frames"
+            );
+            // Simulate budget eviction while Node 20 stays live: next local hit restores it!
+            ss_scene.shaders.clear_shared_static_cache();
+            assert_eq!(ss_scene.shaders.shared_static_cache_count(), 0);
+            ss_fac.reset_counters();
+            let gs_restore = nux_render_api::DeferredFrameProducerGuard::new();
+            *ss_fac.commit_token.borrow_mut() = Some(gs_restore.token());
+            let _ = ss_scene.draw(&mut renderer, &mut ss_fac);
+            assert_eq!(ss_fac.ore_passes.get(), 0, "local per-node hit after shared eviction runs 0 ORE passes");
+            assert!(
+                ss_scene.shaders.shared_static_cache_canvas_ptrs().contains(&new_node20_ptr),
+                "local per-node hit must restore evicted entry back into SharedStaticShaderCache"
+            );
+            gs_restore.finish(true);
+            let mut b_wake_others = NxcbBuilder::new();
+            b_wake_others
+                .sleep(false, &[ObjectRef::Id(10)])
+                .sleep(false, &[ObjectRef::Id(30)]);
+            ss_scene.apply_command_buffer(&b_wake_others.finish()).expect("wake 10 & 30");
+            ss_scene.advance(0.0);
+
+            // Asset re-registration MUST invalidate all shared static entries for asset 90!
+            ss_scene
+                .register_shader_asset(
+                    90,
+                    "stamp_visa",
+                    make_wgsl_rstb(&static_ubo_iface, b"// stamp_visa_v2"),
+                )
+                .expect("re-reg stamp_visa");
+            assert_eq!(
+                ss_scene.shaders.shared_static_cache_count(),
+                0,
+                "hot-reloading shader asset must invalidate SharedStaticShaderCache entries"
+            );
+
+            // Re-populate shared cache (2 consecutive frames so both settled variants promote),
+            // then full sleep MUST clear 100% of shared entries!
+            for _ in 0..2 {
+                let gs3 = nux_render_api::DeferredFrameProducerGuard::new();
+                *ss_fac.commit_token.borrow_mut() = Some(gs3.token());
+                let _ = ss_scene.draw(&mut renderer, &mut ss_fac);
+                gs3.finish(true);
+            }
+            assert_eq!(ss_scene.shaders.shared_static_cache_count(), 2);
+            assert!(ss_scene.set_sleep(ObjectRef::Id(10), true));
+            assert!(ss_scene.set_sleep(ObjectRef::Id(20), true));
+            assert_eq!(
+                ss_scene.shaders.shared_static_cache_count(),
+                2,
+                "partial sleep must keep shared static shader cache warm for active sibling transitions"
+            );
+            assert!(ss_scene.set_sleep(ObjectRef::Id(30), true));
+            assert_eq!(
+                ss_scene.shaders.shared_static_cache_count(),
+                0,
+                "full scene sleep must clear SharedStaticShaderCache completely"
+            );
+
+            // Regression (Round 3 P2): SharedStaticShaderCache charges retained source
+            // image bytes against the budget and invalidates image-backed entries when
+            // an image asset is replaced!
+            let img_shader_iface = ShaderInterface {
+                hook_kind: ShaderHookKind::Surface,
+                geometry: ShaderGeometryKind::Quad,
+                reads: ShaderReadFlags::default(),
+                ubo_size: 0,
+                fields: Vec::new(),
+                textures: vec![nux_render_api::TextureSlot {
+                    name: "tex".to_owned(),
+                    group: 1,
+                    binding: 1,
+                    sampled: true,
+                }],
+                passes: Vec::new(),
+                material_flags: Material3dFlags::default(),
+            };
+            let mut si_scene = Scene::with_size(128.0, 128.0);
+            si_scene.set_pixel_ratio(1.0);
+            si_scene.shaders.set_max_shared_static_cache_bytes(100_000);
+            si_scene.register_named_image(1, "big_photo", StubImg::new(256, 256)); // 256 KiB > 100 KB cap!
+            si_scene
+                .register_shader_asset(
+                    95,
+                    "img_static",
+                    make_wgsl_rstb(&img_shader_iface, b"// img_static"),
+                )
+                .expect("reg img_static");
+            let mut bsi = NxcbBuilder::new();
+            bsi.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 32.0)
+                .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 32.0)
+                .create(12, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(12), PROP_SHADER_DRAWABLE_ASSET_ID, 95)
+                .create(13, crate::shader::TYPE_SHADER_INPUT_IMAGE, Some(ObjectRef::Id(12)), None)
+                .set_text(ObjectRef::Id(13), crate::shader::PROP_COMPONENT_NAME, "tex")
+                .set_unsigned(ObjectRef::Id(13), crate::shader::PROP_SHADER_INPUT_IMAGE_ASSET_ID, 1);
+            si_scene.apply_command_buffer(&bsi.finish()).expect("si scene");
+            si_scene.advance(0.0);
+            let mut si_fac = CountingOreFactory::new_wgsl();
+            for _ in 0..2 {
+                let gsi = nux_render_api::DeferredFrameProducerGuard::new();
+                *si_fac.commit_token.borrow_mut() = Some(gsi.token());
+                let _ = si_scene.draw(&mut renderer, &mut si_fac);
+                gsi.finish(true);
+            }
+            assert_eq!(
+                si_scene.shaders.shared_static_cache_count(),
+                0,
+                "32x32 shader sampling 256x256 (256 KiB) image must not bypass 100 KB shared cache cap"
+            );
+            // Replace with small 32x32 image (4 KiB): fits cap -> promotes on 2nd frame;
+            // replacing image asset immediately evicts dependent shared entry!
+            si_scene.register_named_image(1, "big_photo", StubImg::new(32, 32));
+            for _ in 0..2 {
+                let gsi = nux_render_api::DeferredFrameProducerGuard::new();
+                *si_fac.commit_token.borrow_mut() = Some(gsi.token());
+                let _ = si_scene.draw(&mut renderer, &mut si_fac);
+                gsi.finish(true);
+            }
+            assert_eq!(si_scene.shaders.shared_static_cache_count(), 1);
+            si_scene.register_named_image(1, "big_photo", StubImg::new(32, 32));
+            assert_eq!(
+                si_scene.shaders.shared_static_cache_count(),
+                0,
+                "replacing named image asset must immediately evict image-retaining SharedStaticShaderCache entries"
+            );
+            // Regression (Round 4 P2): ID-only `register_image` replacement must also
+            // immediately evict image-retaining SharedStaticShaderCache entries!
+            for _ in 0..2 {
+                let gsi = nux_render_api::DeferredFrameProducerGuard::new();
+                *si_fac.commit_token.borrow_mut() = Some(gsi.token());
+                let _ = si_scene.draw(&mut renderer, &mut si_fac);
+                gsi.finish(true);
+            }
+            assert_eq!(si_scene.shaders.shared_static_cache_count(), 1);
+            si_scene.register_image(1, StubImg::new(32, 32));
+            assert_eq!(
+                si_scene.shaders.shared_static_cache_count(),
+                0,
+                "replacing ID-only image via register_image must immediately evict image-retaining SharedStaticShaderCache entries"
+            );
+
+            // Regression (Round 5 P2): Mutable `RenderImage` (e.g. RenderCanvas backing)
+            // MUST NEVER enter `SharedStaticShaderCache` or static per-node cache!
+            si_scene.register_image(1, StubImg::new_mutable(32, 32));
+            si_fac.reset_counters();
+            for _ in 0..2 {
+                let gsi = nux_render_api::DeferredFrameProducerGuard::new();
+                *si_fac.commit_token.borrow_mut() = Some(gsi.token());
+                let _ = si_scene.draw(&mut renderer, &mut si_fac);
+                gsi.finish(true);
+            }
+            assert_eq!(
+                si_scene.shaders.shared_static_cache_count(),
+                0,
+                "mutable RenderImage input must never populate SharedStaticShaderCache"
+            );
+            assert_eq!(
+                si_fac.ore_passes.get(),
+                2,
+                "mutable RenderImage input must re-execute on every frame"
+            );
+
+            // Regression (Round 5 P1): Screen-level static producer followed in the SAME
+            // uncommitted deferred frame by an offscreen-captured consumer (inside a
+            // translucent isolation box) MUST flush interleaved ORE before the capture
+            // samples the shared output canvas!
+            let mut ord_scene = Scene::with_size(200.0, 200.0);
+            ord_scene.set_pixel_ratio(1.0);
+            ord_scene
+                .register_shader_asset(
+                    96,
+                    "shared_ord",
+                    make_wgsl_rstb(&static_ubo_iface, b"// shared_ord"),
+                )
+                .expect("reg shared_ord");
+            let mut bord = NxcbBuilder::new();
+            // Create trailing offscreen consumer (id 10, opacity=0.5 + fill so PushIsolation
+            // captures it!) FIRST, then leading screen-level producer (id 20) SECOND so paint
+            // order is Producer 20 (screen level) -> Consumer 10 (inside PushIsolation)!
+            bord.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .set_number(ObjectRef::Id(10), PROP_OPACITY, 0.5)
+                .create(11, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 64.0)
+                .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 64.0)
+                .create(12, TYPE_FILL, Some(ObjectRef::Id(10)), None)
+                .create(13, TYPE_SOLID_COLOR, Some(ObjectRef::Id(12)), None)
+                .set_color(ObjectRef::Id(13), PROP_SOLID_COLOR_VALUE, 0xFF22_2222)
+                .create(14, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(10)), None)
+                .set_unsigned(ObjectRef::Id(14), PROP_SHADER_DRAWABLE_ASSET_ID, 96)
+                .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                .create(21, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(20)), None)
+                .set_unsigned(ObjectRef::Id(21), css_keys::DISPLAY, 1)
+                .set_unsigned(ObjectRef::Id(21), css_keys::POSITION, 2)
+                .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 64.0)
+                .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 64.0)
+                .create(22, TYPE_SHADER_DRAWABLE, Some(ObjectRef::Id(20)), None)
+                .set_unsigned(ObjectRef::Id(22), PROP_SHADER_DRAWABLE_ASSET_ID, 96);
+            ord_scene.apply_command_buffer(&bord.finish()).expect("ord scene");
+            ord_scene.advance(0.0);
+            let mut ord_fac = CountingOreFactory::new_wgsl();
+            let gord = nux_render_api::DeferredFrameProducerGuard::new();
+            *ord_fac.commit_token.borrow_mut() = Some(gord.token());
+            let r_ord = ord_scene.draw(&mut renderer, &mut ord_fac);
+            assert_eq!(r_ord.draw.shaders_drawn, 2);
+            assert_eq!(ord_fac.ore_passes.get(), 1, "Consumer 10 hits same-frame Producer 20 via SharedStaticShaderCache");
+            assert_eq!(
+                ord_fac.interleaved_flushes.get(),
+                1,
+                "same-frame uncommitted shared hit inside offscreen capture MUST flush interleaved ORE before sampling"
+            );
+            gord.finish(true);
+            // On Frame 1 (after commit!), Consumer 10 hits committed shared cache with 0 flushes!
+            ord_fac.reset_counters();
+            let gord1 = nux_render_api::DeferredFrameProducerGuard::new();
+            *ord_fac.commit_token.borrow_mut() = Some(gord1.token());
+            let _ = ord_scene.draw(&mut renderer, &mut ord_fac);
+            assert_eq!(ord_fac.ore_passes.get(), 0);
+            assert_eq!(
+                ord_fac.interleaved_flushes.get(),
+                0,
+                "committed shared cache hit inside offscreen capture requires 0 interleaved ORE flushes"
+            );
+            gord1.finish(true);
         }
     }
 
