@@ -1541,11 +1541,7 @@ fn specialize_slots_in_nodes(
                     }
                     specialized_cases.push((case_nodes, case_direct, case_fwd, case_folded, case_flipped));
                 }
-                let reachable = if folded_cond_spans.contains(&span) {
-                    reachable_folded_arms(&arm, cases.len(), meter, 0)
-                } else {
-                    None
-                };
+                let reachable = reachable_folded_arms(&arm, cases.len(), meter, 0);
                 let any_reachable_survives = match &reachable {
                     Some(set) => meter.each(set).any(|&idx| {
                         specialized_cases.get(idx).is_some_and(|(nodes, ..)| !nodes.is_empty())
