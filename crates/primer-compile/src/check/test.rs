@@ -5821,6 +5821,9 @@ impl<'a> Checker<'a> {
     fn expected_asked(&mut self, file: usize, site: Site, not: bool, ask: &'a syn::Expr) -> Option<TestDoes> {
         let cx = self.written_in(site, file);
         let syn::ExprKind::Call { name, arguments } = &ask.kind else { return None };
+        if self.refuse_spread_arguments(file, arguments, &format!("`{}`", name.text)) {
+            return None;
+        }
         let failed = name.text == words::FAILED;
         let current = name.text == words::CURRENT;
         let expected = if current {
@@ -6340,6 +6343,9 @@ fn count_words(arguments: &[syn::Argument]) -> Option<(&str, Option<(u32, syn::U
     let mut event = None;
     let mut within = None;
     for (at, argument) in arguments.iter().enumerate() { // unmetered: the call's arguments, charged by the caller
+        if argument.spread.is_some() {
+            return None;
+        }
         let named = argument.name.as_ref().map(|name| name.text.as_str());
         let is_event = named.map_or(at == 0, |name| name == event_name);
         let is_within = named.map_or(at == 1, |name| name == within_name);

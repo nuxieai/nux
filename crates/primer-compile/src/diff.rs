@@ -3872,9 +3872,8 @@ impl<'a> Extractor<'a> {
                                 visited,
                             )
                         )
-                    } else if let Some(pos) = visited.matched_binders.iter().rposition(|&b| b == *id) {
-                        let db = visited.matched_binders.len().saturating_sub(1).saturating_sub(pos);
-                        format!("$matched@{db}")
+                    } else if let Some(level) = visited.matched_binders.iter().rposition(|&b| b == *id) {
+                        format!("$matched#{level}")
                     } else {
                         "$matched".to_owned()
                     }
@@ -4598,10 +4597,9 @@ impl<'a> Extractor<'a> {
                     if let Some(subj) = self.checked.matched_subject(*id) {
                         mix(hash, b"MATCHED:");
                         self.hash_expr(comp_id, prop_env, bound_params, locals, subj, visited, hash);
-                    } else if let Some(pos) = visited.matched_binders.iter().rposition(|&b| b == *id) {
-                        let db = visited.matched_binders.len().saturating_sub(1).saturating_sub(pos);
-                        mix(hash, b"MATCHED_DB:");
-                        mix(hash, &db.to_le_bytes());
+                    } else if let Some(level) = visited.matched_binders.iter().rposition(|&b| b == *id) {
+                        mix(hash, b"MATCHED_LVL:");
+                        mix(hash, &level.to_le_bytes());
                     } else {
                         mix(hash, b"MATCHED:");
                     }

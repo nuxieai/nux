@@ -1749,5 +1749,32 @@ component App
         "alpha-renaming nested collection lambda binders (`x, y` -> `a, b`) must produce an empty semantic diff:\n{}",
         diff_programs(&d_xy, &d_ab).text()
     );
+
+    // 5. Outer lambda binder passed through a helper function containing another lambda:
+    //    inlining the helper gives an EMPTY diff, while swapping `needle == y` to `y == y` SURFACES!
+    let helper_xy = r#"
+fn overlap(needle: number, items: number[]): boolean = any(items, y => needle == y)
+send report(found: boolean)  needs client
+event client ping()
+component App
+  state xs = [1, 2]
+  state ys = [2, 3]
+  on ping
+    check_overlap
+  action check_overlap
+    report(found=any(xs, x => overlap(x, ys)))
+"#;
+    let helper_yy = helper_xy.replace("needle == y", "y == y");
+    let h_xy = check_ok(&[("main.pr", helper_xy)]);
+    let h_yy = check_ok(&[("main.pr", &helper_yy)]);
+    assert!(
+        diff_programs(&h_xy, &d_xy).is_empty(),
+        "inlining helper function containing nested lambda must produce an empty semantic diff:\n{}",
+        diff_programs(&h_xy, &d_xy).text()
+    );
+    assert!(
+        !diff_programs(&h_xy, &h_yy).is_empty(),
+        "swapping outer bound param `needle` for inner lambda binder `y` must surface in semantic diff"
+    );
 }
 
