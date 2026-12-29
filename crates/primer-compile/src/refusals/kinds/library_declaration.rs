@@ -5,16 +5,17 @@ use super::super::helpers::*;
 
 pub(crate) const ORDER: u32 = 461;
 
-/// A declaration inside an external `.pr` package that is not allowed there:
-/// any cloud/server declaration (`needs cloud`, `source server`, `send server`,
-/// `resource server`, `event server`), or a non-declaration item (`component`,
-/// `style`, `theme`, `font`, `keyframes`, `routes`, `goal`, `test`, `take`,
-/// `preview`, `person`).
+/// A declaration inside an external `[lib]` package that is not allowed there:
+/// any server declaration (`needs server`, `event server`) or app-root-only
+/// block (`routes`, `goal`, `test`, `take`, `person`, test settings).
+/// Reusable UI and client declarations (`component`, `style`, `theme`, `font`,
+/// `keyframes`, `haptic`, `preview`, `shape`, `type`, `derive`, `fn`,
+/// `event client`, client `resource`/`source`/`send`) are permitted.
 pub const LIBRARY_DECLARATION: Kind = Kind {
     id: "library.declaration",
     unit: Unit::Place,
-    rule: "An external library package may declare only client-side declarations (`shape`, `event client`, `resource`/`source`/`send` with client `needs`, `derive`, `fn`); `needs server` declarations, `event server`, components, styles, themes, fonts, keyframes, routes, goals, and tests are refused.",
-    fix: "Keep external library packages to client declarations (`shape`, `event client`, `resource`/`source`/`send` with `needs client` or `needs ui`, `derive`, `fn`), or move this declaration into an Experience file.",
+    rule: "An external library package may declare reusable UI and client-side declarations (`component`, `style`, `theme`, `font`, `keyframes`, `haptic`, `preview`, `shape`, `type`, `derive`, `fn`, `event client`, and client `resource`/`source`/`send`); `needs server` declarations, `event server`, `routes`, `goal`, `test`, `take`, and `person` blocks are refused.",
+    fix: "Keep external library packages to UI and client declarations (`component`, `style`, `theme`, `font`, `keyframes`, `haptic`, `preview`, `shape`, `type`, `derive`, `fn`, `event client`, client `resource`/`source`/`send`), or move this declaration into an Experience file.",
     wrong: wrong_with_libraries(
         main!("\
 use sync from \"acme/account\"

@@ -547,6 +547,8 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
             host_features,
             targets: &target_refs,
             declared_capabilities: declared_caps_storage.as_deref(),
+            library_package: None,
+            library_exports: None,
         },
     ) {
         Compiled::Built(built) => built,
@@ -573,7 +575,9 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
                 "generated media asset `{path}` was not resolved and verified from `media.lock`"
             ));
         }
-        let disk_path = on_disk(&asked.folder, path);
+        let disk_path = libraries
+            .resolve_drawn_asset(path)
+            .unwrap_or_else(|| on_disk(&asked.folder, path));
         let meta = fs::symlink_metadata(&disk_path).map_err(|error| error.to_string())?;
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return Err("it is not a regular file".to_owned());

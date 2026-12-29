@@ -699,7 +699,23 @@ pub(crate) fn lowering_snapshot_from_checked(
     let lowered_program = lowered.as_ref();
     let mut emit = Emit::new(lowered_program, header, &meter);
     let handed = |component: &ComponentDecl| lowered_program.files.get(component.file.0).map_or(usize::MAX, |file| file.handed);
-    let mut order: Vec<usize> = (0..lowered_program.components.len()).collect(); // unmetered: editor-only component id mapping
+    let mut routed: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    if let Some(root) = lowered_program.components.get(lowered_program.root.0)
+        && let Some(router) = &root.router
+    {
+        for route in &router.routes { // unmetered: editor-only component id mapping
+            routed.insert(route.component.0);
+        }
+    }
+    let mut order: Vec<usize> = (0..lowered_program.components.len()) // unmetered: editor-only component id mapping
+        .filter(|&index| {
+            routed.contains(&index)
+                || lowered_program
+                    .components
+                    .get(index)
+                    .is_some_and(|c| !lowered_program.files.get(c.file.0).is_some_and(|f| f.external))
+        })
+        .collect();
     order.sort_by_key(|index| (lowered_program.components.get(*index).map_or(usize::MAX, handed), *index)); // unmetered: as above
     let (order, _) = emit.used_first(&order);
     let tables = plan.tables();
@@ -2985,11 +3001,33 @@ impl<'p> Emit<'p> {
     /// written within a file, except that a component used in a view is
     /// written before the first component whose view uses it, so a region
     /// can name its row ([`Self::used_first`]).
-    fn other_components(&mut self, _root: &'p ComponentDecl) {
+    fn other_components(&mut self, root: &'p ComponentDecl) {
         self.decide_made_and_placed();
         let program = self.program;
         let handed = |component: &ComponentDecl| program.files.get(component.file.0).map_or(usize::MAX, |file| file.handed);
-        let mut order: Vec<usize> = (0..program.components.len()).collect(); // unmetered: the components, each walked below
+        // Only seed traversal from non-external components (the app's own
+        // components, or the library's own components in standalone `[lib]`
+        // mode) plus any external component mounted directly by the root's
+        // router. External `[lib]` components are emitted only if transitively
+        // reachable via `used_first`, keeping unused library components and
+        // their assets out of `plan.bin`, `scene.assets`, and Web DOM builds.
+        let mut routed: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        if let Some(router) = &root.router {
+            for route in self.m().each(&router.routes) {
+                routed.insert(route.component.0);
+            }
+        }
+        let mut order: Vec<usize> = self
+            .m()
+            .each(0..program.components.len())
+            .filter(|&index| {
+                routed.contains(&index)
+                    || program
+                        .components
+                        .get(index)
+                        .is_some_and(|c| !program.files.get(c.file.0).is_some_and(|f| f.external))
+            })
+            .collect();
         order.sort_by_key(|index| (program.components.get(*index).map_or(usize::MAX, handed), *index)); // unmetered: as above
         let (order, used) = self.used_first(&order);
         let inherited_needs = self.decide_inherited(&order);
@@ -4717,6 +4755,7 @@ fn covered(program: &Checked) {
         probe_styles: _, // preserved for incremental editor lowering (`Lowering::probe_preamble`)
         file_styles: _,  // preserved for incremental editor lowering (`Lowering::probe_preamble`)
         theme_visible_files: _, // preserved for incremental editor lowering (`Lowering::probe_preamble`)
+        token_scopes: _,        // preserved for incremental editor lowering (`Lowering::probe_preamble`)
         targets: _,      // deployment targets used by target-compatibility warnings (`warnings::target_web_only`)
         required_capabilities: _, // statically derived capability IDs carried to `primer-folder` & bundle manifests
         used_library_widgets: _,  // statically derived external-library host widget tags carried to `primer-folder` & bundle manifests

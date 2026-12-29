@@ -641,6 +641,8 @@ fn run_unwrap_some_migration(asked: RunArgs, out: &mut dyn Write) -> i32 {
                 verify_edits: false,
                 preview_empty_root: false,
                 collect_redundant_some: true,
+                library_package: None,
+                library_exports: None,
             },
             verify,
             false,

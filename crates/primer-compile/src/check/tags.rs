@@ -742,7 +742,7 @@ impl<'a> Checker<'a> {
             },
             TagType::File => match &value.kind {
                 syn::ExprKind::Text(file_path) => {
-                    self.asset_row(file, value.span, file_path)?;
+                    let row = self.asset_row(file, value.span, file_path)?;
                     if (path, tag, name) == (library::RECORDING, library::RECORDING_AUDIO, "file") && !is_recording_audio_file(file_path) {
                         let message = format!(
                             "`{file_path}` is not an `.m4a`, `.mp3`, `.wav` or `.ogg` file: a `{}` plays only those formats",
@@ -752,7 +752,7 @@ impl<'a> Checker<'a> {
                         self.refuse(file, value.span, ids::AUDIO_KIND, message, ids::AUDIO_KIND.remedy());
                         return None;
                     }
-                    Some(HostTagValue::File(file_path.clone()))
+                    Some(HostTagValue::File(row.path.to_owned()))
                 }
                 _ => {
                     self.tag_value(file, value, name, "a file path in quotes", &format!("{name}=\"assets/audio.wav\""), own);

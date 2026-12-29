@@ -267,7 +267,8 @@ fn external_package_refuses_shadowing_local_imports_and_disallowed_declarations(
             ("acme/bad_source", "source lookup(id: string): string  needs server\n"),
             ("acme/bad_res", "resource secret: string  needs server\n"),
             ("acme/bad_event", "event server pinged()\n"),
-            ("acme/bad_font", "font \"Acme\" = \"assets/acme.ttf\"\n"),
+            ("acme/bad_routes", "routes nav\n  home \"/\"\n"),
+            ("acme/bad_goal", "goal \"paid\" within 7d\n"),
             ("acme/bad_tag", "tag spark  engine=\"Ellipse\"\n  size: number\n"),
             ("acme/bad_local_import", "use Helper from \"helper\"\nshape Box\n  v: Helper\n"),
         ],
@@ -322,14 +323,16 @@ fn external_package_refuses_shadowing_local_imports_and_disallowed_declarations(
         );
     }
 
-    // Font declarations in external package still refuse with `library.declaration`.
-    let font_main = "use X from \"acme/bad_font\"\ncomponent App\n";
-    let font_err = check_in_with_packages(&[("main.pr", font_main)], &[], &[], &[], external, "main")
-        .expect_err("font in external library must refuse");
-    assert!(
-        font_err.refusals.iter().any(|r| r.id == "library.declaration"),
-        "{font_err:#?}"
-    );
+    // App-root-only declarations (`routes`, `goal`) in external packages refuse with `library.declaration`.
+    for (module, symbol) in [("acme/bad_routes", "nav"), ("acme/bad_goal", "X")] {
+        let main = format!("use {symbol} from \"{module}\"\ncomponent App\n");
+        let err = check_in_with_packages(&[("main.pr", main.as_str())], &[], &[], &[], external, "main")
+            .expect_err(&format!("{module} must refuse with library.declaration"));
+        assert!(
+            err.refusals.iter().any(|r| r.id == "library.declaration"),
+            "{module} should refuse with library.declaration: {err:#?}"
+        );
+    }
 
     // 4. `tag ... engine="..."` in external package refuses with `tag.place`.
     let tag_main = "use spark from \"acme/bad_tag\"\ncomponent App\n";
@@ -1326,6 +1329,7 @@ export source get(id: string): string  needs drafts.read
         modules: &[],
         package_modules: &pkg_modules,
         direct_dependencies: &[("", root_direct)],
+        assets: &[],
     };
 
     let main_ok = "\
@@ -3278,6 +3282,1498 @@ component App
             err.refusals.iter().any(|r| r.id == expected_id),
             "expected {expected_id} for catalog {} ({budget:?}): {err:#?}",
             catalog.name
+        );
+    }
+}
+
+#[test]
+fn ui_library_packages_composable_themes_fonts_package_assets_and_standalone_lib_check() {
+    use primer_compile::{Asset, AssetKind, ExternalModule, package_asset_path};
+
+    let brand_pr = "\
+export theme
+  primary = \"light-dark(#2563EB, #60A5FA)\"
+  surface = \"light-dark(#FFFFFF, #111827)\"
+  accent = #F59E0B
+
+font \"BrandSans\"
+  400 = \"fonts/Brand.ttf\"
+
+export style primary-btn
+  padding=\"12 20\"
+  border-radius=12
+  background-color=\"primary\"
+  color=\"surface\"
+
+export keyframes shimmer
+  0% opacity=0.7
+  100% opacity=1
+
+export haptic tap_soft = \"light\"
+";
+    let button_pr = "\
+use primary-btn, shimmer from \"../brand\"
+
+export component PrimaryButton
+  props
+    label: string
+    pressed: action
+  view
+    button class=primary-btn press=pressed animation=\"shimmer 200ms\"
+      row gap=8 align-items=\"center\"
+        image \"logos/mark.png\" width=18 height=18
+        text label font-family=\"BrandSans\" color=\"accent\"
+
+preview \"Default\"
+  PrimaryButton(label=\"Continue\")
+";
+
+    let pkg_modules = [
+        ExternalModule {
+            specifier: "acme/kit",
+            aliases: &[],
+            package: "acme/kit",
+            internal_path: "brand",
+            public: true,
+            text: brand_pr,
+        },
+        ExternalModule {
+            specifier: "acme/kit/components/primary-button",
+            aliases: &[],
+            package: "acme/kit",
+            internal_path: "components/primary-button",
+            public: true,
+            text: button_pr,
+        },
+    ];
+    let font_canonical = package_asset_path("acme/kit", "fonts/Brand.ttf");
+    let mark_canonical = package_asset_path("acme/kit", "logos/mark.png");
+    let unused_canonical = package_asset_path("acme/kit", "logos/unused.png");
+    let pkg_assets = [
+        Asset { path: font_canonical.as_str(), kind: AssetKind::Font, bytes: 1024 },
+        Asset {
+            path: mark_canonical.as_str(),
+            kind: AssetKind::Picture { width: 32, height: 32 },
+            bytes: 512,
+        },
+        Asset {
+            path: unused_canonical.as_str(),
+            kind: AssetKind::Picture { width: 32, height: 32 },
+            bytes: 512,
+        },
+    ];
+    let root_deps: &[&str] = &["acme/kit"];
+    let external = ExternalPackages {
+        prefixes: &["acme/kit"],
+        modules: &[],
+        package_modules: &pkg_modules,
+        direct_dependencies: &[("", root_deps)],
+        assets: &pkg_assets,
+    };
+
+    // 1. Consuming app extending the library theme with overrides & additions compiles cleanly
+    //    and bundles ONLY reachable package assets (never `logos/unused.png`).
+    let main_extending = "\
+use PrimaryButton from \"acme/kit/components/primary-button\"
+
+theme from \"acme/kit\"
+  primary = #FF0000
+  promo = #00CC66
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  action go
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(go=go)
+
+component Home
+  props
+    go: action
+  view
+    column background-color=\"surface\" padding=16 gap=12
+      text \"Offer\" color=\"promo\" font-family=\"BrandSans\"
+      PrimaryButton(label=\"Start\", pressed=go)
+";
+    let checked = check_with_options(
+        &[("main.pr", main_extending)],
+        CheckOptions { external, ..CheckOptions::default() },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("theme from UI [lib] must check clean: {}", r.text(&[("main.pr", main_extending)])));
+    let plan = emit(&checked, &HEADER).unwrap_or_else(|r| panic!("emit failed: {r:#?}"));
+    let asset_paths: Vec<&str> = plan
+        .tables()
+        .assets
+        .iter()
+        .filter_map(|a| match a {
+            primer_plan::SceneAsset::Font { path }
+            | primer_plan::SceneAsset::Picture { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        asset_paths.contains(&font_canonical.as_str()),
+        "expected reachable library font in emitted assets, got {asset_paths:?}"
+    );
+    assert!(
+        asset_paths.contains(&mark_canonical.as_str()),
+        "expected reachable library picture in emitted assets, got {asset_paths:?}"
+    );
+    assert!(
+        !asset_paths.contains(&unused_canonical.as_str()),
+        "unreachable library asset must NOT be emitted: {asset_paths:?}"
+    );
+
+    // Verify overridden `primary` (#FF0000) won over library's #2563EB, while inherited `surface`
+    // and added `promo` are both present in the checked token table.
+    let token_names: Vec<&str> = checked.tokens.iter().map(|t| t.name.text.as_str()).collect();
+    assert!(token_names.contains(&"primary") && token_names.contains(&"surface") && token_names.contains(&"promo"));
+    let primary_tok = checked.tokens.iter().find(|t| t.name.text == "primary").expect("primary token");
+    assert!(primary_tok.colors.light.eq_ignore_ascii_case("#FF0000"), "got {:?}", primary_tok.colors);
+    assert!(primary_tok.colors.dark.is_none());
+
+    // 2. Empty `theme from "acme/kit"` (pure inheritance) also compiles cleanly.
+    let main_inherit_empty = "\
+use PrimaryButton from \"acme/kit/components/primary-button\"
+
+theme from \"acme/kit\"
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  action go
+    exit
+  view
+    for e in stack(nav) key=e.id
+      PrimaryButton(label=\"Start\", pressed=go)
+";
+    check_with_options(
+        &[("main.pr", main_inherit_empty)],
+        CheckOptions { external, ..CheckOptions::default() },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("empty theme from must check clean: {r:#?}"));
+
+    // 3. Standalone app `theme` + imported library component (without importing kit root directly):
+    //    auto-loads package root `brand.pr` so library font & fallback tokens resolve while app tokens win.
+    let main_standalone_theme = "\
+use PrimaryButton from \"acme/kit/components/primary-button\"
+
+theme
+  primary = #10B981
+  surface = #0F172A
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  action go
+    exit
+  view
+    for e in stack(nav) key=e.id
+      PrimaryButton(label=\"Go\", pressed=go)
+";
+    let standalone_checked = check_with_options(
+        &[("main.pr", main_standalone_theme)],
+        CheckOptions { external, ..CheckOptions::default() },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("standalone app theme + imported lib component must check clean: {r:#?}"));
+    let primary_tok = standalone_checked
+        .tokens
+        .iter()
+        .find(|t| t.name.text == "primary")
+        .expect("primary");
+    assert!(primary_tok.colors.light.eq_ignore_ascii_case("#10B981"), "got {:?}", primary_tok.colors);
+    assert!(
+        standalone_checked.tokens.iter().any(|t| t.name.text == "accent"),
+        "library fallback token `accent` must resolve inside PrimaryButton"
+    );
+
+    // 4. Combining local `theme` + `use theme from "acme/kit"` refuses with `syntax.twice`.
+    let main_both = "\
+use theme from \"acme/kit\"
+
+theme
+  primary = #111111
+
+component App
+";
+    let both_err = check_with_options(
+        &[("main.pr", main_both)],
+        CheckOptions { external, ..CheckOptions::default() },
+        "main",
+    )
+    .expect_err("combining local theme + use theme must refuse");
+    assert!(
+        both_err.refusals.iter().any(|r| r.id == "syntax.twice"),
+        "expected syntax.twice, got {both_err:#?}"
+    );
+
+    // 5. Circular `theme from` chains refuse with `theme.circle` (both self-cycle and cross-package cycle).
+    let self_cyc = "theme from \"main\"\n  c = #333333\ncomponent App\n";
+    let self_cyc_err = check_with_options(
+        &[("main.pr", self_cyc)],
+        CheckOptions::default(),
+        "main",
+    )
+    .expect_err("self-referential theme from must refuse");
+    assert!(
+        self_cyc_err.refusals.iter().any(|r| r.id == "theme.circle"),
+        "expected theme.circle for self-cycle, got {self_cyc_err:#?}"
+    );
+
+    let cyc_mods = [
+        ExternalModule {
+            specifier: "pkg_a",
+            aliases: &[],
+            package: "pkg_a",
+            internal_path: "main",
+            public: true,
+            text: "export theme from \"pkg_b\"\n  a = #111111\n",
+        },
+        ExternalModule {
+            specifier: "pkg_b",
+            aliases: &[],
+            package: "pkg_b",
+            internal_path: "main",
+            public: true,
+            text: "export theme from \"pkg_a\"\n  b = #222222\n",
+        },
+    ];
+    let root_a: &[&str] = &["pkg_a"];
+    let a_b: &[&str] = &["pkg_b"];
+    let b_a: &[&str] = &["pkg_a"];
+    let cyc_ext = ExternalPackages {
+        prefixes: &["pkg_a", "pkg_b"],
+        modules: &[],
+        package_modules: &cyc_mods,
+        direct_dependencies: &[("", root_a), ("pkg_a", a_b), ("pkg_b", b_a)],
+        assets: &[],
+    };
+    let cyc_main = "theme from \"pkg_a\"\n  c = #333333\ncomponent App\n";
+    let cyc_err = check_with_options(
+        &[("main.pr", cyc_main)],
+        CheckOptions { external: cyc_ext, ..CheckOptions::default() },
+        "main",
+    )
+    .expect_err("cross-package circular theme from chain must refuse");
+    assert!(
+        cyc_err.refusals.iter().any(|r| r.id == "theme.circle"),
+        "expected theme.circle, got {cyc_err:#?}"
+    );
+
+    // 6. Conflicting font name between app and library refuses with `font.twice`.
+    let main_font_conflict = "\
+use PrimaryButton from \"acme/kit/components/primary-button\"
+
+font \"BrandSans\"
+  400 = \"local.ttf\"
+
+component App
+";
+    let local_assets = [Asset { path: "local.ttf", kind: AssetKind::Font, bytes: 1024 }];
+    let font_conflict_err = check_with_options(
+        &[("main.pr", main_font_conflict)],
+        CheckOptions { assets: &local_assets, external, ..CheckOptions::default() },
+        "main",
+    )
+    .expect_err("conflicting font with same family name must refuse");
+    assert!(
+        font_conflict_err.refusals.iter().any(|r| r.id == "font.twice"),
+        "expected font.twice, got {font_conflict_err:#?}"
+    );
+
+    // 7. Standalone `[lib]` check (`library_package: Some("acme/kit")`) verifies theme/font/style/component/preview
+    //    with package import semantics (accepting `acme/kit` and `./` / `../`, refusing bare `brand`),
+    //    and refuses app-root-only declarations (`routes`, `.test.pr` `test` blocks) with `library.declaration`.
+    let lib_assets = [
+        Asset { path: "fonts/Brand.ttf", kind: AssetKind::Font, bytes: 1024 },
+        Asset { path: "logos/mark.png", kind: AssetKind::Picture { width: 32, height: 32 }, bytes: 512 },
+    ];
+    let lib_files = [
+        ("brand.pr", brand_pr),
+        ("components/primary-button.pr", button_pr),
+        (
+            "components/pkg-self-import.pr",
+            "use primary-btn from \"acme/kit\"\nexport component SelfImported\n  view\n    box class=primary-btn\n      text \"OK\"\n",
+        ),
+    ];
+    check_with_options(
+        &lib_files,
+        CheckOptions { assets: &lib_assets, library_package: Some("acme/kit"), ..CheckOptions::default() },
+        "brand",
+    )
+    .unwrap_or_else(|r| panic!("standalone [lib] check must pass: {}", r.text(&lib_files)));
+
+    let bare_local_in_lib = [
+        ("brand.pr", brand_pr),
+        ("components/bad.pr", "use primary-btn from \"brand\"\nexport component Bad\n  view\n    text \"x\"\n"),
+    ];
+    let bare_err = check_with_options(
+        &bare_local_in_lib,
+        CheckOptions { assets: &lib_assets, library_package: Some("acme/kit"), ..CheckOptions::default() },
+        "brand",
+    )
+    .expect_err("standalone [lib] must refuse bare non-relative local module imports");
+    assert!(
+        bare_err.refusals.iter().any(|r| r.id == "use.not_found"),
+        "expected use.not_found for bare import in standalone [lib], got {bare_err:#?}"
+    );
+
+    let bad_lib_files = [
+        ("brand.pr", "routes nav\n  home \"/\"\n"),
+    ];
+    let bad_lib_err = check_with_options(
+        &bad_lib_files,
+        CheckOptions { library_package: Some("acme/kit"), ..CheckOptions::default() },
+        "brand",
+    )
+    .expect_err("standalone [lib] with routes must refuse");
+    assert!(
+        bad_lib_err.refusals.iter().any(|r| r.id == "library.declaration"),
+        "expected library.declaration, got {bad_lib_err:#?}"
+    );
+
+    let test_file_in_lib = [
+        ("brand.pr", brand_pr),
+        ("main.test.pr", "test \"forbidden\"\n  expect ended\n"),
+    ];
+    let test_lib_err = check_with_options(
+        &test_file_in_lib,
+        CheckOptions { assets: &lib_assets, library_package: Some("acme/kit"), ..CheckOptions::default() },
+        "brand",
+    )
+    .expect_err("standalone [lib] containing .test.pr test block must refuse");
+    assert!(
+        test_lib_err.refusals.iter().any(|r| r.id == "library.declaration"),
+        "expected library.declaration for .test.pr inside [lib], got {test_lib_err:#?}"
+    );
+}
+
+#[test]
+fn ui_library_reachability_expr_assets_theme_composition_and_privacy_regressions() {
+    use primer_compile::{Asset, AssetKind, ExternalModule, emit_for_host, package_asset_path};
+    use primer_compile::lowering::Lowering;
+    use primer_compile::map::ElementKey;
+
+    // 1. Unreachable library component `Extra` sharing a module with imported `Badge`
+    //    must NOT bundle its font or image into `plan.tables().assets`.
+    // 2. Dynamic image expressions (`image (flag ? "a.png" : "b.png")` and `derive`)
+    //    inside an external package resolve and emit canonical `@pkg/<pkg>/*` paths.
+    let kit_src = "\
+font \"UsedFont\"
+  400 = \"fonts/used.ttf\"
+
+font \"DeadFont\"
+  400 = \"fonts/dead.ttf\"
+
+export component Badge
+  props
+    active: boolean
+  derive pic = active ? \"logos/a.png\" : \"logos/b.png\"
+  view
+    row gap=4
+      image (active ? \"logos/a.png\" : \"logos/b.png\") width=16 height=16
+      image pic width=16 height=16
+      text \"Hi\" font-family=\"UsedFont\"
+
+export component Extra
+  view
+    row
+      image \"logos/dead.png\" width=16 height=16
+      text \"Unused\" font-family=\"DeadFont\"
+";
+    let used_font = package_asset_path("acme/ui", "fonts/used.ttf");
+    let dead_font = package_asset_path("acme/ui", "fonts/dead.ttf");
+    let a_png = package_asset_path("acme/ui", "logos/a.png");
+    let b_png = package_asset_path("acme/ui", "logos/b.png");
+    let dead_png = package_asset_path("acme/ui", "logos/dead.png");
+    let ui_mods = [ExternalModule {
+        specifier: "acme/ui",
+        aliases: &[],
+        package: "acme/ui",
+        internal_path: "main",
+        public: true,
+        text: kit_src,
+    }];
+    let ui_assets = [
+        Asset { path: used_font.as_str(), kind: AssetKind::Font, bytes: 1024 },
+        Asset { path: dead_font.as_str(), kind: AssetKind::Font, bytes: 1024 },
+        Asset { path: a_png.as_str(), kind: AssetKind::Picture { width: 16, height: 16 }, bytes: 256 },
+        Asset { path: b_png.as_str(), kind: AssetKind::Picture { width: 16, height: 16 }, bytes: 256 },
+        Asset { path: dead_png.as_str(), kind: AssetKind::Picture { width: 16, height: 16 }, bytes: 256 },
+    ];
+    let root_deps: &[&str] = &["acme/ui"];
+    let ui_ext = ExternalPackages {
+        prefixes: &["acme/ui"],
+        modules: &[],
+        package_modules: &ui_mods,
+        direct_dependencies: &[("", root_deps)],
+        assets: &ui_assets,
+    };
+    let app_src = "\
+use Badge from \"acme/ui\"
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  state active = true
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Badge(active=active)
+";
+    let checked = check_with_options(
+        &[("main.pr", app_src)],
+        CheckOptions { external: ui_ext, ..CheckOptions::default() },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("dynamic pkg image expr must check clean: {}", r.text(&[("main.pr", app_src)])));
+    let plan = emit(&checked, &HEADER).unwrap_or_else(|r| panic!("emit failed: {r:#?}"));
+    let emitted_assets: Vec<&str> = plan
+        .tables()
+        .assets
+        .iter()
+        .filter_map(|a| match a {
+            primer_plan::SceneAsset::Font { path }
+            | primer_plan::SceneAsset::Picture { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(emitted_assets.contains(&used_font.as_str()), "missing used font: {emitted_assets:?}");
+    assert!(emitted_assets.contains(&a_png.as_str()), "missing a.png: {emitted_assets:?}");
+    assert!(emitted_assets.contains(&b_png.as_str()), "missing b.png: {emitted_assets:?}");
+    assert!(!emitted_assets.contains(&dead_font.as_str()), "dead component font must NOT be bundled: {emitted_assets:?}");
+    assert!(!emitted_assets.contains(&dead_png.as_str()), "dead component image must NOT be bundled: {emitted_assets:?}");
+
+    // 3. Theme-neutral UI package sees consuming app's effective theme (`theme from "base/theme"`).
+    let base_theme = "export theme\n  ink = #112233\n";
+    let neutral_ui = "export component Pill\n  view\n    text \"Ok\" color=\"ink\"\n";
+    let mods_neutral = [
+        ExternalModule {
+            specifier: "base/theme",
+            aliases: &[],
+            package: "base/theme",
+            internal_path: "main",
+            public: true,
+            text: base_theme,
+        },
+        ExternalModule {
+            specifier: "neutral/ui",
+            aliases: &[],
+            package: "neutral/ui",
+            internal_path: "main",
+            public: true,
+            text: neutral_ui,
+        },
+    ];
+    let root_two: &[&str] = &["base/theme", "neutral/ui"];
+    let ext_neutral = ExternalPackages {
+        prefixes: &["base/theme", "neutral/ui"],
+        modules: &[],
+        package_modules: &mods_neutral,
+        direct_dependencies: &[("", root_two)],
+        assets: &[],
+    };
+    let app_neutral = "\
+use Pill from \"neutral/ui\"
+
+theme from \"base/theme\"
+  ink = #445566
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Pill
+";
+    check_with_options(
+        &[("main.pr", app_neutral)],
+        CheckOptions { external: ext_neutral, ..CheckOptions::default() },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("theme-neutral UI lib must see consuming app theme: {r:#?}"));
+
+    // 4. Derived library theme (`kit` overrides `ink` from `base`) preserves child override
+    //    when consuming app only imports a component from `kit`.
+    let derived_kit = "\
+export theme from \"base/theme\"
+  ink = #AA0000
+
+export component Chip
+  view
+    text \"Chip\" color=\"ink\"
+";
+    let mods_derived = [
+        ExternalModule {
+            specifier: "base/theme",
+            aliases: &[],
+            package: "base/theme",
+            internal_path: "main",
+            public: true,
+            text: base_theme,
+        },
+        ExternalModule {
+            specifier: "derived/kit",
+            aliases: &[],
+            package: "derived/kit",
+            internal_path: "main",
+            public: true,
+            text: derived_kit,
+        },
+    ];
+    let root_d: &[&str] = &["derived/kit"];
+    let d_base: &[&str] = &["base/theme"];
+    let ext_derived = ExternalPackages {
+        prefixes: &["base/theme", "derived/kit"],
+        modules: &[],
+        package_modules: &mods_derived,
+        direct_dependencies: &[("", root_d), ("derived/kit", d_base)],
+        assets: &[],
+    };
+    let app_derived = "\
+use Chip from \"derived/kit\"
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Chip
+";
+    let derived_checked = check_with_options(
+        &[("main.pr", app_derived)],
+        CheckOptions { external: ext_derived, ..CheckOptions::default() },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("derived kit fallback must check clean: {r:#?}"));
+    let ink_tok = derived_checked.tokens.iter().find(|t| t.name.text == "ink").expect("ink token");
+    assert!(
+        ink_tok.colors.light.eq_ignore_ascii_case("#AA0000"),
+        "derived library override must win over base theme, got {:?}",
+        ink_tok.colors
+    );
+
+    // 5a. `use theme from "./tokens"` where `tokens.pr` holds the app's only theme is allowed.
+    let local_tokens = "export theme\n  ink = #111111\n";
+    let local_main = "\
+use theme from \"./tokens\"
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    text \"Hi\" color=\"ink\"
+";
+    check_with_options(
+        &[("main.pr", local_main), ("tokens.pr", local_tokens)],
+        CheckOptions::default(),
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("use theme from local tokens.pr must succeed: {r:#?}"));
+
+    // 5b. Two distinct `use theme from` imports in the same app refuse with `syntax.twice`.
+    let mods_two = [
+        ExternalModule {
+            specifier: "t1",
+            aliases: &[],
+            package: "t1",
+            internal_path: "main",
+            public: true,
+            text: "export theme\n  a = #111111\n",
+        },
+        ExternalModule {
+            specifier: "t2",
+            aliases: &[],
+            package: "t2",
+            internal_path: "main",
+            public: true,
+            text: "export theme\n  b = #222222\n",
+        },
+    ];
+    let root_t12: &[&str] = &["t1", "t2"];
+    let ext_two = ExternalPackages {
+        prefixes: &["t1", "t2"],
+        modules: &[],
+        package_modules: &mods_two,
+        direct_dependencies: &[("", root_t12)],
+        assets: &[],
+    };
+    let two_theme_err = check_with_options(
+        &[("main.pr", "use theme from \"t1\"\nuse theme from \"t2\"\ncomponent App\n")],
+        CheckOptions { external: ext_two, ..CheckOptions::default() },
+        "main",
+    )
+    .expect_err("importing two distinct themes must refuse");
+    assert!(
+        two_theme_err.refusals.iter().any(|r| r.id == "syntax.twice"),
+        "expected syntax.twice for competing theme imports, got {two_theme_err:#?}"
+    );
+
+    // 6. Unexported private library token `secret_ink` never leaks into an app that
+    //    declares its own unrelated `theme` (both in checker and in `Lowering::with_look`).
+    let priv_lib = "\
+theme
+  secret_ink = #112233
+
+export component PrivBadge
+  view
+    text \"Secret\" color=\"secret_ink\"
+";
+    let mods_priv = [ExternalModule {
+        specifier: "priv/kit",
+        aliases: &[],
+        package: "priv/kit",
+        internal_path: "main",
+        public: true,
+        text: priv_lib,
+    }];
+    let root_p: &[&str] = &["priv/kit"];
+    let ext_priv = ExternalPackages {
+        prefixes: &["priv/kit"],
+        modules: &[],
+        package_modules: &mods_priv,
+        direct_dependencies: &[("", root_p)],
+        assets: &[],
+    };
+    let leak_src = "\
+use PrivBadge from \"priv/kit\"
+
+theme
+  app_ink = #000000
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    column
+      text \"Leak\" color=\"secret_ink\"
+      PrivBadge
+";
+    let leak_err = check_with_options(
+        &[("main.pr", leak_src)],
+        CheckOptions { external: ext_priv, ..CheckOptions::default() },
+        "main",
+    )
+    .expect_err("private library token must NOT leak into app with its own theme");
+    assert!(
+        leak_err.refusals.iter().any(|r| r.id == "style.value" || r.id == "enum.not_member"),
+        "expected color refusal for leaked secret_ink, got {leak_err:#?}"
+    );
+
+    let ok_priv_app = "\
+use PrivBadge from \"priv/kit\"
+
+theme
+  app_ink = #000000
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    column
+      text \"Clean\" color=\"app_ink\"
+      PrivBadge
+";
+    let ok_priv_files = [("main.pr", ok_priv_app)];
+    let ok_priv_checked = check_with_options(
+        &ok_priv_files,
+        CheckOptions { external: ext_priv, ..CheckOptions::default() },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("app with own theme + priv lib must check clean: {r:#?}"));
+    let for_host = emit_for_host(&ok_priv_checked, &ok_priv_files, &HEADER).expect("emit_for_host");
+    let lowering = Lowering::of(&for_host);
+    let home_id = for_host
+        .plan
+        .tables()
+        .components
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| {
+            (for_host.plan.tables().string(c.name) == Some("Home"))
+                .then_some(primer_plan::ComponentId(i as u32))
+        })
+        .expect("Home id");
+    assert!(
+        lowering
+            .with_look(ElementKey { component: home_id, element: 1 }, "color", "\"secret_ink\"")
+            .is_err(),
+        "Lowering::with_look must refuse private library token even when app has its own theme"
+    );
+
+    // 7. Round 2 regressions:
+    // (a) Same-named private `ink` tokens in two separate imported packages never collide.
+    let priv_a = "theme\n  ink = #110000\nexport component CompA\n  view\n    text \"A\" color=\"ink\"\n";
+    let priv_b = "theme\n  ink = #000011\nexport component CompB\n  view\n    text \"B\" color=\"ink\"\n";
+    let mods_ab = [
+        ExternalModule {
+            specifier: "pa",
+            aliases: &[],
+            package: "pa",
+            internal_path: "main",
+            public: true,
+            text: priv_a,
+        },
+        ExternalModule {
+            specifier: "pb",
+            aliases: &[],
+            package: "pb",
+            internal_path: "main",
+            public: true,
+            text: priv_b,
+        },
+    ];
+    let root_ab: &[&str] = &["pa", "pb"];
+    let ext_ab = ExternalPackages {
+        prefixes: &["pa", "pb"],
+        modules: &[],
+        package_modules: &mods_ab,
+        direct_dependencies: &[("", root_ab)],
+        assets: &[],
+    };
+    let app_ab = "\
+use CompA from \"pa\"
+use CompB from \"pb\"
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    column
+      CompA
+      CompB
+";
+    check_with_options(
+        &[("main.pr", app_ab)],
+        CheckOptions { external: ext_ab, ..CheckOptions::default() },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("same-named private tokens in distinct packages must not collide: {r:#?}"));
+
+    // (b) Public re-export `export use theme from "./tokens"` promotes private-module theme to public visibility.
+    let reexp_mods = [
+        ExternalModule {
+            specifier: "rekit/tokens",
+            aliases: &[],
+            package: "rekit",
+            internal_path: "tokens",
+            public: false,
+            text: "export theme\n  brand = #123456\n",
+        },
+        ExternalModule {
+            specifier: "rekit",
+            aliases: &[],
+            package: "rekit",
+            internal_path: "main",
+            public: true,
+            text: "export use theme from \"./tokens\"\nexport component Tag\n  view\n    text \"T\" color=\"brand\"\n",
+        },
+    ];
+    let root_re: &[&str] = &["rekit"];
+    let ext_re = ExternalPackages {
+        prefixes: &["rekit"],
+        modules: &[],
+        package_modules: &reexp_mods,
+        direct_dependencies: &[("", root_re)],
+        assets: &[],
+    };
+    let app_re = "\
+use Tag from \"rekit\"
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    column
+      text \"Uses re-exported token\" color=\"brand\"
+      Tag
+";
+    check_with_options(
+        &[("main.pr", app_re)],
+        CheckOptions { external: ext_re, ..CheckOptions::default() },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("publicly re-exported theme from private module must be visible: {r:#?}"));
+
+    // (c) Lowering::without_look succeeds when app has its own theme AND uses an imported style
+    //     backed by a private library theme token (`secret_ink`).
+    let style_priv_lib = "\
+theme
+  secret_ink = #112233
+
+style Base
+  padding = 12
+  background-color = \"secret_ink\"
+
+export style Card from Base
+  border-radius = 8
+";
+    let style_priv_app = "\
+use Card as Base from \"kit\"
+
+theme
+  app_ink = #000000
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    column class=Base padding=20
+      text \"Hi\" color=\"app_ink\"
+";
+    let sp_files = [("main.pr", style_priv_app)];
+    let sp_checked = check_with_options(
+        &sp_files,
+        CheckOptions {
+            external: ExternalPackages {
+                prefixes: &["kit"],
+                package_modules: &[ExternalModule {
+                    specifier: "kit",
+                    aliases: &[],
+                    package: "kit",
+                    internal_path: "main",
+                    public: true,
+                    text: style_priv_lib,
+                }],
+                ..Default::default()
+            },
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("app theme + private-token style must check clean: {r:#?}"));
+    let sp_host = emit_for_host(&sp_checked, &sp_files, &HEADER).expect("emit_for_host");
+    let sp_lowering = Lowering::of(&sp_host);
+    let sp_home = sp_host
+        .plan
+        .tables()
+        .components
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| {
+            (sp_host.plan.tables().string(c.name) == Some("Home"))
+                .then_some(primer_plan::ComponentId(i as u32))
+        })
+        .expect("Home id");
+    sp_lowering
+        .without_look(ElementKey { component: sp_home, element: 0 }, "padding")
+        .expect("without_look must succeed when app theme coexists with private-token imported style");
+    assert!(
+        sp_lowering
+            .with_look(ElementKey { component: sp_home, element: 1 }, "color", "\"secret_ink\"")
+            .is_err(),
+        "with_look must still refuse private token even when styles are isolated"
+    );
+
+    // (d) Standalone `[lib]` self-imports respect explicit `library_exports` (`"." -> "tokens.pr"`).
+    check_with_options(
+        &[
+            ("tokens.pr", "export theme\n  ink = #111111\n"),
+            ("card.pr", "use theme from \"kit\"\nexport component Card\n  view\n    text \"Ok\" color=\"ink\"\n"),
+        ],
+        CheckOptions {
+            library_package: Some("kit"),
+            library_exports: Some(&[(".", "tokens.pr")]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("standalone [lib] must resolve self-imports through [exports]: {r:#?}"));
+
+    // Explicit `library_exports` without `"."` must NOT fall back to `main.pr`.
+    let no_dot = check_with_options(
+        &[
+            ("main.pr", "export style RootStyle\n  padding = 4\n"),
+            ("ui.pr", "use RootStyle from \"kit\"\nexport component Card\n  view\n    box class=RootStyle\n"),
+        ],
+        CheckOptions {
+            library_package: Some("kit"),
+            library_exports: Some(&[("./ui", "ui.pr")]),
+            ..CheckOptions::default()
+        },
+        "main",
+    );
+    assert!(
+        no_dot.is_err(),
+        "standalone [lib] with explicit [exports] lacking `.` must refuse bare `kit` self-import"
+    );
+
+    // Internal file stem (`kit/ui` -> `ui.pr`) takes precedence over a colliding `[exports]` alias (`./ui` -> `alt.pr`).
+    check_with_options(
+        &[
+            ("ui.pr", "export style InternalOnly\n  padding = 6\n"),
+            ("alt.pr", "export style AliasOnly\n  padding = 8\n"),
+            ("consumer.pr", "use InternalOnly from \"kit/ui\"\nexport component C\n  view\n    box class=InternalOnly\n"),
+        ],
+        CheckOptions {
+            library_package: Some("kit"),
+            library_exports: Some(&[("./ui", "alt.pr")]),
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("internal file stem `kit/ui` must beat export alias `./ui -> alt.pr`: {r:#?}"));
+
+    // (e) Package image expression cannot capture unrelated app-local assets (`local.png`),
+    //     and indirect runtime/conditional expressions (`state pic = "a.png"`, `active ? pic : "c.png"`)
+    //     remap package-relative paths cleanly.
+    let pkg_expr_lib = "\
+export component IndirectPics
+  props
+    active: boolean
+    alt: boolean
+  state rt_pic = \"logos/a.png\"
+  derive derived_pic = alt ? \"logos/a.png\" : \"logos/b.png\"
+  view
+    row
+      image (active ? derived_pic : \"logos/c.png\") width=16 height=16
+      image (active ? rt_pic : \"https://example.com/fallback.png\") width=16 height=16
+      image (active ? \"logos/a.png\" : \"local.png\") width=16 height=16
+";
+    let la = package_asset_path("acme/pic", "logos/a.png");
+    let lb = package_asset_path("acme/pic", "logos/b.png");
+    let lc = package_asset_path("acme/pic", "logos/c.png");
+    let pic_mods = [ExternalModule {
+        specifier: "acme/pic",
+        aliases: &[],
+        package: "acme/pic",
+        internal_path: "main",
+        public: true,
+        text: pkg_expr_lib,
+    }];
+    let pic_assets = [
+        Asset { path: la.as_str(), kind: AssetKind::Picture { width: 16, height: 16 }, bytes: 128 },
+        Asset { path: lb.as_str(), kind: AssetKind::Picture { width: 16, height: 16 }, bytes: 128 },
+        Asset { path: lc.as_str(), kind: AssetKind::Picture { width: 16, height: 16 }, bytes: 128 },
+    ];
+    let app_local_assets = [
+        Asset { path: "local.png", kind: AssetKind::Picture { width: 16, height: 16 }, bytes: 128 },
+    ];
+    let root_pic: &[&str] = &["acme/pic"];
+    let ext_pic = ExternalPackages {
+        prefixes: &["acme/pic"],
+        modules: &[],
+        package_modules: &pic_mods,
+        direct_dependencies: &[("", root_pic)],
+        assets: &pic_assets,
+    };
+    let app_pic = "\
+use IndirectPics from \"acme/pic\"
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  state active = true
+  state alt = false
+  on opened
+    open
+  action open
+    active = not active
+    alt = not alt
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      IndirectPics(active=active, alt=alt)
+";
+    let pic_checked = check_with_options(
+        &[("main.pr", app_pic)],
+        CheckOptions { assets: &app_local_assets, external: ext_pic, ..CheckOptions::default() },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("indirect pkg image expressions must check clean: {r:#?}"));
+    let pic_plan = emit(&pic_checked, &HEADER).unwrap_or_else(|r| panic!("emit failed: {r:#?}"));
+    let pic_paths: Vec<&str> = pic_plan
+        .tables()
+        .assets
+        .iter()
+        .filter_map(|a| match a {
+            primer_plan::SceneAsset::Picture { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        pic_paths.contains(&la.as_str())
+            && pic_paths.contains(&lb.as_str())
+            && pic_paths.contains(&lc.as_str()),
+        "expected all 3 package pictures bundled, got {pic_paths:?}"
+    );
+    assert!(
+        !pic_paths.contains(&"local.png"),
+        "package image expression must NOT capture app-local `local.png`: {pic_paths:?}"
+    );
+}
+
+#[test]
+fn package_prop_candidate_pictures_scoped_private_overrides_and_multi_pkg_lowering() {
+    use primer_compile::lowering::Lowering;
+    use primer_compile::map::ElementKey;
+    use primer_compile::{Asset, AssetKind, ExternalModule, emit_for_host, package_asset_path};
+
+    // 1. Package parent passing a package-relative picture string prop into a package
+    //    child (`image (show ? pic : "https://...")`) resolves in package scope and never
+    //    captures an app-local picture of the same name.
+    let prop_pic_lib = "\
+component ChildPic
+  props
+    show: boolean
+    pic: string
+  view
+    image (show ? pic : \"https://example.com/fallback.png\") width=16 height=16
+
+export component ParentPic
+  props
+    show: boolean
+  view
+    row
+      ChildPic(show=show, pic=\"logos/a.png\")
+      ChildPic(show=show, pic=\"local.png\")
+";
+    let pkg_a = package_asset_path("acme/proppic", "logos/a.png");
+    let pp_mods = [ExternalModule {
+        specifier: "acme/proppic",
+        aliases: &[],
+        package: "acme/proppic",
+        internal_path: "main",
+        public: true,
+        text: prop_pic_lib,
+    }];
+    let pp_pkg_assets = [Asset {
+        path: pkg_a.as_str(),
+        kind: AssetKind::Picture { width: 16, height: 16 },
+        bytes: 128,
+    }];
+    let pp_local_assets = [Asset {
+        path: "local.png",
+        kind: AssetKind::Picture { width: 16, height: 16 },
+        bytes: 128,
+    }];
+    let pp_deps: &[&str] = &["acme/proppic"];
+    let pp_ext = ExternalPackages {
+        prefixes: &["acme/proppic"],
+        modules: &[],
+        package_modules: &pp_mods,
+        direct_dependencies: &[("", pp_deps)],
+        assets: &pp_pkg_assets,
+    };
+    let pp_app = "\
+use ParentPic from \"acme/proppic\"
+
+routes nav
+  home \"/\"
+
+event client go()
+
+component App
+  state show = true
+  on go
+    flip
+  action flip
+    show = not show
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      ParentPic(show=show)
+";
+    let pp_checked = check_with_options(
+        &[("main.pr", pp_app)],
+        CheckOptions { assets: &pp_local_assets, external: pp_ext, ..CheckOptions::default() },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("package prop-passed picture must check clean: {r:#?}"));
+    let pp_plan = emit(&pp_checked, &HEADER).unwrap_or_else(|r| panic!("emit failed: {r:#?}"));
+    let pp_paths: Vec<&str> = pp_plan
+        .tables()
+        .assets
+        .iter()
+        .filter_map(|a| match a {
+            primer_plan::SceneAsset::Picture { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        pp_paths.contains(&pkg_a.as_str()),
+        "expected prop-passed package picture `{pkg_a}` to be bundled, got {pp_paths:?}"
+    );
+    assert!(
+        !pp_paths.contains(&"local.png"),
+        "prop-passed package picture must NOT capture app-local `local.png`: {pp_paths:?}"
+    );
+
+    // 1b. Forwarding app-supplied `pic="local.png"` through a library wrapper (`pic=pic`) AND
+    //     passing an app-supplied projected record `Pic(path="local.png")` into a library child
+    //     must preserve app asset ownership (never dropping `local.png` or selecting a same-named
+    //     package picture).
+    let fwd_lib = "\
+export shape Pic
+  path: string
+
+component LeafPic
+  props
+    show: boolean
+    pic: string
+  view
+    image (show ? pic : \"https://example.com/fallback.png\") width=16 height=16
+
+export component FwdWrapper
+  props
+    show: boolean
+    pic: string
+  view
+    row
+      LeafPic(show=show, pic=pic)
+      LeafPic(show=show, pic=\"logos/a.png\")
+
+export component RecordPic
+  props
+    show: boolean
+    rec: Pic
+  view
+    image (show ? rec.path : \"https://example.com/fallback.png\") width=16 height=16
+";
+    let fwd_pkg_a = package_asset_path("acme/fwd", "logos/a.png");
+    let fwd_pkg_shadow = package_asset_path("acme/fwd", "shared.png");
+    let fwd_mods = [ExternalModule {
+        specifier: "acme/fwd",
+        aliases: &[],
+        package: "acme/fwd",
+        internal_path: "main",
+        public: true,
+        text: fwd_lib,
+    }];
+    let fwd_pkg_assets = [
+        Asset { path: fwd_pkg_a.as_str(), kind: AssetKind::Picture { width: 16, height: 16 }, bytes: 128 },
+        Asset { path: fwd_pkg_shadow.as_str(), kind: AssetKind::Picture { width: 16, height: 16 }, bytes: 128 },
+    ];
+    let fwd_app_assets = [
+        Asset { path: "app_fwd.png", kind: AssetKind::Picture { width: 16, height: 16 }, bytes: 128 },
+        Asset { path: "shared.png", kind: AssetKind::Picture { width: 16, height: 16 }, bytes: 128 },
+    ];
+    let fwd_deps: &[&str] = &["acme/fwd"];
+    let fwd_ext = ExternalPackages {
+        prefixes: &["acme/fwd"],
+        modules: &[],
+        package_modules: &fwd_mods,
+        direct_dependencies: &[("", fwd_deps)],
+        assets: &fwd_pkg_assets,
+    };
+    let fwd_app = "\
+use Pic, FwdWrapper, RecordPic from \"acme/fwd\"
+
+routes nav
+  home \"/\"
+
+event client go()
+
+component App
+  state show = true
+  on go
+    flip
+  action flip
+    show = not show
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      FwdScreen(show=show)
+
+component FwdScreen
+  props
+    show: boolean
+  view
+    column
+      FwdWrapper(show=show, pic=\"app_fwd.png\")
+      RecordPic(show=show, rec=Pic(path=\"shared.png\"))
+";
+    let fwd_checked = check_with_options(
+        &[("main.pr", fwd_app)],
+        CheckOptions { assets: &fwd_app_assets, external: fwd_ext, ..CheckOptions::default() },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("forwarded & projected app picture props must check clean: {r:#?}"));
+    let fwd_plan = emit(&fwd_checked, &HEADER).unwrap_or_else(|r| panic!("emit failed: {r:#?}"));
+    let fwd_paths: Vec<&str> = fwd_plan
+        .tables()
+        .assets
+        .iter()
+        .filter_map(|a| match a {
+            primer_plan::SceneAsset::Picture { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        fwd_paths.contains(&"app_fwd.png")
+            && fwd_paths.contains(&"shared.png")
+            && fwd_paths.contains(&fwd_pkg_a.as_str()),
+        "expected forwarded app_fwd.png, projected app shared.png, and pkg logos/a.png; got {fwd_paths:?}"
+    );
+    assert!(
+        !fwd_paths.contains(&fwd_pkg_shadow.as_str()),
+        "app-supplied Pic(path=\"shared.png\") must NOT select package-local shared.png: {fwd_paths:?}"
+    );
+
+    // 2. Scoped private token override precedence AND multi-package private-token lowering isolation:
+    //    - `pa` has private `ink = #110000` and `export style StyleA` (`color = "ink"`)
+    //    - `pb` has private `ink = #000011` and `export style StyleB` (`color = "ink"`)
+    //    - `pubkit` exports public `theme` (`ink = #222222`, `surface = #EEEEEE`)
+    //    - App file has `export component Home` + unexported `theme from "pubkit"` overriding `ink = #AA0000`
+    let pa_src = "\
+theme
+  ink = #110000
+
+export style StyleA
+  color = \"ink\"
+  padding = 8
+";
+    let pb_src = "\
+theme
+  ink = #000011
+
+export style StyleB
+  color = \"ink\"
+  padding = 8
+";
+    let pubkit_src = "\
+export theme
+  ink = #222222
+  surface = #EEEEEE
+
+export style PubStyle
+  color = \"ink\"
+  padding = 8
+";
+    let multi_app = "\
+use StyleA from \"pa\"
+use StyleB from \"pb\"
+use PubStyle from \"pubkit\"
+
+theme from \"pubkit\"
+  ink = #AA0000
+
+routes nav
+  home \"/\"
+
+component App
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+export component Home
+  view
+    column background-color=\"surface\"
+      text \"A\" class=StyleA padding=12
+      text \"B\" class=StyleB padding=12
+      text \"P\" class=PubStyle padding=12
+      text \"Local\" color=\"ink\" padding=12
+";
+    let multi_files = [("main.pr", multi_app)];
+    let multi_mods = [
+        ExternalModule {
+            specifier: "pa",
+            aliases: &[],
+            package: "pa",
+            internal_path: "main",
+            public: true,
+            text: pa_src,
+        },
+        ExternalModule {
+            specifier: "pb",
+            aliases: &[],
+            package: "pb",
+            internal_path: "main",
+            public: true,
+            text: pb_src,
+        },
+        ExternalModule {
+            specifier: "pubkit",
+            aliases: &[],
+            package: "pubkit",
+            internal_path: "main",
+            public: true,
+            text: pubkit_src,
+        },
+    ];
+    let multi_deps: &[&str] = &["pa", "pb", "pubkit"];
+    let multi_checked = check_with_options(
+        &multi_files,
+        CheckOptions {
+            external: ExternalPackages {
+                prefixes: &["pa", "pb", "pubkit"],
+                modules: &[],
+                package_modules: &multi_mods,
+                direct_dependencies: &[("", multi_deps)],
+                assets: &[],
+            },
+            ..CheckOptions::default()
+        },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("multi-scope private theme + styles must check clean: {r:#?}"));
+    let multi_host = emit_for_host(&multi_checked, &multi_files, &HEADER).expect("emit_for_host");
+    let multi_lowering = Lowering::of(&multi_host);
+    let home_id = multi_host
+        .plan
+        .tables()
+        .components
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| {
+            (multi_host.plan.tables().string(c.name) == Some("Home"))
+                .then_some(primer_plan::ComponentId(i as u32))
+        })
+        .expect("Home id");
+
+    let extract_text_color = |rows: &[primer_compile::lowering::ElementObjectRow]| -> Option<u32> {
+        for obj in rows {
+            for c in &obj.constants {
+                if let primer_compile::lowering::EngineValue::Color(rgba) = c.value {
+                    return Some(rgba);
+                }
+            }
+        }
+        None
+    };
+
+    // Element 1 = text "A" (StyleA -> pa private #110000 -> 0xFF110000)
+    // Element 2 = text "B" (StyleB -> pb private #000011 -> 0xFF000011)
+    // Element 3 = text "P" (PubStyle -> pubkit public #222222 -> 0xFF222222)
+    // Element 4 = text "Local" (file-private override #AA0000 -> 0xFFAA0000)
+    for (el_idx, expected_color, label) in [
+        (1u32, 0xFF110000u32, "StyleA (pa private ink)"),
+        (2u32, 0xFF000011u32, "StyleB (pb private ink)"),
+        (3u32, 0xFF222222u32, "PubStyle (pubkit public ink)"),
+        (4u32, 0xFFAA0000u32, "Local (app file private override ink)"),
+    ] {
+        let updated = multi_lowering
+            .without_look(ElementKey { component: home_id, element: el_idx }, "padding")
+            .unwrap_or_else(|r| panic!("without_look on {label} must succeed: {r:#?}"));
+        let (_, rows) = updated
+            .iter()
+            .find(|(k, _)| k.element == el_idx)
+            .unwrap_or_else(|| panic!("missing updated rows for {label}"));
+        assert_eq!(
+            extract_text_color(rows),
+            Some(expected_color),
+            "{label} lost its scoped color after without_look: {rows:#?}"
         );
     }
 }

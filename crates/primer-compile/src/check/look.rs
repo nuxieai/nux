@@ -71,7 +71,7 @@
 //!
 //! [`ElementDecl::face`]: crate::checked::ElementDecl::face
 
-use crate::hashed::HashMap;
+use crate::hashed::{HashMap, HashSet};
 use crate::limits::{MAX_ASSET_BYTES, MAX_ASSET_MB, MAX_ASSETS_BYTES, MAX_ASSETS_MB, MAX_NAME_BYTES};
 
 use super::expected::Condition;
@@ -162,34 +162,436 @@ pub(super) enum Choice {
 impl<'a> Checker<'a> {
     // ---- The theme --------------------------------------------------------
 
-    /// A `theme`: its tokens are named in every file. An Experience has
-    /// one; a second is refused (`syntax.twice`), and so is a token named
-    /// twice.
+    /// Records a `theme` (or `theme from "<module>"`) declaration during Phase 2.
+    /// At most one `theme` may be declared per package (or across the app's own
+    /// files); a second in the same scope is refused (`syntax.twice`). Full
+    /// `theme from` resolution and token merging run in [`Self::resolve_themes`]
+    /// immediately after `bring_in` resolves module imports.
     pub(super) fn declare_theme(&mut self, file: usize, theme: &'a syn::Theme, exported: bool, package_visible: bool) {
-        if let Some((first_file, first)) = self.theme {
-            let message = format!("an Experience has one `{}`, and this is a second", words::THEME);
-            let also = vec![Seen { file: first_file, at: first, note: format!("the first `{}` is here", words::THEME) }];
+        let scope_pkg = self.files.get(file).and_then(|info| info.package);
+        if let Some(first) = self
+            .meter
+            .each(&self.theme_decls)
+            .find(|decl| decl.package == scope_pkg)
+        {
+            let message = match scope_pkg {
+                Some(pkg) => format!("package `{pkg}` has one `{}`, and this is a second", words::THEME),
+                None => format!("an Experience has one `{}`, and this is a second", words::THEME),
+            };
+            let also = vec![Seen { file: first.file, at: first.syntax.word, note: format!("the first `{}` is here", words::THEME) }];
             self.raise(Raised { also, ..Raised::new(file, theme.word, ids::SYNTAX_TWICE, message, ids::SYNTAX_TWICE.remedy()) });
             return;
         }
-        self.theme = Some((file, theme.word));
-        self.theme_exported = exported;
-        self.theme_package_visible = package_visible;
-        for token in self.meter.each(&theme.tokens) {
-            if let Some(&first) = self.token_names.get(token.name.text.as_str()) {
-                let at = self.tokens.get(first).map(|info| info.syntax.name.span);
-                let message = format!("`{}` names a token of the theme twice", token.name.text);
-                let ways = ["give this token a name no other token of the theme has".to_string(), "remove it".to_string()];
-                let fix = Remedy::one_of(Written::TokenTwice, "", &ways, ".");
-                self.declared_twice(file, &token.name, message, at, fix);
-                continue;
-            }
-            self.token_names.insert(token.name.text.as_str(), self.tokens.len());
-            self.tokens.push(TokenInfo { syntax: token });
-            if let Some(at) = token.unquoted {
-                self.theme_unquoted(file, token, at);
+        if self.theme.is_none() || scope_pkg.is_none() {
+            self.theme = Some((file, theme.word));
+        }
+        self.theme_decls.push(super::ThemeDecl {
+            file,
+            package: scope_pkg,
+            syntax: theme,
+            exported,
+            package_visible,
+        });
+    }
+
+    /// Resolves `theme from "<module>"` chains and `use theme from "<module>"`
+    /// imports after `bring_in`, computing the merged program token table
+    /// (`self.tokens` / `self.token_names`) and per-file visibility
+    /// (`self.theme_visible_files`).
+    pub(super) fn resolve_themes(
+        &mut self,
+        index: &super::ModuleIndex,
+        exports: &[HashMap<&'a str, super::Exported>],
+    ) {
+        // Validate duplicate token names and unquoted `light-dark(...)` inside
+        // every declared theme block first, so errors are reported even if a
+        // library's theme is later overridden by the consuming app.
+        let decl_count = self.theme_decls.len();
+        for idx in self.meter.each(0..decl_count) {
+            let (file, syntax) = {
+                let Some(decl) = self.theme_decls.get(idx) else { continue };
+                (decl.file, decl.syntax)
+            };
+            let mut seen_local: HashMap<&'a str, Span> = HashMap::new();
+            for token in self.meter.each(&syntax.tokens) {
+                if let Some(&first_at) = seen_local.get(token.name.text.as_str()) {
+                    let message = format!("`{}` names a token of the theme twice", token.name.text);
+                    let ways = [
+                        "give this token a name no other token of the theme has".to_string(),
+                        "remove it".to_string(),
+                    ];
+                    let fix = Remedy::one_of(Written::TokenTwice, "", &ways, ".");
+                    self.declared_twice(file, &token.name, message, Some(first_at), fix);
+                    continue;
+                }
+                seen_local.insert(token.name.text.as_str(), token.name.span);
+                if let Some(at) = token.unquoted {
+                    self.theme_unquoted(file, token, at);
+                }
             }
         }
+
+        // Map declaring file -> index in `theme_decls`.
+        let mut by_file: HashMap<usize, usize> = HashMap::new();
+        for (idx, decl) in self.meter.each(self.theme_decls.iter().enumerate()) {
+            by_file.insert(decl.file, idx);
+        }
+
+        // Resolve each `theme from "<spec>"` parent pointer.
+        self.meter.charge(decl_count);
+        let mut parent_of: Vec<Option<usize>> = vec![None; decl_count];
+        for idx in self.meter.each(0..decl_count) {
+            let (file, syntax) = {
+                let Some(decl) = self.theme_decls.get(idx) else { continue };
+                (decl.file, decl.syntax)
+            };
+            let Some(from_text) = &syntax.from else { continue };
+            let resolution = index.resolved_theme_from(file);
+            let target_file = match resolution {
+                super::UseResolution::File(to) => *to,
+                super::UseResolution::BlockedLocal => {
+                    let here_path = self.files.get(file).map_or("", |info| info.path);
+                    let message = format!("external library `{here_path}` cannot extend Experience file `{}`", from_text.text);
+                    self.refuse(file, from_text.span, ids::USE_NOT_FOUND, message, ids::USE_NOT_FOUND.remedy());
+                    continue;
+                }
+                super::UseResolution::PrivateModule(pkg) => {
+                    let message = format!(
+                        "`{}` is a private module of package `{pkg}` and is not exported in its `nux.toml` `[exports]`",
+                        from_text.text
+                    );
+                    self.refuse(file, from_text.span, ids::USE_NOT_FOUND, message, ids::USE_NOT_FOUND.remedy());
+                    continue;
+                }
+                super::UseResolution::NotDirectDependency { importer, target } => {
+                    let message = format!(
+                        "package `{target}` is not a direct dependency of {importer}; add `{target}` under `[dependencies]` in `nux.toml`"
+                    );
+                    self.refuse(file, from_text.span, ids::USE_NOT_FOUND, message, ids::USE_NOT_FOUND.remedy());
+                    continue;
+                }
+                super::UseResolution::Ambiguous { first_package, second_package } => {
+                    let message = format!(
+                        "`{}` is ambiguous: exported by both `{first_package}` and `{second_package}`",
+                        from_text.text
+                    );
+                    self.refuse(file, from_text.span, ids::USE_NOT_FOUND, message, ids::USE_NOT_FOUND.remedy());
+                    continue;
+                }
+                super::UseResolution::NotFound => {
+                    let message = format!("no file handed in, and no library the compiler ships, is `{}`", from_text.text);
+                    self.refuse(file, from_text.span, ids::USE_NOT_FOUND, message, ids::USE_NOT_FOUND.remedy());
+                    continue;
+                }
+            };
+            // Resolve through `Exported::Theme(origin_file)` re-exports too.
+            let origin_file = if by_file.contains_key(&target_file) {
+                let target_exported = exports
+                    .get(target_file)
+                    .is_some_and(|m| m.contains_key(words::THEME));
+                let same_pkg = self.same_external_package(file, target_file) || file == target_file;
+                if target_exported || same_pkg {
+                    Some(target_file)
+                } else {
+                    let message = format!(
+                        "`{}` is declared in `{}` without `export`, so other files cannot extend it",
+                        words::THEME,
+                        from_text.text
+                    );
+                    self.refuse(file, from_text.span, ids::USE_NOT_EXPORTED, message, ids::USE_NOT_EXPORTED.remedy());
+                    None
+                }
+            } else if let Some(super::Exported::Theme(origin)) = exports
+                .get(target_file)
+                .and_then(|m| m.get(words::THEME))
+                .copied()
+            {
+                Some(origin)
+            } else {
+                let message = format!("`{}` declares no `{}` to extend", from_text.text, words::THEME);
+                self.refuse(file, from_text.span, ids::USE_NOT_FOUND, message, ids::USE_NOT_FOUND.remedy());
+                None
+            };
+            if let Some(origin) = origin_file
+                && let Some(&parent_idx) = by_file.get(&origin)
+            {
+                parent_of[idx] = Some(parent_idx);
+            }
+        }
+
+        // Detect `theme from` cycles and break cycle edges so merging terminates cleanly.
+        self.meter.charge(decl_count);
+        let mut state: Vec<u8> = vec![0; decl_count]; // 0 = unvisited, 1 = visiting, 2 = done
+        for start in self.meter.each(0..decl_count) {
+            if state[start] != 0 {
+                continue;
+            }
+            let mut path: Vec<usize> = Vec::new();
+            let mut cur = Some(start);
+            while let Some(u) = cur {
+                if !self.meter.charge(1) {
+                    break;
+                }
+                if state[u] == 1 {
+                    // Cycle closes at `u`; refuse on the edge entering `u` (the last node in `path`).
+                    if let Some(&breaker) = path.last()
+                        && let Some(decl) = self.theme_decls.get(breaker)
+                        && let Some(from_text) = &decl.syntax.from
+                    {
+                        let here_path = self.files.get(decl.file).map_or("", |info| info.path);
+                        let message = if breaker == u {
+                            format!("`{here_path}`'s `{}` extends itself", words::THEME)
+                        } else {
+                            format!(
+                                "`{here_path}`'s `{}` extends `{}` in a circle",
+                                words::THEME,
+                                from_text.text
+                            )
+                        };
+                        self.refuse(decl.file, from_text.span, ids::THEME_CIRCLE, message, ids::THEME_CIRCLE.remedy());
+                        parent_of[breaker] = None;
+                    }
+                    break;
+                }
+                if state[u] == 2 {
+                    break;
+                }
+                state[u] = 1;
+                path.push(u);
+                cur = parent_of[u];
+            }
+            for node in self.meter.each(path) {
+                state[node] = 2;
+            }
+        }
+
+        // Validate primary-scope `use theme from "..."` imports by distinct
+        // declaration origin:
+        // - Importing the same `theme` declaration (e.g. `use theme from "./tokens"`
+        //   where `tokens.pr` holds the app's only theme, or importing the same
+        //   library theme from two app files) is allowed.
+        // - Combining a local `theme` with an import of a DIFFERENT theme
+        //   declaration, or importing two distinct external themes, is refused
+        //   with `syntax.twice`.
+        let primary_pkg = self.library_package;
+        let primary_decl_idx = self.meter.each(&self.theme_decls).position(|d| d.package == primary_pkg);
+        let primary_decl_file = primary_decl_idx.map(|idx| self.theme_decls[idx].file);
+        let imports: Vec<(usize, usize, Span)> = self.theme_imports.clone();
+        let mut primary_imported: Option<(usize, usize, Span)> = None;
+        for (imp_file, origin, imp_span) in self.meter.each(imports) {
+            let imp_is_primary = self.files.get(imp_file).is_some_and(|info| !info.is_library());
+            if !imp_is_primary {
+                continue;
+            }
+            if let Some(p_idx) = primary_decl_idx {
+                let p_file = self.theme_decls[p_idx].file;
+                if origin != p_file {
+                    let p_word = self.theme_decls[p_idx].syntax.word;
+                    let message = format!(
+                        "an Experience has one `{}`; use `{} from \"...\"` instead of combining `use {}` with a local `{}`",
+                        words::THEME,
+                        words::THEME,
+                        words::THEME,
+                        words::THEME
+                    );
+                    let also = vec![Seen {
+                        file: p_file,
+                        at: p_word,
+                        note: format!("the local `{}` is here", words::THEME),
+                    }];
+                    self.raise(Raised {
+                        also,
+                        ..Raised::new(imp_file, imp_span, ids::SYNTAX_TWICE, message, ids::SYNTAX_TWICE.remedy())
+                    });
+                }
+            } else if let Some((first_origin, first_file, first_span)) = primary_imported {
+                if origin != first_origin {
+                    let message = format!(
+                        "an Experience has one `{}`; this imports a second `{}`",
+                        words::THEME,
+                        words::THEME
+                    );
+                    let also = vec![Seen {
+                        file: first_file,
+                        at: first_span,
+                        note: format!("the first `{}` is brought in here", words::THEME),
+                    }];
+                    self.raise(Raised {
+                        also,
+                        ..Raised::new(imp_file, imp_span, ids::SYNTAX_TWICE, message, ids::SYNTAX_TWICE.remedy())
+                    });
+                }
+            } else {
+                primary_imported = Some((origin, imp_file, imp_span));
+            }
+        }
+        let primary_imported_origin = primary_imported.map(|(origin, _, _)| origin);
+
+        // Helper: resolves a single `theme from` chain base-first into an
+        // ordered `(name, token)` list with child overrides winning over base.
+        let resolve_chain = |start_idx: usize, meter: &super::meter::Meter| -> Vec<&'a syn::ThemeToken> {
+            let mut chain: Vec<usize> = Vec::new();
+            let mut cur = Some(start_idx);
+            let mut guard = 0usize;
+            while let Some(u) = cur {
+                if !meter.charge(1) || guard > decl_count {
+                    break;
+                }
+                guard = guard.saturating_add(1);
+                chain.push(u);
+                cur = parent_of[u];
+            }
+            chain.reverse(); // base first, child last
+            let mut local_tokens: Vec<&'a syn::ThemeToken> = Vec::new();
+            let mut local_names: HashMap<&'a str, usize> = HashMap::new();
+            for idx in meter.each(chain) {
+                let Some(decl) = self.theme_decls.get(idx) else { continue };
+                for token in meter.each(&decl.syntax.tokens) {
+                    let name = token.name.text.as_str();
+                    if let Some(&existing) = local_names.get(name) {
+                        if let Some(slot) = local_tokens.get_mut(existing) {
+                            *slot = token;
+                        }
+                    } else {
+                        let id = local_tokens.len();
+                        local_names.insert(name, id);
+                        local_tokens.push(token);
+                    }
+                }
+            }
+            local_tokens
+        };
+
+        // Collect theme declaration origins that were publicly re-exported by a
+        // non-private module (e.g. `export use theme from "./tokens"`).
+        let mut publicly_reexported_origins: HashSet<usize> = HashSet::new();
+        for (fi, exp_map) in self.meter.each(exports.iter().enumerate()) {
+            let is_private_mod = self.files.get(fi).is_some_and(|info| info.private_module);
+            if !is_private_mod
+                && let Some(super::Exported::Theme(origin)) = exp_map.get(words::THEME).copied()
+            {
+                publicly_reexported_origins.insert(origin);
+            }
+        }
+
+        let is_decl_public = |decl: &super::ThemeDecl<'a>| -> bool {
+            decl.exported || publicly_reexported_origins.contains(&decl.file)
+        };
+
+        let decl_visibility = |decl: &super::ThemeDecl<'a>| -> super::TokenVisibility<'a> {
+            if is_decl_public(decl) {
+                super::TokenVisibility::Public
+            } else if let Some(pkg) = decl.package {
+                super::TokenVisibility::Package(pkg)
+            } else {
+                super::TokenVisibility::File(decl.file)
+            }
+        };
+
+        let mut tokens: Vec<TokenInfo<'a>> = Vec::new();
+        let mut token_names: HashMap<&'a str, usize> = HashMap::new();
+        let mut private_token_names: HashMap<(super::TokenVisibility<'a>, &'a str), usize> = HashMap::new();
+
+        // 1. Primary theme (app/standalone-lib `theme [from ...]`, or app `use theme from ...`).
+        if let Some(p_idx) = primary_decl_idx {
+            let vis = decl_visibility(&self.theme_decls[p_idx]);
+            let resolved = resolve_chain(p_idx, &self.meter);
+            for token in self.meter.each(resolved) {
+                let name = token.name.text.as_str();
+                let id = tokens.len();
+                if vis == super::TokenVisibility::Public {
+                    token_names.insert(name, id);
+                } else {
+                    private_token_names.insert((vis, name), id);
+                }
+                tokens.push(TokenInfo { syntax: token, visibility: vis });
+            }
+        } else if let Some(origin_file) = primary_imported_origin
+            && let Some(&origin_idx) = by_file.get(&origin_file)
+        {
+            let resolved = resolve_chain(origin_idx, &self.meter);
+            for token in self.meter.each(resolved) {
+                let name = token.name.text.as_str();
+                let id = tokens.len();
+                token_names.insert(name, id);
+                tokens.push(TokenInfo { syntax: token, visibility: super::TokenVisibility::Public });
+            }
+        }
+
+        // 2. Remaining imported library themes contribute missing fallback
+        //    tokens. Resolve leaf (derived) themes before their bases so child
+        //    overrides win over base values while preserving each theme's
+        //    export privacy (`TokenVisibility`), keeping same-named private
+        //    tokens scoped independently per package/file.
+        self.meter.charge(decl_count);
+        let mut is_parent: Vec<bool> = vec![false; decl_count];
+        for p in self.meter.each(parent_of.iter().flatten().copied()) {
+            if let Some(slot) = is_parent.get_mut(p) {
+                *slot = true;
+            }
+        }
+        for pass_parents in [false, true] { // unmetered: two passes (derived leaves first, then bases)
+            for idx in self.meter.each(0..decl_count) {
+                if is_parent.get(idx).copied().unwrap_or(false) != pass_parents {
+                    continue;
+                }
+                let Some(decl) = self.theme_decls.get(idx) else { continue };
+                let vis = decl_visibility(decl);
+                let resolved = resolve_chain(idx, &self.meter);
+                for token in self.meter.each(resolved) {
+                    let name = token.name.text.as_str();
+                    if vis == super::TokenVisibility::Public {
+                        if !token_names.contains_key(name) {
+                            let id = tokens.len();
+                            token_names.insert(name, id);
+                            tokens.push(TokenInfo { syntax: token, visibility: vis });
+                        }
+                    } else if !private_token_names.contains_key(&(vis, name)) {
+                        let id = tokens.len();
+                        private_token_names.insert((vis, name), id);
+                        tokens.push(TokenInfo { syntax: token, visibility: vis });
+                    }
+                }
+            }
+        }
+
+        self.tokens = tokens;
+        self.token_names = token_names;
+        self.private_token_names = private_token_names;
+
+        // Compute per-file visibility of public theme tokens:
+        // - If the consuming app (or an exported/re-exported library theme)
+        //   establishes an effective public theme, both app files AND
+        //   theme-neutral external library components see those public tokens.
+        // - Unexported private tokens are gated per-scope via
+        //   `private_token_names` inside `Checker::visible_token` so they never
+        //   leak across scopes or collide with other packages' private tokens.
+        let effective_public_theme = primary_imported_origin.is_some()
+            || primary_decl_idx.is_some_and(|idx| is_decl_public(&self.theme_decls[idx]))
+            || self.meter.each(&self.theme_decls).any(|d| is_decl_public(d))
+            || self.theme_exported;
+        let mut visible: HashSet<usize> = HashSet::new();
+        for (fi, info) in self.meter.each(self.files.iter().enumerate()) {
+            if !info.is_library() {
+                if effective_public_theme
+                    || primary_decl_file == Some(fi)
+                    || (self.library_package.is_some() && primary_decl_idx.is_some())
+                {
+                    visible.insert(fi);
+                }
+            } else if info.external {
+                let pkg = info.package;
+                let own_pkg_has_theme = self.meter.each(&self.theme_decls).any(|d| {
+                    d.file == fi
+                        || (d.package_visible && d.package.is_some() && d.package == pkg)
+                });
+                let file_imports_theme = self.meter.each(&self.theme_imports).any(|(imp_f, _, _)| *imp_f == fi);
+                if effective_public_theme || own_pkg_has_theme || file_imports_theme {
+                    visible.insert(fi);
+                }
+            }
+        }
+        self.theme_visible_files = visible;
     }
 
     /// `value.unquoted` at `at`: `token`'s `light-dark()`, written there
@@ -222,18 +624,6 @@ impl<'a> Checker<'a> {
     pub(super) fn declare_font(&mut self, file: usize, font: &'a syn::Font) {
         let name = font.name.text.as_str();
         self.meter.charge(name.len());
-        if let Some(&first) = self.font_names.get(name) {
-            let Some(info) = self.fonts.get(first) else { return };
-            let (first_file, first_syntax) = (info.file, info.syntax);
-            // A line the reader refused may have been the one that differs.
-            if first_syntax.broken || font.broken || self.same_files(first_syntax, font) {
-                return;
-            }
-            let message = format!("`{name}` is declared again with other files: a font has one set of files in an Experience");
-            let also = vec![Seen { file: first_file, at: first_syntax.name.span, note: format!("the first `{name}` is here") }];
-            self.raise(Raised { also, ..Raised::new(file, font.name.span, ids::FONT_TWICE, message, ids::FONT_TWICE.remedy()) });
-            return;
-        }
         let mut faces: Vec<Face<'a>> = Vec::new();
         let mut refused = font.broken;
         for (index, written) in self.meter.each(font.faces.iter().enumerate()) {
@@ -259,7 +649,7 @@ impl<'a> Checker<'a> {
                 refused = true;
                 continue;
             }
-            faces.push(Face { weights, italic: written.italic, path, at: written.path.span, bytes: row.bytes, too_large: false });
+            faces.push(Face { weights, italic: written.italic, path: row.path, at: written.path.span, bytes: row.bytes, too_large: false });
         }
         if refused {
             faces.clear();
@@ -269,17 +659,29 @@ impl<'a> Checker<'a> {
         // one order by either end of their weights.
         self.meter.charge(faces.len());
         faces.sort_by(|one, other| one.italic.cmp(&other.italic).then(one.weights.0.total_cmp(&other.weights.0)));
+        if let Some(&first) = self.font_names.get(name) {
+            let Some(info) = self.fonts.get(first) else { return };
+            let (first_file, first_syntax) = (info.file, info.syntax);
+            // A line the reader refused may have been the one that differs.
+            if first_syntax.broken || font.broken || refused || self.same_resolved_faces(&info.faces, &faces) {
+                return;
+            }
+            let message = format!("`{name}` is declared again with other files: a font has one set of files in an Experience");
+            let also = vec![Seen { file: first_file, at: first_syntax.name.span, note: format!("the first `{name}` is here") }];
+            self.raise(Raised { also, ..Raised::new(file, font.name.span, ids::FONT_TWICE, message, ids::FONT_TWICE.remedy()) });
+            return;
+        }
         self.font_names.insert(name, self.fonts.len());
         self.fonts.push(FontInfo { file, syntax: font, faces });
     }
 
-    /// Whether two `font` lines name the same files, weight for weight and
-    /// slant for slant, in the same order.
-    fn same_files(&self, one: &syn::Font, other: &syn::Font) -> bool {
-        one.faces.len() == other.faces.len()
-            && self.meter.each(one.faces.iter().zip(&other.faces)).all(|(one, other)| {
-                self.meter.charge(one.path.text.len());
-                one.weights == other.weights && one.italic == other.italic && one.path.text == other.path.text
+    /// Whether two sorted resolved font face sets name the exact same canonical
+    /// files, weight for weight and slant for slant.
+    fn same_resolved_faces(&self, one: &[Face<'a>], other: &[Face<'a>]) -> bool {
+        one.len() == other.len()
+            && self.meter.each(one.iter().zip(other)).all(|(one, other)| {
+                self.meter.charge(one.path.len());
+                one.weights == other.weights && one.italic == other.italic && one.path == other.path
             })
     }
 

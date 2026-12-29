@@ -137,3 +137,171 @@ component Paywall
         "expected refusal for removed checkout= parameter"
     );
 }
+
+#[test]
+fn ui_library_theme_font_and_picture_compile_to_web_dom_with_pkg_assets() {
+    use primer_compile::{Asset, AssetKind, CheckOptions, ExternalModule, check_with_options, package_asset_path};
+
+    let brand_pr = "\
+export theme
+  primary = \"light-dark(#2563EB, #60A5FA)\"
+  surface = \"light-dark(#FFFFFF, #111827)\"
+
+font \"BrandSans\"
+  400 = \"fonts/Brand.ttf\"
+
+export component BrandBadge
+  props
+    label: string
+  view
+    row background-color=\"primary\" padding=8 gap=6 align-items=\"center\"
+      image \"logos/mark.png\" width=16 height=16
+      text label font-family=\"BrandSans\" color=\"surface\"
+";
+    let main = "\
+use BrandBadge from \"acme/kit\"
+
+theme from \"acme/kit\"
+  primary = #7C3AED
+
+routes nav
+  home \"/\" surface=\"web\"
+
+event client started()
+
+component App
+  on started
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  view
+    column background-color=\"surface\" padding=16
+      BrandBadge(label=\"Pro\")
+";
+    let font_path = package_asset_path("acme/kit", "fonts/Brand.ttf");
+    let logo_path = package_asset_path("acme/kit", "logos/mark.png");
+    let pkg_modules = [ExternalModule {
+        specifier: "acme/kit",
+        aliases: &[],
+        package: "acme/kit",
+        internal_path: "brand",
+        public: true,
+        text: brand_pr,
+    }];
+    let pkg_assets = [
+        Asset { path: font_path.as_str(), kind: AssetKind::Font, bytes: 1024 },
+        Asset { path: logo_path.as_str(), kind: AssetKind::Picture { width: 16, height: 16 }, bytes: 256 },
+    ];
+    let root_deps: &[&str] = &["acme/kit"];
+    let external = ExternalPackages {
+        prefixes: &["acme/kit"],
+        modules: &[],
+        package_modules: &pkg_modules,
+        direct_dependencies: &[("", root_deps)],
+        assets: &pkg_assets,
+    };
+    let checked = check_with_options(
+        &[("main.pr", main)],
+        CheckOptions { external, ..CheckOptions::default() },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("UI lib web app should check clean: {r:#?}"));
+    let header = Header { app: "app", experience: "ui_lib_web", version: 1 };
+    let plan = emit(&checked, &header).unwrap_or_else(|r| panic!("emit failed: {r:#?}"));
+    let bundle = compile_plan(&plan).expect("web dom compile succeeds for UI [lib]");
+    assert!(
+        bundle.manifest.packaged_fonts.iter().any(|f| f.path == font_path),
+        "expected packaged font `{font_path}` in Web DOM bundle: {:?}",
+        bundle.manifest.packaged_fonts
+    );
+    assert!(
+        bundle.module_js.contains(logo_path.as_str()),
+        "expected package picture `{logo_path}` in emitted Web DOM module:\n{}",
+        bundle.module_js
+    );
+
+    // Multi-choice package image expression (`image (active ? "logos/a.png" : "logos/b.png")`)
+    // AND runtime package image expression (`state rt = "logos/c.png"; image (active ? rt : "https://...")`)
+    // must register all canonical assets and preserve boolean hidden-binding negation (`!(`) in Web DOM.
+    let dynamic_lib = "\
+export component SwitchLogo
+  props
+    active: boolean
+  state rt_pic = \"logos/c.png\"
+  view
+    row
+      image (active ? \"logos/a.png\" : \"logos/b.png\") width=24 height=24
+      image (active ? rt_pic : \"https://example.com/fallback.png\") width=24 height=24
+";
+    let dynamic_main = "\
+use SwitchLogo from \"acme/dyn\"
+
+routes nav
+  home \"/\" surface=\"web\"
+
+event client started()
+
+component App
+  state active = true
+  on started
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      SwitchLogo(active=active)
+";
+    let a_path = package_asset_path("acme/dyn", "logos/a.png");
+    let b_path = package_asset_path("acme/dyn", "logos/b.png");
+    let c_path = package_asset_path("acme/dyn", "logos/c.png");
+    let dyn_mods = [ExternalModule {
+        specifier: "acme/dyn",
+        aliases: &[],
+        package: "acme/dyn",
+        internal_path: "main",
+        public: true,
+        text: dynamic_lib,
+    }];
+    let dyn_assets = [
+        Asset { path: a_path.as_str(), kind: AssetKind::Picture { width: 24, height: 24 }, bytes: 256 },
+        Asset { path: b_path.as_str(), kind: AssetKind::Picture { width: 24, height: 24 }, bytes: 256 },
+        Asset { path: c_path.as_str(), kind: AssetKind::Picture { width: 24, height: 24 }, bytes: 256 },
+    ];
+    let dyn_deps: &[&str] = &["acme/dyn"];
+    let dyn_ext = ExternalPackages {
+        prefixes: &["acme/dyn"],
+        modules: &[],
+        package_modules: &dyn_mods,
+        direct_dependencies: &[("", dyn_deps)],
+        assets: &dyn_assets,
+    };
+    let dyn_checked = check_with_options(
+        &[("main.pr", dynamic_main)],
+        CheckOptions { external: dyn_ext, ..CheckOptions::default() },
+        "main",
+    )
+    .unwrap_or_else(|r| panic!("dynamic pkg image web app should check clean: {r:#?}"));
+    let dyn_plan = emit(&dyn_checked, &header).unwrap_or_else(|r| panic!("emit failed: {r:#?}"));
+    let dyn_bundle = compile_plan(&dyn_plan).expect("web dom compile succeeds for multi-choice + runtime pkg image");
+    assert!(
+        dyn_bundle.manifest.assets.iter().any(|a| a == &a_path)
+            && dyn_bundle.manifest.assets.iter().any(|a| a == &b_path)
+            && dyn_bundle.manifest.assets.iter().any(|a| a == &c_path),
+        "Web DOM manifest must include BOTH choice assets AND runtime-bound asset: {:?}",
+        dyn_bundle.manifest.assets
+    );
+    assert!(
+        dyn_bundle.module_js.contains(a_path.as_str())
+            && dyn_bundle.module_js.contains(b_path.as_str())
+            && dyn_bundle.module_js.contains("src: () =>")
+            && dyn_bundle.module_js.contains("(!(")
+            && !dyn_bundle.module_js.contains("!== 3"),
+        "Web DOM module must preserve dynamic src selector with boolean hidden negation (`!(`):\n{}",
+        dyn_bundle.module_js
+    );
+}

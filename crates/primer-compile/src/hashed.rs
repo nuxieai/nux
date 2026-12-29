@@ -149,6 +149,10 @@ impl<T: Hash + Eq> HashSet<T> {
     pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 impl<T: Hash + Eq> FromIterator<T> for HashSet<T> {

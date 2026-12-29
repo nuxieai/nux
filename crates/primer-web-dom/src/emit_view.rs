@@ -2689,7 +2689,19 @@ fn emit_image_element(
 ) -> String {
     let consts = object_constants(tables, img_obj);
     let static_src = find_asset(tables, consts, keys::PROP_IMAGE_ASSET_ID);
-    if let Some(asset) = static_src {
+    let all_imgs: Vec<(u32, &ElementObjectRow)> = objects
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| o.kind == keys::TYPE_IMAGE)
+        .map(|(i, o)| (i as u32, o))
+        .collect();
+    if all_imgs.len() > 1 {
+        for &(_, obj) in &all_imgs {
+            if let Some(asset) = find_asset(tables, object_constants(tables, obj), keys::PROP_IMAGE_ASSET_ID) {
+                collector.assets.insert(asset.to_owned());
+            }
+        }
+    } else if let Some(asset) = static_src {
         collector.assets.insert(asset.to_owned());
     }
     let fit = match find_uint(consts, keys::PROP_IMAGE_FIT) {
@@ -2713,7 +2725,48 @@ fn emit_image_element(
         .iter()
         .position(|o| core::ptr::eq(o, img_obj))
         .unwrap_or(0) as u32;
-    if let Some(&b_id) = idx.target_bindings.get(&(el_id, img_pos, keys::PROP_IMAGE_ASSET_ID)) {
+    if all_imgs.len() > 1 {
+        // Multi-choice picture (`CheckedPicture::Choices`): each `ImageBase` sits
+        // inside a `choice_box` whose sibling `LayoutCssStyleBase` carries a
+        // `PROP_CSS_DISPLAY` binding (`DISPLAY_NONE == 3` when inactive).
+        let mut branches: Vec<(Option<String>, &str)> = Vec::with_capacity(all_imgs.len());
+        for &(_, obj) in &all_imgs {
+            let Some(src) = find_asset(tables, object_constants(tables, obj), keys::PROP_IMAGE_ASSET_ID) else {
+                continue;
+            };
+            let parent = obj.parent;
+            let disp_expr = objects.iter().enumerate().find_map(|(pos, sib)| {
+                if sib.kind == keys::TYPE_LAYOUT_CSS_STYLE && sib.parent == parent {
+                    let b_id = idx.target_bindings.get(&(el_id, pos as u32, keys::PROP_CSS_DISPLAY))?;
+                    let b = tables.bindings.get(b_id.index())?;
+                    Some(emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx))
+                } else {
+                    None
+                }
+            });
+            branches.push((disp_expr, src));
+        }
+        if let Some((_, fallback_src)) = branches.last() {
+            let mut expr = ctx.string_lit(fallback_src);
+            for (cond, src) in branches[..branches.len().saturating_sub(1)].iter().rev() {
+                if let Some(disp) = cond {
+                    // `picture_choice_binding` emits a boolean indicating whether the choice is hidden.
+                    expr = format!("((!({disp})) ? {} : ({expr}))", ctx.string_lit(src));
+                }
+            }
+            props.push(format!("src: () => ({expr})"));
+        }
+    } else if let Some(&b_id) = idx.target_bindings.get(&(el_id, img_pos, keys::PROP_IMAGE_ASSET_ID)) {
+        // Runtime-bound image (`CheckedPicture::Runtime`): register every
+        // bundled picture asset candidate in the plan so `manifest.assets`
+        // includes any packaged/local picture the expression can select.
+        for asset in &tables.assets {
+            if let primer_plan::SceneAsset::Picture { path, .. } = asset
+                && !path.is_empty()
+            {
+                collector.assets.insert(path.clone());
+            }
+        }
         if let Some(b) = tables.bindings.get(b_id.index()) {
             let expr = emit_expr(tables, b.value, BodyScope::ComponentExpr, ctx);
             props.push(format!("src: () => ({expr})"));
