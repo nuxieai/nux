@@ -81,15 +81,16 @@ pub(crate) const USAGE: &str = concat!(
 "
 );
 
-/// The folder of the Nux Skills, from the repository's root. The two
-/// generated references are written under it.
-pub const SKILL_FOLDER: &str = "packages/core/agent-content/skills";
+/// The root folder of Nuxie's bundled agent docs and Skills, from the
+/// repository's root. The two generated references and every recipe file
+/// live under it.
+pub const SKILL_FOLDER: &str = "packages/core/agent-content";
 
 /// The word list, by its path under [`SKILL_FOLDER`].
-pub const WORDS_FILE: &str = "core/references/words-generated.md";
+pub const WORDS_FILE: &str = "docs/primer/words.md";
 
 /// The refusal list, by its path under [`SKILL_FOLDER`].
-pub const REFUSALS_FILE: &str = "core/references/refusals-generated.md";
+pub const REFUSALS_FILE: &str = "docs/primer/refusals.md";
 
 /// The most bytes one row of the word list may hold: one `- ` line, a
 /// word and its sentence. The list is a page an agent looks one word up
@@ -109,9 +110,9 @@ pub const WORD_ROW_LIMIT: usize = 160;
 pub const REFUSAL_ROW_LIMIT: usize = 420;
 
 /// The command that writes both references, from the repository's root.
-pub const REGENERATE: &str = "bash tools/nuxie-editor/scripts/bazel.sh run -p nux-cli --example references";
+pub const REGENERATE: &str = "bash tools/nuxie-editor/scripts/bazel.sh run -p nux-cloud-cli --example references";
 
-/// A recipe of the Nux Skill: its name, and its file under
+/// A recipe of the Primer Skill family: its name, and its file under
 /// [`SKILL_FOLDER`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Recipe {
@@ -119,46 +120,47 @@ pub struct Recipe {
     pub file: &'static str,
 }
 
-/// Every recipe the start Skill links.
+/// Every recipe linked across the Primer Skill family (`primer`,
+/// `interaction`, `animation-graphics`, `character`, `media`, `recording`).
 pub const RECIPES: &[Recipe] = &[
-    Recipe { name: "purchase", file: "interaction/references/purchase.md" },
-    Recipe { name: "ask-as-you-type", file: "interaction/references/ask-as-you-type.md" },
-    Recipe { name: "evening-offer", file: "interaction/references/evening-offer.md" },
-    Recipe { name: "already-owns", file: "interaction/references/already-owns.md" },
-    Recipe { name: "only-with-a-connection", file: "interaction/references/only-with-a-connection.md" },
-    Recipe { name: "a-persons-day", file: "interaction/references/a-persons-day.md" },
-    Recipe { name: "two-devices", file: "interaction/references/two-devices.md" },
-    Recipe { name: "add-a-component", file: "core/references/add-a-component.md" },
-    Recipe { name: "two-ways-in", file: "interaction/references/two-ways-in.md" },
-    Recipe { name: "every-week", file: "interaction/references/every-week.md" },
-    Recipe { name: "start-on-an-event", file: "interaction/references/start-on-an-event.md" },
-    Recipe { name: "how-often", file: "interaction/references/how-often.md" },
-    Recipe { name: "come-back", file: "interaction/references/come-back.md" },
-    Recipe { name: "experiment", file: "interaction/references/experiment.md" },
-    Recipe { name: "paywall", file: "interaction/references/paywall.md" },
-    Recipe { name: "look", file: "core/references/look.md" },
-    Recipe { name: "motion", file: "animation-graphics/references/motion.md" },
-    Recipe { name: "a-form", file: "interaction/references/a-form.md" },
-    Recipe { name: "svg", file: "animation-graphics/references/svg.md" },
-    Recipe { name: "shader", file: "animation-graphics/references/shader.md" },
-    Recipe { name: "shader-cookbook", file: "animation-graphics/references/shader-cookbook.md" },
-    Recipe { name: "model3d", file: "animation-graphics/references/model3d.md" },
-    Recipe { name: "scene3d", file: "animation-graphics/references/scene3d.md" },
-    Recipe { name: "canvas", file: "animation-graphics/references/canvas.md" },
-    Recipe { name: "text-motion", file: "animation-graphics/references/text-motion.md" },
-    Recipe { name: "ask-for-a-permission", file: "interaction/references/ask-for-a-permission.md" },
-    Recipe { name: "health-access", file: "interaction/references/health-access.md" },
-    Recipe { name: "sign-in-and-auth", file: "interaction/references/sign-in-and-auth.md" },
-    Recipe { name: "system-sheets-and-review", file: "interaction/references/system-sheets-and-review.md" },
-    Recipe { name: "soft-keyboards-and-inputs", file: "interaction/references/soft-keyboards-and-inputs.md" },
-    Recipe { name: "a-picture-a-model-makes", file: "media/references/a-picture-a-model-makes.md" },
-    Recipe { name: "recording", file: "recording/references/recording.md" },
-    Recipe { name: "navigation", file: "interaction/references/navigation.md" },
-    Recipe { name: "magic-move", file: "interaction/references/magic-move.md" },
-    Recipe { name: "controls-and-personalization", file: "interaction/references/controls-and-personalization.md" },
-    Recipe { name: "character-motion", file: "character/references/character-motion.md" },
-    Recipe { name: "web-screens", file: "interaction/references/web-screens.md" },
-    Recipe { name: "haptics", file: "interaction/references/haptics.md" },
+    Recipe { name: "purchase", file: "docs/primer/purchase.md" },
+    Recipe { name: "ask-as-you-type", file: "docs/primer/ask-as-you-type.md" },
+    Recipe { name: "evening-offer", file: "docs/primer/evening-offer.md" },
+    Recipe { name: "already-owns", file: "docs/primer/already-owns.md" },
+    Recipe { name: "only-with-a-connection", file: "docs/primer/only-with-a-connection.md" },
+    Recipe { name: "a-persons-day", file: "docs/primer/a-persons-day.md" },
+    Recipe { name: "two-devices", file: "docs/primer/two-devices.md" },
+    Recipe { name: "add-a-component", file: "skills/primer/references/add-a-component.md" },
+    Recipe { name: "two-ways-in", file: "docs/primer/two-ways-in.md" },
+    Recipe { name: "every-week", file: "docs/primer/every-week.md" },
+    Recipe { name: "start-on-an-event", file: "docs/primer/start-on-an-event.md" },
+    Recipe { name: "how-often", file: "docs/primer/how-often.md" },
+    Recipe { name: "come-back", file: "docs/primer/come-back.md" },
+    Recipe { name: "experiment", file: "docs/primer/experiment.md" },
+    Recipe { name: "paywall", file: "docs/primer/paywall.md" },
+    Recipe { name: "look", file: "docs/primer/look.md" },
+    Recipe { name: "motion", file: "docs/primer/motion.md" },
+    Recipe { name: "a-form", file: "docs/primer/a-form.md" },
+    Recipe { name: "svg", file: "docs/primer/svg.md" },
+    Recipe { name: "shader", file: "docs/primer/shader.md" },
+    Recipe { name: "shader-cookbook", file: "docs/primer/shader-cookbook.md" },
+    Recipe { name: "model3d", file: "docs/primer/model3d.md" },
+    Recipe { name: "scene3d", file: "docs/primer/scene3d.md" },
+    Recipe { name: "canvas", file: "docs/primer/canvas.md" },
+    Recipe { name: "text-motion", file: "skills/animation-graphics/references/text-motion.md" },
+    Recipe { name: "ask-for-a-permission", file: "docs/primer/ask-for-a-permission.md" },
+    Recipe { name: "health-access", file: "docs/primer/health-access.md" },
+    Recipe { name: "sign-in-and-auth", file: "docs/primer/sign-in-and-auth.md" },
+    Recipe { name: "system-sheets-and-review", file: "docs/primer/system-sheets-and-review.md" },
+    Recipe { name: "soft-keyboards-and-inputs", file: "docs/primer/soft-keyboards-and-inputs.md" },
+    Recipe { name: "a-picture-a-model-makes", file: "docs/primer/media-pictures.md" },
+    Recipe { name: "recording", file: "docs/primer/recording.md" },
+    Recipe { name: "navigation", file: "docs/primer/navigation.md" },
+    Recipe { name: "magic-move", file: "docs/primer/magic-move.md" },
+    Recipe { name: "controls-and-personalization", file: "docs/primer/controls-and-personalization.md" },
+    Recipe { name: "character-motion", file: "docs/primer/character-motion.md" },
+    Recipe { name: "web-screens", file: "docs/primer/web-screens.md" },
+    Recipe { name: "haptics", file: "docs/primer/haptics.md" },
 ];
 
 /// Words and declarations a recipe teaches: the name, and the recipe's
@@ -1259,7 +1261,7 @@ fn generated(title: &str, more: &str) -> String {
     )
 }
 
-/// `references/words-generated.md`: every term, then every word of Nux,
+/// `docs/primer/words.md`: every term, then every word of Nux,
 /// grouped by where it is written, with what it does there; then each
 /// shipped library's declarations.
 pub fn words_reference() -> String {
@@ -1362,7 +1364,7 @@ fn symbols_section(text: &mut String) {
 /// words reference.
 const SYMBOL_LINE: usize = 100;
 
-/// `references/refusals-generated.md`: every refusal id of the compiler
+/// `docs/primer/refusals.md`: every refusal id of the compiler
 /// with its rule, then every form from another language with the Nux to
 /// write in its place, its id and its rule.
 pub fn refusals_reference() -> String {
