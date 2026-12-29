@@ -1662,7 +1662,22 @@ impl<'a> Extractor<'a> {
                         );
                     }
                 }
-                ViewNode::Children { .. } => {}
+                ViewNode::Children { fallback, .. } => {
+                    if !fallback.is_empty() {
+                        self.walk_nodes(
+                            route_name,
+                            use_site_path,
+                            comp_id,
+                            prop_env,
+                            fallback,
+                            view_guards,
+                            tag_counts,
+                            use_counts,
+                            for_count,
+                            visited,
+                        );
+                    }
+                }
             }
         }
     }
@@ -1714,6 +1729,22 @@ impl<'a> Extractor<'a> {
                 for_count,
                 visited,
             );
+        }
+        for slot_fill in &used.named_slots {
+            if !slot_fill.nodes.is_empty() {
+                self.walk_nodes(
+                    route_name,
+                    use_site_path,
+                    comp_id,
+                    prop_env,
+                    &slot_fill.nodes,
+                    view_guards,
+                    tag_counts,
+                    use_counts,
+                    for_count,
+                    visited,
+                );
+            }
         }
     }
 

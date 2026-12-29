@@ -1800,6 +1800,117 @@ component Home
         text "Nope""#,
     );
     refused(&slot_outside, "view.slot_outside_use", "slot");
+
+    // 9. Per-slot button accessible name validation (Round 1 P2 #4):
+    //    - sibling slot text cannot name an unlabeled button holding `children caption`
+    //    - fallback text inside `children caption` names the button when omitted
+    //    - overriding `slot caption` with an empty box removes the fallback name
+    let unnamed_wrong_slot = shell(
+        r#"component ActionCard
+  props
+    go: action
+  slot caption
+  slot hint
+  view
+    column
+      button press=go
+        children caption
+      children hint
+
+component Home
+  state n = 0
+  action noop
+    n = n + 1
+  view
+    ActionCard(go=noop)
+      slot hint
+        text "Helper text""#,
+    );
+    refused(&unnamed_wrong_slot, "button.unnamed", "ActionCard(go=noop)");
+
+    let named_via_fallback = shell(
+        r#"component ActionCard
+  props
+    go: action
+  slot caption
+  view
+    button press=go
+      children caption
+        text "Buy"
+
+component Home
+  state n = 0
+  action noop
+    n = n + 1
+  view
+    ActionCard(go=noop)"#,
+    );
+    clean(&[("main.pr", &named_via_fallback)]);
+
+    let fallback_overridden_empty = shell(
+        r#"component ActionCard
+  props
+    go: action
+  slot caption
+  view
+    button press=go
+      children caption
+        text "Buy"
+
+component Home
+  state n = 0
+  action noop
+    n = n + 1
+  view
+    ActionCard(go=noop)
+      slot caption
+        box"#,
+    );
+    refused(&fallback_overridden_empty, "button.unnamed", "ActionCard(go=noop)");
+
+    // 10. Per-slot `for.in_stack` tracking (Round 1 P2 #5):
+    //     - named slot in `stack` does not poison default slot in `column`
+    //     - `for` in the named slot placed inside `stack` IS refused
+    let stack_named_column_default_ok = shell(
+        r#"component SplitLayout
+  slot
+  slot overlay
+  view
+    column
+      stack
+        children overlay
+      column
+        children
+
+component Home
+  state items: string[] = ["a", "b"]
+  view
+    SplitLayout
+      for item in items key=item
+        text item"#,
+    );
+    clean(&[("main.pr", &stack_named_column_default_ok)]);
+
+    let stack_named_for_refused = shell(
+        r#"component SplitLayout
+  slot
+  slot overlay
+  view
+    column
+      stack
+        children overlay
+      column
+        children
+
+component Home
+  state items: string[] = ["a", "b"]
+  view
+    SplitLayout
+      slot overlay
+        for item in items key=item
+          text item"#,
+    );
+    refused(&stack_named_for_refused, "for.in_stack", "for item");
 }
 
 

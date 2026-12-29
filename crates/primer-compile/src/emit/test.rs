@@ -1304,39 +1304,55 @@ impl<'p> Emit<'p> {
         // Down each use, slot-fill `children`, or keyed `for` row to the
         // lowered component whose view holds the element, fanning out across
         // all `children` placements of a slotted receiver.
-        // `step_views[step_depth]` records `(within_depth, lowered_component)`
-        // for `step_depth` in `0..=one.steps.len()`.
-        let mut paths: Vec<(Vec<Within>, Vec<(usize, IfSide)>, ComponentId, Vec<(usize, ComponentId)>)> =
-            vec![(Vec::new(), Vec::new(), row, vec![(0usize, row)])];
+        // `step_views[step_depth]` records all `(within_depth, lowered_component)`
+        // layers active at `step_depth` (starting with the main component and
+        // including any packed synthetic fallback `$fb_K` components descended
+        // into at that step).
+        let mut paths: Vec<(Vec<Within>, Vec<(usize, IfSide)>, ComponentId, Vec<Vec<(usize, ComponentId)>>)> =
+            vec![(Vec::new(), Vec::new(), row, vec![vec![(0usize, row)]])];
         let max_paths = program.max_instances() as usize;
         for step in self.m().each(&one.steps) {
             let mut next_paths = Vec::new();
             for (within, nested_under, view, step_views) in self.m().each(paths) {
                 match step {
                     CheckedStep::UseComponent { span } => {
-                        let Some((region, arm, shown)) = self.view_uses.get(&(view, *span)).copied() else {
+                        let Some((fb_chain, region, arm, shown, _owner)) = self.find_use_in_or_fallbacks(view, *span) else {
                             if self.is_slot_specialized(view) {
                                 continue;
                             }
                             return Err(self.fault("a step's use with no region"));
                         };
                         let mut w = within;
-                        w.push(Within { region, key: WithinKey::Arm(arm) });
                         let mut sv = step_views;
-                        sv.push((w.len(), shown));
+                        for (fb_within, fb_comp) in self.m().each(fb_chain) {
+                            w.push(fb_within);
+                            if let Some(last) = sv.last_mut() {
+                                last.push((w.len(), fb_comp));
+                            }
+                        }
+                        w.push(Within { region, key: WithinKey::Arm(arm) });
+                        sv.push(vec![(w.len(), shown)]);
                         next_paths.push((w, nested_under, shown, sv));
                     }
                     CheckedStep::UseSlot { span, slot, receiver_keys, receiver_uses } => {
-                        let Some((region, arm, shown)) = self.view_uses.get(&(view, *span)).copied() else {
+                        let Some((fb_chain, region, arm, shown, owner)) = self.find_use_in_or_fallbacks(view, *span) else {
                             if self.is_slot_specialized(view) {
                                 continue;
                             }
                             return Err(self.fault("a step's slot use with no region"));
                         };
-                        if let Some(slot_comp) = self.view_slot_fills.get(&(view, *span, slot.clone())).copied() {
+                        let mut base_w = within;
+                        let mut base_sv = step_views;
+                        for (fb_within, fb_comp) in self.m().each(fb_chain) {
+                            base_w.push(fb_within);
+                            if let Some(last) = base_sv.last_mut() {
+                                last.push((base_w.len(), fb_comp));
+                            }
+                        }
+                        if let Some(slot_comp) = self.view_slot_fills.get(&(owner, *span, slot.clone())).copied() {
                             let mut visited = Vec::new();
                             let sub_paths = self.follow_slot_children(shown, slot_comp, receiver_keys, receiver_uses, &mut visited)?;
-                            let base_depth = within.len().saturating_add(1);
+                            let base_depth = base_w.len().saturating_add(1);
                             for (sub_within, sub_nu, consumed_keys, consumed_uses) in self.m().each(sub_paths) {
                                 if consumed_keys != receiver_keys.len() || consumed_uses != receiver_uses.len() {
                                     continue;
@@ -1344,39 +1360,47 @@ impl<'p> Emit<'p> {
                                 if next_paths.len() >= max_paths {
                                     break;
                                 }
-                                self.meter.charge(within.len().saturating_add(sub_within.len()).saturating_add(nested_under.len()).saturating_add(sub_nu.len()).saturating_add(1));
-                                let mut w = within.clone();
+                                self.meter.charge(base_w.len().saturating_add(sub_within.len()).saturating_add(nested_under.len()).saturating_add(sub_nu.len()).saturating_add(1));
+                                let mut w = base_w.clone();
                                 w.push(Within { region, key: WithinKey::Arm(arm) });
                                 w.extend(self.m().each(sub_within));
                                 let mut nu = nested_under.clone();
                                 for (depth, side) in self.m().each(sub_nu) {
                                     nu.push((base_depth.saturating_add(depth), side));
                                 }
-                                let mut sv = step_views.clone();
-                                sv.push((w.len(), slot_comp));
+                                let mut sv = base_sv.clone();
+                                sv.push(vec![(w.len(), slot_comp)]);
                                 next_paths.push((w, nu, slot_comp, sv));
                             }
                         } else if receiver_keys.is_empty() && receiver_uses.is_empty() {
-                            let mut w = within;
+                            let mut w = base_w;
                             w.push(Within { region, key: WithinKey::Arm(arm) });
-                            let mut sv = step_views;
-                            sv.push((w.len(), shown));
+                            let mut sv = base_sv;
+                            sv.push(vec![(w.len(), shown)]);
                             next_paths.push((w, nested_under, shown, sv));
                         }
                     }
                     CheckedStep::ForRow { span, key, into_slot, slot, receiver_keys, receiver_uses } => {
-                        let Some((region, row_comp)) = self.view_fors.get(&(view, *span)).copied() else {
+                        let Some((fb_chain, region, row_comp, owner)) = self.find_for_in_or_fallbacks(view, *span) else {
                             if self.is_slot_specialized(view) {
                                 continue;
                             }
                             return Err(self.fault("a step's `for` row with no region"));
                         };
+                        let mut base_w = within;
+                        let mut base_sv = step_views;
+                        for (fb_within, fb_comp) in self.m().each(fb_chain) {
+                            base_w.push(fb_within);
+                            if let Some(last) = base_sv.last_mut() {
+                                last.push((base_w.len(), fb_comp));
+                            }
+                        }
                         if *into_slot
-                            && let Some(slot_comp) = self.view_slot_fills.get(&(view, *span, slot.clone())).copied()
+                            && let Some(slot_comp) = self.view_slot_fills.get(&(owner, *span, slot.clone())).copied()
                         {
                             let mut visited = Vec::new();
                             let sub_paths = self.follow_slot_children(row_comp, slot_comp, receiver_keys, receiver_uses, &mut visited)?;
-                            let base_depth = within.len().saturating_add(1);
+                            let base_depth = base_w.len().saturating_add(1);
                             for (sub_within, sub_nu, consumed_keys, consumed_uses) in self.m().each(sub_paths) {
                                 if consumed_keys != receiver_keys.len() || consumed_uses != receiver_uses.len() {
                                     continue;
@@ -1384,23 +1408,23 @@ impl<'p> Emit<'p> {
                                 if next_paths.len() >= max_paths {
                                     break;
                                 }
-                                self.meter.charge(within.len().saturating_add(sub_within.len()).saturating_add(nested_under.len()).saturating_add(sub_nu.len()).saturating_add(1));
-                                let mut w = within.clone();
+                                self.meter.charge(base_w.len().saturating_add(sub_within.len()).saturating_add(nested_under.len()).saturating_add(sub_nu.len()).saturating_add(1));
+                                let mut w = base_w.clone();
                                 w.push(Within { region, key: WithinKey::Row(key.clone()) });
                                 w.extend(self.m().each(sub_within));
                                 let mut nu = nested_under.clone();
                                 for (depth, side) in self.m().each(sub_nu) {
                                     nu.push((base_depth.saturating_add(depth), side));
                                 }
-                                let mut sv = step_views.clone();
-                                sv.push((w.len(), slot_comp));
+                                let mut sv = base_sv.clone();
+                                sv.push(vec![(w.len(), slot_comp)]);
                                 next_paths.push((w, nu, slot_comp, sv));
                             }
                         } else if receiver_keys.is_empty() && receiver_uses.is_empty() {
-                            let mut w = within;
+                            let mut w = base_w;
                             w.push(Within { region, key: WithinKey::Row(key.clone()) });
-                            let mut sv = step_views;
-                            sv.push((w.len(), row_comp));
+                            let mut sv = base_sv;
+                            sv.push(vec![(w.len(), row_comp)]);
                             next_paths.push((w, nested_under, row_comp, sv));
                         }
                     }
@@ -1416,32 +1440,74 @@ impl<'p> Emit<'p> {
             _ => root_file.clone(),
         };
         let mut out = Vec::new();
-        'paths: for (within, mut nested_under, view, step_views) in self.m().each(paths) {
-            let mut under = Vec::new();
-            for (step_depth, guard_comp, side) in self.m().each(&one.under) {
-                let Some(&(within_depth, lowered_comp)) = step_views.get(*step_depth) else {
-                    return Err(self.fault("a view's `if` or `match` guard depth past the step path"));
-                };
-                let (region, resolved_arm) = match self.view_regions.get(&(lowered_comp, side.span)).copied() {
-                    Some(region) => {
-                        if self.is_flipped_if(lowered_comp, side.span) {
-                            if side.arm == 1 {
-                                (region, 0)
-                            } else {
-                                continue 'paths;
-                            }
-                        } else {
-                            (region, side.arm)
+        'paths: for (mut within, mut nested_under, view, mut step_views) in self.m().each(paths) {
+            // Resolve the target element either directly in `view` or inside a
+            // packed synthetic fallback (`$fb_K`) owned by `view` BEFORE
+            // resolving `one.under` guards so guards living inside `$fb_K` also
+            // have their `within_depth` recorded in `step_views`.
+            let (row_of_lines, object) = match self.find_object_in_or_fallbacks(view, one.element) {
+                Some((fb_chain, owner, object)) => {
+                    for (fb_within, fb_comp) in self.m().each(fb_chain) {
+                        within.push(fb_within);
+                        if let Some(last) = step_views.last_mut() {
+                            last.push((within.len(), fb_comp));
                         }
                     }
-                    None => {
-                        if let Some(taken) = self.folded_if_arm(lowered_comp, side.span) {
-                            if taken == Some(side.arm) {
-                                continue;
+                    (owner, object)
+                }
+                None => {
+                    if self.is_slot_specialized(view) {
+                        continue 'paths;
+                    }
+                    return Err(self.fault("a step's element with no object"));
+                }
+            };
+            let mut under = Vec::new();
+            for (step_depth, guard_comp, side) in self.m().each(&one.under) {
+                let Some(layers) = step_views.get(*step_depth) else {
+                    return Err(self.fault("a view's `if` or `match` guard depth past the step path"));
+                };
+                // Search all layers at `step_depth` (main component + any
+                // descended `$fb_K` fallback components).
+                enum GuardResolution {
+                    Runtime(usize, primer_plan::RegionId, u32),
+                    Satisfied,
+                    Pruned,
+                    Missing,
+                }
+                let mut resolved = GuardResolution::Missing;
+                let mut any_specialized = false;
+                for &(layer_depth, lowered_comp) in self.m().each(layers) {
+                    if self.is_slot_specialized(lowered_comp) {
+                        any_specialized = true;
+                    }
+                    if let Some(region) = self.view_regions.get(&(lowered_comp, side.span)).copied() {
+                        if self.is_flipped_if(lowered_comp, side.span) {
+                            if side.arm == 1 {
+                                resolved = GuardResolution::Runtime(layer_depth, region, 0);
+                            } else {
+                                resolved = GuardResolution::Pruned;
                             }
-                            continue 'paths;
+                        } else {
+                            resolved = GuardResolution::Runtime(layer_depth, region, side.arm);
                         }
-                        if self.is_slot_specialized(lowered_comp) {
+                        break;
+                    }
+                    if let Some(taken) = self.folded_if_arm(lowered_comp, side.span) {
+                        if taken == Some(side.arm) {
+                            resolved = GuardResolution::Satisfied;
+                        } else {
+                            resolved = GuardResolution::Pruned;
+                        }
+                        break;
+                    }
+                }
+                let (within_depth, region, resolved_arm) = match resolved {
+                    GuardResolution::Runtime(d, r, a) => (d, r, a),
+                    GuardResolution::Satisfied => continue,
+                    GuardResolution::Pruned => continue 'paths,
+                    GuardResolution::Missing => {
+                        if any_specialized {
                             continue 'paths;
                         }
                         return Err(self.fault("a view's `if` or `match` with no region"));
@@ -1470,13 +1536,6 @@ impl<'p> Emit<'p> {
                     nested_under.push((within_depth, if_side));
                 }
             }
-            let Some(object) = self.view_objects.get(&(view, one.element)).copied() else {
-                if self.is_slot_specialized(view) {
-                    continue 'paths;
-                }
-                return Err(self.fault("a step's element with no object"));
-            };
-            let row_of_lines = view;
             let mut lines = Vec::new();
             for line in self.m().each(&one.lines) {
                 let Some(under) = self.sides(row_of_lines, &line.under, &holder_file)? else {
@@ -1487,16 +1546,23 @@ impl<'p> Emit<'p> {
                         self.meter.charge(words.len());
                         Words::Written(words.clone())
                     }
-                    None => match self.view_objects.get(&(row_of_lines, line.element)).copied() {
-                        Some(object) => Words::Read { object, key: line.key.to_owned() },
-                        None if self.is_slot_specialized(row_of_lines) => continue,
-                        None => return Err(self.fault("a line of text read as the view runs with no object")),
-                    },
+                    None => {
+                        if let Some(folded) = self.folded_text_of(row_of_lines, line.element) {
+                            self.meter.charge(folded.len());
+                            Words::Written(folded.to_owned())
+                        } else {
+                            match self.view_objects.get(&(row_of_lines, line.element)).copied() {
+                                Some(object) => Words::Read { object, key: line.key.to_owned() },
+                                None if self.is_slot_specialized(row_of_lines) => continue,
+                                None => return Err(self.fault("a line of text read as the view runs with no object")),
+                            }
+                        }
+                    }
                 };
                 lines.push(TextPart { words, under, file: holder_file.clone(), line: line.element.start.line, paragraph: line.paragraph });
             }
             self.meter.charge(declared.name.text.len().saturating_add(holder_file.len()));
-            out.push(ElementOn { component: row, screen: declared.name.text.clone(), within, view, object, under, nested_under, lines });
+            out.push(ElementOn { component: row, screen: declared.name.text.clone(), within, view: row_of_lines, object, under, nested_under, lines });
         }
         Ok(out)
     }
@@ -1516,6 +1582,105 @@ impl<'p> Emit<'p> {
         self.emitted_to_checked
             .get(&emitted)
             .is_some_and(|cid| self.slot_lowered.flipped_ifs.contains(&(*cid, span)))
+    }
+
+    fn folded_text_of(&self, emitted: ComponentId, span: Span) -> Option<&str> {
+        let cid = self.emitted_to_checked.get(&emitted)?;
+        self.slot_lowered.folded_text.get(&(*cid, span)).map(String::as_str)
+    }
+
+    fn fallback_uses_of(&self, emitted: ComponentId) -> Vec<(Within, ComponentId)> {
+        let Some(cid) = self.emitted_to_checked.get(&emitted) else {
+            return Vec::new();
+        };
+        let Some(entries) = self.slot_lowered.fallback_uses.get(cid) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for &(fb_span, _) in self.m().each(entries) {
+            if let Some((region, arm, fb_emitted)) = self.view_uses.get(&(emitted, fb_span)).copied() {
+                out.push((Within { region, key: WithinKey::Arm(arm) }, fb_emitted));
+            }
+        }
+        out
+    }
+
+    fn find_object_in_or_fallbacks(
+        &self,
+        start: ComponentId,
+        elem_span: Span,
+    ) -> Option<(Vec<(Within, ComponentId)>, ComponentId, primer_plan::ObjectId)> {
+        if let Some(obj) = self.view_objects.get(&(start, elem_span)).copied() {
+            return Some((Vec::new(), start, obj));
+        }
+        let max_depth = self.program.max_view_depth() as usize;
+        let mut queue: Vec<(Vec<(Within, ComponentId)>, ComponentId)> = vec![(Vec::new(), start)];
+        while let Some((chain, cur)) = queue.pop() {
+            if chain.len() >= max_depth {
+                continue;
+            }
+            for (w, fb_comp) in self.m().each(self.fallback_uses_of(cur)) {
+                let mut next_chain = chain.clone();
+                next_chain.push((w, fb_comp));
+                if let Some(obj) = self.view_objects.get(&(fb_comp, elem_span)).copied() {
+                    return Some((next_chain, fb_comp, obj));
+                }
+                queue.push((next_chain, fb_comp));
+            }
+        }
+        None
+    }
+
+    fn find_use_in_or_fallbacks(
+        &self,
+        start: ComponentId,
+        use_span: Span,
+    ) -> Option<(Vec<(Within, ComponentId)>, primer_plan::RegionId, u32, ComponentId, ComponentId)> {
+        if let Some((region, arm, shown)) = self.view_uses.get(&(start, use_span)).copied() {
+            return Some((Vec::new(), region, arm, shown, start));
+        }
+        let max_depth = self.program.max_view_depth() as usize;
+        let mut queue: Vec<(Vec<(Within, ComponentId)>, ComponentId)> = vec![(Vec::new(), start)];
+        while let Some((chain, cur)) = queue.pop() {
+            if chain.len() >= max_depth {
+                continue;
+            }
+            for (w, fb_comp) in self.m().each(self.fallback_uses_of(cur)) {
+                let mut next_chain = chain.clone();
+                next_chain.push((w, fb_comp));
+                if let Some((region, arm, shown)) = self.view_uses.get(&(fb_comp, use_span)).copied() {
+                    return Some((next_chain, region, arm, shown, fb_comp));
+                }
+                queue.push((next_chain, fb_comp));
+            }
+        }
+        None
+    }
+
+    fn find_for_in_or_fallbacks(
+        &self,
+        start: ComponentId,
+        for_span: Span,
+    ) -> Option<(Vec<(Within, ComponentId)>, primer_plan::RegionId, ComponentId, ComponentId)> {
+        if let Some((region, row_comp)) = self.view_fors.get(&(start, for_span)).copied() {
+            return Some((Vec::new(), region, row_comp, start));
+        }
+        let max_depth = self.program.max_view_depth() as usize;
+        let mut queue: Vec<(Vec<(Within, ComponentId)>, ComponentId)> = vec![(Vec::new(), start)];
+        while let Some((chain, cur)) = queue.pop() {
+            if chain.len() >= max_depth {
+                continue;
+            }
+            for (w, fb_comp) in self.m().each(self.fallback_uses_of(cur)) {
+                let mut next_chain = chain.clone();
+                next_chain.push((w, fb_comp));
+                if let Some((region, row_comp)) = self.view_fors.get(&(fb_comp, for_span)).copied() {
+                    return Some((next_chain, region, row_comp, fb_comp));
+                }
+                queue.push((next_chain, fb_comp));
+            }
+        }
+        None
     }
 
     /// Returns all `(within, nested_under, consumed_keys, consumed_uses)` paths

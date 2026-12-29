@@ -9118,3 +9118,382 @@ component Home
         assert_eq!(if_regions, 0, "has_slot(leading) branch in InnerBox must fold at compile time with 0 runtime If regions");
     }
 }
+
+#[test]
+fn named_slots_round1_review_regressions() {
+    // 1. Transferable component with named slots, fallback, and has_slot
+    //    preserves single shared ComponentId & transferable carry identity.
+    let xfer_src = r##"routes nav
+  first "/"
+  second "/second"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("first"))
+  action go_second
+    nav = push(nav, path("second"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "first"
+        First(on_next=go_second)
+      if e.name == "second"
+        Second presentation="custom"
+
+component TransferCard transferable
+  slot leading
+  slot badge
+  state clicks = 0
+  action bump
+    clicks = clicks + 1
+  view
+    column padding=(has_slot(badge) ? 12 : 16)
+      button press=bump
+        text "Bump"
+      children leading
+        text "TransferFallback" id="t_fb"
+      if has_slot(badge)
+        box id="t_badge"
+          children badge
+
+component First
+  props
+    on_next: action
+  view
+    column
+      TransferCard id="hero" shared-element="hero"
+        slot leading
+          text "FirstLead"
+        slot badge
+          text "New"
+      button press=on_next
+        text "Next"
+
+component Second
+  state title = "RouteB"
+  view
+    column
+      TransferCard id="hero" shared-element="hero"
+        slot leading
+          text title id="b_title"
+"##;
+    let xfer_test = r##"test "transferable named slots keep carry identity"
+  event started
+  expect missing "b_title"
+"##;
+    let xfer_files = [("main.pr", xfer_src), ("main.test.pr", xfer_test)];
+    let (plan, _, _) = primer_compile::compile_with_scene_in(&xfer_files, &[], &[], "main", &HEADER)
+        .unwrap_or_else(|e| panic!("transferable named slots compile failed:\n{}", e.text(&xfer_files)));
+    let t = plan.tables();
+    let find_comp = |name: &str| {
+        (0..t.components.len())
+            .map(|i| ComponentId(u32::try_from(i).unwrap()))
+            .find(|c| t.string(t.components[c.index()].name) == Some(name))
+            .unwrap_or_else(|| panic!("missing component {name}"))
+    };
+    assert!(
+        !t.components.iter().any(|c| t.string(c.name).is_some_and(|n| n.starts_with("TransferCard$spec_"))),
+        "transferable TransferCard must NOT be split into per-use specializations"
+    );
+    let first_xfer = t.shared_elements_of(find_comp("First")).iter().find_map(|r| r.transferable);
+    let second_xfer = t.shared_elements_of(find_comp("Second")).iter().find_map(|r| r.transferable);
+    assert!(
+        first_xfer.is_some() && first_xfer == second_xfer,
+        "First and Second must share the exact same transferable ComponentId: first={first_xfer:?}, second={second_xfer:?}"
+    );
+
+    // 2 + 3 + 6 + 7 + 8 + 9:
+    // - matched value in handler args under `match (has_slot(badge) ? first : second)`
+    // - single control-flow fallback (`if active` / `for`) inside runtime `if`
+    // - folded `if has_slot(...)` inside synthetic slot fill passed to inner component
+    // - test path into packed multi-node fallback under runtime `if`
+    // - folded text binding `text (has_slot(badge) ? "Yes" : "No")` as `Words::Written`
+    // - constant `if has_slot(a) ... else if has_slot(b)` chain forwarded to inner slot
+    let main_src = r##"routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component MatchCard
+  props
+    first: option<string>
+    second: option<string>
+    on_pick: action(string)
+  slot badge
+  view
+    column
+      text (has_slot(badge) ? "Yes" : "No") id="folded_lbl"
+      match (has_slot(badge) ? first : second)
+        case some(v)
+          button id="pick_v" press=on_pick(v)
+            text v id="txt_v"
+        case none
+          text "Empty"
+
+component FlowFallback
+  props
+    show: boolean = true
+    active: boolean = true
+    items: string[]
+  slot inner_if
+  slot inner_for
+  slot multi
+  view
+    column
+      if show
+        children inner_if
+          if active
+            text "ActiveFB" id="active_fb"
+      if show
+        children inner_for
+          for x in items key=x
+            text x
+      if show
+        children multi
+          text "ExtraA" id="ea"
+          text "ExtraB" id="eb"
+
+component InnerBox
+  slot leading
+  view
+    row
+      if has_slot(leading)
+        box id="inner_wrap"
+          children leading
+      else
+        text "InnerFB" id="inner_fb"
+
+component FillGuardOuter
+  slot badge
+  view
+    InnerBox
+      slot leading
+        if has_slot(badge)
+          text "GuardedInFill" id="guarded_in_fill"
+
+component ChainForwardOuter
+  slot a
+  slot b
+  view
+    InnerBox
+      slot leading
+        if has_slot(a)
+          children a
+        else if has_slot(b)
+          children b
+
+component Home
+  state picked = "none"
+  state list: string[] = ["one"]
+  action pick(val: string)
+    picked = val
+  view
+    column
+      MatchCard(first=some("Alpha"), second=some("Beta"), on_pick=pick) id="mc_filled"
+        slot badge
+          text "B"
+      MatchCard(first=some("Alpha"), second=some("Beta"), on_pick=pick) id="mc_empty"
+      FlowFallback(items=list) id="ff_empty"
+      FillGuardOuter id="fg_filled"
+        slot badge
+          text "On"
+      FillGuardOuter id="fg_empty"
+      ChainForwardOuter id="cf_empty"
+      ChainForwardOuter id="cf_b"
+        slot b
+          text "FromB" id="from_b"
+"##;
+    let test_src = r##"test "round 1 regressions"
+  event started
+  expect text "folded_lbl" in "mc_filled" == "Yes"
+  expect text "folded_lbl" in "mc_empty" == "No"
+  tap "pick_v" in "mc_filled"
+  expect has "active_fb" in "ff_empty"
+  expect has "ea" in "ff_empty"
+  expect text "ea" in "ff_empty" == "ExtraA"
+  expect has "guarded_in_fill" in "fg_filled"
+  expect missing "guarded_in_fill" in "fg_empty"
+  expect has "inner_fb" in "cf_empty"
+  expect missing "inner_wrap" in "cf_empty"
+  expect has "from_b" in "cf_b"
+  expect missing "inner_fb" in "cf_b"
+"##;
+    let files = [("main.pr", main_src), ("main.test.pr", test_src)];
+    let checked = primer_compile::check(&files, "main")
+        .unwrap_or_else(|e| panic!("round1 check failed:\n{}", e.text(&files)));
+    let host = primer_compile::emit_for_host(&checked, &files, &HEADER)
+        .unwrap_or_else(|e| panic!("round1 emit_for_host failed:\n{}", e.text(&files)));
+    assert_eq!(host.tests.len(), 1);
+
+    // Verify folded_lbl emits `Words::Written("Yes")` / `Words::Written("No")` (not `Words::Read`).
+    let mut folded_written: Vec<String> = Vec::new();
+    for step in &host.tests[0].steps {
+        if let primer_compile::Act::ExpectText { element, .. } = &step.act
+            && element.id == "folded_lbl"
+        {
+            for elem_on in &element.on {
+                for line in &elem_on.lines {
+                    match &line.words {
+                        primer_compile::Words::Written(w) => folded_written.push(w.clone()),
+                        other => panic!("expected folded_lbl to emit Words::Written, got {other:?}"),
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(folded_written, vec!["Yes".to_owned(), "No".to_owned()]);
+
+    // Verify packed fallback elements (`active_fb`, `ea`), fill-guarded (`guarded_in_fill`),
+    // and constant `if`/`else if` chain forwarding (`inner_fb`, `from_b`) resolve accurately.
+    let has_count = |id: &str| {
+        host.tests[0]
+            .steps
+            .iter()
+            .find_map(|s| match &s.act {
+                primer_compile::Act::ExpectHas(el) if el.id == id => Some(el.on.len()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing ExpectHas for {id}"))
+    };
+    let missing_count = |id: &str| {
+        host.tests[0]
+            .steps
+            .iter()
+            .find_map(|s| match &s.act {
+                primer_compile::Act::ExpectMissing(el) if el.id == id => Some(el.on.len()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing ExpectMissing for {id}"))
+    };
+    assert_eq!(has_count("active_fb"), 1, "control-flow fallback under runtime if must resolve");
+    assert_eq!(has_count("ea"), 1, "multi-node fallback under runtime if must resolve through $fb_K");
+    assert_eq!(has_count("guarded_in_fill"), 1, "folded guard inside synthetic fill must resolve when filled");
+    assert_eq!(missing_count("guarded_in_fill"), 0, "folded guard inside synthetic fill must prune when empty");
+    assert_eq!(has_count("inner_fb"), 1, "empty constant if/else-if chain must drop forwarded slot so inner fallback renders");
+    assert_eq!(missing_count("inner_wrap"), 0, "empty constant if/else-if chain must omit inner_wrap");
+    assert_eq!(has_count("from_b"), 1, "filled else-if arm in constant chain must forward into inner slot");
+    assert_eq!(missing_count("inner_fb"), 0, "filled else-if arm must omit inner fallback");
+
+    // Verify `MatchCard$spec_*` for `mc_filled` has handler bytecode reading prop 0 (`first`),
+    // NOT prop 1 (`second`) — proving `remap_matched_in_node` remapped `press=on_pick(v)`!
+    let ht = host.plan.tables();
+    let mc_specs: Vec<ComponentId> = (0..ht.components.len())
+        .map(|i| ComponentId(u32::try_from(i).unwrap()))
+        .filter(|c| ht.string(ht.components[c.index()].name).is_some_and(|n| n.starts_with("MatchCard$spec_")))
+        .collect();
+    assert_eq!(mc_specs.len(), 2, "expected 2 MatchCard specializations");
+    // Check that the two MatchCard specializations' press handlers read DIFFERENT props (prop 0 vs prop 1).
+    let mut handler_props_seen: Vec<u16> = Vec::new();
+    for cid in mc_specs {
+        for (hi, h) in ht.handlers.iter().enumerate() {
+            if h.component == cid
+                && let Some(args) = ht.arguments_of(primer_plan::HandlerId(u32::try_from(hi).unwrap()))
+            {
+                for arg in args {
+                    let code = &ht.code[arg.body.start as usize..(arg.body.start + arg.body.len) as usize];
+                    for instr in code {
+                        if let Instr::Prop(p) = *instr {
+                            handler_props_seen.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        handler_props_seen.contains(&0) && handler_props_seen.contains(&1),
+        "MatchCard press handlers must read remapped `first` (prop 0) and `second` (prop 1): saw {handler_props_seen:?}"
+    );
+
+    // 10. Verify `diff::summarize` includes button presses in named slot fills and fallbacks.
+    let diff_before = r##"routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Card
+  props
+    on_fb: action
+  slot badge
+  slot leading
+  view
+    column
+      children leading
+        text "StaticLead"
+      children badge
+
+component Home
+  state x = 0
+  action inc
+    x = x + 1
+  view
+    Card(on_fb=inc)
+      slot badge
+        text "Plain"
+"##;
+    let diff_after = r##"routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Card
+  props
+    on_fb: action
+  slot badge
+  slot leading
+  view
+    column
+      children leading
+        button id="fb_btn" press=on_fb
+          text "FallbackTap"
+      children badge
+
+component Home
+  state x = 0
+  action inc
+    x = x + 1
+  view
+    Card(on_fb=inc)
+      slot badge
+        button id="slot_btn" press=inc
+          text "SlotTap"
+"##;
+    let c_before = primer_compile::check(&[("main.pr", diff_before)], "main").expect("diff_before check");
+    let c_after = primer_compile::check(&[("main.pr", diff_after)], "main").expect("diff_after check");
+    let sem_diff = primer_compile::diff::diff_programs(&c_before, &c_after);
+    let diff_text = sem_diff.text();
+    assert!(
+        diff_text.contains("fb_btn") && diff_text.contains("slot_btn"),
+        "semantic diff must report presses inside both named slot fills and children fallbacks:\n{diff_text}"
+    );
+}
