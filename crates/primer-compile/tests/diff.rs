@@ -1776,5 +1776,112 @@ component App
         !diff_programs(&h_xy, &h_yy).is_empty(),
         "swapping outer bound param `needle` for inner lambda binder `y` must surface in semantic diff"
     );
+
+    // 6. Argument-local lambda passed into a helper containing another lambda (`gate(xs, any(ys, y => y == 1))`):
+    //    MUST differ from `any(xs, x => any(ys, y => x == 1))`, and MUST match its exact inlining
+    //    `any(xs, x => any(ys, y => y == 1))` (including when combined with outer lambda capture and deep nesting >64).
+    let gate_helper = r#"
+fn gate(items: number[], ok: boolean): boolean = any(items, x => ok)
+send report(found: boolean)  needs client
+event client ping()
+component App
+  state xs = [1, 2]
+  state ys = [2, 3]
+  on ping
+    check_gate
+  action check_gate
+    report(found=gate(xs, any(ys, y => y == 1)))
+"#;
+    let gate_inlined_y = r#"
+send report(found: boolean)  needs client
+event client ping()
+component App
+  state xs = [1, 2]
+  state ys = [2, 3]
+  on ping
+    check_gate
+  action check_gate
+    report(found=any(xs, x => any(ys, y => y == 1)))
+"#;
+    let gate_wrong_x = gate_inlined_y.replace("y == 1", "x == 1");
+    let g_h = check_ok(&[("main.pr", gate_helper)]);
+    let g_y = check_ok(&[("main.pr", gate_inlined_y)]);
+    let g_x = check_ok(&[("main.pr", &gate_wrong_x)]);
+    assert!(
+        diff_programs(&g_h, &g_y).is_empty(),
+        "inlining `gate(xs, any(ys, y => y == 1))` must produce an empty semantic diff:\n{}",
+        diff_programs(&g_h, &g_y).text()
+    );
+    assert!(
+        !diff_programs(&g_h, &g_x).is_empty(),
+        "`gate(xs, any(ys, y => y == 1))` vs `any(xs, x => any(ys, y => x == 1))` must surface in semantic diff"
+    );
+
+    // Combined outer capture + argument-local lambda:
+    let combined_helper = r#"
+fn gate(items: number[], ok: boolean): boolean = any(items, x => ok)
+send report(found: boolean)  needs client
+event client ping()
+component App
+  state zs = [1, 2]
+  state xs = [2, 3]
+  state ys = [1, 3]
+  on ping
+    check_both
+  action check_both
+    report(found=any(zs, z => gate(xs, any(ys, y => y == z))))
+"#;
+    let combined_inlined = r#"
+send report(found: boolean)  needs client
+event client ping()
+component App
+  state zs = [1, 2]
+  state xs = [2, 3]
+  state ys = [1, 3]
+  on ping
+    check_both
+  action check_both
+    report(found=any(zs, z => any(xs, x => any(ys, y => y == z))))
+"#;
+    let combined_wrong = combined_inlined.replace("y == z", "y == x");
+    let c_h = check_ok(&[("main.pr", combined_helper)]);
+    let c_i = check_ok(&[("main.pr", combined_inlined)]);
+    let c_w = check_ok(&[("main.pr", &combined_wrong)]);
+    assert!(
+        diff_programs(&c_h, &c_i).is_empty(),
+        "inlining helper with both outer capture and arg-local lambda must produce an empty diff:\n{}",
+        diff_programs(&c_h, &c_i).text()
+    );
+    assert!(
+        !diff_programs(&c_h, &c_w).is_empty(),
+        "changing outer capture `z` to inner binder `x` must surface in semantic diff"
+    );
+
+    // Deep (>64 nested) `hash_expr` path preserves the same `gate` distinction and inlining invariance.
+    let mut deep_gate = "gate(xs, any(ys, y => y == 1))".to_owned();
+    let mut deep_inlined = "any(xs, x => any(ys, y => y == 1))".to_owned();
+    let mut deep_wrong = "any(xs, x => any(ys, y => x == 1))".to_owned();
+    for _ in 0..70 {
+        deep_gate = format!("flag and {deep_gate}");
+        deep_inlined = format!("flag and {deep_inlined}");
+        deep_wrong = format!("flag and {deep_wrong}");
+    }
+    let mk_deep = |fn_decl: &str, expr: &str| {
+        format!(
+            "{fn_decl}\nsend report(found: boolean)  needs client\nevent client ping()\ncomponent App\n  state flag = true\n  state xs = [1, 2]\n  state ys = [2, 3]\n  on ping\n    go\n  action go\n    report(found={expr})\n"
+        )
+    };
+    let dg_h = check_ok(&[("main.pr", mk_deep("fn gate(items: number[], ok: boolean): boolean = any(items, x => ok)", &deep_gate).as_str())]);
+    let dg_i = check_ok(&[("main.pr", mk_deep("", &deep_inlined).as_str())]);
+    let dg_w = check_ok(&[("main.pr", mk_deep("", &deep_wrong).as_str())]);
+    assert!(
+        diff_programs(&dg_h, &dg_i).is_empty(),
+        "deep (>64) hash_expr path must keep `gate` equivalent to its inlining:\n{}",
+        diff_programs(&dg_h, &dg_i).text()
+    );
+    assert!(
+        !diff_programs(&dg_h, &dg_w).is_empty(),
+        "deep (>64) hash_expr path must distinguish arg-local `y` from callee binder `x`"
+    );
 }
 
