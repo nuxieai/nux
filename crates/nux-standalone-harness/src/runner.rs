@@ -4264,6 +4264,270 @@ impl<'a> StandaloneSession<'a> {
             .map(|(_, _, args)| args.clone())
     }
 
+    fn resolve_does_root_actions(
+        &self,
+        instance: Instance,
+        path: &[Step],
+        leaf_component: ComponentId,
+        initial_does: &[primer_plan::Does],
+        out: &mut Vec<primer_plan::ActionId>,
+    ) {
+        let t = self.plan.tables();
+        let expand_to_action_props =
+            |comp_id: ComponentId, does_list: &[primer_plan::Does]| -> std::collections::BTreeSet<u16> {
+                let mut props = std::collections::BTreeSet::new();
+                let Some(comp) = t.components.get(comp_id.index()) else {
+                    return props;
+                };
+                for &d in does_list {
+                    match d {
+                        primer_plan::Does::Prop(p) => {
+                            props.insert(p);
+                        }
+                        primer_plan::Does::Action(ca_pos) => {
+                            if let Some(ca_id) = comp.actions.nth(u32::from(ca_pos))
+                                && let Some(ca_row) = t.component_actions.get(ca_id.index())
+                                && let Some(body) = t.body(ca_row.body)
+                            {
+                                for instr in body {
+                                    if let primer_plan::Instr::CallProp(p) = instr {
+                                        props.insert(*p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                props
+            };
+
+        // Walk `path` top-down to record each step's caller component, caller
+        // frame index, and `ArmPropId` rows (handling both normal component
+        // uses and `RegionKind::Children` slots).
+        struct Frame {
+            caller_comp: ComponentId,
+            caller_frame: Option<usize>,
+            props: primer_plan::Rows<primer_plan::ArmPropId>,
+        }
+        let mut frames: Vec<Frame> = Vec::with_capacity(path.len());
+        let mut slot_stack: Vec<Option<(primer_plan::SlotFill, ComponentId, Option<usize>)>> =
+            Vec::with_capacity(path.len());
+        for (idx, step) in path.iter().enumerate() {
+            let Some(region) = t.regions.get(step.region.index()) else {
+                return;
+            };
+            let prev_frame = idx.checked_sub(1);
+            if region.kind == primer_plan::RegionKind::Children {
+                let Some(Some((sf, caller_comp, caller_frame))) =
+                    prev_frame.and_then(|p| slot_stack.get(p).copied())
+                else {
+                    return;
+                };
+                frames.push(Frame {
+                    caller_comp,
+                    caller_frame,
+                    props: sf.props,
+                });
+                let next_slot = caller_frame.and_then(|c| slot_stack.get(c).copied()).flatten();
+                slot_stack.push(next_slot);
+            } else {
+                let arm_id = match step.key {
+                    Key::Arm(arm) => region.arms.nth(arm),
+                    Key::Row(_) => region.arms.nth(0),
+                };
+                let Some(arm_row) = arm_id.and_then(|id| t.arms.get(id.index())) else {
+                    return;
+                };
+                let primer_plan::Shows::Component { props, .. } = arm_row.shows else {
+                    return;
+                };
+                frames.push(Frame {
+                    caller_comp: region.component,
+                    caller_frame: prev_frame,
+                    props,
+                });
+                slot_stack.push(
+                    arm_row
+                        .slot
+                        .map(|sf| (sf, region.component, prev_frame)),
+                );
+            }
+        }
+
+        let mut prop_indices = expand_to_action_props(leaf_component, initial_does);
+        let mut cur_frame = frames.len().checked_sub(1);
+        while let Some(f_idx) = cur_frame {
+            if prop_indices.is_empty() {
+                return;
+            }
+            let Some(frame) = frames.get(f_idx) else {
+                return;
+            };
+            let mut parent_does = Vec::new();
+            for &p in &prop_indices {
+                if let Some(ap_id) = frame.props.nth(u32::from(p))
+                    && let Some(ap_row) = t.arm_props.get(ap_id.index())
+                    && let primer_plan::ArmPropFill::Action { does, .. } = ap_row.fill
+                {
+                    parent_does.push(does);
+                }
+            }
+            prop_indices = expand_to_action_props(frame.caller_comp, &parent_does);
+            cur_frame = frame.caller_frame;
+        }
+
+        if prop_indices.is_empty() {
+            return;
+        }
+        let Some(record) = self.record() else {
+            return;
+        };
+        let Some(on_stack) = record.stack().into_iter().find(|on| on.instance == instance) else {
+            return;
+        };
+        match on_stack.shown {
+            MachineShown::Route(rid) => {
+                if let Some(route) = t.routes.get(rid.index()) {
+                    for p in prop_indices {
+                        if let Some(rp_id) = route.props.nth(u32::from(p))
+                            && let Some(rp_row) = t.route_props.get(rp_id.index())
+                            && let primer_plan::Fill::Action { action, .. } = rp_row.fill
+                            && !out.contains(&action)
+                        {
+                            out.push(action);
+                        }
+                    }
+                }
+            }
+            MachineShown::Entry(srid) => {
+                if let Some(route) = t.stack_routes.get(srid.index()) {
+                    for p in prop_indices {
+                        if let Some(sp_id) = route.props.nth(u32::from(p))
+                            && let Some(sp_row) = t.stack_props.get(sp_id.index())
+                            && let primer_plan::Fill::Action { action, .. } = sp_row.fill
+                            && !out.contains(&action)
+                        {
+                            out.push(action);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Resolves the root `ActionId`(s) directly wired to a scene/gesture `Act`
+    /// evaluated against the pre-dispatch session state.
+    pub(crate) fn step_root_actions(&self, act: &Act) -> Vec<primer_plan::ActionId> {
+        let mut out = Vec::new();
+        let t = self.plan.tables();
+
+        let (element, events): (Option<&Element>, &[&str]) = match act {
+            Act::Tap(el) | Act::Press(el) | Act::TapTwice(el) => (Some(el), &[TAP, CHANGE]),
+            Act::Type {
+                element,
+                typed: Typed::Text(_),
+            } => (Some(element), &[CHANGE]),
+            Act::Type {
+                element,
+                typed: Typed::Enter,
+            } => (Some(element), &[SUBMIT]),
+            Act::Select { element, .. } | Act::Slide { element, .. } => (Some(element), &[CHANGE]),
+            Act::Focus(el) => (Some(el), &["focus"]),
+            Act::Blur(el) => (Some(el), &[primer_plan::BLUR_EVENT]),
+            Act::SwipeElement { element, direction, .. } => {
+                let ev: &[&str] = match direction {
+                    SwipeDirection::Left => &["swipeleft"],
+                    SwipeDirection::Right => &["swiperight"],
+                    SwipeDirection::Up => &["swipeup"],
+                    SwipeDirection::Down => &["swipedown"],
+                };
+                (Some(element), ev)
+            }
+            _ => (None, &[]),
+        };
+        if let Some(el) = element
+            && let Ok((on, instance)) = self.there(el)
+        {
+            let path = path_of(on);
+            let does: Vec<primer_plan::Does> = t
+                .handlers
+                .iter()
+                .filter(|h| {
+                    h.component == on.view
+                        && h.object == on.object
+                        && events.iter().any(|ev| t.string(h.event) == Some(*ev))
+                })
+                .map(|h| h.does)
+                .collect();
+            self.resolve_does_root_actions(instance, &path, on.view, &does, &mut out);
+        }
+
+        match act {
+            Act::PressKey(key) if key == "Escape" => {
+                if let Some(ov) = self.mounted_overlays.iter().rev().find(|m| m.anchor_live)
+                    && let Some(h_id) = ov.dismiss
+                    && let Some(handler) = t.handlers.get(h_id.index())
+                {
+                    self.resolve_does_root_actions(
+                        ov.instance,
+                        &ov.path,
+                        ov.component,
+                        &[handler.does],
+                        &mut out,
+                    );
+                } else if let Some((fi, ref fp, fc, fo)) = self.focused {
+                    let does: Vec<primer_plan::Does> = t
+                        .handlers
+                        .iter()
+                        .filter(|h| {
+                            h.component == fc
+                                && h.object == fo
+                                && t.string(h.event) == Some("keydown")
+                        })
+                        .map(|h| h.does)
+                        .collect();
+                    self.resolve_does_root_actions(fi, fp, fc, &does, &mut out);
+                }
+            }
+            Act::PressKey(_) => {
+                if let Some((fi, ref fp, fc, fo)) = self.focused {
+                    let does: Vec<primer_plan::Does> = t
+                        .handlers
+                        .iter()
+                        .filter(|h| {
+                            h.component == fc
+                                && h.object == fo
+                                && t.string(h.event) == Some("keydown")
+                        })
+                        .map(|h| h.does)
+                        .collect();
+                    self.resolve_does_root_actions(fi, fp, fc, &does, &mut out);
+                }
+            }
+            Act::Swipe | Act::SwipeBack => {
+                let swipe_res = if matches!(act, Act::Swipe) {
+                    self.swipe_action()
+                } else {
+                    self.swipe_back_action()
+                };
+                if let Ok(SwipeDoes::Presses { instance, handler }) = swipe_res
+                    && let Some(h_row) = t.handlers.get(handler.index())
+                {
+                    self.resolve_does_root_actions(
+                        instance,
+                        &[],
+                        h_row.component,
+                        &[h_row.does],
+                        &mut out,
+                    );
+                }
+            }
+            _ => {}
+        }
+
+        out
+    }
+
     pub(crate) fn ui_regression_assertions(
         &self,
         after_reply: &StandaloneSession<'_>,

@@ -4842,6 +4842,354 @@ test "search emits telemetry without asserting sent"
     assert_repro_passes_against(&send_checkpoint_fixed, &send_stale.repro_test);
 }
 
+/// Regression tests for Codex Review Round 3 findings:
+/// 1. Argument dependencies are scoped strictly to the originating dispatch
+///    action (separate `find_notes` event sending `search_api(q=notes)` must
+///    not taint `opened`'s `search_api(q=query)`).
+/// 2. Statement-level dispatch guards (`if elapsed < 10 { send ... }`) are
+///    kept separate from value-producing argument expressions (`use_alt ? alt : q`).
+/// 3. Derived-state assertions prioritize the UI-driving leaf derive
+///    (`show_notice`) over intermediate upstream settlement flags (`has_failed`),
+///    so guarding `show_notice` makes the generated repro pass.
+#[test]
+fn round3_review_regressions_dispatch_site_guard_separation_and_ui_driving_derive() {
+    // 1. Separate `find_notes` action sends `search_api(q=notes)` into the
+    //    same mutation as `opened`'s `search_api(q=query)`; editing `notes`
+    //    during `opened`'s pending call must emit 0 false stale writes, while
+    //    editing `query` still flags genuine stale writes.
+    let multi_sender_pr = r#"
+shape SearchResult
+  title: string
+
+send search_api(q: string): SearchResult  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+event client find_notes()
+
+component App
+  state query = "cats"
+  state notes = "scratch"
+  state result = ""
+  state notice = ""
+  mutation lookup: SearchResult then got_result else got_failed
+
+  on opened
+    boot
+
+  on find_notes
+    search_notes
+
+  action boot
+    nav = push(nav, path("home"))
+    send lookup = search_api(q=query)
+
+  action search_notes
+    nav = push(nav, path("home"))
+    send lookup = search_api(q=notes)
+
+  action edit_notes(next: string)
+    notes = next
+
+  action edit_query(next: string)
+    query = next
+
+  action got_result(r: SearchResult)
+    result = r.title
+
+  action got_failed(err: Failure)
+    notice = "Offline"
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(query=query, notes=notes, result=result, notice=notice, edit_query=edit_query, edit_notes=edit_notes)
+
+component Home
+  props
+    query: string
+    notes: string
+    result: string
+    notice: string
+    edit_query: action(string)
+    edit_notes: action(string)
+  view
+    column
+      input id="query" label="Query" value=query change=edit_query
+      input id="notes" label="Notes" value=notes change=edit_notes
+      if notice != ""
+        text notice id="notice"
+      text result id="result"
+"#;
+    let multi_sender_test = r#"
+test "opened searches query then user edits notes"
+  event opened
+  search_api answers title="Cat Facts"
+  type "notes" "updated"
+  expect state notes == "updated"
+"#;
+    let files1 = [("main.pr", multi_sender_pr), ("main.test.pr", multi_sender_test)];
+    let built1 = compile_and_assert_passing(&files1);
+    let report1 = explore_folder(&built1, &files1, ROOT, None, ExploreOptions::default());
+    assert!(
+        !report1
+            .findings
+            .iter()
+            .any(|f| f.category == ExploreCategory::LateReplyStaleWrite),
+        "editing `notes` during `opened`'s `search_api(q=query)` must NOT inherit `find_notes`'s `notes` dependency: {:#?}",
+        report1.findings
+    );
+
+    // 2a. Statement-level dispatch guard `if elapsed < 10 { send lookup = search_api(q=query) }`
+    //     with timer incrementing `elapsed` `0 -> 1` must NOT emit false stale writes.
+    let dispatch_guard_pr = r#"
+shape SearchResult
+  title: string
+
+send search_api(q: string): SearchResult  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state query = "cats" persist
+  state elapsed = 0 persist
+  state result = ""
+  state notice = ""
+  mutation lookup: SearchResult then got_result else got_failed
+
+  on opened
+    boot
+
+  task tick when depth(nav) > 0
+    every(1s, bump_elapsed)
+
+  action boot
+    nav = push(nav, path("home"))
+    if elapsed < 10
+      send lookup = search_api(q=query)
+
+  action bump_elapsed
+    elapsed = elapsed + 1
+
+  action got_result(r: SearchResult)
+    result = r.title
+
+  action got_failed(err: Failure)
+    notice = "Offline"
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(result=result, notice=notice)
+
+component Home
+  props
+    result: string
+    notice: string
+  view
+    column
+      text "Ready"
+      if notice != ""
+        text notice id="notice"
+      text result id="result"
+"#;
+    let dispatch_guard_test = r#"
+test "opened runs guarded search"
+  event opened
+  search_api answers title="Cat Facts"
+  expect state result == "Cat Facts"
+"#;
+    let files2a = [("main.pr", dispatch_guard_pr), ("main.test.pr", dispatch_guard_test)];
+    let built2a = compile_and_assert_passing(&files2a);
+    let report2a = explore_folder(&built2a, &files2a, ROOT, None, ExploreOptions::default());
+    assert!(
+        !report2a
+            .findings
+            .iter()
+            .any(|f| f.category == ExploreCategory::LateReplyStaleWrite),
+        "statement-level dispatch guard `if elapsed < 10` must NOT be treated as an argument dependency when `elapsed` ticks 0 -> 1: {:#?}",
+        report2a.findings
+    );
+
+    // 2b. Value-producing conditional expression `use_alt ? alt_q : query`
+    //     feeding the argument STILL detects a stale write when a timer flips `use_alt`.
+    let cond_arg_expr_pr = r#"
+shape SearchResult
+  title: string
+
+send search_api(q: string): SearchResult  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state query = "cats" persist
+  state alt_q = "dogs" persist
+  state use_alt = false persist
+  state result = ""
+  state notice = ""
+  mutation lookup: SearchResult then got_result else got_failed
+
+  on opened
+    boot
+
+  task flip_mode when not use_alt
+    after(1s, enable_alt)
+
+  action boot
+    nav = push(nav, path("home"))
+    send lookup = search_api(q=use_alt ? alt_q : query)
+
+  action enable_alt
+    use_alt = true
+
+  action got_result(r: SearchResult)
+    result = r.title
+
+  action got_failed(err: Failure)
+    notice = "Offline"
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(result=result, notice=notice)
+
+component Home
+  props
+    result: string
+    notice: string
+  view
+    column
+      text "Ready"
+      if notice != ""
+        text notice id="notice"
+      text result id="result"
+"#;
+    let cond_arg_expr_test = r#"
+test "opened runs conditional arg search"
+  event opened
+  search_api answers title="Cat Facts"
+  expect state result == "Cat Facts"
+"#;
+    let files2b = [("main.pr", cond_arg_expr_pr), ("main.test.pr", cond_arg_expr_test)];
+    let built2b = compile_and_assert_passing(&files2b);
+    let report2b = explore_folder(&built2b, &files2b, ROOT, None, ExploreOptions::default());
+    let cond_hit = report2b
+        .findings
+        .iter()
+        .find(|f| {
+            f.category == ExploreCategory::LateReplyStaleWrite
+                && f.repro_test.contains("clock + 1s")
+        })
+        .expect("value-producing ternary `use_alt ? alt_q : query` must still flag stale write when timer flips `use_alt`");
+    assert_repro_replays_and_fails_on_expect(cond_arg_expr_pr, &cond_hit.repro_test);
+
+    // 3. `derive has_failed = failed(lookup)` followed by `derive show_notice = has_failed`
+    //    must assert `expect state show_notice == false` (the UI-driving leaf
+    //    derive), NOT `expect state has_failed == false`, so guarding
+    //    `show_notice` with `pending_query == query` makes the repro PASS.
+    let chained_derive_buggy = r#"
+shape SearchResult
+  title: string
+
+send search_api(q: string): SearchResult  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state query = "cats"
+  state pending_query = ""
+  state result = ""
+  mutation lookup: SearchResult then got_result
+  derive has_failed = failed(lookup)
+  derive show_notice = has_failed
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action update_query(next: string)
+    query = next
+
+  action run_search
+    pending_query = query
+    send lookup = search_api(q=query)
+
+  action got_result(r: SearchResult)
+    if pending_query == query
+      result = r.title
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(query=query, result=result, show_notice=show_notice, busy=pending(lookup), update=update_query, go=run_search)
+
+component Home
+  props
+    query: string
+    result: string
+    show_notice: boolean
+    busy: boolean
+    update: action(string)
+    go: action
+  view
+    column
+      input id="query" label="Search" value=query change=update
+      button id="go" disabled=busy press=go
+        text "Search"
+      if show_notice
+        text "Search failed."
+      text result id="result"
+"#;
+    let chained_derive_fixed = chained_derive_buggy.replace(
+        "  derive show_notice = has_failed",
+        "  derive show_notice = has_failed and pending_query == query",
+    );
+    let chained_derive_test = r#"
+test "search cats then dogs with chained derive banner"
+  event opened
+  type "query" "cats"
+  tap "go"
+  search_api answers title="Cat Facts"
+  type "query" "dogs"
+  tap "go"
+  search_api answers title="Dog Facts"
+"#;
+    let files3 = [("main.pr", chained_derive_buggy), ("main.test.pr", chained_derive_test)];
+    let built3 = compile_and_assert_passing(&files3);
+    let report3 = explore_folder(&built3, &files3, ROOT, None, ExploreOptions::default());
+    let chained_stale = report3
+        .findings
+        .iter()
+        .find(|f| {
+            f.category == ExploreCategory::LateReplyStaleWrite
+                && f.repro_test.contains("search_api fails \"offline\"")
+        })
+        .expect("expected stale write for chained derive banner");
+    assert!(chained_stale.repro_verified);
+    assert!(
+        chained_stale.repro_test.contains("expect state show_notice == false")
+            && !chained_stale.repro_test.contains("expect state has_failed == false"),
+        "repro must assert UI-driving `show_notice`, not upstream `has_failed`:\n{}",
+        chained_stale.repro_test
+    );
+    assert_repro_replays_and_fails_on_expect(chained_derive_buggy, &chained_stale.repro_test);
+    assert_repro_passes_against(&chained_derive_fixed, &chained_stale.repro_test);
+}
+
+
 
 
 
