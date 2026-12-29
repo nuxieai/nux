@@ -668,6 +668,8 @@ impl Found {
                     let library_tag = crate::library::LIBRARIES.iter().any(|(_, text)| text.lines().any(|line| line.strip_prefix(TAG).and_then(|rest| rest.strip_prefix(' ')).is_some_and(|rest| rest.split_whitespace().next() == Some(element.tag.text.as_str()))));
                     if element.tag.text == CHILDREN {
                         self.at(CHILDREN, Place::View);
+                    } else if element.tag.text == OVERRIDE {
+                        self.at(OVERRIDE, Place::View);
                     } else if !element.tag.text.starts_with(|first: char| first.is_ascii_uppercase()) && !library_tag {
                         self.at(&element.tag.text, Place::Tag);
                     }
