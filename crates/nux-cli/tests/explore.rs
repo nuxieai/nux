@@ -708,3 +708,146 @@ component Home
     let _ = fs::remove_dir_all(&base_v1_dir);
     let _ = fs::remove_dir_all(&emit_fail_base_dir);
 }
+
+#[test]
+fn nux_check_full_json_wires_wave_d_server_reads_and_wave_c1a_coverage_gaps_and_groups() {
+    let dir = temp_dir("full-phase1-seams");
+    let main_src = primer_fmt::format_source(
+        "\
+shape Profile
+  name: string
+
+shape Billing
+  plan: string
+
+shape SyncResult
+  summary: string
+
+source fetch_profile(): Profile  needs server
+source fetch_billing(): Billing  needs server
+
+send sync_all(): SyncResult  needs server
+  let p = fetch_profile()
+  let b = fetch_billing()
+  SyncResult(summary=`${p.name}:${b.plan}`)
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  state armed = false  persist
+  state reminded = false  persist
+  mutation synced: SyncResult
+
+  on opened
+    open
+
+  task remind  when armed and not reminded
+    after(10m, mark_reminded)
+
+  action open
+    armed = true
+    nav = push(nav, path(\"home\"))
+
+  action trigger_sync
+    send synced = sync_all()
+
+  action mark_reminded
+    reminded = true
+
+  view
+    for e in stack(nav) key=e.id
+      Home(busy=pending(synced), go=trigger_sync)
+
+component Home
+  props
+    busy: boolean
+    go: action
+
+  view
+    button id=\"sync\" disabled=busy press=go
+      text \"Sync\"
+",
+    );
+    let test_src = primer_fmt::format_source(
+        "\
+test \"syncs without waiting for reminder task\"
+  event opened
+  expect route home
+  tap \"sync\"
+  sync_all answers summary=\"ada:pro\"
+",
+    );
+    fs::write(dir.join("main.pr"), &main_src).unwrap();
+    fs::write(dir.join("main.test.pr"), &test_src).unwrap();
+    let dir_str = dir.to_str().unwrap();
+
+    // 1. `nux check --full --json` surfaces BOTH Wave D `advisories.independent_server_reads`
+    //    AND Wave C1a `advisories.coverage_gaps`, `stages.explore.coverage_gaps`, and `stages.explore.groups`!
+    let (code, full_out) = run_args(&["check", dir_str, "--full", "--json"]);
+    assert_eq!(code, CLEAN, "expected exit 0 under default strictness:\n{full_out}");
+    let full_json: serde_json::Value = serde_json::from_str(&full_out).expect("valid JSON");
+
+    // Wave D seam: `advisories.independent_server_reads` populated from `Built::server_read_advisories`.
+    let server_reads = full_json["advisories"]["independent_server_reads"]
+        .as_array()
+        .expect("advisories.independent_server_reads array");
+    assert_eq!(server_reads.len(), 1, "expected 1 independent server read group:\n{full_out}");
+    assert_eq!(server_reads[0]["container_name"].as_str(), Some("sync_all"));
+    assert_eq!(server_reads[0]["file"].as_str(), Some("main.pr"));
+    assert_eq!(
+        server_reads[0]["eligible_for_future_parallelism"].as_bool(),
+        Some(true)
+    );
+
+    // Wave C1a seam (default budget): `stages.explore.groups` populated with causal finding groups,
+    // and armed task `remind` fires during virtual-clock exploration (so no coverage gap here).
+    let groups = full_json["stages"]["explore"]["groups"]
+        .as_array()
+        .expect("stages.explore.groups array");
+    assert!(!groups.is_empty(), "expected causal explore groups:\n{full_out}");
+    assert!(groups[0]["entry_point"].is_string(), "{groups:?}");
+    assert!(groups[0]["repros"].as_array().is_some_and(|r| !r.is_empty()), "{groups:?}");
+
+    // Wave C1a seam (tight budget `--max-branches 2`): armed task `remind` does not fire before
+    // budget exhaustion, so BOTH `advisories.coverage_gaps` AND `stages.explore.coverage_gaps`
+    // report structured `unfired_armed_task` for `remind` (with `due_ms: 600000`).
+    let (tight_code, tight_out) =
+        run_args(&["check", dir_str, "--full", "--json", "--max-branches", "2"]);
+    assert_eq!(tight_code, CLEAN, "expected exit 0 under default strictness:\n{tight_out}");
+    let tight_json: serde_json::Value = serde_json::from_str(&tight_out).expect("valid JSON");
+    assert_eq!(tight_json["stages"]["explore"]["truncated"].as_bool(), Some(true));
+    let adv_gaps = tight_json["advisories"]["coverage_gaps"]
+        .as_array()
+        .expect("advisories.coverage_gaps array");
+    let exp_gaps = tight_json["stages"]["explore"]["coverage_gaps"]
+        .as_array()
+        .expect("stages.explore.coverage_gaps array");
+    assert!(!adv_gaps.is_empty(), "expected coverage_gaps for unfired armed task `remind`:\n{tight_out}");
+    assert_eq!(adv_gaps, exp_gaps, "advisories.coverage_gaps must match stages.explore.coverage_gaps");
+    assert!(
+        adv_gaps.iter().any(|g| {
+            g["task"].as_str() == Some("remind")
+                && g["kind"].as_str() == Some("unfired_armed_task")
+                && g["due_ms"].as_u64() == Some(600_000)
+        }),
+        "expected task `remind` (unfired_armed_task, due_ms=600000) in coverage_gaps: {adv_gaps:?}"
+    );
+
+    // 2. Non-`--full` `nux check --advisories --json` still works cleanly outside `--full`.
+    let (adv_code, adv_out) = run_args(&["check", dir_str, "--advisories", "--json"]);
+    assert_eq!(adv_code, CLEAN, "nux check --advisories --json failed:\n{adv_out}");
+    let adv_json: serde_json::Value = serde_json::from_str(&adv_out).expect("valid JSON");
+    assert!(adv_json.get("report_version").is_none());
+    assert_eq!(
+        adv_json["advisories"]["independent_server_reads"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "expected independent_server_reads on plain --advisories:\n{adv_out}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
