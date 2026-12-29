@@ -218,7 +218,7 @@ pub fn unwrap_some_folder(
             let Some((path, cur_source)) = current_files.get(handed_idx) else {
                 continue;
             };
-            let edits = build_file_edits(cur_source, &items);
+            let (edits, applied_wrappers) = build_file_edits(cur_source, &items);
             if edits.is_empty() {
                 continue;
             }
@@ -232,7 +232,7 @@ pub fn unwrap_some_folder(
                     slot.1 = outcome.text;
                 }
                 let entry = edits_per_file.entry(handed_idx).or_insert(0);
-                *entry = entry.saturating_add(items.len());
+                *entry = entry.saturating_add(applied_wrappers);
             }
         }
         let next_total_bytes: usize = current_files.iter().map(|(_, s)| s.len()).sum();
@@ -303,13 +303,15 @@ pub fn unwrap_some_folder(
 }
 
 /// Converts compiler-verified [`RedundantSome`] spans for one file into
-/// surgical, non-overlapping wrapper edits (handling nested `some(...)`,
-/// multiline indented arguments like `some(\n  [...]\n)`, parenthesized inner
-/// expressions like `some((x).field)`, comments, and operator-precedence safety).
-pub(crate) fn build_file_edits(source: &str, items: &[&RedundantSome]) -> Vec<FileEdit> {
-    // Track byte ranges of multiline `some(...)` calls that emit interior line
-    // dedent edits during this pass; any nested `some(...)` inside such a range
-    // is deferred to the next convergence pass so dedent edits never overlap.
+/// surgical, non-overlapping wrapper edits and the exact count of wrappers
+/// scheduled in this pass (handling nested `some(...)`, multiline indented
+/// arguments like `some(\n  [...]\n)`, parenthesized inner expressions like
+/// `some((x).field)`, comments, and operator-precedence safety).
+pub(crate) fn build_file_edits(source: &str, items: &[&RedundantSome]) -> (Vec<FileEdit>, usize) {
+    // Track byte ranges of multiline `some(...)` calls replaced in a single
+    // dedented edit during this pass; any nested `some(...)` inside such a range
+    // is deferred to the next convergence pass so edits never overlap and
+    // wrapper counts stay exact.
     let mut deferred_ranges: Vec<(usize, usize)> = Vec::new();
     let mut resolved: Vec<(&RedundantSome, usize, usize)> = items
         .iter()
@@ -323,6 +325,7 @@ pub(crate) fn build_file_edits(source: &str, items: &[&RedundantSome]) -> Vec<Fi
     resolved.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)));
 
     let mut edits = Vec::new();
+    let mut scheduled = 0usize;
     for (item, call_start, call_end) in resolved {
         if deferred_ranges
             .iter()
@@ -382,29 +385,40 @@ pub(crate) fn build_file_edits(source: &str, items: &[&RedundantSome]) -> Vec<Fi
         let inner_trimmed = call_slice.get(prefix_end_rel..suffix_start_rel).unwrap_or("");
         let multiline_wrapper = leading_slice.contains('\n') && inner_trimmed.contains('\n');
 
-        let dedent_edits = if !item.needs_parens && !wrapper_has_comment && multiline_wrapper {
-            plan_multiline_dedent_edits(
+        if !item.needs_parens && !wrapper_has_comment && multiline_wrapper {
+            if let Some(dedented) = build_multiline_dedented_replacement(
                 source,
                 call_start,
-                item.call_span.start,
+                call_end,
                 prefix_end_rel,
                 suffix_start_rel,
-            )
-        } else {
-            Some(Vec::new())
-        };
+            ) {
+                deferred_ranges.push((call_start, call_end));
+                edits.push(FileEdit::new(item.call_span, dedented).with_label("unwrap-some-v1"));
+                scheduled = scheduled.saturating_add(1);
+                continue;
+            }
+            // Unsafe to dedent cleanly: delete only `some` and retain `(...)`.
+            let open_pos = advance_pos(source, call_start, item.call_span.start, open_paren_rel);
+            edits.push(
+                FileEdit::new(Span::new(item.call_span.start, open_pos), "")
+                    .with_label("unwrap-some-v1"),
+            );
+            scheduled = scheduled.saturating_add(1);
+            continue;
+        }
 
-        if item.needs_parens || wrapper_has_comment || dedent_edits.is_none() {
+        if item.needs_parens || wrapper_has_comment {
             // Delete only `some` (and any spaces before `(`), keeping `(...)` intact.
             let open_pos = advance_pos(source, call_start, item.call_span.start, open_paren_rel);
             edits.push(
                 FileEdit::new(Span::new(item.call_span.start, open_pos), "")
                     .with_label("unwrap-some-v1"),
             );
+            scheduled = scheduled.saturating_add(1);
         } else {
-            // Surgical prefix + suffix deletion leaves the inner argument bytes untouched
-            // (and dedents interior lines for multiline wrappers while deferring nested
-            // `some(...)` calls inside this span to the next convergence pass).
+            // Surgical prefix + suffix deletion leaves the inner argument bytes untouched,
+            // so nested `some(...)` calls inside `arg_raw` never overlap!
             let prefix_end_pos =
                 advance_pos(source, call_start, item.call_span.start, prefix_end_rel);
             let suffix_start_pos =
@@ -413,34 +427,34 @@ pub(crate) fn build_file_edits(source: &str, items: &[&RedundantSome]) -> Vec<Fi
                 FileEdit::new(Span::new(item.call_span.start, prefix_end_pos), "")
                     .with_label("unwrap-some-v1"),
             );
-            if let Some(interior) = dedent_edits {
-                if !interior.is_empty() {
-                    deferred_ranges.push((call_start, call_end));
-                    edits.extend(interior);
-                }
-            }
             edits.push(
                 FileEdit::new(Span::new(suffix_start_pos, item.call_span.end), "")
                     .with_label("unwrap-some-v1"),
             );
+            scheduled = scheduled.saturating_add(1);
         }
     }
-    edits
+    (edits, scheduled)
 }
 
-/// Plans non-overlapping leading-space dedent edits for every subsequent line
-/// of a multiline `some(\n  <expr>\n)` argument so removing the outer wrapper
-/// preserves Primer's strict 2-space indentation. Returns `None` (falling back
-/// to keeping parentheses) when dedenting is not provably safe (e.g. template
-/// strings that may span lines, zero indent delta, or a line indented less than
-/// the wrapper delta).
-fn plan_multiline_dedent_edits(
+/// Builds a single linear-time dedented replacement string for a multiline
+/// `some(\n  <expr>\n)` argument so removing the outer wrapper preserves
+/// Primer's strict 2-space indentation. Returns `None` (falling back to keeping
+/// parentheses) whenever dedenting cannot be proven indentation-safe:
+/// - inner expression contains backticks (template literals may span lines),
+/// - `delta == 0` or inner first line does not start with spaces,
+/// - any non-closing continuation line would dedent to or above `outer_indent`,
+/// - any closing line would dedent above `outer_indent`,
+/// - the line after the closing `)` continues with a non-trivial token or the
+///   next non-blank line outside the wrapper would jump more than 2 spaces past
+///   the dedented final line.
+fn build_multiline_dedented_replacement(
     source: &str,
     call_start: usize,
-    call_start_pos: Pos,
+    call_end: usize,
     inner_start_rel: usize,
     inner_end_rel: usize,
-) -> Option<Vec<FileEdit>> {
+) -> Option<String> {
     let inner_abs_start = call_start.checked_add(inner_start_rel)?;
     let inner_abs_end = call_start.checked_add(inner_end_rel)?;
     let inner = source.get(inner_abs_start..inner_abs_end)?;
@@ -448,12 +462,17 @@ fn plan_multiline_dedent_edits(
         return None;
     }
 
-    let outer_line_start = source.get(..call_start)?.rfind('\n').map_or(0, |i| i.saturating_add(1));
+    let outer_line_start = source
+        .get(..call_start)?
+        .rfind('\n')
+        .map_or(0, |i| i.saturating_add(1));
     let outer_line = source.get(outer_line_start..call_start)?;
     let outer_indent = outer_line.bytes().take_while(|&b| b == b' ').count();
 
-    let inner_first_line_start =
-        source.get(..inner_abs_start)?.rfind('\n').map_or(0, |i| i.saturating_add(1));
+    let inner_first_line_start = source
+        .get(..inner_abs_start)?
+        .rfind('\n')
+        .map_or(0, |i| i.saturating_add(1));
     let inner_prefix = source.get(inner_first_line_start..inner_abs_start)?;
     if !inner_prefix.bytes().all(|b| b == b' ') {
         return None;
@@ -464,48 +483,74 @@ fn plan_multiline_dedent_edits(
         return None;
     }
 
-    let mut interior_edits = Vec::new();
-    let mut rel = inner_start_rel;
-    let bytes = source.as_bytes();
-    while rel < inner_end_rel {
-        let Some(nl_offset) = source.get(call_start.saturating_add(rel)..inner_abs_end)?.find('\n') else {
-            break;
-        };
-        let line_start_rel = rel.saturating_add(nl_offset).saturating_add(1);
-        rel = line_start_rel;
-        if line_start_rel >= inner_end_rel {
-            break;
-        }
-        let abs_line_start = call_start.saturating_add(line_start_rel);
-        let line_end_abs = source
-            .get(abs_line_start..inner_abs_end)?
-            .find('\n')
-            .map_or(inner_abs_end, |off| abs_line_start.saturating_add(off));
-        let line = source.get(abs_line_start..line_end_abs)?;
-        if line.trim().is_empty() {
+    let mut out = String::with_capacity(inner.len());
+    let mut lines = inner.split('\n');
+    let first_line = lines.next()?;
+    out.push_str(first_line);
+    let mut last_line_indent = outer_indent;
+
+    for line in lines {
+        out.push('\n');
+        let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
+        let has_cr = line.ends_with('\r');
+        if line_no_cr.trim().is_empty() {
+            out.push_str(line);
             continue;
         }
-        let spaces = line.bytes().take_while(|&b| b == b' ').count();
-        if spaces < delta {
+        let spaces = line_no_cr.bytes().take_while(|&b| b == b' ').count();
+        let new_indent = spaces.checked_sub(delta)?;
+        let rest = line_no_cr.get(spaces..)?;
+        let starts_with_closer = rest.starts_with(']') || rest.starts_with(')') || rest.starts_with('}');
+        if starts_with_closer {
+            if new_indent < outer_indent {
+                return None;
+            }
+        } else if new_indent <= outer_indent {
             return None;
         }
-        let start_pos = advance_pos(source, call_start, call_start_pos, line_start_rel);
-        let end_pos = advance_pos(
-            source,
-            call_start,
-            call_start_pos,
-            line_start_rel.saturating_add(delta),
-        );
-        // Guard against unexpected non-space bytes.
-        if bytes
-            .get(abs_line_start..abs_line_start.saturating_add(delta))
-            .is_none_or(|s| !s.iter().all(|&b| b == b' '))
-        {
-            return None;
+        last_line_indent = new_indent;
+        out.push_str(line_no_cr.get(delta..)?);
+        if has_cr {
+            out.push('\r');
         }
-        interior_edits.push(FileEdit::new(Span::new(start_pos, end_pos), "").with_label("unwrap-some-v1"));
     }
-    Some(interior_edits)
+
+    // Verify the boundary immediately following `call_end` so dedenting the
+    // final line cannot create a >2-space indentation jump into the next line.
+    let after_call = source.get(call_end..)?;
+    let rest_of_line_end = after_call.find('\n').unwrap_or(after_call.len());
+    let rest_of_line = after_call.get(..rest_of_line_end)?.trim_end_matches('\r');
+    let rest_after_next_nl = if rest_of_line_end < after_call.len() {
+        after_call.get(rest_of_line_end.saturating_add(1)..)?
+    } else {
+        ""
+    };
+    let next_non_blank_indent = rest_after_next_nl.split('\n').find_map(|l| {
+        let trimmed = l.trim_end_matches('\r');
+        if trimmed.trim().is_empty() {
+            None
+        } else {
+            Some(trimmed.bytes().take_while(|&b| b == b' ').count())
+        }
+    });
+    if let Some(next_indent) = next_non_blank_indent {
+        if next_indent > last_line_indent.saturating_add(2) {
+            return None;
+        }
+    }
+    // If anything beyond closing punctuation / comma / comment trails on the
+    // same line after `)`, keep parentheses unless the next line fits safely.
+    let rest_trimmed = rest_of_line.trim();
+    let simple_trailer = rest_trimmed.is_empty()
+        || rest_trimmed.starts_with("//")
+        || rest_trimmed
+            .chars()
+            .all(|c| matches!(c, ',' | ')' | ']' | '}' | ' ' | '\t'));
+    if !simple_trailer {
+        return None;
+    }
+
+    Some(out)
 }
 
 /// Advances a 1-based Primer [`Pos`] starting at `base_byte` by `rel_bytes`
@@ -805,5 +850,72 @@ component App
         )
         .expect("idempotent second pass");
         assert!(report2.files.is_empty(), "{report2:?}");
+        // Verify exact wrapper count (5 wrappers total: choices, 2 labels, nested, inner list).
+        assert_eq!(report.files[0].edits_applied, 5, "deferred wrappers must not be double-counted");
+    }
+
+    #[test]
+    fn unwrap_some_multiline_falls_back_safely_on_shallow_continuation_and_trailing_siblings() {
+        // Case 1: continuation line at inner_indent would dedent to declaration indent (must retain parens).
+        let shallow = "\
+component App
+  state xs: option<string[]> = some(
+    [\"a\",
+    \"b\"]
+  )
+";
+        let r1 = unwrap_some_folder(
+            &[("main.pr".to_owned(), shallow.to_owned())],
+            "main",
+            CheckOptions::default(),
+            true,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("shallow continuation must fall back safely: {e}"));
+        assert_eq!(r1.files[0].edits_applied, 1);
+        assert!(r1.files[0].after.contains("= (\n    [\"a\",\n    \"b\"]\n  )"), "{}", r1.files[0].after);
+
+        // Case 2: trailing sibling expression on the same line after `)` followed by deeper indent.
+        let trailing = "\
+component App
+  state xss: option<string[]>[] = [
+    some(
+      [\"a\",
+      \"b\"]), [
+        \"c\"
+      ]
+  ]
+";
+        let r2 = unwrap_some_folder(
+            &[("main.pr".to_owned(), trailing.to_owned())],
+            "main",
+            CheckOptions::default(),
+            true,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("trailing sibling must fall back safely: {e}"));
+        assert_eq!(r2.files[0].edits_applied, 1);
+
+        // Case 3: nested multiline wrapper reports exact wrapper count (2, not 3).
+        let counted = "\
+shape Boxed
+  val: option<string>
+
+component App
+  state b: option<Boxed> = some(
+    Boxed(
+      val=some(\"hi\")
+    )
+  )
+";
+        let r3 = unwrap_some_folder(
+            &[("main.pr".to_owned(), counted.to_owned())],
+            "main",
+            CheckOptions::default(),
+            true,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("nested multiline Boxed must succeed: {e}"));
+        assert_eq!(r3.files[0].edits_applied, 2, "must count exactly 2 wrappers");
     }
 }
