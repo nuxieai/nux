@@ -2112,6 +2112,59 @@ fn instance_overrides_refuse_invalid_targets_properties_animations_and_dynamic_c
         "hit",
         1,
     );
+
+    // 14. Round 4 regressions:
+    // (a) Wrapper `Wrap` sets `override "label" { font-weight=700 }` on `Para`, outer sets `Wrap font-family="Brand"`:
+    //     oversized Brand 700 face MUST be caught (`asset.too_large`).
+    {
+        let src = shell("font \"Brand\"\n  400 = \"assets/brand-regular.ttf\"\n  700 = \"assets/brand-bold.ttf\"\ncomponent Para\n  view\n    text font-size=16\n      text \"Lead \"\n      text \"Label\" id=\"label\"\ncomponent Wrap\n  view\n    Para\n      override \"label\"\n        font-weight=700\ncomponent Home\n  view\n    Wrap font-family=\"Brand\"");
+        let assets = [
+            primer_compile::Asset { path: "assets/brand-regular.ttf", kind: primer_compile::AssetKind::Font, bytes: 1024 },
+            primer_compile::Asset { path: "assets/brand-bold.ttf", kind: primer_compile::AssetKind::Font, bytes: 33_554_433 },
+        ];
+        let refusals = primer_compile::check_in(&[("main.pr", &src)], &assets, &[], "main")
+            .err()
+            .map(|r| r.refusals)
+            .unwrap_or_default();
+        assert_eq!(refusals.len(), 1, "expected 1 asset.too_large refusal for wrapper+outer combo, got: {refusals:#?}");
+        assert_eq!(refusals[0].id, "asset.too_large");
+    }
+    // (b) Partial run class `class=(bold ? Bold : Dim)` (Bold=700, Dim=color-only) under `Para font-family="Brand" font-weight=400`:
+    //     Bold branch still reaches oversized Brand 700 face (`asset.too_large`).
+    {
+        let src = shell("font \"Brand\"\n  400 = \"assets/brand-regular.ttf\"\n  700 = \"assets/brand-bold.ttf\"\nstyle Bold\n  font-weight=700\nstyle Dim\n  color=#666666\ncomponent Para\n  props\n    bold: boolean\n  view\n    text font-size=16\n      text \"Run\" class=(bold ? Bold : Dim)\ncomponent Home\n  state b = true\n  view\n    Para(bold=b) font-family=\"Brand\" font-weight=400");
+        let assets = [
+            primer_compile::Asset { path: "assets/brand-regular.ttf", kind: primer_compile::AssetKind::Font, bytes: 1024 },
+            primer_compile::Asset { path: "assets/brand-bold.ttf", kind: primer_compile::AssetKind::Font, bytes: 33_554_433 },
+        ];
+        let refusals = primer_compile::check_in(&[("main.pr", &src)], &assets, &[], "main")
+            .err()
+            .map(|r| r.refusals)
+            .unwrap_or_default();
+        assert_eq!(refusals.len(), 1, "expected 1 asset.too_large refusal for partial Bold branch, got: {refusals:#?}");
+        assert_eq!(refusals[0].id, "asset.too_large");
+    }
+    // (c) Runtime-guarded slot fill (`if n == 0 { text "Filled" }`) inside `Card press=hit` keeps the slot filled
+    //     so `Card`'s absent-slot `else { input }` is folded away -> CLEAN (no false `input.in_button`).
+    clean(&[(
+        "main.pr",
+        &shell("component Card\n  slot\n  state v = \"\"\n  action set_v(s: string)\n    v = s\n  view\n    box\n      if has_slot()\n        children\n      else\n        input value=v change=set_v label=\"Fallback\"\ncomponent Home\n  state n = 0\n  action hit\n    n = n + 1\n  view\n    Card press=hit\n      if n == 0\n        text \"Filled\""),
+    )]);
+    // (d) Overriding paragraph `font-family="Alt"` when a conditional run class sets `font-family="Brand"` on one
+    //     branch and inherits on the other refuses with `font.runs` instead of silently falling back to System.
+    {
+        let src = shell("font \"Brand\"\n  400 = \"assets/brand.ttf\"\nfont \"Alt\"\n  400 = \"assets/alt.ttf\"\nstyle BrandRun\n  font-family=\"Brand\"\nstyle PlainRun\n  color=#666666\ncomponent Para\n  props\n    b: boolean\n  view\n    text font-family=\"Brand\" font-size=16\n      text \"Mix\" class=(b ? BrandRun : PlainRun)\ncomponent Home\n  state flag = false\n  view\n    Para(b=flag) font-family=\"Alt\"");
+        let assets = [
+            primer_compile::Asset { path: "assets/brand.ttf", kind: primer_compile::AssetKind::Font, bytes: 1024 },
+            primer_compile::Asset { path: "assets/alt.ttf", kind: primer_compile::AssetKind::Font, bytes: 1024 },
+        ];
+        let refusals = primer_compile::check_in(&[("main.pr", &src)], &assets, &[], "main")
+            .err()
+            .map(|r| r.refusals)
+            .unwrap_or_default();
+        assert_eq!(refusals.len(), 1, "expected 1 font.runs refusal for mixed partial family, got: {refusals:#?}");
+        assert_eq!(refusals[0].id, "font.runs");
+    }
 }
 
 

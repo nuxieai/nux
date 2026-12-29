@@ -123,8 +123,8 @@ pub(crate) mod types;
 mod view;
 
 pub(crate) use look::{
-    StoredMove, expand_collapsed_shorthands, held as held_number, raw_border_widths_before_fold,
-    resolve_borders_and_shorthands, select_face, stored_move,
+    StoredMove, expand_collapsed_shorthands, fill_unset_shown, held as held_number,
+    raw_border_widths_before_fold, resolve_borders_and_shorthands, select_face, stored_move,
 };
 
 use std::cell::Cell;
