@@ -166,7 +166,15 @@ fn walk<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
             walk(index, out);
         }
         ExprKind::Call(Call::Function { arguments, .. }) => arguments.iter().for_each(|argument| walk(&argument.value, out)),
-        ExprKind::Call(Call::Shape { fields, .. }) => fields.iter().for_each(|field| walk(field, out)),
+        ExprKind::Call(Call::Shape { spread, fields, .. }) => {
+            if let Some(base) = spread.as_deref() {
+                walk(base, out);
+            }
+            fields
+                .iter()
+                .filter_map(primer_compile::checked::ShapeField::explicit)
+                .for_each(|field| walk(field, out));
+        }
         ExprKind::Call(
             Call::Env(_) | Call::Pending(_) | Call::Failed(_) | Call::Failure(_) | Call::ReadPending(_) | Call::ReadFailed(_) | Call::ReadFailure(_) | Call::Current(_),
         ) => {}
@@ -176,13 +184,30 @@ fn walk<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
             | Call::Problem { of, .. }
             | Call::BuiltinLength(of)
             | Call::BuiltinAbs(of)
+            | Call::BuiltinParseInt(of)
+            | Call::BuiltinParseNumber(of)
             | Call::BuiltinRound { value: of, .. }
             | Call::BuiltinSum { list: of, .. }
             | Call::BuiltinSortBy { list: of, .. },
         ) => walk(of, out),
-        ExprKind::Call(Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. }) => {
+        ExprKind::Call(Call::BuiltinParseDigits { text, width }) => {
+            walk(text, out);
+            walk(width, out);
+        }
+        ExprKind::Call(
+            Call::BuiltinMap { list, body, .. }
+            | Call::BuiltinFilter { list, body, .. }
+            | Call::BuiltinFind { list, body, .. }
+            | Call::BuiltinAny { list, body, .. }
+            | Call::BuiltinAll { list, body, .. }
+            | Call::BuiltinCount { list, body, .. },
+        ) => {
             walk(list, out);
             walk(body, out);
+        }
+        ExprKind::Call(Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value }) => {
+            walk(list, out);
+            walk(value, out);
         }
         ExprKind::Call(Call::Router(router)) => match router {
             primer_compile::checked::RouterCall::Path { values, .. } => values.iter().for_each(|value| walk(value, out)),

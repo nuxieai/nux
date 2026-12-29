@@ -4335,11 +4335,15 @@ impl<'a> Checker<'a> {
             );
             self.refuse(file, part.name.span, ids::PREVIEW_ATTRIBUTE, message, fix);
         }
+        if let Some(args) = &element.arguments {
+            self.refuse_spread_arguments(file, args, &format!("component `{tag}`"));
+        }
         let incomplete = self.incomplete_component(used);
         let written = element
             .arguments
             .iter() // unmetered: walked through `each` below
             .flatten()
+            .filter(|argument| argument.spread.is_none())
             .map(|argument| (argument.name.as_ref(), &argument.value, argument.span))
             .chain(element.attributes.iter().map(|attribute| (Some(&attribute.name), &attribute.value, attribute.span))); // unmetered: walked through `each` below
         let mut props = Vec::new();
@@ -7938,12 +7942,16 @@ impl<'a> Checker<'a> {
         };
         // A component the reader refused a line of may have had the prop
         // an attribute gives.
+        if let Some(args) = &element.arguments {
+            self.refuse_spread_arguments(file, args, &format!("component `{}`", name.text));
+        }
         let incomplete = self.incomplete_component(used);
         let one_root = self.use_has_one_root(used);
         let written = element
             .arguments
             .iter() // unmetered: walked through `each` below
             .flatten()
+            .filter(|argument| argument.spread.is_none())
             .map(|argument| (argument.name.as_ref(), &argument.value, argument.span))
             .chain(element.attributes.iter().map(|attribute| (Some(&attribute.name), &attribute.value, attribute.span))); // unmetered: walked through `each` below
         let mut props = Vec::new();
@@ -8336,9 +8344,14 @@ impl<'a> Checker<'a> {
                     work.push((index, outer_span));
                     work.push((of, outer_span));
                 }
-                Kind::Call(Call::Shape { fields, .. }) => {
+                Kind::Call(Call::Shape { spread, fields, .. }) => {
                     for field in self.meter.each(fields.iter().rev()) {
-                        work.push((field, outer_span));
+                        if let crate::checked::ShapeField::Explicit(expr) = field {
+                            work.push((expr, outer_span));
+                        }
+                    }
+                    if let Some(base) = spread.as_deref() {
+                        work.push((base, outer_span));
                     }
                 }
                 Kind::Call(Call::Function { arguments, .. }) => {
@@ -8366,8 +8379,19 @@ impl<'a> Checker<'a> {
                     work.push((width, outer_span));
                     work.push((text, outer_span));
                 }
-                Kind::Call(Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. }) => {
+                Kind::Call(
+                    Call::BuiltinMap { list, body, .. }
+                    | Call::BuiltinFilter { list, body, .. }
+                    | Call::BuiltinFind { list, body, .. }
+                    | Call::BuiltinAny { list, body, .. }
+                    | Call::BuiltinAll { list, body, .. }
+                    | Call::BuiltinCount { list, body, .. },
+                ) => {
                     work.push((body, outer_span));
+                    work.push((list, outer_span));
+                }
+                Kind::Call(Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value }) => {
+                    work.push((value, outer_span));
                     work.push((list, outer_span));
                 }
                 Kind::Call(Call::Router(_)) => return report("a state"),

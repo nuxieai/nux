@@ -3108,3 +3108,146 @@ component DualHost
     let heavy_failures: Vec<String> = heavy_tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
     assert!(passed(&heavy_tested), "heavy icon subtree failures:\n{}", heavy_failures.join("\n\n"));
 }
+
+#[test]
+fn wave_a1_collections_open_match_and_spread_execute_end_to_end() {
+    let main_pr = r#"routes nav
+  home "/"
+
+event client opened()
+
+shape Profile
+  id: string
+  name: string
+  age: number
+
+shape Overview
+  mrr: number
+  churn: number
+  internal_only: string
+
+shape Summary
+  mrr: number
+  churn: number
+  status: string
+  tier: string = "standard"
+
+component App
+  state count = 0
+  state nums: number[] = [1, 2, 2, 3]
+  state tier: string = "trial"
+  state code: number = -0.0
+  state profile = Profile(..Profile(id="1", name="Old", age=28), name="Ada")
+  state ov = Overview(mrr=500, churn=1, internal_only="skip")
+  derive all = true
+
+  derive summary = Summary(..ov, status=match tier { case "free", "trial" => "starter", case _ => "paid" })
+  derive has_two = contains(nums, 2)
+  derive two_count = count(nums, x => x == 2)
+  derive any_gt_2 = any(nums, x => x > 2)
+  derive all_pos = all(nums, x => x > 0)
+  derive first_gt_1 = find(nums, x => x > 1) ?? -1
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("home"))
+
+  action remove
+    nums = remove(nums, 2)
+    profile = Profile(..profile, name="Levi")
+    tier = "enterprise"
+    code = 404
+    match code
+      case 0
+      case 404, 500
+        count = count + 1
+      case _
+        count = count + 10
+
+  view
+    for e in stack(nav) key=e.id
+      Screen(
+        tier=tier,
+        code=code,
+        profile_name=profile.name,
+        profile_age=profile.age,
+        summary_mrr=summary.mrr,
+        summary_status=summary.status,
+        summary_tier=summary.tier,
+        two_count=two_count,
+        first_gt_1=first_gt_1,
+        has_two=has_two,
+        any_gt_2=any_gt_2,
+        all_pos=all_pos,
+        on_go=remove
+      )
+
+component Screen
+  props
+    tier: string
+    code: number
+    profile_name: string
+    profile_age: number
+    summary_mrr: number
+    summary_status: string
+    summary_tier: string
+    two_count: number
+    first_gt_1: number
+    has_two: boolean
+    any_gt_2: boolean
+    all_pos: boolean
+    on_go: action
+  view
+    column
+      match tier
+        case "free", "trial" => text "Starter View" id="tier_starter"
+        case "pro", "enterprise" => text "Paid View" id="tier_paid"
+        case _ => text "Other View" id="tier_other"
+      match code
+        case 0 => text "Zero" id="code_zero"
+        case 404, 500 => text "Error" id="code_err"
+        case _ => text "Other" id="code_other"
+      text `${profile_name}:${profile_age}` id="profile"
+      text `${summary_mrr}:${summary_status}:${summary_tier}` id="summary"
+      text `${two_count}:${first_gt_1}:${has_two ? "y" : "n"}:${any_gt_2 ? "y" : "n"}:${all_pos ? "y" : "n"}` id="stats"
+      button id="go" press=on_go
+        text "Go"
+"#;
+    let test_pr = r#"test "wave A1 end-to-end collections, open-value match, and shape spread"
+  event opened
+  expect has "tier_starter"
+  expect missing "tier_paid"
+  expect has "code_zero"
+  expect missing "code_err"
+  expect text "profile" == "Ada:28"
+  expect text "summary" == "500:starter:standard"
+  expect text "stats" == "2:2:y:y:y"
+  tap "go"
+  expect has "tier_paid"
+  expect missing "tier_starter"
+  expect has "code_err"
+  expect missing "code_zero"
+  expect text "profile" == "Levi:28"
+  expect text "summary" == "500:paid:standard"
+  expect text "stats" == "0:3:n:y:y"
+  expect state count == 0
+  tap "go"
+  expect state count == 1
+"#;
+    let files = [("main.pr", main_pr), ("main.test.pr", test_pr)];
+    let built = match compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(b) => b,
+        Compiled::Refused(r) => panic!("Wave A1 end-to-end fixture refused:\n{}", r.text(&files)),
+    };
+    let tested = test_folder(&built, &files, "wave-a1-e2e");
+    let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&tested), "Wave A1 end-to-end failures:\n{}", failures.join("\n\n"));
+}

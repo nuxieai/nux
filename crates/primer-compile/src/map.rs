@@ -2077,12 +2077,19 @@ fn preview_literal_depth(program: &Checked, written: &syn::Expr, checked: &Expr,
             arg.name.is_none() && preview_literal_depth(program, &arg.value, inner, next)
         }
         syn::ExprKind::Call { arguments, .. } => {
-            let ExprKind::Call(crate::checked::Call::Shape { shape, fields }) = &checked_unwrapped.kind else { return false };
+            let ExprKind::Call(crate::checked::Call::Shape { shape, spread, fields }) = &checked_unwrapped.kind else { return false };
+            if spread.is_some() {
+                return false;
+            }
             let Some(decl) = program.shapes.get(shape.0) else { return false };
             arguments.iter().all(|arg| {
                 let Some(arg_name) = &arg.name else { return false };
                 let Some(idx) = decl.fields.iter().position(|f| f.name.text == arg_name.text) else { return false };
-                fields.get(idx).is_some_and(|checked_field| preview_literal_depth(program, &arg.value, checked_field, next))
+                matches!(
+                    fields.get(idx),
+                    Some(crate::checked::ShapeField::Explicit(checked_field))
+                        if preview_literal_depth(program, &arg.value, checked_field, next)
+                )
             })
         }
         _ => false,

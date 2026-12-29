@@ -4,6 +4,39 @@ use crate::refusals::File;
 
 use super::Program;
 
+/// Bounded collection primitives, open-value `match`, and `..base` shape spread.
+pub(super) const COLLECTIONS_AND_SPREAD: Program = Program {
+    files: &[File {
+        path: "main.pr",
+        text: "\
+shape Profile
+  name: string
+  score: number
+
+event client opened()
+
+component App
+  state scores: number[] = [1, 2, 3]
+  state profile = Profile(name=\"Ada\", score=1)
+  derive hit = find(scores, n => n > 1) ?? 0
+  derive has_high = any(scores, n => n > 2)
+  derive all_pos = all(scores, n => n > 0)
+  derive high_count = count(scores, n => n >= 2)
+  derive has_two = contains(scores, 2)
+  derive without_two = remove(scores, 2)
+  derive renamed = Profile(..profile, name=\"Grace\")
+  derive tier = match high_count { case 0 => \"none\", case 1, 2 => \"few\", case _ => \"many\" }
+  on opened
+    done
+  action done
+    exit
+",
+    }],
+    root: "main",
+    assets: &[],
+    drawings: &[],
+};
+
 /// Structural `type` aliases, exhaustive enum `match`, and `?.` / `??`.
 pub(super) const TYPE_ALIASES_AND_COALESCE: Program = Program {
     files: &[File {

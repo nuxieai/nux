@@ -969,6 +969,7 @@ fn hash_arguments(h: &mut Fnv64, arguments: &[Argument]) {
             }
             None => h.bool(false),
         }
+        h.bool(arg.spread.is_some());
         hash_expr(h, &arg.value);
     }
 }

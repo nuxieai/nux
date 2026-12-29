@@ -255,6 +255,7 @@ pub(crate) mod internal {
     pub(crate) use super::marks::PLUS;
     pub(crate) use super::marks::QUOTE;
     pub(crate) use super::marks::REST;
+    pub(crate) use super::marks::SPREAD;
     pub(crate) use super::marks::TEMPLATE;
     pub(crate) use super::marks::TEMPLATE_VALUE;
     pub(crate) use super::marks::TEMPLATE_VALUE_CLOSE;

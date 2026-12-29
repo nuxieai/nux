@@ -187,21 +187,21 @@ fn the_deepest_trees_the_reader_allows() {
 
 /// A `match` with ten thousand cases, in an action, in the steps of a send
 /// and in a view: its cases are one flat list, read on a small stack, and
-/// the `match` is refused once for choosing by a number, not a value that
-/// may be `none`.
+/// the `match` is refused once for choosing by a duration, not an option,
+/// enum, string, or number.
 #[test]
 fn a_match_of_very_many_cases_is_flat() {
     let count = 10_000;
-    let writes: String = (0..count).map(|i| format!("      {i} -> n = {i}\n")).collect();
-    let action = format!("component App\n  state n = 0\n  action a\n    match n\n{writes}      else -> n = 0\n");
+    let writes: String = (0..count).map(|i| format!("      k -> n = {i}\n")).collect();
+    let action = format!("component App\n  state d = 0s\n  derive k = 0s\n  state n = 0\n  action a\n    match d\n{writes}      else -> n = 0\n");
     let refusals = checked_on_a_small_stack(256 << 10, vec![("main.pr".to_string(), action)]);
     assert_eq!(refusals.iter().map(|refusal| refusal.id).collect::<Vec<_>>(), ["match.subject"], "{refusals:#?}");
-    let tells: String = (0..count).map(|i| format!("    {i} -> told(n={i})\n")).collect();
-    let steps = format!("send told(n: number)  needs server\nsend note(n: number)  needs server\n  match n\n{tells}    else -> told(n=0)\ncomponent App\n");
+    let tells: String = (0..count).map(|i| format!("    k -> told(n={i})\n")).collect();
+    let steps = format!("derive k = 0s\nsend told(n: number)  needs server\nsend note(d: duration)  needs server\n  match d\n{tells}    else -> told(n=0)\ncomponent App\n");
     let refusals = checked_on_a_small_stack(256 << 10, vec![("main.pr".to_string(), steps)]);
     assert_eq!(refusals.iter().map(|refusal| refusal.id).collect::<Vec<_>>(), ["match.subject"], "{refusals:#?}");
-    let shows: String = (0..count).map(|i| format!("        {i} -> text \"{i}\"\n")).collect();
-    let view = format!("component App\n  state n = 0\n\ncomponent Many\n  state n = 0\n  view\n    column\n      match n\n{shows}        else -> text \"many\"\n");
+    let shows: String = (0..count).map(|i| format!("        k -> text \"{i}\"\n")).collect();
+    let view = format!("component App\n  state n = 0\n\ncomponent Many\n  state d = 0s\n  derive k = 0s\n  view\n    column\n      match d\n{shows}        else -> text \"many\"\n");
     let refusals = checked_on_a_small_stack(256 << 10, vec![("main.pr".to_string(), view)]);
     assert_eq!(refusals.iter().map(|refusal| refusal.id).collect::<Vec<_>>(), ["match.subject"], "{refusals:#?}");
 }

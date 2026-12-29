@@ -68,6 +68,13 @@ pub(crate) const BUILTIN_LENGTH: &str = "length";
 pub(crate) const BUILTIN_ABS: &str = "abs";
 pub(crate) const BUILTIN_MAP: &str = "map";
 pub(crate) const BUILTIN_FILTER: &str = "filter";
+/// Bounded collection primitives (compile-only).
+pub(crate) const BUILTIN_FIND: &str = "find";
+pub(crate) const BUILTIN_ANY: &str = "any";
+pub(crate) const BUILTIN_ALL: &str = "all";
+pub(crate) const BUILTIN_COUNT: &str = "count";
+pub(crate) const BUILTIN_CONTAINS: &str = "contains";
+pub(crate) const BUILTIN_REMOVE: &str = "remove";
 /// Pure operation-only expression helpers lowered directly to bounded operation IR.
 pub(crate) const BUILTIN_ROUND: &str = "round";
 pub(crate) const BUILTIN_SUM: &str = "sum";

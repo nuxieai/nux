@@ -2958,11 +2958,8 @@ fn case_forms() -> Vec<Row> {
 fn subject_rows() -> Vec<Row> {
     let mut rows = Vec::new();
     let values: &[(&str, &str, &str)] = &[
-        ("text", "match note\n      \"a\" -> 1\n      else -> 2", "note == \"a\" ? 1 : 2"),
-        ("a number", "match n\n      1 -> 1\n      else -> 2", "n == 1 ? 1 : 2"),
         ("a boolean", "match flag\n      true -> 1\n      false -> 2", "flag ? 1 : 2"),
         ("a boolean, `else` for `false`", "match flag\n      true -> 1\n      else -> 2", "flag ? 1 : 2"),
-        ("text, an `else` first", "match note\n      else -> 1\n      \"a\" -> 2", "note == \"a\" ? 2 : 1"),
         ("a boolean, one case", "match flag\n      true -> 1", "flag ? 1 : 2"),
     ];
     for (what, wrong, way) in values {
@@ -2976,18 +2973,6 @@ fn subject_rows() -> Vec<Row> {
         ("a boolean", "match flag\n      true -> n = 1\n      false -> n = 2", "if flag\n      n = 1\n    else\n      n = 2"),
         ("a boolean, `true` alone", "match flag\n      true -> n = 1", "if flag\n      n = 1"),
         ("a boolean, `false` alone", "match flag\n      false -> n = 2", "if not flag\n      n = 2"),
-        ("text, one case", "match note\n      \"a\" -> n = 1", "if note == \"a\"\n      n = 1"),
-        ("text, two cases and no `else`", "match note\n      \"a\" -> n = 1\n      \"b\" -> n = 2", "if note == \"a\"\n      n = 1\n    else if note == \"b\"\n      n = 2"),
-        (
-            "text, three cases and an `else`",
-            "match note\n      \"a\" -> n = 1\n      \"b\" -> n = 2\n      else -> n = 3",
-            "if note == \"a\"\n      n = 1\n    else if note == \"b\"\n      n = 2\n    else\n      n = 3",
-        ),
-        (
-            "text, three cases and no `else`",
-            "match note\n      \"a\" -> n = 1\n      \"b\" -> n = 2\n      \"c\" -> n = 3",
-            "if note == \"a\"\n      n = 1\n    else if note == \"b\"\n      n = 2\n    else if note == \"c\"\n      n = 3",
-        ),
     ];
     for (what, wrong, way) in lines {
         rows.push(
@@ -2996,21 +2981,21 @@ fn subject_rows() -> Vec<Row> {
                 .or(&[(&format!("    {wrong}\n"), &format!("    {way}\n"))]),
         );
     }
-    let noted = ("  action pick\n", "  state note = \"a\"\n  action pick\n");
+    let noted = ("  action pick\n", "  state active = true\n  action pick\n");
     rows.push(
-        Row::main("match.subject", base(&[noted, (CARD_VIEW, "  view\n    match note\n      \"a\" -> text \"A\"\n      else -> text \"Other\"\n")]))
-            .what("elements chosen by text")
+        Row::main("match.subject", base(&[noted, (CARD_VIEW, "  view\n    match active\n      true -> text \"A\"\n      else -> text \"Other\"\n")]))
+            .what("elements chosen by boolean")
             .or(&[(
-                "    match note\n      \"a\" -> text \"A\"\n      else -> text \"Other\"\n",
-                "    if note == \"a\"\n      text \"A\"\n    else\n      text \"Other\"\n",
+                "    match active\n      true -> text \"A\"\n      else -> text \"Other\"\n",
+                "    if active\n      text \"A\"\n    else\n      text \"Other\"\n",
             )]),
     );
     rows.push(
-        Row::main("match.subject", base(&[noted, ("      text title\n", "      text id=\"sized\"\n        match note\n          \"a\" -> \"A\"\n          else -> \"Other\"\n")]))
-            .what("values a view's cases give, chosen by text")
+        Row::main("match.subject", base(&[noted, ("      text title\n", "      text id=\"sized\"\n        match active\n          true -> \"A\"\n          else -> \"Other\"\n")]))
+            .what("values a view's cases give, chosen by boolean")
             .or(&[(
-                "      text id=\"sized\"\n        match note\n          \"a\" -> \"A\"\n          else -> \"Other\"\n",
-                "      text (note == \"a\" ? \"A\" : \"Other\") id=\"sized\"\n",
+                "      text id=\"sized\"\n        match active\n          true -> \"A\"\n          else -> \"Other\"\n",
+                "      text (active ? \"A\" : \"Other\") id=\"sized\"\n",
             )]),
     );
     rows

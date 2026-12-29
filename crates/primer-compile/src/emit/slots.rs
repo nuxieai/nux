@@ -884,8 +884,11 @@ fn charge_expr_clone(meter: &Meter, root: &Expr) -> bool {
                         stack.push(&arg.value);
                     }
                 }
-                Call::Shape { fields, .. } => {
-                    stack.extend(meter.each(fields));
+                Call::Shape { spread, fields, .. } => {
+                    if let Some(base) = spread.as_deref() {
+                        stack.push(base);
+                    }
+                    stack.extend(meter.each(fields).filter_map(crate::checked::ShapeField::explicit));
                 }
                 Call::Since(of)
                 | Call::Valid { of, .. }
@@ -903,9 +906,18 @@ fn charge_expr_clone(meter: &Meter, root: &Expr) -> bool {
                     stack.push(text);
                     stack.push(width);
                 }
-                Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. } => {
+                Call::BuiltinMap { list, body, .. }
+                | Call::BuiltinFilter { list, body, .. }
+                | Call::BuiltinFind { list, body, .. }
+                | Call::BuiltinAny { list, body, .. }
+                | Call::BuiltinAll { list, body, .. }
+                | Call::BuiltinCount { list, body, .. } => {
                     stack.push(list);
                     stack.push(body);
+                }
+                Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value } => {
+                    stack.push(list);
+                    stack.push(value);
                 }
                 Call::Router(RouterCall::Path { values, .. }) => {
                     stack.extend(meter.each(values));
@@ -2628,10 +2640,15 @@ impl<'a> Capture<'a> {
                     }
                     changed
                 }
-                Call::Shape { fields, .. } => {
+                Call::Shape { spread, fields, .. } => {
                     let mut changed = false;
+                    if let Some(base) = spread.as_deref_mut() {
+                        changed |= self.rewrite_expr(base);
+                    }
                     for field in self.meter.each(fields.iter_mut()) {
-                        changed |= self.rewrite_expr(field);
+                        if let crate::checked::ShapeField::Explicit(expr) = field {
+                            changed |= self.rewrite_expr(expr);
+                        }
                     }
                     changed
                 }
@@ -2650,13 +2667,23 @@ impl<'a> Capture<'a> {
                     let c2 = self.rewrite_expr(width);
                     c1 || c2
                 }
-                Call::BuiltinMap { list, item_id, body } | Call::BuiltinFilter { list, item_id, body } => {
+                Call::BuiltinMap { list, item_id, body }
+                | Call::BuiltinFilter { list, item_id, body }
+                | Call::BuiltinFind { list, item_id, body }
+                | Call::BuiltinAny { list, item_id, body }
+                | Call::BuiltinAll { list, item_id, body }
+                | Call::BuiltinCount { list, item_id, body } => {
                     let c1 = self.rewrite_expr(list);
                     let bound = self.bound_matched.insert(*item_id);
                     let c2 = self.rewrite_expr(body);
                     if bound {
                         self.bound_matched.remove(item_id);
                     }
+                    c1 || c2
+                }
+                Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value } => {
+                    let c1 = self.rewrite_expr(list);
+                    let c2 = self.rewrite_expr(value);
                     c1 || c2
                 }
                 Call::Router(router) => match router {

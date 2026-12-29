@@ -1179,3 +1179,66 @@ component Grid
         "expected call with parenthesized expression arg to stay 1-per-line:\n{fmt_mixed}"
     );
 }
+
+#[test]
+fn wave_a1_formats_open_match_or_patterns_shape_spread_and_collections_idempotently() {
+    let src = "\
+shape Profile
+  id: string
+  name: string
+  bio: string
+  role: string
+
+shape Overview
+  mrr: number
+  churn: number
+  retention: number
+
+shape RevenueHealthSummary
+  mrr: number
+  churn: number
+  retention: number
+  status: string
+  banner: string
+
+event client opened()
+
+component App
+  state profile = Profile(id=\"1\", name=\"Ada\", bio=\"hello\", role=\"admin\")
+  state ov = Overview(mrr=100, churn=1, retention=99)
+  state nums = [1, 2, 3, 2]
+  state code = \"a\"
+  state n = -1
+  derive m1 = match code { case \"a\", \"b\" => 1, case _ => 2 }
+  derive m2 = match n { case -1, -2 => \"neg\", case _ => \"ok\" }
+  derive updated = Profile(.. profile, name = \"Levi\")
+  derive summary = RevenueHealthSummary(.. ov, status=\"healthy\", banner=\"All revenue health metrics are looking great this quarter\")
+  derive has_two = contains(nums, 2)
+  derive kept = remove(nums, 2)
+  derive any_big = any(nums, x => x > 2)
+  derive all_pos = all(nums, x => x > 0)
+  derive cnt = count(nums, x => x == 2)
+  derive first_big = find(nums, x => x > 2)
+  on opened
+    noop
+  action noop
+    profile = Profile(..profile, name=\"Next\")
+";
+    let formatted = assert_idempotent_and_compile_equivalent(src);
+    assert!(
+        formatted.contains("  derive m1 = match code { case \"a\", \"b\" => 1, case _ => 2 }\n"),
+        "expected braced open-value match with OR pattern to remain intact without premature comma split:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("  derive m2 = match n { case -1, -2 => \"neg\", case _ => \"ok\" }\n"),
+        "expected braced negative-number OR match to remain intact:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("  derive updated = Profile(..profile, name=\"Levi\")\n"),
+        "expected tight `..profile` with no space after `..`:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("..ov,"),
+        "expected tight `..ov` inside wrapped cross-shape projection:\n{formatted}"
+    );
+}

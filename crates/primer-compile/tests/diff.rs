@@ -1635,3 +1635,91 @@ component Screen
     );
 }
 
+#[test]
+fn wave_a1_open_match_and_shape_spread_semantic_diff() {
+    // 1. Refactoring explicit field copying to cross-shape `..ov` spread gives an EMPTY semantic diff.
+    let explicit_copy = r#"
+shape Overview
+  mrr: number
+  churn: number
+  extra: string
+
+shape Summary
+  mrr: number
+  churn: number
+  status: string
+  tier: string = "standard"
+
+send report(summary: Summary)  needs client
+
+event client ping()
+
+component App
+  state ov = Overview(mrr=100, churn=2, extra="x")
+  on ping
+    update
+  action update
+    report(summary=Summary(mrr=ov.mrr, churn=ov.churn, status="ok", tier="standard"))
+"#;
+    let spread_copy = explicit_copy.replace(
+        "report(summary=Summary(mrr=ov.mrr, churn=ov.churn, status=\"ok\", tier=\"standard\"))",
+        "report(summary=Summary(..ov, status=\"ok\"))",
+    );
+    let b = check_ok(&[("main.pr", explicit_copy)]);
+    let a = check_ok(&[("main.pr", &spread_copy)]);
+    let diff = diff_programs(&b, &a);
+    assert!(
+        diff.is_empty(),
+        "refactoring explicit field copy to `..ov` spread must produce an empty semantic diff:\n{}",
+        diff.text()
+    );
+
+    // 2. Schema evolution adding a newly matching field `tier` to source `Overview`
+    //    (replacing destination default `"standard"` with `ov.tier`) MUST surface in diff!
+    let evolved = spread_copy
+        .replace("  extra: string\n", "  extra: string\n  tier: string\n")
+        .replace(
+            "state ov = Overview(mrr=100, churn=2, extra=\"x\")",
+            "state ov = Overview(mrr=100, churn=2, extra=\"x\", tier=\"pro\")",
+        );
+    let e = check_ok(&[("main.pr", &evolved)]);
+    let evo_diff = diff_programs(&a, &e);
+    assert!(
+        !evo_diff.is_empty(),
+        "schema evolution causing `..ov` to copy newly matching `tier` field must surface in semantic diff"
+    );
+
+    // 3. Open-value match normalizes OR-arm ordering and `-0.0` == `0.0`, while detecting arm changes.
+    let match_a = r#"
+event client ping()
+component App
+  state tier = "pro"
+  state code = 0
+  state out = ""
+  on ping
+    classify
+  action classify
+    match tier
+      case "a", "b"
+        out = match code { case 0 => "zero", case _ => "other" }
+      case _
+        out = "fallback"
+"#;
+    let match_b = match_a
+        .replace("case \"a\", \"b\"", "case \"b\", \"a\"")
+        .replace("case 0 => \"zero\"", "case -0.0 => \"zero\"");
+    let match_c = match_a.replace("case \"a\", \"b\"", "case \"a\", \"c\"");
+    let ma = check_ok(&[("main.pr", match_a)]);
+    let mb = check_ok(&[("main.pr", &match_b)]);
+    let mc = check_ok(&[("main.pr", &match_c)]);
+    assert!(
+        diff_programs(&ma, &mb).is_empty(),
+        "reordering OR literals and `-0.0` vs `0` must be semantically equivalent:\n{}",
+        diff_programs(&ma, &mb).text()
+    );
+    assert!(
+        !diff_programs(&ma, &mc).is_empty(),
+        "changing matched string literal must surface in semantic diff"
+    );
+}
+

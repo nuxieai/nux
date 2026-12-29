@@ -108,6 +108,16 @@ mod tag {
     pub(super) const BUILTIN_PARSE_DIGITS: u8 = 71;
     pub(super) const BUILTIN_PARSE_INT: u8 = 72;
     pub(super) const BUILTIN_PARSE_NUMBER: u8 = 73;
+    pub(super) const SHAPE_EXPLICIT: u8 = 74;
+    pub(super) const SHAPE_COPIED: u8 = 75;
+    pub(super) const BUILTIN_FIND: u8 = 76;
+    pub(super) const BUILTIN_ANY: u8 = 77;
+    pub(super) const BUILTIN_ALL: u8 = 78;
+    pub(super) const BUILTIN_COUNT: u8 = 79;
+    pub(super) const BUILTIN_CONTAINS: u8 = 80;
+    pub(super) const BUILTIN_REMOVE: u8 = 81;
+    pub(super) const CASE_TEXT: u8 = 82;
+    pub(super) const CASE_NUMBER: u8 = 83;
 }
 
 fn put(out: &mut Vec<u8>, tag: u8) {
@@ -344,12 +354,29 @@ impl<'p> Emit<'p> {
                 Call::Function { function, arguments, .. } => {
                     self.call_into(out, function.0, arguments, component);
                 }
-                Call::Shape { shape, fields } => {
+                Call::Shape { shape, spread, fields } => {
                     put(out, tag::SHAPE);
                     id(out, shape.0);
+                    match spread {
+                        Some(base) => {
+                            put(out, 1);
+                            self.structure(out, base, component);
+                        }
+                        None => put(out, 0),
+                    }
                     id(out, fields.len());
-                    for value in self.m().each(fields) {
-                        self.structure(out, value, component);
+                    for field in self.m().each(fields) {
+                        match field {
+                            crate::checked::ShapeField::Explicit(value) => {
+                                put(out, tag::SHAPE_EXPLICIT);
+                                self.structure(out, value, component);
+                            }
+                            crate::checked::ShapeField::Copied { src_shape, src_index, .. } => {
+                                put(out, tag::SHAPE_COPIED);
+                                id(out, src_shape.0);
+                                id(out, *src_index);
+                            }
+                        }
                     }
                 }
                 Call::Pending(mutation) => {
@@ -422,6 +449,44 @@ impl<'p> Emit<'p> {
                     self.case_names.borrow_mut().push(*item_id);
                     self.structure(out, body, component);
                     self.case_names.borrow_mut().pop();
+                }
+                Call::BuiltinFind { list, item_id, body } => {
+                    put(out, tag::BUILTIN_FIND);
+                    self.structure(out, list, component);
+                    self.case_names.borrow_mut().push(*item_id);
+                    self.structure(out, body, component);
+                    self.case_names.borrow_mut().pop();
+                }
+                Call::BuiltinAny { list, item_id, body } => {
+                    put(out, tag::BUILTIN_ANY);
+                    self.structure(out, list, component);
+                    self.case_names.borrow_mut().push(*item_id);
+                    self.structure(out, body, component);
+                    self.case_names.borrow_mut().pop();
+                }
+                Call::BuiltinAll { list, item_id, body } => {
+                    put(out, tag::BUILTIN_ALL);
+                    self.structure(out, list, component);
+                    self.case_names.borrow_mut().push(*item_id);
+                    self.structure(out, body, component);
+                    self.case_names.borrow_mut().pop();
+                }
+                Call::BuiltinCount { list, item_id, body } => {
+                    put(out, tag::BUILTIN_COUNT);
+                    self.structure(out, list, component);
+                    self.case_names.borrow_mut().push(*item_id);
+                    self.structure(out, body, component);
+                    self.case_names.borrow_mut().pop();
+                }
+                Call::BuiltinContains { list, value } => {
+                    put(out, tag::BUILTIN_CONTAINS);
+                    self.structure(out, list, component);
+                    self.structure(out, value, component);
+                }
+                Call::BuiltinRemove { list, value } => {
+                    put(out, tag::BUILTIN_REMOVE);
+                    self.structure(out, list, component);
+                    self.structure(out, value, component);
                 }
                 Call::BuiltinRound { value: of, .. }
                 | Call::BuiltinSum { list: of, .. }
@@ -517,6 +582,21 @@ impl<'p> Emit<'p> {
                             id(out, values.len());
                             for &v in self.m().each(values) {
                                 id(out, v);
+                            }
+                        }
+                        Pattern::Text(values) => {
+                            put(out, tag::CASE_TEXT);
+                            id(out, values.len());
+                            for v in self.m().each(values) {
+                                text(out, v);
+                            }
+                        }
+                        Pattern::Number(values) => {
+                            put(out, tag::CASE_NUMBER);
+                            id(out, values.len());
+                            for &v in self.m().each(values) {
+                                let canonical = if v == 0.0 { 0.0 } else { v };
+                                out.extend_from_slice(&canonical.to_bits().to_le_bytes());
                             }
                         }
                     }

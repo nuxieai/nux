@@ -770,18 +770,26 @@ impl<'p> Emit<'p> {
             ExprKind::Unwrap(inner) | ExprKind::As(inner) => self.print(out, inner, component),
             ExprKind::Call(call) => match call {
                 Call::Function { function, arguments, .. } => self.call_text(out, function.0, arguments, component),
-                Call::Shape { shape, fields } => {
+                Call::Shape { shape, spread, fields } => {
                     let Some(declared) = program.shapes.get(shape.0) else { return };
                     out.push_str(&declared.name.text);
                     out.push_str(words::OPEN);
-                    for (index, (field, value)) in self.m().each(declared.fields.iter().zip(fields).enumerate()) {
-                        if index > 0 {
+                    let mut wrote = false;
+                    if let Some(base) = spread.as_deref() {
+                        out.push_str(words::SPREAD);
+                        self.print(out, base, component);
+                        wrote = true;
+                    }
+                    for (field, value) in self.m().each(declared.fields.iter().zip(fields)) {
+                        let crate::checked::ShapeField::Explicit(expr) = value else { continue };
+                        if wrote {
                             out.push_str(words::COMMA);
                             out.push(' ');
                         }
                         out.push_str(&field.name.text);
                         out.push_str(words::EQUALS);
-                        self.print(out, value, component);
+                        self.print(out, expr, component);
+                        wrote = true;
                     }
                     out.push_str(words::CLOSE);
                 }
@@ -843,6 +851,12 @@ impl<'p> Emit<'p> {
                 | Call::BuiltinAbs(_)
                 | Call::BuiltinMap { .. }
                 | Call::BuiltinFilter { .. }
+                | Call::BuiltinFind { .. }
+                | Call::BuiltinAny { .. }
+                | Call::BuiltinAll { .. }
+                | Call::BuiltinCount { .. }
+                | Call::BuiltinContains { .. }
+                | Call::BuiltinRemove { .. }
                 | Call::BuiltinRound { .. }
                 | Call::BuiltinSum { .. }
                 | Call::BuiltinSortBy { .. } => out.push_str(words::REST),
@@ -906,10 +920,14 @@ impl<'p> Emit<'p> {
                     match &case.pattern {
                         Pattern::None | Pattern::NotGiven => out.push_str(words::NONE),
                         Pattern::Else => {
-                            out.push_str(words::SOME);
-                            out.push_str(words::OPEN);
-                            out.push_str(words::REST);
-                            out.push_str(words::CLOSE);
+                            if matches!(value.ty, crate::checked::Ty::Optional(_)) {
+                                out.push_str(words::SOME);
+                                out.push_str(words::OPEN);
+                                out.push_str(words::REST);
+                                out.push_str(words::CLOSE);
+                            } else {
+                                out.push('_');
+                            }
                         }
                         Pattern::Enum { of, values } => {
                             let members = self.program.members(*of);
@@ -920,6 +938,26 @@ impl<'p> Emit<'p> {
                                 }
                                 let shown = members.get(v).and_then(|m| words::quoted(m)).unwrap_or_else(|| words::REST.to_string());
                                 out.push_str(&shown);
+                            }
+                        }
+                        Pattern::Text(values) => {
+                            for (vi, v) in self.m().each(values.iter().enumerate()) {
+                                if vi > 0 {
+                                    out.push_str(words::COMMA);
+                                    out.push(' ');
+                                }
+                                let shown = words::quoted(v).unwrap_or_else(|| words::REST.to_string());
+                                out.push_str(&shown);
+                            }
+                        }
+                        Pattern::Number(values) => {
+                            for (vi, &v) in self.m().each(values.iter().enumerate()) {
+                                if vi > 0 {
+                                    out.push_str(words::COMMA);
+                                    out.push(' ');
+                                }
+                                let canonical = if v == 0.0 { 0.0 } else { v };
+                                out.push_str(&canonical.to_string());
                             }
                         }
                     }

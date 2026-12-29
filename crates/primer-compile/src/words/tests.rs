@@ -244,7 +244,23 @@ const REQUESTS: &[&str] = &[EXIT];
 const VALUE_NAMES: &[&str] = &[EXIT, SINCE];
 /// The value words that are words only when called: a declared name
 /// may share their spelling.
-const CALLED_NAMES: &[&str] = &[PENDING, FAILED, FAILURE, CURRENT, VALID, PROBLEM, PARSE_DIGITS, PARSE_INT, PARSE_NUMBER];
+const CALLED_NAMES: &[&str] = &[
+    PENDING,
+    FAILED,
+    FAILURE,
+    CURRENT,
+    VALID,
+    PROBLEM,
+    PARSE_DIGITS,
+    PARSE_INT,
+    PARSE_NUMBER,
+    app::BUILTIN_FIND,
+    app::BUILTIN_ANY,
+    app::BUILTIN_ALL,
+    app::BUILTIN_COUNT,
+    app::BUILTIN_CONTAINS,
+    app::BUILTIN_REMOVE,
+];
 /// The rules a shape's field takes after its type.
 const RULE_NAMES: &[&str] = &[REQUIRED, MIN, MAX, FORMAT];
 /// The router's functions, words only when called.
@@ -355,6 +371,9 @@ impl Found {
         for argument in arguments {
             if argument.name.is_some() {
                 self.at(EQUALS, Place::Mark);
+            }
+            if argument.spread.is_some() {
+                self.at(SPREAD, Place::Mark);
             }
             self.value(&argument.value);
         }

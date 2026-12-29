@@ -353,7 +353,16 @@ impl Expr {
             }
             ExprKind::Call(call) => match call {
                 Call::Function { arguments, .. } => arguments.iter().for_each(|argument| visit(&argument.value)), // unmetered: the call's own arguments, each typed and charged once
-                Call::Shape { fields, .. } => fields.iter().for_each(visit), // unmetered: the shape's own fields, each typed and charged once
+                Call::Shape { spread, fields, .. } => {
+                    if let Some(base) = spread {
+                        visit(base);
+                    }
+                    for field in fields { // unmetered: the shape's own fields, each typed and charged once
+                        if let ShapeField::Explicit(expr) = field {
+                            visit(expr);
+                        }
+                    }
+                }
                 Call::Since(of)
                 | Call::Valid { of, .. }
                 | Call::Problem { of, .. }
@@ -368,9 +377,18 @@ impl Expr {
                     visit(text);
                     visit(width);
                 }
-                Call::BuiltinMap { list, body, .. } | Call::BuiltinFilter { list, body, .. } => {
+                Call::BuiltinMap { list, body, .. }
+                | Call::BuiltinFilter { list, body, .. }
+                | Call::BuiltinFind { list, body, .. }
+                | Call::BuiltinAny { list, body, .. }
+                | Call::BuiltinAll { list, body, .. }
+                | Call::BuiltinCount { list, body, .. } => {
                     visit(list);
                     visit(body);
+                }
+                Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value } => {
+                    visit(list);
+                    visit(value);
                 }
                 Call::Router(RouterCall::Path { values, .. }) => values.iter().for_each(visit), // unmetered: the path's own values, each typed and charged once
                 Call::Router(RouterCall::Change { router, place, .. }) => {
@@ -424,13 +442,37 @@ impl Change {
     }
 }
 
+/// Where one field of a constructed [`Call::Shape`] value comes from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ShapeField {
+    /// Provided explicitly by a field argument, shape default, or implicit `none`.
+    Explicit(Expr),
+    /// Copied from the leading `..base` spread expression on `src_shape` at `src_index`.
+    Copied {
+        src_shape: ShapeId,
+        src_index: usize,
+        field_name: String,
+    },
+}
+
+impl ShapeField {
+    /// The explicit expression for this field, or `None` when copied from a spread base.
+    pub fn explicit(&self) -> Option<&Expr> {
+        match self {
+            Self::Explicit(expr) => Some(expr),
+            Self::Copied { .. } => None,
+        }
+    }
+}
+
 /// A call that gives a value.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Call {
     /// A declared function, its body worked out where it is called.
     Function { function: FunctionId, arguments: Vec<Argument> },
-    /// A shape written out, its fields in the shape's order.
-    Shape { shape: ShapeId, fields: Vec<Expr> },
+    /// A shape written out, its fields in the shape's order, with optional
+    /// leading `..base` spread base (evaluated once).
+    Shape { shape: ShapeId, spread: Option<Box<Expr>>, fields: Vec<ShapeField> },
     /// `pending(bought)`: whether a send into the mutation, by position,
     /// is out or waits its turn.
     Pending(usize),
@@ -482,6 +524,18 @@ pub enum Call {
     BuiltinMap { list: Box<Expr>, item_id: usize, body: Box<Expr> },
     /// `filter(xs, x => pred)` (`profile = "app"`): list filter via `Instr::Filter`.
     BuiltinFilter { list: Box<Expr>, item_id: usize, body: Box<Expr> },
+    /// `find(xs, x => pred)` -> `option<T>` (compile-only over `Filter` + `Item(0)`).
+    BuiltinFind { list: Box<Expr>, item_id: usize, body: Box<Expr> },
+    /// `any(xs, x => pred)` -> `boolean` (compile-only over `Filter` + `Length > 0`).
+    BuiltinAny { list: Box<Expr>, item_id: usize, body: Box<Expr> },
+    /// `all(xs, x => pred)` -> `boolean` (compile-only over `Filter(not pred)` + `Length == 0`).
+    BuiltinAll { list: Box<Expr>, item_id: usize, body: Box<Expr> },
+    /// `count(xs, x => pred)` -> `number` (compile-only over `Filter` + `Length`).
+    BuiltinCount { list: Box<Expr>, item_id: usize, body: Box<Expr> },
+    /// `contains(xs, val)` -> `boolean` (compile-only over single-eval `SetLocal` + `Filter` + `Length > 0`).
+    BuiltinContains { list: Box<Expr>, value: Box<Expr> },
+    /// `remove(xs, val)` -> `T[]` (compile-only over single-eval `SetLocal` + `Filter`).
+    BuiltinRemove { list: Box<Expr>, value: Box<Expr> },
     /// `round(x[, digits])` (operation-only pure builtin).
     BuiltinRound { value: Box<Expr>, digits: Option<u8> },
     /// `sum(xs[, x => x.field])` (operation-only pure builtin).
@@ -510,11 +564,17 @@ pub enum Pattern {
     /// [`ExprKind::Given`] says: the checker decides it, and the emitter
     /// asks it with the one presence test.
     NotGiven,
-    /// `case some(v)`, the case where the value is there.
+    /// `case some(v)` on an `option<T>`, or trailing `case _` on an open
+    /// `string` / `number` subject.
     Else,
     /// `case "a"` or `case "a", "b"` on a closed `enum<…>`: the enum id and
     /// each matched member's position in its set ([`Checked::sets`]).
     Enum { of: EnumId, values: Vec<usize> },
+    /// `case "a"` or `case "a", "b"` on an open `string` subject.
+    Text(Vec<String>),
+    /// `case 1` or `case 1, 2` on an open `number` subject (with `-0.0`
+    /// canonicalized to `0.0`).
+    Number(Vec<f64>),
 }
 
 /// Whether lines of steps hold a `let` that waits for an answer, at any

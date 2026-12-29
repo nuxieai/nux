@@ -98,6 +98,8 @@ pub(super) enum Plain {
     HapticPreset,
     /// The `intensity=` argument of a `haptic` action line: a `number` in `0..=1`.
     HapticIntensity,
+    /// The value argument of a bounded collection helper (`contains`, `remove`).
+    CollectionValue(&'static str),
 }
 
 /// What a declaration sets, said with the name it declares
@@ -240,7 +242,7 @@ impl<'a> Expected<'a> {
     /// Equality comparisons (`option == T`) and untyped `agree()` sites
     /// remain strict (`option.value_needed`).
     pub(super) fn takes_plain(&self, _shipped: &dyn Fn(usize) -> bool) -> bool {
-        matches!(self.why, Why::Set(_) | Why::Plain(Plain::Given))
+        matches!(self.why, Why::Set(_) | Why::Plain(Plain::Given | Plain::CollectionValue(_)))
     }
 }
 
@@ -397,6 +399,7 @@ impl<'a> Checker<'a> {
             Why::Plain(Plain::ForList) => format!("a `{}` shows a row for each item of a list, such as {a_want} `{want_shown}`", words::FOR),
             Why::Plain(Plain::HapticPreset) => format!("`{}` takes a preset `{}` (or an `enum` of valid presets)", words::HAPTIC, words::STRING),
             Why::Plain(Plain::HapticIntensity) => format!("`{}=` takes a `{}` from `0` to `1`", words::INTENSITY, words::NUMBER),
+            Why::Plain(Plain::CollectionValue(name)) => format!("`{name}` takes {a_want} `{want_shown}` matching the list's items"),
         };
         let condition = matches!(expected.why, Why::Plain(Plain::Condition(_))) && !item;
         let atomic = written.filter(|written| atomic(written));
@@ -545,6 +548,9 @@ impl<'a> Checker<'a> {
                 }
                 Why::Plain(Plain::HapticIntensity) => {
                     Remedy::written(Written::PlainOperand, format!("Write a number between `0` and `1` after `{}=`.", words::INTENSITY))
+                }
+                Why::Plain(Plain::CollectionValue(name)) => {
+                    Remedy::of_form(format!("Hand `{name}` {a_want} `{want_shown}` matching the list's items."))
                 }
             }
         };
