@@ -3796,6 +3796,9 @@ component App
         3,
         "expected exactly 3 redundant some() calls (state opt, S(x=...), map body), got: {:#?}",
         collected.redundant_somes
+    );
+}
+
 #[test]
 fn wave_a1_collections_runtime_non_shadowing_and_refusals() {
     // 1. Runtime execution of all 6 bounded collection builtins (`find`, `any`, `all`, `count`,

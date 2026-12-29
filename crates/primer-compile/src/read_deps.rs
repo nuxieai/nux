@@ -303,6 +303,16 @@ impl<'a> GroupCollector<'a> {
                         self.walk_operation_steps(case_steps, &mut branch_deps);
                     }
                 }
+                CheckedOpStep::MatchOpen { subject: _, cases } => {
+                    self.flush(&mut pending, &mut pending_locals);
+                    for (_, case_steps) in self.meter.each(cases) {
+                        if !self.meter.charge(local_deps.len()) {
+                            return;
+                        }
+                        let mut branch_deps = local_deps.clone();
+                        self.walk_operation_steps(case_steps, &mut branch_deps);
+                    }
+                }
                 CheckedOpStep::Return { .. } => {
                     self.flush(&mut pending, &mut pending_locals);
                 }
