@@ -1738,6 +1738,20 @@ component App
     //        refuse with `scroll-timeline.value`.
     let dup_sibling_fb_timeline = shell("component Card\n  slot a\n  slot b\n  view\n    column\n      children a\n        scroll scroll-timeline=\"--info y\"\n          text \"A\"\n      children b\n        scroll scroll-timeline=\"--info y\"\n          text \"B\"\ncomponent Home\n  view\n    Card");
     refused_nth(&dup_sibling_fb_timeline, "scroll-timeline.value", "\"--info y\"", 1);
+
+    // 10. Codex R3 regressions (top-down unified `for.in_stack`):
+    //    (a) Overridden fallback slot (`backup` under filled `content`) does NOT inherit stack context.
+    let overridden_fb_stack_ok = shell("component Card\n  slot content\n  slot backup\n  view\n    children content\n      children backup\ncomponent Wrapper\n  slot backup\n  view\n    Card\n      slot content\n        box\n      slot backup\n        children backup\ncomponent Home\n  state items: string[] = [\"a\", \"b\"]\n  view\n    stack\n      Wrapper\n        slot backup\n          for item in items key=item\n            text item");
+    clean(&[("main.pr", &overridden_fb_stack_ok)]);
+
+    //    (b) Receiver-owned stack (`StackBox` -> `stack` -> `children body`) propagates into
+    //        nested slotted `Card` rendering `children lead` at its root.
+    let receiver_stack_into_nested_card = shell("component Card\n  slot lead\n  view\n    children lead\ncomponent StackBox\n  slot body\n  view\n    stack\n      children body\ncomponent Home\n  state items: string[] = [\"a\", \"b\"]\n  view\n    StackBox\n      slot body\n        Card\n          slot lead\n            for item in items key=item\n              text item");
+    refused(&receiver_stack_into_nested_card, "for.in_stack", "for item");
+
+    //    (c) Nested root uses (`Wrapper` -> `Card` -> `Card` -> `children lead`) propagate stack context.
+    let nested_root_uses_stack = shell("component Card\n  slot lead\n  view\n    children lead\ncomponent Wrapper\n  slot lead\n  view\n    Card\n      slot lead\n        Card\n          slot lead\n            children lead\ncomponent Home\n  state items: string[] = [\"a\", \"b\"]\n  view\n    stack\n      Wrapper\n        slot lead\n          for item in items key=item\n            text item");
+    refused(&nested_root_uses_stack, "for.in_stack", "for item");
 }
 
 
