@@ -5030,7 +5030,7 @@ impl<'a> Checker<'a> {
                     let shown = self.show(&ty);
                     let message = format!("a case of a `{MATCH}` on `{shown}` is written `{CASE} …`, and this one is written `{was}`");
                     let fix = Remedy::of_form(format!("Write `{now}` in place of `{was}`."));
-                    let write = (head.is_some() && pat_valid).then(|| ids::Edit { at, text: now });
+                    let write = (head.is_some() && pat_valid).then_some(ids::Edit { at, text: now });
                     self.raise(Raised { write, ..Raised::new(file, at, ids::MATCH_CASE_FORM, message, fix) });
                     refused = true;
                     head_refused = true;
@@ -5197,7 +5197,7 @@ impl<'a> Checker<'a> {
                     };
                     let message = format!("a case of a `{MATCH}` on an enum is written `{CASE} \"…\"`, and this one is written `{was}`");
                     let fix = case_form_remedy(format!("Write `{now}` in place of `{was}`."));
-                    let write = (head.is_some() && pat_valid).then(|| ids::Edit { at, text: now });
+                    let write = (head.is_some() && pat_valid).then_some(ids::Edit { at, text: now });
                     self.raise(Raised { write, ..Raised::new(file, at, ids::MATCH_CASE_FORM, message, fix) });
                     refused = true;
                     head_refused = true;

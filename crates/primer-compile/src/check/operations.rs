@@ -974,7 +974,7 @@ impl<'c, 'a> LowerState<'c, 'a> {
                         && self
                             .checker
                             .meter
-                            .each(&lowered_cases[..lowered_cases.len().saturating_sub(1)])
+                            .each(lowered_cases.iter().take(lowered_cases.len().saturating_sub(1)))
                             .all(|(key, branch)| {
                                 !matches!(key, OpenCaseKey::Else) && steps_always_return(branch)
                             });

@@ -1858,13 +1858,14 @@ component App
     );
 
     // Deep (>64 nested) `hash_expr` path preserves the same `gate` distinction and inlining invariance.
+    // Append `and flag` (left-associative) so the target expression sits at depth 70 (inside `hash_expr`).
     let mut deep_gate = "gate(xs, any(ys, y => y == 1))".to_owned();
     let mut deep_inlined = "any(xs, x => any(ys, y => y == 1))".to_owned();
     let mut deep_wrong = "any(xs, x => any(ys, y => x == 1))".to_owned();
     for _ in 0..70 {
-        deep_gate = format!("flag and {deep_gate}");
-        deep_inlined = format!("flag and {deep_inlined}");
-        deep_wrong = format!("flag and {deep_wrong}");
+        deep_gate = format!("{deep_gate} and flag");
+        deep_inlined = format!("{deep_inlined} and flag");
+        deep_wrong = format!("{deep_wrong} and flag");
     }
     let mk_deep = |fn_decl: &str, expr: &str| {
         format!(
@@ -1882,6 +1883,41 @@ component App
     assert!(
         !diff_programs(&dg_h, &dg_w).is_empty(),
         "deep (>64) hash_expr path must distinguish arg-local `y` from callee binder `x`"
+    );
+
+    // 7. Thunk substitution stays transparent to the depth-64 inline threshold:
+    //    `gate(xs, flag)` followed by 62 `and flag` matches inlined `any(xs, x => flag)` identically.
+    let mut boundary_gate = "gate(xs, flag)".to_owned();
+    let mut boundary_inlined = "any(xs, x => flag)".to_owned();
+    for _ in 0..62 {
+        boundary_gate = format!("{boundary_gate} and flag");
+        boundary_inlined = format!("{boundary_inlined} and flag");
+    }
+    let bg_h = check_ok(&[("main.pr", mk_deep("fn gate(items: number[], ok: boolean): boolean = any(items, x => ok)", &boundary_gate).as_str())]);
+    let bg_i = check_ok(&[("main.pr", mk_deep("", &boundary_inlined).as_str())]);
+    assert!(
+        diff_programs(&bg_h, &bg_i).is_empty(),
+        "thunk substitution near depth-64 boundary must stay transparent to beta-reduction:\n{}",
+        diff_programs(&bg_h, &bg_i).text()
+    );
+
+    // 8. Multi-use parameter memoization inside deep `hash_expr` prevents exponential blowup on
+    //    15 nested `twice(x) = x + x` while still distinguishing trailing subexpressions.
+    let mut nested_twice = "1".to_owned();
+    for _ in 0..15 {
+        nested_twice = format!("twice({nested_twice})");
+    }
+    let mut deep_twice_1 = format!("({nested_twice} > 0) and any(xs, x => x == 1)");
+    let mut deep_twice_2 = format!("({nested_twice} > 0) and any(xs, x => x == 2)");
+    for _ in 0..70 {
+        deep_twice_1 = format!("{deep_twice_1} and flag");
+        deep_twice_2 = format!("{deep_twice_2} and flag");
+    }
+    let dt1 = check_ok(&[("main.pr", mk_deep("fn twice(x: number): number = x + x", &deep_twice_1).as_str())]);
+    let dt2 = check_ok(&[("main.pr", mk_deep("fn twice(x: number): number = x + x", &deep_twice_2).as_str())]);
+    assert!(
+        !diff_programs(&dt1, &dt2).is_empty(),
+        "trailing lambda edit after 15 nested `twice` calls inside deep `hash_expr` must still surface in diff"
     );
 }
 
