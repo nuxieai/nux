@@ -575,25 +575,67 @@ pub(crate) fn unnamed(meter: &Meter, element: &ElementDecl) -> bool {
     true
 }
 
-/// Optional compile-time branch evaluator (`if has_slot(...)` / `else if`)
-/// supplied by `check::view` so concrete slot-use checks ignore dead branches.
+/// Optional compile-time `has_slot` evaluator supplied by `check::view` so
+/// concrete slot-use checks ignore dead branches and evaluate slot-dependent
+/// text/label expressions accurately.
 pub(crate) struct BranchEval<'a> {
-    pub(crate) eval_if: &'a dyn Fn(&Expr) -> Option<bool>,
-    pub(crate) eval_arm: &'a dyn Fn(&Expr) -> Option<usize>,
+    pub(crate) lookup: &'a dyn Fn(&Option<String>) -> Option<bool>,
     pub(crate) pruned_any: core::cell::Cell<bool>,
+}
+
+fn label_words_with_eval(
+    meter: &Meter,
+    element: &ElementDecl,
+    branch_eval: Option<&BranchEval<'_>>,
+) -> bool {
+    let Some(expr) = element.label() else {
+        return false;
+    };
+    let Some(ev) = branch_eval else {
+        return true;
+    };
+    let (words, folded) = crate::checked::eval_slot_words(expr, ev.lookup, Some(meter), 0);
+    if folded {
+        ev.pruned_any.set(true);
+    }
+    words == Words::May
+}
+
+fn row_may_speak_with_eval(
+    meter: &Meter,
+    row: &Row<'_>,
+    branch_eval: Option<&BranchEval<'_>>,
+) -> bool {
+    let Some(ev) = branch_eval else {
+        return row.may_speak();
+    };
+    let eval_expr = |expr: &Expr| -> bool {
+        let (words, folded) = crate::checked::eval_slot_words(expr, ev.lookup, Some(meter), 0);
+        if folded {
+            ev.pruned_any.set(true);
+        }
+        words == Words::May
+    };
+    let own_words = row.element.content.as_ref().is_some_and(|c| eval_expr(c.expr()))
+        || (row.element.paragraph()
+            && meter.each(&row.element.children).any(|child| {
+                matches!(child, ViewNode::Element(run) if run.content.as_ref().is_some_and(|c| eval_expr(c.expr())))
+            }));
+    let text_label = row.roles == 0 && row.label.is_some_and(eval_expr);
+    own_words || text_label
 }
 
 /// If `element` is an unlabeled button (or pressable container) that has no own
 /// visible text or labeled image and relies on one or more visible `children`
-/// placeholders (or had a naming branch pruned by `has_slot`) for its
-/// accessible name, returns each visible `(slot, fallback)`.
+/// placeholders (or had a naming branch/expression pruned by `has_slot`) for
+/// its accessible name, returns each visible `(slot, fallback)`.
 pub(crate) fn button_direct_name_slots<'e>(
     meter: &Meter,
     element: &'e ElementDecl,
     renders_children: &dyn Fn(&UseDecl, Option<&str>) -> bool,
     branch_eval: Option<&BranchEval<'_>>,
 ) -> Option<Vec<(Option<String>, &'e [ViewNode])>> {
-    if !element.read_as_button() || element.label().is_some() {
+    if !element.read_as_button() || label_words_with_eval(meter, element, branch_eval) {
         return None;
     }
     let heard = walk(
@@ -611,8 +653,9 @@ pub(crate) fn button_direct_name_slots<'e>(
         if above || stops {
             continue;
         }
-        let image = at != 0 && row.roles & IMAGE != 0 && row.label.is_some();
-        let text = row.text_hidden.as_ref().is_some_and(|hidden| hidden.fixed() != Some(true)) && row.may_speak();
+        let image = at != 0 && row.roles & IMAGE != 0 && label_words_with_eval(meter, row.element, branch_eval);
+        let text = row.text_hidden.as_ref().is_some_and(|hidden| hidden.fixed() != Some(true))
+            && row_may_speak_with_eval(meter, row, branch_eval);
         if image || text {
             return None;
         }
@@ -651,8 +694,9 @@ pub(crate) fn nodes_direct_name_info<'e>(
         if above || stops {
             continue;
         }
-        let image = row.roles & IMAGE != 0 && row.label.is_some();
-        let text = row.text_hidden.as_ref().is_some_and(|hidden| hidden.fixed() != Some(true)) && row.may_speak();
+        let image = row.roles & IMAGE != 0 && label_words_with_eval(meter, row.element, branch_eval);
+        let text = row.text_hidden.as_ref().is_some_and(|hidden| hidden.fixed() != Some(true))
+            && row_may_speak_with_eval(meter, row, branch_eval);
         if image || text {
             return (true, Vec::new());
         }
@@ -750,7 +794,7 @@ fn pushed_node<'e>(
         }
         ViewNode::If { condition, then, otherwise, .. } => {
             if let Some(ev) = branch_eval
-                && let Some(val) = (ev.eval_if)(condition)
+                && let Some(val) = crate::checked::eval_slot_bool(condition, ev.lookup, Some(meter), 0)
             {
                 ev.pruned_any.set(true);
                 if val {
@@ -766,14 +810,17 @@ fn pushed_node<'e>(
             pushed_node(meter, pending, then, parent, veil, texts, renders_children, branch_eval);
         }
         ViewNode::Match { arm, cases, .. } => {
-            if let Some(ev) = branch_eval
-                && let Some(idx) = (ev.eval_arm)(arm)
-            {
-                ev.pruned_any.set(true);
-                if let Some(case) = cases.get(idx) {
-                    pushed_node(meter, pending, &case.shows, parent, veil, texts, renders_children, branch_eval);
+            if let Some(ev) = branch_eval {
+                let reachable = crate::checked::reachable_slot_arms(arm, cases.len(), ev.lookup, Some(meter), 0);
+                if reachable.pruned() {
+                    ev.pruned_any.set(true);
+                    for (idx, case) in meter.each(cases.iter().enumerate().rev()) {
+                        if reachable.contains(idx) {
+                            pushed_node(meter, pending, &case.shows, parent, veil, texts, renders_children, branch_eval);
+                        }
+                    }
+                    return;
                 }
-                return;
             }
             for case in meter.each(cases.iter().rev()) {
                 pushed_node(meter, pending, &case.shows, parent, veil, texts, renders_children, branch_eval);

@@ -2271,6 +2271,71 @@ component Home
         !diff_programs(&c_badge, &c_live).is_empty(),
         "editing live `if has_slot(badge)` branch when `slot badge` is supplied must surface in semantic diff"
     );
+
+    // 4. Codex R1-1: ordinary caller passing `slot badge { if false { text "Dead" } }`
+    //    matches emission (`has_slot(badge) == true`), so editing the live `has_slot(badge)` branch
+    //    MUST surface in semantic diff.
+    let with_literal_false_fill = base.replace(
+        "component Home\n  props\n    a: action\n    b: action\n    c: action\n  view\n    Card(a=a, b=b, c=c)\n",
+        "component Home\n  props\n    a: action\n    b: action\n    c: action\n  view\n    Card(a=a, b=b, c=c)\n      slot badge\n        if false\n          text \"Dead\"\n",
+    );
+    let with_literal_false_fill_edited = with_literal_false_fill.replace("      a()\n", "      c()\n");
+    let c_lf_a = check_ok(&[("main.pr", &with_literal_false_fill)]);
+    let c_lf_b = check_ok(&[("main.pr", &with_literal_false_fill_edited)]);
+    assert!(
+        !diff_programs(&c_lf_a, &c_lf_b).is_empty(),
+        "literal `if false` inside a slot fill does not drop the fill at emit; editing the live `has_slot(badge)` action branch must surface in diff"
+    );
+
+    // 5. Codex R1-4: conditional expression `has_slot(badge) ? "dead" : "live"` inside an action call
+    //    eliminates the dead operand from semantic fingerprints & structural hashes.
+    let expr_base = r#"routes nav
+  home "/"
+
+event client started()
+send track(tag: string)  needs client
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  action log_tag(tag: string)
+    track(tag)
+  view
+    for e in stack(nav) key=e.id
+      Home(on_tag=log_tag)
+
+component Card
+  props
+    on_tag: action(string)
+  slot badge
+  action go
+    on_tag(has_slot(badge) ? "dead" : "live")
+  view
+    button id="go-btn" press=go
+      text "Go"
+
+component Home
+  props
+    on_tag: action(string)
+  view
+    Card(on_tag=on_tag)
+"#;
+    let expr_edit_dead = expr_base.replace("\"dead\"", "\"dead2\"");
+    let expr_edit_live = expr_base.replace("\"live\"", "\"live2\"");
+    let c_eb = check_ok(&[("main.pr", expr_base)]);
+    let c_ed = check_ok(&[("main.pr", &expr_edit_dead)]);
+    let c_el = check_ok(&[("main.pr", &expr_edit_live)]);
+    assert!(
+        diff_programs(&c_eb, &c_ed).is_empty(),
+        "editing dead operand of `has_slot(badge) ? \"dead\" : \"live\"` when badge is omitted must produce empty diff, got: {:?}",
+        diff_programs(&c_eb, &c_ed)
+    );
+    assert!(
+        !diff_programs(&c_eb, &c_el).is_empty(),
+        "editing live operand of `has_slot(badge) ? \"dead\" : \"live\"` must surface in diff"
+    );
 }
 
 

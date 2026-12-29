@@ -733,18 +733,45 @@ impl<'a> Checker<'a> {
     fn check_slot_uses(&mut self) {
         self.check_transferable_slot_forwards();
         let mut called_components: HashSet<usize> = HashSet::new();
+        let mut routed_components: HashSet<usize> = HashSet::new();
         for &(holder, ref edge) in self.meter.each(&self.uses) {
-            if self.table.is_none() || holder != self.root {
+            if self.table.is_some() && holder == self.root {
+                routed_components.insert(edge.to);
+            } else {
                 called_components.insert(edge.to);
             }
         }
         let mut stack_fors: Vec<(usize, Span)> = Vec::new();
         let mut seen_stack_fors: HashSet<(usize, Span)> = HashSet::new();
         let mut unnamed_uses: Vec<(usize, Span, String, Option<String>)> = Vec::new();
+        let mut unnamed_direct: Vec<(usize, Span, String)> = Vec::new();
         let mut blamed_sites: HashSet<(usize, Span)> = HashSet::new();
         for (idx, info) in self.meter.each(self.components.iter().enumerate()) {
             let is_slotted = info.slot.is_some() || !info.named_slots.is_empty();
-            if !is_slotted || !called_components.contains(&idx) {
+            let is_routed = routed_components.contains(&idx);
+            if is_routed {
+                // Components presented directly by the router render with no
+                // passed slot fills (emission finalizes them with empty slots).
+                let route_env = SlotCheckEnv {
+                    parent: None,
+                    fills: std::collections::BTreeMap::new(),
+                    abstract_unbound: false,
+                    use_site: None,
+                };
+                let mut visiting = vec![idx];
+                self.check_slot_uses_in_nodes(
+                    info.file,
+                    &info.view,
+                    false,
+                    &route_env,
+                    &mut visiting,
+                    &mut blamed_sites,
+                    &mut unnamed_uses,
+                    &mut unnamed_direct,
+                    &mut seen_stack_fors,
+                    &mut stack_fors,
+                );
+            } else if !is_slotted || !called_components.contains(&idx) {
                 let root_env = SlotCheckEnv {
                     parent: None,
                     fills: std::collections::BTreeMap::new(),
@@ -760,6 +787,7 @@ impl<'a> Checker<'a> {
                     &mut visiting,
                     &mut blamed_sites,
                     &mut unnamed_uses,
+                    &mut unnamed_direct,
                     &mut seen_stack_fors,
                     &mut stack_fors,
                 );
@@ -768,6 +796,13 @@ impl<'a> Checker<'a> {
         for (file, span) in self.meter.each(stack_fors) {
             let message = format!("this `{}` is in a `{}`, and its rows follow one another", words::FOR, words::STACK);
             self.refuse(file, for_word(span), ids::FOR_IN_STACK, message, ids::FOR_IN_STACK.remedy());
+        }
+        for (file, span, tag) in self.meter.each(unnamed_direct) {
+            let label = format!("give the `{tag}` `{}=\"…\"`, the words a screen reader says", words::LABEL);
+            let message = format!("this `{tag}` has no words: nothing shown in it has words, and a screen reader has nothing to say for it");
+            let ways = vec![format!("put a `{}` with its words beneath the `{tag}`", words::TEXT), label];
+            let fix = Remedy::one_of(Written::ButtonUnnamed, "", &ways, ".");
+            self.refuse(file, span, ids::BUTTON_UNNAMED, message, fix);
         }
         for (file, span, name, picture) in self.meter.each(unnamed_uses) {
             let label = format!("give the button in `{name}` `{}=\"…\"`, the words a screen reader says", words::LABEL);
@@ -844,7 +879,8 @@ impl<'a> Checker<'a> {
                         && self.nodes_render_slot_in_env(&el.children, target_slot, env, depth.saturating_add(1))
                 }
                 ViewNode::If { condition, then, otherwise, .. } => {
-                    if let Some(val) = self.eval_has_slot_in_env(condition, Some(env), depth.saturating_add(1)) {
+                    let lookup = |slot: &Option<String>| self.lookup_slot_in_env(slot, Some(env), depth.saturating_add(1));
+                    if let Some(val) = out::eval_slot_bool(condition, &lookup, Some(self.meter), depth.saturating_add(1)) {
                         if val {
                             self.nodes_render_slot_in_env(core::slice::from_ref(then.as_ref()), target_slot, env, depth.saturating_add(1))
                         } else {
@@ -860,15 +896,11 @@ impl<'a> Checker<'a> {
                     }
                 }
                 ViewNode::Match { arm, cases, .. } => {
-                    if let Some(idx) = self.eval_has_slot_arm_in_env(arm, Some(env), depth.saturating_add(1)) {
-                        cases
-                            .get(idx)
-                            .is_some_and(|c| self.nodes_render_slot_in_env(core::slice::from_ref(&c.shows), target_slot, env, depth.saturating_add(1)))
-                    } else {
-                        self.meter
-                            .each(cases)
-                            .any(|c| self.nodes_render_slot_in_env(core::slice::from_ref(&c.shows), target_slot, env, depth.saturating_add(1)))
-                    }
+                    let lookup = |slot: &Option<String>| self.lookup_slot_in_env(slot, Some(env), depth.saturating_add(1));
+                    let reachable = out::reachable_slot_arms(arm, cases.len(), &lookup, Some(self.meter), depth.saturating_add(1));
+                    self.meter
+                        .each(cases.iter().enumerate())
+                        .any(|(i, c)| reachable.contains(i) && self.nodes_render_slot_in_env(core::slice::from_ref(&c.shows), target_slot, env, depth.saturating_add(1)))
                 }
                 ViewNode::Use(used) => {
                     (!used.children.is_empty()
@@ -1094,6 +1126,7 @@ impl<'a> Checker<'a> {
         visiting: &mut Vec<usize>,
         blamed_sites: &mut HashSet<(usize, Span)>,
         unnamed_uses: &mut Vec<(usize, Span, String, Option<String>)>,
+        unnamed_direct: &mut Vec<(usize, Span, String)>,
         seen_stack_fors: &mut HashSet<(usize, Span)>,
         stack_fors: &mut Vec<(usize, Span)>,
     ) {
@@ -1101,26 +1134,28 @@ impl<'a> Checker<'a> {
             return;
         }
         let renders = |used: &UseDecl, slot: Option<&str>| self.use_renders_slot_in_env(used, slot, Some(env), 0);
-        let eval_if = |expr: &out::Expr| self.eval_has_slot_in_env(expr, Some(env), 0);
-        let eval_arm = |expr: &out::Expr| self.eval_has_slot_arm_in_env(expr, Some(env), 0);
+        let lookup = |slot: &Option<String>| self.lookup_slot_in_env(slot, Some(env), 0);
         for node in self.meter.each(nodes) {
             match node {
                 ViewNode::Element(el) => {
                     let branch_eval = crate::emit::semantics::BranchEval {
-                        eval_if: &eval_if,
-                        eval_arm: &eval_arm,
+                        lookup: &lookup,
                         pruned_any: core::cell::Cell::new(false),
                     };
-                    if env.use_site.is_some()
+                    if (env.use_site.is_some() || !env.abstract_unbound)
                         && let Some(slot_list) = crate::emit::semantics::button_direct_name_slots(self.meter, el, &renders, Some(&branch_eval))
                         && !self.slots_provide_name_in_env(&slot_list, env, 0)
-                        && let Some(blame) = self.slots_blame_in_env(&slot_list, env, 0)
-                        && !blamed_sites.contains(&(blame.0, blame.1))
                     {
-                        let picture = self.slots_first_picture_in_env(&slot_list, env, 0);
-                        blamed_sites.insert((blame.0, blame.1));
-                        self.meter.charge(blame.2.len().saturating_add(picture.as_ref().map_or(0, String::len)));
-                        unnamed_uses.push((blame.0, blame.1, blame.2.to_owned(), picture));
+                        if let Some(blame) = self.slots_blame_in_env(&slot_list, env, 0) {
+                            if blamed_sites.insert((blame.0, blame.1)) {
+                                let picture = self.slots_first_picture_in_env(&slot_list, env, 0);
+                                self.meter.charge(blame.2.len().saturating_add(picture.as_ref().map_or(0, String::len)));
+                                unnamed_uses.push((blame.0, blame.1, blame.2.to_owned(), picture));
+                            }
+                        } else if blamed_sites.insert((file, el.tag.span)) {
+                            self.meter.charge(el.tag.text.len().saturating_add(1));
+                            unnamed_direct.push((file, el.tag.span, el.tag.text.clone()));
+                        }
                     }
                     self.check_slot_uses_in_nodes(
                         file,
@@ -1130,12 +1165,13 @@ impl<'a> Checker<'a> {
                         visiting,
                         blamed_sites,
                         unnamed_uses,
+                        unnamed_direct,
                         seen_stack_fors,
                         stack_fors,
                     );
                 }
                 ViewNode::If { condition, then, otherwise, .. } => {
-                    match self.eval_has_slot_in_env(condition, Some(env), 0) {
+                    match out::eval_slot_bool(condition, &lookup, Some(self.meter), 0) {
                         Some(true) => {
                             self.check_slot_uses_in_nodes(
                                 file,
@@ -1145,6 +1181,7 @@ impl<'a> Checker<'a> {
                                 visiting,
                                 blamed_sites,
                                 unnamed_uses,
+                                unnamed_direct,
                                 seen_stack_fors,
                                 stack_fors,
                             );
@@ -1159,6 +1196,7 @@ impl<'a> Checker<'a> {
                                     visiting,
                                     blamed_sites,
                                     unnamed_uses,
+                                    unnamed_direct,
                                     seen_stack_fors,
                                     stack_fors,
                                 );
@@ -1173,6 +1211,7 @@ impl<'a> Checker<'a> {
                                 visiting,
                                 blamed_sites,
                                 unnamed_uses,
+                                unnamed_direct,
                                 seen_stack_fors,
                                 stack_fors,
                             );
@@ -1185,6 +1224,7 @@ impl<'a> Checker<'a> {
                                     visiting,
                                     blamed_sites,
                                     unnamed_uses,
+                                    unnamed_direct,
                                     seen_stack_fors,
                                     stack_fors,
                                 );
@@ -1193,8 +1233,9 @@ impl<'a> Checker<'a> {
                     }
                 }
                 ViewNode::Match { arm, cases, .. } => {
-                    if let Some(idx) = self.eval_has_slot_arm_in_env(arm, Some(env), 0) {
-                        if let Some(case) = cases.get(idx) {
+                    let reachable = out::reachable_slot_arms(arm, cases.len(), &lookup, Some(self.meter), 0);
+                    for (idx, case) in self.meter.each(cases.iter().enumerate()) {
+                        if reachable.contains(idx) {
                             self.check_slot_uses_in_nodes(
                                 file,
                                 core::slice::from_ref(&case.shows),
@@ -1203,20 +1244,7 @@ impl<'a> Checker<'a> {
                                 visiting,
                                 blamed_sites,
                                 unnamed_uses,
-                                seen_stack_fors,
-                                stack_fors,
-                            );
-                        }
-                    } else {
-                        for case in self.meter.each(cases) {
-                            self.check_slot_uses_in_nodes(
-                                file,
-                                core::slice::from_ref(&case.shows),
-                                in_stack,
-                                env,
-                                visiting,
-                                blamed_sites,
-                                unnamed_uses,
+                                unnamed_direct,
                                 seen_stack_fors,
                                 stack_fors,
                             );
@@ -1248,6 +1276,7 @@ impl<'a> Checker<'a> {
                             visiting,
                             blamed_sites,
                             unnamed_uses,
+                            unnamed_direct,
                             seen_stack_fors,
                             stack_fors,
                         );
@@ -1262,6 +1291,7 @@ impl<'a> Checker<'a> {
                         visiting,
                         blamed_sites,
                         unnamed_uses,
+                        unnamed_direct,
                         seen_stack_fors,
                         stack_fors,
                     );
@@ -1276,6 +1306,7 @@ impl<'a> Checker<'a> {
                             visiting,
                             blamed_sites,
                             unnamed_uses,
+                            unnamed_direct,
                             seen_stack_fors,
                             stack_fors,
                         );
@@ -1288,6 +1319,7 @@ impl<'a> Checker<'a> {
                             visiting,
                             blamed_sites,
                             unnamed_uses,
+                            unnamed_direct,
                             seen_stack_fors,
                             stack_fors,
                         );
@@ -1307,6 +1339,7 @@ impl<'a> Checker<'a> {
         visiting: &mut Vec<usize>,
         blamed_sites: &mut HashSet<(usize, Span)>,
         unnamed_uses: &mut Vec<(usize, Span, String, Option<String>)>,
+        unnamed_direct: &mut Vec<(usize, Span, String)>,
         seen_stack_fors: &mut HashSet<(usize, Span)>,
         stack_fors: &mut Vec<(usize, Span)>,
     ) {
@@ -1349,6 +1382,7 @@ impl<'a> Checker<'a> {
                         visiting,
                         blamed_sites,
                         unnamed_uses,
+                        unnamed_direct,
                         seen_stack_fors,
                         stack_fors,
                     );
@@ -1364,6 +1398,7 @@ impl<'a> Checker<'a> {
             visiting,
             blamed_sites,
             unnamed_uses,
+            unnamed_direct,
             seen_stack_fors,
             stack_fors,
         );
@@ -1376,6 +1411,7 @@ impl<'a> Checker<'a> {
                 visiting,
                 blamed_sites,
                 unnamed_uses,
+                unnamed_direct,
                 seen_stack_fors,
                 stack_fors,
             );
@@ -1407,7 +1443,8 @@ impl<'a> Checker<'a> {
                 }
                 ViewNode::Element(_) => {}
                 ViewNode::If { condition, then, otherwise, .. } => {
-                    match self.eval_has_slot_in_env(condition, Some(env), 0) {
+                    let lookup = |slot: &Option<String>| self.lookup_slot_in_env(slot, Some(env), 0);
+                    match out::eval_slot_bool(condition, &lookup, Some(self.meter), 0) {
                         Some(true) => {
                             self.check_stack_fors_in_root(file, core::slice::from_ref(then.as_ref()), env, depth, seen_stack_fors, stack_fors);
                         }
@@ -1425,12 +1462,10 @@ impl<'a> Checker<'a> {
                     }
                 }
                 ViewNode::Match { arm, cases, .. } => {
-                    if let Some(idx) = self.eval_has_slot_arm_in_env(arm, Some(env), 0) {
-                        if let Some(case) = cases.get(idx) {
-                            self.check_stack_fors_in_root(file, core::slice::from_ref(&case.shows), env, depth, seen_stack_fors, stack_fors);
-                        }
-                    } else {
-                        for case in self.meter.each(cases) {
+                    let lookup = |slot: &Option<String>| self.lookup_slot_in_env(slot, Some(env), 0);
+                    let reachable = out::reachable_slot_arms(arm, cases.len(), &lookup, Some(self.meter), 0);
+                    for (idx, case) in self.meter.each(cases.iter().enumerate()) {
+                        if reachable.contains(idx) {
                             self.check_stack_fors_in_root(file, core::slice::from_ref(&case.shows), env, depth, seen_stack_fors, stack_fors);
                         }
                     }
@@ -1472,70 +1507,18 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn eval_has_slot_in_env(&self, expr: &out::Expr, env: Option<&SlotCheckEnv<'_>>, depth: usize) -> Option<bool> {
-        if depth > 16 || !self.meter.charge(1) {
-            return None;
-        }
-        match &expr.kind {
-            out::ExprKind::Boolean(b) => Some(*b),
-            out::ExprKind::Call(out::Call::HasSlot(slot)) => match env {
-                Some(e) => {
-                    if let Some(&caller_nodes) = e.fills.get(slot) {
-                        Some(self.nodes_survive_env(caller_nodes, e.parent, depth.saturating_add(1)))
-                    } else if e.abstract_unbound {
-                        None
-                    } else {
-                        Some(false)
-                    }
-                }
-                None => Some(false),
-            },
-            out::ExprKind::Not(inner) => self.eval_has_slot_in_env(inner, env, depth.saturating_add(1)).map(|b| !b),
-            out::ExprKind::Binary { operator: syn::Operator::And, left, right } => {
-                match (
-                    self.eval_has_slot_in_env(left, env, depth.saturating_add(1)),
-                    self.eval_has_slot_in_env(right, env, depth.saturating_add(1)),
-                ) {
-                    (Some(false), _) | (_, Some(false)) => Some(false),
-                    (Some(true), Some(true)) => Some(true),
-                    _ => None,
+    fn lookup_slot_in_env(&self, slot: &Option<String>, env: Option<&SlotCheckEnv<'_>>, depth: usize) -> Option<bool> {
+        match env {
+            Some(e) => {
+                if let Some(&caller_nodes) = e.fills.get(slot) {
+                    Some(self.nodes_survive_env(caller_nodes, e.parent, depth.saturating_add(1)))
+                } else if e.abstract_unbound {
+                    None
+                } else {
+                    Some(false)
                 }
             }
-            out::ExprKind::Binary { operator: syn::Operator::Or, left, right } => {
-                match (
-                    self.eval_has_slot_in_env(left, env, depth.saturating_add(1)),
-                    self.eval_has_slot_in_env(right, env, depth.saturating_add(1)),
-                ) {
-                    (Some(true), _) | (_, Some(true)) => Some(true),
-                    (Some(false), Some(false)) => Some(false),
-                    _ => None,
-                }
-            }
-            out::ExprKind::Binary { operator: syn::Operator::Equal, left, right } => {
-                Some(self.eval_has_slot_in_env(left, env, depth.saturating_add(1))? == self.eval_has_slot_in_env(right, env, depth.saturating_add(1))?)
-            }
-            out::ExprKind::Binary { operator: syn::Operator::NotEqual, left, right } => {
-                Some(self.eval_has_slot_in_env(left, env, depth.saturating_add(1))? != self.eval_has_slot_in_env(right, env, depth.saturating_add(1))?)
-            }
-            out::ExprKind::If { condition, then, otherwise } => match self.eval_has_slot_in_env(condition, env, depth.saturating_add(1))? {
-                true => self.eval_has_slot_in_env(then, env, depth.saturating_add(1)),
-                false => self.eval_has_slot_in_env(otherwise, env, depth.saturating_add(1)),
-            },
-            _ => None,
-        }
-    }
-
-    fn eval_has_slot_arm_in_env(&self, expr: &out::Expr, env: Option<&SlotCheckEnv<'_>>, depth: usize) -> Option<usize> {
-        if depth > 16 || !self.meter.charge(1) {
-            return None;
-        }
-        match &expr.kind {
-            out::ExprKind::Number(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => Some(*n as usize),
-            out::ExprKind::If { condition, then, otherwise } => match self.eval_has_slot_in_env(condition, env, depth.saturating_add(1))? {
-                true => self.eval_has_slot_arm_in_env(then, env, depth.saturating_add(1)),
-                false => self.eval_has_slot_arm_in_env(otherwise, env, depth.saturating_add(1)),
-            },
-            _ => None,
+            None => Some(false),
         }
     }
 
@@ -1543,6 +1526,7 @@ impl<'a> Checker<'a> {
         if depth > 16 || self.meter.out() {
             return true;
         }
+        let lookup = |slot: &Option<String>| self.lookup_slot_in_env(slot, env, depth.saturating_add(1));
         for node in self.meter.each(nodes) {
             match node {
                 ViewNode::Children { slot, fallback, .. } => {
@@ -1561,7 +1545,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 ViewNode::If { condition, then, otherwise, .. } => {
-                    let alive = match self.eval_has_slot_in_env(condition, env, depth.saturating_add(1)) {
+                    let alive = match out::eval_slot_bool(condition, &lookup, Some(self.meter), depth.saturating_add(1)) {
                         Some(true) => self.nodes_survive_env(core::slice::from_ref(then.as_ref()), env, depth.saturating_add(1)),
                         Some(false) => otherwise
                             .as_deref()
@@ -1578,11 +1562,13 @@ impl<'a> Checker<'a> {
                     }
                 }
                 ViewNode::Match { arm, cases, .. } => {
-                    let alive = match self.eval_has_slot_arm_in_env(arm, env, depth.saturating_add(1)) {
-                        Some(idx) => cases
-                            .get(idx)
-                            .is_some_and(|c| self.nodes_survive_env(core::slice::from_ref(&c.shows), env, depth.saturating_add(1))),
-                        None => true,
+                    let reachable = out::reachable_slot_arms(arm, cases.len(), &lookup, Some(self.meter), depth.saturating_add(1));
+                    let alive = if reachable.pruned() {
+                        self.meter
+                            .each(cases.iter().enumerate())
+                            .any(|(i, c)| reachable.contains(i) && self.nodes_survive_env(core::slice::from_ref(&c.shows), env, depth.saturating_add(1)))
+                    } else {
+                        true
                     };
                     if alive {
                         return true;
@@ -1632,11 +1618,9 @@ impl<'a> Checker<'a> {
             return false;
         }
         let renders = |used: &UseDecl, slot: Option<&str>| self.use_renders_slot_in_env(used, slot, env, depth.saturating_add(1));
-        let eval_if = |expr: &out::Expr| self.eval_has_slot_in_env(expr, env, depth.saturating_add(1));
-        let eval_arm = |expr: &out::Expr| self.eval_has_slot_arm_in_env(expr, env, depth.saturating_add(1));
+        let lookup = |slot: &Option<String>| self.lookup_slot_in_env(slot, env, depth.saturating_add(1));
         let branch_eval = crate::emit::semantics::BranchEval {
-            eval_if: &eval_if,
-            eval_arm: &eval_arm,
+            lookup: &lookup,
             pruned_any: core::cell::Cell::new(false),
         };
         let (has_own, slots) = crate::emit::semantics::nodes_direct_name_info(self.meter, nodes, &renders, Some(&branch_eval));
@@ -1663,18 +1647,14 @@ impl<'a> Checker<'a> {
         }
         let parent_renders = |used: &UseDecl, slot: Option<&str>| self.use_renders_slot_in_env(used, slot, env.parent, depth.saturating_add(1));
         let own_renders = |used: &UseDecl, slot: Option<&str>| self.use_renders_slot_in_env(used, slot, Some(env), depth.saturating_add(1));
-        let parent_if = |expr: &out::Expr| self.eval_has_slot_in_env(expr, env.parent, depth.saturating_add(1));
-        let parent_arm = |expr: &out::Expr| self.eval_has_slot_arm_in_env(expr, env.parent, depth.saturating_add(1));
-        let own_if = |expr: &out::Expr| self.eval_has_slot_in_env(expr, Some(env), depth.saturating_add(1));
-        let own_arm = |expr: &out::Expr| self.eval_has_slot_arm_in_env(expr, Some(env), depth.saturating_add(1));
+        let parent_lookup = |slot: &Option<String>| self.lookup_slot_in_env(slot, env.parent, depth.saturating_add(1));
+        let own_lookup = |slot: &Option<String>| self.lookup_slot_in_env(slot, Some(env), depth.saturating_add(1));
         let parent_eval = crate::emit::semantics::BranchEval {
-            eval_if: &parent_if,
-            eval_arm: &parent_arm,
+            lookup: &parent_lookup,
             pruned_any: core::cell::Cell::new(false),
         };
         let own_eval = crate::emit::semantics::BranchEval {
-            eval_if: &own_if,
-            eval_arm: &own_arm,
+            lookup: &own_lookup,
             pruned_any: core::cell::Cell::new(false),
         };
         for (slot_key, fallback) in self.meter.each(slot_list) {
@@ -1709,18 +1689,14 @@ impl<'a> Checker<'a> {
         }
         let parent_renders = |used: &UseDecl, slot: Option<&str>| self.use_renders_slot_in_env(used, slot, env.parent, depth.saturating_add(1));
         let own_renders = |used: &UseDecl, slot: Option<&str>| self.use_renders_slot_in_env(used, slot, Some(env), depth.saturating_add(1));
-        let parent_if = |expr: &out::Expr| self.eval_has_slot_in_env(expr, env.parent, depth.saturating_add(1));
-        let parent_arm = |expr: &out::Expr| self.eval_has_slot_arm_in_env(expr, env.parent, depth.saturating_add(1));
-        let own_if = |expr: &out::Expr| self.eval_has_slot_in_env(expr, Some(env), depth.saturating_add(1));
-        let own_arm = |expr: &out::Expr| self.eval_has_slot_arm_in_env(expr, Some(env), depth.saturating_add(1));
+        let parent_lookup = |slot: &Option<String>| self.lookup_slot_in_env(slot, env.parent, depth.saturating_add(1));
+        let own_lookup = |slot: &Option<String>| self.lookup_slot_in_env(slot, Some(env), depth.saturating_add(1));
         let parent_eval = crate::emit::semantics::BranchEval {
-            eval_if: &parent_if,
-            eval_arm: &parent_arm,
+            lookup: &parent_lookup,
             pruned_any: core::cell::Cell::new(false),
         };
         let own_eval = crate::emit::semantics::BranchEval {
-            eval_if: &own_if,
-            eval_arm: &own_arm,
+            lookup: &own_lookup,
             pruned_any: core::cell::Cell::new(false),
         };
         for (slot_key, fallback) in self.meter.each(slot_list) {

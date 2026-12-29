@@ -1824,6 +1824,35 @@ fn has_slot_refusals_and_concrete_checks() {
     // 9. `exit-animation.place`: compile-time-only `if has_slot(badge)` inside a container cannot exit at runtime.
     let exit_in_has_slot = shell("keyframes fade_out\n  0% opacity=1\n  100% opacity=0\ncomponent Card\n  slot badge\n  view\n    column\n      if has_slot(badge)\n        box -primer-exit-animation=\"fade_out 300ms ease-out\"\n          children badge\ncomponent Home\n  view\n    Card\n      slot badge\n        text \"Pro\"");
     refused(&exit_in_has_slot, "exit-animation.place", "\"fade_out 300ms ease-out\"");
+
+    // 10. Codex R1 regressions:
+    //    (a) Value `match has_slot(a) ? "show" : "hide"` prunes dead cases for `for.in_stack` and `button.unnamed`.
+    let match_dead_for_ok = shell("component Wrapper\n  slot a\n  slot body\n  view\n    match has_slot(a) ? \"show\" : \"hide\"\n      case \"show\"\n        children body\n      case \"hide\"\n        text \"Static\"\n      case _\n        text \"Other\"\ncomponent Home\n  state items: string[] = [\"x\"]\n  view\n    stack\n      Wrapper\n        slot body\n          for item in items key=item\n            text item");
+    let ok_match_for = [("main.pr", match_dead_for_ok.as_str())];
+    if let Err(err) = primer_compile::check(&ok_match_for, "main") {
+        panic!("dead match arm containing `for` inside stack must pass:\n{}", err.text(&ok_match_for));
+    }
+
+    let match_live_btn_unnamed = shell("component ActionBtn\n  props\n    go: action\n  slot icon\n  view\n    button press=go\n      match has_slot(icon) ? \"icon\" : \"text\"\n        case \"icon\"\n          box\n        case \"text\"\n          text \"Fallback\"\n        case _\n          text \"Other\"\ncomponent Home\n  state n = 0\n  action noop\n    n = n + 1\n  view\n    ActionBtn(go=noop)\n      slot icon\n        text \"Unused\"");
+    refused(&match_live_btn_unnamed, "button.unnamed", "ActionBtn(go=noop)");
+
+    //    (b) Slot-dependent text/label folding to empty string triggers `button.unnamed`.
+    let blank_folded_text_btn = shell("component ActionBtn\n  props\n    go: action\n  slot badge\n  view\n    button press=go\n      text (has_slot(badge) ? \"\" : \"Fallback\")\ncomponent Home\n  state n = 0\n  action noop\n    n = n + 1\n  view\n    ActionBtn(go=noop)\n      slot badge\n        text \"Unused\"");
+    refused(&blank_folded_text_btn, "button.unnamed", "ActionBtn(go=noop)");
+
+    let blank_folded_label_btn = shell("component ActionBtn\n  props\n    go: action\n  slot badge\n  view\n    button label=(has_slot(badge) ? \"\" : \"Fallback\") press=go\n      box\ncomponent Home\n  state n = 0\n  action noop\n    n = n + 1\n  view\n    ActionBtn(go=noop)\n      slot badge\n        text \"Unused\"");
+    refused(&blank_folded_label_btn, "button.unnamed", "ActionBtn(go=noop)");
+
+    let non_blank_folded_text_ok = shell("component ActionBtn\n  props\n    go: action\n  slot badge\n  view\n    button press=go\n      text (has_slot(badge) ? \"\" : \"Fallback\")\ncomponent Home\n  state n = 0\n  action noop\n    n = n + 1\n  view\n    ActionBtn(go=noop)");
+    let ok_non_blank = [("main.pr", non_blank_folded_text_ok.as_str())];
+    assert!(
+        primer_compile::check(&ok_non_blank, "main").is_ok(),
+        "button whose folded text stays non-empty must pass"
+    );
+
+    //    (c) Routed slotted page (`Home` declaring `slot badge`) is validated with concrete empty slots.
+    let routed_slotted_btn_unnamed = shell("component Home\n  slot badge\n  state n = 0\n  action noop\n    n = n + 1\n  view\n    button press=noop\n      if not has_slot(badge)\n        box\n      else\n        text \"Fallback\"");
+    refused(&routed_slotted_btn_unnamed, "button.unnamed", "button");
 }
 
 

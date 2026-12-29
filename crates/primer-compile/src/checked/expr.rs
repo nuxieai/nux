@@ -638,3 +638,397 @@ pub fn cuts_runtime(steps: &[Step], awaited: &[Awaited]) -> bool {
         _ => false,
     })
 }
+
+/// Compile-time constant value produced while evaluating expressions
+/// containing `Call::HasSlot`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SlotConst {
+    Bool(bool),
+    Number(f64),
+    Text(String),
+    None,
+    Enum(EnumId, usize),
+}
+
+/// Which arms of a `ViewNode::Match` remain reachable after folding `has_slot`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SlotArms {
+    /// No arm was pruned by `has_slot` (all arms remain reachable).
+    All,
+    /// At least one arm/branch was pruned by `has_slot`; only the indices in
+    /// this set remain reachable.
+    Subset(std::collections::BTreeSet<usize>),
+}
+
+impl SlotArms {
+    pub(crate) fn contains(&self, arm: usize) -> bool {
+        match self {
+            SlotArms::All => true,
+            SlotArms::Subset(set) => set.contains(&arm),
+        }
+    }
+
+    pub(crate) fn pruned(&self) -> bool {
+        matches!(self, SlotArms::Subset(_))
+    }
+}
+
+/// Finds the first matching non-binding case index for a constant `val`.
+pub(crate) fn match_slot_case(
+    cases: &[Case],
+    val: &SlotConst,
+    meter: Option<&crate::check::meter::Meter>,
+) -> Option<usize> {
+    let idx = match val {
+        SlotConst::None => {
+            for (i, c) in cases.iter().enumerate() { // unmetered: metered inside loop
+                if let Some(m) = meter && !m.charge(1) {
+                    return None;
+                }
+                if matches!(c.pattern, Pattern::None | Pattern::NotGiven) {
+                    return (c.declares.is_none() && c.bindings.is_empty()).then_some(i);
+                }
+            }
+            return None;
+        }
+        SlotConst::Text(s) => {
+            for (i, c) in cases.iter().enumerate() { // unmetered: metered inside loop
+                if let Some(m) = meter && !m.charge(1) {
+                    return None;
+                }
+                let hit = match &c.pattern {
+                    Pattern::Text(vs) => vs.iter().any(|v| { // unmetered: metered inside loop
+                        if let Some(m) = meter { m.charge(1); }
+                        v == s
+                    }),
+                    Pattern::Else => true,
+                    _ => false,
+                };
+                if hit {
+                    return (c.declares.is_none() && c.bindings.is_empty()).then_some(i);
+                }
+            }
+            return None;
+        }
+        SlotConst::Number(n) => {
+            let cn = if *n == 0.0 { 0.0 } else { *n };
+            for (i, c) in cases.iter().enumerate() { // unmetered: metered inside loop
+                if let Some(m) = meter && !m.charge(1) {
+                    return None;
+                }
+                let hit = match &c.pattern {
+                    Pattern::Number(vs) => vs.iter().any(|&v| { // unmetered: metered inside loop
+                        if let Some(m) = meter { m.charge(1); }
+                        v == cn
+                    }),
+                    Pattern::Else => true,
+                    _ => false,
+                };
+                if hit {
+                    return (c.declares.is_none() && c.bindings.is_empty()).then_some(i);
+                }
+            }
+            return None;
+        }
+        SlotConst::Enum(of, v) => {
+            for (i, c) in cases.iter().enumerate() { // unmetered: metered inside loop
+                if let Some(m) = meter && !m.charge(1) {
+                    return None;
+                }
+                let hit = match &c.pattern {
+                    Pattern::Enum { of: pat_of, values } => pat_of == of && values.iter().any(|m| { // unmetered: metered inside loop
+                        if let Some(meter) = meter { meter.charge(1); }
+                        m == v
+                    }),
+                    Pattern::Else => true,
+                    _ => false,
+                };
+                if hit {
+                    return (c.declares.is_none() && c.bindings.is_empty()).then_some(i);
+                }
+            }
+            return None;
+        }
+        SlotConst::Bool(_) => return None,
+    };
+    #[allow(unreachable_code)]
+    idx
+}
+
+/// Evaluates `expr` against `lookup(slot) -> Option<bool>`, returning
+/// `Some((value, used_has_slot))`. `used_has_slot` is `true` only when a
+/// `Call::HasSlot` actually participated in reducing `expr`, ensuring that
+/// literal `if false` (with no `has_slot`) is treated identically across
+/// emission, validation, test resolution, and semantic diff.
+pub(crate) fn eval_slot_const(
+    expr: &Expr,
+    lookup: &dyn Fn(&Option<String>) -> Option<bool>,
+    meter: Option<&crate::check::meter::Meter>,
+    depth: usize,
+) -> Option<(SlotConst, bool)> {
+    if depth > 16 {
+        return None;
+    }
+    if let Some(m) = meter && !m.charge(1) {
+        return None;
+    }
+    let next = depth.saturating_add(1);
+    match &expr.kind {
+        ExprKind::Boolean(b) => Some((SlotConst::Bool(*b), false)),
+        ExprKind::Number(n) => Some((SlotConst::Number(*n), false)),
+        ExprKind::Text(s) => {
+            if let Some(m) = meter && !m.charge(s.len()) {
+                return None;
+            }
+            Some((SlotConst::Text(s.clone()), false))
+        }
+        ExprKind::None => Some((SlotConst::None, false)),
+        ExprKind::Read(Read::Value { of, value }) => Some((SlotConst::Enum(*of, *value), false)),
+        ExprKind::Call(Call::HasSlot(slot)) => lookup(slot).map(|b| (SlotConst::Bool(b), true)),
+        ExprKind::Not(inner) => match eval_slot_const(inner, lookup, meter, next)? {
+            (SlotConst::Bool(b), h) => Some((SlotConst::Bool(!b), h)),
+            _ => None,
+        },
+        ExprKind::Binary { operator: Operator::And, left, right } => {
+            let l = eval_slot_const(left, lookup, meter, next);
+            let r = eval_slot_const(right, lookup, meter, next);
+            match (l, r) {
+                (Some((SlotConst::Bool(false), lh)), r) => {
+                    Some((SlotConst::Bool(false), lh || r.is_some_and(|(_, rh)| rh)))
+                }
+                (l, Some((SlotConst::Bool(false), rh))) => {
+                    Some((SlotConst::Bool(false), rh || l.is_some_and(|(_, lh)| lh)))
+                }
+                (Some((SlotConst::Bool(true), lh)), Some((SlotConst::Bool(true), rh))) => {
+                    Some((SlotConst::Bool(true), lh || rh))
+                }
+                _ => None,
+            }
+        }
+        ExprKind::Binary { operator: Operator::Or, left, right } => {
+            let l = eval_slot_const(left, lookup, meter, next);
+            let r = eval_slot_const(right, lookup, meter, next);
+            match (l, r) {
+                (Some((SlotConst::Bool(true), lh)), r) => {
+                    Some((SlotConst::Bool(true), lh || r.is_some_and(|(_, rh)| rh)))
+                }
+                (l, Some((SlotConst::Bool(true), rh))) => {
+                    Some((SlotConst::Bool(true), rh || l.is_some_and(|(_, lh)| lh)))
+                }
+                (Some((SlotConst::Bool(false), lh)), Some((SlotConst::Bool(false), rh))) => {
+                    Some((SlotConst::Bool(false), lh || rh))
+                }
+                _ => None,
+            }
+        }
+        ExprKind::Binary { operator: op @ (Operator::Equal | Operator::NotEqual), left, right } => {
+            let (lv, lh) = eval_slot_const(left, lookup, meter, next)?;
+            let (rv, rh) = eval_slot_const(right, lookup, meter, next)?;
+            let eq = match (&lv, &rv) {
+                (SlotConst::Bool(a), SlotConst::Bool(b)) => a == b,
+                (SlotConst::Text(a), SlotConst::Text(b)) => a == b,
+                (SlotConst::Number(a), SlotConst::Number(b)) => a == b,
+                (SlotConst::Enum(oa, va), SlotConst::Enum(ob, vb)) if oa == ob => va == vb,
+                (SlotConst::None, SlotConst::None) => true,
+                _ => return None,
+            };
+            Some((SlotConst::Bool(if *op == Operator::Equal { eq } else { !eq }), lh || rh))
+        }
+        ExprKind::If { condition, then, otherwise } => {
+            let (SlotConst::Bool(b), ch) = eval_slot_const(condition, lookup, meter, next)? else {
+                return None;
+            };
+            let branch = if b { then } else { otherwise };
+            let (val, bh) = eval_slot_const(branch, lookup, meter, next)?;
+            Some((val, ch || bh))
+        }
+        ExprKind::Template(parts) => {
+            let mut joined = String::new();
+            let mut any_h = false;
+            for part in parts { // unmetered: metered inside loop
+                if let Some(m) = meter && !m.charge(1) {
+                    return None;
+                }
+                match part {
+                    Part::Text(s) => {
+                        if let Some(m) = meter && !m.charge(s.len()) {
+                            return None;
+                        }
+                        joined.push_str(s);
+                    }
+                    Part::Value(v) => {
+                        let (SlotConst::Text(s), vh) = eval_slot_const(v, lookup, meter, next)? else {
+                            return None;
+                        };
+                        if let Some(m) = meter && !m.charge(s.len()) {
+                            return None;
+                        }
+                        any_h |= vh;
+                        joined.push_str(&s);
+                    }
+                }
+            }
+            Some((SlotConst::Text(joined), any_h))
+        }
+        ExprKind::Match { value, cases } => {
+            let (val, vh) = eval_slot_const(value, lookup, meter, next)?;
+            let idx = match_slot_case(cases, &val, meter)?;
+            let case = cases.get(idx)?;
+            let (res, ch) = eval_slot_const(&case.value, lookup, meter, next)?;
+            Some((res, vh || ch))
+        }
+        _ => None,
+    }
+}
+
+/// Evaluates `expr` as a compile-time `has_slot`-dependent boolean. Returns
+/// `None` when `expr` is dynamic or does not depend on `has_slot`.
+pub(crate) fn eval_slot_bool(
+    expr: &Expr,
+    lookup: &dyn Fn(&Option<String>) -> Option<bool>,
+    meter: Option<&crate::check::meter::Meter>,
+    depth: usize,
+) -> Option<bool> {
+    match eval_slot_const(expr, lookup, meter, depth) {
+        Some((SlotConst::Bool(b), true)) => Some(b),
+        _ => None,
+    }
+}
+
+/// Determines which arms in `0..num_cases` of a `ViewNode::Match` remain
+/// reachable after folding `has_slot` in `arm` (handling `if`/`else if` chains
+/// with mixed slot + runtime conditions AND value `match` expressions).
+pub(crate) fn reachable_slot_arms(
+    arm: &Expr,
+    num_cases: usize,
+    lookup: &dyn Fn(&Option<String>) -> Option<bool>,
+    meter: Option<&crate::check::meter::Meter>,
+    depth: usize,
+) -> SlotArms {
+    fn collect(
+        expr: &Expr,
+        num_cases: usize,
+        lookup: &dyn Fn(&Option<String>) -> Option<bool>,
+        meter: Option<&crate::check::meter::Meter>,
+        depth: usize,
+        out: &mut std::collections::BTreeSet<usize>,
+        pruned: &mut bool,
+    ) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        if let Some(m) = meter && !m.charge(1) {
+            return false;
+        }
+        let next = depth.saturating_add(1);
+        match &expr.kind {
+            ExprKind::Number(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => {
+                let idx = *n as usize;
+                if idx < num_cases {
+                    out.insert(idx);
+                }
+                true
+            }
+            ExprKind::If { condition, then, otherwise } => {
+                if let Some(b) = eval_slot_bool(condition, lookup, meter, next) {
+                    *pruned = true;
+                    collect(if b { then } else { otherwise }, num_cases, lookup, meter, next, out, pruned)
+                } else {
+                    collect(then, num_cases, lookup, meter, next, out, pruned)
+                        && collect(otherwise, num_cases, lookup, meter, next, out, pruned)
+                }
+            }
+            ExprKind::Match { value, cases } => {
+                if let Some((val, true)) = eval_slot_const(value, lookup, meter, next)
+                    && let Some(idx) = match_slot_case(cases, &val, meter)
+                    && let Some(case) = cases.get(idx)
+                {
+                    *pruned = true;
+                    return collect(&case.value, num_cases, lookup, meter, next, out, pruned);
+                }
+                for case in cases { // unmetered: metered inside recursive collect
+                    if !collect(&case.value, num_cases, lookup, meter, next, out, pruned) {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    let mut out = std::collections::BTreeSet::new();
+    let mut pruned = false;
+    if collect(arm, num_cases, lookup, meter, depth, &mut out, &mut pruned) && pruned {
+        SlotArms::Subset(out)
+    } else {
+        SlotArms::All
+    }
+}
+
+/// Evaluates whether a string expression (`text` content or `label=`) may
+/// speak after folding `has_slot`, returning `(words, folded_by_has_slot)`.
+pub(crate) fn eval_slot_words(
+    expr: &Expr,
+    lookup: &dyn Fn(&Option<String>) -> Option<bool>,
+    meter: Option<&crate::check::meter::Meter>,
+    depth: usize,
+) -> (Words, bool) {
+    if depth > 16 {
+        return (expr.words(), false);
+    }
+    if let Some(m) = meter && !m.charge(1) {
+        return (expr.words(), false);
+    }
+    let next = depth.saturating_add(1);
+    let blank_or = |text: &str| if text.trim().is_empty() { Words::Blank } else { Words::May };
+    match &expr.kind {
+        ExprKind::Text(text) => (blank_or(text), false),
+        ExprKind::Template(parts) => {
+            let mut words = Words::Blank;
+            let mut folded = false;
+            for part in parts { // unmetered: metered inside loop
+                if let Some(m) = meter && !m.charge(1) {
+                    return (Words::May, folded);
+                }
+                match part {
+                    Part::Text(text) => words = words.max(blank_or(text)),
+                    Part::Value(v) => {
+                        let (w, f) = eval_slot_words(v, lookup, meter, next);
+                        words = words.max(w);
+                        folded |= f;
+                    }
+                }
+            }
+            (words, folded)
+        }
+        ExprKind::If { condition, then, otherwise } => {
+            if let Some(b) = eval_slot_bool(condition, lookup, meter, next) {
+                let (w, _) = eval_slot_words(if b { then } else { otherwise }, lookup, meter, next);
+                (w, true)
+            } else {
+                let (tw, tf) = eval_slot_words(then, lookup, meter, next);
+                let (ow, of) = eval_slot_words(otherwise, lookup, meter, next);
+                (tw.max(ow), tf || of)
+            }
+        }
+        ExprKind::Match { value, cases } => {
+            if let Some((val, true)) = eval_slot_const(value, lookup, meter, next)
+                && let Some(idx) = match_slot_case(cases, &val, meter)
+                && let Some(case) = cases.get(idx)
+            {
+                let (w, _) = eval_slot_words(&case.value, lookup, meter, next);
+                return (w, true);
+            }
+            let mut words = Words::Blank;
+            let mut folded = false;
+            for case in cases { // unmetered: metered inside recursive call
+                let (w, f) = eval_slot_words(&case.value, lookup, meter, next);
+                words = words.max(w);
+                folded |= f;
+            }
+            (words, folded)
+        }
+        _ => (expr.words(), false),
+    }
+}

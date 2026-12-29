@@ -2992,68 +2992,6 @@ impl<'a> Checker<'a> {
         cur_filled
     }
 
-    fn eval_has_slot_filled(
-        &self,
-        expr: &Expr,
-        filled_slots: &std::collections::BTreeSet<Option<String>>,
-        depth: usize,
-    ) -> Option<bool> {
-        if depth > 16 || !self.meter.charge(1) {
-            return None;
-        }
-        match &expr.kind {
-            ExprKind::Boolean(b) => Some(*b),
-            ExprKind::Call(Call::HasSlot(slot)) => Some(filled_slots.contains(slot)),
-            ExprKind::Not(inner) => self.eval_has_slot_filled(inner, filled_slots, depth.saturating_add(1)).map(|b| !b),
-            ExprKind::Binary { operator: syn::Operator::And, left, right } => match (
-                self.eval_has_slot_filled(left, filled_slots, depth.saturating_add(1)),
-                self.eval_has_slot_filled(right, filled_slots, depth.saturating_add(1)),
-            ) {
-                (Some(false), _) | (_, Some(false)) => Some(false),
-                (Some(true), Some(true)) => Some(true),
-                _ => None,
-            },
-            ExprKind::Binary { operator: syn::Operator::Or, left, right } => match (
-                self.eval_has_slot_filled(left, filled_slots, depth.saturating_add(1)),
-                self.eval_has_slot_filled(right, filled_slots, depth.saturating_add(1)),
-            ) {
-                (Some(true), _) | (_, Some(true)) => Some(true),
-                (Some(false), Some(false)) => Some(false),
-                _ => None,
-            },
-            ExprKind::Binary { operator: syn::Operator::Equal, left, right } => {
-                Some(self.eval_has_slot_filled(left, filled_slots, depth.saturating_add(1))? == self.eval_has_slot_filled(right, filled_slots, depth.saturating_add(1))?)
-            }
-            ExprKind::Binary { operator: syn::Operator::NotEqual, left, right } => {
-                Some(self.eval_has_slot_filled(left, filled_slots, depth.saturating_add(1))? != self.eval_has_slot_filled(right, filled_slots, depth.saturating_add(1))?)
-            }
-            ExprKind::If { condition, then, otherwise } => match self.eval_has_slot_filled(condition, filled_slots, depth.saturating_add(1))? {
-                true => self.eval_has_slot_filled(then, filled_slots, depth.saturating_add(1)),
-                false => self.eval_has_slot_filled(otherwise, filled_slots, depth.saturating_add(1)),
-            },
-            _ => None,
-        }
-    }
-
-    fn eval_has_slot_arm_filled(
-        &self,
-        expr: &Expr,
-        filled_slots: &std::collections::BTreeSet<Option<String>>,
-        depth: usize,
-    ) -> Option<usize> {
-        if depth > 16 || !self.meter.charge(1) {
-            return None;
-        }
-        match &expr.kind {
-            ExprKind::Number(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => Some(*n as usize),
-            ExprKind::If { condition, then, otherwise } => match self.eval_has_slot_filled(condition, filled_slots, depth.saturating_add(1))? {
-                true => self.eval_has_slot_arm_filled(then, filled_slots, depth.saturating_add(1)),
-                false => self.eval_has_slot_arm_filled(otherwise, filled_slots, depth.saturating_add(1)),
-            },
-            _ => None,
-        }
-    }
-
     fn test_nodes_survive_filled(
         &self,
         nodes: &[ViewNode],
@@ -3063,6 +3001,7 @@ impl<'a> Checker<'a> {
         if depth > 16 || self.meter.out() {
             return true;
         }
+        let lookup = |slot: &Option<String>| Some(filled_slots.contains(slot));
         for node in self.meter.each(nodes) {
             match node {
                 ViewNode::Children { slot, fallback, .. } => {
@@ -3074,7 +3013,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 ViewNode::If { condition, then, otherwise, .. } => {
-                    let alive = match self.eval_has_slot_filled(condition, filled_slots, depth.saturating_add(1)) {
+                    let alive = match crate::checked::eval_slot_bool(condition, &lookup, Some(self.meter), depth.saturating_add(1)) {
                         Some(true) => self.test_nodes_survive_filled(core::slice::from_ref(then.as_ref()), filled_slots, depth.saturating_add(1)),
                         Some(false) => otherwise
                             .as_deref()
@@ -3091,11 +3030,13 @@ impl<'a> Checker<'a> {
                     }
                 }
                 ViewNode::Match { arm, cases, .. } => {
-                    let alive = match self.eval_has_slot_arm_filled(arm, filled_slots, depth.saturating_add(1)) {
-                        Some(idx) => cases
-                            .get(idx)
-                            .is_some_and(|c| self.test_nodes_survive_filled(core::slice::from_ref(&c.shows), filled_slots, depth.saturating_add(1))),
-                        None => true,
+                    let reachable = crate::checked::reachable_slot_arms(arm, cases.len(), &lookup, Some(self.meter), depth.saturating_add(1));
+                    let alive = if reachable.pruned() {
+                        self.meter
+                            .each(cases.iter().enumerate())
+                            .any(|(i, c)| reachable.contains(i) && self.test_nodes_survive_filled(core::slice::from_ref(&c.shows), filled_slots, depth.saturating_add(1)))
+                    } else {
+                        true
                     };
                     if alive {
                         return true;
@@ -3459,7 +3400,8 @@ impl<'a> Checker<'a> {
                     self.scan_receiver_slot_placements(file, target_slot, filled_slots, &el.children, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                 }
                 ViewNode::If { condition, then, otherwise, .. } => {
-                    match self.eval_has_slot_filled(condition, filled_slots, 0) {
+                    let lookup = |slot: &Option<String>| Some(filled_slots.contains(slot));
+                    match crate::checked::eval_slot_bool(condition, &lookup, Some(self.meter), 0) {
                         Some(true) => {
                             self.scan_receiver_slot_placements(file, target_slot, filled_slots, core::slice::from_ref(then.as_ref()), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                         }
@@ -3477,12 +3419,10 @@ impl<'a> Checker<'a> {
                     }
                 }
                 ViewNode::Match { arm, cases, .. } => {
-                    if let Some(idx) = self.eval_has_slot_arm_filled(arm, filled_slots, 0) {
-                        if let Some(case) = cases.get(idx) {
-                            self.scan_receiver_slot_placements(file, target_slot, filled_slots, core::slice::from_ref(&case.shows), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
-                        }
-                    } else {
-                        for case in self.meter.each(cases) {
+                    let lookup = |slot: &Option<String>| Some(filled_slots.contains(slot));
+                    let reachable = crate::checked::reachable_slot_arms(arm, cases.len(), &lookup, Some(self.meter), 0);
+                    for (idx, case) in self.meter.each(cases.iter().enumerate()) {
+                        if reachable.contains(idx) {
                             self.scan_receiver_slot_placements(file, target_slot, filled_slots, core::slice::from_ref(&case.shows), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                         }
                     }
@@ -4221,7 +4161,8 @@ impl<'a> Checker<'a> {
                 }
             }
             ViewNode::If { span, condition, written, then, otherwise, .. } => {
-                let const_cond = self.eval_has_slot_filled(condition, filled_slots, 0);
+                let lookup = |slot: &Option<String>| Some(filled_slots.contains(slot));
+                let const_cond = crate::checked::eval_slot_bool(condition, &lookup, Some(self.meter), 0);
                 let depth = steps.len();
                 under.push((depth, comp, Under { span: *span, arm: 0, condition: written.clone(), case: None, chain: Vec::new() }));
                 self.collect_candidate_node(
@@ -4269,7 +4210,8 @@ impl<'a> Checker<'a> {
                 }
             }
             ViewNode::Match { span, arm, chosen, cases } => {
-                let const_arm = self.eval_has_slot_arm_filled(arm, filled_slots, 0);
+                let lookup = |slot: &Option<String>| Some(filled_slots.contains(slot));
+                let reachable = crate::checked::reachable_slot_arms(arm, cases.len(), &lookup, Some(self.meter), 0);
                 let depth = steps.len();
                 for (arm_idx, case) in self.meter.each(cases.iter().enumerate()) {
                     under.push((depth, comp, self.under_case(*span, chosen, cases, arm_idx, case)));
@@ -4279,7 +4221,7 @@ impl<'a> Checker<'a> {
                         &case.shows,
                         id,
                         filled_slots,
-                        pruned || const_arm.is_some_and(|kept| kept != arm_idx),
+                        pruned || !reachable.contains(arm_idx),
                         active_comps,
                         steps,
                         scopes,
@@ -4515,7 +4457,8 @@ impl<'a> Checker<'a> {
                 }
             }
             ViewNode::If { span, condition, written, then, otherwise, .. } => {
-                match self.eval_has_slot_filled(condition, filled_slots, 0) {
+                let lookup = |slot: &Option<String>| Some(filled_slots.contains(slot));
+                match crate::checked::eval_slot_bool(condition, &lookup, Some(self.meter), 0) {
                     Some(true) => {
                         self.lines_of(then, filled_slots, under, lines);
                     }
@@ -4537,9 +4480,22 @@ impl<'a> Checker<'a> {
                 }
             }
             ViewNode::Match { span, arm, chosen, cases } => {
-                if let Some(idx) = self.eval_has_slot_arm_filled(arm, filled_slots, 0) {
-                    if let Some(case) = cases.get(idx) {
+                let lookup = |slot: &Option<String>| Some(filled_slots.contains(slot));
+                let reachable = crate::checked::reachable_slot_arms(arm, cases.len(), &lookup, Some(self.meter), 0);
+                if let crate::checked::SlotArms::Subset(ref set) = reachable {
+                    if set.len() == 1
+                        && let Some(&only) = set.first()
+                        && let Some(case) = cases.get(only)
+                    {
                         self.lines_of(&case.shows, filled_slots, under, lines);
+                    } else {
+                        for (arm_idx, case) in self.meter.each(cases.iter().enumerate()) {
+                            if reachable.contains(arm_idx) {
+                                under.push(self.under_case(*span, chosen, cases, arm_idx, case));
+                                self.lines_of(&case.shows, filled_slots, under, lines);
+                                under.pop();
+                            }
+                        }
                     }
                 } else {
                     for (arm_idx, case) in self.meter.each(cases.iter().enumerate()) {
