@@ -2546,6 +2546,66 @@ component Home
         "dead-branch `has_slot` equality must stay unpruned so fallback remains dead in diff, got: {:?}",
         diff_programs(&c_de_a, &c_de_b)
     );
+
+    // 10. Codex R4-1: constant outer `if true { children a } else if has_slot(a) { text "Never" }`
+    //     still folds the inner `else if has_slot(a)` arm, so with `a` omitted all reachable arms
+    //     specialize to empty and the receiver fallback is live in both emission and diff.
+    let nested_pruned_a = r#"routes nav
+  home "/"
+
+event client started()
+send ping_a()  needs client
+send ping_b()  needs client
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  action do_a
+    ping_a()
+  action do_b
+    ping_b()
+  view
+    for e in stack(nav) key=e.id
+      Home(go_a=do_a, go_b=do_b)
+
+component Receiver
+  props
+    go: action
+  slot badge
+  view
+    box
+      children badge
+        button id="fb" press=go
+          text "Fallback"
+
+component Forward
+  props
+    go: action
+  slot a
+  view
+    Receiver(go=go)
+      slot badge
+        if true
+          children a
+        else if has_slot(a)
+          text "Never"
+
+component Home
+  props
+    go_a: action
+    go_b: action
+  view
+    Forward(go=go_a)
+"#;
+    let nested_pruned_b = nested_pruned_a.replace("Forward(go=go_a)", "Forward(go=go_b)");
+    let c_np_a = check_ok(&[("main.pr", nested_pruned_a)]);
+    let c_np_b = check_ok(&[("main.pr", &nested_pruned_b)]);
+    assert!(
+        !diff_programs(&c_np_a, &c_np_b).is_empty(),
+        "nested pruned `else if has_slot(a)` under `if true` must leave receiver fallback live in diff"
+    );
 }
 
 

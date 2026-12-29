@@ -9769,16 +9769,34 @@ component FwdDeadEq
         if (true ? "no" : (has_slot(a) ? "no" : "yes")) == "yes"
           text "Never"
 
+component ReceiverNestedPruned
+  slot badge
+  view
+    box id="nestedpruned-box"
+      text (has_slot(badge) ? "FilledNestedPruned" : "FallbackNestedPruned")
+
+component FwdNestedPruned
+  slot a
+  view
+    ReceiverNestedPruned
+      slot badge
+        if true
+          children a
+        else if has_slot(a)
+          text "Never"
+
 component Home
   view
     column
       FwdUnpruned
       FwdDeadEq
+      FwdNestedPruned
 "##;
     let r3_test = r##"test "R3 unpruned empty match and dead-branch equality"
   event started
   expect text "unpruned-box" == "FallbackUnpruned"
   expect text "deadeq-box" == "FilledDeadEq"
+  expect text "nestedpruned-box" == "FallbackNestedPruned"
 "##;
     let r3_files = [("main.pr", r3_main), ("main.test.pr", r3_test)];
     let r3_checked = primer_compile::check(&r3_files, "main")
@@ -9787,6 +9805,7 @@ component Home
         .unwrap_or_else(|e| panic!("R3 emit failed: {}", e.text(&r3_files)));
     let mut found_unpruned = false;
     let mut found_deadeq = false;
+    let mut found_nested = false;
     for step in &r3_host.tests[0].steps {
         if let primer_compile::Act::ExpectText { element, words } = &step.act {
             match element.id.as_str() {
@@ -9798,10 +9817,14 @@ component Home
                     assert!(matches!(&element.on[0].lines[0].words, primer_compile::Words::Written(w) if w == words));
                     found_deadeq = true;
                 }
+                "nestedpruned-box" => {
+                    assert!(matches!(&element.on[0].lines[0].words, primer_compile::Words::Written(w) if w == words));
+                    found_nested = true;
+                }
                 _ => {}
             }
         }
     }
-    assert!(found_unpruned && found_deadeq);
+    assert!(found_unpruned && found_deadeq && found_nested);
 }
 
