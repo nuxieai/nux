@@ -4432,7 +4432,6 @@ impl<'a> StandaloneSession<'a> {
                 typed: Typed::Enter,
             } => (Some(element), &[SUBMIT]),
             Act::Select { element, .. } | Act::Slide { element, .. } => (Some(element), &[CHANGE]),
-            Act::Focus(el) => (Some(el), &["focus"]),
             Act::Blur(el) => (Some(el), &[primer_plan::BLUR_EVENT]),
             Act::SwipeElement { element, direction, .. } => {
                 let ev: &[&str] = match direction {
@@ -4463,6 +4462,29 @@ impl<'a> StandaloneSession<'a> {
         }
 
         match act {
+            Act::Focus(el) => {
+                if let Ok((on, instance)) = self.there(el) {
+                    let path = path_of(on);
+                    if !self.control_is_disabled(instance, &path, on.view, on.object) {
+                        let next = (instance, path, on.view, on.object);
+                        if self.focused.as_ref() != Some(&next)
+                            && let Some((pi, ref pp, pc, po)) = self.focused
+                        {
+                            let does: Vec<primer_plan::Does> = t
+                                .handlers
+                                .iter()
+                                .filter(|h| {
+                                    h.component == pc
+                                        && h.object == po
+                                        && t.string(h.event) == Some(primer_plan::BLUR_EVENT)
+                                })
+                                .map(|h| h.does)
+                                .collect();
+                            self.resolve_does_root_actions(pi, pp, pc, &does, &mut out);
+                        }
+                    }
+                }
+            }
             Act::PressKey(key) if key == "Escape" => {
                 if let Some(ov) = self.mounted_overlays.iter().rev().find(|m| m.anchor_live)
                     && let Some(h_id) = ov.dismiss

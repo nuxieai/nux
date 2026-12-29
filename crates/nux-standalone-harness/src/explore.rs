@@ -31,7 +31,7 @@
 //! Every emitted `.test.pr` snippet is compiled and replayed through
 //! `nux-standalone-harness` before being included in the report.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
 use nux_machine::{
@@ -2548,13 +2548,14 @@ fn collect_component_props_for_action_prop(
 }
 
 /// Resolves the exact root `ActionId`(s) that executed during `pre_dispatch ->
-/// dispatched` for `act` and contain `Instr::SendInto` targeting `call`.
+/// dispatched` for `act` and contain `Instr::SendInto` targeting `(target, ext)`.
 fn origin_actions_for_step(
     plan: &Plan,
     pre_dispatch: &StandaloneSession<'_>,
     dispatched: &StandaloneSession<'_>,
     act: &Act,
-    call: PendingCall,
+    target: PendingTarget,
+    ext: ExternId,
 ) -> BTreeSet<ActionId> {
     let t = plan.tables();
     let mut actions: BTreeSet<ActionId> = BTreeSet::new();
@@ -2681,7 +2682,7 @@ fn origin_actions_for_step(
         }
     }
 
-    if let PendingTarget::Mutation(mid) = call.target {
+    if let PendingTarget::Mutation(mid) = target {
         actions.retain(|aid| {
             t.actions
                 .get(aid.index())
@@ -2691,7 +2692,7 @@ fn origin_actions_for_step(
                         matches!(
                             instr,
                             Instr::SendInto { ext: e, mutation: m }
-                                if *m == mid && one_declaration(plan, *e, call.ext)
+                                if *m == mid && one_declaration(plan, *e, ext)
                         )
                     })
                 })
@@ -3731,6 +3732,7 @@ struct StoryExplorer<'a> {
     prefix_end_line: u32,
     unasserted_start_sends: BTreeSet<String>,
     unasserted_send_lines: BTreeMap<String, Vec<u32>>,
+    promoted_origin_actions: BTreeMap<u64, BTreeSet<ActionId>>,
     options: ExploreOptions,
     compile_repro: &'a dyn Fn(&str) -> Option<CompiledTest>,
     story_answered_externs: BTreeSet<ExternId>,
@@ -5573,13 +5575,25 @@ impl<'a> StoryExplorer<'a> {
                 .cloned()
                 .unwrap_or_default();
             let origin_actions = self
-                .test
-                .steps
-                .get(step_idx)
-                .map(|written| {
-                    origin_actions_for_step(plan, pre_dispatch, dispatched, &written.act, call)
-                })
-                .unwrap_or_default();
+                .promoted_origin_actions
+                .get(&call.id.counter)
+                .cloned()
+                .unwrap_or_else(|| {
+                    self.test
+                        .steps
+                        .get(step_idx)
+                        .map(|written| {
+                            origin_actions_for_step(
+                                plan,
+                                pre_dispatch,
+                                dispatched,
+                                &written.act,
+                                call.target,
+                                call.ext,
+                            )
+                        })
+                        .unwrap_or_default()
+                });
 
             self.probe_dismissal_interleavings(
                 pre_dispatch,
@@ -5778,6 +5792,7 @@ fn explore_story(
         prefix_end_line: test.span.start.line,
         unasserted_start_sends,
         unasserted_send_lines: BTreeMap::new(),
+        promoted_origin_actions: BTreeMap::new(),
         options,
         compile_repro,
         story_answered_externs: prescan.story_answered_externs,
@@ -5802,6 +5817,7 @@ fn explore_story(
     // subsequent `expect [not] called <ext>` assertion, so generated repros
     // can advance the call cursor cleanly before probing repeat/retry taps.
     let mut unasserted_call_lines: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    let mut queued_origin_actions: BTreeMap<usize, VecDeque<BTreeSet<ActionId>>> = BTreeMap::new();
     let mut causal_steps: Vec<CausalStep> = Vec::new();
     let mut prior_typed_inputs: BTreeMap<String, (Element, String)> = BTreeMap::new();
 
@@ -5867,6 +5883,101 @@ fn explore_story(
             .into_iter()
             .filter(|c| known_call_ids.insert(c.id.counter))
             .collect();
+
+        // Track FIFO originating actions across `queue` mutation enqueue and
+        // promotion steps so promoted calls retain the action that enqueued them.
+        if let Some(r_after) = driver.session.record() {
+            let pre_muts = pre_dispatch.record().map(Record::mutations);
+            let t = plan.tables();
+            for (mid_idx, after_m) in r_after.mutations().iter().enumerate() {
+                let pre_m = pre_muts.and_then(|ms| ms.get(mid_idx));
+                let pre_waiting = pre_m.map_or(&[][..], |m| m.waiting.as_slice());
+                let pre_out_settled = pre_m.is_some_and(|m| {
+                    m.out
+                        .iter()
+                        .any(|o| !after_m.out.iter().any(|a| a.id == o.id))
+                });
+                let settled_clears = pre_out_settled
+                    && t.mutations.get(mid_idx).is_some_and(|row| {
+                        let handler = match &written.act {
+                            Act::Reply { .. } => row.then,
+                            Act::Fail { .. } => row.else_action,
+                            _ => None,
+                        };
+                        handler
+                            .and_then(|aid| t.actions.get(aid.index()))
+                            .and_then(|act_row| t.body(act_row.body))
+                            .is_some_and(|body| {
+                                body.iter().any(|instr| {
+                                    matches!(
+                                        instr,
+                                        Instr::ClearMutation(m) if m.index() == mid_idx
+                                    )
+                                })
+                            })
+                    });
+
+                let mut promoted: usize = 0;
+                if settled_clears {
+                    queued_origin_actions.remove(&mid_idx);
+                } else if pre_out_settled
+                    && let Some(front) = pre_waiting.first()
+                    && after_m
+                        .waiting
+                        .get(..pre_waiting.len().saturating_sub(1))
+                        == pre_waiting.get(1..)
+                    && let Some(promoted_call) = new_calls.iter().find(|c| {
+                        matches!(c.target, PendingTarget::Mutation(m) if m.index() == mid_idx)
+                            && one_declaration(plan, c.ext, front.ext)
+                            && driver
+                                .session
+                                .call_args
+                                .get(&c.id.counter)
+                                .map(Vec::as_slice)
+                                == Some(front.arguments.as_slice())
+                    })
+                {
+                    promoted = 1;
+                    if let Some(orig) = queued_origin_actions
+                        .get_mut(&mid_idx)
+                        .and_then(VecDeque::pop_front)
+                    {
+                        explorer
+                            .promoted_origin_actions
+                            .insert(promoted_call.id.counter, orig);
+                    }
+                }
+
+                if after_m.out.is_empty() && after_m.waiting.is_empty() {
+                    queued_origin_actions.remove(&mid_idx);
+                } else {
+                    let survived = if settled_clears {
+                        0
+                    } else {
+                        pre_waiting.len().saturating_sub(promoted)
+                    };
+                    if let Some(newly_queued) = after_m.waiting.get(survived..)
+                        && let Ok(mid_raw) = u32::try_from(mid_idx)
+                    {
+                        for w in newly_queued {
+                            let orig = origin_actions_for_step(
+                                plan,
+                                &pre_dispatch,
+                                &driver.session,
+                                &written.act,
+                                PendingTarget::Mutation(MutationId(mid_raw)),
+                                w.ext,
+                            );
+                            queued_origin_actions
+                                .entry(mid_idx)
+                                .or_default()
+                                .push_back(orig);
+                        }
+                    }
+                }
+            }
+        }
+
         if new_calls.is_empty() {
             continue;
         }
