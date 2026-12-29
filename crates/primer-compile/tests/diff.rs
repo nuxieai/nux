@@ -2663,6 +2663,50 @@ component Home
         !diff_programs(&c_base, &c_nested).is_empty(),
         "changing nested dotted press override must surface in semantic diff"
     );
+
+    // Round 1 regression: descendant text override updates the parent control's
+    // semantic text hint in diff summary output.
+    let hint_src = r#"routes nav
+  home "/"
+
+event client started()
+send ping_a()  needs client
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  action do_a
+    ping_a()
+  view
+    for e in stack(nav) key=e.id
+      Home(go=do_a)
+
+component ActionCard
+  view
+    box
+      text "Default" id="badge"
+
+component Home
+  props
+    go: action
+  view
+    ActionCard press=go
+      override "badge"
+        text "Buy now"
+"#;
+    let c_hint = check_ok(&[("main.pr", hint_src)]);
+    let c_empty = check_ok(&[(
+        "main.pr",
+        &hint_src.replace("    ActionCard press=go\n      override \"badge\"\n        text \"Buy now\"", "    box"),
+    )]);
+    let diffs = diff_programs(&c_empty, &c_hint);
+    let summary_text = format!("{diffs:?}");
+    assert!(
+        summary_text.contains("Buy now") && !summary_text.contains("Default"),
+        "expected overridden descendant text hint \"Buy now\" in diff, got: {summary_text}"
+    );
 }
 
 

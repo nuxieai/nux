@@ -798,14 +798,14 @@ impl<'a> Checker<'a> {
 
     /// Recomputes `FaceDecl` and expands `font` text-style shorthand for an
     /// instance override targeting a text-showing element (`check/overrides.rs`).
-    /// Returns `(recomputed_face, override_face_from)` when any font attribute
-    /// (`font`, `font-family`, `font-style`, `font-weight`) was overridden.
+    /// Returns `(recomputed_face, override_face_from, run_faces)` when any font
+    /// attribute (`font`, `font-family`, `font-style`, `font-weight`) was overridden.
     pub(super) fn override_face_and_text_style(
         &mut self,
         file: usize,
-        target_el: &crate::checked::ElementDecl,
+        target: &OverrideFontTarget,
         ov_attrs: &mut Vec<AttributeDecl>,
-    ) -> (Option<FaceDecl>, Vec<AttributeDecl>) {
+    ) -> (Option<FaceDecl>, Vec<AttributeDecl>, Vec<(Span, FaceDecl, bool)>) {
         // Expand `font="..."` shorthand into `font-size` and `font-weight`
         // wherever the override did not already write them explicitly.
         if let Some(font) = self.taken(ov_attrs, words::FONT) {
@@ -830,9 +830,9 @@ impl<'a> Checker<'a> {
         }
         let ov_family = self.taken(ov_attrs, words::FONT_FAMILY);
         let ov_style = self.taken(ov_attrs, words::FONT_STYLE);
-        let ov_weight = self.meter.each(ov_attrs.iter()).find(|a| a.name.text == words::FONT_WEIGHT);
+        let ov_weight = self.meter.each(ov_attrs.iter()).find(|a| a.name.text == words::FONT_WEIGHT).cloned();
         if ov_family.is_none() && ov_style.is_none() && ov_weight.is_none() {
-            return (None, Vec::new());
+            return (None, Vec::new(), Vec::new());
         }
         let mut face_from = Vec::new();
         if let Some(f) = &ov_family {
@@ -841,16 +841,67 @@ impl<'a> Checker<'a> {
         if let Some(s) = &ov_style {
             face_from.push(s.clone());
         }
-        let family = ov_family.or_else(|| {
-            self.meter.each(&target_el.face_from).find(|a| a.name.text == words::FONT_FAMILY).cloned()
-        });
-        let style = ov_style.or_else(|| {
-            self.meter.each(&target_el.face_from).find(|a| a.name.text == words::FONT_STYLE).cloned()
-        });
-        let weight = ov_weight.or_else(|| {
-            self.meter.each(&target_el.attributes).find(|a| a.name.text == words::FONT_WEIGHT)
-        });
-        let disabled = target_el.disabled.as_ref();
+        if target.paragraph {
+            if let Some(fam) = &ov_family
+                && self.written_family(&fam.value).is_none()
+            {
+                let message = format!("`{}` here is not a font's name written out", words::FONT_FAMILY);
+                self.refuse(file, fam.name.span, ids::FONT_RUNS, message, ids::FONT_RUNS.remedy());
+                return (None, face_from, Vec::new());
+            }
+            let mut run_faces = Vec::new();
+            for run in self.meter.each(&target.runs) {
+                let affects = (ov_family.is_some() && !run.owns_family)
+                    || (ov_style.is_some() && !run.owns_style)
+                    || (ov_weight.is_some() && !run.owns_weight);
+                if !affects {
+                    continue;
+                }
+                let caller_owns_slant = ov_style.is_some() && !run.owns_style;
+                let family = if run.owns_family {
+                    run.family.clone()
+                } else {
+                    ov_family.clone().or_else(|| run.family.clone())
+                };
+                let style = if run.owns_style {
+                    run.style.clone()
+                } else {
+                    ov_style.clone().or_else(|| run.style.clone())
+                };
+                let weight = if run.owns_weight {
+                    run.weight.clone()
+                } else {
+                    ov_weight.clone().or_else(|| run.weight.clone())
+                };
+                let disabled = run.disabled.as_ref();
+                let slants = match style.as_ref().map(|s| s.held(disabled)) {
+                    None => (true, false),
+                    Some((value, part)) => {
+                        let (u, i) = self.slants(value);
+                        let (pu, pi) = part.map_or((false, false), |(_, p)| self.slants(p));
+                        (u || pu, i || pi)
+                    }
+                };
+                let weights = match weight.as_ref().map(|w| w.held(disabled)) {
+                    None => Some(vec![primer_plan::property::words::NORMAL_WEIGHT]),
+                    Some((value, part)) => {
+                        let mut weights = Vec::new();
+                        let known = self.weights(value, &mut weights) && part.is_none_or(|(_, p)| self.weights(p, &mut weights));
+                        known.then_some(weights)
+                    }
+                };
+                let family_at = family.as_ref().map_or(run.span, |f| f.name.span);
+                let face = self
+                    .font_face(file, family_at, true, (family, disabled), style, slants, weights)
+                    .unwrap_or(FaceDecl::UPRIGHT);
+                run_faces.push((run.span, face, caller_owns_slant));
+            }
+            return (None, face_from, run_faces);
+        }
+        let family = ov_family.or_else(|| target.family.clone());
+        let style = ov_style.or_else(|| target.style.clone());
+        let weight = ov_weight.or_else(|| target.weight.clone());
+        let disabled = target.disabled.as_ref();
         let slants = match style.as_ref().map(|s| s.held(disabled)) {
             None => (true, false),
             Some((value, part)) => {
@@ -859,7 +910,7 @@ impl<'a> Checker<'a> {
                 (u || pu, i || pi)
             }
         };
-        let weights = match weight.map(|w| w.held(disabled)) {
+        let weights = match weight.as_ref().map(|w| w.held(disabled)) {
             None => Some(vec![primer_plan::property::words::NORMAL_WEIGHT]),
             Some((value, part)) => {
                 let mut weights = Vec::new();
@@ -867,11 +918,11 @@ impl<'a> Checker<'a> {
                 known.then_some(weights)
             }
         };
-        let family_at = family.as_ref().map_or(target_el.span, |f| f.name.span);
+        let family_at = family.as_ref().map_or(target.span, |f| f.name.span);
         let face = self
-            .font_face(file, family_at, target_el.run, (family, disabled), style, slants, weights)
+            .font_face(file, family_at, target.run, (family, disabled), style, slants, weights)
             .unwrap_or(FaceDecl::UPRIGHT);
-        (Some(face), face_from)
+        (Some(face), face_from, Vec::new())
     }
 
     /// [`Checker::face`] once `font-family` and `font-style` have left the
@@ -3217,165 +3268,12 @@ impl<'a> Checker<'a> {
     ///    single-binding and single-stroke, unless the element's
     ///    `transition=` names one of its longhands individually.
     pub(super) fn borders_resolved(&self, disabled: Option<&Shown>, attributes: &mut Vec<AttributeDecl>) {
-        for (width_name, style_name) in words::BORDER_WIDTH_SIDES.into_iter().zip(words::BORDER_STYLE_SIDES) { // unmetered: four sides
-            let Some(style_pos) = self.meter.each(attributes.iter()).position(|attribute| attribute.name.text == style_name) else { continue };
-            let Some(width_pos) = self.meter.each(attributes.iter()).position(|attribute| attribute.name.text == width_name) else { continue };
-            let Some((style_value, style_disabled)) = attributes.get(style_pos).map(|style| (style.value.clone(), style.disabled.clone())) else { continue };
-            let folds_value = self.style_may_be_none(&style_value);
-            let folds_disabled = disabled.is_some() && style_disabled.as_ref().map_or(folds_value, |part| self.style_may_be_none(part));
-            if !folds_value && !folds_disabled {
-                continue;
-            }
-            let Some(width) = attributes.get_mut(width_pos) else { continue };
-            let own_value = width.value.clone();
-            let own_disabled = width.disabled.clone();
-            let folded_value = if folds_value { self.width_under_style(&own_value, &style_value) } else { own_value.clone() };
-            let folded_disabled = if own_disabled.is_some() || (disabled.is_some() && style_disabled.is_some()) {
-                let w_dis = own_disabled.as_ref().unwrap_or(&own_value);
-                let s_dis = style_disabled.as_ref().unwrap_or(&style_value);
-                let folded = self.width_under_style(w_dis, s_dis);
-                if own_disabled.is_none() && self.same(&folded, &folded_value) { None } else { Some(folded) }
-            } else {
-                None
-            };
-            if !self.same(&folded_value, &own_value) {
-                width.value = folded_value;
-            }
-            width.disabled = folded_disabled;
-        }
-        // Transitions naming an individual side or corner keep that group
-        // expanded so each longhand matches its own transition timing.
-        // unmetered: scanned once here and paid for by `one_transition` next
-        let transitioned: Vec<String> = attributes
-            .iter() // unmetered: paid for by `one_transition` on the next line
-            .find(|attribute| attribute.name.text == words::TRANSITION)
-            .and_then(|attribute| match &attribute.value {
-                Shown::Transition(eased) => Some(eased.iter().map(|one| one.property.clone()).collect()), // unmetered: bounded list of eased properties
-                _ => None,
-            })
-            .unwrap_or_default();
-        // unmetered: four border/corner property groups
-        for (shorthand, [s0, s1, s2, s3]) in [
-            ("border-width", words::BORDER_WIDTH_SIDES),
-            ("border-color", words::BORDER_COLOR_SIDES),
-            ("border-style", words::BORDER_STYLE_SIDES),
-            (words::BORDER_RADIUS, words::BORDER_RADIUS_CORNERS),
-        ] {
-            let group = [s0, s1, s2, s3];
-            if transitioned.iter().any(|name| group.contains(&name.as_str())) { // unmetered: bounded list of eased properties
-                continue;
-            }
-            let find = |side: &str| self.meter.each(attributes.iter()).position(|attribute| attribute.name.text == side);
-            let (Some(p0), Some(p1), Some(p2), Some(p3)) = (find(s0), find(s1), find(s2), find(s3)) else { continue };
-            let (Some(a0), Some(a1), Some(a2), Some(a3)) = (attributes.get(p0), attributes.get(p1), attributes.get(p2), attributes.get(p3)) else { continue };
-            let same_disabled = |one: Option<&Shown>, other: Option<&Shown>| match (one, other) {
-                (None, None) => true,
-                (Some(one), Some(other)) => self.same(one, other),
-                _ => false,
-            };
-            let matches_first = |other: &AttributeDecl| {
-                other.span == a0.span
-                    && other.from == a0.from
-                    && other.lines == a0.lines
-                    && self.same(&other.value, &a0.value)
-                    && same_disabled(other.disabled.as_ref(), a0.disabled.as_ref())
-            };
-            if !(matches_first(a1) && matches_first(a2) && matches_first(a3)) {
-                continue;
-            }
-            let mut collapsed = a0.clone();
-            self.meter.charge(shorthand.len());
-            collapsed.name.text = shorthand.to_string();
-            let mut order = [p0, p1, p2, p3];
-            // unmetered: four sides
-            order.sort_unstable();
-            let [keep, r1, r2, r3] = order;
-            if let Some(slot) = attributes.get_mut(keep) {
-                *slot = collapsed;
-            }
-            attributes.remove(r3);
-            attributes.remove(r2);
-            attributes.remove(r1);
-        }
-        // Collapse uniform `(row-gap, column-gap)` back to `gap` (preserving
-        // transitions, keyframes, and single-binding emission) and collapse
-        // uniform plain `(overflow-x, overflow-y)` (`"visible"` / `"hidden"`) back
-        // to `overflow` (preserving `move` clipping rules and standard overflow records).
-        {
-            let collapse_pair = |attributes: &mut Vec<AttributeDecl>, shorthand: &str, a_name: &str, b_name: &str, allow: fn(&Shown) -> bool| {
-                let Some(pa) = self.meter.each(attributes.iter()).position(|a| a.name.text == a_name) else { return };
-                let Some(pb) = self.meter.each(attributes.iter()).position(|a| a.name.text == b_name) else { return };
-                let (Some(aa), Some(ab)) = (attributes.get(pa), attributes.get(pb)) else { return };
-                let same_disabled = match (aa.disabled.as_ref(), ab.disabled.as_ref()) {
-                    (None, None) => true,
-                    (Some(one), Some(other)) => self.same(one, other),
-                    _ => false,
-                };
-                if aa.span != ab.span
-                    || aa.from != ab.from
-                    || aa.lines != ab.lines
-                    || !self.same(&aa.value, &ab.value)
-                    || !same_disabled
-                    || !allow(&aa.value)
-                    || !aa.disabled.as_ref().is_none_or(allow)
-                {
-                    return;
-                }
-                let mut collapsed = aa.clone();
-                self.meter.charge(shorthand.len());
-                collapsed.name.text = shorthand.to_string();
-                let (keep, remove) = if pa < pb { (pa, pb) } else { (pb, pa) };
-                if let Some(slot) = attributes.get_mut(keep) {
-                    *slot = collapsed;
-                }
-                attributes.remove(remove);
-            };
-            collapse_pair(attributes, "gap", "row-gap", "column-gap", |_| true);
-            collapse_pair(attributes, words::OVERFLOW, "overflow-x", "overflow-y", is_plain_overflow);
-        }
+        resolve_borders_and_shorthands(self.meter, disabled, attributes);
     }
 
     /// Whether a `border-*-style`'s value may be `"none"`.
     pub(super) fn style_may_be_none(&self, shown: &Shown) -> bool {
-        self.meter.charge(1);
-        match shown {
-            Shown::Keyword(word) => word == words::NONE,
-            Shown::Fixed(Expr { kind: ExprKind::Text(word), .. }) => word == words::NONE,
-            Shown::Bound(expr) => expr.ty != Ty::Refused,
-            Shown::Chosen { then, otherwise, .. } => self.style_may_be_none(then) || self.style_may_be_none(otherwise),
-            _ => false,
-        }
-    }
-
-    /// `width` held at 0 wherever `style` is `"none"`, as CSS computes a
-    /// side's border width under `border-style: none`.
-    fn width_under_style(&self, width: &Shown, style: &Shown) -> Shown {
-        self.meter.charge(1);
-        let zero = || Shown::Fixed(Expr { span: Span::default(), ty: Ty::Number, kind: ExprKind::Number(0.0) });
-        match style {
-            Shown::Keyword(word) if word == words::NONE => zero(),
-            Shown::Fixed(Expr { kind: ExprKind::Text(word), .. }) if word == words::NONE => zero(),
-            Shown::Keyword(_) | Shown::Fixed(_) | Shown::Unset => width.clone(),
-            Shown::Bound(expr) if expr.ty == Ty::Refused => width.clone(),
-            Shown::Bound(expr) => {
-                let is_none = Expr {
-                    span: expr.span,
-                    ty: Ty::Boolean,
-                    kind: ExprKind::Binary {
-                        operator: syn::Operator::Equal,
-                        left: Box::new(expr.clone()),
-                        right: Box::new(Expr { span: expr.span, ty: Ty::Text, kind: ExprKind::Text(words::NONE.to_string()) }),
-                    },
-                };
-                self.when(&is_none, zero(), width.clone())
-            }
-            Shown::Chosen { condition, then, otherwise } => {
-                let then = self.width_under_style(&self.narrowed(width, condition, true), then);
-                let otherwise = self.width_under_style(&self.narrowed(width, condition, false), otherwise);
-                self.when(condition, then, otherwise)
-            }
-            _ => width.clone(),
-        }
+        style_may_be_none_with(self.meter, shown)
     }
 
     /// When `class=` chooses between styles where only some set `:active`
@@ -3672,12 +3570,287 @@ impl<'a> Checker<'a> {
     }
 }
 
+/// Flat font-target metadata extracted without cloning an `ElementDecl`'s subtree.
+pub(super) struct OverrideFontTarget {
+    pub(super) span: Span,
+    pub(super) run: bool,
+    pub(super) paragraph: bool,
+    pub(super) disabled: Option<Shown>,
+    pub(super) family: Option<AttributeDecl>,
+    pub(super) style: Option<AttributeDecl>,
+    pub(super) weight: Option<AttributeDecl>,
+    pub(super) runs: Vec<OverrideRunFontTarget>,
+}
+
+pub(super) struct OverrideRunFontTarget {
+    pub(super) span: Span,
+    pub(super) disabled: Option<Shown>,
+    pub(super) owns_family: bool,
+    pub(super) owns_style: bool,
+    pub(super) owns_weight: bool,
+    pub(super) family: Option<AttributeDecl>,
+    pub(super) style: Option<AttributeDecl>,
+    pub(super) weight: Option<AttributeDecl>,
+}
+
 /// Whether `shown` leaves the property unset on either side of a choice.
 pub(super) fn holds_unset(meter: &super::meter::Meter, shown: &Shown) -> bool {
     meter.charge(1);
     match shown {
         Shown::Unset => true,
         Shown::Chosen { then, otherwise, .. } => holds_unset(meter, then) || holds_unset(meter, otherwise),
+        _ => false,
+    }
+}
+
+/// Expands the six shorthands collapsed by [`resolve_borders_and_shorthands`]
+/// (`border-width`, `border-color`, `border-style`, `border-radius`, `gap`,
+/// `overflow`) back into their longhands so instance overrides merge cleanly
+/// without leaving overlapping shorthand + longhand writers.
+pub(crate) fn expand_collapsed_shorthands(meter: &super::meter::Meter, attributes: &mut Vec<AttributeDecl>) {
+    let input = core::mem::take(attributes);
+    let mut out = Vec::new();
+    for attr in meter.each(input) {
+        let sides: Option<&[&str]> = match attr.name.text.as_str() {
+            "border-width" => Some(&words::BORDER_WIDTH_SIDES),
+            "border-color" => Some(&words::BORDER_COLOR_SIDES),
+            "border-style" => Some(&words::BORDER_STYLE_SIDES),
+            words::BORDER_RADIUS => Some(&words::BORDER_RADIUS_CORNERS),
+            "gap" => Some(&["row-gap", "column-gap"]),
+            words::OVERFLOW => Some(&["overflow-x", "overflow-y"]),
+            _ => None,
+        };
+        if let Some(sides) = sides {
+            for &side in sides { // unmetered: at most four sides
+                meter.charge(side.len() + out.len());
+                out.retain(|existing: &AttributeDecl| existing.name.text != side); // unmetered: charged above
+                out.push(AttributeDecl {
+                    span: attr.span,
+                    name: syn::Name { text: side.to_owned(), span: attr.name.span },
+                    value: attr.value.clone(),
+                    from: attr.from,
+                    disabled: attr.disabled.clone(),
+                    lines: attr.lines,
+                });
+            }
+        } else {
+            out.push(attr);
+        }
+    }
+    *attributes = out;
+}
+
+/// Shared border-style `"none"` width folding and uniform shorthand collapsing
+/// used by both [`Checker::borders_resolved`] and instance-override merging in
+/// `emit/slots.rs`.
+pub(crate) fn resolve_borders_and_shorthands(
+    meter: &super::meter::Meter,
+    disabled: Option<&Shown>,
+    attributes: &mut Vec<AttributeDecl>,
+) {
+    for (width_name, style_name) in words::BORDER_WIDTH_SIDES.into_iter().zip(words::BORDER_STYLE_SIDES) { // unmetered: four sides
+        let Some(style_pos) = meter.each(attributes.iter()).position(|attribute| attribute.name.text == style_name) else { continue };
+        let Some(width_pos) = meter.each(attributes.iter()).position(|attribute| attribute.name.text == width_name) else { continue };
+        let Some((style_value, style_disabled)) = attributes.get(style_pos).map(|style| (style.value.clone(), style.disabled.clone())) else { continue };
+        let folds_value = style_may_be_none_with(meter, &style_value);
+        let folds_disabled = disabled.is_some() && style_disabled.as_ref().map_or(folds_value, |part| style_may_be_none_with(meter, part));
+        if !folds_value && !folds_disabled {
+            continue;
+        }
+        let Some(width) = attributes.get_mut(width_pos) else { continue };
+        let own_value = width.value.clone();
+        let own_disabled = width.disabled.clone();
+        let folded_value = if folds_value { width_under_style_with(meter, &own_value, &style_value) } else { own_value.clone() };
+        let folded_disabled = if own_disabled.is_some() || (disabled.is_some() && style_disabled.is_some()) {
+            let w_dis = own_disabled.as_ref().unwrap_or(&own_value);
+            let s_dis = style_disabled.as_ref().unwrap_or(&style_value);
+            let folded = width_under_style_with(meter, w_dis, s_dis);
+            if own_disabled.is_none() && same_shown_with(meter, &folded, &folded_value) { None } else { Some(folded) }
+        } else {
+            None
+        };
+        if !same_shown_with(meter, &folded_value, &own_value) {
+            width.value = folded_value;
+        }
+        width.disabled = folded_disabled;
+    }
+    let transitioned: Vec<String> = attributes
+        .iter() // unmetered: scanned once over an element's attributes
+        .find(|attribute| attribute.name.text == words::TRANSITION)
+        .and_then(|attribute| match &attribute.value {
+            Shown::Transition(eased) => Some(eased.iter().map(|one| one.property.clone()).collect()), // unmetered: bounded list of eased properties
+            _ => None,
+        })
+        .unwrap_or_default();
+    // unmetered: four border/corner property groups
+    for (shorthand, [s0, s1, s2, s3]) in [
+        ("border-width", words::BORDER_WIDTH_SIDES),
+        ("border-color", words::BORDER_COLOR_SIDES),
+        ("border-style", words::BORDER_STYLE_SIDES),
+        (words::BORDER_RADIUS, words::BORDER_RADIUS_CORNERS),
+    ] {
+        let group = [s0, s1, s2, s3];
+        if transitioned.iter().any(|name| group.contains(&name.as_str())) { // unmetered: bounded list of eased properties
+            continue;
+        }
+        let find = |side: &str| meter.each(attributes.iter()).position(|attribute| attribute.name.text == side);
+        let (Some(p0), Some(p1), Some(p2), Some(p3)) = (find(s0), find(s1), find(s2), find(s3)) else { continue };
+        let (Some(a0), Some(a1), Some(a2), Some(a3)) = (attributes.get(p0), attributes.get(p1), attributes.get(p2), attributes.get(p3)) else { continue };
+        let same_disabled = |one: Option<&Shown>, other: Option<&Shown>| match (one, other) {
+            (None, None) => true,
+            (Some(one), Some(other)) => same_shown_with(meter, one, other),
+            _ => false,
+        };
+        let matches_first = |other: &AttributeDecl| {
+            other.span == a0.span
+                && other.from == a0.from
+                && other.lines == a0.lines
+                && same_shown_with(meter, &other.value, &a0.value)
+                && same_disabled(other.disabled.as_ref(), a0.disabled.as_ref())
+        };
+        if !(matches_first(a1) && matches_first(a2) && matches_first(a3)) {
+            continue;
+        }
+        let mut collapsed = a0.clone();
+        meter.charge(shorthand.len());
+        collapsed.name.text = shorthand.to_string();
+        let mut order = [p0, p1, p2, p3];
+        // unmetered: four sides
+        order.sort_unstable();
+        let [keep, r1, r2, r3] = order;
+        if let Some(slot) = attributes.get_mut(keep) {
+            *slot = collapsed;
+        }
+        attributes.remove(r3);
+        attributes.remove(r2);
+        attributes.remove(r1);
+    }
+    let collapse_pair = |attributes: &mut Vec<AttributeDecl>, shorthand: &str, a_name: &str, b_name: &str, allow: fn(&Shown) -> bool| {
+        let Some(pa) = meter.each(attributes.iter()).position(|a| a.name.text == a_name) else { return };
+        let Some(pb) = meter.each(attributes.iter()).position(|a| a.name.text == b_name) else { return };
+        let (Some(aa), Some(ab)) = (attributes.get(pa), attributes.get(pb)) else { return };
+        let same_disabled = match (aa.disabled.as_ref(), ab.disabled.as_ref()) {
+            (None, None) => true,
+            (Some(one), Some(other)) => same_shown_with(meter, one, other),
+            _ => false,
+        };
+        if aa.span != ab.span
+            || aa.from != ab.from
+            || aa.lines != ab.lines
+            || !same_shown_with(meter, &aa.value, &ab.value)
+            || !same_disabled
+            || !allow(&aa.value)
+            || !aa.disabled.as_ref().is_none_or(allow)
+        {
+            return;
+        }
+        let mut collapsed = aa.clone();
+        meter.charge(shorthand.len());
+        collapsed.name.text = shorthand.to_string();
+        let (keep, remove) = if pa < pb { (pa, pb) } else { (pb, pa) };
+        if let Some(slot) = attributes.get_mut(keep) {
+            *slot = collapsed;
+        }
+        attributes.remove(remove);
+    };
+    collapse_pair(attributes, "gap", "row-gap", "column-gap", |_| true);
+    collapse_pair(attributes, words::OVERFLOW, "overflow-x", "overflow-y", is_plain_overflow);
+}
+
+fn style_may_be_none_with(meter: &super::meter::Meter, shown: &Shown) -> bool {
+    meter.charge(1);
+    match shown {
+        Shown::Keyword(word) => word == words::NONE,
+        Shown::Fixed(Expr { kind: ExprKind::Text(word), .. }) => word == words::NONE,
+        Shown::Bound(expr) => expr.ty != Ty::Refused,
+        Shown::Chosen { then, otherwise, .. } => style_may_be_none_with(meter, then) || style_may_be_none_with(meter, otherwise),
+        _ => false,
+    }
+}
+
+fn width_under_style_with(meter: &super::meter::Meter, width: &Shown, style: &Shown) -> Shown {
+    meter.charge(1);
+    let zero = || Shown::Fixed(Expr { span: Span::default(), ty: Ty::Number, kind: ExprKind::Number(0.0) });
+    match style {
+        Shown::Keyword(word) if word == words::NONE => zero(),
+        Shown::Fixed(Expr { kind: ExprKind::Text(word), .. }) if word == words::NONE => zero(),
+        Shown::Keyword(_) | Shown::Fixed(_) | Shown::Unset => width.clone(),
+        Shown::Bound(expr) if expr.ty == Ty::Refused => width.clone(),
+        Shown::Bound(expr) => {
+            let is_none = Expr {
+                span: expr.span,
+                ty: Ty::Boolean,
+                kind: ExprKind::Binary {
+                    operator: syn::Operator::Equal,
+                    left: Box::new(expr.clone()),
+                    right: Box::new(Expr { span: expr.span, ty: Ty::Text, kind: ExprKind::Text(words::NONE.to_string()) }),
+                },
+            };
+            when_shown_with(meter, &is_none, zero(), width.clone())
+        }
+        Shown::Chosen { condition, then, otherwise } => {
+            let then = width_under_style_with(meter, &narrowed_shown_with(meter, width, condition, true), then);
+            let otherwise = width_under_style_with(meter, &narrowed_shown_with(meter, width, condition, false), otherwise);
+            when_shown_with(meter, condition, then, otherwise)
+        }
+        _ => width.clone(),
+    }
+}
+
+fn narrowed_shown_with(meter: &super::meter::Meter, shown: &Shown, condition: &Expr, holds: bool) -> Shown {
+    meter.charge(1);
+    match shown {
+        Shown::Chosen { condition: other, then, otherwise } if other == condition => {
+            narrowed_shown_with(meter, if holds { then } else { otherwise }, condition, holds)
+        }
+        Shown::Chosen { condition: other, then, otherwise } => {
+            when_shown_with(meter, other, narrowed_shown_with(meter, then, condition, holds), narrowed_shown_with(meter, otherwise, condition, holds))
+        }
+        other => other.clone(),
+    }
+}
+
+fn when_shown_with(meter: &super::meter::Meter, condition: &Expr, then: Shown, otherwise: Shown) -> Shown {
+    match condition.kind {
+        _ if same_shown_with(meter, &then, &otherwise) => then,
+        ExprKind::Boolean(true) => then,
+        ExprKind::Boolean(false) => otherwise,
+        _ => {
+            meter.charge(1);
+            Shown::Chosen { condition: condition.clone(), then: Box::new(then), otherwise: Box::new(otherwise) }
+        }
+    }
+}
+
+fn same_shown_with(meter: &super::meter::Meter, one: &Shown, other: &Shown) -> bool {
+    meter.charge(1);
+    match (one, other) {
+        (Shown::Length(one), Shown::Length(other)) => one.is(other) || alike_calc_with(meter, one, other),
+        (Shown::Apart(one), Shown::Apart(other)) => one.len() == other.len() && meter.each(one.iter().zip(other)).all(|(one, other)| same_shown_with(meter, one, other)),
+        (
+            Shown::Chosen { condition, then, otherwise },
+            Shown::Chosen { condition: other_condition, then: other_then, otherwise: other_otherwise },
+        ) => condition == other_condition && same_shown_with(meter, then, other_then) && same_shown_with(meter, otherwise, other_otherwise),
+        _ => one == other,
+    }
+}
+
+fn alike_calc_with(meter: &super::meter::Meter, one: &Calc, other: &Calc) -> bool {
+    if !meter.charge(1) {
+        return false;
+    }
+    match (one, other) {
+        (Calc::Points(one), Calc::Points(other)) => one == other,
+        (Calc::Inset(one), Calc::Inset(other)) => one == other,
+        (Calc::Width, Calc::Width) | (Calc::Height, Calc::Height) => true,
+        (Calc::Rem(one), Calc::Rem(other)) => one == other,
+        (Calc::StyleSize(one), Calc::StyleSize(other)) | (Calc::StyleWeight(one), Calc::StyleWeight(other)) => one == other,
+        (Calc::Add(left, right), Calc::Add(other_left, other_right)) | (Calc::Subtract(left, right), Calc::Subtract(other_left, other_right)) => {
+            alike_calc_with(meter, left, other_left) && alike_calc_with(meter, right, other_right)
+        }
+        (Calc::Multiply(length, by), Calc::Multiply(other_length, other_by)) | (Calc::Divide(length, by), Calc::Divide(other_length, other_by)) => {
+            by == other_by && alike_calc_with(meter, length, other_length)
+        }
         _ => false,
     }
 }

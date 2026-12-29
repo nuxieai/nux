@@ -3059,7 +3059,17 @@ impl<'a> Extractor<'a> {
             }
         }
         child_env.filled_slots = fills.keys().cloned().collect();
+        // Order matches `emit/slots.rs`: inner `used.overrides` apply first,
+        // then forwarded outer overrides apply after and win on collision.
         let mut child_overrides: Vec<ActiveOverride<'a>> = Vec::new();
+        for ov in &used.overrides {
+            child_overrides.push(ActiveOverride {
+                target: ov.target.text.clone(),
+                caller_comp: comp_id,
+                caller_prop_env: prop_env.clone(),
+                ov,
+            });
+        }
         if let Some(env) = slot_env {
             let is_root = env.root_span == Some(used.span);
             for ao in &env.overrides {
@@ -3081,14 +3091,6 @@ impl<'a> Extractor<'a> {
                     }
                 }
             }
-        }
-        for ov in &used.overrides {
-            child_overrides.push(ActiveOverride {
-                target: ov.target.text.clone(),
-                caller_comp: comp_id,
-                caller_prop_env: prop_env.clone(),
-                ov,
-            });
         }
         let target_root_span = self
             .checked
@@ -3142,21 +3144,15 @@ impl<'a> Extractor<'a> {
                 format!("{}[{ord}]", el.tag.text)
             }
         };
-        let mut text_hint = static_text_hint(el);
-        let mut override_presses: Vec<(ComponentId, &PropEnv, &Press)> = Vec::new();
+        let text_hint = static_text_hint_with_overrides(el, slot_env);
+        let mut effective_override_press: Option<(ComponentId, &PropEnv, &Press)> = None;
         if let Some(env) = slot_env {
             let is_root = env.root_span == Some(el.span);
             for ao in &env.overrides {
                 let matched = (is_root && ao.target == words::ROOT)
                     || el.id.as_ref().is_some_and(|id| ao.target == id.text);
-                if !matched {
-                    continue;
-                }
-                if let Some(checked::OverrideContent::Text { text, .. }) = &ao.ov.content {
-                    text_hint = Some(text.clone());
-                }
-                if let Some(p) = &ao.ov.press {
-                    override_presses.push((ao.caller_comp, &ao.caller_prop_env, p));
+                if matched && let Some(p) = &ao.ov.press {
+                    effective_override_press = Some((ao.caller_comp, &ao.caller_prop_env, p));
                 }
             }
         }
@@ -3284,7 +3280,7 @@ impl<'a> Extractor<'a> {
                 &control_needs,
             );
         }
-        for (ov_comp, ov_prop_env, press) in override_presses {
+        if let Some((ov_comp, ov_prop_env, press)) = effective_override_press {
             self.record_press(
                 route_name,
                 use_site_path,
@@ -7495,7 +7491,25 @@ fn resolve_capability_pattern(
     Some(resolved)
 }
 
-fn static_text_hint(el: &ElementDecl) -> Option<String> {
+fn static_text_hint_with_overrides(el: &ElementDecl, slot_env: Option<&DiffSlotEnv<'_, '_>>) -> Option<String> {
+    if let Some(env) = slot_env {
+        let is_root = env.root_span == Some(el.span);
+        let overridden_text = env.overrides.iter().rev().find_map(|ao| {
+            let matched = (is_root && ao.target == words::ROOT)
+                || el.id.as_ref().is_some_and(|id| ao.target == id.text);
+            if matched
+                && let Some(checked::OverrideContent::Text { text, .. }) = &ao.ov.content
+            {
+                Some(text.as_str())
+            } else {
+                None
+            }
+        });
+        if let Some(s) = overridden_text {
+            let trimmed = s.trim();
+            return (!trimmed.is_empty()).then(|| json_string(trimmed));
+        }
+    }
     if let Some(content) = &el.content
         && let ExprKind::Text(s) = &content.expr().kind
     {
@@ -7506,7 +7520,7 @@ fn static_text_hint(el: &ElementDecl) -> Option<String> {
     }
     for child in &el.children {
         if let ViewNode::Element(child_el) = child
-            && let Some(hint) = static_text_hint(child_el)
+            && let Some(hint) = static_text_hint_with_overrides(child_el, slot_env)
         {
             return Some(hint);
         }

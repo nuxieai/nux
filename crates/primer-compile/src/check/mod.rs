@@ -122,7 +122,7 @@ mod test;
 pub(crate) mod types;
 mod view;
 
-pub(crate) use look::{StoredMove, held as held_number, stored_move};
+pub(crate) use look::{StoredMove, expand_collapsed_shorthands, held as held_number, resolve_borders_and_shorthands, stored_move};
 
 use std::cell::Cell;
 use crate::hashed::{HashMap, HashSet};
