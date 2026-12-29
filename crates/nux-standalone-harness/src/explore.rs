@@ -44,13 +44,14 @@ use primer_compile::{
 };
 use primer_folder::{Built, Compiled, Folder, compile};
 use primer_plan::{
-    ExternId, Mode, MutationId, Number, Plan, ReadId, RowId, Schedule, TypeId, TypeKind, Value,
+    ActionId, Code, DeriveId, Does, ExternId, Fill, Instr, Mode, MutationId, Number, Plan, ReadId,
+    RowId, Schedule, Tables, TypeId, TypeKind, Value,
 };
 
 use crate::Engine;
 use crate::runner::{
     LiveControlCandidate, NextTimes, ReadScreenState, RetriggerAction, StandaloneSession,
-    StepDriver, WaitingTy, run_one, waiting_type,
+    StepDriver, WaitingTy, one_declaration, run_one, waiting_type,
 };
 
 /// Default exploration budgets matching Spec §1.4.
@@ -2323,6 +2324,564 @@ fn format_clock_delta(delta_ms: i64) -> Option<(i64, String)> {
     Some((rounded_ms, format!("{secs_u32}s")))
 }
 
+fn collect_code_root_slots(t: &Tables, root_code: Code, out: &mut BTreeSet<usize>) {
+    let mut worklist: Vec<Code> = vec![root_code];
+    let mut seen_derives: BTreeSet<usize> = BTreeSet::new();
+    let mut seen_reads: BTreeSet<usize> = BTreeSet::new();
+    while let Some(code) = worklist.pop() {
+        let Some(body) = t.body(code) else {
+            continue;
+        };
+        for instr in body {
+            match instr {
+                Instr::Slot(s) => {
+                    out.insert(s.index());
+                }
+                Instr::Derive(d) => {
+                    if seen_derives.insert(d.index())
+                        && let Some(row) = t.derives.get(d.index())
+                    {
+                        worklist.push(row.body);
+                    }
+                }
+                Instr::ReadValue(r)
+                | Instr::ReadPending(r)
+                | Instr::ReadFailed(r)
+                | Instr::ReadFailure { read: r, .. }
+                | Instr::ReadCurrent(r) => {
+                    if seen_reads.insert(r.index())
+                        && let Some(row) = t.reads.get(r.index())
+                    {
+                        if let Some(when) = row.when {
+                            worklist.push(when);
+                        }
+                        worklist.push(row.arguments);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn collect_derive_root_slots(t: &Tables, derive_id: DeriveId, out: &mut BTreeSet<usize>) {
+    if let Some(row) = t.derives.get(derive_id.index()) {
+        collect_code_root_slots(t, row.body, out);
+    }
+}
+
+fn collect_read_root_slots(t: &Tables, read_id: ReadId, out: &mut BTreeSet<usize>) {
+    if let Some(row) = t.reads.get(read_id.index()) {
+        if let Some(when) = row.when {
+            collect_code_root_slots(t, when, out);
+        }
+        collect_code_root_slots(t, row.arguments, out);
+    }
+}
+
+fn derive_depends_on_pending(t: &Tables, derive_idx: usize, target: PendingTarget) -> bool {
+    let mut worklist: Vec<usize> = vec![derive_idx];
+    let mut seen: BTreeSet<usize> = BTreeSet::new();
+    while let Some(idx) = worklist.pop() {
+        if !seen.insert(idx) {
+            continue;
+        }
+        let Some(row) = t.derives.get(idx) else {
+            continue;
+        };
+        let Some(body) = t.body(row.body) else {
+            continue;
+        };
+        for instr in body {
+            match (instr, target) {
+                (Instr::MutationPending(m), PendingTarget::Mutation(mid)) if *m == mid => {
+                    return true;
+                }
+                (Instr::ReadPending(r), PendingTarget::Read(rid)) if *r == rid => {
+                    return true;
+                }
+                (Instr::Derive(d), _) => worklist.push(d.index()),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Default)]
+struct DepSet {
+    slots: BTreeSet<usize>,
+    params: BTreeSet<u16>,
+    locals_read: BTreeSet<u16>,
+}
+
+impl DepSet {
+    fn union_with(&mut self, other: &DepSet) {
+        self.slots.extend(&other.slots);
+        self.params.extend(&other.params);
+        self.locals_read.extend(&other.locals_read);
+    }
+}
+
+#[derive(Clone)]
+struct AbsState {
+    stack: Vec<DepSet>,
+    locals: Vec<DepSet>,
+    guards: Vec<(usize, DepSet)>,
+}
+
+impl AbsState {
+    fn active_guards(&self) -> DepSet {
+        let mut out = DepSet::default();
+        for (_, dep) in &self.guards {
+            out.union_with(dep);
+        }
+        out
+    }
+
+    fn add_guard(&mut self, end: usize, dep: DepSet) {
+        if let Some((_, existing)) = self.guards.iter_mut().find(|(e, _)| *e == end) {
+            existing.union_with(&dep);
+        } else {
+            self.guards.push((end, dep));
+        }
+    }
+}
+
+fn merge_abs_state(states: &mut [Option<AbsState>], target: usize, incoming: AbsState) {
+    let Some(slot) = states.get_mut(target) else {
+        return;
+    };
+    match slot {
+        None => *slot = Some(incoming),
+        Some(existing) => {
+            for (dst, src) in existing.stack.iter_mut().zip(&incoming.stack) {
+                dst.union_with(src);
+            }
+            for (dst, src) in existing.locals.iter_mut().zip(&incoming.locals) {
+                dst.union_with(src);
+            }
+            for (end, dep) in incoming.guards {
+                existing.add_guard(end, dep);
+            }
+        }
+    }
+}
+
+fn collect_component_props_for_action_prop(
+    t: &Tables,
+    component: primer_plan::ComponentId,
+    action_prop_pos: u16,
+    out_value_props: &mut BTreeSet<u16>,
+) {
+    let Some(comp) = t.components.get(component.index()) else {
+        return;
+    };
+    let mut comp_actions_calling: BTreeSet<u16> = BTreeSet::new();
+    let ca_start = comp.actions.start;
+    let ca_end = comp.actions.end().unwrap_or(ca_start);
+    for (pos, raw_id) in (ca_start..ca_end).enumerate() {
+        let Ok(ca_pos) = u16::try_from(pos) else {
+            break;
+        };
+        let Some(ca_idx) = usize::try_from(raw_id).ok() else {
+            continue;
+        };
+        let Some(ca_row) = t.component_actions.get(ca_idx) else {
+            continue;
+        };
+        let Some(body) = t.body(ca_row.body) else {
+            continue;
+        };
+        if body
+            .iter()
+            .any(|instr| matches!(instr, Instr::CallProp(p) if *p == action_prop_pos))
+        {
+            comp_actions_calling.insert(ca_pos);
+            for instr in body {
+                if let Instr::Prop(vp) = instr {
+                    out_value_props.insert(*vp);
+                }
+            }
+        }
+    }
+    for handler in &t.handlers {
+        if handler.component != component {
+            continue;
+        }
+        let matches = match handler.does {
+            Does::Prop(p) => p == action_prop_pos,
+            Does::Action(ca) => comp_actions_calling.contains(&ca),
+        };
+        if !matches {
+            continue;
+        }
+        for arg_id in handler.arguments.iter() {
+            if let Some(arg_row) = t.arguments.get(arg_id.index())
+                && let Some(body) = t.body(arg_row.body)
+            {
+                for instr in body {
+                    if let Instr::Prop(vp) = instr {
+                        out_value_props.insert(*vp);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Statically collects the exact root `SlotId` indices whose values flow into
+/// the argument record of `Instr::SendInto { ext, mutation }` for `(mid, ext)`
+/// (transitively through `derive`, `read`, action parameters, intra-action
+/// slot aliases, and route value props passed to action props).
+fn mutation_arg_root_slots(plan: &Plan, mid: MutationId, ext: ExternId) -> BTreeSet<usize> {
+    let t = plan.tables();
+    let mut result_slots: BTreeSet<usize> = BTreeSet::new();
+    let mut actions_with_params: Vec<ActionId> = Vec::new();
+
+    for (action_idx, action_row) in t.actions.iter().enumerate() {
+        let Some(body) = t.body(action_row.body) else {
+            continue;
+        };
+        let targets_mutation = body.iter().any(|instr| {
+            matches!(
+                instr,
+                Instr::SendInto { ext: e, mutation: m }
+                    if *m == mid && one_declaration(plan, *e, ext)
+            )
+        });
+        if !targets_mutation {
+            continue;
+        }
+
+        let mut states: Vec<Option<AbsState>> = vec![None; body.len()];
+        if let Some(first) = states.first_mut() {
+            *first = Some(AbsState {
+                stack: Vec::new(),
+                locals: vec![DepSet::default(); usize::from(action_row.body.locals)],
+                guards: Vec::new(),
+            });
+        }
+        let mut slot_param_aliases: BTreeMap<usize, BTreeSet<u16>> = BTreeMap::new();
+        let mut slot_local_aliases: BTreeMap<usize, BTreeSet<u16>> = BTreeMap::new();
+        let mut send_params: BTreeSet<u16> = BTreeSet::new();
+        let mut send_locals: BTreeSet<u16> = BTreeSet::new();
+
+        for pc in 0..body.len() {
+            let Some(mut st) = states.get_mut(pc).and_then(Option::take) else {
+                continue;
+            };
+            st.guards.retain(|(end, _)| *end > pc);
+            let Some(&instr) = body.get(pc) else {
+                continue;
+            };
+            let next_pc = pc.saturating_add(1);
+            let active_guards = st.active_guards();
+
+            match instr {
+                Instr::Slot(s) => {
+                    let mut dep = active_guards;
+                    dep.slots.insert(s.index());
+                    st.stack.push(dep);
+                    merge_abs_state(&mut states, next_pc, st);
+                }
+                Instr::Derive(d) => {
+                    let mut dep = active_guards;
+                    collect_derive_root_slots(t, d, &mut dep.slots);
+                    st.stack.push(dep);
+                    merge_abs_state(&mut states, next_pc, st);
+                }
+                Instr::ReadValue(r)
+                | Instr::ReadPending(r)
+                | Instr::ReadFailed(r)
+                | Instr::ReadFailure { read: r, .. }
+                | Instr::ReadCurrent(r) => {
+                    let mut dep = active_guards;
+                    collect_read_root_slots(t, r, &mut dep.slots);
+                    st.stack.push(dep);
+                    merge_abs_state(&mut states, next_pc, st);
+                }
+                Instr::Param(p) => {
+                    let mut dep = active_guards;
+                    dep.params.insert(p);
+                    st.stack.push(dep);
+                    merge_abs_state(&mut states, next_pc, st);
+                }
+                Instr::Local(l) => {
+                    let mut dep = st
+                        .locals
+                        .get(usize::from(l))
+                        .cloned()
+                        .unwrap_or_default();
+                    dep.union_with(&active_guards);
+                    dep.locals_read.insert(l);
+                    st.stack.push(dep);
+                    merge_abs_state(&mut states, next_pc, st);
+                }
+                Instr::SetLocal(l) => {
+                    let mut val = st.stack.pop().unwrap_or_default();
+                    val.union_with(&active_guards);
+                    if let Some(slot) = st.locals.get_mut(usize::from(l)) {
+                        *slot = val;
+                    }
+                    merge_abs_state(&mut states, next_pc, st);
+                }
+                Instr::StoreSlot(s) => {
+                    let val = st.stack.pop().unwrap_or_default();
+                    if !val.params.is_empty() {
+                        slot_param_aliases
+                            .entry(s.index())
+                            .or_default()
+                            .extend(&val.params);
+                    }
+                    if !val.locals_read.is_empty() {
+                        slot_local_aliases
+                            .entry(s.index())
+                            .or_default()
+                            .extend(&val.locals_read);
+                    }
+                    merge_abs_state(&mut states, next_pc, st);
+                }
+                Instr::SendInto { ext: e, mutation: m } => {
+                    let mut arg_dep = st.stack.pop().unwrap_or_default();
+                    arg_dep.union_with(&active_guards);
+                    if m == mid && one_declaration(plan, e, ext) {
+                        result_slots.extend(&arg_dep.slots);
+                        send_params.extend(&arg_dep.params);
+                        send_locals.extend(&arg_dep.locals_read);
+                    }
+                    merge_abs_state(&mut states, next_pc, st);
+                }
+                Instr::Jump(target) => {
+                    merge_abs_state(&mut states, target as usize, st);
+                }
+                Instr::JumpIfFalse(target) => {
+                    let mut cond = st.stack.pop().unwrap_or_default();
+                    cond.union_with(&active_guards);
+                    let target_pc = target as usize;
+                    let else_join = target_pc
+                        .checked_sub(1)
+                        .and_then(|prev| body.get(prev))
+                        .and_then(|prev_instr| match prev_instr {
+                            Instr::Jump(join) => Some(*join as usize),
+                            _ => None,
+                        });
+                    let mut jump_st = st.clone();
+                    if let Some(join_pc) = else_join {
+                        st.add_guard(join_pc, cond.clone());
+                        jump_st.add_guard(join_pc, cond);
+                    } else {
+                        st.add_guard(target_pc, cond);
+                    }
+                    merge_abs_state(&mut states, next_pc, st);
+                    merge_abs_state(&mut states, target_pc, jump_st);
+                }
+                Instr::JumpIfNone(target) => {
+                    let mut opt = st.stack.pop().unwrap_or_default();
+                    opt.union_with(&active_guards);
+                    let target_pc = target as usize;
+                    let else_join = target_pc
+                        .checked_sub(1)
+                        .and_then(|prev| body.get(prev))
+                        .and_then(|prev_instr| match prev_instr {
+                            Instr::Jump(join) => Some(*join as usize),
+                            _ => None,
+                        });
+                    let mut jump_st = st.clone();
+                    if let Some(join_pc) = else_join {
+                        st.add_guard(join_pc, opt.clone());
+                        jump_st.add_guard(join_pc, opt.clone());
+                    } else {
+                        st.add_guard(target_pc, opt.clone());
+                    }
+                    st.stack.push(opt);
+                    merge_abs_state(&mut states, next_pc, st);
+                    merge_abs_state(&mut states, target_pc, jump_st);
+                }
+                Instr::Map { item, len } | Instr::Filter { item, len } => {
+                    let mut combined = st.stack.pop().unwrap_or_default();
+                    combined.union_with(&active_guards);
+                    let region_end = next_pc.saturating_add(len as usize).min(body.len());
+                    if let Some(region_slice) = body.get(next_pc..region_end) {
+                        for r_instr in region_slice {
+                            match r_instr {
+                                Instr::Slot(s) => {
+                                    combined.slots.insert(s.index());
+                                }
+                                Instr::Derive(d) => {
+                                    collect_derive_root_slots(t, *d, &mut combined.slots);
+                                }
+                                Instr::ReadValue(r)
+                                | Instr::ReadPending(r)
+                                | Instr::ReadFailed(r)
+                                | Instr::ReadFailure { read: r, .. }
+                                | Instr::ReadCurrent(r) => {
+                                    collect_read_root_slots(t, *r, &mut combined.slots);
+                                }
+                                Instr::Param(p) => {
+                                    combined.params.insert(*p);
+                                }
+                                Instr::Local(l) if *l != item => {
+                                    if let Some(ld) = st.locals.get(usize::from(*l)) {
+                                        combined.union_with(ld);
+                                    }
+                                    combined.locals_read.insert(*l);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    st.stack.push(combined);
+                    merge_abs_state(&mut states, region_end, st);
+                }
+                Instr::Return => {
+                    let _ = st.stack.pop();
+                }
+                other => {
+                    let Some((pops, pushes)) = other.stack_effect() else {
+                        continue;
+                    };
+                    let mut combined = active_guards;
+                    for _ in 0..pops {
+                        if let Some(popped) = st.stack.pop() {
+                            combined.union_with(&popped);
+                        }
+                    }
+                    for _ in 0..pushes {
+                        st.stack.push(combined.clone());
+                    }
+                    merge_abs_state(&mut states, next_pc, st);
+                }
+            }
+        }
+
+        for (slot_idx, params) in &slot_param_aliases {
+            if params.iter().any(|p| send_params.contains(p)) {
+                result_slots.insert(*slot_idx);
+            }
+        }
+        for (slot_idx, locals) in &slot_local_aliases {
+            if locals.iter().any(|l| send_locals.contains(l)) {
+                result_slots.insert(*slot_idx);
+            }
+        }
+        if !send_params.is_empty()
+            && let Ok(action_raw) = u32::try_from(action_idx)
+        {
+            actions_with_params.push(ActionId(action_raw));
+        }
+    }
+
+    // If a sending action takes parameters supplied by a component handler or
+    // component action via route value props, include the root slots those
+    // route value props read.
+    if !actions_with_params.is_empty() {
+        let mut inspect_route_fills = |component: primer_plan::ComponentId, fills: &[Fill]| {
+            let mut value_props: BTreeSet<u16> = BTreeSet::new();
+            for (pos, fill) in fills.iter().enumerate() {
+                if let Fill::Action { action, .. } = fill
+                    && actions_with_params.contains(action)
+                    && let Ok(prop_pos) = u16::try_from(pos)
+                {
+                    collect_component_props_for_action_prop(
+                        t,
+                        component,
+                        prop_pos,
+                        &mut value_props,
+                    );
+                }
+            }
+            for vp in value_props {
+                if let Some(Fill::Value(code)) = fills.get(usize::from(vp)) {
+                    collect_code_root_slots(t, *code, &mut result_slots);
+                }
+            }
+        };
+        for route in &t.routes {
+            let fills: Vec<Fill> = route
+                .props
+                .iter()
+                .filter_map(|id| t.route_props.get(id.index()).map(|r| r.fill))
+                .collect();
+            inspect_route_fills(route.component, &fills);
+        }
+        for route in &t.stack_routes {
+            let fills: Vec<Fill> = route
+                .props
+                .iter()
+                .filter_map(|id| t.stack_props.get(id.index()).map(|r| r.fill))
+                .collect();
+            inspect_route_fills(route.component, &fills);
+        }
+    }
+
+    if let Some(router_slot) = t.router.map(|r| r.slot.index()) {
+        result_slots.remove(&router_slot);
+    }
+    result_slots
+}
+
+fn root_slots_differ(
+    a: &StandaloneSession<'_>,
+    b: &StandaloneSession<'_>,
+    slot_indices: &BTreeSet<usize>,
+) -> bool {
+    let (Some(ra), Some(rb)) = (a.record(), b.record()) else {
+        return false;
+    };
+    let sa = ra.state().slots();
+    let sb = rb.state().slots();
+    slot_indices
+        .iter()
+        .any(|idx| sa.get(*idx) != sb.get(*idx))
+}
+
+fn idle_record_for_derives(
+    plan: &Plan,
+    session: &StandaloneSession<'_>,
+    target: PendingTarget,
+    busy_lock_indices: &[usize],
+) -> Option<Record> {
+    let record = session.record()?;
+    if record.entry().is_none() || record.ended().is_some() {
+        return None;
+    }
+    let mut saved = record.save();
+    if saved.now.is_some_and(|n| n < session.clock()) {
+        saved.now = Some(session.clock());
+    }
+    match target {
+        PendingTarget::Mutation(mid) => {
+            if let Some(mrec) = saved.mutations.get_mut(mid.index()) {
+                mrec.out.clear();
+                mrec.waiting.clear();
+            }
+        }
+        PendingTarget::Read(rid) => {
+            if let Some(rrec) = saved.reads.get_mut(rid.index()) {
+                rrec.out = None;
+            }
+        }
+    }
+    for &idx in busy_lock_indices {
+        if let Some(slot) = saved.slots.get_mut(idx) {
+            *slot = Value::Bool(false);
+        }
+    }
+    if let Ok(loaded) = Record::load(plan, saved.clone()) {
+        return Some(loaded);
+    }
+    let t = plan.tables();
+    if let Some(now) = saved.now {
+        for (idx, (row, stamp)) in t.derives.iter().zip(saved.stamps.iter_mut()).enumerate() {
+            if row.fact && stamp.is_none() && derive_depends_on_pending(t, idx, target) {
+                *stamp = Some(now);
+            }
+        }
+    }
+    Record::load(plan, saved).ok()
+}
+
 struct StaleWriteAnalysis {
     mutated: bool,
     elevated_error: bool,
@@ -2349,6 +2908,7 @@ fn analyze_stale_write(
 
     let mut non_busy_root_mutated = false;
     let mut busy_lock_released = false;
+    let mut busy_lock_indices: Vec<usize> = Vec::new();
     let mut persisted_slot_mutated = false;
     let mut expect_candidates: Vec<String> = Vec::new();
 
@@ -2381,6 +2941,7 @@ fn analyze_stale_write(
             );
             if is_pure_busy_release {
                 busy_lock_released = true;
+                busy_lock_indices.push(idx);
                 continue;
             }
             non_busy_root_mutated = true;
@@ -2426,6 +2987,58 @@ fn analyze_stale_write(
                 let name = extern_name(plan, sent.send);
                 let stmt = format!("expect not sent {name}");
                 if !expect_candidates.contains(&stmt) {
+                    expect_candidates.push(stmt);
+                }
+            }
+        }
+        // Derived-state assertions (e.g., `derive show_notice = failed(lookup)`
+        // driving an unnamed stale banner): compare against synthetic `r1_idle`
+        // with `pending(target)` and busy locks cleared so pure pending/spinner
+        // transitions never produce false assertions.
+        if let (Some(r1), Some(r2)) = (after_interleave.record(), after_reply.record()) {
+            let r1_idle = idle_record_for_derives(plan, after_interleave, target, &busy_lock_indices);
+            let before_derives = r1_idle
+                .as_ref()
+                .map_or_else(|| r1.state().derives(), |rec| rec.state().derives());
+            let use_pending_filter = r1_idle.is_none();
+            for (idx, (v1, v2)) in before_derives.iter().zip(r2.state().derives()).enumerate() {
+                if v1 == v2 {
+                    continue;
+                }
+                if use_pending_filter
+                    && (busy_lock_released || derive_depends_on_pending(t, idx, target))
+                {
+                    continue;
+                }
+                if let Some(derive_row) = t.derives.get(idx)
+                    && let Some(derive_name) = t.string(derive_row.name)
+                    && let Some(lit) = primer_literal(plan, derive_row.ty, v1)
+                {
+                    let stmt = format!("expect state {derive_name} == {lit}");
+                    if !expect_candidates.contains(&stmt) {
+                        expect_candidates.push(stmt);
+                    }
+                }
+            }
+            // Fallback for unnamed UI reading a mutation's landed answer directly.
+            if ui_changed
+                && let PendingTarget::Mutation(mid) = target
+                && let (Some(m1), Some(m2), Some(mut_row)) = (
+                    r1.mutations().get(mid.index()),
+                    r2.mutations().get(mid.index()),
+                    t.mutations.get(mid.index()),
+                )
+                && m1.value != m2.value
+                && let Some(mut_name) = t.string(mut_row.name)
+            {
+                let stmt_opt = match m1.value.as_ref() {
+                    None => Some(format!("expect state {mut_name} == none")),
+                    Some(v1) => primer_literal(plan, mut_row.ty, v1)
+                        .map(|lit| format!("expect state {mut_name} == {lit}")),
+                };
+                if let Some(stmt) = stmt_opt
+                    && !expect_candidates.contains(&stmt)
+                {
                     expect_candidates.push(stmt);
                 }
             }
@@ -2687,6 +3300,7 @@ fn verify_interleaving_repro(
     built: &Built,
     repro_test: &str,
     has_expect_step: bool,
+    post_interleave_checkpoints: usize,
     expected_category: ExploreCategory,
     target: PendingTarget,
     interleaving: InterleavingKind,
@@ -2697,7 +3311,8 @@ fn verify_interleaving_repro(
     let Some(compiled) = compile_repro(repro_test) else {
         return false;
     };
-    let min_steps = if has_expect_step { 3usize } else { 2usize };
+    let min_steps = if has_expect_step { 3usize } else { 2usize }
+        .saturating_add(post_interleave_checkpoints);
     if compiled.steps.len() < min_steps {
         return false;
     }
@@ -2706,7 +3321,9 @@ fn verify_interleaving_repro(
     } else {
         compiled.steps.len().saturating_sub(1)
     };
-    let Some(interleave_idx) = settle_idx.checked_sub(1) else {
+    let Some(interleave_idx) =
+        settle_idx.checked_sub(1usize.saturating_add(post_interleave_checkpoints))
+    else {
         return false;
     };
     let plan = built.loaded_plan();
@@ -2715,7 +3332,11 @@ fn verify_interleaving_repro(
     };
     let mut pre_dispatch = driver.session.clone();
     for idx in 0..interleave_idx {
-        if idx.saturating_add(1) == interleave_idx {
+        if compiled
+            .steps
+            .get(idx)
+            .is_some_and(|step| !is_expect_act(&step.act))
+        {
             pre_dispatch = driver.session.clone();
         }
         if driver.run_step(&compiled, idx).is_err() {
@@ -2744,7 +3365,16 @@ fn verify_interleaving_repro(
                 return false;
             }
         }
-        InterleavingKind::Dismiss(DismissKind::StepBackedOut) | InterleavingKind::ArgChange => {
+        InterleavingKind::Dismiss(DismissKind::StepBackedOut) => {
+            if s0.live_overlay_count() != 0
+                || s1.live_overlay_count() != 0
+                || (!has_imperative_settlement_effect(&s0, &s1)
+                    && live_ui_snapshot(&s1) == live_ui_snapshot(&s0))
+            {
+                return false;
+            }
+        }
+        InterleavingKind::ArgChange => {
             if !has_imperative_settlement_effect(&s0, &s1)
                 && live_ui_snapshot(&s1) == live_ui_snapshot(&s0)
             {
@@ -2756,6 +3386,26 @@ fn verify_interleaving_repro(
                 return false;
             }
         }
+    }
+    for cp_idx in interleave_idx.saturating_add(1)..settle_idx {
+        if driver.run_step(&compiled, cp_idx).is_err() {
+            return false;
+        }
+        if matches!(driver.session.ended(), Some(Ending::Fault(_))) {
+            return false;
+        }
+    }
+    // For `expect not sent <name>`, confirm no unconsumed sends exist BEFORE
+    // late settlement so the assertion strictly isolates the late reply.
+    if has_expect_step
+        && let Some(last_idx) = compiled.steps.len().checked_sub(1)
+        && compiled
+            .steps
+            .get(last_idx)
+            .is_some_and(|step| matches!(step.act, Act::ExpectNotSent { .. }))
+        && !driver.check_step_without_mutating(&compiled, last_idx)
+    {
+        return false;
     }
     if driver.run_step(&compiled, settle_idx).is_err() {
         return false;
@@ -2817,8 +3467,12 @@ fn format_causal_path(branch_prefix: &[String], leaf: &str) -> String {
 struct StoryExplorer<'a> {
     built: &'a Built,
     test: &'a CompiledTest,
+    source: &'a str,
     source_lines: &'a [&'a str],
     person_suffix: String,
+    prefix_end_line: u32,
+    unasserted_start_sends: BTreeSet<String>,
+    unasserted_send_lines: BTreeMap<String, Vec<u32>>,
     options: ExploreOptions,
     compile_repro: &'a dyn Fn(&str) -> Option<CompiledTest>,
     story_answered_externs: BTreeSet<ExternId>,
@@ -3053,6 +3707,7 @@ impl<'a> StoryExplorer<'a> {
         causal_steps: &[CausalStep],
         interleaving_step: &str,
         alt_interleaving_step: Option<&str>,
+        interleave_sent_names: &BTreeSet<String>,
         settlement_step: &str,
         interleaving_kind: InterleavingKind,
         is_offline_failure: bool,
@@ -3091,21 +3746,65 @@ impl<'a> StoryExplorer<'a> {
                 self.test.name
             );
             for expect_line in expect_candidates {
-                let candidate = format_repro_test(
-                    &title,
-                    &self.test.settings,
-                    &self.person_suffix,
-                    prefix_lines,
-                    &[
-                        chosen_step.to_owned(),
-                        settlement_step.to_owned(),
-                        expect_line.clone(),
-                    ],
-                );
+                let (candidate, post_interleave_checkpoints) =
+                    if let Some(send_name) = expect_line.strip_prefix("expect not sent ") {
+                        let cp_step = format!("expect sent {send_name}");
+                        let mut checked_prefix = Vec::new();
+                        if self.unasserted_start_sends.contains(send_name) {
+                            checked_prefix.push(cp_step.clone());
+                        }
+                        let cp_lines = self
+                            .unasserted_send_lines
+                            .get(send_name)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        checked_prefix.extend(extract_prefix_lines_with_checkpoints(
+                            self.source,
+                            self.test,
+                            self.prefix_end_line,
+                            cp_lines,
+                            &cp_step,
+                        ));
+                        let mut extra = vec![chosen_step.to_owned()];
+                        let post_cp = if interleave_sent_names.contains(send_name) {
+                            extra.push(cp_step);
+                            1usize
+                        } else {
+                            0usize
+                        };
+                        extra.push(settlement_step.to_owned());
+                        extra.push(expect_line.clone());
+                        (
+                            format_repro_test(
+                                &title,
+                                &self.test.settings,
+                                &self.person_suffix,
+                                &checked_prefix,
+                                &extra,
+                            ),
+                            post_cp,
+                        )
+                    } else {
+                        (
+                            format_repro_test(
+                                &title,
+                                &self.test.settings,
+                                &self.person_suffix,
+                                prefix_lines,
+                                &[
+                                    chosen_step.to_owned(),
+                                    settlement_step.to_owned(),
+                                    expect_line.clone(),
+                                ],
+                            ),
+                            0usize,
+                        )
+                    };
                 if verify_interleaving_repro(
                     self.built,
                     &candidate,
                     true,
+                    post_interleave_checkpoints,
                     category,
                     call.target,
                     interleaving_kind,
@@ -3262,6 +3961,17 @@ impl<'a> StoryExplorer<'a> {
                 })
             };
 
+        let interleave_sent_names: BTreeSet<String> = after_interleave
+            .sends_made
+            .get(dispatched.sends_made.len()..)
+            .map(|slice| {
+                slice
+                    .iter()
+                    .map(|sent| extern_name(self.built.loaded_plan(), sent.send))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         // (a) Late success using the story's observed reply payload.
         if let Some(obs) = self.preferred_reply_for(dispatched, call, ext_name)
             && self.try_consume_branch()
@@ -3302,6 +4012,7 @@ impl<'a> StoryExplorer<'a> {
                         causal_steps,
                         interleaving_step,
                         alt_interleaving_step,
+                        &interleave_sent_names,
                         &obs.step_text,
                         interleaving_kind,
                         false,
@@ -3354,6 +4065,7 @@ impl<'a> StoryExplorer<'a> {
                         causal_steps,
                         interleaving_step,
                         alt_interleaving_step,
+                        &interleave_sent_names,
                         &fail_step,
                         interleaving_kind,
                         true,
@@ -3484,6 +4196,7 @@ impl<'a> StoryExplorer<'a> {
             } else if overlays1 < overlays0 {
                 DismissKind::OverlayDismissed
             } else if overlays0 == 0
+                && overlays1 == 0
                 && let Some((ref id, ref label)) = tap_meta
                 && is_dismiss_control(id, label.as_deref())
                 && !is_tooltip_control(id, label.as_deref())
@@ -3649,6 +4362,7 @@ impl<'a> StoryExplorer<'a> {
             }
         }
 
+        let plan = self.built.loaded_plan();
         let routes0 = dispatched.stack_routes();
         let overlays0 = dispatched.live_overlay_count();
         let before_calls_len = dispatched.calls_made.len();
@@ -3659,6 +4373,16 @@ impl<'a> StoryExplorer<'a> {
                 .map_or(0, |m| m.waiting.len()),
             PendingTarget::Read(_) => 0,
         };
+        let control_args = match (call.target, trigger_action) {
+            (PendingTarget::Mutation(mid), Some(act)) => {
+                dispatched.probe_retrigger_args(pre_dispatch, dispatched, mid, call.ext, act)
+            }
+            _ => None,
+        };
+        let arg_root_slots = match call.target {
+            PendingTarget::Mutation(mid) => mutation_arg_root_slots(plan, mid, call.ext),
+            PendingTarget::Read(_) => BTreeSet::new(),
+        };
         let mut seen_states: Vec<DismissPostState> = Vec::new();
 
         for edit in edits {
@@ -3668,27 +4392,22 @@ impl<'a> StoryExplorer<'a> {
             }
             let prev_fired = snapshot_task_fired(dispatched);
             let mut after_change = dispatched.clone();
-            let (step_text, edit_retrigger, input_changed_arg) = match &edit {
+            let (step_text, edit_retrigger) = match &edit {
                 ArgEdit::Type {
                     element,
                     typed,
                     new_text,
                     step_text,
                 } => {
-                    let prev_val = dispatched.element_input_value(element);
                     if after_change.type_element(element, typed).is_err() {
                         continue;
                     }
-                    let changed_arg = prev_val.as_deref().is_some_and(|old| {
-                        old != new_text.as_str() && value_contains_text(orig_args, old)
-                    });
                     (
                         step_text.clone(),
                         Some(RetriggerAction::TypeText {
                             element: element.clone(),
                             text: new_text.clone(),
                         }),
-                        changed_arg,
                     )
                 }
                 ArgEdit::Select {
@@ -3705,14 +4424,13 @@ impl<'a> StoryExplorer<'a> {
                             element: element.clone(),
                             value: value.clone(),
                         }),
-                        false,
                     )
                 }
                 ArgEdit::Tap { element, step_text } => {
                     if after_change.tap_element(element).is_err() {
                         continue;
                     }
-                    (step_text.clone(), None, false)
+                    (step_text.clone(), None)
                 }
             };
             self.observe_tasks(&after_change, step_line, &prev_fired);
@@ -3755,34 +4473,61 @@ impl<'a> StoryExplorer<'a> {
             let altered_args = if dispatched_diff_args || queued_diff_args {
                 true
             } else if let PendingTarget::Mutation(mid) = call.target {
-                match trigger_action {
-                    Some(act @ (RetriggerAction::Tap(_) | RetriggerAction::TypeEnter(_))) => {
-                        match after_change.probe_retrigger_args(
-                            pre_dispatch,
-                            dispatched,
-                            mid,
-                            call.ext,
-                            act,
-                        ) {
-                            Some(probed) => probed.as_slice() != orig_args,
-                            None => input_changed_arg,
-                        }
-                    }
-                    Some(RetriggerAction::TypeText { .. } | RetriggerAction::Select { .. }) => {
-                        match edit_retrigger.as_ref().and_then(|act| {
-                            dispatched.probe_retrigger_args(
+                match (trigger_action, control_args.as_ref()) {
+                    (
+                        Some(act @ (RetriggerAction::Tap(_) | RetriggerAction::TypeEnter(_))),
+                        Some(ctrl),
+                    ) => match after_change.probe_retrigger_args(
+                        pre_dispatch,
+                        dispatched,
+                        mid,
+                        call.ext,
+                        act,
+                    ) {
+                        Some(probed) => probed != *ctrl,
+                        None => root_slots_differ(dispatched, &after_change, &arg_root_slots),
+                    },
+                    (
+                        Some(
+                            orig_act @ (RetriggerAction::TypeText {
+                                element: orig_el,
+                                ..
+                            }
+                            | RetriggerAction::Select {
+                                element: orig_el,
+                                ..
+                            }),
+                        ),
+                        Some(ctrl),
+                    ) => {
+                        let same_element_retrigger = edit_retrigger.as_ref().filter(|act| match act
+                        {
+                            RetriggerAction::TypeText { element, .. }
+                            | RetriggerAction::Select { element, .. } => element == orig_el,
+                            _ => false,
+                        });
+                        let probed = match same_element_retrigger {
+                            Some(edit_act) => dispatched.probe_retrigger_args(
                                 pre_dispatch,
                                 dispatched,
                                 mid,
                                 call.ext,
-                                act,
-                            )
-                        }) {
-                            Some(probed) => probed.as_slice() != orig_args,
-                            None => input_changed_arg,
+                                edit_act,
+                            ),
+                            None => after_change.probe_retrigger_args(
+                                pre_dispatch,
+                                dispatched,
+                                mid,
+                                call.ext,
+                                orig_act,
+                            ),
+                        };
+                        match probed {
+                            Some(after) => after != *ctrl,
+                            None => root_slots_differ(dispatched, &after_change, &arg_root_slots),
                         }
                     }
-                    None => input_changed_arg,
+                    _ => root_slots_differ(dispatched, &after_change, &arg_root_slots),
                 }
             } else {
                 false
@@ -3915,16 +4660,25 @@ impl<'a> StoryExplorer<'a> {
                 }),
             PendingTarget::Read(_) => false,
         };
+        let plan = self.built.loaded_plan();
         let args_altered = if dispatched_diff_args || queued_diff_args {
             true
-        } else if let (
-            PendingTarget::Mutation(mid),
-            Some(act @ (RetriggerAction::Tap(_) | RetriggerAction::TypeEnter(_))),
-        ) = (call.target, trigger_action)
-        {
-            after_clock
-                .probe_retrigger_args(pre_dispatch, dispatched, mid, call.ext, act)
-                .is_some_and(|probed| probed.as_slice() != orig_args)
+        } else if let PendingTarget::Mutation(mid) = call.target {
+            let arg_root_slots = mutation_arg_root_slots(plan, mid, call.ext);
+            if let Some(act @ (RetriggerAction::Tap(_) | RetriggerAction::TypeEnter(_))) =
+                trigger_action
+            {
+                let control =
+                    dispatched.probe_retrigger_args(pre_dispatch, dispatched, mid, call.ext, act);
+                let after =
+                    after_clock.probe_retrigger_args(pre_dispatch, dispatched, mid, call.ext, act);
+                match (control, after) {
+                    (Some(ctrl), Some(probed)) => probed != ctrl,
+                    _ => root_slots_differ(dispatched, &after_clock, &arg_root_slots),
+                }
+            } else {
+                root_slots_differ(dispatched, &after_clock, &arg_root_slots)
+            }
         } else {
             false
         };
@@ -4737,11 +5491,21 @@ fn explore_story(
     let person_suffix = extract_test_person_suffix(source, test);
 
     let mut driver = StepDriver::start(plan, &built.names, test).ok()?;
+    let unasserted_start_sends: BTreeSet<String> = driver
+        .session
+        .sends_made
+        .iter()
+        .map(|sent| extern_name(plan, sent.send))
+        .collect();
     let mut explorer = StoryExplorer {
         built,
         test,
+        source,
         source_lines: &source_lines,
         person_suffix,
+        prefix_end_line: test.span.start.line,
+        unasserted_start_sends,
+        unasserted_send_lines: BTreeMap::new(),
         options,
         compile_repro,
         story_answered_externs: prescan.story_answered_externs,
@@ -4772,6 +5536,7 @@ fn explore_story(
     for (step_idx, written) in test.steps.iter().enumerate() {
         let pre_dispatch = driver.session.clone();
         let before_calls_len = driver.session.calls_made.len();
+        let before_sends_len = driver.session.sends_made.len();
         if driver.run_step(test, step_idx).is_err() {
             // Only passing stories are explored (callers normally run tests first).
             return None;
@@ -4793,6 +5558,11 @@ fn explore_story(
             Act::ExpectCalled { ext, .. } | Act::ExpectNotCalled { ext, .. } => {
                 unasserted_call_lines.remove(&extern_name(plan, *ext));
             }
+            Act::ExpectSent { send, .. } | Act::ExpectNotSent { send, .. } => {
+                let name = extern_name(plan, *send);
+                explorer.unasserted_start_sends.remove(&name);
+                explorer.unasserted_send_lines.remove(&name);
+            }
             _ => {}
         }
         if let Some(added) = driver.session.calls_made.get(before_calls_len..) {
@@ -4807,6 +5577,19 @@ fn explore_story(
                 }
             }
         }
+        if let Some(added) = driver.session.sends_made.get(before_sends_len..) {
+            let mut seen_this_step = BTreeSet::new();
+            for sent in added {
+                let name = extern_name(plan, sent.send);
+                if seen_this_step.insert(name.clone()) {
+                    explorer
+                        .unasserted_send_lines
+                        .entry(name)
+                        .or_default()
+                        .push(written.span.end.line);
+                }
+            }
+        }
         let after_calls = collect_pending_calls(&driver.session);
         let new_calls: Vec<PendingCall> = after_calls
             .into_iter()
@@ -4815,6 +5598,7 @@ fn explore_story(
         if new_calls.is_empty() {
             continue;
         }
+        explorer.prefix_end_line = written.span.end.line;
 
         let trigger_element = match &written.act {
             Act::Tap(el) | Act::Press(el) => Some(el),
