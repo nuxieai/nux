@@ -1612,6 +1612,8 @@ fn query_folder_advisories(
             verify_edits: false,
             preview_empty_root: false,
             collect_redundant_some: false,
+            library_package: None,
+            library_exports: None,
         },
         &root_name,
     ) {

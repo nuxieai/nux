@@ -434,6 +434,16 @@ pub struct ExternalModule<'a> {
     pub text: &'a str,
 }
 
+/// Canonical asset path prefix for binary assets bundled inside external
+/// `[lib]` packages (`@pkg/<package>/<rel_path>`).
+pub const PACKAGE_ASSET_PREFIX: &str = "@pkg/";
+
+/// Formats the canonical asset key for `rel_path` inside `[lib]` package `package`.
+pub fn package_asset_path(package: &str, rel_path: &str) -> String {
+    let rel = rel_path.trim_start_matches("./");
+    format!("{PACKAGE_ASSET_PREFIX}{package}/{rel}")
+}
+
 /// External pure-Primer packages supplied beside an app's own files (resolved
 /// from `nux.toml`'s `[dependencies]` table and/or `--lib <pkg>=<dir>`).
 ///
@@ -441,7 +451,8 @@ pub struct ExternalModule<'a> {
 /// files can never shadow it. Callers may supply either flat `(specifier, text)`
 /// entries in `modules` (for lightweight tests) or package-scoped
 /// [`ExternalModule`] entries in `package_modules` plus per-package direct
-/// dependency allowlists in `direct_dependencies`.
+/// dependency allowlists in `direct_dependencies` and canonical package-scoped
+/// binary asset rows in `assets` (`@pkg/<package>/<rel_path>`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExternalPackages<'a> {
     pub prefixes: &'a [&'a str],
@@ -454,6 +465,9 @@ pub struct ExternalPackages<'a> {
     /// import external modules from its own package or its listed direct
     /// dependencies (preventing phantom transitive imports).
     pub direct_dependencies: &'a [(&'a str, &'a [&'a str])],
+    /// Package-scoped binary asset rows (`@pkg/<package>/<rel_path>`) supplied
+    /// by resolved `[lib]` packages.
+    pub assets: &'a [crate::Asset<'a>],
 }
 
 /// Whether `path` falls in a reserved shipped library namespace (`nux/*` or

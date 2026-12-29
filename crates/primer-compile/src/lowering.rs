@@ -337,9 +337,9 @@ impl Lowering {
             ));
         }
 
-        let (preamble, aux_files, font_assets) = self.probe_preamble(snap, &file_path);
+        let preamble = self.probe_preamble(snap, &file_path);
         let wrapper_tag = if parent_is_stack { words::STACK } else { "column" };
-        let mut probe_src = preamble;
+        let mut probe_src = preamble.source.clone();
         probe_src.push_str(
             "routes _r\n  p \"/p\"\n\ncomponent _LoweringRoot\n  view\n    for e in stack(_r) key=e.id\n      if e.name == \"p\"\n        _LoweringNew()\n\ncomponent _LoweringNew\n  view\n    ",
         );
@@ -373,16 +373,11 @@ impl Lowering {
         validate_builtin_element_tree(new_syn_el, &file_path)?;
 
         if !is_literal_element_tree(new_syn_el) {
-            return self.new_element_in_component_scope(snap, comp, parent, &file_path, &dedented, &font_assets);
+            return self.new_element_in_component_scope(snap, comp, parent, &file_path, &dedented, &preamble.font_assets);
         }
 
-        let (assets, drawings) = build_probe_assets(snap, &font_assets);
-        let mut check_files: Vec<(&str, &str)> = Vec::with_capacity(1 + aux_files.len());
-        check_files.push(("_lowering.pr", &probe_src));
-        for (name, src) in &aux_files {
-            check_files.push((*name, src.as_str()));
-        }
-        let probe_checked = check_in(&check_files, &assets, &drawings, "_lowering.pr")?;
+        let (assets, drawings) = build_probe_assets(snap, &preamble.font_assets);
+        let probe_checked = check_lowering_probe(&probe_src, &preamble.aux_files, &assets, &drawings)?;
         let probe_comp = probe_checked.components.iter().find(|c| c.name.text == "_LoweringNew").ok_or_else(|| {
             refuse(ids::SYNTAX_EXPECTED, &file_path, comp.span, "probe produced no component".to_owned())
         })?;
@@ -392,6 +387,7 @@ impl Lowering {
         let Some(ViewNode::Element(mut new_decl)) = checked_wrapper.children.first().cloned() else {
             return Err(refuse(ids::SYNTAX_EXPECTED, &file_path, comp.span, "probe produced no checked element".to_owned()));
         };
+        remap_probe_element_tokens(&mut new_decl, &probe_checked, &snap.program, &preamble);
         shift_element_spans(&mut new_decl, NEW_ELEMENT_LINE_OFFSET);
         let new_count = count_view_elements(&[ViewNode::Element(new_decl.clone())]);
 
@@ -447,8 +443,8 @@ impl Lowering {
             ));
         }
 
-        let (preamble, _aux_files, font_assets) = self.probe_preamble(snap, &file_path);
-        let probe_src = build_element_probe_source(&preamble, parent_is_stack, &dedented);
+        let preamble = self.probe_preamble(snap, &file_path);
+        let probe_src = build_element_probe_source(&preamble.source, parent_is_stack, &dedented);
         let parsed = read(&probe_src);
         if let Some(first) = parsed.refusals.first() {
             return Err(refuse_from_syntax(&file_path, first));
@@ -466,7 +462,7 @@ impl Lowering {
         };
         validate_builtin_element_tree(new_syn_el, &file_path)?;
 
-        let probe_checked = self.check_spliced_insert(snap, comp, parent, &file_path, &dedented, &font_assets)?;
+        let probe_checked = self.check_spliced_insert(snap, comp, parent, &file_path, &dedented, &preamble.font_assets)?;
         let Some(emitted) = emit::emit_checked_for_insert(&probe_checked, &file_path, &comp.name.text, &self.header(snap))? else {
             return Err(refuse(
                 ids::SYNTAX_EXPECTED,
@@ -785,9 +781,9 @@ impl Lowering {
             .or_else(|| orig_checked.map(|_| "radio".to_owned()));
 
         // Build the single-element probe file with theme, fonts, and visible styles.
-        let (preamble, aux_files, font_assets) = self.probe_preamble(snap, &file_path);
+        let preamble = self.probe_preamble(snap, &file_path);
         let wrapper_tag = if located.parent_is_stack { words::STACK } else { "column" };
-        let mut probe_src = preamble;
+        let mut probe_src = preamble.source.clone();
         probe_src.push_str(
             "routes _r\n  p \"/p\"\n\ncomponent _LoweringRoot\n  action _a\n  action _c(v: string)\n  view\n    for e in stack(_r) key=e.id\n      if e.name == \"p\"\n        _LoweringEdit(_b=false, _a=_a, _c=_c)\n\ncomponent _LoweringEdit\n  props\n    _b: boolean\n    _a: action\n    _c: action(string)\n  view\n    ",
         );
@@ -950,13 +946,8 @@ impl Lowering {
             }
         }
 
-        let (assets, drawings) = build_probe_assets(snap, &font_assets);
-        let mut check_files: Vec<(&str, &str)> = Vec::with_capacity(1 + aux_files.len());
-        check_files.push(("_lowering.pr", &probe_src));
-        for (name, src) in &aux_files {
-            check_files.push((*name, src.as_str()));
-        }
-        let probe_checked = check_in(&check_files, &assets, &drawings, "_lowering.pr")?;
+        let (assets, drawings) = build_probe_assets(snap, &preamble.font_assets);
+        let probe_checked = check_lowering_probe(&probe_src, &preamble.aux_files, &assets, &drawings)?;
         let probe_comp = probe_checked.components.iter().find(|c| c.name.text == "_LoweringEdit").ok_or_else(|| {
             refuse(ids::SYNTAX_EXPECTED, &file_path, orig.span, "probe produced no component".to_owned())
         })?;
@@ -966,6 +957,7 @@ impl Lowering {
         let Some(ViewNode::Element(mut probe_el)) = checked_wrapper.children.first().cloned() else {
             return Err(refuse(ids::SYNTAX_EXPECTED, &file_path, orig.span, "probe produced no element".to_owned()));
         };
+        remap_probe_element_tokens(&mut probe_el, &probe_checked, &snap.program, &preamble);
 
         // Rewrite probe `_b` (`Prop(0)`) conditions in `Shown::Chosen` back to
         // the component's real `checked` condition expression.
@@ -1322,73 +1314,200 @@ impl Lowering {
         Some(rows)
     }
 
-    /// Builds the `theme`, `font`, and `style` preamble visible to `file_path`,
-    /// returning `(preamble_source, aux_probe_files, font_asset_paths)`.
+    /// Builds the `theme`, `font`, and `style` preamble visible to `file_path`.
     ///
-    /// When the program has a `theme` that is NOT visible in `file_path` (for
-    /// example a private `theme` inside an imported package), already-checked
-    /// styles are placed in an auxiliary `_lowering_styles.pr` module alongside
-    /// the unexported `theme` and brought into `_lowering.pr` with `use ...`:
-    /// imported styles keep access to their defining scope's private theme
-    /// tokens while newly authored edits in `_lowering.pr` still fail closed on
-    /// private tokens.
-    fn probe_preamble(&self, snap: &Snapshot, file_path: &str) -> (String, Vec<(&'static str, String)>, Vec<String>) {
+    /// When the program has scoped private theme tokens (or `file_path` does
+    /// not see a public theme), already-checked styles are isolated into one
+    /// synthetic external package per distinct `owner_scope` (`_lowering_styles_0`,
+    /// `_lowering_styles_1`, …) carrying only that scope's private tokens:
+    /// imported styles keep access to their own defining scope's private tokens
+    /// without colliding across packages, while newly authored edits in
+    /// `_lowering.pr` still fail closed on private tokens from other scopes.
+    fn probe_preamble(&self, snap: &Snapshot, file_path: &str) -> ProbePreamble {
         let mut out = String::new();
-        let mut aux_files: Vec<(&'static str, String)> = Vec::new();
+        let mut aux_files: Vec<(String, String)> = Vec::new();
+        let mut pkg_to_scope: Vec<(String, String)> = Vec::new();
         let file_id = snap
             .program
             .files
             .iter()
             .position(|f| !f.is_library() && f.path == file_path)
             .map(checked::FileId);
+        let target_file_scope = file_id.map(|fid| format!("file:{}", fid.0));
         let theme_visible = file_id.is_some_and(|fid| snap.program.theme_visible_files.contains(&fid));
-        let theme_src = if !snap.program.tokens.is_empty() {
-            let mut t = String::from("theme\n");
-            for token in &snap.program.tokens {
+
+        let format_theme_block = |header: &str, entries: &[(&str, &checked::Colors)]| -> Option<String> {
+            if entries.is_empty() {
+                return None;
+            }
+            let mut t = String::from(header);
+            t.push('\n');
+            let mut seen_names: BTreeSet<&str> = BTreeSet::new();
+            let mut count = 0usize;
+            for &(name, colors) in entries {
+                if !seen_names.insert(name) {
+                    continue;
+                }
+                count = count.saturating_add(1);
                 t.push_str("  ");
-                t.push_str(&token.name.text);
+                t.push_str(name);
                 t.push_str(" = ");
-                match &token.colors.dark {
+                match &colors.dark {
                     Some(dark) => {
                         t.push_str("\"light-dark(");
-                        t.push_str(&token.colors.light);
+                        t.push_str(&colors.light);
                         t.push_str(", ");
                         t.push_str(dark);
                         t.push_str(")\"\n");
                     }
                     None => {
-                        t.push_str(&token.colors.light);
+                        t.push_str(&colors.light);
                         t.push('\n');
                     }
                 }
             }
-            t.push('\n');
-            Some(t)
-        } else {
-            None
+            if count == 0 {
+                None
+            } else {
+                t.push('\n');
+                Some(t)
+            }
         };
 
-        let (style_names, styles) = collect_visible_styles(&snap.program, file_id);
-        let isolate_private_theme = !theme_visible && theme_src.is_some() && !style_names.is_empty();
-        if isolate_private_theme {
-            // `use` lines must appear at the top of `_lowering.pr`.
-            out.push_str("use ");
-            out.push_str(&style_names.join(", "));
-            out.push_str(" from \"_lowering_styles\"\n\n");
+        let public_tokens: Vec<(&str, &checked::Colors)> = snap
+            .program
+            .tokens
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, tok)| {
+                let scope = snap.program.token_scopes.get(idx).and_then(|s| s.as_deref());
+                scope.is_none().then_some((tok.name.text.as_str(), &tok.colors))
+            })
+            .collect();
+        let tokens_for_scope = |scope_key: &str| -> Vec<(&str, &checked::Colors)> {
+            snap.program
+                .tokens
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, tok)| {
+                    let scope = snap.program.token_scopes.get(idx).and_then(|s| s.as_deref());
+                    (scope == Some(scope_key)).then_some((tok.name.text.as_str(), &tok.colors))
+                })
+                .collect()
+        };
+        let file_private_tokens: Vec<(&str, &checked::Colors)> = target_file_scope
+            .as_deref()
+            .map(&tokens_for_scope)
+            .unwrap_or_default();
+        let has_private_tokens = snap.program.token_scopes.iter().any(Option::is_some);
 
-            let mut aux = theme_src.unwrap_or_default();
-            for (is_exported, style_src) in &styles {
-                if *is_exported {
-                    aux.push_str("export ");
+        let style_items = collect_visible_styles(&snap.program, file_id);
+        let isolate_styles = !style_items.is_empty()
+            && !snap.program.tokens.is_empty()
+            && (!theme_visible || has_private_tokens);
+        if isolate_styles {
+            let mut scope_to_pkg: BTreeMap<String, String> = BTreeMap::new();
+            for item in &style_items {
+                if !scope_to_pkg.contains_key(&item.owner_scope) {
+                    let pkg_name = format!("_lowering_styles_{}", pkg_to_scope.len());
+                    scope_to_pkg.insert(item.owner_scope.clone(), pkg_name.clone());
+                    pkg_to_scope.push((pkg_name, item.owner_scope.clone()));
                 }
-                aux.push_str(style_src);
-                aux.push_str("\n\n");
             }
-            aux_files.push(("_lowering_styles.pr", aux));
-        } else if theme_visible
-            && let Some(t) = theme_src
-        {
-            out.push_str(&t);
+
+            // `use` lines must appear at the top of `_lowering.pr`, grouped by synthetic package.
+            let mut root_uses: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for item in &style_items {
+                if item.is_local_binding
+                    && let Some(pkg_name) = scope_to_pkg.get(&item.owner_scope)
+                {
+                    root_uses.entry(pkg_name.clone()).or_default().push(item.name.clone());
+                }
+            }
+            for (pkg_name, names) in &root_uses {
+                out.push_str("use ");
+                out.push_str(&names.join(", "));
+                out.push_str(" from \"");
+                out.push_str(pkg_name);
+                out.push_str("\"\n");
+            }
+            if !root_uses.is_empty() {
+                out.push('\n');
+            }
+
+            if !file_private_tokens.is_empty() {
+                if theme_visible
+                    && let Some(pub_src) = format_theme_block("export theme", &public_tokens)
+                {
+                    aux_files.push(("_lowering_public".to_owned(), pub_src));
+                    if let Some(t) = format_theme_block("theme from \"_lowering_public\"", &file_private_tokens) {
+                        out.push_str(&t);
+                    }
+                } else if let Some(t) = format_theme_block("theme", &file_private_tokens) {
+                    out.push_str(&t);
+                }
+                // Exporting a marker declaration in `_lowering.pr` keeps its unexported
+                // `theme` file-private (`File(0)`) so it never shadows public tokens
+                // inside isolated `_lowering_styles_*` packages.
+                out.push_str("export style __nux_lowering_file_marker\n  opacity = 1\n\n");
+            } else if theme_visible
+                && let Some(t) = format_theme_block("theme", &public_tokens)
+            {
+                out.push_str(&t);
+            }
+
+            for (pkg_name, scope_key) in &pkg_to_scope {
+                let mut aux = String::new();
+                let mut pkg_uses: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for item in &style_items {
+                    if item.owner_scope == *scope_key
+                        && let Some((base_name, base_scope)) = &item.base
+                        && base_scope != scope_key
+                        && let Some(base_pkg) = scope_to_pkg.get(base_scope)
+                    {
+                        let list = pkg_uses.entry(base_pkg.clone()).or_default();
+                        if !list.contains(base_name) {
+                            list.push(base_name.clone());
+                        }
+                    }
+                }
+                for (base_pkg, names) in &pkg_uses {
+                    aux.push_str("use ");
+                    aux.push_str(&names.join(", "));
+                    aux.push_str(" from \"");
+                    aux.push_str(base_pkg);
+                    aux.push_str("\"\n");
+                }
+                if !pkg_uses.is_empty() {
+                    aux.push('\n');
+                }
+                let scope_tokens = tokens_for_scope(scope_key);
+                if let Some(t) = format_theme_block("theme", &scope_tokens) {
+                    aux.push_str(&t);
+                }
+                for item in &style_items {
+                    if item.owner_scope != *scope_key {
+                        continue;
+                    }
+                    aux.push_str("export style ");
+                    aux.push_str(&item.name);
+                    if let Some((base_name, _)) = &item.base {
+                        aux.push_str(" from ");
+                        aux.push_str(base_name);
+                    }
+                    aux.push_str(&item.body);
+                    aux.push_str("\n\n");
+                }
+                aux_files.push((pkg_name.clone(), aux));
+            }
+        } else {
+            let mut merged_tokens: Vec<(&str, &checked::Colors)> = file_private_tokens;
+            if theme_visible {
+                merged_tokens.extend(public_tokens);
+            }
+            if let Some(t) = format_theme_block("theme", &merged_tokens) {
+                out.push_str(&t);
+            }
         }
 
         // Fonts are visible across the folder.
@@ -1410,14 +1529,27 @@ impl Lowering {
             }
         }
 
-        if !isolate_private_theme {
-            for (_, style_src) in styles {
-                out.push_str(&style_src);
+        if !isolate_styles {
+            for item in style_items {
+                out.push_str("style ");
+                out.push_str(&item.name);
+                if let Some((base_name, _)) = &item.base {
+                    out.push_str(" from ");
+                    out.push_str(base_name);
+                }
+                out.push_str(&item.body);
                 out.push_str("\n\n");
             }
         }
 
-        (out, aux_files, font_assets)
+        ProbePreamble {
+            source: out,
+            aux_files,
+            pkg_to_scope,
+            target_file_scope,
+            isolated: isolate_styles,
+            font_assets,
+        }
     }
 
     /// Returns `target` first, followed by every other element in the same
@@ -1446,34 +1578,51 @@ impl Lowering {
     }
 }
 
-/// Returns `(exported_local_names, Vec<(is_binding_export, style_source)>)`
-/// using an iterative parent-first walk so arbitrarily deep inheritance chains
-/// never recurse on the call stack.
-fn collect_visible_styles(program: &Checked, file_id: Option<checked::FileId>) -> (Vec<String>, Vec<(bool, String)>) {
+struct ProbePreamble {
+    source: String,
+    aux_files: Vec<(String, String)>,
+    pkg_to_scope: Vec<(String, String)>,
+    target_file_scope: Option<String>,
+    isolated: bool,
+    font_assets: Vec<String>,
+}
+
+struct ProbeStyleItem {
+    name: String,
+    base: Option<(String, String)>,
+    body: String,
+    owner_scope: String,
+    is_local_binding: bool,
+}
+
+/// Returns visible styles in parent-before-child order along with each style's
+/// defining scope (`owner_scope`) so isolated probes can place each scope's
+/// styles into a separate synthetic package with only that scope's private tokens.
+fn collect_visible_styles(program: &Checked, file_id: Option<checked::FileId>) -> Vec<ProbeStyleItem> {
     let Some(fid) = file_id else {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     };
     let Some(bindings) = program.file_styles.get(fid.0) else {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     };
+    let default_scope = format!("file:{}", fid.0);
     let mut reserved: BTreeSet<String> = bindings.iter().map(|(name, _)| name.clone()).collect();
-    let mut base_names: BTreeMap<usize, String> = BTreeMap::new();
-    let mut exported_names: Vec<String> = Vec::new();
-    let mut out: Vec<(bool, String)> = Vec::new();
+    let mut base_info: BTreeMap<usize, (String, String)> = BTreeMap::new();
+    let mut out: Vec<ProbeStyleItem> = Vec::new();
 
     let ensure_base_iter = |root_base: usize,
                             reserved: &mut BTreeSet<String>,
-                            base_names: &mut BTreeMap<usize, String>,
-                            out: &mut Vec<(bool, String)>|
-     -> Option<String> {
-        if let Some(existing) = base_names.get(&root_base) {
+                            base_info: &mut BTreeMap<usize, (String, String)>,
+                            out: &mut Vec<ProbeStyleItem>|
+     -> Option<(String, String)> {
+        if let Some(existing) = base_info.get(&root_base) {
             return Some(existing.clone());
         }
         let mut chain: Vec<usize> = Vec::new();
         let mut seen: BTreeSet<usize> = BTreeSet::new();
         let mut cur = Some(root_base);
         while let Some(id) = cur {
-            if base_names.contains_key(&id) || !seen.insert(id) {
+            if base_info.contains_key(&id) || !seen.insert(id) {
                 break;
             }
             let Some(style) = program.probe_styles.get(id) else {
@@ -1486,36 +1635,41 @@ fn collect_visible_styles(program: &Checked, file_id: Option<checked::FileId>) -
             let Some(style) = program.probe_styles.get(id) else {
                 continue;
             };
-            let parent_name = style.base.and_then(|parent_id| base_names.get(&parent_id).cloned());
+            let parent = style.base.and_then(|parent_id| base_info.get(&parent_id).cloned());
             let mut synthetic = format!("__nux_probe_base_{id}");
             while !reserved.insert(synthetic.clone()) {
                 synthetic.push('_');
             }
-            let header = match parent_name {
-                Some(base) => format!("style {synthetic} from {base}"),
-                None => format!("style {synthetic}"),
-            };
-            out.push((false, format!("{header}{}", style.body)));
-            base_names.insert(id, synthetic);
+            let owner_scope = style.owner_scope.clone().unwrap_or_else(|| default_scope.clone());
+            out.push(ProbeStyleItem {
+                name: synthetic.clone(),
+                base: parent,
+                body: style.body.clone(),
+                owner_scope: owner_scope.clone(),
+                is_local_binding: false,
+            });
+            base_info.insert(id, (synthetic, owner_scope));
         }
-        base_names.get(&root_base).cloned()
+        base_info.get(&root_base).cloned()
     };
 
     for (local_name, style_id) in bindings {
         let Some(style) = program.probe_styles.get(*style_id) else {
             continue;
         };
-        let parent_name = style
+        let parent = style
             .base
-            .and_then(|parent_id| ensure_base_iter(parent_id, &mut reserved, &mut base_names, &mut out));
-        let header = match parent_name {
-            Some(base) => format!("style {local_name} from {base}"),
-            None => format!("style {local_name}"),
-        };
-        exported_names.push(local_name.clone());
-        out.push((true, format!("{header}{}", style.body)));
+            .and_then(|parent_id| ensure_base_iter(parent_id, &mut reserved, &mut base_info, &mut out));
+        let owner_scope = style.owner_scope.clone().unwrap_or_else(|| default_scope.clone());
+        out.push(ProbeStyleItem {
+            name: local_name.clone(),
+            base: parent,
+            body: style.body.clone(),
+            owner_scope,
+            is_local_binding: true,
+        });
     }
-    (exported_names, out)
+    out
 }
 
 fn strip_nux_suffix(path: &str) -> &str {
@@ -1784,6 +1938,50 @@ fn build_probe_assets<'a>(snap: &'a Snapshot, font_assets: &'a [String]) -> (Vec
         })
         .collect();
     (assets, drawings)
+}
+
+/// Checks an incremental lowering probe (`_lowering.pr`), passing any isolated
+/// `_lowering_styles_*` / `_lowering_public` modules as synthetic external
+/// packages so each defining scope's private theme tokens stay isolated from
+/// both `_lowering.pr`'s editable scope and other packages' private tokens.
+fn check_lowering_probe(
+    probe_src: &str,
+    aux_files: &[(String, String)],
+    assets: &[Asset<'_>],
+    drawings: &[crate::Drawing<'_>],
+) -> Result<Checked, Refused> {
+    if aux_files.is_empty() {
+        return check_in(&[("_lowering.pr", probe_src)], assets, drawings, "_lowering.pr");
+    }
+    let prefixes: Vec<&str> = aux_files.iter().map(|(name, _)| name.as_str()).collect();
+    let package_modules: Vec<crate::ExternalModule<'_>> = aux_files
+        .iter()
+        .map(|(name, src)| crate::ExternalModule {
+            specifier: name.as_str(),
+            aliases: &[],
+            package: name.as_str(),
+            internal_path: "main",
+            public: true,
+            text: src.as_str(),
+        })
+        .collect();
+    let external = crate::ExternalPackages {
+        prefixes: &prefixes,
+        modules: &[],
+        package_modules: &package_modules,
+        direct_dependencies: &[],
+        assets: &[],
+    };
+    crate::check_with_options(
+        &[("_lowering.pr", probe_src)],
+        crate::CheckOptions {
+            assets,
+            drawings,
+            external,
+            ..crate::CheckOptions::default()
+        },
+        "_lowering.pr",
+    )
 }
 
 fn is_literal_expr(expr: &syn::Expr) -> bool {
@@ -2268,6 +2466,94 @@ fn rewrite_probe_shown(shown: &mut Shown, real_checked: &Expr) {
         rewrite_probe_expr(condition, real_checked);
         rewrite_probe_shown(then, real_checked);
         rewrite_probe_shown(otherwise, real_checked);
+    }
+}
+
+/// Remaps `Shown::Token(TokenId)` indices emitted by an isolated lowering probe
+/// back to the baseline `snap_program.tokens` indices by `(name, scope)` so
+/// splicing a probe element into `snap_program` preserves each defining scope's
+/// private tokens and never indexes past `tokens`.
+fn remap_probe_element_tokens(
+    el: &mut ElementDecl,
+    probe: &Checked,
+    baseline: &Checked,
+    preamble: &ProbePreamble,
+) {
+    for attr in &mut el.attributes {
+        remap_probe_shown_tokens(&mut attr.value, probe, baseline, preamble);
+        if let Some(disabled) = attr.disabled.as_mut() {
+            remap_probe_shown_tokens(disabled, probe, baseline, preamble);
+        }
+    }
+    for child in &mut el.children {
+        if let ViewNode::Element(child_el) = child {
+            remap_probe_element_tokens(child_el, probe, baseline, preamble);
+        }
+    }
+}
+
+fn find_baseline_token(baseline: &Checked, name: &str, scope: Option<&str>) -> Option<usize> {
+    baseline.tokens.iter().enumerate().find_map(|(i, b)| {
+        let b_scope = baseline.token_scopes.get(i).and_then(|s| s.as_deref());
+        (b.name.text == name && b_scope == scope).then_some(i)
+    })
+}
+
+fn remap_probe_shown_tokens(
+    shown: &mut Shown,
+    probe: &Checked,
+    baseline: &Checked,
+    preamble: &ProbePreamble,
+) {
+    match shown {
+        Shown::Token(id) => {
+            if let Some(tok) = probe.tokens.get(id.0) {
+                let probe_scope = probe.token_scopes.get(id.0).and_then(|s| s.as_deref());
+                let mapped = match probe_scope {
+                    None => {
+                        if !preamble.isolated
+                            && let Some(target_scope) = preamble.target_file_scope.as_deref()
+                        {
+                            find_baseline_token(baseline, &tok.name.text, Some(target_scope))
+                                .or_else(|| find_baseline_token(baseline, &tok.name.text, None))
+                        } else {
+                            find_baseline_token(baseline, &tok.name.text, None)
+                        }
+                    }
+                    Some("file:0") => preamble
+                        .target_file_scope
+                        .as_deref()
+                        .and_then(|scope| find_baseline_token(baseline, &tok.name.text, Some(scope)))
+                        .or_else(|| find_baseline_token(baseline, &tok.name.text, None)),
+                    Some(scope) => {
+                        let baseline_scope = scope.strip_prefix("pkg:").and_then(|pkg| {
+                            preamble
+                                .pkg_to_scope
+                                .iter()
+                                .find(|(p, _)| p == pkg)
+                                .map(|(_, s)| s.as_str())
+                        });
+                        baseline_scope
+                            .and_then(|orig| find_baseline_token(baseline, &tok.name.text, Some(orig)))
+                            .or_else(|| find_baseline_token(baseline, &tok.name.text, None))
+                    }
+                }
+                .or_else(|| {
+                    baseline
+                        .tokens
+                        .iter()
+                        .position(|b| b.name.text == tok.name.text)
+                });
+                if let Some(new_idx) = mapped {
+                    id.0 = new_idx;
+                }
+            }
+        }
+        Shown::Chosen { then, otherwise, .. } => {
+            remap_probe_shown_tokens(then, probe, baseline, preamble);
+            remap_probe_shown_tokens(otherwise, probe, baseline, preamble);
+        }
+        _ => {}
     }
 }
 

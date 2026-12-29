@@ -2724,17 +2724,67 @@ impl<'a> Checker<'a> {
         self.folder_pictures.get(path).or_else(|| self.folder_videos.get(path)).copied()
     }
 
+    fn folder_media_index_in(&self, file: usize, path: &str) -> Option<usize> {
+        if let Some(pkg) = self
+            .files
+            .get(file)
+            .filter(|info| info.external)
+            .and_then(|info| info.package)
+        {
+            if path.starts_with(crate::library::PACKAGE_ASSET_PREFIX) {
+                return self.folder_media_index(path);
+            }
+            let canonical = crate::library::package_asset_path(pkg, path);
+            return self.folder_media_index(canonical.as_str());
+        }
+        self.folder_media_index(path)
+    }
+
+    fn folder_picture_in(&self, file: usize, path: &str) -> Option<(usize, String)> {
+        if let Some(pkg) = self
+            .files
+            .get(file)
+            .filter(|info| info.external)
+            .and_then(|info| info.package)
+        {
+            if path.starts_with(crate::library::PACKAGE_ASSET_PREFIX) {
+                return self.folder_pictures.get(path).map(|&idx| (idx, path.to_owned()));
+            }
+            let canonical = crate::library::package_asset_path(pkg, path);
+            return self.folder_pictures.get(canonical.as_str()).map(|&idx| (idx, canonical));
+        }
+        self.folder_pictures.get(path).map(|&idx| (idx, path.to_owned()))
+    }
+
+    fn folder_video_in(&self, file: usize, path: &str) -> Option<(usize, String)> {
+        if let Some(pkg) = self
+            .files
+            .get(file)
+            .filter(|info| info.external)
+            .and_then(|info| info.package)
+        {
+            if path.starts_with(crate::library::PACKAGE_ASSET_PREFIX) {
+                return self.folder_videos.get(path).map(|&idx| (idx, path.to_owned()));
+            }
+            let canonical = crate::library::package_asset_path(pkg, path);
+            return self.folder_videos.get(canonical.as_str()).map(|&idx| (idx, canonical));
+        }
+        self.folder_videos.get(path).map(|&idx| (idx, path.to_owned()))
+    }
+
     /// Walks `val` (metered, bounded by `MAX_EMIT_DEPTH`) and inserts every
-    /// matching folder picture or video asset index into `out`.
-    fn collect_media_value_folder_pictures(&self, val: &MediaValue, depth: usize, out: &mut BTreeSet<usize>) {
-        self.collect_media_value_projected_folder_pictures(val, &[], depth, out);
+    /// matching folder picture or video asset index into `out`, resolving
+    /// package-relative paths against `file`'s owning external package.
+    fn collect_media_value_folder_pictures(&self, file: usize, val: &MediaValue, depth: usize, out: &mut BTreeSet<usize>) {
+        self.collect_media_value_projected_folder_pictures(file, val, &[], depth, out);
     }
 
     /// Walks `val` along checked field-projection stack `proj` (innermost-last
     /// `(shape_id, field_index)`) and inserts matching folder picture indices
-    /// into `out` (`UNIV-8327`).
+    /// into `out` (`UNIV-8327`), resolving package-relative paths against `file`.
     fn collect_media_value_projected_folder_pictures(
         &self,
+        file: usize,
         val: &MediaValue,
         proj: &[(usize, usize)],
         depth: usize,
@@ -2750,18 +2800,18 @@ impl<'a> Checker<'a> {
                     if shape.0 == proj_shape
                         && let Some(field) = fields.get(field_idx)
                     {
-                        self.collect_media_value_projected_folder_pictures(field, rest, next_depth, out);
+                        self.collect_media_value_projected_folder_pictures(file, field, rest, next_depth, out);
                     }
                 }
                 MediaValue::Some(inner) => {
-                    self.collect_media_value_projected_folder_pictures(inner, proj, next_depth, out);
+                    self.collect_media_value_projected_folder_pictures(file, inner, proj, next_depth, out);
                 }
                 MediaValue::List(items) => {
                     for item in items {
                         if !self.meter.charge(1) {
                             return;
                         }
-                        self.collect_media_value_projected_folder_pictures(item, proj, next_depth, out);
+                        self.collect_media_value_projected_folder_pictures(file, item, proj, next_depth, out);
                     }
                 }
                 _ => {}
@@ -2771,25 +2821,25 @@ impl<'a> Checker<'a> {
         match val {
             MediaValue::Text { value, media_step: None } => {
                 if self.meter.charge(value.len().max(1))
-                    && let Some(idx) = self.folder_media_index(value.as_str())
+                    && let Some(idx) = self.folder_media_index_in(file, value.as_str())
                 {
                     out.insert(idx);
                 }
             }
             MediaValue::Enum { word, .. } => {
                 if self.meter.charge(word.len().max(1))
-                    && let Some(idx) = self.folder_media_index(word.as_str())
+                    && let Some(idx) = self.folder_media_index_in(file, word.as_str())
                 {
                     out.insert(idx);
                 }
             }
-            MediaValue::Some(inner) => self.collect_media_value_projected_folder_pictures(inner, &[], next_depth, out),
+            MediaValue::Some(inner) => self.collect_media_value_projected_folder_pictures(file, inner, &[], next_depth, out),
             MediaValue::List(items) => {
                 for item in items {
                     if !self.meter.charge(1) {
                         return;
                     }
-                    self.collect_media_value_projected_folder_pictures(item, &[], next_depth, out);
+                    self.collect_media_value_projected_folder_pictures(file, item, &[], next_depth, out);
                 }
             }
             MediaValue::Record { fields, .. } => {
@@ -2797,7 +2847,7 @@ impl<'a> Checker<'a> {
                     if !self.meter.charge(1) {
                         return;
                     }
-                    self.collect_media_value_projected_folder_pictures(field, &[], next_depth, out);
+                    self.collect_media_value_projected_folder_pictures(file, field, &[], next_depth, out);
                 }
             }
             _ => {}
@@ -2809,6 +2859,7 @@ impl<'a> Checker<'a> {
     /// into `out` (`UNIV-8327`).
     fn collect_media_value_syn_projected_folder_pictures(
         &self,
+        file: usize,
         val: &MediaValue,
         field_proj: &[&str],
         depth: usize,
@@ -2826,25 +2877,25 @@ impl<'a> Checker<'a> {
                         && let Some(field_idx) = decl.fields.iter().position(|f| f.name.text == wanted_field)
                         && let Some(field) = fields.get(field_idx)
                     {
-                        self.collect_media_value_syn_projected_folder_pictures(field, rest, next_depth, out);
+                        self.collect_media_value_syn_projected_folder_pictures(file, field, rest, next_depth, out);
                     }
                 }
                 MediaValue::Some(inner) => {
-                    self.collect_media_value_syn_projected_folder_pictures(inner, field_proj, next_depth, out);
+                    self.collect_media_value_syn_projected_folder_pictures(file, inner, field_proj, next_depth, out);
                 }
                 MediaValue::List(items) => {
                     for item in items {
                         if !self.meter.charge(1) {
                             return;
                         }
-                        self.collect_media_value_syn_projected_folder_pictures(item, field_proj, next_depth, out);
+                        self.collect_media_value_syn_projected_folder_pictures(file, item, field_proj, next_depth, out);
                     }
                 }
                 _ => {}
             }
             return;
         }
-        self.collect_media_value_projected_folder_pictures(val, &[], next_depth, out);
+        self.collect_media_value_projected_folder_pictures(file, val, &[], next_depth, out);
     }
 
     /// Translates a syntax field-name projection stack (innermost-last) against
@@ -3002,6 +3053,116 @@ impl<'a> Checker<'a> {
         Some(out)
     }
 
+    /// Returns true if `expr` reads a `prop` or `derive` of `caller` (directly
+    /// or via an enclosing `for`/`match` local), so caller-scoped folder
+    /// picture indices from `prop_folder_pictures` are propagated intact across
+    /// component/package boundaries rather than re-resolving raw string values
+    /// in `caller`'s own file scope.
+    fn syn_expr_reads_prop(
+        &self,
+        caller: usize,
+        expr: &'a syn::Expr,
+        row_local_sources: &[(&'a str, ScanRowPicSource<'a>)],
+        depth: usize,
+    ) -> bool {
+        if depth >= MAX_EMIT_DEPTH || !self.meter.charge(1) {
+            return false;
+        }
+        let next_depth = depth.saturating_add(1);
+        match &expr.kind {
+            syn::ExprKind::Name(name) => {
+                for (pos, (local_name, source)) in row_local_sources.iter().enumerate().rev() {
+                    if !self.meter.charge(1) {
+                        return false;
+                    }
+                    if *local_name == name.as_str() {
+                        return match source {
+                            ScanRowPicSource::Expr(src_expr) => self.syn_expr_reads_prop(
+                                caller,
+                                src_expr,
+                                &row_local_sources[..pos],
+                                next_depth,
+                            ),
+                            ScanRowPicSource::Values(_) | ScanRowPicSource::Empty => false,
+                        };
+                    }
+                }
+                self.components
+                    .get(caller)
+                    .and_then(|info| info.members.get(name.as_str()))
+                    .is_some_and(|m| matches!(m, Member::Prop(_) | Member::Derive(_)))
+            }
+            syn::ExprKind::Field { of, .. }
+            | syn::ExprKind::Index { of, .. }
+            | syn::ExprKind::Not(of)
+            | syn::ExprKind::Negative(of) => {
+                self.syn_expr_reads_prop(caller, of, row_local_sources, next_depth)
+            }
+            syn::ExprKind::List(items) => {
+                for item in items {
+                    if !self.meter.charge(1) {
+                        return false;
+                    }
+                    if self.syn_expr_reads_prop(caller, item, row_local_sources, next_depth) {
+                        return true;
+                    }
+                }
+                false
+            }
+            syn::ExprKind::Call { arguments, .. } => {
+                for arg in arguments {
+                    if !self.meter.charge(1) {
+                        return false;
+                    }
+                    if self.syn_expr_reads_prop(caller, &arg.value, row_local_sources, next_depth) {
+                        return true;
+                    }
+                }
+                false
+            }
+            syn::ExprKind::Binary { left, right, .. } => {
+                self.syn_expr_reads_prop(caller, left, row_local_sources, next_depth)
+                    || self.syn_expr_reads_prop(caller, right, row_local_sources, next_depth)
+            }
+            syn::ExprKind::If { condition, then, otherwise } => {
+                self.syn_expr_reads_prop(caller, condition, row_local_sources, next_depth)
+                    || self.syn_expr_reads_prop(caller, then, row_local_sources, next_depth)
+                    || self.syn_expr_reads_prop(caller, otherwise, row_local_sources, next_depth)
+            }
+            syn::ExprKind::Match { value, cases, .. } => {
+                if self.syn_expr_reads_prop(caller, value, row_local_sources, next_depth) {
+                    return true;
+                }
+                for case in cases {
+                    if !self.meter.charge(1) {
+                        return false;
+                    }
+                    if self.syn_expr_reads_prop(caller, &case.value, row_local_sources, next_depth) {
+                        return true;
+                    }
+                }
+                false
+            }
+            syn::ExprKind::Template(parts) => {
+                for part in parts {
+                    if !self.meter.charge(1) {
+                        return false;
+                    }
+                    if let syn::TemplatePart::Value(inner) = part
+                        && self.syn_expr_reads_prop(caller, inner, row_local_sources, next_depth)
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+            syn::ExprKind::Lambda { value, .. } => {
+                self.syn_expr_reads_prop(caller, value, row_local_sources, next_depth)
+            }
+            _ => false,
+        }
+    }
+
     /// Walks a production prop-argument syntax expression when full static
     /// evaluation returned `None` (e.g. a dynamic state, derive, helper call,
     /// dynamic loop item, ternary, or multi-hop dynamic prop), threading
@@ -3020,12 +3181,13 @@ impl<'a> Checker<'a> {
         if !self.has_folder_media() || depth >= MAX_EMIT_DEPTH || !self.meter.charge(1) {
             return;
         }
+        let caller_file = self.components.get(caller).map_or(0, |info| info.file);
         let next_depth = depth.saturating_add(1);
         match &expr.kind {
             syn::ExprKind::Text(text) => {
                 if field_proj.is_empty()
                     && self.meter.charge(text.len().max(1))
-                    && let Some(idx) = self.folder_media_index(text.as_str())
+                    && let Some(idx) = self.folder_media_index_in(caller_file, text.as_str())
                 {
                     out.insert(idx);
                 }
@@ -3043,7 +3205,7 @@ impl<'a> Checker<'a> {
                                         return;
                                     }
                                     self.collect_media_value_syn_projected_folder_pictures(
-                                        val, field_proj, 0, out,
+                                        caller_file, val, field_proj, 0, out,
                                     );
                                 }
                             }
@@ -3067,19 +3229,7 @@ impl<'a> Checker<'a> {
                 {
                     match member {
                         Member::Prop(prop_idx) => {
-                            if !field_proj.is_empty()
-                                && let Some(MediaPropValues::Known(vals)) =
-                                    self.prod_media_props.get(&(caller, *prop_idx))
-                            {
-                                for val in vals {
-                                    if !self.meter.charge(1) {
-                                        return;
-                                    }
-                                    self.collect_media_value_syn_projected_folder_pictures(
-                                        val, field_proj, 0, out,
-                                    );
-                                }
-                            } else if field_proj.is_empty() {
+                            if field_proj.is_empty() {
                                 self.lookup_prop_folder_pictures(caller, *prop_idx, &[], out);
                             } else if let Some(prop) = info.props.get(*prop_idx)
                                 && let Some(proj) = self.resolve_syn_field_proj(&prop.ty, field_proj)
@@ -3119,7 +3269,7 @@ impl<'a> Checker<'a> {
                                 match asset {
                                     MediaAsset::Constant(val) => {
                                         self.collect_media_value_syn_projected_folder_pictures(
-                                            val, field_proj, 0, out,
+                                            caller_file, val, field_proj, 0, out,
                                         );
                                     }
                                     MediaAsset::Table { cases, .. } => {
@@ -3128,6 +3278,7 @@ impl<'a> Checker<'a> {
                                                 return;
                                             }
                                             self.collect_media_value_syn_projected_folder_pictures(
+                                                caller_file,
                                                 &case.result,
                                                 field_proj,
                                                 0,
@@ -3523,9 +3674,10 @@ impl<'a> Checker<'a> {
                 }
                 match &cur_expr.kind {
                     ExprKind::Text(text) => {
+                        let fn_file = self.functions.get(key.0).map_or(0, |info| info.file);
                         if cur_proj.is_empty()
                             && self.meter.charge(text.len().max(1))
-                            && let Some(idx) = self.folder_media_index(text.as_str())
+                            && let Some(idx) = self.folder_media_index_in(fn_file, text.as_str())
                             && let Some(st) = states.get_mut(&key)
                             && st.summary.direct_pics.insert(idx)
                         {
@@ -3533,10 +3685,11 @@ impl<'a> Checker<'a> {
                         }
                     }
                     ExprKind::Read(Read::Value { of, value }) => {
+                        let fn_file = self.functions.get(key.0).map_or(0, |info| info.file);
                         if cur_proj.is_empty()
                             && let Some(member) = self.sets.get(of.set).and_then(|set| set.members.get(*value))
                             && self.meter.charge(member.len().max(1))
-                            && let Some(idx) = self.folder_media_index(member.as_str())
+                            && let Some(idx) = self.folder_media_index_in(fn_file, member.as_str())
                             && let Some(st) = states.get_mut(&key)
                             && st.summary.direct_pics.insert(idx)
                         {
@@ -3901,7 +4054,7 @@ impl<'a> Checker<'a> {
                 continue;
             }
             if let Ok(val) = self.eval_expr(&env, cur, file) {
-                self.collect_media_value_projected_folder_pictures(&val, &cur_proj, 0, out);
+                self.collect_media_value_projected_folder_pictures(file, &val, &cur_proj, 0, out);
                 continue;
             }
             match &cur.kind {
@@ -3993,35 +4146,26 @@ impl<'a> Checker<'a> {
             }
             match &cur_expr.kind {
                 ExprKind::Text(text) => {
+                    let cur_file = self.components.get(cur_comp).map_or(0, |info| info.file);
                     if proj.is_empty()
                         && self.meter.charge(text.len().max(1))
-                        && let Some(idx) = self.folder_media_index(text.as_str())
+                        && let Some(idx) = self.folder_media_index_in(cur_file, text.as_str())
                     {
                         found.insert(idx);
                     }
                 }
                 ExprKind::Read(Read::Value { of, value }) => {
+                    let cur_file = self.components.get(cur_comp).map_or(0, |info| info.file);
                     if proj.is_empty()
                         && let Some(member) = self.sets.get(of.set).and_then(|set| set.members.get(*value))
                         && self.meter.charge(member.len().max(1))
-                        && let Some(idx) = self.folder_media_index(member.as_str())
+                        && let Some(idx) = self.folder_media_index_in(cur_file, member.as_str())
                     {
                         found.insert(idx);
                     }
                 }
                 ExprKind::Read(Read::Prop(prop_idx)) => {
-                    if !proj.is_empty()
-                        && let Some(MediaPropValues::Known(vals)) = self.prod_media_props.get(&(cur_comp, *prop_idx))
-                    {
-                        for val in vals {
-                            if !self.meter.charge(1) {
-                                return;
-                            }
-                            self.collect_media_value_projected_folder_pictures(val, &proj, 0, found);
-                        }
-                    } else {
-                        self.lookup_prop_folder_pictures(cur_comp, *prop_idx, &proj, found);
-                    }
+                    self.lookup_prop_folder_pictures(cur_comp, *prop_idx, &proj, found);
                 }
                 ExprKind::Read(Read::State(state_idx)) => {
                     if visited.insert(Visited::State(cur_comp, *state_idx, proj.clone()))
@@ -4156,11 +4300,12 @@ impl<'a> Checker<'a> {
                         if param_idx.is_multiple_of(2) {
                             let row_idx = *param_idx / 2;
                             if let Some(Some(vals)) = self.view_row_media.get(row_idx) {
+                                let cur_file = self.components.get(cur_comp).map_or(0, |info| info.file);
                                 for val in vals {
                                     if !self.meter.charge(1) {
                                         return;
                                     }
-                                    self.collect_media_value_projected_folder_pictures(val, &proj, 0, found);
+                                    self.collect_media_value_projected_folder_pictures(cur_file, val, &proj, 0, found);
                                 }
                             } else if visited.insert(Visited::RowSource(row_idx, proj.clone()))
                                 && let Some(Some(list_expr)) = self.view_row_sources.get(row_idx)
@@ -4336,16 +4481,17 @@ impl<'a> Checker<'a> {
         file: usize,
         span: Span,
         expr: &Expr,
-    ) -> bool {
+    ) -> Option<Vec<String>> {
         if self.folder_pictures.is_empty() || !self.media_reachable_components.contains(&component) {
-            return true;
+            return Some(Vec::new());
         }
         let in_prod = self.media_prod_reachable_components.contains(&component);
         let mut found: BTreeSet<usize> = BTreeSet::new();
         self.collect_checked_expr_folder_pictures(component, ExprOrigin::View, expr, &mut found);
+        let mut collected = Vec::new();
         for asset_idx in found {
             if !self.meter.charge(1) {
-                return true;
+                return Some(collected);
             }
             let Some(asset) = self.assets.get(asset_idx) else {
                 continue;
@@ -4354,11 +4500,8 @@ impl<'a> Checker<'a> {
                 continue;
             };
             let (path, width, height) = if in_prod {
-                let Some(checked) =
-                    self.check_picture_limits(file, span, asset.path, width, height, asset.bytes)
-                else {
-                    return false;
-                };
+                let checked =
+                    self.check_picture_limits(file, span, asset.path, width, height, asset.bytes)?;
                 checked
             } else {
                 // Preview-only components retain their runtime folder pictures
@@ -4367,6 +4510,7 @@ impl<'a> Checker<'a> {
                 // limits.
                 (asset.path.to_owned(), width, height)
             };
+            collected.push(path.clone());
             if self.runtime_folder_picture_indices.insert(asset_idx) {
                 self.runtime_folder_pictures.push(crate::checked::Picture {
                     path,
@@ -4376,7 +4520,7 @@ impl<'a> Checker<'a> {
                 });
             }
         }
-        true
+        Some(collected)
     }
 
     fn collect_media_value_video_posters(
@@ -4849,16 +4993,17 @@ impl<'a> Checker<'a> {
         file: usize,
         span: Span,
         expr: &Expr,
-    ) -> bool {
+    ) -> Option<Vec<String>> {
         if self.folder_videos.is_empty() || !self.media_reachable_components.contains(&component) {
-            return true;
+            return Some(Vec::new());
         }
         let in_prod = self.media_prod_reachable_components.contains(&component);
         let mut found: BTreeSet<usize> = BTreeSet::new();
         self.collect_checked_expr_folder_pictures(component, ExprOrigin::View, expr, &mut found);
+        let mut collected = Vec::new();
         for asset_idx in found {
             if !self.meter.charge(1) {
-                return true;
+                return Some(collected);
             }
             let Some(asset) = self.assets.get(asset_idx) else {
                 continue;
@@ -4867,18 +5012,17 @@ impl<'a> Checker<'a> {
                 continue;
             };
             let (path, width, height) = if in_prod {
-                let Some(checked) = self.check_video_limits(file, span, asset.path, width, height, asset.bytes) else {
-                    return false;
-                };
+                let checked = self.check_video_limits(file, span, asset.path, width, height, asset.bytes)?;
                 checked
             } else {
                 (asset.path.to_owned(), width, height)
             };
+            collected.push(path.clone());
             if self.runtime_folder_video_indices.insert(asset_idx) {
                 self.runtime_folder_videos.push(crate::checked::VideoAsset { path, width, height });
             }
         }
-        true
+        Some(collected)
     }
 
     fn media_prop_values_equal(&self, a: Option<&MediaPropValues>, b: Option<&MediaPropValues>) -> bool {
@@ -5621,8 +5765,16 @@ impl<'a> Checker<'a> {
                             if some_unreachable_all && some_unreachable_prod {
                                 continue;
                             }
+                            let reads_prop = self.syn_expr_reads_prop(
+                                caller,
+                                value,
+                                row_locals.prod_sources.as_slice(),
+                                0,
+                            );
                             let pic_source = if some_unreachable_prod || !self.has_folder_media() {
                                 ScanRowPicSource::Empty
+                            } else if reads_prop {
+                                ScanRowPicSource::Expr(value)
                             } else if has_previews {
                                 if subject_prod.is_some() {
                                     ScanRowPicSource::Values(Rc::new(inner_prod.clone()))
@@ -5705,8 +5857,16 @@ impl<'a> Checker<'a> {
                     }
                     let vals_all = item_vals_all.unwrap_or_default();
                     let vals_prod = item_vals_prod.unwrap_or_default();
+                    let reads_prop = self.syn_expr_reads_prop(
+                        caller,
+                        list,
+                        row_locals.prod_sources.as_slice(),
+                        0,
+                    );
                     let pic_source = if for_unreachable_prod || !self.has_folder_media() {
                         ScanRowPicSource::Empty
+                    } else if reads_prop {
+                        ScanRowPicSource::Expr(list)
                     } else if has_previews {
                         if !vals_prod.is_empty() {
                             ScanRowPicSource::Values(Rc::new(vals_prod.clone()))
@@ -5903,18 +6063,34 @@ impl<'a> Checker<'a> {
                 if let Some(prod_pics) = prod_prop_pictures.as_deref_mut()
                     && self.has_folder_media()
                 {
+                    let val_file = if given.is_some() {
+                        match scope {
+                            SynMediaScope::Component(caller) => self.components.get(caller).map_or(0, |info| info.file),
+                            SynMediaScope::File(file) => file,
+                        }
+                    } else {
+                        target_info.file
+                    };
+                    let preserve_prop_ownership = matches!(
+                        (scope, given),
+                        (SynMediaScope::Component(caller), Some(expr))
+                            if self.syn_expr_reads_prop(caller, expr, row_locals.prod_sources.as_slice(), 0)
+                    );
                     if let Some(paths) = self.collect_ty_picture_field_paths(&prop.ty) {
                         for (checked_proj, mut syn_proj) in paths {
                             if !self.meter.charge(1) {
                                 return;
                             }
                             let mut found_pics = BTreeSet::new();
-                            if let Some(vals) = &prod_evaluated {
+                            if !preserve_prop_ownership
+                                && let Some(vals) = &prod_evaluated
+                            {
                                 for val in vals {
                                     if !self.meter.charge(1) {
                                         return;
                                     }
                                     self.collect_media_value_projected_folder_pictures(
+                                        val_file,
                                         val,
                                         &checked_proj,
                                         0,
@@ -5952,12 +6128,14 @@ impl<'a> Checker<'a> {
                         }
                     } else {
                         let mut found_pics = BTreeSet::new();
-                        if let Some(vals) = &prod_evaluated {
+                        if !preserve_prop_ownership
+                            && let Some(vals) = &prod_evaluated
+                        {
                             for val in vals {
                                 if !self.meter.charge(1) {
                                     return;
                                 }
-                                self.collect_media_value_folder_pictures(val, 0, &mut found_pics);
+                                self.collect_media_value_folder_pictures(val_file, val, 0, &mut found_pics);
                             }
                         } else if let (SynMediaScope::Component(caller), Some(expr)) = (scope, given) {
                             let mut field_proj = Vec::new();
@@ -6827,6 +7005,7 @@ impl<'a> Checker<'a> {
     /// picture asset (so runtime `image <string>` handles it via Gap G3).
     fn resolve_picture_candidates(
         &self,
+        file: usize,
         candidates: Vec<MediaValue>,
         allow_empty: bool,
     ) -> Option<Vec<ResolvedPictureCandidate>> {
@@ -6864,14 +7043,14 @@ impl<'a> Checker<'a> {
                     if !self.meter.charge(value.len().max(1)) {
                         return None;
                     }
-                    let &idx = self.folder_pictures.get(value.as_str())?;
+                    let (idx, canonical) = self.folder_picture_in(file, value.as_str())?;
                     let asset = self.assets.get(idx)?;
                     let crate::AssetKind::Picture { width, height } = asset.kind else {
                         return None;
                     };
-                    if seen_addresses.insert(value.clone()) {
+                    if seen_addresses.insert(canonical.clone()) {
                         resolved.push(ResolvedPictureCandidate::FolderAsset {
-                            path: value,
+                            path: canonical,
                             width,
                             height,
                             bytes: asset.bytes,
@@ -6894,7 +7073,7 @@ impl<'a> Checker<'a> {
         }
         let file = self.components.get(component).map_or(0, |info| info.file);
         let candidates = self.eval_media_candidates(component, expr, file)?;
-        self.resolve_picture_candidates(candidates, false)
+        self.resolve_picture_candidates(file, candidates, false)
     }
 
     /// Resolves a declarative shader texture binding to publish-time media
@@ -6928,10 +7107,10 @@ impl<'a> Checker<'a> {
         if has_empty && (!has_previews || !in_prod_component) {
             return None;
         }
-        let all_resolved = self.resolve_picture_candidates(all, has_empty)?;
+        let all_resolved = self.resolve_picture_candidates(file, all, has_empty)?;
         if has_previews && in_prod_component {
             let prod = self.eval_media_candidates_in(component, expr, file, true)?;
-            let prod_resolved = self.resolve_picture_candidates(prod, false)?;
+            let prod_resolved = self.resolve_picture_candidates(file, prod, false)?;
             let prod_keys: HashSet<(&'static str, usize, Option<&str>)> = self
                 .meter
                 .each(&prod_resolved)
@@ -6969,6 +7148,7 @@ impl<'a> Checker<'a> {
 
     fn resolve_video_candidates(
         &self,
+        file: usize,
         candidates: Vec<MediaValue>,
         allow_empty: bool,
     ) -> Option<Vec<ResolvedVideoCandidate>> {
@@ -6996,14 +7176,14 @@ impl<'a> Checker<'a> {
                     if !self.meter.charge(value.len().max(1)) {
                         return None;
                     }
-                    let &idx = self.folder_videos.get(value.as_str())?;
+                    let (idx, canonical) = self.folder_video_in(file, value.as_str())?;
                     let asset = self.assets.get(idx)?;
                     let crate::AssetKind::Video { width, height } = asset.kind else {
                         return None;
                     };
-                    if seen_addresses.insert(value.clone()) {
+                    if seen_addresses.insert(canonical.clone()) {
                         resolved.push(ResolvedVideoCandidate::FolderAsset {
-                            path: value,
+                            path: canonical,
                             width,
                             height,
                             bytes: asset.bytes,
@@ -7031,7 +7211,7 @@ impl<'a> Checker<'a> {
         }
         let file = self.components.get(component).map_or(0, |info| info.file);
         let candidates = self.eval_media_candidates(component, expr, file)?;
-        self.resolve_video_candidates(candidates, false)
+        self.resolve_video_candidates(file, candidates, false)
     }
 
     /// Resolves a declarative shader texture binding to publish-time media
@@ -7065,10 +7245,10 @@ impl<'a> Checker<'a> {
         if has_empty && (!has_previews || !in_prod_component) {
             return None;
         }
-        let all_resolved = self.resolve_video_candidates(all, has_empty)?;
+        let all_resolved = self.resolve_video_candidates(file, all, has_empty)?;
         if has_previews && in_prod_component {
             let prod = self.eval_media_candidates_in(component, expr, file, true)?;
-            let prod_resolved = self.resolve_video_candidates(prod, false)?;
+            let prod_resolved = self.resolve_video_candidates(file, prod, false)?;
             let prod_keys: HashSet<(&'static str, usize, Option<&str>)> = self
                 .meter
                 .each(&prod_resolved)
@@ -7655,8 +7835,8 @@ impl<'a> Checker<'a> {
                         self.refuse(root_file, span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
                         continue;
                     }
-                    if bundle && self.count_shown_asset_bytes(root_file, span, &path, row.bytes) {
-                        self.record_action_audio_asset(path);
+                    if bundle && self.count_shown_asset_bytes(root_file, span, row.path, row.bytes) {
+                        self.record_action_audio_asset(row.path.to_owned());
                     }
                 }
                 AudioSendFinding::Candidates { span, candidates, bundle } => {

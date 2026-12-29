@@ -4428,8 +4428,9 @@ impl<'a> Checker<'a> {
         if !matches!(&written.kind, syn::ExprKind::Template(_)) {
             let before = self.refusals.len();
             let mut cx = self.cx(Site::Component(component));
-            let checked = self.expr(&mut cx, written, None);
+            let mut checked = self.expr(&mut cx, written, None);
             if self.refusals.len() == before {
+                self.canonicalize_pkg_asset_expr(file, &mut checked);
                 if self.is_media_picture_shape(&checked.ty) {
                     let label = self.written_at(file, written.span).unwrap_or("still");
                     let message = format!(
@@ -4488,7 +4489,10 @@ impl<'a> Checker<'a> {
                     return match resolved.len() {
                         0 => None,
                         1 => resolved.pop().map(CheckedPicture::One),
-                        _ => Some(CheckedPicture::Choices(checked, resolved)),
+                        _ => {
+                            let checked = self.wrap_pkg_asset_remaps(file, checked, &resolved, |item| item.0.as_str());
+                            Some(CheckedPicture::Choices(checked, resolved))
+                        }
                     };
                 }
                 if let Some(audio_path) = self.audio_candidate_in_expr(component, &checked) {
@@ -4523,10 +4527,9 @@ impl<'a> Checker<'a> {
                             self.check_picture_limits(file, written.span, &address, width, height, bytes)?;
                         }
                     }
-                    if !self.collect_runtime_image_folder_pictures(component, file, written.span, &checked) {
-                        return None;
-                    }
+                    let runtime_paths = self.collect_runtime_image_folder_pictures(component, file, written.span, &checked)?;
                     self.collect_runtime_video_poster_steps(component, &checked);
+                    let checked = self.wrap_pkg_asset_remaps(file, checked, &runtime_paths, String::as_str);
                     return Some(CheckedPicture::Runtime(checked));
                 }
             } else {
@@ -4577,7 +4580,7 @@ impl<'a> Checker<'a> {
             self.refuse(file, written.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
             return None;
         };
-        self.check_picture_limits(file, written.span, path, width, height, row.bytes)
+        self.check_picture_limits(file, written.span, row.path, width, height, row.bytes)
     }
 
     pub(super) fn check_picture_limits(&mut self, file: usize, at: Span, path: &str, width: u32, height: u32, bytes: u64) -> Option<(String, u32, u32)> {
@@ -4622,8 +4625,9 @@ impl<'a> Checker<'a> {
         if !matches!(&written.kind, syn::ExprKind::Template(_)) {
             let before = self.refusals.len();
             let mut cx = self.cx(Site::Component(component));
-            let checked = self.expr(&mut cx, written, None);
+            let mut checked = self.expr(&mut cx, written, None);
             if self.refusals.len() == before {
+                self.canonicalize_pkg_asset_expr(file, &mut checked);
                 if self.is_media_video_shape(&checked.ty) {
                     let label = self.written_at(file, written.span).unwrap_or("intro");
                     let message = format!(
@@ -4670,7 +4674,10 @@ impl<'a> Checker<'a> {
                     return match resolved.len() {
                         0 => None,
                         1 => resolved.pop().map(VideoSource::One),
-                        _ => Some(VideoSource::Choices(checked, resolved)),
+                        _ => {
+                            let checked = self.wrap_pkg_asset_remaps(file, checked, &resolved, |item| item.path.as_str());
+                            Some(VideoSource::Choices(checked, resolved))
+                        }
                     };
                 }
                 if let Some(audio_path) = self.audio_candidate_in_expr(component, &checked) {
@@ -4694,9 +4701,8 @@ impl<'a> Checker<'a> {
                             self.check_video_limits(file, written.span, &address, width, height, bytes)?;
                         }
                     }
-                    if !self.collect_runtime_video_folder_assets(component, file, written.span, &checked) {
-                        return None;
-                    }
+                    let runtime_paths = self.collect_runtime_video_folder_assets(component, file, written.span, &checked)?;
+                    let checked = self.wrap_pkg_asset_remaps(file, checked, &runtime_paths, String::as_str);
                     return Some(VideoSource::Runtime(checked));
                 }
             } else {
@@ -4724,8 +4730,9 @@ impl<'a> Checker<'a> {
         if !matches!(&written.kind, syn::ExprKind::Template(_)) {
             let before = self.refusals.len();
             let mut cx = self.cx(Site::Component(component));
-            let checked = self.expr(&mut cx, written, None);
+            let mut checked = self.expr(&mut cx, written, None);
             if self.refusals.len() == before {
+                self.canonicalize_pkg_asset_expr(file, &mut checked);
                 if self.is_media_video_shape(&checked.ty) {
                     let label = self.written_at(file, written.span).unwrap_or("intro");
                     let message = format!(
@@ -4794,7 +4801,10 @@ impl<'a> Checker<'a> {
                     return match resolved.len() {
                         0 => None,
                         1 => resolved.pop().map(VideoPoster::One),
-                        _ => Some(VideoPoster::Choices(checked, resolved)),
+                        _ => {
+                            let checked = self.wrap_pkg_asset_remaps(file, checked, &resolved, |item| item.path.as_str());
+                            Some(VideoPoster::Choices(checked, resolved))
+                        }
                     };
                 }
                 if let Some(audio_path) = self.audio_candidate_in_expr(component, &checked) {
@@ -4829,10 +4839,9 @@ impl<'a> Checker<'a> {
                             self.check_picture_limits(file, written.span, &address, width, height, bytes)?;
                         }
                     }
-                    if !self.collect_runtime_image_folder_pictures(component, file, written.span, &checked) {
-                        return None;
-                    }
+                    let runtime_paths = self.collect_runtime_image_folder_pictures(component, file, written.span, &checked)?;
                     self.collect_runtime_video_poster_steps(component, &checked);
+                    let checked = self.wrap_pkg_asset_remaps(file, checked, &runtime_paths, String::as_str);
                     return Some(VideoPoster::Runtime(checked));
                 }
             } else {
@@ -4874,7 +4883,7 @@ impl<'a> Checker<'a> {
             self.refuse(file, written.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
             return None;
         };
-        self.check_video_limits(file, written.span, path, width, height, row.bytes)
+        self.check_video_limits(file, written.span, row.path, width, height, row.bytes)
     }
 
     pub(super) fn check_video_limits(&mut self, file: usize, at: Span, path: &str, width: u32, height: u32, bytes: u64) -> Option<(String, u32, u32)> {
@@ -5153,12 +5162,12 @@ impl<'a> Checker<'a> {
             }
         }
         for call in self.meter.each(&analysis.shaders) {
-            let shader_bytes = if let Some(&shader_file) = self.shader_files.get(call.path.as_str()) {
+            let (canonical_path, shader_bytes) = if let Some(&shader_file) = self.shader_files.get(call.path.as_str()) {
                 let Some(info) = self.files.get(shader_file) else { continue };
                 if info.unread {
                     continue;
                 }
-                u64::try_from(info.text.len()).unwrap_or(u64::MAX)
+                (call.path.clone(), u64::try_from(info.text.len()).unwrap_or(u64::MAX))
             } else {
                 let Some(row) = self.asset_row(script_file, call.span, &call.path) else { continue };
                 if row.kind != crate::AssetKind::Shader {
@@ -5173,9 +5182,9 @@ impl<'a> Checker<'a> {
                     self.refuse(script_file, call.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
                     continue;
                 }
-                row.bytes
+                (row.path.to_owned(), row.bytes)
             };
-            let counted = self.shown_paths.contains(call.path.as_str());
+            let counted = self.shown_paths.contains(canonical_path.as_str());
             let together = if counted { self.shown_bytes } else { self.shown_bytes.saturating_add(shader_bytes) };
             let over = if shader_bytes > MAX_ASSET_BYTES {
                 Some(format!("`{}` holds {} bytes, and a file is at most {MAX_ASSET_MB} MB", call.path, shader_bytes))
@@ -5189,7 +5198,7 @@ impl<'a> Checker<'a> {
                 continue;
             }
             if !counted {
-                self.shown_paths.insert(call.path.clone());
+                self.shown_paths.insert(canonical_path);
                 self.shown_bytes = together;
             }
         }
@@ -5353,14 +5362,15 @@ impl<'a> Checker<'a> {
                     self.refuse(file, value.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
                     return None;
                 };
-                let (path, width, height) = self.check_picture_limits(file, value.span, path, width, height, row.bytes)?;
+                let (path, width, height) = self.check_picture_limits(file, value.span, row.path, width, height, row.bytes)?;
                 return Some(CanvasInputValue::Image(Picture { path, width, height, fit: ImageFit::Fill }));
             }
             if !matches!(&value.kind, syn::ExprKind::Template(_)) {
                 let before = self.refusals.len();
                 let mut cx = self.cx(Site::Component(component));
-                let checked = self.expr(&mut cx, value, None);
+                let mut checked = self.expr(&mut cx, value, None);
                 if self.refusals.len() == before {
+                    self.canonicalize_pkg_asset_expr(file, &mut checked);
                     if self.is_media_picture_shape(&checked.ty) {
                         let label = self.written_at(file, value.span).unwrap_or("still");
                         let message = format!(
@@ -5480,7 +5490,7 @@ impl<'a> Checker<'a> {
                 self.refuse(file, value.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
                 return None;
             };
-            let (path, width, height) = self.check_video_limits(file, value.span, path, width, height, row.bytes)?;
+            let (path, width, height) = self.check_video_limits(file, value.span, row.path, width, height, row.bytes)?;
             return Some(CanvasInputValue::Video(VideoAsset { path, width, height }));
         }
         if decl.kind == CanvasInputKind::Component {
@@ -5881,11 +5891,11 @@ impl<'a> Checker<'a> {
                 self.refuse(script_file, call.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
                 continue;
             }
-            if !self.count_shown_asset_bytes(script_file, call.span, &call.path, row.bytes) {
+            if !self.count_shown_asset_bytes(script_file, call.span, row.path, row.bytes) {
                 continue;
             }
-            if seen_models.insert(call.path.clone()) {
-                models.push(call.path.clone());
+            if seen_models.insert(row.path.to_owned()) {
+                models.push(row.path.to_owned());
             }
         }
 
@@ -5918,7 +5928,7 @@ impl<'a> Checker<'a> {
                 self.refuse(script_file, call.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
                 continue;
             };
-            let Some((path, width, height)) = self.check_picture_limits(script_file, call.span, &call.path, width, height, row.bytes) else {
+            let Some((path, width, height)) = self.check_picture_limits(script_file, call.span, row.path, width, height, row.bytes) else {
                 continue;
             };
             if seen_images.insert(path.clone()) {
@@ -5942,11 +5952,11 @@ impl<'a> Checker<'a> {
                 self.refuse(script_file, call.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
                 continue;
             }
-            if !self.count_shown_asset_bytes(script_file, call.span, &call.path, row.bytes) {
+            if !self.count_shown_asset_bytes(script_file, call.span, row.path, row.bytes) {
                 continue;
             }
-            if seen_audio.insert(call.path.clone()) {
-                audio.push(call.path.clone());
+            if seen_audio.insert(row.path.to_owned()) {
+                audio.push(row.path.to_owned());
             }
         }
 
@@ -6048,14 +6058,15 @@ impl<'a> Checker<'a> {
                     self.refuse(file, value.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
                     return None;
                 };
-                let (path, width, height) = self.check_picture_limits(file, value.span, path, width, height, row.bytes)?;
+                let (path, width, height) = self.check_picture_limits(file, value.span, row.path, width, height, row.bytes)?;
                 return Some(Scene3dInputValue::Image(Picture { path, width, height, fit: ImageFit::Fill }));
             }
             if !matches!(&value.kind, syn::ExprKind::Template(_)) {
                 let before = self.refusals.len();
                 let mut cx = self.cx(Site::Component(component));
-                let checked = self.expr(&mut cx, value, None);
+                let mut checked = self.expr(&mut cx, value, None);
                 if self.refusals.len() == before {
+                    self.canonicalize_pkg_asset_expr(file, &mut checked);
                     if self.is_media_picture_shape(&checked.ty) {
                         let label = self.written_at(file, value.span).unwrap_or("still");
                         let message = format!(
@@ -6160,7 +6171,7 @@ impl<'a> Checker<'a> {
                 self.refuse(file, value.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
                 return None;
             };
-            let (path, width, height) = self.check_video_limits(file, value.span, path, width, height, row.bytes)?;
+            let (path, width, height) = self.check_video_limits(file, value.span, row.path, width, height, row.bytes)?;
             return Some(Scene3dInputValue::Video(VideoAsset { path, width, height }));
         }
         if decl.kind == Scene3dInputKind::Model3d {
@@ -6171,10 +6182,10 @@ impl<'a> Checker<'a> {
                     self.refuse(file, value.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
                     return None;
                 }
-                if !self.count_shown_asset_bytes(file, value.span, path, row.bytes) {
+                if !self.count_shown_asset_bytes(file, value.span, row.path, row.bytes) {
                     return None;
                 }
-                return Some(Scene3dInputValue::Model3d(path.clone()));
+                return Some(Scene3dInputValue::Model3d(row.path.to_owned()));
             }
             if !matches!(&value.kind, syn::ExprKind::Template(_)) {
                 let before = self.refusals.len();
@@ -6283,14 +6294,14 @@ impl<'a> Checker<'a> {
                     self.refuse(file, value.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
                     return None;
                 }
-                if !self.count_shown_asset_bytes(file, value.span, path, row.bytes) {
+                if !self.count_shown_asset_bytes(file, value.span, row.path, row.bytes) {
                     return None;
                 }
-                extra_audio.push(path.clone());
+                extra_audio.push(row.path.to_owned());
                 let fixed_expr = out::Expr {
                     span: value.span,
                     ty: Ty::Text,
-                    kind: out::ExprKind::Text(path.clone()),
+                    kind: out::ExprKind::Text(row.path.to_owned()),
                 };
                 return Some(Scene3dInputValue::Value(Shown::Fixed(fixed_expr)));
             }
@@ -6811,7 +6822,7 @@ impl<'a> Checker<'a> {
                     let row = self.asset_row(file, value.span, path)?;
                     return match row.kind {
                         crate::AssetKind::Picture { width, height } => {
-                            let (path, width, height) = self.check_picture_limits(file, value.span, path, width, height, row.bytes)?;
+                            let (path, width, height) = self.check_picture_limits(file, value.span, row.path, width, height, row.bytes)?;
                             Some(ShaderInput {
                                 span: attr_span,
                                 name: attr_name.clone(),
@@ -6821,7 +6832,7 @@ impl<'a> Checker<'a> {
                             })
                         }
                         crate::AssetKind::Video { width, height } => {
-                            let (path, width, height) = self.check_video_limits(file, value.span, path, width, height, row.bytes)?;
+                            let (path, width, height) = self.check_video_limits(file, value.span, row.path, width, height, row.bytes)?;
                             Some(ShaderInput {
                                 span: attr_span,
                                 name: attr_name.clone(),
@@ -6840,8 +6851,9 @@ impl<'a> Checker<'a> {
                 if !matches!(&value.kind, syn::ExprKind::Template(_)) {
                     let before = self.refusals.len();
                     let mut cx = self.cx(Site::Component(component));
-                    let checked = self.expr(&mut cx, value, None);
+                    let mut checked = self.expr(&mut cx, value, None);
                     if self.refusals.len() == before {
+                        self.canonicalize_pkg_asset_expr(file, &mut checked);
                         if self.is_media_picture_shape(&checked.ty) {
                             let label = self.written_at(file, value.span).unwrap_or("still");
                             let message = format!(
@@ -7374,10 +7386,10 @@ impl<'a> Checker<'a> {
                 self.refuse(file, written.span, ids::ASSET_KIND, message, ids::ASSET_KIND.remedy());
                 return None;
             }
-            if !self.count_shown_asset_bytes(file, written.span, path, row.bytes) {
+            if !self.count_shown_asset_bytes(file, written.span, row.path, row.bytes) {
                 return None;
             }
-            return Some(path.clone());
+            return Some(row.path.to_owned());
         }
         if !matches!(&written.kind, syn::ExprKind::Template(_)) {
             let before = self.refusals.len();
@@ -7621,12 +7633,201 @@ impl<'a> Checker<'a> {
         None
     }
 
-    /// The row handed in for the file of the folder at `path`, written at
-    /// `at`, which an `image` or a `font` names. A path no row has is
-    /// refused (`asset.missing`), with the edit to the one path near it,
-    /// when there is one.
+    /// Rewrites package-relative string literals in value-yielding positions of
+    /// an asset expression (`image`, `video`, `poster`, canvas/scene3d/shader
+    /// textures) inside an external `[lib]` file to their canonical
+    /// `@pkg/<package>/<rel_path>` asset keys when that asset exists in
+    /// `self.assets`, leaving comparison operands (`if` conditions, `match`
+    /// scrutinees) untouched.
+    pub(super) fn canonicalize_pkg_asset_expr(&self, file: usize, expr: &mut out::Expr) {
+        let Some(pkg) = self
+            .files
+            .get(file)
+            .filter(|info| info.external)
+            .and_then(|info| info.package)
+        else {
+            return;
+        };
+        self.canonicalize_pkg_asset_expr_inner(pkg, expr, 0);
+    }
+
+    fn canonicalize_pkg_asset_expr_inner(&self, pkg: &str, expr: &mut out::Expr, depth: usize) {
+        if depth > 64 || !self.meter.charge(1) {
+            return;
+        }
+        let next = depth.saturating_add(1);
+        match &mut expr.kind {
+            out::ExprKind::Text(text) => {
+                if !text.is_empty() && !text.starts_with(crate::library::PACKAGE_ASSET_PREFIX) {
+                    let canonical = crate::library::package_asset_path(pkg, text);
+                    let rows = self.assets;
+                    self.meter.charge(canonical.len().max(1));
+                    let found = rows.partition_point(|row| row.path < canonical.as_str());
+                    if rows.get(found).is_some_and(|row| row.path == canonical.as_str()) {
+                        *text = canonical;
+                    }
+                }
+            }
+            out::ExprKind::If { then, otherwise, .. } => {
+                self.canonicalize_pkg_asset_expr_inner(pkg, then, next);
+                self.canonicalize_pkg_asset_expr_inner(pkg, otherwise, next);
+            }
+            out::ExprKind::Match { cases, .. } => {
+                for case in self.meter.each(cases.iter_mut()) {
+                    self.canonicalize_pkg_asset_expr_inner(pkg, &mut case.value, next);
+                }
+            }
+            out::ExprKind::Binary { operator: syn::Operator::Otherwise, left, right } => {
+                self.canonicalize_pkg_asset_expr_inner(pkg, left, next);
+                self.canonicalize_pkg_asset_expr_inner(pkg, right, next);
+            }
+            out::ExprKind::Unwrap(inner) | out::ExprKind::As(inner) => {
+                self.canonicalize_pkg_asset_expr_inner(pkg, inner, next);
+            }
+            out::ExprKind::Index { of, .. } => {
+                if let out::ExprKind::List(items) = &mut of.kind {
+                    for item in self.meter.each(items.iter_mut()) {
+                        self.canonicalize_pkg_asset_expr_inner(pkg, item, next);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns `true` when any value-yielding leaf of `expr` is NOT a plain
+    /// string literal (e.g. a `derive`, `state`, `prop`, or conditional branch
+    /// holding one), meaning runtime evaluation could still produce a
+    /// package-relative path that needs remapping to `@pkg/<pkg>/<rel>`.
+    fn expr_needs_pkg_remap(&self, expr: &out::Expr, depth: usize) -> bool {
+        if depth > 64 || !self.meter.charge(1) {
+            return true;
+        }
+        let next = depth.saturating_add(1);
+        match &expr.kind {
+            out::ExprKind::Text(_) => false,
+            out::ExprKind::If { then, otherwise, .. } => {
+                self.expr_needs_pkg_remap(then, next) || self.expr_needs_pkg_remap(otherwise, next)
+            }
+            out::ExprKind::Match { cases, .. } => {
+                self.meter.each(cases).any(|case| self.expr_needs_pkg_remap(&case.value, next))
+            }
+            out::ExprKind::Binary { operator: syn::Operator::Otherwise, left, right } => {
+                self.expr_needs_pkg_remap(left, next) || self.expr_needs_pkg_remap(right, next)
+            }
+            out::ExprKind::Unwrap(inner) | out::ExprKind::As(inner) => {
+                self.expr_needs_pkg_remap(inner, next)
+            }
+            _ => true,
+        }
+    }
+
+    /// When an asset expression in an external `[lib]` file may evaluate at
+    /// runtime through a `derive`/`state`/prop (including inside an `if` or
+    /// `match` branch) to a package-relative path, wraps `expr` in conditional
+    /// remaps so runtime evaluation matches the canonical `@pkg/<pkg>/<rel>`
+    /// asset keys.
+    fn wrap_pkg_asset_remaps<T>(
+        &self,
+        file: usize,
+        expr: out::Expr,
+        resolved: &[T],
+        path_of: impl Fn(&T) -> &str,
+    ) -> out::Expr {
+        let Some(pkg) = self
+            .files
+            .get(file)
+            .filter(|info| info.external)
+            .and_then(|info| info.package)
+        else {
+            return expr;
+        };
+        if resolved.is_empty() || !self.expr_needs_pkg_remap(&expr, 0) {
+            return expr;
+        }
+        let prefix = format!("{}{pkg}/", crate::library::PACKAGE_ASSET_PREFIX);
+        let span = expr.span;
+        let mut wrapped = expr.clone();
+        for item in self.meter.each(resolved) {
+            let canonical = path_of(item);
+            let Some(rel) = canonical.strip_prefix(prefix.as_str()) else {
+                continue;
+            };
+            let cond = out::Expr {
+                span,
+                ty: Ty::Boolean,
+                kind: out::ExprKind::Binary {
+                    operator: syn::Operator::Equal,
+                    left: Box::new(expr.clone()),
+                    right: Box::new(out::Expr {
+                        span,
+                        ty: Ty::Text,
+                        kind: out::ExprKind::Text(rel.to_owned()),
+                    }),
+                },
+            };
+            wrapped = out::Expr {
+                span,
+                ty: Ty::Text,
+                kind: out::ExprKind::If {
+                    condition: Box::new(cond),
+                    then: Box::new(out::Expr {
+                        span,
+                        ty: Ty::Text,
+                        kind: out::ExprKind::Text(canonical.to_owned()),
+                    }),
+                    otherwise: Box::new(wrapped),
+                },
+            };
+        }
+        wrapped
+    }
+
+    /// The row handed in for the file of the folder (or owning `[lib]` package)
+    /// at `path`, written at `at`, which an `image` or a `font` names. A path
+    /// no row has is refused (`asset.missing`), with the edit to the one path
+    /// near it, when there is one.
     pub(super) fn asset_row(&mut self, file: usize, at: Span, path: &str) -> Option<crate::Asset<'a>> {
         let rows = self.assets;
+        let owner_pkg = self
+            .files
+            .get(file)
+            .filter(|info| info.external)
+            .and_then(|info| info.package);
+        if let Some(pkg) = owner_pkg {
+            let canonical = crate::library::package_asset_path(pkg, path);
+            self.meter.charge(canonical.len().saturating_mul(usize::try_from(usize::BITS.saturating_sub(rows.len().leading_zeros())).unwrap_or(usize::MAX)));
+            let found = rows.partition_point(|row| row.path < canonical.as_str());
+            if let Some(row) = rows.get(found).filter(|row| row.path == canonical.as_str()) {
+                return Some(*row);
+            }
+            let prefix = format!("{}{pkg}/", crate::library::PACKAGE_ASSET_PREFIX);
+            let said = format!("no file of package `{pkg}` is `{path}`");
+            let pick = self.pick(path, |visit| {
+                for row in rows { // unmetered: each charged by the visit
+                    if let Some(rel) = row.path.strip_prefix(prefix.as_str()) {
+                        visit(rel, What::Word("a file of the package"));
+                    }
+                }
+            });
+            let fix = ids::ASSET_MISSING.remedy();
+            match pick {
+                Pick::One(name, _) => {
+                    let write = words::quoted(name).map(|text| Edit { at, text });
+                    let message = format!("{said}; `{name}` is a file of the package");
+                    self.raise(Raised { write, ..Raised::new(file, at, ids::ASSET_MISSING, message, fix) });
+                }
+                Pick::Many(one, two, count) => {
+                    let message = match count.saturating_sub(2) {
+                        0 => format!("{said}; `{one}` and `{two}` are each spelled near it"),
+                        more => format!("{said}; `{one}`, `{two}` and {more} more are each spelled near it"),
+                    };
+                    self.refuse(file, at, ids::ASSET_MISSING, message, fix);
+                }
+                Pick::Nothing => self.refuse(file, at, ids::ASSET_MISSING, said, fix),
+            }
+            return None;
+        }
         // A binary search of the rows, kept in the order of their paths.
         self.meter.charge(path.len().saturating_mul(usize::try_from(usize::BITS.saturating_sub(rows.len().leading_zeros())).unwrap_or(usize::MAX)));
         let found = rows.partition_point(|row| row.path < path);
@@ -7636,7 +7837,9 @@ impl<'a> Checker<'a> {
         let said = format!("no file of the folder is `{path}`");
         let pick = self.pick(path, |visit| {
             for row in rows { // unmetered: each charged by the visit
-                visit(row.path, What::Word("a file of the folder"));
+                if !row.path.starts_with(crate::library::PACKAGE_ASSET_PREFIX) {
+                    visit(row.path, What::Word("a file of the folder"));
+                }
             }
         });
         let fix = ids::ASSET_MISSING.remedy();

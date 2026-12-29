@@ -46,9 +46,9 @@ mod publication;
 
 pub use package_graph::{
     BorrowedExternalPackages, ExternalPackageBuffers, LockedPackage, MAX_DEPENDENCY_DEPTH,
-    MAX_PACKAGE_FILES, MAX_RESOLVED_PACKAGES, OwnedExternalModule, PackageGraphError,
-    PackageResolver, PackageSnapshot, ResolvedPackageGraph, compute_package_sha256,
-    resolve_package_graph,
+    MAX_PACKAGE_FILES, MAX_RESOLVED_PACKAGES, OwnedExternalAsset, OwnedExternalModule,
+    PackageAsset, PackageGraphError, PackageResolver, PackageSnapshot, ResolvedPackageGraph,
+    compute_package_sha256, compute_package_sha256_with_assets, resolve_package_graph,
 };
 pub use publication::{
     BUNDLE_MANIFEST_SCHEMA, BundleManifestOptions, Drawn, DrawnKind, ENGINE_API_VERSION,
@@ -61,9 +61,9 @@ pub use scripted_resource_compiler::{RstbTargetProfile, ShaderGeometryKind, Shad
 pub use nux_machine::{HOLDOUT_VARIANT_ID, PlanExperiment, PlanExperimentVariant};
 pub use primer_compile::{
     CapabilityPattern, CatalogSpec, CoreCapability, DeclaredNeeds, ExternalModule, HostFeatures,
-    PORTABLE_NUX_APP_ITEMS, ServerReadCall, ServerReadContainerKind, ServerReadGroup,
-    ShippedAdmission, is_reserved_package_name, is_valid_capability_id, is_valid_host_contract,
-    is_valid_package_name,
+    PACKAGE_ASSET_PREFIX, PORTABLE_NUX_APP_ITEMS, ServerReadCall, ServerReadContainerKind,
+    ServerReadGroup, ShippedAdmission, is_reserved_package_name, is_valid_capability_id,
+    is_valid_host_contract, is_valid_package_name, package_asset_path,
 };
 pub use primer_plan::AdmissionBudget;
 pub use primer_plan::Goal;
@@ -1221,6 +1221,16 @@ pub struct CompileOptions<'a> {
     pub targets: &'a [&'a str],
     /// Declared required capability allowlist from `nux.toml` `[capabilities].required`.
     pub declared_capabilities: Option<&'a [&'a str]>,
+    /// When `Some(pkg_name)`, compiles the folder as a standalone `[lib]`
+    /// package named `pkg_name` (no root component required; library
+    /// declaration rules and package import semantics enforced; `preview`
+    /// blocks typechecked and compiled).
+    pub library_package: Option<&'a str>,
+    /// Optional explicit `[exports]` map (`(subpath, target_path)`) for
+    /// standalone `[lib]` compilation so self-imports resolve identically to
+    /// consumer resolution (`None` = default root fallback; `Some(...)` =
+    /// explicit `[exports]` table).
+    pub library_exports: Option<&'a [(&'a str, &'a str)]>,
 }
 
 /// Like [`compile_with_media`], handing configured external `.pr` declaration
@@ -1266,6 +1276,21 @@ pub struct PreviewCompiled {
     pub map: Map,
 }
 
+/// Compiles a standalone `[lib]` folder directly under package name
+/// `package_name` (validating all library files under `[lib]` rules and package
+/// import semantics and compiling all `preview` blocks without requiring a root
+/// `[app]` component).
+pub fn compile_library(
+    folder: &Folder<'_>,
+    package_name: &str,
+    options: CompileOptions<'_>,
+) -> Compiled {
+    compile_with_options(
+        folder,
+        CompileOptions { library_package: Some(package_name), ..options },
+    )
+}
+
 /// Like [`compile`], with explicit [`CompileOptions`] (resolved media, external
 /// `.pr` declaration packages, standalone platform gate, and app profile).
 pub fn compile_with_options(folder: &Folder<'_>, options: CompileOptions<'_>) -> Compiled {
@@ -1300,6 +1325,8 @@ fn compile_with_options_inner(
             host_features: options.host_features,
             targets: options.targets,
             declared_capabilities: options.declared_capabilities,
+            library_package: options.library_package,
+            library_exports: options.library_exports,
             ..CheckOptions::default()
         },
         folder.root,

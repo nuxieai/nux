@@ -229,6 +229,19 @@ pub struct CheckOptions<'a> {
     /// ([`Checked::redundant_somes`]) for compiler-checked codemods such as
     /// `unwrap-some-v1`. Defaults to `false`.
     pub collect_redundant_some: bool,
+    /// When `Some(pkg_name)`, checks the handed-in folder as a standalone
+    /// `[lib]` package named `pkg_name`: enforces library declaration rules
+    /// (allowing UI/client declarations and `preview` blocks while refusing
+    /// `routes`, `goal`, `test`, `take`, `person`, `needs server`, and
+    /// `event server`), applies package import semantics (`./`, `../`, and
+    /// `<pkg_name>/...`), requires no root component, and typechecks/compiles
+    /// all `preview` blocks in the library.
+    pub library_package: Option<&'a str>,
+    /// Optional explicit `[exports]` map (`Some(&[(subpath, target_path)])` when
+    /// `[exports]` was declared in `nux.toml`, `None` when omitted for implicit
+    /// exports) used alongside `library_package` so standalone `[lib]`
+    /// self-imports match consumer resolution.
+    pub library_exports: Option<&'a [(&'a str, &'a str)]>,
 }
 
 impl Default for CheckOptions<'_> {
@@ -246,6 +259,8 @@ impl Default for CheckOptions<'_> {
             verify_edits: true,
             preview_empty_root: false,
             collect_redundant_some: false,
+            library_package: None,
+            library_exports: None,
         }
     }
 }
@@ -264,6 +279,8 @@ struct CheckMode<'a> {
     verify_edits: bool,
     preview_empty_root: bool,
     collect_redundant_some: bool,
+    library_package: Option<&'a str>,
+    library_exports: Option<&'a [(&'a str, &'a str)]>,
 }
 
 impl Default for CheckMode<'_> {
@@ -279,6 +296,8 @@ impl Default for CheckMode<'_> {
             verify_edits: true,
             preview_empty_root: false,
             collect_redundant_some: false,
+            library_package: None,
+            library_exports: None,
         }
     }
 }
@@ -304,6 +323,8 @@ pub fn check_with_work_options(files: &[(&str, &str)], options: CheckOptions<'_>
         verify_edits: options.verify_edits,
         preview_empty_root: options.preview_empty_root,
         collect_redundant_some: options.collect_redundant_some,
+        library_package: options.library_package,
+        library_exports: options.library_exports,
     };
     check_with_work_in_mode(files, options.assets, options.drawings, options.media, options.external, mode, root)
 }
@@ -358,12 +379,12 @@ pub fn check_with_work_in_packages(
     check_with_work_in_mode(files, assets, drawings, media, external, CheckMode::default(), root)
 }
 
-fn check_with_work_in_mode(
+fn check_with_work_in_mode<'a>(
     files: &[(&str, &str)],
-    assets: &[crate::Asset<'_>],
+    assets: &[crate::Asset<'a>],
     drawings: &[crate::Drawing<'_>],
     media: &[crate::ResolvedMedia<'_>],
-    external: crate::ExternalPackages<'_>,
+    external: crate::ExternalPackages<'a>,
     mode: CheckMode<'_>,
     root: &str,
 ) -> (Result<Checked, Refused>, Work) {
@@ -418,13 +439,13 @@ fn unverified(id: &str) -> bool {
 /// Every listed refusal's edit is kept only where [`edits_hold`] says it
 /// holds (except the ids in [`unverified`]); an edit dropped leaves its
 /// refusal its fix. Nothing is tried once the work ran out.
-fn edits_tried(
+fn edits_tried<'a>(
     refused: &mut Refused,
     found: &[Placed],
     files: &[(&str, &str)],
-    assets: &[crate::Asset<'_>],
+    assets: &[crate::Asset<'a>],
     drawings: &[crate::Drawing<'_>],
-    external: crate::ExternalPackages<'_>,
+    external: crate::ExternalPackages<'a>,
     mode: CheckMode<'_>,
     root: &str,
 ) {
@@ -462,13 +483,13 @@ fn edits_tried(
 /// that holds, each holds. Otherwise, or where they cannot be put in place
 /// together, each is put in place alone, one check each. A check of an
 /// edited program tries no edit of its own.
-fn edits_hold(
+fn edits_hold<'a>(
     edits: &[(&ids::Refusal, &ids::Edit)],
     found: &[Placed],
     files: &[(&str, &str)],
-    assets: &[crate::Asset<'_>],
+    assets: &[crate::Asset<'a>],
     drawings: &[crate::Drawing<'_>],
-    external: crate::ExternalPackages<'_>,
+    external: crate::ExternalPackages<'a>,
     mode: CheckMode<'_>,
     root: &str,
 ) -> Vec<bool> {
@@ -589,13 +610,13 @@ impl<'r> Moved<'r> {
 /// refusals of `tried` aside, each place the edited program is refused at
 /// read back where it was before them. Edits that meet each other are not
 /// put in place together.
-fn holds(
+fn holds<'a>(
     tried: &[&Moved<'_>],
     found: &HashSet<(&str, Span, &str)>,
     files: &[(&str, &str)],
-    assets: &[crate::Asset<'_>],
+    assets: &[crate::Asset<'a>],
     drawings: &[crate::Drawing<'_>],
-    external: crate::ExternalPackages<'_>,
+    external: crate::ExternalPackages<'a>,
     mode: CheckMode<'_>,
     root: &str,
 ) -> bool {
@@ -656,12 +677,12 @@ pub fn checks_run() -> u64 {
 /// One check of `files`, as [`check_with_work_in`] gives it with no edit
 /// tried, and what was raised, as [`Placed`] ([`placed`]: everything when
 /// `tally`).
-fn check_once(
+fn check_once<'a>(
     files: &[(&str, &str)],
-    assets: &[crate::Asset<'_>],
+    assets: &[crate::Asset<'a>],
     drawings: &[crate::Drawing<'_>],
     resolved_media: &[crate::ResolvedMedia<'_>],
-    external: crate::ExternalPackages<'_>,
+    external: crate::ExternalPackages<'a>,
     mode: CheckMode<'_>,
     root: &str,
     tally: bool,
@@ -671,17 +692,62 @@ fn check_once(
     // The rows in the order of their paths, as the files are: the
     // reader's work, before the meter is made, bounded by the bytes their
     // paths take. A path handed twice is looked up as its least row.
-    let mut assets = assets.to_vec(); // unmetered: the reader's work, as above
-    assets.sort_by(|a, b| (a.path, a.bytes, kind_order(a.kind)).cmp(&(b.path, b.bytes, kind_order(b.kind)))); // unmetered: the reader's work, as above
+    let mut merged_assets = Vec::with_capacity(assets.len().saturating_add(external.assets.len())); // unmetered: the reader's work, as above
+    merged_assets.extend_from_slice(assets);
+    merged_assets.extend_from_slice(external.assets);
+    merged_assets.sort_by(|a, b| (a.path, a.bytes, kind_order(a.kind)).cmp(&(b.path, b.bytes, kind_order(b.kind)))); // unmetered: the reader's work, as above
+    let assets = merged_assets;
     // The drawings in the order of their sets and names, so a name is
     // found by a search, bounded as the rows are by what they hold. One
     // named twice is looked up as its least.
     let mut drawings = drawings.to_vec(); // unmetered: the reader's work, as above
     drawings.sort_by(|a, b| (a.set, a.name, a.body).cmp(&(b.set, b.name, b.body)).then(a.width.total_cmp(&b.width)).then(a.height.total_cmp(&b.height))); // unmetered: the reader's work, as above
     let mut refusals = Vec::new();
-    let (mut sources, paths, module_index, external_texts, bytes) = load(&in_path_order(files), external, &mut refusals);
+    let (mut sources, paths, mut module_index, external_texts, bytes) = load(
+        &in_path_order(files),
+        external,
+        mode.library_package,
+        mode.library_exports,
+        root_path,
+        &mut refusals,
+    );
     let meter = Meter::new(meter::budget(bytes));
-    let root_file = paths.get(root_path).copied().filter(|&file| sources.get(file).is_some_and(|s| !s.is_library()));
+    let root_file = if mode.library_package.is_some() {
+        let synthetic_idx = sources.len();
+        sources.push(Source {
+            path: "$library_root".to_string(),
+            shipped: false,
+            external: false,
+            package: None,
+            internal_path: None,
+            private_module: false,
+            script: false,
+            shader: false,
+            test_file: false,
+            handed: synthetic_idx,
+            file: syn::File {
+                declarations: vec![syn::Declaration::Component(syn::Component {
+                    span: Span::default(),
+                    name: syn::Name { text: "$library_root".to_string(), span: Span::default() },
+                    transferable: None,
+                    members: Vec::new(),
+                    comments: Vec::new(),
+                    broken: Vec::new(),
+                })],
+                ..syn::File::default()
+            },
+            text: String::new(),
+            lines: Vec::new(),
+            unread: false,
+            refused: Vec::new(),
+            held: Vec::new(),
+        });
+        module_index.resolved_uses.push(Vec::new());
+        module_index.resolved_theme_from.push(None);
+        Some(synthetic_idx)
+    } else {
+        paths.get(root_path).copied().filter(|&file| sources.get(file).is_some_and(|s| !s.is_library()))
+    };
     if !refusals.is_empty() && !checkable(&sources, root_file) {
         let found = if mode.verify_edits || tally { placed(&refusals, &sources, root_path, tally) } else { Vec::new() };
         return (Err(finish(refusals, &sources, files, &external_texts, root_path, Stage::Reading)), meter.work(), found);
@@ -1059,6 +1125,7 @@ fn empty_starter_checked(
         probe_styles: Vec::new(),
         file_styles: Vec::new(),
         theme_visible_files: Vec::new(),
+        token_scopes: Vec::new(),
         bytes,
     }
 }
@@ -1142,9 +1209,9 @@ impl Source {
     }
 }
 
-/// Resolution outcome for one `use ... from "<spec>"` statement.
+/// Resolution outcome for one `use ... from "<spec>"` or `theme from "<spec>"` statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum UseResolution {
+pub(super) enum UseResolution {
     /// Resolved to a loaded `Source` index.
     File(usize),
     /// Target is a package-private module owned by another package.
@@ -1159,11 +1226,13 @@ enum UseResolution {
     NotFound,
 }
 
-/// Pre-resolved `use` targets for every loaded [`Source`], computed once by
-/// [`load`] so `load`, [`Checker::circles`], and [`Checker::bring_in`] share
-/// a single source of truth.
-struct ModuleIndex {
+/// Pre-resolved `use` and `theme from` targets for every loaded [`Source`],
+/// computed once by [`load`] so `load`, [`Checker::circles`],
+/// [`Checker::bring_in`], and [`Checker::resolve_themes`] share a single
+/// source of truth.
+pub(super) struct ModuleIndex {
     resolved_uses: Vec<Vec<UseResolution>>,
+    resolved_theme_from: Vec<Option<UseResolution>>,
     direct_deps: HashMap<String, HashSet<String>>,
 }
 
@@ -1172,6 +1241,13 @@ impl ModuleIndex {
         self.resolved_uses
             .get(file)
             .and_then(|uses| uses.get(use_idx))
+            .unwrap_or(&UseResolution::NotFound)
+    }
+
+    pub(super) fn resolved_theme_from(&self, file: usize) -> &UseResolution {
+        self.resolved_theme_from
+            .get(file)
+            .and_then(Option::as_ref)
             .unwrap_or(&UseResolution::NotFound)
     }
 }
@@ -1259,6 +1335,9 @@ fn is_valid_flat_external_specifier(specifier: &str) -> bool {
 fn load<'e>(
     files: &[(usize, &str, &str)],
     external: crate::ExternalPackages<'e>,
+    library_package: Option<&str>,
+    library_exports: Option<&[(&str, &str)]>,
+    root_path: &str,
     refusals: &mut Vec<Raised>,
 ) -> (Vec<Source>, HashMap<String, usize>, ModuleIndex, HashMap<String, &'e str>, usize) {
     struct ExtDef<'e> {
@@ -1467,7 +1546,24 @@ fn load<'e>(
             continue;
         }
         let Some(parsed) = parsed else {
-            sources.push(Source { path: path.clone(), shipped: false, external: false, package: None, internal_path: None, private_module: false, script: false, shader: false, test_file: words::is_test_file(&path), handed: handed_at, file: syn::File::default(), text: String::new(), lines: Vec::new(), unread: true, refused: Vec::new(), held: Vec::new() });
+            sources.push(Source {
+                path: path.clone(),
+                shipped: false,
+                external: false,
+                package: library_package.map(str::to_owned),
+                internal_path: library_package.map(|_| path.clone()),
+                private_module: false,
+                script: false,
+                shader: false,
+                test_file: words::is_test_file(&path),
+                handed: handed_at,
+                file: syn::File::default(),
+                text: String::new(),
+                lines: Vec::new(),
+                unread: true,
+                refused: Vec::new(),
+                held: Vec::new(),
+            });
             continue;
         };
         let refused = joined(&parsed);
@@ -1475,13 +1571,31 @@ fn load<'e>(
         let file = if unread { syn::File::default() } else { parsed.file };
         let held = held(&file, &refused);
         let (text, lines) = if unread { (String::new(), Vec::new()) } else { (text.to_string(), line_starts(text)) };
-        sources.push(Source { path: path.clone(), shipped: false, external: false, package: None, internal_path: None, private_module: false, script: false, shader: false, test_file: words::is_test_file(&path), handed: handed_at, file, text, lines, unread, refused, held });
+        sources.push(Source {
+            path: path.clone(),
+            shipped: false,
+            external: false,
+            package: library_package.map(str::to_owned),
+            internal_path: library_package.map(|_| path.clone()),
+            private_module: false,
+            script: false,
+            shader: false,
+            test_file: words::is_test_file(&path),
+            handed: handed_at,
+            file,
+            text,
+            lines,
+            unread,
+            refused,
+            held,
+        });
     }
 
     let mut shipped_loaded: HashMap<String, usize> = HashMap::new();
     let mut ext_loaded: HashMap<usize, usize> = HashMap::new();
     let mut external_texts: HashMap<String, &'e str> = HashMap::new();
     let mut resolved_uses: Vec<Vec<UseResolution>> = Vec::new();
+    let mut resolved_theme_from: Vec<Option<UseResolution>> = Vec::new();
 
     let is_direct_dep_allowed = |importer_pkg: &str, target_pkg: &str| -> bool {
         direct_deps.is_empty()
@@ -1493,12 +1607,13 @@ fn load<'e>(
 
     let mut next = 0;
     while next < sources.len() { // unmetered: one pass over each loaded file and its `use`s
-        let (importer_external, importer_path, importer_pkg, importer_internal, raw_uses): (
+        let (importer_external, importer_path, importer_pkg, importer_internal, raw_uses, raw_theme_from): (
             bool,
             String,
             Option<String>,
             Option<String>,
             Vec<String>,
+            Option<String>,
         ) = match sources.get(next) {
             Some(source) => (
                 source.external,
@@ -1511,20 +1626,25 @@ fn load<'e>(
                     .iter() // unmetered: the file's own `use`s
                     .map(|used| used.from.text.clone())
                     .collect(),
+                source
+                    .file
+                    .declarations
+                    .iter() // unmetered: the file's own declarations
+                    .find_map(|decl| match decl {
+                        syn::Declaration::Theme(theme) => theme.from.as_ref().map(|t| t.text.clone()),
+                        _ => None,
+                    }),
             ),
             None => break,
         };
 
-        let mut file_resolutions: Vec<UseResolution> = Vec::with_capacity(raw_uses.len()); // unmetered: the file's own `use`s
-        for spec in raw_uses { // unmetered: the file's own `use`s
+        let mut resolve_one = |spec: String| -> UseResolution {
             if words::is_test_file(&spec) {
-                file_resolutions.push(UseResolution::NotFound);
-                continue;
+                return UseResolution::NotFound;
             }
-            // 1. Shipped built-in libraries (`nux/*`, `nuxie/*`), unless shadowed by a local file (already refused above).
-            if !importer_external && let Some(&local_idx) = paths.get(&spec) {
-                file_resolutions.push(UseResolution::File(local_idx));
-                continue;
+            // 1. Local file (app mode only) or shipped built-in library (`nux/*`, `nuxie/*`).
+            if !importer_external && library_package.is_none() && let Some(&local_idx) = paths.get(&spec) {
+                return UseResolution::File(local_idx);
             }
             if let Some(shipped_text) = library(&spec) {
                 let target_idx = if let Some(&idx) = shipped_loaded.get(&spec) {
@@ -1543,15 +1663,46 @@ fn load<'e>(
                     sources.push(Source { path: spec, shipped: true, external: false, package: None, internal_path: None, private_module: false, script: false, shader: false, test_file: false, handed: file, file: parsed_file, text: stored_text, lines, unread, refused, held });
                     file
                 };
-                file_resolutions.push(UseResolution::File(target_idx));
-                continue;
+                return UseResolution::File(target_idx);
             }
 
             // 2. Relative imports (`./...` or `../...`) within the current package or local project.
             if spec.starts_with("./") || spec.starts_with("../") {
-                if let (Some(pkg), Some(base_internal)) = (importer_pkg.as_deref(), importer_internal.as_deref()) {
-                    if let Some(target_internal) = normalize_relative_module(base_internal, &spec)
-                        && let Some(&def_idx) = ext_internal_def.get(&(pkg.to_owned(), target_internal))
+                if importer_external {
+                    if let (Some(pkg), Some(base_internal)) = (importer_pkg.as_deref(), importer_internal.as_deref()) {
+                        if let Some(target_internal) = normalize_relative_module(base_internal, &spec)
+                            && let Some(&def_idx) = ext_internal_def.get(&(pkg.to_owned(), target_internal))
+                        {
+                            let target_idx = load_external_def(
+                                def_idx,
+                                &ext_defs,
+                                &mut ext_loaded,
+                                &mut external_texts,
+                                &mut sources,
+                                &mut bytes,
+                                refusals,
+                            );
+                            return UseResolution::File(target_idx);
+                        }
+                    }
+                    return UseResolution::NotFound;
+                }
+                let base = importer_internal.as_deref().unwrap_or(importer_path.as_str());
+                if let Some(target_local) = normalize_relative_module(base, &spec)
+                    && let Some(&local_idx) = paths.get(&target_local)
+                {
+                    return UseResolution::File(local_idx);
+                }
+                return UseResolution::NotFound;
+            }
+
+            // 3. Same-package non-relative internal import (e.g. `kit` or `kit/internal` from inside `kit`).
+            if let Some(pkg) = importer_pkg.as_deref() {
+                if importer_external {
+                    if spec == pkg
+                        && let Some(def_idx) = ext_defs
+                            .iter() // unmetered: the reader's pass over external package modules
+                            .position(|def| def.package == pkg && def.specifier == pkg)
                     {
                         let target_idx = load_external_def(
                             def_idx,
@@ -1562,63 +1713,90 @@ fn load<'e>(
                             &mut bytes,
                             refusals,
                         );
-                        file_resolutions.push(UseResolution::File(target_idx));
-                    } else {
-                        file_resolutions.push(UseResolution::NotFound);
+                        return UseResolution::File(target_idx);
                     }
-                } else if let Some(target_local) = normalize_relative_module(&importer_path, &spec)
-                    && let Some(&local_idx) = paths.get(&target_local)
-                {
-                    file_resolutions.push(UseResolution::File(local_idx));
-                } else {
-                    file_resolutions.push(UseResolution::NotFound);
+                    if let Some(sub) = spec.strip_prefix(pkg).and_then(|rest| rest.strip_prefix('/'))
+                        && let Some(&def_idx) = ext_internal_def.get(&(pkg.to_owned(), sub.to_owned()))
+                    {
+                        let target_idx = load_external_def(
+                            def_idx,
+                            &ext_defs,
+                            &mut ext_loaded,
+                            &mut external_texts,
+                            &mut sources,
+                            &mut bytes,
+                            refusals,
+                        );
+                        return UseResolution::File(target_idx);
+                    }
+                } else if library_package == Some(pkg) {
+                    // Match external-package precedence:
+                    // 1. Internal file stem (`<pkg>/<internal_stem>`) first (matches Step 3 `ext_internal_def`).
+                    if let Some(sub) = spec.strip_prefix(pkg).and_then(|rest| rest.strip_prefix('/'))
+                        && let Some(&local_idx) = paths.get(sub)
+                    {
+                        return UseResolution::File(local_idx);
+                    }
+                    // 2. Public export specifiers (matches Step 5 `ext_public_def`):
+                    //    when `[exports]` is explicit (`Some`), bare `<pkg>` ONLY resolves if `"."`
+                    //    is explicitly exported; when omitted (`None`), bare `<pkg>` resolves to `root_path`.
+                    if let Some(exports) = library_exports {
+                        let exported_target = |key: &str| -> Option<&str> {
+                            exports
+                                .iter() // unmetered: the reader's pass over standalone `[exports]`
+                                .find_map(|&(subpath, target)| {
+                                    let norm = subpath.strip_prefix("./").unwrap_or(subpath);
+                                    (subpath == key || norm == key)
+                                        .then_some(target.strip_suffix(words::SOURCE_EXTENSION).unwrap_or(target))
+                                })
+                        };
+                        if spec == pkg {
+                            if let Some(target) = exported_target(".")
+                                && let Some(&local_idx) = paths.get(target)
+                            {
+                                return UseResolution::File(local_idx);
+                            }
+                        } else if let Some(sub) = spec.strip_prefix(pkg).and_then(|rest| rest.strip_prefix('/'))
+                            && let Some(target) = exported_target(sub)
+                            && let Some(&local_idx) = paths.get(target)
+                        {
+                            return UseResolution::File(local_idx);
+                        }
+                    } else if spec == pkg
+                        && let Some(&local_idx) = paths.get(root_path)
+                    {
+                        return UseResolution::File(local_idx);
+                    }
                 }
-                continue;
-            }
-
-            // 3. Same-package non-relative internal import (e.g. `kit/internal` from inside `kit`).
-            if let Some(pkg) = importer_pkg.as_deref()
-                && let Some(sub) = spec.strip_prefix(pkg).and_then(|rest| rest.strip_prefix('/'))
-                && let Some(&def_idx) = ext_internal_def.get(&(pkg.to_owned(), sub.to_owned()))
-            {
-                let target_idx = load_external_def(
-                    def_idx,
-                    &ext_defs,
-                    &mut ext_loaded,
-                    &mut external_texts,
-                    &mut sources,
-                    &mut bytes,
-                    refusals,
-                );
-                file_resolutions.push(UseResolution::File(target_idx));
-                continue;
             }
 
             // 4. Ambiguous public external module specifier across packages.
             if let Some((first_package, second_package)) = ext_ambiguous_spec.get(&spec) {
-                file_resolutions.push(UseResolution::Ambiguous {
+                return UseResolution::Ambiguous {
                     first_package: first_package.clone(),
                     second_package: second_package.clone(),
-                });
-                continue;
+                };
             }
 
             // 5. Public external package module lookup (with direct-dependency check).
             if let Some(&def_idx) = ext_public_def.get(&spec)
                 && let Some(def) = ext_defs.get(def_idx)
             {
-                let importer_key = importer_pkg.as_deref().unwrap_or("");
+                let importer_key = if importer_external {
+                    importer_pkg.as_deref().unwrap_or("")
+                } else {
+                    ""
+                };
                 if !is_direct_dep_allowed(importer_key, def.package) {
                     let importer_label = if importer_key.is_empty() {
                         "this project".to_owned()
                     } else {
                         format!("package `{importer_key}`")
                     };
-                    file_resolutions.push(UseResolution::NotDirectDependency {
+                    return UseResolution::NotDirectDependency {
                         importer: importer_label,
                         target: def.package.to_owned(),
-                    });
-                    continue;
+                    };
                 }
                 let target_idx = load_external_def(
                     def_idx,
@@ -1629,26 +1807,30 @@ fn load<'e>(
                     &mut bytes,
                     refusals,
                 );
-                file_resolutions.push(UseResolution::File(target_idx));
-                continue;
+                return UseResolution::File(target_idx);
             }
 
-            // 5. Private external module imported from outside its owning package.
+            // 6. Private external module imported from outside its owning package.
             if let Some(owner_pkg) = ext_private_spec.get(&spec) {
-                file_resolutions.push(UseResolution::PrivateModule(owner_pkg.clone()));
-                continue;
+                return UseResolution::PrivateModule(owner_pkg.clone());
             }
 
-            // 6. External library trying to import a local Experience file.
+            // 7. External library trying to import a local Experience file.
             if importer_external && paths.contains_key(&spec) {
-                file_resolutions.push(UseResolution::BlockedLocal);
-                continue;
+                return UseResolution::BlockedLocal;
             }
 
-            file_resolutions.push(UseResolution::NotFound);
+            UseResolution::NotFound
+        };
+
+        let mut file_resolutions: Vec<UseResolution> = Vec::with_capacity(raw_uses.len()); // unmetered: the file's own `use`s
+        for spec in raw_uses { // unmetered: the file's own `use`s
+            file_resolutions.push(resolve_one(spec));
         }
+        let theme_from_res = raw_theme_from.map(&mut resolve_one);
 
         resolved_uses.push(file_resolutions);
+        resolved_theme_from.push(theme_from_res);
         next = next.saturating_add(1);
     }
 
@@ -1721,6 +1903,25 @@ fn load<'e>(
             refused,
             held,
         });
+        // When a submodule of a `[lib]` package is loaded, also load that
+        // package's root module (if one exists) so package-level `theme` and
+        // `font` declarations in `brand.pr`/`main.pr` are always available to
+        // its components even when the consumer didn't import the root directly.
+        if def.specifier != def.package
+            && let Some(root_def_idx) = ext_defs
+                .iter() // unmetered: the reader's pass over external package modules
+                .position(|other| other.package == def.package && other.specifier == def.package)
+        {
+            load_external_def(
+                root_def_idx,
+                ext_defs,
+                ext_loaded,
+                external_texts,
+                sources,
+                bytes,
+                refusals,
+            );
+        }
         file
     }
 
@@ -1751,7 +1952,8 @@ fn load<'e>(
         held,
     });
     resolved_uses.push(Vec::new());
-    (sources, paths, ModuleIndex { resolved_uses, direct_deps }, external_texts, bytes)
+    resolved_theme_from.push(None);
+    (sources, paths, ModuleIndex { resolved_uses, resolved_theme_from, direct_deps }, external_texts, bytes)
 }
 
 /// Where the built-in declarations are, as a shipped library's path: no
@@ -1860,7 +2062,7 @@ fn from_reader(file: usize, refused: syn::Refused) -> Raised {
 /// What a name at the top of a file, or brought in by `use`, denotes. Each
 /// is a position in the checker's table of that kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Item {
+pub(super) enum Item {
     Shape(usize),
     TypeAlias(usize),
     Resource(usize),
@@ -1994,7 +2196,7 @@ enum Member {
 /// A declaration exported by a file (either directly via `export` / default
 /// public visibility, or transitively via `export use ... from "..."`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Exported {
+pub(super) enum Exported {
     Item(Item),
     Theme(usize),
     Keyframes(usize),
@@ -2521,9 +2723,31 @@ struct StyleInfo<'a> {
     hinted: Cell<bool>,
 }
 
+/// Visibility scope of a resolved theme color token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum TokenVisibility<'a> {
+    /// Part of the public merged theme (visible wherever `theme_visible_in(file)` holds).
+    Public,
+    /// Private to an unexported library package (`info.package == Some(pkg)`).
+    Package(&'a str),
+    /// Private to one local file that used explicit `export` without exporting `theme`.
+    File(usize),
+}
+
 /// A token of the theme.
 pub(super) struct TokenInfo<'a> {
     pub(super) syntax: &'a syn::ThemeToken,
+    pub(super) visibility: TokenVisibility<'a>,
+}
+
+/// One top-level `theme` (or `theme from "<module>"`) declaration recorded in Phase 2
+/// and merged in [`Checker::resolve_themes`].
+pub(super) struct ThemeDecl<'a> {
+    pub(super) file: usize,
+    pub(super) package: Option<&'a str>,
+    pub(super) syntax: &'a syn::Theme,
+    pub(super) exported: bool,
+    pub(super) package_visible: bool,
 }
 
 /// A font, declared with `font` in any file and known in every file of
@@ -2653,16 +2877,27 @@ pub(crate) struct Checker<'a> {
     view_steps: Vec<headings::Step>,
     /// Child position among siblings while walking a view.
     view_child_index: usize,
-    /// The tokens of the program's one `theme`, in the order written.
+    /// The tokens of the program's effective merged `theme`, in the order resolved.
     tokens: Vec<TokenInfo<'a>>,
+    /// Public merged theme tokens by name.
     token_names: HashMap<&'a str, usize>,
-    /// The file and the word of the first `theme`, which every other is
-    /// refused beside.
+    /// Private (unexported package or file-private) tokens keyed by `(visibility, name)`
+    /// so same-named private tokens across distinct packages never collide.
+    private_token_names: HashMap<(TokenVisibility<'a>, &'a str), usize>,
+    /// The file and the word of the primary `theme`, if any.
     theme: Option<(usize, Span)>,
-    /// Whether the declared `theme` is visible outside its declaring file/package.
+    /// All per-package/app `theme` declarations collected during Phase 2.
+    theme_decls: Vec<ThemeDecl<'a>>,
+    /// Explicit `use theme from "..."` imports `(importing_file, origin_file, span)`.
+    theme_imports: Vec<(usize, usize, Span)>,
+    /// Files where the merged `theme` tokens are visible (computed in `resolve_themes`).
+    theme_visible_files: HashSet<usize>,
+    /// Whether any declared `theme` is publicly exported across package boundaries.
     theme_exported: bool,
     /// Whether the declared `theme` is visible to sibling modules in its owning package.
     theme_package_visible: bool,
+    /// When `Some(pkg)`, handed-in files are checked as a standalone `[lib]` package.
+    library_package: Option<&'a str>,
     /// Direct dependency allowlist per package (`""` = root app), copied from [`ModuleIndex`].
     direct_deps: HashMap<String, HashSet<String>>,
     /// The Experience's fonts, in the order declared, and each by its
@@ -3273,9 +3508,14 @@ impl<'a> Checker<'a> {
             inputs: false,
             tokens: Vec::new(),
             token_names: HashMap::new(),
+            private_token_names: HashMap::new(),
             theme: None,
+            theme_decls: Vec::new(),
+            theme_imports: Vec::new(),
+            theme_visible_files: HashSet::new(),
             theme_exported: false,
             theme_package_visible: false,
+            library_package: mode.library_package,
             direct_deps: HashMap::new(),
             fonts: Vec::new(),
             font_names: HashMap::new(),
@@ -3455,8 +3695,11 @@ impl<'a> Checker<'a> {
         )
     }
 
-    /// Whether the program's declared `theme` tokens are visible in `file`.
+    /// Whether the program's effective `theme` tokens are visible in `file`.
     pub(super) fn theme_visible_in(&self, file: usize) -> bool {
+        if !self.theme_visible_files.is_empty() {
+            return self.theme_visible_files.contains(&file);
+        }
         let Some((theme_file, _)) = self.theme else {
             return false;
         };
@@ -3466,13 +3709,28 @@ impl<'a> Checker<'a> {
     }
 
     /// Looks up a theme color token visible from `file`.
+    /// Scoped private tokens (file-private first, then owning package-private)
+    /// take precedence over the public merged table so a file/package's own
+    /// private override is never shadowed by a public fallback token.
     pub(super) fn visible_token(&self, file: usize, word: &str) -> Option<(usize, &TokenInfo<'a>)> {
-        if !self.theme_visible_in(file) {
-            return None;
+        if let Some(&id) = self.private_token_names.get(&(TokenVisibility::File(file), word))
+            && let Some(info) = self.tokens.get(id)
+        {
+            return Some((id, info));
         }
-        let &id = self.token_names.get(word)?;
-        let info = self.tokens.get(id)?;
-        Some((id, info))
+        if let Some(pkg) = self.files.get(file).and_then(|f| f.package)
+            && let Some(&id) = self.private_token_names.get(&(TokenVisibility::Package(pkg), word))
+            && let Some(info) = self.tokens.get(id)
+        {
+            return Some((id, info));
+        }
+        if self.theme_visible_in(file)
+            && let Some(&id) = self.token_names.get(word)
+            && let Some(info) = self.tokens.get(id)
+        {
+            return Some((id, info));
+        }
+        None
     }
 
     /// Looks up a `keyframes` block visible from `file`.
@@ -3581,10 +3839,14 @@ impl<'a> Checker<'a> {
         self.check_goals(sources, root_file);
         let mut root_found = false;
         for (file, source) in self.meter.each(sources.iter().enumerate()) {
-            if source.test_file {
-                self.test_file_holds(file, root_file);
-            } else if source.external {
+            let check_as_lib = source.external || (self.library_package.is_some() && !source.shipped && file != root_file);
+            if check_as_lib {
                 self.check_external_file_blocks(file, source);
+                if self.library_package.is_some() && !source.is_library() && !source.file.previews.is_empty() {
+                    self.preview_files.push(file);
+                }
+            } else if source.test_file {
+                self.test_file_holds(file, root_file);
             } else if !source.shipped {
                 if !source.file.takes.is_empty() {
                     self.take_files.push(file);
@@ -3641,7 +3903,7 @@ impl<'a> Checker<'a> {
                             .map(|p| p.span)
                             .or(resource.needs.span)
                             .unwrap_or(resource.name.span);
-                        if source.external && side == Side::Server {
+                        if check_as_lib && side == Side::Server {
                             let message = format!("`{}` is a `server` resource, and external library `{}` may declare only `client` declarations", resource.name.text, source.path);
                             self.refuse(file, place_span, ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
                             (&resource.name, Item::Broken)
@@ -3683,7 +3945,7 @@ impl<'a> Checker<'a> {
                             .map(|p| p.span)
                             .or(send.needs.span)
                             .unwrap_or(send.name.span);
-                        if source.external && place == Side::Server {
+                        if check_as_lib && place == Side::Server {
                             let word = words::sent_word(send.source);
                             let message = format!("`{}` is a `server` `{word}`, and external library `{}` may declare only `client` declarations", send.name.text, source.path);
                             self.refuse(file, place_span, ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
@@ -3762,7 +4024,7 @@ impl<'a> Checker<'a> {
                         (&style.name, Item::Style(id))
                     }
                     syn::Declaration::Event(event) => {
-                        if source.external
+                        if check_as_lib
                             && let Some(place) = event.place
                             && place.side != Side::Client
                         {
@@ -3799,12 +4061,7 @@ impl<'a> Checker<'a> {
                         continue;
                     }
                     syn::Declaration::Font(font) => {
-                        if source.external {
-                            let message = format!("external library `{}` cannot declare a `{}`", source.path, words::FONT);
-                            self.refuse(file, font.word, ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
-                        } else {
-                            self.declare_font(file, font);
-                        }
+                        self.declare_font(file, font);
                         continue;
                     }
                     syn::Declaration::Keyframes(keyframes) => {
@@ -3907,10 +4164,9 @@ impl<'a> Checker<'a> {
             let message = format!("external library `{path}` cannot declare `{}`", words::TAKE);
             self.refuse(file, Span::new(take.span.start, take.name.span.end), ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
         }
-        for preview in self.meter.each(&source.file.previews) {
-            let message = format!("external library `{path}` cannot declare `{}`", words::PREVIEW);
-            self.refuse(file, Span::new(preview.span.start, preview.name.span.end), ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
-        }
+        // `preview` blocks are permitted inside `[lib]` packages: ignored when
+        // imported into a consuming `[app]` and typechecked/compiled when the
+        // `[lib]` is checked directly (`library_root`).
         for person in self.meter.each(&source.file.people) {
             let message = format!("external library `{path}` cannot declare `{}`", words::PERSON);
             self.refuse(file, Span::new(person.span.start, person.name.span.end), ids::LIBRARY_DECLARATION, message, ids::LIBRARY_DECLARATION.remedy());
@@ -4768,6 +5024,11 @@ impl<'a> Checker<'a> {
                                     );
                                     self.refuse(file, alias.span, ids::SYNTAX_EXPECTED, message, ids::SYNTAX_EXPECTED.remedy());
                                 }
+                                if let Exported::Theme(origin_file) = global
+                                    && !used.exported
+                                {
+                                    self.theme_imports.push((file, origin_file, imported.span));
+                                }
                                 if used.exported {
                                     file_exports.entry(imported.text.as_str()).or_insert(global);
                                     let reexporter_public = self.files.get(file).is_some_and(|info| !info.private_module);
@@ -4873,6 +5134,7 @@ impl<'a> Checker<'a> {
                 info.brings_broken = brings_broken;
             }
         }
+        self.resolve_themes(index, &exports);
         self.index_tops(exports);
     }
 
@@ -8844,7 +9106,11 @@ impl<'a> Checker<'a> {
                     _ => String::new(),
                 };
                 meter.charge(body.len());
-                out::ProbeStyle { body, base: info.base }
+                let owner_scope = self.files.get(info.file).map(|f| match f.package {
+                    Some(pkg) => format!("pkg:{pkg}"),
+                    None => format!("file:{}", info.file),
+                });
+                out::ProbeStyle { body, base: info.base, owner_scope }
             })
             .collect();
         let theme_visible_files: Vec<FileId> = meter
@@ -8977,6 +9243,18 @@ impl<'a> Checker<'a> {
         let fact_order = meter.each(self.fact_order).map(FactId).collect();
         let components = meter.each(self.components).map(|info| assemble_component(meter, info)).collect();
         // A program with no theme spends nothing on one.
+        let token_scopes: Vec<Option<String>> = if self.tokens.is_empty() {
+            Vec::new()
+        } else {
+            meter
+                .each(self.tokens.iter())
+                .map(|info| match info.visibility {
+                    TokenVisibility::Public => None,
+                    TokenVisibility::Package(pkg) => Some(format!("pkg:{pkg}")),
+                    TokenVisibility::File(owner) => Some(format!("file:{owner}")),
+                })
+                .collect()
+        };
         let tokens = if self.tokens.is_empty() {
             Vec::new()
         } else {
@@ -9066,6 +9344,7 @@ impl<'a> Checker<'a> {
             probe_styles,
             file_styles,
             theme_visible_files,
+            token_scopes,
             bytes,
         }
     }

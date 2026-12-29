@@ -805,3 +805,154 @@ component App
     );
     assert!(!delivery_dir.join("operations.json").exists());
 }
+
+#[test]
+fn ui_library_package_checks_standalone_and_bundles_only_reachable_assets() {
+    let tmp = TempDir::new("ui-lib-pkg");
+    let kit_dir = tmp.path.join("packages/kit");
+    let app_dir = tmp.path.join("app");
+    let out_dir = tmp.path.join("dist.nux");
+    fs::create_dir_all(kit_dir.join("components")).unwrap();
+    fs::create_dir_all(kit_dir.join("fonts")).unwrap();
+    fs::create_dir_all(kit_dir.join("logos")).unwrap();
+    fs::create_dir_all(&app_dir).unwrap();
+
+    // Minimal valid PNG header (32x32) and TTF sfnt header.
+    let mut png_bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    png_bytes.extend(13u32.to_be_bytes());
+    png_bytes.extend(b"IHDR");
+    png_bytes.extend(32u32.to_be_bytes());
+    png_bytes.extend(32u32.to_be_bytes());
+    png_bytes.extend([8, 6, 0, 0, 0]);
+    let ttf_bytes = b"\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00".to_vec();
+
+    fs::write(kit_dir.join("fonts/Brand.ttf"), &ttf_bytes).unwrap();
+    fs::write(kit_dir.join("logos/mark.png"), &png_bytes).unwrap();
+    fs::write(kit_dir.join("logos/unused.png"), &png_bytes).unwrap();
+
+    fs::write(
+        kit_dir.join("nux.toml"),
+        "[lib]\nname = \"acme/kit\"\nversion = \"1.0.0\"\nroot = \"brand\"\n",
+    )
+    .unwrap();
+    fs::write(
+        kit_dir.join("brand.pr"),
+        "\
+export theme
+  primary = \"light-dark(#2563EB, #60A5FA)\"
+  surface = \"light-dark(#FFFFFF, #111827)\"
+
+font \"BrandSans\"
+  400 = \"fonts/Brand.ttf\"
+
+export style primary-btn
+  padding=\"12 20\"
+  border-radius=12
+  background-color=\"primary\"
+  color=\"surface\"
+",
+    )
+    .unwrap();
+    fs::write(
+        kit_dir.join("components/primary-button.pr"),
+        "\
+use primary-btn from \"../brand\"
+
+export component PrimaryButton
+  props
+    label: string
+    pressed: action
+  view
+    button class=primary-btn press=pressed
+      row gap=8 align-items=\"center\"
+        image \"logos/mark.png\" width=18 height=18
+        text label font-family=\"BrandSans\"
+
+preview \"Default\"
+  PrimaryButton(label=\"Continue\")
+",
+    )
+    .unwrap();
+
+    // 1. Standalone `nux check` succeeds directly on the `[lib]` folder (including its `preview`).
+    let (lib_code, lib_out) = call(&["check", kit_dir.to_str().unwrap()]);
+    assert_eq!(lib_code, CLEAN, "standalone `[lib]` nux check failed:\n{lib_out}");
+
+    // 2. `nux test` refuses `[lib]` cleanly and points to `nux check`.
+    let (lib_test_code, lib_test_out) = call(&["test", kit_dir.to_str().unwrap()]);
+    assert_ne!(lib_test_code, CLEAN);
+    assert!(lib_test_out.contains("nux check"), "expected nux check guidance:\n{lib_test_out}");
+
+    // 3. Consuming `[app]` with `theme from "acme/kit"` checks and builds (with `--web-dom`),
+    //    bundling ONLY reachable `@pkg/acme/kit/*` assets (never `logos/unused.png`).
+    fs::write(
+        app_dir.join("nux.toml"),
+        "\
+[app]
+name = \"kit-consumer\"
+version = \"1.0.0\"
+
+[dependencies]
+\"acme/kit\" = { path = \"../packages/kit\" }
+",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("main.pr"),
+        "\
+use PrimaryButton from \"acme/kit/components/primary-button\"
+
+theme from \"acme/kit\"
+  primary = #7C3AED
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    open
+  action open
+    nav = push(nav, path(\"home\"))
+  action done
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(done=done)
+
+component Home
+  props
+    done: action
+  view
+    column background-color=\"surface\" padding=16
+      PrimaryButton(label=\"Start\", pressed=done)
+",
+    )
+    .unwrap();
+
+    let (app_check_code, app_check_out) = call(&["check", app_dir.to_str().unwrap()]);
+    assert_eq!(app_check_code, CLEAN, "consuming app nux check failed:\n{app_check_out}");
+
+    let (build_code, build_out) = call(&[
+        "build",
+        app_dir.to_str().unwrap(),
+        out_dir.to_str().unwrap(),
+        "--web-dom",
+    ]);
+    assert_eq!(build_code, CLEAN, "consuming app nux build --web-dom failed:\n{build_out}");
+
+    let manifest = fs::read_to_string(out_dir.join("manifest.json")).unwrap();
+    assert!(
+        manifest.contains("@pkg/acme/kit/fonts/Brand.ttf"),
+        "manifest must include reachable library font:\n{manifest}"
+    );
+    assert!(
+        manifest.contains("@pkg/acme/kit/logos/mark.png"),
+        "manifest must include reachable library logo:\n{manifest}"
+    );
+    assert!(
+        !manifest.contains("unused.png"),
+        "manifest must NOT bundle unreachable library asset:\n{manifest}"
+    );
+}

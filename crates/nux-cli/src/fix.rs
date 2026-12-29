@@ -187,11 +187,13 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
                 },
                 targets: &target_refs,
                 declared_capabilities: cap_refs,
+                library_package: None,
+                library_exports: None,
             },
         );
         let extra_refused = match compile_outcome {
             Compiled::Refused(refused) => Some(refused),
-            Compiled::Built(built) => validate_model3d_assets(&asked.folder, &built, &assets),
+            Compiled::Built(built) => validate_model3d_assets(&asked.folder, Some(&libraries), &built, &assets),
         };
         if let Some(refused) = extra_refused {
             report.remaining_refusals = refused

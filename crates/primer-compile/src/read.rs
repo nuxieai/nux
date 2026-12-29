@@ -2210,13 +2210,18 @@ impl Reader<'_> {
         Ok(StylePart { span: line.block(), name, doubled, attributes })
     }
 
-    /// `theme` and its tokens, one to a line beneath it.
+    /// `theme` (or `theme from "<module>"`) and its tokens, one to a line beneath it.
     fn theme(&mut self, mut cursor: Cursor, line: &Line) -> Read<Theme> {
         let at = cursor.here();
         cursor.expect_word(words::THEME)?;
         let word = cursor.since(at);
+        let from = if cursor.eat_word(words::FROM) {
+            Some(cursor.text("the module whose theme this extends, in quotes, as `\"brand/default\"`")?)
+        } else {
+            None
+        };
         cursor.finish()?;
-        if line.children.is_empty() {
+        if line.children.is_empty() && from.is_none() {
             return Err(cursor.expected(SYNTAX_NOTHING_BENEATH, "the theme's tokens indented beneath it, as `ink = #432D25`"));
         }
         let mut tokens = Vec::new();
@@ -2231,7 +2236,7 @@ impl Reader<'_> {
                 Err(_) => self.tops.push(broken_token(child)),
             }
         }
-        Ok(Theme { span: line.block(), word, tokens, comments })
+        Ok(Theme { span: line.block(), word, from, tokens, comments })
     }
 
     /// `font "Brand" = "assets/brand.ttf"`, a font of one file, or `font

@@ -48,10 +48,10 @@ use primer_compile::warnings::Warnings;
 use primer_compile::{Asset, AssetKind, Header, MediaSummaryRow, ResolvedMedia, ResolvedPoster};
 use primer_folder::{
     AdmissionBudget, CatalogSpec, CompileOptions, Compiled, Folder, HEADER_BYTES, HostFeatures,
-    MEDIA_LOCK_PATH, PackageResolver, PackageSnapshot, ROOT, ResolvedPackageGraph, SCRIPT, SHADER,
-    SOURCE, TestRunner, Tested, asset_kind, asset_kind_from_offset, media_asset_hash,
-    media_asset_path, media_video_poster_hash, reads_header, resolve_package_graph,
-    video_tail_offset,
+    MEDIA_LOCK_PATH, PackageAsset, PackageResolver, PackageSnapshot, ROOT, ResolvedPackageGraph,
+    SCRIPT, SHADER, SOURCE, TestRunner, Tested, asset_kind, asset_kind_from_offset,
+    media_asset_hash, media_asset_path, media_video_poster_hash, reads_header,
+    resolve_package_graph, video_tail_offset,
 };
 
 use crate::glb_budget::{
@@ -201,6 +201,9 @@ pub(crate) struct LoadedLibraries {
     /// Canonical paths of dependency roots residing inside the app folder
     /// so local app file scanning does not double-load them as local files.
     pub(crate) excluded_dirs: Vec<PathBuf>,
+    /// Exact verified on-disk file path for each canonical
+    /// `@pkg/<package>/<rel_path>` asset in `graph.assets`.
+    pub(crate) asset_paths: BTreeMap<String, PathBuf>,
 }
 
 impl LoadedLibraries {
@@ -210,6 +213,12 @@ impl LoadedLibraries {
             .iter()
             .map(|m| (m.specifier.clone(), m.text.clone()))
             .collect()
+    }
+
+    /// Resolves a canonical `@pkg/<package>/<rel_path>` drawn asset path back
+    /// to its verified on-disk file inside the resolved `[lib]` package folder.
+    pub(crate) fn resolve_drawn_asset(&self, canonical_path: &str) -> Option<PathBuf> {
+        self.asset_paths.get(canonical_path).cloned()
     }
 }
 
@@ -355,8 +364,9 @@ impl PackageResolver for DiskPackageResolver {
 
         let manifest_toml = Self::read_package_manifest(&canon_dir, package_name)?;
         let mut found = Vec::new();
+        let mut other_assets = Vec::new();
         let mut read_errors = Vec::new();
-        walk_library(&canon_dir, &mut Vec::new(), &mut found, &mut read_errors);
+        walk_library(&canon_dir, &mut Vec::new(), &mut found, &mut other_assets, &mut read_errors);
         if let Some(first) = read_errors.first() {
             return Err(first.message().to_owned());
         }
@@ -367,10 +377,29 @@ impl PackageResolver for DiskPackageResolver {
                 Err(said) => return Err(said.message().to_owned()),
             }
         }
+        let mut assets = Vec::new();
+        for parts in other_assets {
+            if let Some((rel_path, kind, bytes)) = listed(&canon_dir, &parts) {
+                let sha256 = if bytes <= MAX_MEDIA_VERIFY_BYTES {
+                    fs::read(on_disk(&canon_dir, &rel_path))
+                        .ok()
+                        .map(|raw| sha256_hex(&raw))
+                } else {
+                    None
+                };
+                assets.push(PackageAsset {
+                    path: rel_path,
+                    kind,
+                    bytes,
+                    sha256,
+                });
+            }
+        }
         Ok(PackageSnapshot {
             canonical_id: lossy(canon_dir.as_os_str()),
             manifest_toml,
             files,
+            assets,
         })
     }
 }
@@ -428,15 +457,29 @@ pub(crate) fn load_external_libraries(
     let graph = resolve_package_graph(&root_id, root_host, &root_deps, &mut resolver).map_err(
         |err| vec![Said::about_line(&said::BAD_VALUE, err.to_string())],
     )?;
+    let mut asset_paths = BTreeMap::new();
+    for asset in &graph.assets {
+        if let Some(dir) = resolver.seen_roots.get(&asset.package) {
+            asset_paths.insert(asset.canonical_path.clone(), on_disk(dir, &asset.rel_path));
+        }
+    }
     Ok(LoadedLibraries {
         graph,
         excluded_dirs: resolver.excluded_dirs,
+        asset_paths,
     })
 }
 
 /// Walks an external library directory recursively without following symlinks,
-/// collecting `.pr` files only.
-fn walk_library(folder: &Path, inside: &mut Found, found: &mut Vec<Found>, refused: &mut Vec<Said>) {
+/// collecting `.pr` source files in `found` and non-manifest package assets
+/// (fonts, images, etc.) in `others`.
+fn walk_library(
+    folder: &Path,
+    inside: &mut Found,
+    found: &mut Vec<Found>,
+    others: &mut Vec<Found>,
+    refused: &mut Vec<Said>,
+) {
     let at: PathBuf = inside.iter().fold(folder.to_path_buf(), |path, part| path.join(part));
     let entries = match fs::read_dir(&at) {
         Ok(entries) => entries,
@@ -454,16 +497,30 @@ fn walk_library(folder: &Path, inside: &mut Found, found: &mut Vec<Found>, refus
     };
     entries.sort_by_key(fs::DirEntry::file_name);
     for entry in entries {
-        inside.push(entry.file_name());
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        // Skip hidden dot-directories (e.g. `.git`, `.nuxie`) and `nux.toml`.
+        if bytes.starts_with(b".") {
+            continue;
+        }
+        let is_source = bytes.ends_with(SOURCE.as_bytes());
+        let is_manifest = bytes == MANIFEST_FILE_NAME.as_bytes();
+        inside.push(name);
         match entry.file_type() {
             Err(error) => refused.push(unreadable(joined(inside), &error.to_string())),
             Ok(kind) if kind.is_symlink() => {}
-            Ok(kind) if kind.is_dir() => walk_library(folder, inside, found, refused),
-            Ok(kind) if entry.file_name().as_encoded_bytes().ends_with(SOURCE.as_bytes()) => {
+            Ok(kind) if kind.is_dir() => walk_library(folder, inside, found, others, refused),
+            Ok(kind) if is_source => {
                 if kind.is_file() {
                     found.push(inside.clone());
                 } else {
                     refused.push(unreadable(joined(inside), "it is not a file"));
+                }
+            }
+            Ok(kind) if kind.is_file() => {
+                let is_root_manifest = inside.len() == 1 && is_manifest;
+                if !is_root_manifest {
+                    others.push(inside.clone());
                 }
             }
             Ok(_) => {}
@@ -523,13 +580,14 @@ fn run_command_with_runner(
         Ok(cfg) => cfg,
         Err(said) => return said::say(out, asked.json, &[said]),
     };
-    if config.as_ref().is_some_and(|c| c.kind == ProjectKind::Lib) {
+    let is_lib = config.as_ref().is_some_and(|c| c.kind == ProjectKind::Lib);
+    if is_lib && list_tests {
         return said::say(
             out,
             asked.json,
             &[Said::about_line(
                 &said::BAD_VALUE,
-                "`nux check` runs on an `[app]` folder; `[lib]` packages are checked when imported via `[dependencies]`".to_owned(),
+                "`nux test` runs on an `[app]` folder; run `nux check` to verify a `[lib]` package and its previews".to_owned(),
             )],
         );
     }
@@ -553,6 +611,22 @@ fn run_command_with_runner(
         Ok(loaded) => loaded,
         Err(said) => return said::say(out, asked.json, &said),
     };
+    if is_lib
+        && let Some(exports) = config.as_ref().and_then(|c| c.exports.as_ref())
+    {
+        let mut missing = Vec::new();
+        for (subpath, rel_pr) in exports {
+            if !loaded.files.iter().any(|(path, _)| path == rel_pr) {
+                missing.push(Said::about_line(
+                    &said::BAD_VALUE,
+                    format!("`[exports]` entry `{subpath}` targets `{rel_pr}`, which does not exist in this `[lib]` package"),
+                ));
+            }
+        }
+        if !missing.is_empty() {
+            return said::say(out, asked.json, &missing);
+        }
+    }
     let host_modules: Vec<String> = config
         .as_ref()
         .map(|c| c.modules.keys().cloned().collect())
@@ -564,29 +638,48 @@ fn run_command_with_runner(
     let declared_capabilities: Option<Vec<String>> = config
         .as_ref()
         .and_then(|c| c.required_capabilities.clone());
+    let lib_package_name = config.as_ref().and_then(|c| c.name.clone());
+    let lib_exports: Option<Vec<(String, String)>> = config
+        .as_ref()
+        .and_then(|c| c.exports.as_ref())
+        .map(|map| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
     let root_name = asked
         .root
         .or_else(|| config.and_then(|c| c.root))
         .unwrap_or_else(|| ROOT.to_string());
-    let checked = compiled_with_libraries_and_runner(
-        loaded,
-        libraries,
-        &asked.folder,
-        &root_name,
-        catalog,
-        budget,
-        allow_hatches,
-        &host_modules,
-        &targets,
-        declared_capabilities.as_deref(),
-        asked.json,
-        asked.filter.as_deref(),
-        list_tests,
-        asked.strict_media,
-        asked.advisories,
-        asked.explore,
-        runner,
-    );
+    let checked = if is_lib {
+        let pkg_name = lib_package_name.as_deref().unwrap_or(root_name.as_str());
+        compiled_library(
+            loaded,
+            libraries,
+            &asked.folder,
+            pkg_name,
+            lib_exports.as_deref(),
+            &root_name,
+            catalog,
+            budget,
+        )
+    } else {
+        compiled_with_libraries_and_runner(
+            loaded,
+            libraries,
+            &asked.folder,
+            &root_name,
+            catalog,
+            budget,
+            allow_hatches,
+            &host_modules,
+            &targets,
+            declared_capabilities.as_deref(),
+            asked.json,
+            asked.filter.as_deref(),
+            list_tests,
+            asked.strict_media,
+            asked.advisories,
+            asked.explore,
+            runner,
+        )
+    };
     let (written, code) = said_of(&checked, asked.json);
     let _ = out.write_all(written.as_bytes());
     code
@@ -1086,6 +1179,59 @@ pub(crate) fn resolve_source_file(files: &[(String, String)], file: &str) -> Str
     }
 }
 
+/// Compiles and validates a standalone `[lib]` folder (enforcing `[lib]`
+/// declaration rules and verifying all `preview` blocks without running app
+/// `.test.pr` stories).
+#[allow(clippy::too_many_arguments)]
+fn compiled_library(
+    loaded: Loaded,
+    libraries: LoadedLibraries,
+    folder: &Path,
+    package_name: &str,
+    exports: Option<&[(String, String)]>,
+    root_name: &str,
+    catalog: CatalogSpec<'_>,
+    budget: AdmissionBudget,
+) -> Checked {
+    let Loaded { files, assets } = loaded;
+    let handed: Vec<(&str, &str)> = files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+    let rows: Vec<Asset<'_>> = assets.iter().map(|(path, kind, bytes)| Asset { path: path.as_str(), kind: *kind, bytes: *bytes }).collect();
+    let drawings = crate::symbols::symbol_drawings();
+    let pkg_buffers = libraries.graph.buffers();
+    let borrowed_pkgs = pkg_buffers.build(&libraries.graph);
+    let external = borrowed_pkgs.as_external_packages();
+    let export_pairs: Option<Vec<(&str, &str)>> =
+        exports.map(|list| list.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect());
+    let folder_input = Folder { root: root_name, header: HEADER, files: &handed, assets: &rows, drawings: &drawings };
+    let outcome = match primer_folder::compile_library(
+        &folder_input,
+        package_name,
+        CompileOptions {
+            packages: external,
+            catalog,
+            budget,
+            library_exports: export_pairs.as_deref(),
+            ..CompileOptions::default()
+        },
+    ) {
+        Compiled::Built(built) => match inspect_and_validate_model3d_assets(folder, Some(&libraries), &built, &assets) {
+            Err(refused) => Outcome::Refused(refused),
+            Ok(_) => Outcome::Tested(
+                Vec::new(),
+                built.warnings,
+                built.media_summary,
+                tested::ReportOptions::default(),
+            ),
+        },
+        Compiled::Refused(refused) => Outcome::Refused(refused),
+    };
+    Checked {
+        files,
+        library_files: libraries.module_texts(),
+        outcome,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compiled_with_libraries_and_runner(
     loaded: Loaded,
@@ -1136,9 +1282,11 @@ pub(crate) fn compiled_with_libraries_and_runner(
             host_features,
             targets: &target_refs,
             declared_capabilities: cap_refs,
+            library_package: None,
+            library_exports: None,
         },
     ) {
-        Compiled::Built(built) => match inspect_and_validate_model3d_assets(folder, &built, &assets) {
+        Compiled::Built(built) => match inspect_and_validate_model3d_assets(folder, Some(&libraries), &built, &assets) {
             Err(refused) => Outcome::Refused(refused),
             Ok(inspected_glbs) => {
                 let glb_budget_warnings =
@@ -1241,6 +1389,8 @@ pub(crate) fn compiled_with_libraries_and_runner(
                             host_features,
                             targets: &target_refs,
                             declared_capabilities: cap_refs,
+                            library_package: None,
+            library_exports: None,
                         },
                     )
                 } else {
@@ -1297,6 +1447,8 @@ pub(crate) fn compiled_with_libraries_and_runner(
                                                 host_features,
                                                 targets: &target_refs,
                                                 declared_capabilities: cap_refs,
+                                                library_package: None,
+            library_exports: None,
                                             },
                                         ) {
                                             Compiled::Built(repro_built) => repro_built
@@ -1371,6 +1523,7 @@ pub(crate) fn unresolved_model3d_standins<'a>(
 /// byte-size metadata for non-blocking 120 Hz budget advisories.
 fn inspect_and_validate_model3d_assets(
     folder: &Path,
+    libraries: Option<&LoadedLibraries>,
     built: &primer_folder::Built,
     folder_assets: &[(String, AssetKind, u64)],
 ) -> Result<Vec<InspectedGlb>, Refused> {
@@ -1412,7 +1565,9 @@ fn inspect_and_validate_model3d_assets(
         if !seen_paths.insert(path.as_str()) {
             continue;
         }
-        let disk_path = on_disk(folder, path);
+        let disk_path = libraries
+            .and_then(|libs| libs.resolve_drawn_asset(path))
+            .unwrap_or_else(|| on_disk(folder, path));
         match fs::read(&disk_path) {
             Ok(bytes) => {
                 // Reject non-GLB payloads (e.g. text `.gltf` renamed `.glb`) before
@@ -1493,10 +1648,11 @@ fn inspect_and_validate_model3d_assets(
 /// buffers fail `nux check` / `nux fix` immediately.
 pub(crate) fn validate_model3d_assets(
     folder: &Path,
+    libraries: Option<&LoadedLibraries>,
     built: &primer_folder::Built,
     folder_assets: &[(String, AssetKind, u64)],
 ) -> Option<Refused> {
-    inspect_and_validate_model3d_assets(folder, built, folder_assets).err()
+    inspect_and_validate_model3d_assets(folder, libraries, built, folder_assets).err()
 }
 
 /// What names the Experience in a failing test's text: the folder's own

@@ -510,6 +510,7 @@ mod text_range_unit;
 mod text_template_in_quotes;
 mod text_words_and_runs;
 mod text_zero_character;
+mod theme_circle;
 mod time_of_day_form;
 mod transferable_on_use;
 mod transferable_page;
@@ -1070,6 +1071,7 @@ pub mod public {
     pub use super::text_template_in_quotes::TEXT_TEMPLATE_IN_QUOTES;
     pub use super::text_words_and_runs::TEXT_WORDS_AND_RUNS;
     pub use super::text_zero_character::TEXT_ZERO_CHARACTER;
+    pub use super::theme_circle::THEME_CIRCLE;
     pub use super::time_of_day_form::TIME_OF_DAY_FORM;
     pub use super::transferable_on_use::TRANSFERABLE_ON_USE;
     pub use super::transferable_page::TRANSFERABLE_PAGE;
@@ -1631,6 +1633,7 @@ pub(super) const ENTRIES: &[(Option<u32>, Kind)] = &[
     (Some(text_template_in_quotes::ORDER), text_template_in_quotes::TEXT_TEMPLATE_IN_QUOTES),
     (Some(text_words_and_runs::ORDER), text_words_and_runs::TEXT_WORDS_AND_RUNS),
     (Some(text_zero_character::ORDER), text_zero_character::TEXT_ZERO_CHARACTER),
+    (Some(theme_circle::ORDER), theme_circle::THEME_CIRCLE),
     (Some(time_of_day_form::ORDER), time_of_day_form::TIME_OF_DAY_FORM),
     (Some(transferable_on_use::ORDER), transferable_on_use::TRANSFERABLE_ON_USE),
     (Some(transferable_page::ORDER), transferable_page::TRANSFERABLE_PAGE),
@@ -2277,6 +2280,7 @@ pub(crate) const KIND_FILES: &[(&str, Kind)] = &[
     ("src/refusals/kinds/text_template_in_quotes.rs", text_template_in_quotes::TEXT_TEMPLATE_IN_QUOTES),
     ("src/refusals/kinds/text_words_and_runs.rs", text_words_and_runs::TEXT_WORDS_AND_RUNS),
     ("src/refusals/kinds/text_zero_character.rs", text_zero_character::TEXT_ZERO_CHARACTER),
+    ("src/refusals/kinds/theme_circle.rs", theme_circle::THEME_CIRCLE),
     ("src/refusals/kinds/time_of_day_form.rs", time_of_day_form::TIME_OF_DAY_FORM),
     ("src/refusals/kinds/transferable_on_use.rs", transferable_on_use::TRANSFERABLE_ON_USE),
     ("src/refusals/kinds/transferable_page.rs", transferable_page::TRANSFERABLE_PAGE),
@@ -3406,6 +3410,7 @@ const _: () = {
     let _: u32 = text_words_and_runs::ORDER;
     let _: u32 = text_zero_character::ORDER;
     let _: bool = text_zero_character::READER;
+    let _: u32 = theme_circle::ORDER;
     let _: u32 = time_of_day_form::ORDER;
     let _: bool = time_of_day_form::READER;
     let _: u32 = transferable_on_use::ORDER;

@@ -135,13 +135,17 @@ pub struct RedundantSome {
     pub needs_parens: bool,
 }
 
-/// Style source body + resolved base index captured for incremental lowering probes.
+/// Style source body + resolved base index + defining scope captured for
+/// incremental lowering probes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProbeStyle {
     /// Source lines after the `style <name>[ from <base>]` header line (including leading `\n`).
     pub(crate) body: String,
     /// Resolved base style index in `Checked::probe_styles`, if any.
     pub(crate) base: Option<usize>,
+    /// Private token scope (`"pkg:<name>"` or `"file:<idx>"`) of the file that
+    /// defined this style, used to isolate per-scope private tokens in probes.
+    pub(crate) owner_scope: Option<String>,
 }
 
 /// The whole program.
@@ -281,6 +285,10 @@ pub struct Checked {
     pub(crate) file_styles: Vec<Vec<(String, usize)>>,
     /// Non-library files where `tokens` (from the program's `theme`) are visible.
     pub(crate) theme_visible_files: Vec<FileId>,
+    /// Parallel to `tokens`: `None` for public merged tokens, or
+    /// `Some("pkg:<name>")` / `Some("file:<idx>")` for private tokens scoped to
+    /// an unexported package or local file.
+    pub(crate) token_scopes: Vec<Option<String>>,
     /// How many bytes the check read: the path and the text of every file
     /// handed in and of every library their `use`s name. The checker's
     /// work budget is worked out from it, and so is the emitter's.

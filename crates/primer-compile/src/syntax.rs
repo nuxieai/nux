@@ -852,12 +852,14 @@ pub struct StylePart {
     pub attributes: Vec<Attribute>,
 }
 
-/// `theme` and its tokens beneath it.
+/// `theme` (or `theme from "<module>"`) and its tokens beneath it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Theme {
     pub span: Span,
     /// The word `theme`.
     pub word: Span,
+    /// Optional base module specifier (`theme from "brand/default"`).
+    pub from: Option<Text>,
     pub tokens: Vec<ThemeToken>,
     /// The comments kept with it ([`Comment`]).
     pub comments: Vec<Comment>,

@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
-use primer_compile::{ExternalModule, ExternalPackages};
+use primer_compile::{Asset, AssetKind, ExternalModule, ExternalPackages, package_asset_path};
 use sha2::{Digest, Sha256};
 
 use crate::project_config::{
@@ -42,6 +42,18 @@ pub struct LockedPackage {
     pub dependencies: Vec<String>,
 }
 
+/// One non-`.pr` binary asset file inside a [`PackageSnapshot`] (font, image,
+/// video, audio, 3D model, script, shader).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageAsset {
+    /// Normalized relative path inside the package directory (e.g. `"fonts/Inter.ttf"`).
+    pub path: String,
+    pub kind: AssetKind,
+    pub bytes: u64,
+    /// Optional content SHA-256 hex digest included in the package digest when present.
+    pub sha256: Option<String>,
+}
+
 /// A `[lib]` package's loaded contents supplied by a [`PackageResolver`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageSnapshot {
@@ -54,6 +66,24 @@ pub struct PackageSnapshot {
     /// All `.pr` source files under the package directory as `(rel_path_with_pr, text)`
     /// (for example `("main.pr", "...")`, `("src/easing.pr", "...")`).
     pub files: Vec<(String, String)>,
+    /// Optional non-`.pr` binary assets under the package directory (fonts,
+    /// logos, pictures, etc.), exposed to the compiler under canonical keys
+    /// `@pkg/<package>/<rel_path>`.
+    pub assets: Vec<PackageAsset>,
+}
+
+/// Owned representation of a resolved package-scoped binary asset inside a
+/// [`ResolvedPackageGraph`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedExternalAsset {
+    /// Canonical compiler asset key (`@pkg/<package>/<rel_path>`).
+    pub canonical_path: String,
+    /// Owning package name from `[lib].name`.
+    pub package: String,
+    /// Normalized relative path inside the package directory.
+    pub rel_path: String,
+    pub kind: AssetKind,
+    pub bytes: u64,
 }
 
 /// Host-supplied locator for resolving `[dependencies]` entries.
@@ -121,6 +151,13 @@ pub enum PackageGraphError {
     /// Two packages expose the same public module specifier (for example `acme` + `ui.pr` vs `acme/ui` + `main.pr`).
     DuplicatePublicSpecifier {
         specifier: String,
+        first_package: String,
+        second_package: String,
+    },
+    /// Two packages produce the same canonical `@pkg/<package>/<rel_path>` asset key
+    /// (for example `kit` + `sub/x.png` vs `kit/sub` + `x.png`).
+    DuplicateAssetKey {
+        canonical_path: String,
         first_package: String,
         second_package: String,
     },
@@ -197,6 +234,14 @@ impl fmt::Display for PackageGraphError {
                 f,
                 "ambiguous public module specifier `{specifier}` exported by both `{first_package}` and `{second_package}`"
             ),
+            Self::DuplicateAssetKey {
+                canonical_path,
+                first_package,
+                second_package,
+            } => write!(
+                f,
+                "ambiguous canonical package asset key `{canonical_path}` produced by both `{first_package}` and `{second_package}`"
+            ),
             Self::LimitExceeded(message) => write!(f, "package graph limit exceeded: {message}"),
         }
     }
@@ -212,6 +257,8 @@ pub struct ResolvedPackageGraph {
     pub prefixes: Vec<String>,
     /// Canonical external modules (both public exports and package-private modules).
     pub modules: Vec<OwnedExternalModule>,
+    /// Canonical package-scoped binary assets (`@pkg/<package>/<rel_path>`).
+    pub assets: Vec<OwnedExternalAsset>,
     /// Per-importer direct dependency allowlists (`""` for the root app).
     pub direct_dependencies: Vec<(String, Vec<String>)>,
 }
@@ -222,6 +269,7 @@ pub struct BorrowedExternalPackages<'a> {
     alias_slices: Vec<Vec<&'a str>>,
     dep_slices: Vec<(&'a str, Vec<&'a str>)>,
     modules: Vec<ExternalModule<'a>>,
+    assets: Vec<Asset<'a>>,
     direct_dependencies: Vec<(&'a str, &'a [&'a str])>,
 }
 
@@ -252,6 +300,14 @@ impl<'a> ExternalPackageBuffers<'a> {
                 text: module.text.as_str(),
             });
         }
+        let mut assets = Vec::with_capacity(graph.assets.len());
+        for asset in &graph.assets {
+            assets.push(Asset {
+                path: asset.canonical_path.as_str(),
+                kind: asset.kind,
+                bytes: asset.bytes,
+            });
+        }
         let mut direct_dependencies = Vec::with_capacity(self.dep_vecs.len());
         for (importer, deps) in &self.dep_vecs {
             direct_dependencies.push((*importer, deps.as_slice()));
@@ -261,6 +317,7 @@ impl<'a> ExternalPackageBuffers<'a> {
             alias_slices: Vec::new(),
             dep_slices: Vec::new(),
             modules,
+            assets,
             direct_dependencies,
         }
     }
@@ -275,6 +332,7 @@ impl<'a> BorrowedExternalPackages<'a> {
             modules: &[],
             package_modules: &self.modules,
             direct_dependencies: &self.direct_dependencies,
+            assets: &self.assets,
         }
     }
 }
@@ -304,6 +362,17 @@ impl ResolvedPackageGraph {
 /// Computes the deterministic domain-separated SHA-256 hex digest of a `[lib]`
 /// package over its `nux.toml` text and sorted normalized `.pr` source files.
 pub fn compute_package_sha256(manifest_toml: &str, sorted_files: &[(String, String)]) -> String {
+    compute_package_sha256_with_assets(manifest_toml, sorted_files, &[])
+}
+
+/// Like [`compute_package_sha256`], incorporating sorted normalized binary
+/// [`PackageAsset`] entries when present (identical to [`compute_package_sha256`]
+/// when `sorted_assets` is empty).
+pub fn compute_package_sha256_with_assets(
+    manifest_toml: &str,
+    sorted_files: &[(String, String)],
+    sorted_assets: &[PackageAsset],
+) -> String {
     let mut hash = Sha256::new();
     hash.update(b"nux.package.v1\0");
     hash.update(b"nux.toml\0");
@@ -317,11 +386,45 @@ pub fn compute_package_sha256(manifest_toml: &str, sorted_files: &[(String, Stri
         hash.update([0]);
         hash.update(text.as_bytes());
     }
+    if !sorted_assets.is_empty() {
+        hash.update(b"nux.package.assets.v1\0");
+        for asset in sorted_assets {
+            hash.update(asset.path.as_bytes());
+            hash.update([0]);
+            hash.update(asset.bytes.to_string().as_bytes());
+            hash.update([0]);
+            if let Some(digest) = &asset.sha256 {
+                hash.update(digest.as_bytes());
+            }
+            hash.update([0]);
+        }
+    }
     let mut hex = String::with_capacity(64);
     for byte in hash.finalize() {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
+}
+
+/// Normalizes a relative non-`.pr` asset path inside a package snapshot,
+/// rejecting empty paths, leading `/`, backslashes, NUL bytes, and `..`.
+fn normalize_package_asset_path(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') || raw.starts_with('/') {
+        return Err(format!("invalid package asset path `{raw}`"));
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in raw.split('/') {
+        match segment {
+            "" | "." => continue,
+            ".." => return Err(format!("package asset path `{raw}` must not contain `..`")),
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if joined.is_empty() {
+        return Err(format!("invalid package asset path `{raw}`"));
+    }
+    Ok(joined)
 }
 
 /// Normalizes a relative `.pr` file path inside a package snapshot, rejecting
@@ -348,6 +451,7 @@ fn normalize_package_pr_path(raw: &str) -> Result<String, String> {
 struct ResolvedNode {
     locked: LockedPackage,
     modules: Vec<OwnedExternalModule>,
+    assets: Vec<OwnedExternalAsset>,
 }
 
 /// Resolves all direct and transitive `[dependencies]` for a root project,
@@ -392,7 +496,9 @@ pub fn resolve_package_graph(
     let mut packages = Vec::with_capacity(resolved.len());
     let mut prefixes = Vec::with_capacity(resolved.len());
     let mut modules = Vec::new();
+    let mut assets = Vec::new();
     let mut public_owners: BTreeMap<String, String> = BTreeMap::new();
+    let mut asset_owners: BTreeMap<String, String> = BTreeMap::new();
     for (name, node) in resolved {
         prefixes.push(name);
         packages.push(node.locked);
@@ -413,7 +519,20 @@ pub fn resolve_package_graph(
                 public_owners.insert(spec.to_owned(), module.package.clone());
             }
         }
+        for asset in &node.assets {
+            if let Some(first_pkg) = asset_owners.get(&asset.canonical_path)
+                && first_pkg != &asset.package
+            {
+                return Err(PackageGraphError::DuplicateAssetKey {
+                    canonical_path: asset.canonical_path.clone(),
+                    first_package: first_pkg.clone(),
+                    second_package: asset.package.clone(),
+                });
+            }
+            asset_owners.insert(asset.canonical_path.clone(), asset.package.clone());
+        }
         modules.extend(node.modules);
+        assets.extend(node.assets);
     }
     // Validate maximum dependency path length across the full completed DAG
     // (including paths that reused previously visited canonical locations).
@@ -454,6 +573,7 @@ pub fn resolve_package_graph(
         packages,
         prefixes,
         modules,
+        assets,
         direct_dependencies,
     })
 }
@@ -565,7 +685,34 @@ fn visit_dependency(
         }
     }
     let sorted_files: Vec<(String, String)> = normalized_files.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    let sha256 = compute_package_sha256(&snapshot.manifest_toml, &sorted_files);
+    let mut normalized_assets: BTreeMap<String, PackageAsset> = BTreeMap::new();
+    for asset in &snapshot.assets {
+        let norm = normalize_package_asset_path(&asset.path).map_err(|message| {
+            PackageGraphError::InvalidPackageFile {
+                package: pkg_name.to_owned(),
+                message,
+            }
+        })?;
+        if normalized_assets
+            .insert(
+                norm.clone(),
+                PackageAsset {
+                    path: norm.clone(),
+                    kind: asset.kind,
+                    bytes: asset.bytes,
+                    sha256: asset.sha256.clone(),
+                },
+            )
+            .is_some()
+        {
+            return Err(PackageGraphError::InvalidPackageFile {
+                package: pkg_name.to_owned(),
+                message: format!("duplicate asset file `{norm}`"),
+            });
+        }
+    }
+    let sorted_assets: Vec<PackageAsset> = normalized_assets.values().cloned().collect();
+    let sha256 = compute_package_sha256_with_assets(&snapshot.manifest_toml, &sorted_files, &sorted_assets);
 
     if let Some(expected_sha) = &spec.sha256
         && expected_sha != &sha256
@@ -646,6 +793,16 @@ fn visit_dependency(
     visiting.pop();
 
     if !already_resolved {
+        let external_assets: Vec<OwnedExternalAsset> = sorted_assets
+            .into_iter()
+            .map(|asset| OwnedExternalAsset {
+                canonical_path: package_asset_path(pkg_name, &asset.path),
+                package: pkg_name.to_owned(),
+                rel_path: asset.path,
+                kind: asset.kind,
+                bytes: asset.bytes,
+            })
+            .collect();
         resolved.insert(
             pkg_name.to_owned(),
             ResolvedNode {
@@ -657,6 +814,7 @@ fn visit_dependency(
                     dependencies: dep_names,
                 },
                 modules,
+                assets: external_assets,
             },
         );
     }
@@ -771,6 +929,7 @@ mod tests {
                         .iter()
                         .map(|(p, t)| ((*p).to_owned(), (*t).to_owned()))
                         .collect(),
+                    assets: Vec::new(),
                 },
             );
         }
@@ -954,31 +1113,37 @@ mod tests {
                         canonical_id: "loc/a".to_owned(),
                         manifest_toml: "[lib]\nname = \"a\"\nversion = \"1.0.0\"\n[dependencies]\nc = \"./c\"\n".to_owned(),
                         files: vec![("main.pr".to_owned(), "export fn fa(): number = 1\n".to_owned())],
+                        assets: Vec::new(),
                     }),
                     ("<root>", "b", Some("./b")) => Ok(PackageSnapshot {
                         canonical_id: "loc/b".to_owned(),
                         manifest_toml: "[lib]\nname = \"b\"\nversion = \"1.0.0\"\n[dependencies]\nc = \"./c\"\n".to_owned(),
                         files: vec![("main.pr".to_owned(), "export fn fb(): number = 2\n".to_owned())],
+                        assets: Vec::new(),
                     }),
                     ("loc/a", "c", Some("./c")) => Ok(PackageSnapshot {
                         canonical_id: "loc/a/c".to_owned(),
                         manifest_toml: "[lib]\nname = \"c\"\nversion = \"1.0.0\"\n[dependencies]\nd = \"../d\"\n".to_owned(),
                         files: vec![("main.pr".to_owned(), "export fn fc(): number = 3\n".to_owned())],
+                        assets: Vec::new(),
                     }),
                     ("loc/b", "c", Some("./c")) => Ok(PackageSnapshot {
                         canonical_id: "loc/b/c".to_owned(),
                         manifest_toml: "[lib]\nname = \"c\"\nversion = \"1.0.0\"\n[dependencies]\nd = \"../d\"\n".to_owned(),
                         files: vec![("main.pr".to_owned(), "export fn fc(): number = 3\n".to_owned())],
+                        assets: Vec::new(),
                     }),
                     ("loc/a/c", "d", Some("../d")) => Ok(PackageSnapshot {
                         canonical_id: "loc/a/d".to_owned(),
                         manifest_toml: "[lib]\nname = \"d\"\nversion = \"1.0.0\"\n".to_owned(),
                         files: vec![("main.pr".to_owned(), "export fn fd(): number = 1\n".to_owned())],
+                        assets: Vec::new(),
                     }),
                     ("loc/b/c", "d", Some("../d")) => Ok(PackageSnapshot {
                         canonical_id: "loc/b/d".to_owned(),
                         manifest_toml: "[lib]\nname = \"d\"\nversion = \"2.0.0\"\n".to_owned(),
                         files: vec![("main.pr".to_owned(), "export fn fd(): number = 2\n".to_owned())],
+                        assets: Vec::new(),
                     }),
                     _ => Err(format!("unexpected resolve ({requester_id}, {pkg_name})")),
                 }
@@ -1072,6 +1237,135 @@ mod tests {
         assert!(matches!(
             resolve_package_graph("<root>", None, &deep_deps, &mut deep),
             Err(PackageGraphError::LimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn root_brand_manifest_and_package_assets_digest_and_expose_pkg_namespace() {
+        let manifest = "[lib]\nname = \"brand/default\"\nversion = \"1.0.0\"\nroot = \"brand\"\n";
+        let files = vec![
+            ("brand.pr".to_owned(), "export theme\n  primary = #2563EB\n".to_owned()),
+            ("components/cta.pr".to_owned(), "export component Cta\n  view\n    text \"Go\"\n".to_owned()),
+        ];
+        let assets = vec![
+            PackageAsset {
+                path: "fonts/Brand.ttf".to_owned(),
+                kind: primer_compile::AssetKind::Font,
+                bytes: 2048,
+                sha256: Some("aaaa".to_owned()),
+            },
+            PackageAsset {
+                path: "logos/mark.png".to_owned(),
+                kind: primer_compile::AssetKind::Picture { width: 64, height: 64 },
+                bytes: 512,
+                sha256: Some("bbbb".to_owned()),
+            },
+        ];
+
+        // Empty assets digest matches legacy `compute_package_sha256` byte-for-byte.
+        assert_eq!(
+            compute_package_sha256(manifest, &files),
+            compute_package_sha256_with_assets(manifest, &files, &[])
+        );
+        // Non-empty assets change the digest deterministically.
+        let with_assets = compute_package_sha256_with_assets(manifest, &files, &assets);
+        assert_ne!(with_assets, compute_package_sha256(manifest, &files));
+
+        struct BrandResolver {
+            snap: PackageSnapshot,
+        }
+        impl PackageResolver for BrandResolver {
+            fn resolve(
+                &mut self,
+                _requester_id: &str,
+                package_name: &str,
+                _spec: &DependencySpec,
+            ) -> Result<PackageSnapshot, String> {
+                if package_name == "brand/default" {
+                    Ok(self.snap.clone())
+                } else {
+                    Err(format!("unknown package {package_name}"))
+                }
+            }
+        }
+        let mut resolver = BrandResolver {
+            snap: PackageSnapshot {
+                canonical_id: "brand-kits/default".to_owned(),
+                manifest_toml: manifest.to_owned(),
+                files,
+                assets,
+            },
+        };
+        let mut deps = BTreeMap::new();
+        deps.insert(
+            "brand/default".to_owned(),
+            DependencySpec { path: Some("../../brand-kits/default".to_owned()), version: None, sha256: None },
+        );
+        let graph = resolve_package_graph("<root>", None, &deps, &mut resolver)
+            .expect("brand kit graph resolves");
+        assert!(
+            graph.modules.iter().any(|m| m.specifier == "brand/default" && m.internal_path == "brand" && m.public),
+            "bare `brand/default` must map to `brand.pr`: {:?}",
+            graph.modules
+        );
+        assert!(
+            graph.modules.iter().any(|m| m.specifier == "brand/default/components/cta" && m.public),
+            "subpath `brand/default/components/cta` must be public: {:?}",
+            graph.modules
+        );
+        let buffers = graph.buffers();
+        let borrowed = buffers.build(&graph);
+        let ext = borrowed.as_external_packages();
+        let asset_paths: Vec<&str> = ext.assets.iter().map(|a| a.path).collect();
+        assert_eq!(
+            asset_paths,
+            vec!["@pkg/brand/default/fonts/Brand.ttf", "@pkg/brand/default/logos/mark.png"]
+        );
+
+        // Colliding canonical asset keys (`kit` + `sub/x.png` vs `kit/sub` + `x.png`)
+        // must fail graph resolution rather than silently picking an owner.
+        struct CollideResolver;
+        impl PackageResolver for CollideResolver {
+            fn resolve(
+                &mut self,
+                _requester_id: &str,
+                package_name: &str,
+                _spec: &DependencySpec,
+            ) -> Result<PackageSnapshot, String> {
+                match package_name {
+                    "kit" => Ok(PackageSnapshot {
+                        canonical_id: "loc/kit".to_owned(),
+                        manifest_toml: "[lib]\nname = \"kit\"\nversion = \"1.0.0\"\n".to_owned(),
+                        files: vec![("main.pr".to_owned(), "export fn a(): number = 1\n".to_owned())],
+                        assets: vec![PackageAsset {
+                            path: "sub/x.png".to_owned(),
+                            kind: primer_compile::AssetKind::Picture { width: 16, height: 16 },
+                            bytes: 64,
+                            sha256: Some("1111".to_owned()),
+                        }],
+                    }),
+                    "kit/sub" => Ok(PackageSnapshot {
+                        canonical_id: "loc/kit_sub".to_owned(),
+                        manifest_toml: "[lib]\nname = \"kit/sub\"\nversion = \"1.0.0\"\n".to_owned(),
+                        files: vec![("main.pr".to_owned(), "export fn b(): number = 2\n".to_owned())],
+                        assets: vec![PackageAsset {
+                            path: "x.png".to_owned(),
+                            kind: primer_compile::AssetKind::Picture { width: 16, height: 16 },
+                            bytes: 64,
+                            sha256: Some("2222".to_owned()),
+                        }],
+                    }),
+                    _ => Err(format!("unexpected {package_name}")),
+                }
+            }
+        }
+        let mut collide_deps = BTreeMap::new();
+        collide_deps.insert("kit".to_owned(), DependencySpec { path: Some("./kit".to_owned()), version: None, sha256: None });
+        collide_deps.insert("kit/sub".to_owned(), DependencySpec { path: Some("./kit-sub".to_owned()), version: None, sha256: None });
+        assert!(matches!(
+            resolve_package_graph("<root>", None, &collide_deps, &mut CollideResolver),
+            Err(PackageGraphError::DuplicateAssetKey { ref canonical_path, .. })
+                if canonical_path == "@pkg/kit/sub/x.png"
         ));
     }
 }
