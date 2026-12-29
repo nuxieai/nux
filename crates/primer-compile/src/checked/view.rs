@@ -39,9 +39,14 @@ pub enum ViewNode {
     /// condition holds, or the count of conditions when none does
     /// (`chosen`).
     Match { span: Span, chosen: Chosen, arm: Expr, cases: Vec<ShownCase> },
-    /// `children`: places the elements passed beneath a use of this component
-    /// (which must declare `slot`).
-    Children { span: Span },
+    /// `children` or `children <name>` with optional indented fallback nodes:
+    /// places the elements passed for that slot beneath a use of this component
+    /// (or renders `fallback` when the caller omits the slot).
+    Children {
+        span: Span,
+        slot: Option<Name>,
+        fallback: Vec<ViewNode>,
+    },
 }
 
 impl ViewNode {
@@ -50,10 +55,18 @@ impl ViewNode {
         match self {
             ViewNode::Element(element) => element.span,
             ViewNode::Use(used) => used.span,
-            ViewNode::If { span, .. } | ViewNode::Match { span, .. } | ViewNode::Children { span } => *span,
+            ViewNode::If { span, .. } | ViewNode::Match { span, .. } | ViewNode::Children { span, .. } => *span,
             ViewNode::For(rows) => rows.span,
         }
     }
+}
+
+/// One named slot block passed beneath a component use (`slot <name>\n  ...`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedSlotFill {
+    pub name: Name,
+    pub span: Span,
+    pub nodes: Vec<ViewNode>,
 }
 
 /// What chooses the case a view's [`ViewNode::Match`] shows, as written.
@@ -108,15 +121,22 @@ pub struct UseDecl {
     /// Whether a value it hands reads something only the server works
     /// out, as [`DeriveDecl::server`]: what reads the prop reads that too.
     pub server: bool,
-    /// Child elements passed beneath this use (only allowed when the target
-    /// component declares `slot`); lowered into [`Self::slot_fill`] before emit.
+    /// Child elements passed directly beneath this use (only allowed when the
+    /// target component declares the unnamed default `slot`); lowered into
+    /// [`Self::slot_fill`] or a specialized receiver before emit.
     pub children: Vec<ViewNode>,
+    /// Named `slot <name>` blocks passed beneath this use; lowered during
+    /// call-site specialization in `emit/slots.rs`.
+    pub named_slots: Vec<NamedSlotFill>,
     /// Lowered slot fill component and its prop fills, populated by `emit/slots.rs`
     /// when mounted via `RegionKind::Children`.
     pub slot_fill: Option<(ComponentId, Vec<Fill>)>,
     /// Synthetic slot fill component reached through a specialized receiver
-    /// clone, populated by `emit/slots.rs` when this use specialized its target.
+    /// clone for the unnamed default slot, populated by `emit/slots.rs`.
     pub slot_target: Option<ComponentId>,
+    /// Synthetic slot fill components reached through a specialized receiver
+    /// clone for each named `slot <name>`, populated by `emit/slots.rs`.
+    pub named_slot_targets: Vec<(String, ComponentId)>,
     /// Whether this synthetic use wraps a `children` placement inside a
     /// `transferable` receiver (`{Receiver}$slot_ctx_k`) to carry live
     /// receiver-evaluated color/scheme without acting as a `stack` flow child.

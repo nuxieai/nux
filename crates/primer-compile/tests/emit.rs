@@ -8892,3 +8892,304 @@ component Home
         label_prop.fills
     );
 }
+
+#[test]
+fn named_slots_fallbacks_and_forwarding_contracts() {
+    // 1. Named slots (`slot leading`, `slot badge`), default slot, children
+    //    fallbacks (including control-flow & multi-node fallbacks under runtime
+    //    `if`), multi-level forwarding, and packed `$fb_K` inside a named slot fill.
+    let main_src = r##"routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component PlanRow
+  props
+    title: string
+    show: boolean = true
+    active: boolean = true
+    items: string[]
+  slot
+  slot leading
+  slot badge
+  slot trailing
+  view
+    column
+      row
+        children leading
+          text "DefaultLead" id="lead_fb"
+        text title id="row_title"
+        children
+      if show
+        children badge
+          if active
+            text "ActiveFB" id="active_fb"
+      if show
+        children trailing
+          text "TrailA" id="trail_a"
+          text "TrailB" id="trail_b"
+      if show
+        children
+          for item in items key=item
+            text item
+
+component InnerBox
+  slot leading
+  view
+    row
+      children leading
+        text "InnerFB" id="inner_fb"
+
+component WrapForward
+  slot a
+  slot b
+  view
+    InnerBox
+      slot leading
+        children a
+        children b
+
+component FillWithPackedFb
+  props
+    show: boolean = true
+  slot badge
+  view
+    InnerBox
+      slot leading
+        if show
+          children badge
+            text "FillFbA" id="fill_fb_a"
+            text "FillFbB" id="fill_fb_b"
+
+component Home
+  state clicks = 0
+  state list: string[] = ["one"]
+  action bump
+    clicks = clicks + 1
+  view
+    column
+      PlanRow(title="Annual", items=list) id="filled"
+        slot leading
+          text "CustomLead" id="custom_lead"
+        slot badge
+          button id="badge_btn" press=bump
+            text "Save"
+        text "DefaultBody" id="default_body"
+      PlanRow(title="Basic", items=list) id="fallback_only"
+      WrapForward id="wf_empty"
+      WrapForward id="wf_filled"
+        slot a
+          text "FromA" id="from_a"
+      FillWithPackedFb id="fp_empty"
+"##;
+    let test_src = r##"test "named slots and fallbacks"
+  event started
+  expect has "custom_lead" in "filled"
+  expect missing "lead_fb" in "filled"
+  expect has "badge_btn" in "filled"
+  tap "badge_btn" in "filled"
+  expect has "default_body" in "filled"
+  expect has "lead_fb" in "fallback_only"
+  expect has "active_fb" in "fallback_only"
+  expect has "trail_a" in "fallback_only"
+  expect text "trail_a" in "fallback_only" == "TrailA"
+  expect has "inner_fb" in "wf_empty"
+  expect has "from_a" in "wf_filled"
+  expect missing "inner_fb" in "wf_filled"
+  expect has "fill_fb_a" in "fp_empty"
+  expect text "fill_fb_a" in "fp_empty" == "FillFbA"
+"##;
+    let files = [("main.pr", main_src), ("main.test.pr", test_src)];
+    let checked = primer_compile::check(&files, "main")
+        .unwrap_or_else(|e| panic!("named slots check failed:\n{}", e.text(&files)));
+    let plan_row = checked.components.iter().find(|c| c.name.text == "PlanRow").expect("PlanRow");
+    assert_eq!(plan_row.slots.len(), 4);
+    assert!(plan_row.slots.iter().any(|s| s.name.as_deref() == Some("leading") && s.has_fallback));
+    assert!(plan_row.slots.iter().any(|s| s.name.as_deref() == Some("badge") && s.has_fallback));
+
+    let host = primer_compile::emit_for_host(&checked, &files, &HEADER)
+        .unwrap_or_else(|e| panic!("named slots emit_for_host failed:\n{}", e.text(&files)));
+    assert_eq!(host.tests.len(), 1);
+    let has_count = |id: &str| {
+        host.tests[0]
+            .steps
+            .iter()
+            .find_map(|s| match &s.act {
+                primer_compile::Act::ExpectHas(el) if el.id == id => Some(el.on.len()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing ExpectHas for {id}"))
+    };
+    let missing_count = |id: &str| {
+        host.tests[0]
+            .steps
+            .iter()
+            .find_map(|s| match &s.act {
+                primer_compile::Act::ExpectMissing(el) if el.id == id => Some(el.on.len()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing ExpectMissing for {id}"))
+    };
+    assert_eq!(has_count("custom_lead"), 1);
+    assert_eq!(missing_count("lead_fb"), 0);
+    assert_eq!(has_count("active_fb"), 1);
+    assert_eq!(has_count("trail_a"), 1);
+    assert_eq!(has_count("inner_fb"), 1);
+    assert_eq!(has_count("from_a"), 1);
+    assert_eq!(missing_count("inner_fb"), 0);
+    assert_eq!(has_count("fill_fb_a"), 1);
+
+    // 2. Bare-slot `transferable` component (including self-nesting & using a
+    //    named-slot child) keeps single shared ComponentId & carry identity.
+    let xfer_src = r##"routes nav
+  first "/"
+  second "/second"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("first"))
+  action go_second
+    nav = push(nav, path("second"))
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "first"
+        First(on_next=go_second)
+      if e.name == "second"
+        Second presentation="custom"
+
+component Pill
+  slot badge
+  view
+    row
+      children badge
+        text "None"
+
+component TransferCard transferable
+  slot
+  state clicks = 0
+  action bump
+    clicks = clicks + 1
+  view
+    column
+      button press=bump
+        text "Bump"
+      Pill
+        slot badge
+          text "InTransfer"
+      children
+
+component NestCard
+  slot badge
+  view
+    column
+      children badge
+        text "Leaf" id="nest_leaf"
+
+component First
+  props
+    on_next: action
+  view
+    column
+      TransferCard id="hero" shared-element="hero"
+        TransferCard
+          text "NestedInTransfer"
+      NestCard
+        slot badge
+          NestCard
+      button press=on_next
+        text "Next"
+
+component Second
+  state title = "RouteB"
+  view
+    column
+      TransferCard id="hero" shared-element="hero"
+        text title id="b_title"
+"##;
+    let xfer_files = [("main.pr", xfer_src)];
+    let (plan, _, _) = primer_compile::compile_with_scene_in(&xfer_files, &[], &[], "main", &HEADER)
+        .unwrap_or_else(|e| panic!("transferable bare slot compile failed:\n{}", e.text(&xfer_files)));
+    let t = plan.tables();
+    let find_comp = |name: &str| {
+        (0..t.components.len())
+            .map(|i| ComponentId(u32::try_from(i).unwrap()))
+            .find(|c| t.string(t.components[c.index()].name) == Some(name))
+            .unwrap_or_else(|| panic!("missing component {name}"))
+    };
+    assert!(!t.components.iter().any(|c| t.string(c.name).is_some_and(|n| n.starts_with("TransferCard$spec_"))));
+    let first_xfer = t.shared_elements_of(find_comp("First")).iter().find_map(|r| r.transferable);
+    let second_xfer = t.shared_elements_of(find_comp("Second")).iter().find_map(|r| r.transferable);
+    assert!(first_xfer.is_some() && first_xfer == second_xfer);
+
+    // 3. Semantic diff: tracks actions in named slots & fallbacks, and reports
+    //    fallback button removal when overridden (including via multi-placeholder forwarding).
+    let diff_base = r##"routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Card
+  props
+    on_fb: action
+  slot leading
+  slot badge
+  view
+    column
+      children leading
+        button id="fb_btn" press=on_fb
+          text "FallbackTap"
+      children badge
+
+component Wrap
+  props
+    on_fb: action
+  slot a
+  slot b
+  view
+    Card(on_fb=on_fb)
+      slot leading
+        children a
+        children b
+
+component Home
+  state x = 0
+  action inc
+    x = x + 1
+  view
+    Wrap(on_fb=inc)
+"##;
+    let diff_overridden = diff_base.replace(
+        "    Wrap(on_fb=inc)\n",
+        "    Wrap(on_fb=inc)\n      slot a\n        text \"FilledA\"\n",
+    );
+    let c_base = primer_compile::check(&[("main.pr", diff_base)], "main").expect("diff_base");
+    let c_over = primer_compile::check(&[("main.pr", &diff_overridden)], "main").expect("diff_overridden");
+    let sem_diff = primer_compile::diff::diff_programs(&c_base, &c_over);
+    let diff_text = sem_diff.text();
+    assert!(
+        !sem_diff.is_empty() && diff_text.contains("fb_btn"),
+        "overriding forwarded empty placeholders must report removal of `fb_btn`:\n{diff_text}"
+    );
+}

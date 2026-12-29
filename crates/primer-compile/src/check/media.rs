@@ -7725,6 +7725,9 @@ impl<'a> Checker<'a> {
                         }
                     }
                     nodes.extend(self.meter.each(&used.children));
+                    for slot_fill in self.meter.each(&used.named_slots) {
+                        nodes.extend(self.meter.each(&slot_fill.nodes));
+                    }
                 }
                 crate::checked::ViewNode::For(row) if row.inline => nodes.extend(self.meter.each(&row.body)),
                 crate::checked::ViewNode::For(row) => {
@@ -7734,6 +7737,9 @@ impl<'a> Checker<'a> {
                         }
                     }
                     nodes.extend(self.meter.each(&row.row.children));
+                    for slot_fill in self.meter.each(&row.row.named_slots) {
+                        nodes.extend(self.meter.each(&slot_fill.nodes));
+                    }
                 }
                 crate::checked::ViewNode::If { condition, then, otherwise, .. } => {
                     if !matches!(condition.kind, ExprKind::Boolean(true))
@@ -7748,7 +7754,9 @@ impl<'a> Checker<'a> {
                 crate::checked::ViewNode::Match { cases, .. } => {
                     nodes.extend(self.meter.each(cases).map(|c| c.shows.as_ref()));
                 }
-                crate::checked::ViewNode::Children { .. } => {}
+                crate::checked::ViewNode::Children { fallback, .. } => {
+                    nodes.extend(self.meter.each(fallback));
+                }
             }
         }
         drop(mark);
@@ -8160,6 +8168,11 @@ impl<'a> Checker<'a> {
                         for child in self.meter.each(used.children.iter().rev()) {
                             node_work.push(child);
                         }
+                        for slot_fill in self.meter.each(used.named_slots.iter().rev()) {
+                            for child in self.meter.each(slot_fill.nodes.iter().rev()) {
+                                node_work.push(child);
+                            }
+                        }
                     }
                     crate::checked::ViewNode::For(row) => {
                         if row.inline {
@@ -8172,6 +8185,11 @@ impl<'a> Checker<'a> {
                             }
                             for child in self.meter.each(row.row.children.iter().rev()) {
                                 node_work.push(child);
+                            }
+                            for slot_fill in self.meter.each(row.row.named_slots.iter().rev()) {
+                                for child in self.meter.each(slot_fill.nodes.iter().rev()) {
+                                    node_work.push(child);
+                                }
                             }
                         }
                     }
@@ -8190,7 +8208,11 @@ impl<'a> Checker<'a> {
                             node_work.push(&case.shows);
                         }
                     }
-                    crate::checked::ViewNode::Children { .. } => {}
+                    crate::checked::ViewNode::Children { fallback, .. } => {
+                        for child in self.meter.each(fallback.iter().rev()) {
+                            node_work.push(child);
+                        }
+                    }
                 }
             }
         }
@@ -9072,6 +9094,11 @@ impl<'a> Checker<'a> {
                     for child in self.meter.each(used.children.iter().rev()) {
                         work.push(ScanItem::Node(child));
                     }
+                    for slot_fill in self.meter.each(used.named_slots.iter().rev()) {
+                        for child in self.meter.each(slot_fill.nodes.iter().rev()) {
+                            work.push(ScanItem::Node(child));
+                        }
+                    }
                 }
                 crate::checked::ViewNode::For(row) => {
                     self.collect_path_calls_in_expr(
@@ -9102,6 +9129,11 @@ impl<'a> Checker<'a> {
                         for child in self.meter.each(row.row.children.iter().rev()) {
                             work.push(ScanItem::Node(child));
                         }
+                        for slot_fill in self.meter.each(row.row.named_slots.iter().rev()) {
+                            for child in self.meter.each(slot_fill.nodes.iter().rev()) {
+                                work.push(ScanItem::Node(child));
+                            }
+                        }
                     }
                 }
                 crate::checked::ViewNode::If { condition, then, otherwise, .. } => {
@@ -9119,7 +9151,11 @@ impl<'a> Checker<'a> {
                         work.push(ScanItem::Node(case.shows.as_ref()));
                     }
                 }
-                crate::checked::ViewNode::Children { .. } => {}
+                crate::checked::ViewNode::Children { fallback, .. } => {
+                    for child in self.meter.each(fallback.iter().rev()) {
+                        work.push(ScanItem::Node(child));
+                    }
+                }
             }
         }
     }

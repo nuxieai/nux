@@ -305,3 +305,52 @@ component App
         dyn_bundle.module_js
     );
 }
+
+#[test]
+fn named_slots_and_fallbacks_compile_to_web_dom() {
+    let main_src = r##"routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component PlanCard
+  slot leading
+  slot badge
+  view
+    column
+      children leading
+        text "FallbackLead"
+      children badge
+
+component Home
+  view
+    column
+      PlanCard
+        slot leading
+          text "CustomLead"
+        slot badge
+          text "Save 40%"
+      PlanCard
+"##;
+    let files = [("main.pr", main_src)];
+    let checked = primer_compile::check(&files, "main").expect("check named slots");
+    let header = Header { app: "test-app", experience: "test-exp", version: 1 };
+    let plan = emit(&checked, &header).expect("emit");
+    let bundle = compile_plan(&plan).expect("web dom compile");
+    assert!(
+        bundle.module_js.contains("CustomLead")
+            && bundle.module_js.contains("Save 40%")
+            && bundle.module_js.contains("FallbackLead"),
+        "expected named slot and fallback text in module_js:\n{}",
+        bundle.module_js
+    );
+}

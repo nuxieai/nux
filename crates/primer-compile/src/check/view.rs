@@ -103,6 +103,13 @@ const ROW_SHOWS: &str = "a row shows a component in reach, by its name";
 /// The fix where a row names no component: a tag is no answer there.
 const ROW_FIX: Remedy = Remedy::here(Written::StackRowNotComponent, "Write the name of a component this file declares or brings in with `use`.");
 
+struct SlotCheckEnv<'b> {
+    parent: Option<&'b SlotCheckEnv<'b>>,
+    fills: std::collections::BTreeMap<Option<String>, &'b [ViewNode]>,
+    abstract_unbound: bool,
+    use_site: Option<(usize, Span, &'b str)>,
+}
+
 impl<'a> Checker<'a> {
     /// Phase 7: every component's view, once every action is checked.
     pub(super) fn views(&mut self) {
@@ -129,7 +136,13 @@ impl<'a> Checker<'a> {
                 .get(component)
                 .map_or((&[][..], &[][..]), |info| (info.host_tags.as_slice(), info.host_tag_meta.as_slice()));
             let places = self.places(&view, host_tags, host_tag_meta, named);
+            let fallback_slots = self.check_children_once_per_branch(component, &view);
             if let Some(info) = self.components.get_mut(component) {
+                for slot_decl in self.meter.each(info.slots.iter_mut()) {
+                    if fallback_slots.contains(&slot_decl.name) {
+                        slot_decl.has_fallback = true;
+                    }
+                }
                 info.view = view;
                 info.ids = places;
             }
@@ -220,12 +233,18 @@ impl<'a> Checker<'a> {
                 }
                 ViewNode::Use(used) => {
                     Self::collect_canvas_component_inputs(meter, file, &used.children, out);
+                    for slot_fill in meter.each(&used.named_slots) {
+                        Self::collect_canvas_component_inputs(meter, file, &slot_fill.nodes, out);
+                    }
                 }
                 ViewNode::For(for_decl) => {
                     if for_decl.inline {
                         Self::collect_canvas_component_inputs(meter, file, &for_decl.body, out);
                     } else {
                         Self::collect_canvas_component_inputs(meter, file, &for_decl.row.children, out);
+                        for slot_fill in meter.each(&for_decl.row.named_slots) {
+                            Self::collect_canvas_component_inputs(meter, file, &slot_fill.nodes, out);
+                        }
                     }
                 }
                 ViewNode::If { then, otherwise, .. } => {
@@ -239,7 +258,9 @@ impl<'a> Checker<'a> {
                         Self::collect_canvas_component_inputs(meter, file, core::slice::from_ref(&case.shows), out);
                     }
                 }
-                ViewNode::Children { .. } => {}
+                ViewNode::Children { fallback, .. } => {
+                    Self::collect_canvas_component_inputs(meter, file, fallback, out);
+                }
             }
         }
     }
@@ -326,6 +347,11 @@ impl<'a> Checker<'a> {
                     if let Some(kind) = self.nodes_have_motion(&used.children, seen, queue) {
                         return Some(kind);
                     }
+                    for slot_fill in self.meter.each(&used.named_slots) {
+                        if let Some(kind) = self.nodes_have_motion(&slot_fill.nodes, seen, queue) {
+                            return Some(kind);
+                        }
+                    }
                 }
                 ViewNode::For(for_decl) => {
                     if for_decl.inline {
@@ -343,6 +369,11 @@ impl<'a> Checker<'a> {
                         }
                         if let Some(kind) = self.nodes_have_motion(&for_decl.row.children, seen, queue) {
                             return Some(kind);
+                        }
+                        for slot_fill in self.meter.each(&for_decl.row.named_slots) {
+                            if let Some(kind) = self.nodes_have_motion(&slot_fill.nodes, seen, queue) {
+                                return Some(kind);
+                            }
                         }
                     }
                 }
@@ -363,7 +394,11 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                ViewNode::Children { .. } => {}
+                ViewNode::Children { fallback, .. } => {
+                    if let Some(kind) = self.nodes_have_motion(fallback, seen, queue) {
+                        return Some(kind);
+                    }
+                }
             }
         }
         None
@@ -600,15 +635,31 @@ impl<'a> Checker<'a> {
                     if !used.children.is_empty() {
                         self.collect_presentation_timelines_in(file, &used.children, allow_pres, allow_cover, bad_pres, bad_cover);
                     }
+                    for slot_fill in self.meter.each(&used.named_slots) {
+                        if !slot_fill.nodes.is_empty() {
+                            self.collect_presentation_timelines_in(file, &slot_fill.nodes, allow_pres, allow_cover, bad_pres, bad_cover);
+                        }
+                    }
                 }
                 ViewNode::For(rows) => {
                     if rows.inline {
                         self.collect_presentation_timelines_in(file, &rows.body, allow_pres, allow_cover, bad_pres, bad_cover);
-                    } else if !rows.row.children.is_empty() {
-                        self.collect_presentation_timelines_in(file, &rows.row.children, allow_pres, allow_cover, bad_pres, bad_cover);
+                    } else {
+                        if !rows.row.children.is_empty() {
+                            self.collect_presentation_timelines_in(file, &rows.row.children, allow_pres, allow_cover, bad_pres, bad_cover);
+                        }
+                        for slot_fill in self.meter.each(&rows.row.named_slots) {
+                            if !slot_fill.nodes.is_empty() {
+                                self.collect_presentation_timelines_in(file, &slot_fill.nodes, allow_pres, allow_cover, bad_pres, bad_cover);
+                            }
+                        }
                     }
                 }
-                ViewNode::Children { .. } => {}
+                ViewNode::Children { fallback, .. } => {
+                    if !fallback.is_empty() {
+                        self.collect_presentation_timelines_in(file, fallback, allow_pres, allow_cover, bad_pres, bad_cover);
+                    }
+                }
             }
         }
     }
@@ -645,13 +696,42 @@ impl<'a> Checker<'a> {
     ///    `children` when the passed content supplies no accessible name
     ///    (`button.unnamed`).
     fn check_slot_uses(&mut self) {
+        self.check_transferable_slot_forwards();
         let in_stack = self.stack_children_components();
         let renders_children = self.renders_children_components();
-        let needs_name = self.button_named_children_components(&renders_children);
         let mut stack_fors: Vec<(usize, Span)> = Vec::new();
-        let mut unnamed_uses: Vec<(usize, Span, String, Option<String>)> = Vec::new();
+        let mut called_components: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
         for info in self.meter.each(&self.components) {
-            self.scan_slot_use_sites(info.file, &info.view, &in_stack, &needs_name, &renders_children, &mut stack_fors, &mut unnamed_uses);
+            self.scan_stack_for_uses(info.file, &info.view, &in_stack, &mut stack_fors, &mut called_components);
+        }
+        let mut unnamed_uses: Vec<(usize, Span, String, Option<String>)> = Vec::new();
+        let mut blamed_sites: HashSet<(usize, Span)> = HashSet::new();
+        let renders = |comp: usize, slot: Option<&str>| {
+            renders_children.get(comp).is_some_and(|set| match slot {
+                None => set.contains(&None),
+                Some(name) => set.contains(&Some(name.to_owned())),
+            })
+        };
+        for (idx, info) in self.meter.each(self.components.iter().enumerate()) {
+            let is_slotted = info.slot.is_some() || !info.named_slots.is_empty();
+            if !is_slotted || !called_components.contains(&idx) {
+                let root_env = SlotCheckEnv {
+                    parent: None,
+                    fills: std::collections::BTreeMap::new(),
+                    abstract_unbound: is_slotted,
+                    use_site: None,
+                };
+                let mut visiting = vec![idx];
+                self.check_unnamed_buttons_in_nodes(
+                    info.file,
+                    &info.view,
+                    &root_env,
+                    &renders,
+                    &mut visiting,
+                    &mut blamed_sites,
+                    &mut unnamed_uses,
+                );
+            }
         }
         for (file, span) in self.meter.each(stack_fors) {
             let message = format!("this `{}` is in a `{}`, and its rows follow one another", words::FOR, words::STACK);
@@ -680,21 +760,20 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Components whose `children` sits directly inside a `stack` (including
+    /// Per-component set of slots (`None` = unnamed default, `Some(name)` = named
+    /// slot) whose `children` sits directly inside a `stack` (including
     /// transitively forwarded `children` at top level of a nested use's fill).
-    fn stack_children_components(&self) -> Vec<bool> {
+    fn stack_children_components(&self) -> Vec<std::collections::BTreeSet<Option<String>>> {
         let count = self.components.len();
         self.meter.charge(count);
-        let mut direct = vec![false; count]; // unmetered: charged above
-        let mut forwards: Vec<Vec<usize>> = vec![Vec::new(); count]; // unmetered: charged above
+        let mut direct: Vec<std::collections::BTreeSet<Option<String>>> = vec![std::collections::BTreeSet::new(); count]; // unmetered: charged above
+        let mut forwards: Vec<Vec<(Option<String>, usize, Option<String>)>> = vec![Vec::new(); count]; // unmetered: charged above
         for (index, info) in self.meter.each(self.components.iter().enumerate()) {
-            let mut has_stack = false;
+            let mut has_stack = std::collections::BTreeSet::new();
             let mut edges = Vec::new();
             self.scan_children_stack(&info.view, false, &mut has_stack, &mut edges);
-            if has_stack
-                && let Some(slot) = direct.get_mut(index)
-            {
-                *slot = true;
+            if let Some(slot) = direct.get_mut(index) {
+                *slot = has_stack;
             }
             if let Some(slot) = forwards.get_mut(index) {
                 *slot = edges;
@@ -703,14 +782,22 @@ impl<'a> Checker<'a> {
         for _ in self.meter.each(0..count) {
             let mut changed = false;
             for (index, edges) in self.meter.each(forwards.iter().enumerate()) {
-                if direct.get(index).copied().unwrap_or(false) {
-                    continue;
+                let mut to_add: Vec<Option<String>> = Vec::new();
+                for (outer_slot, target, target_slot) in self.meter.each(edges) {
+                    if direct.get(*target).is_some_and(|set| set.contains(target_slot))
+                        && direct.get(index).is_some_and(|set| !set.contains(outer_slot))
+                    {
+                        to_add.push(outer_slot.clone());
+                    }
                 }
-                if self.meter.each(edges).any(|&target| direct.get(target).copied().unwrap_or(false))
+                if !to_add.is_empty()
                     && let Some(slot) = direct.get_mut(index)
                 {
-                    *slot = true;
-                    changed = true;
+                    for s in self.meter.each(to_add) {
+                        if slot.insert(s) {
+                            changed = true;
+                        }
+                    }
                 }
             }
             if !changed {
@@ -720,7 +807,13 @@ impl<'a> Checker<'a> {
         direct
     }
 
-    fn scan_children_stack(&self, nodes: &[ViewNode], in_stack: bool, direct: &mut bool, forwards: &mut Vec<usize>) {
+    fn scan_children_stack(
+        &self,
+        nodes: &[ViewNode],
+        in_stack: bool,
+        direct: &mut std::collections::BTreeSet<Option<String>>,
+        forwards: &mut Vec<(Option<String>, usize, Option<String>)>,
+    ) {
         for node in self.meter.each(nodes) {
             match node {
                 ViewNode::Element(el) => {
@@ -738,72 +831,92 @@ impl<'a> Checker<'a> {
                     }
                 }
                 ViewNode::Use(used) => {
-                    if self.top_level_has_children(&used.children) {
-                        forwards.push(used.component.0);
+                    let mut top_default = Vec::new();
+                    self.collect_top_level_children_slots(&used.children, &mut top_default);
+                    for outer_slot in self.meter.each(top_default) {
+                        forwards.push((outer_slot, used.component.0, None));
                     }
                     self.scan_children_stack(&used.children, false, direct, forwards);
+                    for slot_fill in self.meter.each(&used.named_slots) {
+                        let mut top_named = Vec::new();
+                        self.collect_top_level_children_slots(&slot_fill.nodes, &mut top_named);
+                        for outer_slot in self.meter.each(top_named) {
+                            forwards.push((outer_slot, used.component.0, Some(slot_fill.name.text.clone())));
+                        }
+                        self.scan_children_stack(&slot_fill.nodes, false, direct, forwards);
+                    }
                 }
                 ViewNode::For(row) => {
                     if row.inline {
                         self.scan_children_stack(&row.body, false, direct, forwards);
                     } else {
-                        if self.top_level_has_children(&row.row.children) {
-                            forwards.push(row.row.component.0);
+                        let mut top_default = Vec::new();
+                        self.collect_top_level_children_slots(&row.row.children, &mut top_default);
+                        for outer_slot in self.meter.each(top_default) {
+                            forwards.push((outer_slot, row.row.component.0, None));
                         }
                         self.scan_children_stack(&row.row.children, false, direct, forwards);
+                        for slot_fill in self.meter.each(&row.row.named_slots) {
+                            let mut top_named = Vec::new();
+                            self.collect_top_level_children_slots(&slot_fill.nodes, &mut top_named);
+                            for outer_slot in self.meter.each(top_named) {
+                                forwards.push((outer_slot, row.row.component.0, Some(slot_fill.name.text.clone())));
+                            }
+                            self.scan_children_stack(&slot_fill.nodes, false, direct, forwards);
+                        }
                     }
                 }
-                ViewNode::Children { .. } => {
+                ViewNode::Children { slot, fallback, .. } => {
                     if in_stack {
-                        *direct = true;
+                        direct.insert(slot.as_ref().map(|n| n.text.clone()));
                     }
+                    self.scan_children_stack(fallback, in_stack, direct, forwards);
                 }
             }
         }
     }
 
-    fn top_level_has_children(&self, nodes: &[ViewNode]) -> bool {
+    fn collect_top_level_children_slots(&self, nodes: &[ViewNode], out: &mut Vec<Option<String>>) {
         for node in self.meter.each(nodes) {
             match node {
-                ViewNode::Children { .. } => return true,
+                ViewNode::Children { slot, fallback, .. } => {
+                    out.push(slot.as_ref().map(|n| n.text.clone()));
+                    self.collect_top_level_children_slots(fallback, out);
+                }
                 ViewNode::If { then, otherwise, .. } => {
-                    if self.top_level_has_children(core::slice::from_ref(then.as_ref()))
-                        || otherwise.as_deref().is_some_and(|side| self.top_level_has_children(core::slice::from_ref(side)))
-                    {
-                        return true;
+                    self.collect_top_level_children_slots(core::slice::from_ref(then.as_ref()), out);
+                    if let Some(side) = otherwise {
+                        self.collect_top_level_children_slots(core::slice::from_ref(side.as_ref()), out);
                     }
                 }
                 ViewNode::Match { cases, .. } => {
                     for case in self.meter.each(cases) {
-                        if self.top_level_has_children(core::slice::from_ref(&case.shows)) {
-                            return true;
-                        }
+                        self.collect_top_level_children_slots(core::slice::from_ref(&case.shows), out);
                     }
                 }
                 ViewNode::Element(_) | ViewNode::Use(_) | ViewNode::For(_) => {}
             }
         }
-        false
     }
 
-    /// Components that render a visible `children` placeholder (directly or
-    /// transitively through slotted child uses that themselves render
-    /// `children`).
-    fn renders_children_components(&self) -> Vec<bool> {
+    /// Per-component set of slots (`None` = unnamed default, `Some(name)` = named
+    /// slot) that are visibly rendered (directly or transitively through slotted
+    /// child uses that themselves render that slot).
+    fn renders_children_components(&self) -> Vec<std::collections::BTreeSet<Option<String>>> {
         let count = self.components.len();
         self.meter.charge(count);
-        let mut renders = vec![false; count]; // unmetered: charged above
+        let mut renders: Vec<std::collections::BTreeSet<Option<String>>> = vec![std::collections::BTreeSet::new(); count]; // unmetered: charged above
         for _ in self.meter.each(0..count) {
             let mut changed = false;
             for (index, info) in self.meter.each(self.components.iter().enumerate()) {
-                if renders.get(index).copied().unwrap_or(false) {
-                    continue;
-                }
-                if self.nodes_render_children(&info.view, &renders)
-                    && let Some(slot) = renders.get_mut(index)
-                {
-                    *slot = true;
-                    changed = true;
+                let mut found = std::collections::BTreeSet::new();
+                self.collect_rendered_children_slots(&info.view, &renders, &mut found);
+                if let Some(slot) = renders.get_mut(index) {
+                    for s in self.meter.each(found) {
+                        if slot.insert(s) {
+                            changed = true;
+                        }
+                    }
                 }
             }
             if !changed {
@@ -813,82 +926,95 @@ impl<'a> Checker<'a> {
         renders
     }
 
-    fn nodes_render_children(&self, nodes: &[ViewNode], renders: &[bool]) -> bool {
+    fn collect_rendered_children_slots(
+        &self,
+        nodes: &[ViewNode],
+        renders: &[std::collections::BTreeSet<Option<String>>],
+        out: &mut std::collections::BTreeSet<Option<String>>,
+    ) {
         for node in self.meter.each(nodes) {
             match node {
                 ViewNode::Element(el) => {
-                    if !el.hides_children_from_button() && self.nodes_render_children(&el.children, renders) {
-                        return true;
+                    if !el.hides_children_from_button() {
+                        self.collect_rendered_children_slots(&el.children, renders, out);
                     }
                 }
                 ViewNode::If { then, otherwise, .. } => {
-                    if self.nodes_render_children(core::slice::from_ref(then.as_ref()), renders)
-                        || otherwise
-                            .as_deref()
-                            .is_some_and(|side| self.nodes_render_children(core::slice::from_ref(side), renders))
-                    {
-                        return true;
+                    self.collect_rendered_children_slots(core::slice::from_ref(then.as_ref()), renders, out);
+                    if let Some(side) = otherwise {
+                        self.collect_rendered_children_slots(core::slice::from_ref(side.as_ref()), renders, out);
                     }
                 }
                 ViewNode::Match { cases, .. } => {
-                    if self.meter.each(cases).any(|case| self.nodes_render_children(core::slice::from_ref(&case.shows), renders)) {
-                        return true;
+                    for case in self.meter.each(cases) {
+                        self.collect_rendered_children_slots(core::slice::from_ref(&case.shows), renders, out);
                     }
                 }
                 ViewNode::Use(used) => {
-                    if renders.get(used.component.0).copied().unwrap_or(false)
-                        && self.nodes_render_children(&used.children, renders)
-                    {
-                        return true;
+                    if renders.get(used.component.0).is_some_and(|set| set.contains(&None)) {
+                        self.collect_rendered_children_slots(&used.children, renders, out);
+                    }
+                    for slot_fill in self.meter.each(&used.named_slots) {
+                        if renders.get(used.component.0).is_some_and(|set| set.contains(&Some(slot_fill.name.text.clone()))) {
+                            self.collect_rendered_children_slots(&slot_fill.nodes, renders, out);
+                        }
                     }
                 }
                 ViewNode::For(row) => {
                     if row.inline {
-                        if self.nodes_render_children(&row.body, renders) {
-                            return true;
+                        self.collect_rendered_children_slots(&row.body, renders, out);
+                    } else {
+                        if renders.get(row.row.component.0).is_some_and(|set| set.contains(&None)) {
+                            self.collect_rendered_children_slots(&row.row.children, renders, out);
                         }
-                    } else if renders.get(row.row.component.0).copied().unwrap_or(false)
-                        && self.nodes_render_children(&row.row.children, renders)
-                    {
-                        return true;
+                        for slot_fill in self.meter.each(&row.row.named_slots) {
+                            if renders.get(row.row.component.0).is_some_and(|set| set.contains(&Some(slot_fill.name.text.clone()))) {
+                                self.collect_rendered_children_slots(&slot_fill.nodes, renders, out);
+                            }
+                        }
                     }
                 }
-                ViewNode::Children { .. } => return true,
+                ViewNode::Children { slot, fallback, .. } => {
+                    out.insert(slot.as_ref().map(|n| n.text.clone()));
+                    self.collect_rendered_children_slots(fallback, renders, out);
+                }
             }
         }
-        false
     }
 
-    /// Components with an unlabeled button that relies on `children` for its
-    /// accessible name (directly, or by forwarding `children` without own name
-    /// into another such component).
-    fn button_named_children_components(&self, renders_children: &[bool]) -> Vec<bool> {
+    /// Refuses any `transferable` component that forwards `children` into a
+    /// named slot or into a receiver that uses named slots, `children`
+    /// fallbacks, or `has_slot`, because preserving `transferable` identity
+    /// cannot specialize per call site.
+    fn check_transferable_slot_forwards(&mut self) {
         let count = self.components.len();
         self.meter.charge(count);
-        let mut needs = vec![false; count]; // unmetered: charged above
-        let mut forwards: Vec<Vec<usize>> = vec![Vec::new(); count]; // unmetered: charged above
-        let renders = |comp: usize| renders_children.get(comp).copied().unwrap_or(false);
+        let mut enhanced = vec![false; count]; // unmetered: charged above
+        let mut forward_uses: Vec<Vec<(usize, Span, usize, bool)>> = vec![Vec::new(); count]; // unmetered: charged above
         for (index, info) in self.meter.each(self.components.iter().enumerate()) {
-            let mut has_direct = false;
-            let mut edges = Vec::new();
-            self.scan_button_children(&info.view, renders_children, &renders, &mut has_direct, &mut edges);
-            if has_direct
-                && let Some(slot) = needs.get_mut(index)
+            let direct = self.meter.each(&info.slots).any(|s| s.name.is_some() || s.has_fallback);
+            if direct
+                && let Some(slot) = enhanced.get_mut(index)
             {
                 *slot = true;
             }
-            if let Some(slot) = forwards.get_mut(index) {
+            let mut edges = Vec::new();
+            self.scan_children_forward_uses(info.file, &info.view, &mut edges);
+            if let Some(slot) = forward_uses.get_mut(index) {
                 *slot = edges;
             }
         }
         for _ in self.meter.each(0..count) {
             let mut changed = false;
-            for (index, edges) in self.meter.each(forwards.iter().enumerate()) {
-                if needs.get(index).copied().unwrap_or(false) {
+            for (index, edges) in self.meter.each(forward_uses.iter().enumerate()) {
+                if enhanced.get(index).copied().unwrap_or(false) {
                     continue;
                 }
-                if self.meter.each(edges).any(|&target| needs.get(target).copied().unwrap_or(false))
-                    && let Some(slot) = needs.get_mut(index)
+                let becomes = self.meter.each(edges).any(|(_, _, target, via_named)| {
+                    *via_named || enhanced.get(*target).copied().unwrap_or(false)
+                });
+                if becomes
+                    && let Some(slot) = enhanced.get_mut(index)
                 {
                     *slot = true;
                     changed = true;
@@ -898,131 +1024,478 @@ impl<'a> Checker<'a> {
                 break;
             }
         }
-        needs
-    }
-
-    fn scan_button_children(
-        &self,
-        nodes: &[ViewNode],
-        renders_children: &[bool],
-        renders: &dyn Fn(usize) -> bool,
-        direct: &mut bool,
-        forwards: &mut Vec<usize>,
-    ) {
-        for node in self.meter.each(nodes) {
-            match node {
-                ViewNode::Element(el) => {
-                    if crate::emit::semantics::needs_children_name(self.meter, el) {
-                        *direct = true;
-                    }
-                    self.scan_button_children(&el.children, renders_children, renders, direct, forwards);
-                }
-                ViewNode::If { then, otherwise, .. } => {
-                    self.scan_button_children(core::slice::from_ref(then.as_ref()), renders_children, renders, direct, forwards);
-                    if let Some(otherwise) = otherwise {
-                        self.scan_button_children(core::slice::from_ref(otherwise.as_ref()), renders_children, renders, direct, forwards);
-                    }
-                }
-                ViewNode::Match { cases, .. } => {
-                    for case in self.meter.each(cases) {
-                        self.scan_button_children(core::slice::from_ref(&case.shows), renders_children, renders, direct, forwards);
-                    }
-                }
-                ViewNode::Use(used) => {
-                    if self.nodes_render_children(&used.children, renders_children)
-                        && !crate::emit::semantics::nodes_provide_own_name(self.meter, &used.children, renders)
-                    {
-                        forwards.push(used.component.0);
-                    }
-                    self.scan_button_children(&used.children, renders_children, renders, direct, forwards);
-                }
-                ViewNode::For(row) => {
-                    if row.inline {
-                        self.scan_button_children(&row.body, renders_children, renders, direct, forwards);
-                    } else {
-                        if self.nodes_render_children(&row.row.children, renders_children)
-                            && !crate::emit::semantics::nodes_provide_own_name(self.meter, &row.row.children, renders)
-                        {
-                            forwards.push(row.row.component.0);
-                        }
-                        self.scan_button_children(&row.row.children, renders_children, renders, direct, forwards);
-                    }
-                }
-                ViewNode::Children { .. } => {}
+        let mut refusals: Vec<(usize, Span, String, String)> = Vec::new();
+        for (index, info) in self.meter.each(self.components.iter().enumerate()) {
+            if info.syntax.transferable.is_none() {
+                continue;
             }
+            if let Some(edges) = forward_uses.get(index) {
+                for &(file, span, target, via_named) in self.meter.each(edges) {
+                    if via_named || enhanced.get(target).copied().unwrap_or(false) {
+                        let comp_name = info.syntax.name.text.clone();
+                        let target_name = self.components.get(target).map_or_else(String::new, |t| t.syntax.name.text.clone());
+                        refusals.push((file, span, comp_name, target_name));
+                    }
+                }
+            }
+        }
+        for (file, span, comp_name, target_name) in self.meter.each(refusals) {
+            let message = format!(
+                "`{comp_name}` is `{}`, so it can't forward `{}` into `{target_name}`'s named slots or fallbacks",
+                words::TRANSFERABLE,
+                words::CHILDREN
+            );
+            self.refuse(file, span, ids::TRANSFERABLE_SLOT, message, ids::TRANSFERABLE_SLOT.remedy());
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn scan_slot_use_sites(
+    fn scan_children_forward_uses(
         &self,
         file: usize,
         nodes: &[ViewNode],
-        in_stack: &[bool],
-        needs_name: &[bool],
-        renders_children: &[bool],
-        stack_fors: &mut Vec<(usize, Span)>,
-        unnamed_uses: &mut Vec<(usize, Span, String, Option<String>)>,
+        out: &mut Vec<(usize, Span, usize, bool)>,
     ) {
         for node in self.meter.each(nodes) {
             match node {
-                ViewNode::Element(el) => {
-                    self.scan_slot_use_sites(file, &el.children, in_stack, needs_name, renders_children, stack_fors, unnamed_uses);
-                }
+                ViewNode::Element(el) => self.scan_children_forward_uses(file, &el.children, out),
                 ViewNode::If { then, otherwise, .. } => {
-                    self.scan_slot_use_sites(file, core::slice::from_ref(then.as_ref()), in_stack, needs_name, renders_children, stack_fors, unnamed_uses);
-                    if let Some(otherwise) = otherwise {
-                        self.scan_slot_use_sites(file, core::slice::from_ref(otherwise.as_ref()), in_stack, needs_name, renders_children, stack_fors, unnamed_uses);
+                    self.scan_children_forward_uses(file, core::slice::from_ref(then.as_ref()), out);
+                    if let Some(side) = otherwise {
+                        self.scan_children_forward_uses(file, core::slice::from_ref(side.as_ref()), out);
                     }
                 }
                 ViewNode::Match { cases, .. } => {
                     for case in self.meter.each(cases) {
-                        self.scan_slot_use_sites(file, core::slice::from_ref(&case.shows), in_stack, needs_name, renders_children, stack_fors, unnamed_uses);
+                        self.scan_children_forward_uses(file, core::slice::from_ref(&case.shows), out);
                     }
                 }
                 ViewNode::Use(used) => {
-                    self.check_one_slot_use(file, used, in_stack, needs_name, renders_children, stack_fors, unnamed_uses);
-                    self.scan_slot_use_sites(file, &used.children, in_stack, needs_name, renders_children, stack_fors, unnamed_uses);
+                    let named_fwd = self
+                        .meter
+                        .each(&used.named_slots)
+                        .any(|sf| self.view_nodes_have_children(&sf.nodes));
+                    if named_fwd {
+                        out.push((file, used.name.span, used.component.0, true));
+                    } else if self.view_nodes_have_children(&used.children) {
+                        out.push((file, used.name.span, used.component.0, false));
+                    }
+                    self.scan_children_forward_uses(file, &used.children, out);
+                    for sf in self.meter.each(&used.named_slots) {
+                        self.scan_children_forward_uses(file, &sf.nodes, out);
+                    }
                 }
                 ViewNode::For(row) => {
                     if row.inline {
-                        self.scan_slot_use_sites(file, &row.body, in_stack, needs_name, renders_children, stack_fors, unnamed_uses);
+                        self.scan_children_forward_uses(file, &row.body, out);
                     } else {
-                        self.check_one_slot_use(file, &row.row, in_stack, needs_name, renders_children, stack_fors, unnamed_uses);
-                        self.scan_slot_use_sites(file, &row.row.children, in_stack, needs_name, renders_children, stack_fors, unnamed_uses);
+                        let named_fwd = self
+                            .meter
+                            .each(&row.row.named_slots)
+                            .any(|sf| self.view_nodes_have_children(&sf.nodes));
+                        if named_fwd {
+                            out.push((file, row.row.name.span, row.row.component.0, true));
+                        } else if self.view_nodes_have_children(&row.row.children) {
+                            out.push((file, row.row.name.span, row.row.component.0, false));
+                        }
+                        self.scan_children_forward_uses(file, &row.row.children, out);
+                        for sf in self.meter.each(&row.row.named_slots) {
+                            self.scan_children_forward_uses(file, &sf.nodes, out);
+                        }
                     }
                 }
-                ViewNode::Children { .. } => {}
+                ViewNode::Children { fallback, .. } => self.scan_children_forward_uses(file, fallback, out),
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn check_one_slot_use(
+    fn view_nodes_have_children(&self, nodes: &[ViewNode]) -> bool {
+        for node in self.meter.each(nodes) {
+            match node {
+                ViewNode::Children { .. } => return true,
+                ViewNode::Element(el) => {
+                    if self.view_nodes_have_children(&el.children) {
+                        return true;
+                    }
+                }
+                ViewNode::If { then, otherwise, .. } => {
+                    if self.view_nodes_have_children(core::slice::from_ref(then.as_ref()))
+                        || otherwise.as_ref().is_some_and(|s| self.view_nodes_have_children(core::slice::from_ref(s.as_ref())))
+                    {
+                        return true;
+                    }
+                }
+                ViewNode::Match { cases, .. } => {
+                    if self.meter.each(cases).any(|c| self.view_nodes_have_children(core::slice::from_ref(&c.shows))) {
+                        return true;
+                    }
+                }
+                ViewNode::Use(used) => {
+                    if self.view_nodes_have_children(&used.children)
+                        || self.meter.each(&used.named_slots).any(|sf| self.view_nodes_have_children(&sf.nodes))
+                    {
+                        return true;
+                    }
+                }
+                ViewNode::For(row) => {
+                    let has = if row.inline {
+                        self.view_nodes_have_children(&row.body)
+                    } else {
+                        self.view_nodes_have_children(&row.row.children)
+                            || self.meter.each(&row.row.named_slots).any(|sf| self.view_nodes_have_children(&sf.nodes))
+                    };
+                    if has {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn scan_stack_for_uses(
+        &self,
+        file: usize,
+        nodes: &[ViewNode],
+        in_stack: &[std::collections::BTreeSet<Option<String>>],
+        stack_fors: &mut Vec<(usize, Span)>,
+        called: &mut std::collections::BTreeSet<usize>,
+    ) {
+        for node in self.meter.each(nodes) {
+            match node {
+                ViewNode::Element(el) => self.scan_stack_for_uses(file, &el.children, in_stack, stack_fors, called),
+                ViewNode::If { then, otherwise, .. } => {
+                    self.scan_stack_for_uses(file, core::slice::from_ref(then.as_ref()), in_stack, stack_fors, called);
+                    if let Some(side) = otherwise {
+                        self.scan_stack_for_uses(file, core::slice::from_ref(side.as_ref()), in_stack, stack_fors, called);
+                    }
+                }
+                ViewNode::Match { cases, .. } => {
+                    for case in self.meter.each(cases) {
+                        self.scan_stack_for_uses(file, core::slice::from_ref(&case.shows), in_stack, stack_fors, called);
+                    }
+                }
+                ViewNode::Use(used) => {
+                    called.insert(used.component.0);
+                    self.check_stack_fors_on_use(file, used, in_stack, stack_fors);
+                    self.scan_stack_for_uses(file, &used.children, in_stack, stack_fors, called);
+                    for sf in self.meter.each(&used.named_slots) {
+                        self.scan_stack_for_uses(file, &sf.nodes, in_stack, stack_fors, called);
+                    }
+                }
+                ViewNode::For(row) => {
+                    if row.inline {
+                        self.scan_stack_for_uses(file, &row.body, in_stack, stack_fors, called);
+                    } else {
+                        called.insert(row.row.component.0);
+                        self.check_stack_fors_on_use(file, &row.row, in_stack, stack_fors);
+                        self.scan_stack_for_uses(file, &row.row.children, in_stack, stack_fors, called);
+                        for sf in self.meter.each(&row.row.named_slots) {
+                            self.scan_stack_for_uses(file, &sf.nodes, in_stack, stack_fors, called);
+                        }
+                    }
+                }
+                ViewNode::Children { fallback, .. } => {
+                    self.scan_stack_for_uses(file, fallback, in_stack, stack_fors, called);
+                }
+            }
+        }
+    }
+
+    fn check_stack_fors_on_use(
         &self,
         file: usize,
         used: &UseDecl,
-        in_stack: &[bool],
-        needs_name: &[bool],
-        renders_children: &[bool],
+        in_stack: &[std::collections::BTreeSet<Option<String>>],
         stack_fors: &mut Vec<(usize, Span)>,
-        unnamed_uses: &mut Vec<(usize, Span, String, Option<String>)>,
     ) {
-        if in_stack.get(used.component.0).copied().unwrap_or(false) {
-            for child in self.meter.each(&used.children) {
-                if let ViewNode::For(row) = child {
-                    stack_fors.push((file, row.span));
+        if let Some(stack_slots) = in_stack.get(used.component.0) {
+            if stack_slots.contains(&None) {
+                self.collect_top_level_stack_fors(file, &used.children, stack_fors);
+            }
+            for slot_fill in self.meter.each(&used.named_slots) {
+                if stack_slots.contains(&Some(slot_fill.name.text.clone())) {
+                    self.collect_top_level_stack_fors(file, &slot_fill.nodes, stack_fors);
                 }
             }
         }
-        let renders = |comp: usize| renders_children.get(comp).copied().unwrap_or(false);
-        if needs_name.get(used.component.0).copied().unwrap_or(false)
-            && !crate::emit::semantics::nodes_provide_name(self.meter, &used.children, &renders)
-        {
-            let picture = picture_tag(self.meter, &used.children).map(str::to_owned);
-            self.meter.charge(used.name.text.len().saturating_add(picture.as_ref().map_or(0, String::len)));
-            unnamed_uses.push((file, used.name.span, used.name.text.clone(), picture));
+    }
+
+    fn collect_top_level_stack_fors(&self, file: usize, nodes: &[ViewNode], stack_fors: &mut Vec<(usize, Span)>) {
+        for child in self.meter.each(nodes) {
+            match child {
+                ViewNode::For(row) => stack_fors.push((file, row.span)),
+                ViewNode::Children { fallback, .. } => {
+                    self.collect_top_level_stack_fors(file, fallback, stack_fors);
+                }
+                ViewNode::If { then, otherwise, .. } => {
+                    self.collect_top_level_stack_fors(file, core::slice::from_ref(then.as_ref()), stack_fors);
+                    if let Some(side) = otherwise {
+                        self.collect_top_level_stack_fors(file, core::slice::from_ref(side.as_ref()), stack_fors);
+                    }
+                }
+                ViewNode::Match { cases, .. } => {
+                    for case in self.meter.each(cases) {
+                        self.collect_top_level_stack_fors(file, core::slice::from_ref(&case.shows), stack_fors);
+                    }
+                }
+                ViewNode::Element(_) | ViewNode::Use(_) => {}
+            }
         }
+    }
+
+    /// Top-down concrete evaluation of `button.unnamed` across slotted uses,
+    /// fallbacks, and multi-level slot forwarding.
+    #[allow(clippy::too_many_arguments)]
+    fn check_unnamed_buttons_in_nodes<'b>(
+        &self,
+        file: usize,
+        nodes: &'b [ViewNode],
+        env: &SlotCheckEnv<'b>,
+        renders: &dyn Fn(usize, Option<&str>) -> bool,
+        visiting: &mut Vec<usize>,
+        blamed_sites: &mut HashSet<(usize, Span)>,
+        unnamed_uses: &mut Vec<(usize, Span, String, Option<String>)>,
+    ) {
+        if self.meter.out() {
+            return;
+        }
+        for node in self.meter.each(nodes) {
+            match node {
+                ViewNode::Element(el) => {
+                    if env.use_site.is_some()
+                        && let Some(slot_list) = crate::emit::semantics::button_direct_name_slots(self.meter, el, renders)
+                        && !self.slots_provide_name_in_env(&slot_list, env, renders, 0)
+                        && let Some(blame) = self.slots_blame_in_env(&slot_list, env, renders, 0)
+                        && !blamed_sites.contains(&(blame.0, blame.1))
+                    {
+                        let picture = self.slots_first_picture_in_env(&slot_list, env, renders, 0);
+                        blamed_sites.insert((blame.0, blame.1));
+                        self.meter.charge(blame.2.len().saturating_add(picture.as_ref().map_or(0, String::len)));
+                        unnamed_uses.push((blame.0, blame.1, blame.2.to_owned(), picture));
+                    }
+                    self.check_unnamed_buttons_in_nodes(file, &el.children, env, renders, visiting, blamed_sites, unnamed_uses);
+                }
+                ViewNode::If { then, otherwise, .. } => {
+                    self.check_unnamed_buttons_in_nodes(file, core::slice::from_ref(then.as_ref()), env, renders, visiting, blamed_sites, unnamed_uses);
+                    if let Some(side) = otherwise {
+                        self.check_unnamed_buttons_in_nodes(file, core::slice::from_ref(side.as_ref()), env, renders, visiting, blamed_sites, unnamed_uses);
+                    }
+                }
+                ViewNode::Match { cases, .. } => {
+                    for case in self.meter.each(cases) {
+                        self.check_unnamed_buttons_in_nodes(file, core::slice::from_ref(&case.shows), env, renders, visiting, blamed_sites, unnamed_uses);
+                    }
+                }
+                ViewNode::Children { slot, fallback, .. } => {
+                    let key = slot.as_ref().map(|n| n.text.clone());
+                    let overridden = env.fills.get(&key).is_some_and(|n| self.nodes_survive_env(n, env.parent, 0));
+                    if !overridden && !fallback.is_empty() {
+                        self.check_unnamed_buttons_in_nodes(file, fallback, env, renders, visiting, blamed_sites, unnamed_uses);
+                    }
+                }
+                ViewNode::Use(used) => {
+                    self.check_unnamed_buttons_on_use(file, used, env, renders, visiting, blamed_sites, unnamed_uses);
+                }
+                ViewNode::For(row) => {
+                    if row.inline {
+                        self.check_unnamed_buttons_in_nodes(file, &row.body, env, renders, visiting, blamed_sites, unnamed_uses);
+                    } else {
+                        self.check_unnamed_buttons_on_use(file, &row.row, env, renders, visiting, blamed_sites, unnamed_uses);
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_unnamed_buttons_on_use<'b>(
+        &self,
+        file: usize,
+        used: &'b UseDecl,
+        env: &SlotCheckEnv<'b>,
+        renders: &dyn Fn(usize, Option<&str>) -> bool,
+        visiting: &mut Vec<usize>,
+        blamed_sites: &mut HashSet<(usize, Span)>,
+        unnamed_uses: &mut Vec<(usize, Span, String, Option<String>)>,
+    ) {
+        if let Some(target) = self.components.get(used.component.0)
+            && (target.slot.is_some() || !target.named_slots.is_empty())
+            && !self.meter.each(visiting.iter()).any(|&c| c == used.component.0)
+            && visiting.len() <= primer_plan::PlanLimits::for_budget(self.budget).max_view_depth as usize
+        {
+            let mut fills = std::collections::BTreeMap::new();
+            if !used.children.is_empty() {
+                fills.insert(None, used.children.as_slice());
+            }
+            for sf in self.meter.each(&used.named_slots) {
+                if !sf.nodes.is_empty() {
+                    fills.insert(Some(sf.name.text.clone()), sf.nodes.as_slice());
+                }
+            }
+            let child_env = SlotCheckEnv {
+                parent: Some(env),
+                fills,
+                abstract_unbound: false,
+                use_site: Some((file, used.name.span, used.name.text.as_str())),
+            };
+            visiting.push(used.component.0);
+            self.check_unnamed_buttons_in_nodes(target.file, &target.view, &child_env, renders, visiting, blamed_sites, unnamed_uses);
+            visiting.pop();
+        }
+        self.check_unnamed_buttons_in_nodes(file, &used.children, env, renders, visiting, blamed_sites, unnamed_uses);
+        for sf in self.meter.each(&used.named_slots) {
+            self.check_unnamed_buttons_in_nodes(file, &sf.nodes, env, renders, visiting, blamed_sites, unnamed_uses);
+        }
+    }
+
+    fn nodes_survive_env(&self, nodes: &[ViewNode], env: Option<&SlotCheckEnv<'_>>, depth: usize) -> bool {
+        if depth > 16 || self.meter.out() {
+            return true;
+        }
+        for node in self.meter.each(nodes) {
+            match node {
+                ViewNode::Children { slot, fallback, .. } => {
+                    let key = slot.as_ref().map(|n| n.text.clone());
+                    if let Some(e) = env {
+                        if let Some(&caller_nodes) = e.fills.get(&key) {
+                            if self.nodes_survive_env(caller_nodes, e.parent, depth.saturating_add(1)) {
+                                return true;
+                            }
+                        } else if e.abstract_unbound {
+                            return true;
+                        }
+                    }
+                    if self.nodes_survive_env(fallback, env, depth.saturating_add(1)) {
+                        return true;
+                    }
+                }
+                ViewNode::Element(_) | ViewNode::Use(_) | ViewNode::If { .. } | ViewNode::Match { .. } | ViewNode::For(_) => {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn slots_provide_name_in_env(
+        &self,
+        slot_list: &[(Option<String>, &[ViewNode])],
+        env: &SlotCheckEnv<'_>,
+        renders: &dyn Fn(usize, Option<&str>) -> bool,
+        depth: usize,
+    ) -> bool {
+        if depth > 16 || self.meter.out() {
+            return true;
+        }
+        for (slot_key, fallback) in self.meter.each(slot_list) {
+            if let Some(&caller_nodes) = env.fills.get(slot_key)
+                && self.nodes_survive_env(caller_nodes, env.parent, depth.saturating_add(1))
+            {
+                if self.nodes_provide_name_in_env(caller_nodes, env.parent, renders, depth.saturating_add(1)) {
+                    return true;
+                }
+            } else if (env.abstract_unbound && !env.fills.contains_key(slot_key))
+                || (!fallback.is_empty()
+                    && self.nodes_provide_name_in_env(fallback, Some(env), renders, depth.saturating_add(1)))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn nodes_provide_name_in_env(
+        &self,
+        nodes: &[ViewNode],
+        env: Option<&SlotCheckEnv<'_>>,
+        renders: &dyn Fn(usize, Option<&str>) -> bool,
+        depth: usize,
+    ) -> bool {
+        if nodes.is_empty() || depth > 16 || self.meter.out() {
+            return false;
+        }
+        let (has_own, slots) = crate::emit::semantics::nodes_direct_name_info(self.meter, nodes, renders);
+        if has_own {
+            return true;
+        }
+        if slots.is_empty() {
+            return false;
+        }
+        match env {
+            Some(e) => self.slots_provide_name_in_env(&slots, e, renders, depth.saturating_add(1)),
+            None => self.meter.each(&slots).any(|(_, fb)| self.nodes_provide_name_in_env(fb, None, renders, depth.saturating_add(1))),
+        }
+    }
+
+    fn slots_blame_in_env<'b>(
+        &self,
+        slot_list: &[(Option<String>, &[ViewNode])],
+        env: &SlotCheckEnv<'b>,
+        renders: &dyn Fn(usize, Option<&str>) -> bool,
+        depth: usize,
+    ) -> Option<(usize, Span, &'b str)> {
+        if depth > 16 || self.meter.out() {
+            return env.use_site;
+        }
+        for (slot_key, fallback) in self.meter.each(slot_list) {
+            if let Some(&caller_nodes) = env.fills.get(slot_key) {
+                let (_, parent_slots) = crate::emit::semantics::nodes_direct_name_info(self.meter, caller_nodes, renders);
+                if !parent_slots.is_empty()
+                    && let Some(parent) = env.parent
+                    && let Some(blame) = self.slots_blame_in_env(&parent_slots, parent, renders, depth.saturating_add(1))
+                {
+                    return Some(blame);
+                }
+            } else if !fallback.is_empty() {
+                let (_, fb_slots) = crate::emit::semantics::nodes_direct_name_info(self.meter, fallback, renders);
+                if !fb_slots.is_empty()
+                    && let Some(blame) = self.slots_blame_in_env(&fb_slots, env, renders, depth.saturating_add(1))
+                {
+                    return Some(blame);
+                }
+            }
+        }
+        env.use_site
+    }
+
+    fn slots_first_picture_in_env(
+        &self,
+        slot_list: &[(Option<String>, &[ViewNode])],
+        env: &SlotCheckEnv<'_>,
+        renders: &dyn Fn(usize, Option<&str>) -> bool,
+        depth: usize,
+    ) -> Option<String> {
+        if depth > 16 || self.meter.out() {
+            return None;
+        }
+        for (slot_key, fallback) in self.meter.each(slot_list) {
+            if let Some(&caller_nodes) = env.fills.get(slot_key)
+                && self.nodes_survive_env(caller_nodes, env.parent, depth.saturating_add(1))
+            {
+                if let Some(tag) = picture_tag(self.meter, caller_nodes) {
+                    return Some(tag.to_owned());
+                }
+                if let Some(parent) = env.parent {
+                    let (_, parent_slots) = crate::emit::semantics::nodes_direct_name_info(self.meter, caller_nodes, renders);
+                    if !parent_slots.is_empty()
+                        && let Some(tag) = self.slots_first_picture_in_env(&parent_slots, parent, renders, depth.saturating_add(1))
+                    {
+                        return Some(tag);
+                    }
+                }
+            } else if !fallback.is_empty() {
+                if let Some(tag) = picture_tag(self.meter, fallback) {
+                    return Some(tag.to_owned());
+                }
+                let (_, fb_slots) = crate::emit::semantics::nodes_direct_name_info(self.meter, fallback, renders);
+                if !fb_slots.is_empty()
+                    && let Some(tag) = self.slots_first_picture_in_env(&fb_slots, env, renders, depth.saturating_add(1))
+                {
+                    return Some(tag);
+                }
+            }
+        }
+        None
     }
 
     /// Components whose `children` placement can mount/drop conditionally
@@ -1087,7 +1560,14 @@ impl<'a> Checker<'a> {
                     let mut child_direct = false;
                     let mut child_forwards = Vec::new();
                     self.scan_children_cond(&used.children, in_branch, &mut child_direct, &mut child_forwards);
-                    if child_direct || self.nodes_have_children(&used.children) {
+                    let mut has_child = child_direct || self.nodes_have_children(&used.children);
+                    for slot_fill in self.meter.each(&used.named_slots) {
+                        self.scan_children_cond(&slot_fill.nodes, in_branch, &mut child_direct, &mut child_forwards);
+                        if self.nodes_have_children(&slot_fill.nodes) {
+                            has_child = true;
+                        }
+                    }
+                    if has_child {
                         forwards.push((used.component.0, in_branch || child_direct));
                     }
                     forwards.extend(self.meter.each(child_forwards));
@@ -1097,15 +1577,17 @@ impl<'a> Checker<'a> {
                         self.nodes_have_children(&row.body)
                     } else {
                         self.nodes_have_children(&row.row.children)
+                            || self.meter.each(&row.row.named_slots).any(|s| self.nodes_have_children(&s.nodes))
                     };
                     if has {
                         *direct = true;
                     }
                 }
-                ViewNode::Children { .. } => {
+                ViewNode::Children { fallback, .. } => {
                     if in_branch {
                         *direct = true;
                     }
+                    self.scan_children_cond(fallback, in_branch, direct, forwards);
                 }
             }
         }
@@ -1119,12 +1601,16 @@ impl<'a> Checker<'a> {
                     || otherwise.as_deref().is_some_and(|arm| self.nodes_have_children(core::slice::from_ref(arm)))
             }
             ViewNode::Match { cases, .. } => self.meter.each(cases).any(|case| self.nodes_have_children(core::slice::from_ref(&case.shows))),
-            ViewNode::Use(used) => self.nodes_have_children(&used.children),
+            ViewNode::Use(used) => {
+                self.nodes_have_children(&used.children)
+                    || self.meter.each(&used.named_slots).any(|s| self.nodes_have_children(&s.nodes))
+            }
             ViewNode::For(row) => {
                 if row.inline {
                     self.nodes_have_children(&row.body)
                 } else {
                     self.nodes_have_children(&row.row.children)
+                        || self.meter.each(&row.row.named_slots).any(|s| self.nodes_have_children(&s.nodes))
                 }
             }
             ViewNode::Children { .. } => true,
@@ -1165,15 +1651,110 @@ impl<'a> Checker<'a> {
                 ViewNode::Use(used) => {
                     let allow = conditional_children.get(used.component.0).copied().unwrap_or(false);
                     self.exit_placements_in(file, &used.children, in_branch, allow, conditional_children, bad);
+                    for slot_fill in self.meter.each(&used.named_slots) {
+                        self.exit_placements_in(file, &slot_fill.nodes, in_branch, allow, conditional_children, bad);
+                    }
                 }
                 ViewNode::For(row) => {
                     if row.inline {
                         self.exit_placements_in(file, &row.body, false, true, conditional_children, bad);
                     } else {
                         self.exit_placements_in(file, &row.row.children, true, false, conditional_children, bad);
+                        for slot_fill in self.meter.each(&row.row.named_slots) {
+                            self.exit_placements_in(file, &slot_fill.nodes, true, false, conditional_children, bad);
+                        }
                     }
                 }
-                ViewNode::Children { .. } => {}
+                ViewNode::Children { fallback, .. } => {
+                    self.exit_placements_in(file, fallback, in_branch, false, conditional_children, bad);
+                }
+            }
+        }
+    }
+
+    /// Enforces `view.children_twice` (each slot may appear at most once per
+    /// rendered branch) and returns the set of slots (`None` = unnamed default,
+    /// `Some(name)` = named slot) that provide non-empty fallback nodes.
+    fn check_children_once_per_branch(&mut self, component: usize, view: &[ViewNode]) -> HashSet<Option<String>> {
+        let file = self.site_file(Site::Component(component));
+        let mut seen: std::collections::BTreeMap<Option<String>, Span> = std::collections::BTreeMap::new();
+        let mut fallbacks: HashSet<Option<String>> = HashSet::new();
+        self.check_children_branch_nodes(file, view, &mut seen, &mut fallbacks);
+        fallbacks
+    }
+
+    fn check_children_branch_nodes(
+        &mut self,
+        file: usize,
+        nodes: &[ViewNode],
+        seen: &mut std::collections::BTreeMap<Option<String>, Span>,
+        fallbacks: &mut HashSet<Option<String>>,
+    ) {
+        for node in self.meter.each(nodes) {
+            match node {
+                ViewNode::Children { span, slot, fallback } => {
+                    let key = slot.as_ref().map(|n| n.text.clone());
+                    if !fallback.is_empty() {
+                        fallbacks.insert(key.clone());
+                    }
+                    if let Some(name) = &key {
+                        if let Some(&first_at) = seen.get(&key) {
+                            let label = format!("`{} {name}`", words::CHILDREN);
+                            let message = format!("{label} appears more than once in the same rendered branch");
+                            let also = vec![Seen { file, at: first_at, note: format!("the first {label} is here") }];
+                            self.raise(Raised { also, ..Raised::new(file, *span, ids::VIEW_CHILDREN_TWICE, message, ids::VIEW_CHILDREN_TWICE.remedy()) });
+                        } else {
+                            seen.insert(key, *span);
+                        }
+                    }
+                    if !fallback.is_empty() {
+                        self.check_children_branch_nodes(file, fallback, seen, fallbacks);
+                    }
+                }
+                ViewNode::Element(el) => {
+                    self.check_children_branch_nodes(file, &el.children, seen, fallbacks);
+                }
+                ViewNode::Use(used) => {
+                    self.check_children_branch_nodes(file, &used.children, seen, fallbacks);
+                    for slot_fill in self.meter.each(&used.named_slots) {
+                        self.check_children_branch_nodes(file, &slot_fill.nodes, seen, fallbacks);
+                    }
+                }
+                ViewNode::For(row) => {
+                    if row.inline {
+                        self.check_children_branch_nodes(file, &row.body, seen, fallbacks);
+                    } else {
+                        self.check_children_branch_nodes(file, &row.row.children, seen, fallbacks);
+                        for slot_fill in self.meter.each(&row.row.named_slots) {
+                            self.check_children_branch_nodes(file, &slot_fill.nodes, seen, fallbacks);
+                        }
+                    }
+                }
+                ViewNode::If { then, otherwise, .. } => {
+                    let base = seen.clone();
+                    let mut then_seen = base.clone();
+                    self.check_children_branch_nodes(file, core::slice::from_ref(then.as_ref()), &mut then_seen, fallbacks);
+                    let mut else_seen = base;
+                    if let Some(otherwise) = otherwise {
+                        self.check_children_branch_nodes(file, core::slice::from_ref(otherwise.as_ref()), &mut else_seen, fallbacks);
+                    }
+                    for (k, v) in self.meter.each(then_seen.iter()) {
+                        seen.entry(k.clone()).or_insert(*v);
+                    }
+                    for (k, v) in self.meter.each(else_seen.iter()) {
+                        seen.entry(k.clone()).or_insert(*v);
+                    }
+                }
+                ViewNode::Match { cases, .. } => {
+                    let base = seen.clone();
+                    for case in self.meter.each(cases) {
+                        let mut case_seen = base.clone();
+                        self.check_children_branch_nodes(file, core::slice::from_ref(&case.shows), &mut case_seen, fallbacks);
+                        for (k, v) in self.meter.each(case_seen.iter()) {
+                            seen.entry(k.clone()).or_insert(*v);
+                        }
+                    }
+                }
             }
         }
     }
@@ -2209,33 +2790,83 @@ impl<'a> Checker<'a> {
         let is_run = run.is_some();
         let file = self.site_file(Site::Component(component));
         let written = element.tag.text.as_str();
+        if written == words::SLOT {
+            let message = format!(
+                "`{}` fills a named slot directly beneath a component use, not here",
+                words::SLOT
+            );
+            self.refuse(file, element.tag.span, ids::VIEW_SLOT_OUTSIDE_USE, message, ids::VIEW_SLOT_OUTSIDE_USE.remedy());
+            return None;
+        }
         if written == words::CHILDREN {
+            let slot_name: Option<syn::Name> = match &element.content {
+                None => None,
+                Some(expr) => match &expr.kind {
+                    syn::ExprKind::Name(name) => Some(syn::Name { text: name.clone(), span: expr.span }),
+                    _ => {
+                        let message = format!(
+                            "`{}` takes an optional slot name (as `{}` or `{} leading`), no attributes, and no call arguments",
+                            words::CHILDREN,
+                            words::CHILDREN,
+                            words::CHILDREN
+                        );
+                        self.refuse(file, element.span, ids::VIEW_CHILDREN_FORM, message, ids::VIEW_CHILDREN_FORM.remedy());
+                        return None;
+                    }
+                },
+            };
             if element.arguments.is_some()
-                || element.content.is_some()
                 || !element.attributes.is_empty()
                 || !element.parts.is_empty()
-                || !element.children.is_empty()
             {
                 let message = format!(
-                    "`{}` stands alone on its line in a view: it takes no words after it, no attributes, and no lines beneath it",
+                    "`{}` takes no attributes or call arguments; wrap it in a `column` or `row` to style what is passed",
                     words::CHILDREN
                 );
                 self.refuse(file, element.span, ids::VIEW_CHILDREN_FORM, message, ids::VIEW_CHILDREN_FORM.remedy());
                 return None;
             }
-            if !self.components.get(component).is_some_and(|info| info.slot.is_some()) {
+            let has_declared_slot = self.components.get(component).is_some_and(|info| match &slot_name {
+                None => info.slot.is_some(),
+                Some(name) => info.named_slots.contains_key(name.text.as_str()),
+            });
+            if !has_declared_slot {
                 if !self.incomplete_component(component) {
                     let name = self.components.get(component).map_or("", |info| info.syntax.name.text.as_str());
-                    let message = format!(
-                        "`{}` places the elements passed beneath a use of `{name}`, and `{name}` declares no `{}`",
-                        words::CHILDREN,
-                        words::SLOT
-                    );
+                    let message = match &slot_name {
+                        None => format!(
+                            "`{}` places the elements passed beneath a use of `{name}`, and `{name}` declares no `{}`",
+                            words::CHILDREN,
+                            words::SLOT
+                        ),
+                        Some(slot) => format!(
+                            "`{} {}` places the named slot `{}` in `{name}`, and `{name}` declares no `{} {}`",
+                            words::CHILDREN,
+                            slot.text,
+                            slot.text,
+                            words::SLOT,
+                            slot.text
+                        ),
+                    };
                     self.refuse(file, element.tag.span, ids::VIEW_CHILDREN_NO_SLOT, message, ids::VIEW_CHILDREN_NO_SLOT.remedy());
                 }
                 return None;
             }
-            out.push(ViewNode::Children { span: element.span });
+            let fallback = if element.children.is_empty() {
+                Vec::new()
+            } else {
+                if self.components.get(component).is_some_and(|info| info.syntax.transferable.is_some()) {
+                    let name = self.components.get(component).map_or("", |info| info.syntax.name.text.as_str());
+                    let message = format!(
+                        "`{name}` is `{}`, so `{}` can't hold fallback children",
+                        words::TRANSFERABLE,
+                        words::CHILDREN
+                    );
+                    self.refuse(file, element.tag.span, ids::TRANSFERABLE_SLOT, message, ids::TRANSFERABLE_SLOT.remedy());
+                }
+                self.view_nodes(component, &element.children, stack, Held::Element, named)
+            };
+            out.push(ViewNode::Children { span: element.span, slot: slot_name, fallback });
             return None;
         }
         // unmetered: a fixed list of words
@@ -5908,7 +6539,7 @@ impl<'a> Checker<'a> {
                         format!("Give `{}` a component with no `props`, as `{}=Card`.", decl.name, decl.name),
                     ));
                 }
-                if info.slot.is_some() {
+                if info.slot.is_some() || !info.named_slots.is_empty() {
                     return Err((
                         format!(
                             "`{target_name}` declares a `slot`, and `{}` (`Input<Component>`) passes no children",
@@ -8261,13 +8892,88 @@ impl<'a> Checker<'a> {
         if let Some(content) = &element.content {
             self.use_content(file, &name.text, content.span);
         }
+        // A component the reader refused a line of may have had the prop or
+        // slot an attribute or child block names.
+        let incomplete = self.incomplete_component(used);
         let target_has_slot = self.components.get(used).is_some_and(|info| info.slot.is_some());
-        let children = if element.children.is_empty() {
+        let mut default_children_syn: Vec<&'a syn::Node> = Vec::new();
+        let mut named_slots: Vec<crate::checked::NamedSlotFill> = Vec::new();
+        let mut seen_named_slots: HashMap<&'a str, Span> = HashMap::new();
+        for child in self.meter.each(&element.children) {
+            if let syn::Node::Element(slot_el) = child
+                && slot_el.tag.text == words::SLOT
+            {
+                if self.row_words.is_some() {
+                    self.use_content(file, &name.text, slot_el.span);
+                    continue;
+                }
+                let slot_name = match &slot_el.content {
+                    Some(expr)
+                        if slot_el.arguments.is_none()
+                            && slot_el.attributes.is_empty()
+                            && slot_el.parts.is_empty() =>
+                    {
+                        match &expr.kind {
+                            syn::ExprKind::Name(s) => Some((s.as_str(), expr.span)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let Some((slot_str, name_span)) = slot_name else {
+                    let message = format!(
+                        "expected `{} <name>` with no attributes beneath a use of `{}`",
+                        words::SLOT,
+                        name.text
+                    );
+                    self.refuse(file, slot_el.span, ids::SYNTAX_EXPECTED, message, ids::SYNTAX_EXPECTED.remedy());
+                    continue;
+                };
+                let head_span = Span::new(slot_el.tag.span.start, name_span.end);
+                let target_has_named = self
+                    .components
+                    .get(used)
+                    .is_some_and(|info| info.named_slots.contains_key(slot_str));
+                if !target_has_named {
+                    if !incomplete {
+                        let message = format!("`{}` declares no `{} {slot_str}`", name.text, words::SLOT);
+                        self.refuse(file, name_span, ids::VIEW_SLOT_UNKNOWN, message, ids::VIEW_SLOT_UNKNOWN.remedy());
+                    }
+                    continue;
+                }
+                if let Some(&first_at) = seen_named_slots.get(slot_str) {
+                    let message = format!("`{} {slot_str}` is given twice on this use of `{}`", words::SLOT, name.text);
+                    let also = vec![Seen { file, at: first_at, note: format!("the first `{} {slot_str}` is here", words::SLOT) }];
+                    self.raise(Raised { also, ..Raised::new(file, head_span, ids::VIEW_SLOT_TWICE, message, ids::VIEW_SLOT_TWICE.remedy()) });
+                    continue;
+                }
+                seen_named_slots.insert(slot_str, head_span);
+                let nodes = self.view_nodes(parent, &slot_el.children, stack, Held::Element, named);
+                named_slots.push(crate::checked::NamedSlotFill {
+                    name: syn::Name { text: slot_str.to_owned(), span: name_span },
+                    span: slot_el.span,
+                    nodes,
+                });
+            } else {
+                default_children_syn.push(child);
+            }
+        }
+        let children = if default_children_syn.is_empty() {
             Vec::new()
         } else if target_has_slot && self.row_words.is_none() {
-            self.view_nodes(parent, &element.children, stack, Held::Element, named)
-        } else {
+            let mut checked_default = Vec::new();
             for child in self.meter.each(&element.children) {
+                if let syn::Node::Element(slot_el) = child
+                    && slot_el.tag.text == words::SLOT
+                {
+                    continue;
+                }
+                let nodes = self.view_nodes(parent, core::slice::from_ref(child), stack, Held::Element, named);
+                checked_default.extend(self.meter.each(nodes));
+            }
+            checked_default
+        } else {
+            for child in self.meter.each(default_children_syn) {
                 let at = match child {
                     syn::Node::Element(child) => child.span,
                     syn::Node::If { span, .. } | syn::Node::IfCase { span, .. } | syn::Node::For { span, .. } | syn::Node::Match { span, .. } => *span,
@@ -8276,12 +8982,9 @@ impl<'a> Checker<'a> {
             }
             Vec::new()
         };
-        // A component the reader refused a line of may have had the prop
-        // an attribute gives.
         if let Some(args) = &element.arguments {
             self.refuse_spread_arguments(file, args, &format!("component `{}`", name.text));
         }
-        let incomplete = self.incomplete_component(used);
         let one_root = self.use_has_one_root(used);
         let written = element
             .arguments
@@ -8386,8 +9089,10 @@ impl<'a> Checker<'a> {
             scheme,
             server: cx.server,
             children,
+            named_slots,
             slot_fill: None,
             slot_target: None,
+            named_slot_targets: Vec::new(),
             placement_carrier: false,
         })
     }
@@ -8543,8 +9248,10 @@ impl<'a> Checker<'a> {
             scheme: None,
             server: false,
             children: Vec::new(),
+            named_slots: Vec::new(),
             slot_fill: None,
             slot_target: None,
+            named_slot_targets: Vec::new(),
             placement_carrier: false,
         };
         Some(ForDecl { span, name: item.clone(), index: index.cloned(), list, item: item_ty, key, row: placeholder, body: checked_body, inline: true })
@@ -9658,7 +10365,7 @@ impl<'a> Checker<'a> {
                         ViewNode::For(row) => (for_word(row.span), words::FOR),
                         ViewNode::If { span, .. } => (along(span.start, count(words::IF)), words::IF),
                         ViewNode::Match { span, .. } => (along(span.start, count(words::MATCH)), words::MATCH),
-                        ViewNode::Children { span } => (*span, words::CHILDREN),
+                        ViewNode::Children { span, .. } => (*span, words::CHILDREN),
                     };
                     let message = format!("this `{over}` is drawn over a platform control written before it in the `{}`", words::STACK);
                     found.push(Raised::new(file, at, ids::ISLAND_COVERED, message, ids::ISLAND_COVERED.remedy()));

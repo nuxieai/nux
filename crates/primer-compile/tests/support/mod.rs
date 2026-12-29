@@ -574,6 +574,7 @@ impl Walk<'_> {
             host_tags: _,
             recording: _,
             slot: _,
+            slots: _,
             slot_fill: _,
             slot_uses: _,
         } = component;
@@ -933,7 +934,11 @@ impl Walk<'_> {
                     self.node(at, component, &case.shows);
                 }
             }
-            ViewNode::Children { .. } => {}
+            ViewNode::Children { fallback, .. } => {
+                for child in fallback {
+                    self.node(at, component, child);
+                }
+            }
         }
     }
 
@@ -951,8 +956,10 @@ impl Walk<'_> {
             scheme: _,
             server: _,
             children,
+            named_slots,
             slot_fill: _,
             slot_target: _,
+            named_slot_targets: _,
             placement_carrier: _,
         } = used;
         if let Some(shared) = shared_element {
@@ -975,6 +982,11 @@ impl Walk<'_> {
         }
         for child in children {
             self.node(&at, component, child);
+        }
+        for slot_fill in named_slots {
+            for child in &slot_fill.nodes {
+                self.node(&at, component, child);
+            }
         }
     }
 

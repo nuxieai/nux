@@ -366,8 +366,17 @@ fn lowered_slot_control_at<'p>(
     match node {
         ViewNode::Element(element) => lowered_slot_control(program, meter, &element.children, id, outer_under),
         ViewNode::Use(used) => {
-            let slot_comp = used.slot_target.or_else(|| used.slot_fill.as_ref().map(|(c, _)| *c))?;
-            find_control_in_slot_comp(program, meter, slot_comp.0, id, 0)
+            if let Some(slot_comp) = used.slot_target.or_else(|| used.slot_fill.as_ref().map(|(c, _)| *c))
+                && let Some(found) = find_control_in_slot_comp(program, meter, slot_comp.0, id, 0)
+            {
+                return Some(found);
+            }
+            for &(_, slot_comp) in meter.each(&used.named_slot_targets) {
+                if let Some(found) = find_control_in_slot_comp(program, meter, slot_comp.0, id, 0) {
+                    return Some(found);
+                }
+            }
+            None
         }
         ViewNode::For(_) | ViewNode::Children { .. } => None,
         ViewNode::If { span, then, otherwise, .. } => {
@@ -421,6 +430,11 @@ fn find_control_in_slot_comp<'p>(
                     && let Some(found) = find_control_in_slot_comp(program, meter, nested_slot.0, id, depth.saturating_add(1))
                 {
                     return Some(found);
+                }
+                for &(_, nested_slot) in meter.each(&used.named_slot_targets) {
+                    if let Some(found) = find_control_in_slot_comp(program, meter, nested_slot.0, id, depth.saturating_add(1)) {
+                        return Some(found);
+                    }
                 }
             }
             ViewNode::If { then, otherwise, .. } => {
@@ -744,10 +758,11 @@ pub(crate) fn lowering_snapshot_from_checked(
 /// empty otherwise.
 fn emit_all(program: &Checked, files: &[(&str, &str)], header: &Header<'_>, with_scene: bool) -> Result<ForHost, Refused> {
     let meter = Meter::new(meter::budget(program.bytes));
-    let lowered = slots::lower(program, &meter);
+    let (lowered, slot_info) = slots::lower_with_info(program, &meter);
     let lowered_program = lowered.as_ref();
     let mut emit = Emit::new(lowered_program, header, &meter);
     emit.unlowered = program;
+    emit.slot_lowered = slot_info;
     emit.program_rows();
     // The names as the builder holds them once the program's rows are
     // written, before the tests' rows, as [`emit_with_names`] takes them.
@@ -935,10 +950,11 @@ pub(crate) fn emit_checked_for_insert(
 /// [`emit_with_tests`], and the server program, as [`compile_with_server`].
 pub fn emit_with_server(program: &Checked, header: &Header<'_>) -> Result<(Plan, Option<Plan>, Vec<test::CompiledTest>), Refused> {
     let meter = Meter::new(meter::budget(program.bytes));
-    let lowered = slots::lower(program, &meter);
+    let (lowered, slot_info) = slots::lower_with_info(program, &meter);
     let lowered_program = lowered.as_ref();
     let mut emit = Emit::new(lowered_program, header, &meter);
     emit.unlowered = program;
+    emit.slot_lowered = slot_info;
     emit.program_rows();
     let mut tests = emit.tests();
     let plan = emit.finish()?;
@@ -959,9 +975,10 @@ pub fn emit_with_tests(program: &Checked, header: &Header<'_>) -> Result<(Plan, 
 /// [`emit_with_tests`], and the work it spent against its budget.
 pub fn emit_tests_with_work(program: &Checked, header: &Header<'_>) -> (Result<(Plan, Vec<test::CompiledTest>), Refused>, Work) {
     let meter = Meter::new(meter::budget(program.bytes));
-    let lowered = slots::lower(program, &meter);
+    let (lowered, slot_info) = slots::lower_with_info(program, &meter);
     let mut emit = Emit::new(lowered.as_ref(), header, &meter);
     emit.unlowered = program;
+    emit.slot_lowered = slot_info;
     emit.program_rows();
     let tests = emit.tests();
     let result = emit.finish().and_then(|plan| {
@@ -1339,9 +1356,20 @@ pub(super) struct Emit<'p> {
     /// Each use, by its component's row and where it is written: the
     /// region that shows it, the arm, and the component it shows.
     view_uses: HashMap<(ComponentId, Span), (primer_plan::RegionId, u32, ComponentId)>,
-    /// Synthetic slot-fill component attached to a use, by its caller's row and
-    /// the use's span (for test path resolution in [`test`]).
-    view_slot_fills: HashMap<(ComponentId, Span), ComponentId>,
+    /// Synthetic slot-fill components attached to a use, by its caller's row,
+    /// the use's span, and the slot name (`None` for default `slot`, `Some(name)`
+    /// for named `slot <name>`) — for test path resolution in [`test`].
+    view_slot_fills: HashMap<(ComponentId, Span, Option<String>), ComponentId>,
+    /// Secondary index of all synthetic slot-fill components attached to a use
+    /// regardless of slot name (`(caller_comp, use_span) -> Vec<slot_comp>`),
+    /// for $O(1)$ multi-level slot forwarding traversal in [`test`].
+    view_slot_fills_by_span: HashMap<(ComponentId, Span), Vec<ComponentId>>,
+    /// Reverse map from emitted `primer_plan::ComponentId` to its lowered
+    /// `checked::ComponentId` index, used by [`test`] to consult `slot_lowered`.
+    emitted_to_checked: HashMap<ComponentId, crate::checked::ComponentId>,
+    /// Slot-specialization metadata (pruned `if`s, specialized components) from
+    /// [`slots::lower_with_info`].
+    slot_lowered: slots::LoweredInfo,
     /// Each `RegionKind::Children` emitted by a slotted component: its region
     /// id, whether it is conditionally guarded, and its span.
     view_children: HashMap<ComponentId, Vec<(primer_plan::RegionId, bool, Span)>>,
@@ -2068,6 +2096,9 @@ impl<'p> Emit<'p> {
             view_fors: HashMap::new(),
             view_uses: HashMap::new(),
             view_slot_fills: HashMap::new(),
+            view_slot_fills_by_span: HashMap::new(),
+            emitted_to_checked: HashMap::new(),
+            slot_lowered: slots::LoweredInfo::default(),
             view_children: HashMap::new(),
             view_taps: HashMap::new(),
             viewed: Vec::new(),
@@ -3277,6 +3308,7 @@ impl<'p> Emit<'p> {
         if let Some(slot) = self.components.get_mut(index) {
             *slot = Some(id);
         }
+        self.emitted_to_checked.insert(id, crate::checked::ComponentId(index));
         let cx = Cx { at: At::Component(index), component: Some(index), frame: None, params: Vec::new(), held: Vec::new(), file: component.file };
         let mut prop_count = 0usize;
         for prop in self.m().each(&component.props) {
@@ -4133,15 +4165,23 @@ impl<'p> Emit<'p> {
                 }
                 ViewNode::Use(used) => {
                     pending.extend(self.m().each(&used.children));
+                    for slot_fill in self.m().each(&used.named_slots) {
+                        pending.extend(self.m().each(&slot_fill.nodes));
+                    }
                 }
                 ViewNode::For(row) => {
                     if row.inline {
                         pending.extend(self.m().each(&row.body));
                     } else {
                         pending.extend(self.m().each(&row.row.children));
+                        for slot_fill in self.m().each(&row.row.named_slots) {
+                            pending.extend(self.m().each(&slot_fill.nodes));
+                        }
                     }
                 }
-                ViewNode::Children { .. } => {}
+                ViewNode::Children { fallback, .. } => {
+                    pending.extend(self.m().each(fallback));
+                }
             }
         }
     }
@@ -5024,6 +5064,7 @@ fn covered(program: &Checked) {
             explicitly_exported: _, // exempts explicitly exported components from `warnings::unused_component`
             transferable: _, // the pairs a `move` row carries (`moves::carry`)
             slot: _,         // checked when a use passes children (`check::view`)
+            slots: _,        // declared default and named slots + fallback metadata (`check::view`, `emit::slots`)
             slot_fill: _,    // lowered synthetic slot component (`emit::slots`)
             slot_uses: _,    // specialized receiver slot-use spans (`emit::slots`, `emit::test`)
             props,
@@ -5147,8 +5188,10 @@ fn covered_node(node: &ViewNode) {
             scheme: _,     // inherited `color-scheme` passed to the child (`view::inherited_dark_fill`)
             server: _,     // the checker's: a value body is written the same wherever it is worked out, as a derive's
             children: _,         // lowered into `slot_fill` (`emit::slots`)
+            named_slots: _,      // lowered into specialized receiver (`emit::slots`)
             slot_fill: _,        // emitted via `b.arm_slot` (`view::emit_slot_fill`)
-            slot_target: _,      // specialized receiver's target fill (`emit::slots`, `emit::test`)
+            slot_target: _,      // specialized receiver's default target fill (`emit::slots`, `emit::test`)
+            named_slot_targets: _, // specialized receiver's named target fills (`emit::slots`, `emit::test`)
             placement_carrier: _, // synthetic `children` placement carrier transparent to `stack` flow (`emit::slots`, `emit::mod`, `emit::scene`, `emit::view`)
         }) => {}
         ViewNode::For(crate::checked::ForDecl {
@@ -5176,7 +5219,9 @@ fn covered_node(node: &ViewNode) {
                 covered_node(shows);
             }
         }
-        ViewNode::Children { span: _ } => {}
+        ViewNode::Children { span: _, slot: _, fallback } => {
+            covered_view(fallback);
+        }
     }
 }
 
@@ -5403,10 +5448,20 @@ fn view_uses_luau_haptics(nodes: &[ViewNode], meter: &Meter) -> bool {
                 for child in meter.each(&used.children) {
                     node_stack.push(child);
                 }
+                for slot_fill in meter.each(&used.named_slots) {
+                    for child in meter.each(&slot_fill.nodes) {
+                        node_stack.push(child);
+                    }
+                }
             }
             ViewNode::For(loop_node) => {
                 for child in meter.each(&loop_node.row.children) {
                     node_stack.push(child);
+                }
+                for slot_fill in meter.each(&loop_node.row.named_slots) {
+                    for child in meter.each(&slot_fill.nodes) {
+                        node_stack.push(child);
+                    }
                 }
                 for child in meter.each(&loop_node.body) {
                     node_stack.push(child);
@@ -5423,7 +5478,11 @@ fn view_uses_luau_haptics(nodes: &[ViewNode], meter: &Meter) -> bool {
                     node_stack.push(&case.shows);
                 }
             }
-            ViewNode::Children { .. } => {}
+            ViewNode::Children { fallback, .. } => {
+                for child in meter.each(fallback) {
+                    node_stack.push(child);
+                }
+            }
         }
     }
     false
@@ -5647,8 +5706,10 @@ fn use_uses_device_supports_haptics<'a>(
         scheme: _,
         server: _,
         children,
+        named_slots,
         slot_fill,
         slot_target: _,
+        named_slot_targets: _,
         placement_carrier: _,
     } = used;
     if fills_use_device_supports_haptics(fills, device_shape, meter)
@@ -5664,6 +5725,11 @@ fn use_uses_device_supports_haptics<'a>(
     }
     for child in meter.each(children) {
         node_stack.push(child);
+    }
+    for slot_fill in meter.each(named_slots) {
+        for child in meter.each(&slot_fill.nodes) {
+            node_stack.push(child);
+        }
     }
     false
 }
@@ -6336,6 +6402,11 @@ fn haptic_prepare_analysis<'p>(program: &'p Checked, meter: &Meter) -> (Vec<Vec<
             }
             for child in meter.each(&used.children) {
                 stack.push(child);
+            }
+            for slot_fill in meter.each(&used.named_slots) {
+                for child in meter.each(&slot_fill.nodes) {
+                    stack.push(child);
+                }
             }
         };
         let mut stack: Vec<&'p ViewNode> = Vec::new();

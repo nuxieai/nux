@@ -1596,4 +1596,114 @@ component Earth
     clean(&[("main.pr", main), ("scripts/globe.luau", luau)]);
 }
 
+#[test]
+fn named_slots_refusals_cover_all_diagnostics() {
+    let shell = |body: &str| {
+        format!(
+            r#"routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+{body}
+"#
+        )
+    };
+
+    // 1. `slot.twice` (named and unnamed)
+    let dup_named = shell("component Card\n  slot leading\n  slot leading\n  view\n    children leading\ncomponent Home\n  view\n    Card");
+    refused_nth(&dup_named, "slot.twice", "slot leading", 1);
+
+    let dup_unnamed = shell("component Card\n  slot\n  slot\n  view\n    children\ncomponent Home\n  view\n    Card");
+    refused_nth(&dup_unnamed, "slot.twice", "slot", 1);
+
+    // 2. `slot.name_conflict` (either order)
+    let conflict_prop_first = shell("component Card\n  props\n    badge: string = \"\"\n  slot badge\n  view\n    text badge\ncomponent Home\n  view\n    Card");
+    refused_nth(&conflict_prop_first, "slot.name_conflict", "badge", 1);
+
+    let conflict_slot_first = shell("component Card\n  slot badge\n  props\n    badge: string = \"\"\n  view\n    text badge\ncomponent Home\n  view\n    Card");
+    refused(&conflict_slot_first, "slot.name_conflict", "badge");
+
+    // 3. `view.children_no_slot` & `view.children_twice`
+    let missing_named = shell("component Card\n  slot\n  view\n    children leading\ncomponent Home\n  view\n    Card");
+    refused(&missing_named, "view.children_no_slot", "children");
+
+    let twice_same_branch = shell("component Card\n  slot leading\n  view\n    row\n      children leading\n      children leading\ncomponent Home\n  view\n    Card");
+    refused_nth(&twice_same_branch, "view.children_twice", "children leading", 1);
+
+    let exclusive_branches = shell("component Card\n  props\n    compact: boolean = false\n  slot leading\n  view\n    if compact\n      children leading\n    else\n      row\n        children leading\ncomponent Home\n  view\n    Card\n      slot leading\n        text \"Icon\"");
+    clean(&[("main.pr", &exclusive_branches)]);
+
+    // 4. `view.slot_unknown`, `view.slot_twice`, `view.slot_outside_use`
+    let unknown_use_slot = shell("component Card\n  slot leading\n  view\n    children leading\ncomponent Home\n  view\n    Card\n      slot badge\n        text \"New\"");
+    refused(&unknown_use_slot, "view.slot_unknown", "badge");
+
+    let slot_twice_use = shell("component Card\n  slot leading\n  view\n    children leading\ncomponent Home\n  view\n    Card\n      slot leading\n        text \"A\"\n      slot leading\n        text \"B\"");
+    refused_nth(&slot_twice_use, "view.slot_twice", "slot leading", 2);
+
+    let slot_outside = shell("component Home\n  view\n    column\n      slot leading\n        text \"Nope\"");
+    refused(&slot_outside, "view.slot_outside_use", "slot");
+
+    // 5. Top-down per-slot `button.unnamed` (sibling slot, fallback, override,
+    //    nested fallback slots, bare & nested empty forwarding, partial sibling fill,
+    //    and button inside an overridden fallback).
+    let unnamed_wrong_slot = shell("component ActionCard\n  props\n    go: action\n  slot caption\n  slot hint\n  view\n    column\n      button press=go\n        children caption\n      children hint\ncomponent Home\n  state n = 0\n  action noop\n    n = n + 1\n  view\n    ActionCard(go=noop)\n      slot hint\n        text \"Helper\"");
+    refused(&unnamed_wrong_slot, "button.unnamed", "ActionCard(go=noop)");
+
+    let named_via_fallback = shell("component ActionCard\n  props\n    go: action\n  slot caption\n  view\n    button press=go\n      children caption\n        text \"Buy\"\ncomponent Home\n  state n = 0\n  action noop\n    n = n + 1\n  view\n    ActionCard(go=noop)");
+    clean(&[("main.pr", &named_via_fallback)]);
+
+    let fallback_overridden_empty = shell("component ActionCard\n  props\n    go: action\n  slot caption\n  view\n    button press=go\n      children caption\n        text \"Buy\"\ncomponent Home\n  state n = 0\n  action noop\n    n = n + 1\n  view\n    ActionCard(go=noop)\n      slot caption\n        box");
+    refused(&fallback_overridden_empty, "button.unnamed", "ActionCard(go=noop)");
+
+    let nested_fb_both_omitted = shell("component ActionCard\n  props\n    go: action\n  slot caption\n  slot alt\n  view\n    button press=go\n      children caption\n        children alt\ncomponent Home\n  state n = 0\n  action noop\n    n = n + 1\n  view\n    ActionCard(go=noop)");
+    refused(&nested_fb_both_omitted, "button.unnamed", "ActionCard(go=noop)");
+
+    let nested_fb_alt_ok = shell("component ActionCard\n  props\n    go: action\n  slot caption\n  slot alt\n  view\n    button press=go\n      children caption\n        children alt\ncomponent Home\n  state n = 0\n  action noop\n    n = n + 1\n  view\n    ActionCard(go=noop)\n      slot alt\n        text \"FallbackAlt\"");
+    clean(&[("main.pr", &nested_fb_alt_ok)]);
+
+    let nested_fwd_preserves_fb = shell("component Inner\n  props\n    go: action\n  slot caption\n  view\n    button press=go\n      children caption\n        text \"Buy\"\ncomponent Wrap\n  props\n    go: action\n  slot a\n  slot b\n  view\n    Inner(go=go)\n      slot caption\n        children a\n          children b\ncomponent Home\n  state n = 0\n  action noop\n    n = n + 1\n  view\n    Wrap(go=noop)");
+    clean(&[("main.pr", &nested_fwd_preserves_fb)]);
+
+    let sibling_partial_empty_refused = shell("component Inner\n  props\n    go: action\n  slot caption\n  view\n    button press=go\n      children caption\n        text \"Buy\"\ncomponent Wrap\n  props\n    go: action\n  slot a\n  slot b\n  view\n    Inner(go=go)\n      slot caption\n        children a\n        children b\ncomponent Home\n  state n = 0\n  action noop\n    n = n + 1\n  view\n    Wrap(go=noop)\n      slot a\n        box");
+    refused(&sibling_partial_empty_refused, "button.unnamed", "Wrap(go=noop)");
+
+    let button_in_overridden_fb_ok = shell("component Card\n  props\n    go: action\n  slot alt\n  slot caption\n  slot backup\n  view\n    children alt\n      button press=go\n        children caption\n          children backup\ncomponent Home\n  state n = 0\n  action noop\n    n = n + 1\n  view\n    Card(go=noop)\n      slot alt\n        text \"Replaced\"");
+    clean(&[("main.pr", &button_in_overridden_fb_ok)]);
+
+    // Nested slotted component calling another slotted button directly (without
+    // forwarding its own slot) must blame the inner use site, not the outer one.
+    let inner_non_forwarded_blame = shell("component IconBtn\n  props\n    go: action\n  slot\n  view\n    button press=go\n      children\ncomponent Card\n  props\n    go: action\n  slot header\n  view\n    column\n      children header\n      IconBtn(go=go)\n        box\ncomponent Home\n  state n = 0\n  action noop\n    n = n + 1\n  view\n    Card(go=noop)\n      slot header\n        text \"Title\"");
+    refused(&inner_non_forwarded_blame, "button.unnamed", "IconBtn(go=go)");
+
+    // 6. Per-slot `for.in_stack` (including through forwarded fallback)
+    let stack_named_column_default_ok = shell("component SplitLayout\n  slot\n  slot overlay\n  view\n    column\n      stack\n        children overlay\n      column\n        children\ncomponent Home\n  state items: string[] = [\"a\", \"b\"]\n  view\n    SplitLayout\n      for item in items key=item\n        text item");
+    clean(&[("main.pr", &stack_named_column_default_ok)]);
+
+    let stack_named_for_refused = shell("component SplitLayout\n  slot\n  slot overlay\n  view\n    column\n      stack\n        children overlay\n      column\n        children\ncomponent Home\n  state items: string[] = [\"a\", \"b\"]\n  view\n    SplitLayout\n      slot overlay\n        for item in items key=item\n          text item");
+    refused(&stack_named_for_refused, "for.in_stack", "for item");
+
+    let fwd_fallback_for_in_stack = shell("component InnerStack\n  slot overlay\n  view\n    stack\n      children overlay\ncomponent OuterWrap\n  slot content\n  state items: string[] = [\"a\", \"b\"]\n  view\n    InnerStack\n      slot overlay\n        children content\n          for item in items key=item\n            text item\ncomponent Home\n  view\n    OuterWrap");
+    refused(&fwd_fallback_for_in_stack, "for.in_stack", "for item");
+
+    // 7. `transferable.slot`
+    let xfer_named = shell("component Card transferable\n  slot badge\n  view\n    column\n      children badge\ncomponent Home\n  view\n    Card");
+    refused(&xfer_named, "transferable.slot", "slot badge");
+
+    let xfer_fallback = shell("component Card transferable\n  slot\n  view\n    column\n      children\n        text \"Fallback\"\ncomponent Home\n  view\n    Card");
+    refused(&xfer_fallback, "transferable.slot", "children");
+
+    let xfer_forward_enhanced = shell("component Inner\n  slot\n  view\n    column\n      children\n        text \"FB\"\ncomponent Outer transferable\n  slot\n  view\n    Inner\n      children\ncomponent Home\n  view\n    Outer");
+    refused_nth(&xfer_forward_enhanced, "transferable.slot", "Inner", 1);
+}
+
 

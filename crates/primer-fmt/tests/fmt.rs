@@ -1398,3 +1398,43 @@ component App
         "expected canonical base/max order even when line wraps:\n{formatted}"
     );
 }
+
+#[test]
+fn formats_named_slots_and_fallbacks_idempotently() {
+    let src = "\
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Card
+  slot leading
+  slot badge
+  view
+    column
+      children leading
+        text \"Fallback\"
+      children badge
+
+component Home
+  view
+    Card
+      slot leading
+        text \"Lead\"
+      slot badge
+        text \"Pro\"
+";
+    let formatted = assert_idempotent_and_compile_equivalent(src);
+    assert!(formatted.contains("  slot leading\n  slot badge\n"));
+    assert!(formatted.contains("      children leading\n        text \"Fallback\"\n"));
+    assert!(formatted.contains("      slot leading\n        text \"Lead\"\n"));
+}

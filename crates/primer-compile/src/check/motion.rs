@@ -2872,7 +2872,12 @@ impl<'a> Checker<'a> {
                         self.collect_anchors(file, core::slice::from_ref(&case.shows), declared);
                     }
                 }
-                ViewNode::Use(_) | ViewNode::For(_) | ViewNode::Children { .. } => {}
+                ViewNode::Use(_) | ViewNode::For(_) => {}
+                ViewNode::Children { fallback, .. } => {
+                    if !fallback.is_empty() {
+                        self.collect_anchors(file, fallback, declared);
+                    }
+                }
             }
         }
     }
@@ -2912,15 +2917,31 @@ impl<'a> Checker<'a> {
                     if !used.children.is_empty() {
                         self.anchors_in(file, &mut used.children);
                     }
+                    for slot_fill in self.meter.each(used.named_slots.iter_mut()) {
+                        if !slot_fill.nodes.is_empty() {
+                            self.anchors_in(file, &mut slot_fill.nodes);
+                        }
+                    }
                 }
                 ViewNode::For(row) => {
                     if row.inline {
                         self.anchors_in(file, &mut row.body);
-                    } else if !row.row.children.is_empty() {
-                        self.anchors_in(file, &mut row.row.children);
+                    } else {
+                        if !row.row.children.is_empty() {
+                            self.anchors_in(file, &mut row.row.children);
+                        }
+                        for slot_fill in self.meter.each(row.row.named_slots.iter_mut()) {
+                            if !slot_fill.nodes.is_empty() {
+                                self.anchors_in(file, &mut slot_fill.nodes);
+                            }
+                        }
                     }
                 }
-                ViewNode::Children { .. } => {}
+                ViewNode::Children { fallback, .. } => {
+                    if !fallback.is_empty() {
+                        self.resolve_overlays(file, fallback, declared);
+                    }
+                }
             }
         }
     }
@@ -2977,7 +2998,12 @@ impl<'a> Checker<'a> {
                         self.collect_scroll_timelines(file, core::slice::from_ref(&case.shows), declared);
                     }
                 }
-                ViewNode::Use(_) | ViewNode::For(_) | ViewNode::Children { .. } => {}
+                ViewNode::Use(_) | ViewNode::For(_) => {}
+                ViewNode::Children { fallback, .. } => {
+                    if !fallback.is_empty() {
+                        self.collect_scroll_timelines(file, fallback, declared);
+                    }
+                }
             }
         }
     }
@@ -3007,15 +3033,31 @@ impl<'a> Checker<'a> {
                     if !used.children.is_empty() {
                         self.scroll_timelines_in(file, &mut used.children);
                     }
+                    for slot_fill in self.meter.each(used.named_slots.iter_mut()) {
+                        if !slot_fill.nodes.is_empty() {
+                            self.scroll_timelines_in(file, &mut slot_fill.nodes);
+                        }
+                    }
                 }
                 ViewNode::For(row) => {
                     if row.inline {
                         self.scroll_timelines_in(file, &mut row.body);
-                    } else if !row.row.children.is_empty() {
-                        self.scroll_timelines_in(file, &mut row.row.children);
+                    } else {
+                        if !row.row.children.is_empty() {
+                            self.scroll_timelines_in(file, &mut row.row.children);
+                        }
+                        for slot_fill in self.meter.each(row.row.named_slots.iter_mut()) {
+                            if !slot_fill.nodes.is_empty() {
+                                self.scroll_timelines_in(file, &mut slot_fill.nodes);
+                            }
+                        }
                     }
                 }
-                ViewNode::Children { .. } => {}
+                ViewNode::Children { fallback, .. } => {
+                    if !fallback.is_empty() {
+                        self.resolve_scroll_timelines(file, fallback, declared);
+                    }
+                }
             }
         }
     }
