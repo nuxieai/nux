@@ -108,7 +108,8 @@ impl<'a> Checker<'a> {
     pub(super) fn views(&mut self) {
         self.styles();
         for component in self.meter.each(0..self.components.len()) {
-            let Some(nodes) = self.components.get(component).and_then(|info| info.view_syntax) else { continue };
+            let Some((file, comp_span, nodes)) = self.components.get(component).and_then(|info| Some((info.file, info.syntax.span, info.view_syntax?))) else { continue };
+            self.meter.note_span(file, comp_span);
             let mut named = Named::new();
             self.view_holder = None;
             self.view_parents.clear();
@@ -1810,6 +1811,9 @@ impl<'a> Checker<'a> {
     /// read. A pin on an element whose parent is not a `stack` is refused
     /// (`pin.outside_stack`).
     fn element(&mut self, component: usize, element: &'a syn::Element, stack: bool, is_root: bool, multi_root: bool, named: &mut Named<'a>, out: &mut Vec<ViewNode>) {
+        if let Some(info) = self.components.get(component) {
+            self.meter.note_span(info.file, element.span);
+        }
         let Some(CheckedElement { file, tag, is_run, paragraph, words_and_runs, mut refused_shown, inherited, mut decl }) =
             self.element_before_children(component, element, stack, is_root, multi_root, named, out)
         else {
@@ -4064,7 +4068,16 @@ impl<'a> Checker<'a> {
         let tag = element.tag.text.as_str();
         let cx = self.cx(Site::Component(component));
         match self.find(&cx, tag, Space::Value) {
-            Found::Item(Item::Component(used)) => return Some(used),
+            Found::Item(Item::Component(used)) => {
+                self.record_ref(
+                    file,
+                    element.tag.span,
+                    crate::refs::SymbolId::Component(ComponentId(used)),
+                    crate::refs::RefKind::Construct,
+                    Some(tag),
+                );
+                return Some(used);
+            }
             Found::Item(Item::Broken) => {}
             Found::Nothing if self.refused_may_declare(&cx, tag) => {}
             Found::Nothing if self.foreign(file, tag, || crate::foreign::tag(tag, element.tag.span)) => {}
@@ -4265,6 +4278,13 @@ impl<'a> Checker<'a> {
                     self.preview_other_file(file, at, tag, used, decl_file);
                     return None;
                 }
+                self.record_ref(
+                    file,
+                    at,
+                    crate::refs::SymbolId::Component(ComponentId(used)),
+                    crate::refs::RefKind::Construct,
+                    Some(tag),
+                );
                 used
             }
             Found::Item(Item::Broken) => return None,

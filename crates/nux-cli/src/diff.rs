@@ -140,37 +140,48 @@ fn asked(args: &[OsString]) -> Result<Asked, Said> {
     })
 }
 
-enum CheckFolderOutcome {
-    Checked(primer_compile::checked::Checked),
-    Refused(String),
+pub(crate) struct CheckedFolder {
+    pub(crate) checked: primer_compile::checked::Checked,
+    pub(crate) files: Vec<(String, String)>,
+    pub(crate) library_files: Vec<(String, String)>,
+}
+
+pub(crate) enum FolderCheckOutcome {
+    Checked(CheckedFolder),
+    Refused {
+        refused: primer_compile::refusals::Refused,
+        files: Vec<(String, String)>,
+        library_files: Vec<(String, String)>,
+    },
     CommandError(Vec<Said>),
 }
 
-fn check_folder(
+pub(crate) fn check_folder_with_refs(
     folder: &Path,
     root_override: Option<&str>,
     cli_libs: &[(String, PathBuf)],
     platform: Option<TargetPlatform>,
-    json: bool,
-) -> CheckFolderOutcome {
+    collect_refs: bool,
+    command_label: &str,
+) -> FolderCheckOutcome {
     if let Err(said) = ensure_folder(folder) {
-        return CheckFolderOutcome::CommandError(vec![said]);
+        return FolderCheckOutcome::CommandError(vec![said]);
     }
     let config = match load_project_config(folder) {
         Ok(cfg) => cfg,
-        Err(said) => return CheckFolderOutcome::CommandError(vec![said]),
+        Err(said) => return FolderCheckOutcome::CommandError(vec![said]),
     };
     if config.as_ref().is_some_and(|c| c.kind == ProjectKind::Lib) {
-        return CheckFolderOutcome::CommandError(vec![Said::about_line(
+        return FolderCheckOutcome::CommandError(vec![Said::about_line(
             &said::BAD_VALUE,
-            "`nux diff` runs on `[app]` folders, not `[lib]` packages".to_owned(),
+            format!("`{command_label}` runs on `[app]` folders, not `[lib]` packages"),
         )]);
     }
     let catalog = match &config {
         Some(cfg) => match cfg.resolve_catalog(platform) {
             Ok(catalog) => catalog,
             Err(msg) => {
-                return CheckFolderOutcome::CommandError(vec![Said::about_line(
+                return FolderCheckOutcome::CommandError(vec![Said::about_line(
                     &said::BAD_VALUE,
                     msg,
                 )]);
@@ -185,11 +196,11 @@ fn check_folder(
     let allow_hatches = config.as_ref().is_some_and(|c| c.host_hatches);
     let libraries = match load_external_libraries(folder, config.as_ref(), cli_libs) {
         Ok(libraries) => libraries,
-        Err(said) => return CheckFolderOutcome::CommandError(said),
+        Err(said) => return FolderCheckOutcome::CommandError(said),
     };
     let loaded = match load_excluding(folder, &libraries.excluded_dirs) {
         Ok(loaded) => loaded,
-        Err(said) => return CheckFolderOutcome::CommandError(said),
+        Err(said) => return FolderCheckOutcome::CommandError(said),
     };
     let host_modules: Vec<String> = config
         .as_ref()
@@ -239,6 +250,7 @@ fn check_folder(
         host_modules: &module_tags,
     };
 
+    let library_files = libraries.module_texts();
     match check_with_options(
         &handed,
         CheckOptions {
@@ -256,16 +268,42 @@ fn check_folder(
             collect_redundant_some: false,
             library_package: None,
             library_exports: None,
+            collect_refs,
         },
         &root_name,
     ) {
-        Ok(checked) => CheckFolderOutcome::Checked(checked),
-        Err(refused) => {
-            let lib_files = libraries.module_texts();
-            let all_files: Vec<(&str, &str)> = loaded
-                .files
+        Ok(checked) => FolderCheckOutcome::Checked(CheckedFolder {
+            checked,
+            files: loaded.files,
+            library_files,
+        }),
+        Err(refused) => FolderCheckOutcome::Refused {
+            refused,
+            files: loaded.files,
+            library_files,
+        },
+    }
+}
+
+enum CheckFolderOutcome {
+    Checked(primer_compile::checked::Checked),
+    Refused(String),
+    CommandError(Vec<Said>),
+}
+
+fn check_folder(
+    folder: &Path,
+    root_override: Option<&str>,
+    cli_libs: &[(String, PathBuf)],
+    platform: Option<TargetPlatform>,
+    json: bool,
+) -> CheckFolderOutcome {
+    match check_folder_with_refs(folder, root_override, cli_libs, platform, false, "nux diff") {
+        FolderCheckOutcome::Checked(done) => CheckFolderOutcome::Checked(done.checked),
+        FolderCheckOutcome::Refused { refused, files, library_files } => {
+            let all_files: Vec<(&str, &str)> = files
                 .iter()
-                .chain(lib_files.iter())
+                .chain(library_files.iter())
                 .map(|(path, text)| (path.as_str(), text.as_str()))
                 .collect();
             let text = if json {
@@ -275,6 +313,7 @@ fn check_folder(
             };
             CheckFolderOutcome::Refused(text)
         }
+        FolderCheckOutcome::CommandError(said) => CheckFolderOutcome::CommandError(said),
     }
 }
 

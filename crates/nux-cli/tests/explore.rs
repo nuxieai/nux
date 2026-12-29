@@ -373,3 +373,279 @@ test "home route opens"
     let _ = fs::remove_dir_all(&warn_dir);
     let _ = fs::remove_dir_all(&info_dir);
 }
+
+#[test]
+fn check_full_json_unified_report_blocking_formatting_explore_takes_and_against() {
+    // 1. Invalid source: compile fails -> stories/takes/explore/diff are "blocked",
+    //    while format STILL runs in memory without modifying disk.
+    let bad_dir = temp_dir("full-bad");
+    let bad_src = "component App\n  state x   =   unknown_var\n";
+    fs::write(bad_dir.join("main.pr"), bad_src).unwrap();
+    let bad_str = bad_dir.to_str().unwrap();
+
+    let (code, bad_out) = run_args(&["check", bad_str, "--full", "--json"]);
+    assert_eq!(code, REFUSED, "invalid source under --full must exit 1:\n{bad_out}");
+    let bad_json: serde_json::Value = serde_json::from_str(&bad_out).expect("valid JSON");
+    assert_eq!(bad_json["report_version"].as_u64(), Some(1));
+    assert_eq!(bad_json["plan_format_version"].as_u64(), Some(u64::from(primer_plan::PLAN_FORMAT_VERSION)));
+    assert_eq!(bad_json["input_digest"].as_str().map(str::len), Some(64));
+    assert_eq!(bad_json["ok"].as_bool(), Some(false));
+    assert_eq!(bad_json["exit_code"].as_i64(), Some(1));
+    assert_eq!(bad_json["stages"]["compile"]["status"].as_str(), Some("failed"));
+    assert_eq!(bad_json["stages"]["format"]["status"].as_str(), Some("failed"));
+    assert_eq!(bad_json["stages"]["format"]["files_scanned"].as_u64(), Some(1));
+    assert_eq!(bad_json["stages"]["stories"]["status"].as_str(), Some("blocked"));
+    assert_eq!(bad_json["stages"]["takes"]["status"].as_str(), Some("blocked"));
+    assert_eq!(bad_json["stages"]["explore"]["status"].as_str(), Some("blocked"));
+    assert_eq!(bad_json["stages"]["diff"]["status"].as_str(), Some("blocked"));
+    assert!(bad_json["advisories"]["independent_server_reads"].is_array());
+    assert_eq!(
+        fs::read_to_string(bad_dir.join("main.pr")).unwrap(),
+        bad_src,
+        "--full must never write to disk"
+    );
+
+    // 2. Green program with 1 story + 1 take + explore finding (silent mutation failure).
+    let base_main = "\
+shape Reply
+  ok: boolean
+
+send ping(): Reply  needs client
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  mutation res: Reply then on_done
+  state done = false
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path(\"home\"))
+
+  action go
+    if not pending(res)
+      send res = ping()
+
+  action on_done(r: Reply)
+    done = r.ok
+
+  view
+    for e in stack(nav) key=e.id
+      Home(busy=pending(res), done=done, go=go)
+
+component Home
+  props
+    busy: boolean
+    done: boolean
+    go: action
+
+  view
+    column
+      text `${done ? \"yes\" : \"no\"}` id=\"done\"
+      button id=\"go\" disabled=busy press=go
+        text \"Go\"
+
+take opening
+  event opened
+  expect route home
+";
+    let base_test = "\
+test \"ping succeeds\"
+  event opened
+  tap \"go\"
+  ping answers ok=true
+  expect state done == true
+";
+    // Format canonically first so format stage is clean.
+    let fmt_main = primer_fmt::format_source(base_main);
+    let fmt_test = primer_fmt::format_source(base_test);
+
+    let app_dir = temp_dir("full-green");
+    fs::write(app_dir.join("main.pr"), &fmt_main).unwrap();
+    fs::write(app_dir.join("main.test.pr"), &fmt_test).unwrap();
+    let app_str = app_dir.to_str().unwrap();
+
+    // 2a. Default strictness: explore finds silent_transport_failure, but exit is 0!
+    //     Stories and takes are strictly partitioned (1 story + 1 take, never double-counted).
+    let (code, green_out) = run_args(&["check", app_str, "--full", "--json"]);
+    assert_eq!(code, CLEAN, "default --full must exit 0 on explore-only findings:\n{green_out}");
+    let green_json: serde_json::Value = serde_json::from_str(&green_out).expect("valid JSON");
+    assert_eq!(green_json["ok"].as_bool(), Some(true));
+    assert_eq!(green_json["exit_code"].as_i64(), Some(0));
+    assert_eq!(green_json["strictness"].as_str(), Some("default"));
+    assert_eq!(green_json["stages"]["compile"]["status"].as_str(), Some("clean"));
+    assert_eq!(green_json["stages"]["format"]["status"].as_str(), Some("clean"));
+    assert_eq!(green_json["stages"]["stories"]["status"].as_str(), Some("clean"));
+    assert_eq!(green_json["stages"]["stories"]["total"].as_u64(), Some(1));
+    assert_eq!(green_json["stages"]["stories"]["passed"].as_u64(), Some(1));
+    assert_eq!(green_json["stages"]["takes"]["status"].as_str(), Some("clean"));
+    assert_eq!(green_json["stages"]["takes"]["total"].as_u64(), Some(1));
+    assert_eq!(green_json["stages"]["takes"]["passed"].as_u64(), Some(1));
+    assert_eq!(green_json["stages"]["diff"]["status"].as_str(), Some("omitted"));
+    assert!(
+        !green_json["stages"]["explore"]["findings"].as_array().unwrap().is_empty(),
+        "expected explore finding:\n{green_out}"
+    );
+    assert!(
+        !green_json["stages"]["explore"]["grouped_findings"].as_array().unwrap().is_empty(),
+        "expected grouped_findings:\n{green_out}"
+    );
+
+    // 2b. `--fail-on-explore` turns explore findings into exit 1.
+    let (code, strict_out) = run_args(&["check", app_str, "--full", "--fail-on-explore", "--json"]);
+    assert_eq!(code, REFUSED, "--fail-on-explore must exit 1:\n{strict_out}");
+    let strict_json: serde_json::Value = serde_json::from_str(&strict_out).expect("valid JSON");
+    assert_eq!(strict_json["strictness"].as_str(), Some("fail-on-explore"));
+    assert_eq!(strict_json["ok"].as_bool(), Some(false));
+    assert_eq!(strict_json["stages"]["explore"]["status"].as_str(), Some("failed"));
+
+    // 2c. `--max-branches 1` triggers truncated explore status.
+    let (code, trunc_out) = run_args(&["check", app_str, "--full", "--max-branches", "1", "--json"]);
+    assert_eq!(code, CLEAN, "default strictness with truncated explore exits 0:\n{trunc_out}");
+    let trunc_json: serde_json::Value = serde_json::from_str(&trunc_out).expect("valid JSON");
+    assert_eq!(trunc_json["stages"]["explore"]["status"].as_str(), Some("truncated"));
+    assert_eq!(trunc_json["stages"]["explore"]["truncated"].as_bool(), Some(true));
+
+    // 3. Unformatted source fails `format` stage with exit 1 while leaving disk untouched.
+    let unfmt_dir = temp_dir("full-unfmt");
+    let unfmt_src = fmt_main.replace("  state done = false", "  state done   =   false");
+    fs::write(unfmt_dir.join("main.pr"), &unfmt_src).unwrap();
+    fs::write(unfmt_dir.join("main.test.pr"), &fmt_test).unwrap();
+    let unfmt_str = unfmt_dir.to_str().unwrap();
+
+    let (code, unfmt_out) = run_args(&["check", unfmt_str, "--full", "--json"]);
+    assert_eq!(code, REFUSED, "unformatted source under --full must exit 1:\n{unfmt_out}");
+    let unfmt_json: serde_json::Value = serde_json::from_str(&unfmt_out).expect("valid JSON");
+    assert_eq!(unfmt_json["stages"]["compile"]["status"].as_str(), Some("clean"));
+    assert_eq!(unfmt_json["stages"]["format"]["status"].as_str(), Some("failed"));
+    assert_eq!(unfmt_json["stages"]["format"]["files_changed"].as_u64(), Some(1));
+    assert_eq!(
+        fs::read_to_string(unfmt_dir.join("main.pr")).unwrap(),
+        unfmt_src,
+        "--full format check must be strictly read-only"
+    );
+
+    // 4. `--against <baseline>` cases:
+    // 4a. Missing baseline -> diff.status == "failed", exit 2.
+    let missing_path = app_dir.join("does-not-exist-baseline");
+    let (code, miss_out) = run_args(&[
+        "check",
+        app_str,
+        "--full",
+        "--against",
+        missing_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code, WRONG, "missing --against baseline must exit 2:\n{miss_out}");
+    let miss_json: serde_json::Value = serde_json::from_str(&miss_out).expect("valid JSON");
+    assert_eq!(miss_json["stages"]["diff"]["status"].as_str(), Some("failed"));
+    assert_eq!(miss_json["stages"]["diff"]["error"]["kind"].as_str(), Some("command"));
+    assert_eq!(miss_json["exit_code"].as_i64(), Some(2));
+
+    // 4b. Uncompilable baseline -> diff.status == "failed", exit 1.
+    let (code, bad_base_out) = run_args(&[
+        "check",
+        app_str,
+        "--full",
+        "--against",
+        bad_str,
+        "--json",
+    ]);
+    assert_eq!(code, REFUSED, "uncompilable --against baseline must exit 1:\n{bad_base_out}");
+    let bad_base_json: serde_json::Value = serde_json::from_str(&bad_base_out).expect("valid JSON");
+    assert_eq!(bad_base_json["stages"]["diff"]["status"].as_str(), Some("failed"));
+    assert_eq!(bad_base_json["stages"]["diff"]["error"]["kind"].as_str(), Some("compile_refused"));
+
+    // 4c. Identical baseline -> diff.status == "clean".
+    let (code, same_out) = run_args(&[
+        "check",
+        app_str,
+        "--full",
+        "--against",
+        app_str,
+        "--json",
+    ]);
+    assert_eq!(code, CLEAN, "identical baseline must exit 0:\n{same_out}");
+    let same_json: serde_json::Value = serde_json::from_str(&same_out).expect("valid JSON");
+    assert_eq!(same_json["stages"]["diff"]["status"].as_str(), Some("clean"));
+
+    // 4d. Changed capability baseline -> diff.status == "changed" with semantic_diff entries!
+    let base_v1_dir = temp_dir("full-base-v1");
+    let v1_main = primer_fmt::format_source(
+        "\
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  state done = false
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path(\"home\"))
+
+  action go
+    done = true
+
+  view
+    for e in stack(nav) key=e.id
+      Home(busy=false, done=done, go=go)
+
+component Home
+  props
+    busy: boolean
+    done: boolean
+    go: action
+
+  view
+    column
+      text `${done ? \"yes\" : \"no\"}` id=\"done\"
+      button id=\"go\" disabled=busy press=go
+        text \"Go\"
+",
+    );
+    fs::write(base_v1_dir.join("main.pr"), &v1_main).unwrap();
+    let (code, chg_out) = run_args(&[
+        "check",
+        app_str,
+        "--full",
+        "--against",
+        base_v1_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code, CLEAN, "changed capability diff exits 0:\n{chg_out}");
+    let chg_json: serde_json::Value = serde_json::from_str(&chg_out).expect("valid JSON");
+    assert_eq!(chg_json["stages"]["diff"]["status"].as_str(), Some("changed"));
+    assert!(
+        !chg_json["stages"]["diff"]["semantic_diff"]["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "expected changed semantic_diff entries:\n{chg_out}"
+    );
+
+    // 5. Orphan flags without `--full` exit 2, and default `nux check --json` stays unchanged.
+    let (code, _) = run_args(&["check", app_str, "--against", app_str]);
+    assert_eq!(code, WRONG, "--against without --full must exit 2");
+    let (code, _) = run_args(&["check", app_str, "--fail-on-explore"]);
+    assert_eq!(code, WRONG, "--fail-on-explore without --full must exit 2");
+
+    let (code, plain_out) = run_args(&["check", app_str, "--json"]);
+    assert_eq!(code, CLEAN, "plain nux check --json must remain unchanged:\n{plain_out}");
+    let plain_json: serde_json::Value = serde_json::from_str(&plain_out).expect("valid JSON");
+    assert!(plain_json.get("report_version").is_none(), "plain check JSON must stay legacy schema");
+    assert_eq!(plain_json["stage"].as_str(), Some("written"));
+
+    let _ = fs::remove_dir_all(&bad_dir);
+    let _ = fs::remove_dir_all(&app_dir);
+    let _ = fs::remove_dir_all(&unfmt_dir);
+    let _ = fs::remove_dir_all(&base_v1_dir);
+}

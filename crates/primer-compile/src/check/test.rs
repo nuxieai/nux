@@ -277,6 +277,11 @@ impl<'a> Checker<'a> {
             // and the lines that set what the test starts with, come before
             // it.
             let mut started = false;
+            self.in_test_ref_kind = Some(if is_take {
+                crate::refs::RefKind::TakeRef
+            } else {
+                crate::refs::RefKind::StoryRef
+            });
             let mut take_now_ms: i64 = 0;
             for (at, step) in self.meter.each(raw_steps.iter().enumerate()) {
                 // Whether this line comes before the test's first step as
@@ -320,6 +325,7 @@ impl<'a> Checker<'a> {
                     steps.push(TestStepDecl { span: step.span, does, timing });
                 }
             }
+            self.in_test_ref_kind = None;
             // The test's or take's name, copied once.
             self.meter.charge(name_text.len());
             let name = syn::Text { text: name_text.to_string(), span: name_span };
@@ -2021,6 +2027,13 @@ impl<'a> Checker<'a> {
             self.refuse(file, event.span, ids::TEST_UNKNOWN_EVENT, message, ids::TEST_UNKNOWN_EVENT.remedy());
             return None;
         };
+        self.record_ref(
+            file,
+            event.span,
+            crate::refs::SymbolId::Event(declared),
+            crate::refs::RefKind::StoryRef,
+            Some(&event.text),
+        );
         let before = self.refusals.len();
         let mut cx = self.written_in(site, file);
         let compared = self.compared(&mut cx, root, file, Callee::Event(declared), Comparing::Event, event, fields, &[]);
@@ -4283,6 +4296,13 @@ impl<'a> Checker<'a> {
     fn answers(&mut self, site: Site, file: usize, send: &'a syn::Name, value: Option<&'a syn::Expr>, fields: &'a [syn::Attribute], reach: Reach<'_>) -> Option<TestDoes> {
         let mut cx = self.written_in(site, file);
         let declared = self.answered_send(&cx, send, Some(value), reach)?;
+        self.record_ref(
+            file,
+            send.span,
+            crate::refs::SymbolId::Extern(ExternId(declared)),
+            crate::refs::RefKind::StoryRef,
+            Some(&send.text),
+        );
         let against = self.answer_against(declared)?;
         // One value and fields beside it, to an answer that is not a shape:
         // the fields would be dropped. A shape's answer given a value is
@@ -4368,6 +4388,13 @@ impl<'a> Checker<'a> {
                 strays.push(Stray { at: attribute.name.span, word: &attribute.name.text, kind: ids::TEST_ANSWER_FIELDS, said, pick, fix, listing });
                 continue;
             };
+            self.record_ref(
+                file,
+                attribute.name.span,
+                crate::refs::SymbolId::ShapeField { shape, index: at },
+                crate::refs::RefKind::StoryRef,
+                None,
+            );
             let want = carried.get(at).map_or_else(super::types::poison, |(_, ty)| ty.clone());
             let expected = self.answer_why(declared, shape.0, at);
             let value = self.expr(&mut cx, &attribute.value, Some(Want::new(&want, expected)));
@@ -4588,6 +4615,13 @@ impl<'a> Checker<'a> {
     fn fails(&mut self, site: Site, file: usize, send: &'a syn::Name, code: Option<&'a syn::FailsCode>, fields: &'a [syn::Attribute], reach: Reach<'_>) -> Option<TestDoes> {
         let cx = self.written_in(site, file);
         let declared = self.answered_send(&cx, send, None, reach)?;
+        self.record_ref(
+            file,
+            send.span,
+            crate::refs::SymbolId::Extern(ExternId(declared)),
+            crate::refs::RefKind::StoryRef,
+            Some(&send.text),
+        );
         let before = self.refusals.len();
         let codes = words::FAILURE_CODES;
         let code = match code {
@@ -4706,6 +4740,7 @@ impl<'a> Checker<'a> {
             let Some(syntax) = self.files.get(file).map(|info| info.syntax) else { continue };
             written.extend(self.meter.each(&syntax.tests).filter(|test| starts_with_call(test)).map(|test| (file, test)));
         }
+        self.in_test_ref_kind = Some(crate::refs::RefKind::StoryRef);
         for (file, test) in written { // unmetered: each test was charged as it was gathered
             if !self.test_named(file, test) {
                 continue;
@@ -4714,6 +4749,7 @@ impl<'a> Checker<'a> {
                 self.call_tests.push(checked);
             }
         }
+        self.in_test_ref_kind = None;
     }
 
     /// Where a line of a test that starts with `call`, written in the test
@@ -4740,8 +4776,26 @@ impl<'a> Checker<'a> {
         let syn::Does::Call { send, fields } = &first.does else { return None };
         let mut cx = self.written_in(self.test_site(file, None), file);
         let of = match self.find(&cx, &send.text, Space::Value) {
-            Found::Item(Item::Extern(declared)) if !self.is_source(declared) => crate::checked::StepsOf::Extern(ExternId(declared)),
-            Found::Item(Item::Send(declared)) => crate::checked::StepsOf::Send(SendId(declared)),
+            Found::Item(Item::Extern(declared)) if !self.is_source(declared) => {
+                self.record_ref(
+                    file,
+                    send.span,
+                    crate::refs::SymbolId::Extern(ExternId(declared)),
+                    crate::refs::RefKind::StoryRef,
+                    Some(&send.text),
+                );
+                crate::checked::StepsOf::Extern(ExternId(declared))
+            }
+            Found::Item(Item::Send(declared)) => {
+                self.record_ref(
+                    file,
+                    send.span,
+                    crate::refs::SymbolId::Send(SendId(declared)),
+                    crate::refs::RefKind::StoryRef,
+                    Some(&send.text),
+                );
+                crate::checked::StepsOf::Send(SendId(declared))
+            }
             Found::Item(Item::Broken) => return None,
             found => {
                 let message = format!("`{}` is {}, and `{}` starts the steps beneath a `{}` with `{} {}`", send.text, self.named(&cx, &send.text, found), words::CALL, words::SEND, words::NEEDS, words::SERVER);
@@ -4960,7 +5014,16 @@ impl<'a> Checker<'a> {
     fn expected_owed(&mut self, file: usize, site: Site, action: &'a syn::Name) -> Option<usize> {
         let cx = self.written_in(site, file);
         match self.find(&cx, &action.text, Space::Value) {
-            Found::Member(Member::Action(action)) => Some(action),
+            Found::Member(Member::Action(act)) => {
+                self.record_ref(
+                    file,
+                    action.span,
+                    crate::refs::SymbolId::Action { component: ComponentId(self.root), index: act },
+                    crate::refs::RefKind::StoryRef,
+                    Some(&action.text),
+                );
+                Some(act)
+            }
             Found::Item(Item::Broken) => None,
             Found::Nothing if self.word(&cx, &action.text).is_none() => {
                 // A line of the root the reader refused may be the action.
@@ -5009,7 +5072,16 @@ impl<'a> Checker<'a> {
             return None;
         }
         let declared = match (self.sent_verdict(send.span, &send.text, found, site, reach), found) {
-            (Verdict::Takes, Found::Item(Item::Send(declared))) => declared,
+            (Verdict::Takes, Found::Item(Item::Send(declared))) => {
+                self.record_ref(
+                    file,
+                    send.span,
+                    crate::refs::SymbolId::Send(SendId(declared)),
+                    crate::refs::RefKind::StoryRef,
+                    Some(&send.text),
+                );
+                declared
+            }
             (Verdict::Role(role), _) => {
                 let mut message = self.role_said(&cx, &send.text, found, &role);
                 // A name of no kind of send: the sends that are, in full.
@@ -5090,7 +5162,16 @@ impl<'a> Checker<'a> {
         let before = self.refusals.len();
         let mut cx = self.written_in(site, file);
         let declared = match self.find(&cx, &ext.text, Space::Value) {
-            Found::Item(Item::Extern(declared)) => declared,
+            Found::Item(Item::Extern(declared)) => {
+                self.record_ref(
+                    file,
+                    ext.span,
+                    crate::refs::SymbolId::Extern(ExternId(declared)),
+                    crate::refs::RefKind::StoryRef,
+                    Some(&ext.text),
+                );
+                declared
+            }
             Found::Item(Item::Broken) => return None,
             Found::Nothing if self.word(&cx, &ext.text).is_none() => {
                 let answer = |checker: &mut Self| Unknown::Near(format!("nothing in reach is named `{}`", ext.text), checker.unknown_remedy(&cx, Takes::Extern, &ext.text));
@@ -5794,6 +5875,13 @@ impl<'a> Checker<'a> {
             self.refuse(file, read.span, ids::TEST_SAVED, message, ids::TEST_SAVED.remedy());
             return None;
         };
+        self.record_ref(
+            file,
+            read.span,
+            crate::refs::SymbolId::State { component: ComponentId(root), index },
+            crate::refs::RefKind::StoryRef,
+            Some(name),
+        );
         let info = self.components.get(root)?;
         let (ty, root_file) = (info.state_types.get(index).cloned().flatten()?, info.file);
         let expected = Expected::declared(Set::Expect { read }, root_file, &state.name);
@@ -5914,12 +6002,48 @@ impl<'a> Checker<'a> {
                 self.raise(found);
                 return None;
             }
-            Found::Member(Member::State(index)) => Held::State(index),
-            Found::Member(Member::Derive(index)) => Held::Derive(index),
-            Found::Member(Member::Mutation(index)) => Held::Mutation(index),
+            Found::Member(Member::State(index)) => {
+                self.record_ref(
+                    file,
+                    span,
+                    crate::refs::SymbolId::State { component: ComponentId(root), index },
+                    crate::refs::RefKind::StoryRef,
+                    Some(name),
+                );
+                Held::State(index)
+            }
+            Found::Member(Member::Derive(index)) => {
+                self.record_ref(
+                    file,
+                    span,
+                    crate::refs::SymbolId::Derive { component: ComponentId(root), index },
+                    crate::refs::RefKind::StoryRef,
+                    Some(name),
+                );
+                Held::Derive(index)
+            }
+            Found::Member(Member::Mutation(index)) => {
+                self.record_ref(
+                    file,
+                    span,
+                    crate::refs::SymbolId::Mutation { component: ComponentId(root), index },
+                    crate::refs::RefKind::StoryRef,
+                    Some(name),
+                );
+                Held::Mutation(index)
+            }
             // A count is no answer the root holds: it is read where the
             // program reads it.
-            Found::Member(Member::Read(index)) if !self.is_count_read(root, index) => Held::Read(index),
+            Found::Member(Member::Read(index)) if !self.is_count_read(root, index) => {
+                self.record_ref(
+                    file,
+                    span,
+                    crate::refs::SymbolId::Resource { component: ComponentId(root), index },
+                    crate::refs::RefKind::StoryRef,
+                    Some(name),
+                );
+                Held::Read(index)
+            }
             Found::Item(Item::Broken) => return None,
             Found::Nothing if self.word(cx, name).is_none() => {
                 let answer = |checker: &mut Self| {
@@ -5982,6 +6106,13 @@ impl<'a> Checker<'a> {
                         self.not_in_set(file, field.span, field.span, ids::SHAPE_UNKNOWN_FIELD, message, pick, fix, |checker| checker.fields_listed(shape.0));
                         return None;
                     };
+                    self.record_ref(
+                        file,
+                        field.span,
+                        crate::refs::SymbolId::ShapeField { shape, index },
+                        crate::refs::RefKind::StoryRef,
+                        None,
+                    );
                     ty = self.shapes.get(shape.0).and_then(|info| info.fields.get(index)).map_or_else(poison, |declared| declared.ty.clone());
                     self.meter.charge(field.text.len());
                     path.push(HeldPart::Field { index, name: field.text.clone() });

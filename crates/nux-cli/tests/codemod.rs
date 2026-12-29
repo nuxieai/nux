@@ -607,3 +607,119 @@ component Panel
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn nux_callers_and_rename_handle_shorthand_aliases_disambiguation_and_capture() {
+    let dir = temp_dir("callers-rename");
+    let main_src = "\
+use Badge as Pill from \"./badge\"
+use EggsPage from \"./pages\"
+
+routes nav
+  home \"/\"
+  other \"/other\"
+
+event client started()
+
+component App
+  state flock = 3
+
+  on started
+    begin
+
+  action begin
+    nav = push(nav, path(\"home\"))
+
+  view
+    // keep flock comment intact
+    for e in stack(nav) key=e.id
+      if e.name == \"home\"
+        EggsPage(flock)
+      if e.name == \"other\"
+        Pill(label=\"flock\")
+";
+    let pages_src = "\
+export component EggsPage
+  props
+    flock: number
+  view
+    column
+      text `flock ${flock}`
+      text \"flock\"
+";
+    let badge_src = "\
+export component Badge
+  props
+    label: string
+  view
+    text label
+";
+    fs::write(dir.join("main.pr"), main_src).unwrap();
+    fs::write(dir.join("pages.pr"), pages_src).unwrap();
+    fs::write(dir.join("badge.pr"), badge_src).unwrap();
+    let dir_str = dir.to_str().unwrap();
+
+    // 1. `nux callers` with ambiguous bare `flock` lists candidates and exits 1.
+    let (amb_code, amb_out) = invoke(&["callers", dir_str, "flock", "--json"]);
+    assert_eq!(amb_code, REFUSED, "ambiguous bare selector must exit 1:\n{amb_out}");
+    let amb_json: serde_json::Value = serde_json::from_str(&amb_out).expect("json");
+    assert_eq!(amb_json["error"].as_str(), Some("ambiguous"), "output:\n{amb_out}");
+    assert_eq!(amb_json["candidates"].as_array().map(Vec::len), Some(2));
+
+    // 2. `nux callers` with qualified `EggsPage.flock` returns definition + grouped refs.
+    let (cal_code, cal_out) = invoke(&["callers", dir_str, "EggsPage.flock", "--json"]);
+    assert_eq!(cal_code, CLEAN, "qualified callers must exit 0:\n{cal_out}");
+    let cal_json: serde_json::Value = serde_json::from_str(&cal_out).expect("json");
+    assert_eq!(cal_json["ok"].as_bool(), Some(true));
+    assert_eq!(cal_json["definition"]["qualified_name"].as_str(), Some("EggsPage.flock"));
+    assert_eq!(cal_json["definition"]["kind"].as_str(), Some("prop"));
+    assert!(cal_json["groups"]["prop"].as_array().is_some_and(|a| !a.is_empty()));
+    assert!(cal_json["groups"]["read"].as_array().is_some_and(|a| !a.is_empty()));
+
+    // 3. `nux rename` preview-first (no `--write`): outputs diff and leaves disk untouched!
+    let (prev_code, prev_out) = invoke(&["rename", dir_str, "EggsPage.flock", "egg_count"]);
+    assert_eq!(prev_code, CLEAN, "preview rename must exit 0:\n{prev_out}");
+    assert!(prev_out.contains("EggsPage(egg_count=flock)"), "{prev_out}");
+    assert!(prev_out.contains("Re-run with `--write`"), "{prev_out}");
+    assert_eq!(fs::read_to_string(dir.join("main.pr")).unwrap(), main_src);
+    assert_eq!(fs::read_to_string(dir.join("pages.pr")).unwrap(), pages_src);
+
+    // 4. `nux rename --write --json` renames `EggsPage.flock` -> `egg_count`,
+    //    expanding shorthand prop while preserving comments & unrelated string literals.
+    let (wr_code, wr_out) = invoke(&["rename", dir_str, "EggsPage.flock", "egg_count", "--write", "--json"]);
+    assert_eq!(wr_code, CLEAN, "rename --write must exit 0:\n{wr_out}");
+    let wr_json: serde_json::Value = serde_json::from_str(&wr_out).expect("json");
+    assert_eq!(wr_json["ok"].as_bool(), Some(true));
+    assert_eq!(wr_json["wrote"].as_bool(), Some(true));
+    assert_eq!(wr_json["files_changed"].as_u64(), Some(2));
+    let updated_main = fs::read_to_string(dir.join("main.pr")).unwrap();
+    let updated_pages = fs::read_to_string(dir.join("pages.pr")).unwrap();
+    assert!(updated_main.contains("EggsPage(egg_count=flock)"), "{updated_main}");
+    assert!(updated_main.contains("// keep flock comment intact"), "{updated_main}");
+    assert!(updated_main.contains("Pill(label=\"flock\")"), "{updated_main}");
+    assert!(updated_pages.contains("text `flock ${egg_count}`"), "{updated_pages}");
+    assert!(updated_pages.contains("text \"flock\""), "{updated_pages}");
+
+    // 5. Rename `Badge` -> `Chip` with `--write`: updates `use Badge as Pill` -> `use Chip as Pill`,
+    //    preserving local `Pill(...)` references!
+    let (al_code, al_out) = invoke(&["rename", dir_str, "Badge", "Chip", "--write", "--json"]);
+    assert_eq!(al_code, CLEAN, "rename aliased component must exit 0:\n{al_out}");
+    let al_json: serde_json::Value = serde_json::from_str(&al_out).expect("json");
+    assert_eq!(al_json["preserved_alias_refs"].as_u64(), Some(1));
+    let updated_main2 = fs::read_to_string(dir.join("main.pr")).unwrap();
+    assert!(updated_main2.contains("use Chip as Pill from \"./badge\""), "{updated_main2}");
+    assert!(updated_main2.contains("Pill(label=\"flock\")"), "{updated_main2}");
+
+    // 6. Invalid reserved rename refuses with exit 1 and touches nothing.
+    let (bad_code, bad_out) = invoke(&["rename", dir_str, "App.flock", "if", "--write", "--json"]);
+    assert_eq!(bad_code, REFUSED, "reserved keyword rename must exit 1:\n{bad_out}");
+    let bad_json: serde_json::Value = serde_json::from_str(&bad_out).expect("json");
+    assert_eq!(bad_json["ok"].as_bool(), Some(false));
+    assert_eq!(bad_json["error"].as_str(), Some("invalid_identifier"));
+
+    // 7. Folder compiles cleanly after all renames.
+    let (chk_code, chk_out) = invoke(&["check", dir_str]);
+    assert_eq!(chk_code, CLEAN, "post-rename nux check failed:\n{chk_out}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

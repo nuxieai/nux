@@ -65,11 +65,17 @@ use crate::tested;
 use crate::{CLEAN, JSON, REFUSED, asks_help, json_asked, lossy, usage};
 
 pub(crate) const USAGE: &str = concat!(
-    "  nux check <folder> [--json] [--root <name>] [--filter <pattern>] [--lib <pkg>=<dir>]...
+    "  nux check <folder> [--json] [--full [--against <baseline>] [--fail-on-explore]
+            [--min-severity <error|warning|info>] [--only-mutations]
+            [--max-branches <n>] [--max-depth <n>]]
+            [--root <name>] [--filter <pattern>] [--lib <pkg>=<dir>]...
             [--standalone | --platform <standalone|nuxie>] [--strict-media] [--advisories]
       Compiles every .pr file under the folder, in the folders under it
       too, runs its tests, and prints what the compiler and the tests say:
-      as text, or with --json as one JSON value. Tests are written in test
+      as text, or with --json as one JSON value. Pass --full to run the
+      unified verification report (in-memory format check, single compile,
+      stories, takes, bounded exploration, and optional --against <baseline>
+      semantic diff). Tests are written in test
       files beside the root's file, named like main.test.pr. Use --filter
       <pattern> to run only tests or takes whose name matches the substring
       (case-insensitive). Every other file under the folder is handed in
@@ -137,6 +143,12 @@ pub(crate) const PLATFORM_FLAG: &str = "--platform";
 pub(crate) const STRICT_MEDIA_FLAG: &str = "--strict-media";
 /// Prints non-blocking compiler advisories (such as independent server-read groups) in `nux check`.
 pub(crate) const ADVISORIES_FLAG: &str = "--advisories";
+/// Enables the unified verification report on `nux check`.
+pub(crate) const FULL_FLAG: &str = "--full";
+/// Baseline folder compared against target under `nux check --full`.
+pub(crate) const AGAINST_FLAG: &str = "--against";
+/// Fails `nux check --full` when exploration finds issues at or above `--min-severity`.
+pub(crate) const FAIL_ON_EXPLORE_FLAG: &str = "--fail-on-explore";
 /// Enables bounded deterministic failure-path exploration in `nux test`.
 pub(crate) const EXPLORE_FLAG: &str = "--explore";
 /// Causes `nux test --explore` to exit 1 when any exploration finding at or above `--min-severity` is emitted.
@@ -540,6 +552,7 @@ struct Asked {
     strict_media: bool,
     advisories: bool,
     explore: Option<ExploreConfig>,
+    full: Option<crate::report::FullOptions>,
 }
 
 pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
@@ -643,10 +656,44 @@ fn run_command_with_runner(
         .as_ref()
         .and_then(|c| c.exports.as_ref())
         .map(|map| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+    let root_override = asked.root.clone();
     let root_name = asked
         .root
         .or_else(|| config.and_then(|c| c.root))
         .unwrap_or_else(|| ROOT.to_string());
+    if let Some(full) = asked.full {
+        if is_lib {
+            return said::say(
+                out,
+                asked.json,
+                &[Said::about_line(
+                    &said::BAD_VALUE,
+                    "`nux check --full` runs on an `[app]` folder; run `nux check` to verify a `[lib]` package and its previews".to_owned(),
+                )],
+            );
+        }
+        return crate::report::run_full(
+            loaded,
+            libraries,
+            &asked.folder,
+            &root_name,
+            root_override.as_deref(),
+            &asked.libs,
+            asked.platform,
+            catalog,
+            budget,
+            allow_hatches,
+            &host_modules,
+            &targets,
+            declared_capabilities.as_deref(),
+            asked.json,
+            asked.filter.as_deref(),
+            asked.strict_media,
+            full,
+            runner,
+            out,
+        );
+    }
     let checked = if is_lib {
         let pkg_name = lib_package_name.as_deref().unwrap_or(root_name.as_str());
         compiled_library(
@@ -1521,7 +1568,7 @@ pub(crate) fn unresolved_model3d_standins<'a>(
 /// structurally valid `.glb` containers with corrupt glTF JSON, accessors, or
 /// buffers fail `nux check` immediately, and returns deduplicated geometry and
 /// byte-size metadata for non-blocking 120 Hz budget advisories.
-fn inspect_and_validate_model3d_assets(
+pub(crate) fn inspect_and_validate_model3d_assets(
     folder: &Path,
     libraries: Option<&LoadedLibraries>,
     built: &primer_folder::Built,
@@ -1683,6 +1730,9 @@ fn asked(args: &[OsString], command_name: &str, allow_explore: bool) -> Result<A
     let mut platform_flag: Option<TargetPlatform> = None;
     let mut strict_media = false;
     let mut advisories = false;
+    let mut full_flag = false;
+    let mut against: Option<PathBuf> = None;
+    let mut fail_on_explore = false;
     let mut explore_flag = false;
     let mut strict_explore = false;
     let mut fail_on_truncated = false;
@@ -1708,6 +1758,29 @@ fn asked(args: &[OsString], command_name: &str, allow_explore: bool) -> Result<A
                 return Err(twice(ADVISORIES_FLAG));
             }
             advisories = true;
+        } else if !allow_explore && arg == FULL_FLAG {
+            if full_flag {
+                return Err(twice(FULL_FLAG));
+            }
+            full_flag = true;
+        } else if !allow_explore && arg == AGAINST_FLAG {
+            if against.is_some() {
+                return Err(twice(AGAINST_FLAG));
+            }
+            match rest.next().filter(|value| !is_flag(value)) {
+                Some(value) => against = Some(PathBuf::from(value)),
+                None => {
+                    return Err(Said::about_line(
+                        &said::NO_VALUE,
+                        format!("`{AGAINST_FLAG}` has no baseline folder after it"),
+                    ));
+                }
+            }
+        } else if !allow_explore && arg == FAIL_ON_EXPLORE_FLAG {
+            if fail_on_explore {
+                return Err(twice(FAIL_ON_EXPLORE_FLAG));
+            }
+            fail_on_explore = true;
         } else if allow_explore && arg == EXPLORE_FLAG {
             if explore_flag {
                 return Err(twice(EXPLORE_FLAG));
@@ -1723,12 +1796,12 @@ fn asked(args: &[OsString], command_name: &str, allow_explore: bool) -> Result<A
                 return Err(twice(FAIL_ON_TRUNCATED_FLAG));
             }
             fail_on_truncated = true;
-        } else if allow_explore && arg == ONLY_MUTATIONS_FLAG {
+        } else if arg == ONLY_MUTATIONS_FLAG {
             if only_mutations {
                 return Err(twice(ONLY_MUTATIONS_FLAG));
             }
             only_mutations = true;
-        } else if allow_explore && arg == MIN_SEVERITY_FLAG {
+        } else if arg == MIN_SEVERITY_FLAG {
             if min_severity.is_some() {
                 return Err(twice(MIN_SEVERITY_FLAG));
             }
@@ -1756,7 +1829,7 @@ fn asked(args: &[OsString], command_name: &str, allow_explore: bool) -> Result<A
                     ));
                 }
             }
-        } else if allow_explore && arg == MAX_DEPTH_FLAG {
+        } else if arg == MAX_DEPTH_FLAG {
             if max_depth.is_some() {
                 return Err(twice(MAX_DEPTH_FLAG));
             }
@@ -1769,7 +1842,7 @@ fn asked(args: &[OsString], command_name: &str, allow_explore: bool) -> Result<A
                     ));
                 }
             }
-        } else if allow_explore && arg == MAX_BRANCHES_FLAG {
+        } else if arg == MAX_BRANCHES_FLAG {
             if max_branches.is_some() {
                 return Err(twice(MAX_BRANCHES_FLAG));
             }
@@ -1876,7 +1949,7 @@ fn asked(args: &[OsString], command_name: &str, allow_explore: bool) -> Result<A
         }
     }
     let platform = resolve_cli_platform(standalone_flag, platform_flag)?;
-    if !explore_flag {
+    if allow_explore && !explore_flag {
         let orphan = if strict_explore {
             Some(STRICT_EXPLORE_FLAG)
         } else if fail_on_truncated {
@@ -1901,6 +1974,29 @@ fn asked(args: &[OsString], command_name: &str, allow_explore: bool) -> Result<A
             ));
         }
     }
+    if !allow_explore && !full_flag {
+        let orphan = if against.is_some() {
+            Some(AGAINST_FLAG)
+        } else if fail_on_explore {
+            Some(FAIL_ON_EXPLORE_FLAG)
+        } else if only_mutations {
+            Some(ONLY_MUTATIONS_FLAG)
+        } else if min_severity.is_some() {
+            Some(MIN_SEVERITY_FLAG)
+        } else if max_depth.is_some() {
+            Some(MAX_DEPTH_FLAG)
+        } else if max_branches.is_some() {
+            Some(MAX_BRANCHES_FLAG)
+        } else {
+            None
+        };
+        if let Some(flag) = orphan {
+            return Err(Said::about_line(
+                &said::BAD_VALUE,
+                format!("`{flag}` requires `{FULL_FLAG}`"),
+            ));
+        }
+    }
     let explore = explore_flag.then(|| {
         let mut options = nux_standalone_harness::ExploreOptions::default();
         if let Some(v) = max_depth {
@@ -1920,10 +2016,26 @@ fn asked(args: &[OsString], command_name: &str, allow_explore: bool) -> Result<A
             min_severity: min_severity.unwrap_or(nux_standalone_harness::ExploreSeverity::Warning),
         }
     });
+    let full = full_flag.then(|| {
+        let mut options = nux_standalone_harness::ExploreOptions::default();
+        if let Some(v) = max_depth {
+            options.max_depth = v;
+        }
+        if let Some(v) = max_branches {
+            options.max_branches = v;
+        }
+        options.only_mutations = only_mutations;
+        crate::report::FullOptions {
+            against,
+            explore: options,
+            min_severity: min_severity.unwrap_or(nux_standalone_harness::ExploreSeverity::Warning),
+            fail_on_explore,
+        }
+    });
     let Some(folder) = folder else {
         return Err(Said::about_line(&said::NO_FOLDER, "no folder is named".to_string()));
     };
-    Ok(Asked { folder, json, root, filter, libs, platform, strict_media, advisories, explore })
+    Ok(Asked { folder, json, root, filter, libs, platform, strict_media, advisories, explore, full })
 }
 
 /// Whether an argument is written as a flag: it starts with `-` and is

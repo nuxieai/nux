@@ -52,6 +52,7 @@ pub mod media;
 pub mod partial;
 mod read;
 pub mod read_deps;
+pub mod refs;
 pub mod refusals;
 mod render;
 pub mod svg;

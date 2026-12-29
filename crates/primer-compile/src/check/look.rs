@@ -1599,7 +1599,16 @@ impl<'a> Checker<'a> {
     pub(super) fn style_named(&mut self, file: usize, name: &str, at: Span) -> Option<usize> {
         let found = self.files.get(file).and_then(|info| info.scope.get(name).copied());
         match found {
-            Some(Item::Style(style)) => Some(style),
+            Some(Item::Style(style)) => {
+                self.record_ref(
+                    file,
+                    at,
+                    crate::refs::SymbolId::Style(style),
+                    crate::refs::RefKind::StyleRef,
+                    Some(name),
+                );
+                Some(style)
+            }
             Some(Item::Broken) => None,
             Some(item) => {
                 let message = format!("`{name}` is {}, and `{}=` and `{}` name a style", self.denotes(super::expr::Found::Item(item)), words::CLASS, words::FROM);
@@ -2157,7 +2166,14 @@ impl<'a> Checker<'a> {
             }
             Literal::Word(word) => {
                 let shown = self.word_value(file, takes, word);
-                if shown.is_none() {
+                if let Some(Shown::Token(token_id)) = &shown {
+                    self.record_quoted_ref(
+                        file,
+                        at,
+                        crate::refs::SymbolId::ThemeToken(*token_id),
+                        crate::refs::RefKind::Read,
+                    );
+                } else if shown.is_none() {
                     self.wrong_word(file, property, takes, NotMember::Quoted(word), at);
                 }
                 shown

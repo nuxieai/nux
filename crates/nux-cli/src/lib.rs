@@ -31,6 +31,7 @@
 mod ask;
 mod ask_eval;
 mod build;
+mod callers;
 mod check;
 mod diff;
 mod explain;
@@ -41,6 +42,8 @@ mod init;
 mod manifest_config;
 mod migrate;
 mod note;
+mod rename;
+mod report;
 mod said;
 mod signing;
 mod svg;
@@ -82,6 +85,8 @@ pub const COMMANDS: &[Command] =
         Command { name: "init", usage: init::USAGE, run: init::run },
         Command { name: "check", usage: check::USAGE, run: check::run },
         Command { name: "diff", usage: diff::USAGE, run: diff::run },
+        Command { name: "callers", usage: callers::USAGE, run: callers::run },
+        Command { name: "rename", usage: rename::USAGE, run: rename::run },
         Command { name: "test", usage: check::TEST_USAGE, run: check::run_test },
         Command { name: "fmt", usage: fmt::USAGE, run: fmt::run },
         Command { name: "fix", usage: fix::USAGE, run: fix::run },

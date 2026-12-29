@@ -289,6 +289,9 @@ pub struct Checked {
     /// `Some("pkg:<name>")` / `Some("file:<idx>")` for private tokens scoped to
     /// an unexported package or local file.
     pub(crate) token_scopes: Vec<Option<String>>,
+    /// Compiler-backed symbol and reference index populated when
+    /// [`crate::CheckOptions::collect_refs`] is `true` (`None` on ordinary compiles).
+    pub symbols: Option<crate::refs::SymbolIndex>,
     /// How many bytes the check read: the path and the text of every file
     /// handed in and of every library their `use`s name. The checker's
     /// work budget is worked out from it, and so is the emitter's.

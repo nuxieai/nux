@@ -137,7 +137,7 @@ use crate::words;
 use expected::{Expected, Set};
 use expr::{Found, Space};
 use graph::Edge;
-use meter::Meter;
+use meter::{Meter, WorkPhase};
 pub use meter::Work;
 use names::{Declares, TypeWord, type_word};
 pub use near::near;
@@ -242,6 +242,10 @@ pub struct CheckOptions<'a> {
     /// exports) used alongside `library_package` so standalone `[lib]`
     /// self-imports match consumer resolution.
     pub library_exports: Option<&'a [(&'a str, &'a str)]>,
+    /// When `true`, collects a complete [`crate::refs::SymbolIndex`] on
+    /// [`Checked::symbols`] for `nux callers` and `nux rename`. Defaults to `false`
+    /// so ordinary compiles pay zero overhead.
+    pub collect_refs: bool,
 }
 
 impl Default for CheckOptions<'_> {
@@ -261,6 +265,7 @@ impl Default for CheckOptions<'_> {
             collect_redundant_some: false,
             library_package: None,
             library_exports: None,
+            collect_refs: false,
         }
     }
 }
@@ -281,6 +286,7 @@ struct CheckMode<'a> {
     collect_redundant_some: bool,
     library_package: Option<&'a str>,
     library_exports: Option<&'a [(&'a str, &'a str)]>,
+    collect_refs: bool,
 }
 
 impl Default for CheckMode<'_> {
@@ -298,6 +304,7 @@ impl Default for CheckMode<'_> {
             collect_redundant_some: false,
             library_package: None,
             library_exports: None,
+            collect_refs: false,
         }
     }
 }
@@ -325,6 +332,7 @@ pub fn check_with_work_options(files: &[(&str, &str)], options: CheckOptions<'_>
         collect_redundant_some: options.collect_redundant_some,
         library_package: options.library_package,
         library_exports: options.library_exports,
+        collect_refs: options.collect_refs,
     };
     check_with_work_in_mode(files, options.assets, options.drawings, options.media, options.external, mode, root)
 }
@@ -805,69 +813,90 @@ fn check_once<'a>(
     checker.drawings = &drawings;
     checker.resolved_media = resolved_media;
     checker.index_folder_pictures();
+    meter.set_phase(WorkPhase::Declare);
     checker.declare(&sources, root_file);
     // Each phase starts only while there is budget left; a phase that runs
     // out stops at its next charge.
     if !meter.out() {
+        meter.set_phase(WorkPhase::Imports);
         checker.bring_in(&module_index);
     }
     if !meter.out() {
+        meter.set_phase(WorkPhase::Types);
         checker.resolve();
     }
     if !meter.out() {
+        meter.set_phase(WorkPhase::Capabilities);
         checker.check_capability_annotations();
     }
     if !meter.out() {
+        meter.set_phase(WorkPhase::Bodies);
         checker.bodies();
     }
     if !meter.out() {
+        meter.set_phase(WorkPhase::Derives);
         checker.facts();
     }
     if !meter.out() {
+        meter.set_phase(WorkPhase::Derives);
         checker.starts_and_derives();
     }
     if !meter.out() {
+        meter.set_phase(WorkPhase::Reads);
         checker.reads();
     }
     if !meter.out() {
+        meter.set_phase(WorkPhase::Flow);
         checker.flow();
     }
     if !meter.out() {
+        meter.set_phase(WorkPhase::Steps);
         checker.send_steps();
     }
     if !meter.out() {
+        meter.set_phase(WorkPhase::Operations);
         checker.check_operations();
     }
     if !meter.out() {
+        meter.set_phase(WorkPhase::Keyframes);
         checker.keyframes_blocks();
     }
     if !meter.out() {
+        meter.set_phase(WorkPhase::Media);
         checker.media_assets();
     }
     if !meter.out() {
+        meter.set_phase(WorkPhase::Views);
         checker.views();
     }
     if !meter.out() {
+        meter.set_phase(WorkPhase::Flow);
         checker.check_audio_sends();
     }
     checker.in_non_production = true;
     if !meter.out() {
+        meter.set_phase(WorkPhase::Tests);
         checker.previews();
     }
     if !meter.out() {
+        meter.set_phase(WorkPhase::Tests);
         checker.people();
     }
     if !meter.out() {
+        meter.set_phase(WorkPhase::Tests);
         checker.tests();
     }
     if !meter.out() {
+        meter.set_phase(WorkPhase::Tests);
         checker.call_tests();
     }
     checker.in_non_production = false;
     if !meter.out() {
+        meter.set_phase(WorkPhase::Imports);
         checker.raise_lacking();
     }
     if !meter.out() && refusals.is_empty() && checker.refusals.is_empty() {
+        meter.set_phase(WorkPhase::Capabilities);
         checker.check_capabilities();
     }
     // A shape's rules that nothing reads are said only of a program
@@ -910,7 +939,7 @@ fn check_once<'a>(
         // steps a check with work to spare takes, in the same order, as
         // the files are walked in path order.
         refusals.extend(checker.refusals); // unmetered: each was charged as it was raised
-        refusals.push(checker.ran_out_at.unwrap_or_else(|| out_of_work_raised(root_file, &meter)));
+        refusals.push(checker.ran_out_at.unwrap_or_else(|| out_of_work_raised(&sources, root_file, &meter)));
         Err(Refused { ran_out: true, ..finish(refusals, &sources, files, &external_texts, root_path, Stage::Checking) })
     } else if !refusals.is_empty() || !checker.refusals.is_empty() {
         // Nothing the checker raised is said in a place the reader refused
@@ -919,6 +948,7 @@ fn check_once<'a>(
         found = if mode.verify_edits || tally { placed(&refusals, &sources, root_path, tally) } else { Vec::new() };
         Err(finish(refusals, &sources, files, &external_texts, root_path, Stage::Checking))
     } else {
+        meter.set_phase(WorkPhase::Assemble);
         let checked = checker.assemble(bytes);
         // What runs out while the program is put together leaves it
         // unfinished, so it is refused too.
@@ -961,16 +991,26 @@ fn in_path_order<'f>(files: &[(&'f str, &'f str)]) -> Vec<(usize, &'f str, &'f s
     ordered
 }
 
+/// The file and span to blame when `meter` ran out of work during checking.
+fn out_of_work_place(sources: &[Source], root_file: usize, meter: &Meter) -> (usize, Span) {
+    match meter.exhausted_scope() {
+        Some(scope) if sources.get(scope.file).is_some() => (scope.file, scope.span),
+        _ => (root_file, WHOLE_FILE),
+    }
+}
+
 /// The one refusal of a program whose checking spent its budget.
 fn out_of_work(sources: &[Source], root_file: usize, meter: &Meter) -> Refused {
-    let path = sources.get(root_file).map_or("", |source| source.path.as_str());
-    let refused = ids::alone(ids::LIMIT_WORK, path, WHOLE_FILE, out_of_work_message(meter), ids::LIMIT_WORK.remedy(), Stage::Checking);
+    let (file, at) = out_of_work_place(sources, root_file, meter);
+    let path = sources.get(file).map_or("", |source| source.path.as_str());
+    let refused = ids::alone(ids::LIMIT_WORK, path, at, out_of_work_message(meter), ids::LIMIT_WORK.remedy(), Stage::Checking);
     Refused { ran_out: true, ..refused }
 }
 
 /// The refusal of [`out_of_work`], kept beside what the reader refused.
-fn out_of_work_raised(root_file: usize, meter: &Meter) -> Raised {
-    Raised::new(root_file, WHOLE_FILE, ids::LIMIT_WORK, out_of_work_message(meter), ids::LIMIT_WORK.remedy())
+fn out_of_work_raised(sources: &[Source], root_file: usize, meter: &Meter) -> Raised {
+    let (file, at) = out_of_work_place(sources, root_file, meter);
+    Raised::new(file, at, ids::LIMIT_WORK, out_of_work_message(meter), ids::LIMIT_WORK.remedy())
 }
 
 /// The work budget `meter` gives, and the bytes read that give it.
@@ -982,9 +1022,12 @@ pub(super) fn work_given(meter: &Meter) -> (u64, u64) {
 
 fn out_of_work_message(meter: &Meter) -> String {
     let (budget, bytes) = work_given(meter);
+    let spent = meter.work().spent;
+    let phase = meter.exhausted_phase().label();
+    let top = meter.top_phases_summary(3);
+    let breakdown = if top.is_empty() { String::new() } else { format!(" (top phases: {top})") };
     format!(
-        "checking this program needs more than the {budget} units of work its {} bytes give it: something in it grows as the product of two counts, such as calls of a function times its parameters, or route rows times the props of what they present",
-        bytes
+        "checking this program ran out of work in phase `{phase}` ({spent} of {budget} work units allowed for {bytes} bytes{breakdown}): something in it grows as the product of two counts, such as calls of a function times its parameters, or route rows times the props of what they present"
     )
 }
 
@@ -1126,6 +1169,7 @@ fn empty_starter_checked(
         file_styles: Vec::new(),
         theme_visible_files: Vec::new(),
         token_scopes: Vec::new(),
+        symbols: None,
         bytes,
     }
 }
@@ -3237,6 +3281,12 @@ pub(crate) struct Checker<'a> {
     analyzed_shaders: HashMap<usize, Option<std::rc::Rc<crate::wgsl::WgslAnalysis>>>,
     /// The Experience's validated top-level goal, if one was declared.
     goal: Option<out::GoalDecl>,
+    /// Whether to collect compiler-backed symbol defs/refs (`CheckOptions::collect_refs`).
+    pub(super) collect_refs: bool,
+    /// Accumulated symbol definitions, references, and aliases when `collect_refs` is true.
+    pub(super) symbol_refs: Option<Box<crate::refs::SymbolCollector>>,
+    /// Active non-production test/take ref kind override (`Some(StoryRef | TakeRef)`).
+    pub(super) in_test_ref_kind: Option<crate::refs::RefKind>,
 }
 
 /// A read of `response` ([`crate::library::RESPONSE`]) that states an
@@ -3650,7 +3700,465 @@ impl<'a> Checker<'a> {
             },
             analyzed_shaders: HashMap::new(),
             goal: None,
+            collect_refs: mode.collect_refs,
+            symbol_refs: mode.collect_refs.then(|| Box::new(crate::refs::SymbolCollector::default())),
+            in_test_ref_kind: None,
         })
+    }
+
+    fn item_to_symbol(&self, item: Item) -> Option<crate::refs::SymbolId> {
+        use crate::refs::SymbolId;
+        match item {
+            Item::Shape(id) => Some(SymbolId::Shape(ShapeId(id))),
+            Item::TypeAlias(id) => Some(SymbolId::TypeAlias(id)),
+            Item::Resource(id) => Some(SymbolId::HostResource(out::ResourceId(id))),
+            Item::Extern(id) => Some(SymbolId::Extern(out::ExternId(id))),
+            Item::Send(id) => Some(SymbolId::Send(out::SendId(id))),
+            Item::Function(id) => Some(SymbolId::Function(out::FunctionId(id))),
+            Item::Fact(id) => Some(SymbolId::Fact(FactId(id))),
+            Item::Component(id) => Some(SymbolId::Component(ComponentId(id))),
+            Item::Style(id) => Some(SymbolId::Style(id)),
+            Item::Event(id) => Some(SymbolId::Event(id)),
+            Item::Tag(_) | Item::Broken => None,
+        }
+    }
+
+    fn member_to_symbol(&self, component: usize, member: Member) -> crate::refs::SymbolId {
+        use crate::refs::SymbolId;
+        let comp = ComponentId(component);
+        match member {
+            Member::Prop(index) => SymbolId::Prop { component: comp, index },
+            Member::State(index) => SymbolId::State { component: comp, index },
+            Member::Derive(index) => SymbolId::Derive { component: comp, index },
+            Member::Action(index) => SymbolId::Action { component: comp, index },
+            Member::Task(index) => SymbolId::Task { component: comp, index },
+            Member::Mutation(index) => SymbolId::Mutation { component: comp, index },
+            Member::Read(index) => SymbolId::Resource { component: comp, index },
+        }
+    }
+
+    fn item_declared_name(&self, item: Item) -> Option<&str> {
+        match item {
+            Item::Shape(id) => self.shapes.get(id).map(|s| s.syntax.name.text.as_str()),
+            Item::TypeAlias(id) => self.type_aliases.get(id).map(|t| t.syntax.name.text.as_str()),
+            Item::Resource(id) => self.resources.get(id).map(|r| r.syntax.name.text.as_str()),
+            Item::Extern(id) => self.externs.get(id).map(|e| e.syntax.name.text.as_str()),
+            Item::Send(id) => self.sends.get(id).map(|s| s.syntax.name.text.as_str()),
+            Item::Function(id) => self.functions.get(id).map(|f| f.syntax.name.text.as_str()),
+            Item::Fact(id) => self.facts.get(id).map(|f| f.syntax.name.text.as_str()),
+            Item::Component(id) => self.components.get(id).map(|c| c.syntax.name.text.as_str()),
+            Item::Style(id) => self.styles.get(id).map(|s| s.syntax.name.text.as_str()),
+            Item::Event(id) => self.events.get(id).map(|e| e.syntax.name.text.as_str()),
+            Item::Tag(_) | Item::Broken => None,
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn record_ref(
+        &mut self,
+        file: usize,
+        span: Span,
+        symbol: crate::refs::SymbolId,
+        kind: crate::refs::RefKind,
+        written: Option<&str>,
+    ) {
+        let Some(refs) = self.symbol_refs.as_mut() else {
+            return;
+        };
+        let via_alias = written.is_some_and(|w| refs.is_alias_in_file(file, w, symbol));
+        let effective_kind = match self.in_test_ref_kind {
+            Some(test_kind)
+                if !matches!(
+                    kind,
+                    crate::refs::RefKind::ShorthandProp
+                        | crate::refs::RefKind::Import
+                        | crate::refs::RefKind::AliasImport
+                ) =>
+            {
+                test_kind
+            }
+            _ => kind,
+        };
+        refs.record_ref(file, span, symbol, effective_kind, via_alias, None, false);
+    }
+
+    #[inline(never)]
+    pub(super) fn record_shorthand_prop(
+        &mut self,
+        file: usize,
+        span: Span,
+        symbol: crate::refs::SymbolId,
+        prop_name: &str,
+    ) {
+        let Some(refs) = self.symbol_refs.as_mut() else {
+            return;
+        };
+        refs.record_ref(
+            file,
+            span,
+            symbol,
+            crate::refs::RefKind::ShorthandProp,
+            false,
+            Some(prop_name.to_owned()),
+            false,
+        );
+    }
+
+    #[inline(never)]
+    pub(super) fn record_quoted_ref(
+        &mut self,
+        file: usize,
+        span: Span,
+        symbol: crate::refs::SymbolId,
+        kind: crate::refs::RefKind,
+    ) {
+        let Some(refs) = self.symbol_refs.as_mut() else {
+            return;
+        };
+        let effective_kind = self.in_test_ref_kind.unwrap_or(kind);
+        refs.record_ref(file, span, symbol, effective_kind, false, None, true);
+    }
+
+    fn collect_symbol_defs(&mut self) {
+        use crate::refs::{SymbolDef, SymbolId, SymbolKind};
+
+        if !self.collect_refs {
+            return;
+        }
+        let is_lib = |files: &[FileInfo<'_>], file: usize| files.get(file).is_some_and(FileInfo::is_library);
+        let mut defs = Vec::new();
+
+        for (index, comp) in self.meter.each(self.components.iter().enumerate()) {
+            let cid = ComponentId(index);
+            let cname = comp.syntax.name.text.clone();
+            let lib = is_lib(&self.files, comp.file);
+            defs.push(SymbolDef {
+                id: SymbolId::Component(cid),
+                kind: SymbolKind::Component,
+                name: cname.clone(),
+                qualified_name: cname.clone(),
+                owner: None,
+                file: FileId(comp.file),
+                name_span: comp.syntax.name.span,
+                decl_span: comp.syntax.span,
+                is_library: lib,
+                in_type_namespace: false,
+                is_answered_send: false,
+            });
+            for (p_idx, prop) in self.meter.each(comp.prop_syntax.iter().enumerate()) {
+                defs.push(SymbolDef {
+                    id: SymbolId::Prop { component: cid, index: p_idx },
+                    kind: SymbolKind::Prop,
+                    name: prop.name.text.clone(),
+                    qualified_name: format!("{cname}.{}", prop.name.text),
+                    owner: Some(cname.clone()),
+                    file: FileId(comp.file),
+                    name_span: prop.name.span,
+                    decl_span: prop.span,
+                    is_library: lib,
+                    in_type_namespace: false,
+                    is_answered_send: false,
+                });
+            }
+            for (s_idx, state) in self.meter.each(comp.state_syntax.iter().enumerate()) {
+                defs.push(SymbolDef {
+                    id: SymbolId::State { component: cid, index: s_idx },
+                    kind: SymbolKind::State,
+                    name: state.name.text.clone(),
+                    qualified_name: format!("{cname}.{}", state.name.text),
+                    owner: Some(cname.clone()),
+                    file: FileId(comp.file),
+                    name_span: state.name.span,
+                    decl_span: state.span,
+                    is_library: lib,
+                    in_type_namespace: false,
+                    is_answered_send: false,
+                });
+            }
+            for (d_idx, derive) in self.meter.each(comp.derive_syntax.iter().enumerate()) {
+                defs.push(SymbolDef {
+                    id: SymbolId::Derive { component: cid, index: d_idx },
+                    kind: SymbolKind::Derive,
+                    name: derive.name.text.clone(),
+                    qualified_name: format!("{cname}.{}", derive.name.text),
+                    owner: Some(cname.clone()),
+                    file: FileId(comp.file),
+                    name_span: derive.name.span,
+                    decl_span: derive.span,
+                    is_library: lib,
+                    in_type_namespace: false,
+                    is_answered_send: false,
+                });
+            }
+            for (a_idx, action) in self.meter.each(comp.action_syntax.iter().enumerate()) {
+                defs.push(SymbolDef {
+                    id: SymbolId::Action { component: cid, index: a_idx },
+                    kind: SymbolKind::Action,
+                    name: action.name.text.clone(),
+                    qualified_name: format!("{cname}.{}", action.name.text),
+                    owner: Some(cname.clone()),
+                    file: FileId(comp.file),
+                    name_span: action.name.span,
+                    decl_span: action.span,
+                    is_library: lib,
+                    in_type_namespace: false,
+                    is_answered_send: false,
+                });
+            }
+            for (m_idx, mutation) in self.meter.each(comp.mutation_syntax.iter().enumerate()) {
+                defs.push(SymbolDef {
+                    id: SymbolId::Mutation { component: cid, index: m_idx },
+                    kind: SymbolKind::Mutation,
+                    name: mutation.name.text.clone(),
+                    qualified_name: format!("{cname}.{}", mutation.name.text),
+                    owner: Some(cname.clone()),
+                    file: FileId(comp.file),
+                    name_span: mutation.name.span,
+                    decl_span: mutation.span,
+                    is_library: lib,
+                    in_type_namespace: false,
+                    is_answered_send: false,
+                });
+            }
+            for (r_idx, read) in self.meter.each(comp.read_syntax.iter().enumerate()) {
+                defs.push(SymbolDef {
+                    id: SymbolId::Resource { component: cid, index: r_idx },
+                    kind: SymbolKind::Resource,
+                    name: read.name.text.clone(),
+                    qualified_name: format!("{cname}.{}", read.name.text),
+                    owner: Some(cname.clone()),
+                    file: FileId(comp.file),
+                    name_span: read.name.span,
+                    decl_span: read.span,
+                    is_library: lib,
+                    in_type_namespace: false,
+                    is_answered_send: false,
+                });
+            }
+            for (t_idx, task) in self.meter.each(comp.task_syntax.iter().enumerate()) {
+                defs.push(SymbolDef {
+                    id: SymbolId::Task { component: cid, index: t_idx },
+                    kind: SymbolKind::Task,
+                    name: task.name.text.clone(),
+                    qualified_name: format!("{cname}.{}", task.name.text),
+                    owner: Some(cname.clone()),
+                    file: FileId(comp.file),
+                    name_span: task.name.span,
+                    decl_span: task.span,
+                    is_library: lib,
+                    in_type_namespace: false,
+                    is_answered_send: false,
+                });
+            }
+            if let Some(router) = &comp.router {
+                for (rt_idx, route) in self.meter.each(router.routes.iter().enumerate()) {
+                    defs.push(SymbolDef {
+                        id: SymbolId::Route { component: cid, index: rt_idx },
+                        kind: SymbolKind::Route,
+                        name: route.name.text.clone(),
+                        qualified_name: format!("{cname}.{}", route.name.text),
+                        owner: Some(cname.clone()),
+                        file: FileId(comp.file),
+                        name_span: route.name.span,
+                        decl_span: route.span,
+                        is_library: lib,
+                        in_type_namespace: false,
+                        is_answered_send: false,
+                    });
+                }
+            }
+        }
+
+        for (s_idx, shape) in self.meter.each(self.shapes.iter().enumerate()) {
+            let sid = ShapeId(s_idx);
+            let sname = shape.syntax.name.text.clone();
+            let lib = is_lib(&self.files, shape.file);
+            defs.push(SymbolDef {
+                id: SymbolId::Shape(sid),
+                kind: SymbolKind::Shape,
+                name: sname.clone(),
+                qualified_name: sname.clone(),
+                owner: None,
+                file: FileId(shape.file),
+                name_span: shape.syntax.name.span,
+                decl_span: shape.syntax.span,
+                is_library: lib,
+                in_type_namespace: true,
+                is_answered_send: false,
+            });
+            for (f_idx, field) in self.meter.each(shape.syntax.fields.iter().enumerate()) {
+                defs.push(SymbolDef {
+                    id: SymbolId::ShapeField { shape: sid, index: f_idx },
+                    kind: SymbolKind::ShapeField,
+                    name: field.name.text.clone(),
+                    qualified_name: format!("{sname}.{}", field.name.text),
+                    owner: Some(sname.clone()),
+                    file: FileId(shape.file),
+                    name_span: field.name.span,
+                    decl_span: field.span,
+                    is_library: lib,
+                    in_type_namespace: false,
+                    is_answered_send: false,
+                });
+            }
+        }
+
+        for (idx, alias) in self.meter.each(self.type_aliases.iter().enumerate()) {
+            defs.push(SymbolDef {
+                id: SymbolId::TypeAlias(idx),
+                kind: SymbolKind::TypeAlias,
+                name: alias.syntax.name.text.clone(),
+                qualified_name: alias.syntax.name.text.clone(),
+                owner: None,
+                file: FileId(alias.file),
+                name_span: alias.syntax.name.span,
+                decl_span: alias.syntax.span,
+                is_library: is_lib(&self.files, alias.file),
+                in_type_namespace: true,
+                is_answered_send: false,
+            });
+        }
+        for (idx, func) in self.meter.each(self.functions.iter().enumerate()) {
+            defs.push(SymbolDef {
+                id: SymbolId::Function(out::FunctionId(idx)),
+                kind: SymbolKind::Function,
+                name: func.syntax.name.text.clone(),
+                qualified_name: func.syntax.name.text.clone(),
+                owner: None,
+                file: FileId(func.file),
+                name_span: func.syntax.name.span,
+                decl_span: func.syntax.span,
+                is_library: is_lib(&self.files, func.file),
+                in_type_namespace: false,
+                is_answered_send: false,
+            });
+        }
+        for (idx, fact) in self.meter.each(self.facts.iter().enumerate()) {
+            defs.push(SymbolDef {
+                id: SymbolId::Fact(FactId(idx)),
+                kind: SymbolKind::Fact,
+                name: fact.syntax.name.text.clone(),
+                qualified_name: fact.syntax.name.text.clone(),
+                owner: None,
+                file: FileId(fact.file),
+                name_span: fact.syntax.name.span,
+                decl_span: fact.syntax.span,
+                is_library: is_lib(&self.files, fact.file),
+                in_type_namespace: false,
+                is_answered_send: false,
+            });
+        }
+        for (idx, res) in self.meter.each(self.resources.iter().enumerate()) {
+            defs.push(SymbolDef {
+                id: SymbolId::HostResource(out::ResourceId(idx)),
+                kind: SymbolKind::HostResource,
+                name: res.syntax.name.text.clone(),
+                qualified_name: res.syntax.name.text.clone(),
+                owner: None,
+                file: FileId(res.file),
+                name_span: res.syntax.name.span,
+                decl_span: res.syntax.span,
+                is_library: is_lib(&self.files, res.file),
+                in_type_namespace: false,
+                is_answered_send: false,
+            });
+        }
+        for (idx, ext) in self.meter.each(self.externs.iter().enumerate()) {
+            defs.push(SymbolDef {
+                id: SymbolId::Extern(out::ExternId(idx)),
+                kind: SymbolKind::Extern,
+                name: ext.syntax.name.text.clone(),
+                qualified_name: ext.syntax.name.text.clone(),
+                owner: None,
+                file: FileId(ext.file),
+                name_span: ext.syntax.name.span,
+                decl_span: ext.syntax.span,
+                is_library: is_lib(&self.files, ext.file),
+                in_type_namespace: false,
+                is_answered_send: !ext.source,
+            });
+        }
+        for (idx, send) in self.meter.each(self.sends.iter().enumerate()) {
+            defs.push(SymbolDef {
+                id: SymbolId::Send(out::SendId(idx)),
+                kind: SymbolKind::Send,
+                name: send.syntax.name.text.clone(),
+                qualified_name: send.syntax.name.text.clone(),
+                owner: None,
+                file: FileId(send.file),
+                name_span: send.syntax.name.span,
+                decl_span: send.syntax.span,
+                is_library: is_lib(&self.files, send.file),
+                in_type_namespace: false,
+                is_answered_send: false,
+            });
+        }
+        for (idx, ev) in self.meter.each(self.events.iter().enumerate()) {
+            defs.push(SymbolDef {
+                id: SymbolId::Event(idx),
+                kind: SymbolKind::Event,
+                name: ev.syntax.name.text.clone(),
+                qualified_name: ev.syntax.name.text.clone(),
+                owner: None,
+                file: FileId(ev.file),
+                name_span: ev.syntax.name.span,
+                decl_span: ev.syntax.span,
+                is_library: is_lib(&self.files, ev.file),
+                in_type_namespace: false,
+                is_answered_send: false,
+            });
+        }
+        for (idx, style) in self.meter.each(self.styles.iter().enumerate()) {
+            defs.push(SymbolDef {
+                id: SymbolId::Style(idx),
+                kind: SymbolKind::Style,
+                name: style.syntax.name.text.clone(),
+                qualified_name: style.syntax.name.text.clone(),
+                owner: None,
+                file: FileId(style.file),
+                name_span: style.syntax.name.span,
+                decl_span: style.syntax.span,
+                is_library: is_lib(&self.files, style.file),
+                in_type_namespace: false,
+                is_answered_send: false,
+            });
+        }
+        if let Some((theme_file, _)) = self.theme {
+            let lib = is_lib(&self.files, theme_file);
+            for (idx, tok) in self.meter.each(self.tokens.iter().enumerate()) {
+                defs.push(SymbolDef {
+                    id: SymbolId::ThemeToken(out::TokenId(idx)),
+                    kind: SymbolKind::ThemeToken,
+                    name: tok.syntax.name.text.clone(),
+                    qualified_name: tok.syntax.name.text.clone(),
+                    owner: None,
+                    file: FileId(theme_file),
+                    name_span: tok.syntax.name.span,
+                    decl_span: tok.syntax.span,
+                    is_library: lib,
+                    in_type_namespace: false,
+                    is_answered_send: false,
+                });
+            }
+        }
+        for (idx, op) in self.meter.each(self.operations.iter().enumerate()) {
+            defs.push(SymbolDef {
+                id: SymbolId::Operation(idx),
+                kind: SymbolKind::Operation,
+                name: op.syntax.name.text.clone(),
+                qualified_name: op.syntax.name.text.clone(),
+                owner: None,
+                file: FileId(op.file),
+                name_span: op.syntax.name.span,
+                decl_span: op.syntax.span,
+                is_library: is_lib(&self.files, op.file),
+                in_type_namespace: false,
+                is_answered_send: false,
+            });
+        }
+        if let Some(refs) = self.symbol_refs.as_mut() {
+            refs.index.defs = defs;
+        }
     }
 
     /// Whether `importer_file` is allowed to import public exports from `provider_file`
@@ -5087,6 +5595,33 @@ impl<'a> Checker<'a> {
                     let Some(Exported::Item(item)) = resolved_export else {
                         continue;
                     };
+                    if self.collect_refs
+                        && let Some(sym) = self.item_to_symbol(item)
+                    {
+                        let declared_name = self.item_declared_name(item);
+                        let imported_differs = declared_name.is_some_and(|dn| dn != imported.text);
+                        let ref_kind = if use_name.alias.is_some() {
+                            crate::refs::RefKind::AliasImport
+                        } else {
+                            crate::refs::RefKind::Import
+                        };
+                        if let Some(refs) = self.symbol_refs.as_mut() {
+                            refs.record_ref(
+                                file,
+                                imported.span,
+                                sym,
+                                ref_kind,
+                                imported_differs,
+                                None,
+                                false,
+                            );
+                            if let Some(alias) = &use_name.alias {
+                                refs.record_alias(file, alias.text.clone(), alias.span, sym);
+                            } else if imported_differs {
+                                refs.record_alias(file, imported.text.clone(), imported.span, sym);
+                            }
+                        }
+                    }
                     let declares = Declares::of(item);
                     self.not_reserved(file, local, declares);
                     match scope.get(local.text.as_str()) {
@@ -6388,6 +6923,13 @@ impl<'a> Checker<'a> {
         }
         match found {
             Found::Member(Member::Action(action)) => {
+                self.record_ref(
+                    file,
+                    at,
+                    crate::refs::SymbolId::Action { component: ComponentId(component), index: action },
+                    crate::refs::RefKind::Call,
+                    Some(name),
+                );
                 let takes_value = self.receive_count(Some(component), action) == 1;
                 Some((action, takes_value))
             }
@@ -6466,6 +7008,13 @@ impl<'a> Checker<'a> {
         }
         match found {
             Found::Member(Member::Action(action)) => {
+                self.record_ref(
+                    file,
+                    at,
+                    crate::refs::SymbolId::Action { component: ComponentId(component), index: action },
+                    crate::refs::RefKind::Call,
+                    Some(name),
+                );
                 let takes_failure = self.receive_count(Some(component), action) == 1;
                 Some((action, takes_failure))
             }
@@ -6591,6 +7140,20 @@ impl<'a> Checker<'a> {
         let mut unchecked = Vec::new();
         for asked in self.meter.each(syntaxes) {
             let source = self.source_named(&cx, asked);
+            if let Some(source_id) = source {
+                let (src_name, src_span) = match &asked.call.kind {
+                    syn::ExprKind::Call { name, .. } => (name.text.as_str(), name.span),
+                    syn::ExprKind::Name(name) => (name.as_str(), asked.call.span),
+                    _ => ("", asked.call.span),
+                };
+                self.record_ref(
+                    cx.file(),
+                    src_span,
+                    crate::refs::SymbolId::Extern(out::ExternId(source_id)),
+                    crate::refs::RefKind::Call,
+                    Some(src_name),
+                );
+            }
             let ty = match source {
                 Some(source) => {
                     let read = ReadAt { form: ReadForm::Resource, name: &asked.name, call: &asked.call, is: asked.is.as_ref() };
@@ -8411,8 +8974,24 @@ impl<'a> Checker<'a> {
                     return None;
                 }
                 match found {
-                    Found::Item(Item::Shape(shape)) => Some(Ty::Shape(ShapeId(shape))),
+                    Found::Item(Item::Shape(shape)) => {
+                        self.record_ref(
+                            file,
+                            ty.span,
+                            crate::refs::SymbolId::Shape(ShapeId(shape)),
+                            crate::refs::RefKind::TypeRef,
+                            Some(name),
+                        );
+                        Some(Ty::Shape(ShapeId(shape)))
+                    }
                     Found::Item(Item::TypeAlias(alias)) => {
+                        self.record_ref(
+                            file,
+                            ty.span,
+                            crate::refs::SymbolId::TypeAlias(alias),
+                            crate::refs::RefKind::TypeRef,
+                            Some(name),
+                        );
                         let resolved = match self.type_aliases.get(alias).map(|info| &info.state) {
                             Some(AliasState::Resolved(Some(resolved))) => resolved.clone(),
                             _ => return None,
@@ -9242,6 +9821,8 @@ impl<'a> Checker<'a> {
                 .then_with(|| a.call_span.end.cmp(&b.call_span.end))
         });
         self.redundant_somes.dedup_by(|a, b| a.file == b.file && a.call_span == b.call_span);
+        self.collect_symbol_defs();
+        let symbols = self.symbol_refs.take().map(|refs| (*refs).into_index());
         let meter = self.meter;
         let probe_styles: Vec<out::ProbeStyle> = meter
             .each(self.styles.iter())
@@ -9508,6 +10089,7 @@ impl<'a> Checker<'a> {
             file_styles,
             theme_visible_files,
             token_scopes,
+            symbols,
             bytes,
         }
     }
@@ -9821,7 +10403,7 @@ fn assemble_component(meter: &Meter, info: ComponentInfo<'_>) -> out::ComponentD
                 name: syntax.name.clone(),
                 receives,
                 steps: work.steps,
-                writes: work.writes,
+                writes: meter.each(work.writes).map(|entry| entry.state).collect(),
                 home: work.home,
                 needs,
             }

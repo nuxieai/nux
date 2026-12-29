@@ -28,7 +28,7 @@ use super::meter::Meter;
 use super::scope::{Checked, Matched};
 use super::{Bare, Checker, Clock, Cx, Grows, Item, Member, Outside, PhoneRead, Prepared, Settles, Site, Walked};
 use crate::checked::{
-    self as out, ExternId, Fill, Frequency, Home, Request, Schedule, SendId,
+    self as out, ComponentId, ExternId, Fill, Frequency, Home, Request, Schedule, SendId,
     Step, StepCase, TaskDecl, Ty,
 };
 use crate::refusals::{self as ids, Edit, Raised, Remedy, Seen, Written};
@@ -133,11 +133,32 @@ pub(super) struct BindAt {
     pub action: usize,
 }
 
+/// Provenance of a state write performed indirectly through a callee action.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct WriteOrigin {
+    /// Immediate callee action invoked at the call-site span.
+    pub callee: usize,
+    /// Leaf action containing the direct `state = ...` assignment.
+    pub leaf_action: usize,
+    /// Span of the direct `state = ...` assignment inside `leaf_action`.
+    pub assign_span: Span,
+}
+
+/// One state written by an action, carrying its step span and optional
+/// indirect callee witness provenance.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ActionWrite {
+    pub state: usize,
+    pub at: Span,
+    pub origin: Option<WriteOrigin>,
+}
+
 /// An action's lines, checked, and what the walk works out from them.
 pub(super) struct ActionWork {
     pub steps: Vec<Step>,
-    /// Every state it writes, its own and the actions' it runs on a line.
-    pub writes: Vec<usize>,
+    /// Every state it writes, its own and the actions' it runs on a line,
+    /// with the write span and optional indirect callee provenance.
+    pub writes: Vec<ActionWrite>,
     pub home: Home,
     /// The actions it runs on a line and the `then` of each mutation it
     /// sends into, for the loop walk.
@@ -332,10 +353,10 @@ impl<'a> Checker<'a> {
             let Some(work) = works.get(index) else { continue };
             let mut current = HashMap::new();
             let written = self.writes(file, component, &works, &work.steps, &mut current);
-            let mut writes: Vec<usize> = self.meter.each(written).map(|(state, _)| state).collect();
+            let mut writes: Vec<ActionWrite> = written;
             self.meter.charge(writes.len());
-            writes.sort_unstable(); // unmetered: charged above, as long as the list
-            writes.dedup();
+            writes.sort_by_key(|entry| entry.state); // unmetered: charged above, as long as the list
+            writes.dedup_by_key(|entry| entry.state);
             let (mut client, mut server) = (work.client, work.server);
             let mut reaches_server = work.reaches_server;
             let mut core_needs = work.core_needs;
@@ -838,34 +859,58 @@ impl<'a> Checker<'a> {
         component: usize,
         works: &[ActionWork],
         steps: &[Step],
-        current: &mut HashMap<usize, Span>,
-    ) -> Vec<(usize, Span)> {
+        current: &mut HashMap<usize, ActionWrite>,
+    ) -> Vec<ActionWrite> {
         let mut mine = Vec::new();
         for step in self.meter.each(steps) {
             match step {
-                Step::Assign { span, state, .. } => self.write(file, component, current, *state, *span, None, &mut mine),
+                Step::Assign { span, state, .. } => self.write(
+                    file,
+                    component,
+                    current,
+                    ActionWrite { state: *state, at: *span, origin: None },
+                    &mut mine,
+                ),
                 Step::Action { span, action, .. } => {
                     // Each state the action run writes: the product of the
                     // lines that run it and its writes, paid for one by one.
                     let callee = works.get(*action).map(|work| work.writes.as_slice()).unwrap_or_default();
-                    for &state in self.meter.each(callee) {
-                        self.write(file, component, current, state, *span, Some(*action), &mut mine);
+                    for &entry in self.meter.each(callee) {
+                        let origin = match entry.origin {
+                            Some(inner) => WriteOrigin {
+                                callee: *action,
+                                leaf_action: inner.leaf_action,
+                                assign_span: inner.assign_span,
+                            },
+                            None => WriteOrigin {
+                                callee: *action,
+                                leaf_action: *action,
+                                assign_span: entry.at,
+                            },
+                        };
+                        self.write(
+                            file,
+                            component,
+                            current,
+                            ActionWrite { state: entry.state, at: *span, origin: Some(origin) },
+                            &mut mine,
+                        );
                     }
                 }
                 Step::If { then, otherwise, .. } => {
                     let first = self.writes(file, component, works, then, current);
-                    for (state, _) in self.meter.each(&first) {
-                        current.remove(state);
+                    for entry in self.meter.each(&first) {
+                        current.remove(&entry.state);
                     }
                     let second = match otherwise {
                         Some(otherwise) => self.writes(file, component, works, otherwise, current),
                         None => Vec::new(),
                     };
-                    for (state, _) in self.meter.each(&second) {
-                        current.remove(state);
+                    for entry in self.meter.each(&second) {
+                        current.remove(&entry.state);
                     }
-                    for &(state, at) in self.meter.each(first.iter().chain(second.iter())) {
-                        current.entry(state).or_insert(at);
+                    for &entry in self.meter.each(first.iter().chain(second.iter())) {
+                        current.entry(entry.state).or_insert(entry);
                     }
                     self.meter.charge(first.len().saturating_add(second.len()));
                     mine.extend(first); // unmetered: charged above
@@ -877,13 +922,13 @@ impl<'a> Checker<'a> {
                     let mut each = Vec::new();
                     for case in self.meter.each(cases) {
                         let one = self.writes(file, component, works, &case.steps, current);
-                        for (state, _) in self.meter.each(&one) {
-                            current.remove(state);
+                        for entry in self.meter.each(&one) {
+                            current.remove(&entry.state);
                         }
                         each.push(one);
                     }
-                    for &(state, at) in self.meter.each(each.iter().flatten()) {
-                        current.entry(state).or_insert(at);
+                    for &entry in self.meter.each(each.iter().flatten()) {
+                        current.entry(entry.state).or_insert(entry);
                     }
                     mine.extend(self.meter.each(each.into_iter().flatten()));
                 }
@@ -901,29 +946,57 @@ impl<'a> Checker<'a> {
         mine
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn write(
         &mut self,
         file: usize,
         component: usize,
-        current: &mut HashMap<usize, Span>,
-        state: usize,
-        at: Span,
-        through: Option<usize>,
-        mine: &mut Vec<(usize, Span)>,
+        current: &mut HashMap<usize, ActionWrite>,
+        written: ActionWrite,
+        mine: &mut Vec<ActionWrite>,
     ) {
-        if !current.contains_key(&state) {
-            current.insert(state, at);
-            mine.push((state, at));
+        let Some(&first) = current.get(&written.state) else {
+            current.insert(written.state, written);
+            mine.push(written);
             return;
-        }
+        };
         let info = self.components.get(component);
-        let name = info.and_then(|info| info.state_syntax.get(state)).map_or("", |state| state.name.text.as_str());
-        let message = match through.and_then(|action| info.and_then(|info| info.action_syntax.get(action))) {
-            Some(action) => format!("`{name}` is written twice on one path: `{}` writes it too", action.name.text),
+        let name = info.and_then(|info| info.state_syntax.get(written.state)).map_or("", |state| state.name.text.as_str());
+        let action_name = |idx: usize| -> &str {
+            info.and_then(|info| info.action_syntax.get(idx)).map_or("", |action| action.name.text.as_str())
+        };
+        let message = match written.origin {
+            Some(origin) => format!("`{name}` is written twice on one path: `{}` writes it too", action_name(origin.callee)),
             None => format!("`{name}` is written twice on one path through this action"),
         };
-        self.refuse(file, at, ids::ACTION_WRITTEN_TWICE, message, ids::ACTION_WRITTEN_TWICE.remedy());
+        let mut also = Vec::new();
+        let first_note = match first.origin {
+            Some(origin) => format!("`{name}` was first written here via `{}`", action_name(origin.callee)),
+            None => format!("`{name}` was first written here"),
+        };
+        also.push(Seen { file, at: first.at, note: first_note });
+        if let Some(origin) = first.origin
+            && origin.assign_span != first.at
+        {
+            also.push(Seen {
+                file,
+                at: origin.assign_span,
+                note: format!("`{}` writes `{name}` here", action_name(origin.leaf_action)),
+            });
+        }
+        if let Some(origin) = written.origin
+            && origin.assign_span != written.at
+            && !also.iter().any(|seen| seen.at == origin.assign_span) // unmetered: at most two witness entries
+        {
+            also.push(Seen {
+                file,
+                at: origin.assign_span,
+                note: format!("`{}` writes `{name}` here", action_name(origin.leaf_action)),
+            });
+        }
+        self.raise(Raised {
+            also,
+            ..Raised::new(file, written.at, ids::ACTION_WRITTEN_TWICE, message, ids::ACTION_WRITTEN_TWICE.remedy())
+        });
     }
 
     fn steps(&mut self, cx: &mut Cx<'a>, steps: &'a [syn::Step], work: &mut ActionWork) -> Vec<Step> {
@@ -1431,7 +1504,16 @@ impl<'a> Checker<'a> {
             return None;
         }
         let declared = match found {
-            Found::Item(Item::Extern(declared)) => declared,
+            Found::Item(Item::Extern(declared)) => {
+                self.record_ref(
+                    cx.file(),
+                    name_span,
+                    crate::refs::SymbolId::Extern(ExternId(declared)),
+                    crate::refs::RefKind::Call,
+                    Some(name),
+                );
+                declared
+            }
             Found::Nothing => {
                 let answer = |checker: &mut Self| {
                     if checker.foreign(cx.file(), name, || crate::foreign::name(name, name_span, first_name(arguments))) {
@@ -1520,7 +1602,18 @@ impl<'a> Checker<'a> {
             return None;
         }
         match found {
-            Found::Member(Member::Mutation(mutation)) => Some(mutation),
+            Found::Member(Member::Mutation(mutation)) => {
+                if let Some(comp_idx) = cx.component() {
+                    self.record_ref(
+                        cx.file(),
+                        name.span,
+                        crate::refs::SymbolId::Mutation { component: ComponentId(comp_idx), index: mutation },
+                        crate::refs::RefKind::Write,
+                        Some(text),
+                    );
+                }
+                Some(mutation)
+            }
             Found::Nothing => {
                 let answer = |checker: &mut Self| {
                     if checker.foreign(cx.file(), text, || crate::foreign::name(text, name.span, None)) {
@@ -1553,7 +1646,18 @@ impl<'a> Checker<'a> {
             return None;
         }
         match found {
-            Found::Member(Member::Read(read)) => Some(read),
+            Found::Member(Member::Read(read)) => {
+                if let Some(comp_idx) = cx.component() {
+                    self.record_ref(
+                        cx.file(),
+                        name.span,
+                        crate::refs::SymbolId::Resource { component: ComponentId(comp_idx), index: read },
+                        crate::refs::RefKind::Write,
+                        Some(text),
+                    );
+                }
+                Some(read)
+            }
             Found::Nothing => {
                 let answer = |checker: &mut Self| {
                     if checker.foreign(cx.file(), text, || crate::foreign::name(text, name.span, None)) {
@@ -1635,10 +1739,28 @@ impl<'a> Checker<'a> {
         }
         match found {
             Found::Member(Member::State(state)) if cx.component().is_some_and(|component| self.is_router_state(component, state)) => {
+                if let Some(comp_idx) = cx.component() {
+                    self.record_ref(
+                        cx.file(),
+                        name.span,
+                        crate::refs::SymbolId::State { component: ComponentId(comp_idx), index: state },
+                        crate::refs::RefKind::Write,
+                        Some(text),
+                    );
+                }
                 self.router_assign(cx, span, state, value)
             }
             Found::Nothing if !self.is_root(cx) && self.router_outside_root(cx, name, value) => None,
             Found::Member(Member::State(state)) => {
+                if let Some(comp_idx) = cx.component() {
+                    self.record_ref(
+                        cx.file(),
+                        name.span,
+                        crate::refs::SymbolId::State { component: ComponentId(comp_idx), index: state },
+                        crate::refs::RefKind::Write,
+                        Some(text),
+                    );
+                }
                 let info = cx.component().and_then(|component| self.components.get(component));
                 let ty = info.and_then(|info| info.state_types.get(state)).cloned().flatten().unwrap_or_else(poison);
                 let declared = info.and_then(|info| Some((info.file, info.state_syntax.get(state).copied()?)));
@@ -1649,7 +1771,18 @@ impl<'a> Checker<'a> {
                 let value = self.value(cx, value, &ty, expected);
                 Some(Step::Assign { span, state, value })
             }
-            Found::Member(Member::Mutation(mutation)) => Some(Step::Clear { span, mutation }),
+            Found::Member(Member::Mutation(mutation)) => {
+                if let Some(comp_idx) = cx.component() {
+                    self.record_ref(
+                        cx.file(),
+                        name.span,
+                        crate::refs::SymbolId::Mutation { component: ComponentId(comp_idx), index: mutation },
+                        crate::refs::RefKind::Write,
+                        Some(text),
+                    );
+                }
+                Some(Step::Clear { span, mutation })
+            }
             Found::Nothing => {
                 let answer = |checker: &mut Self| {
                     if checker.foreign(cx.file(), text, || crate::foreign::name(text, name.span, None)) {
@@ -1776,6 +1909,15 @@ impl<'a> Checker<'a> {
         match found {
             Found::Member(Member::Action(action)) => {
                 let component = cx.component();
+                if let Some(comp_idx) = component {
+                    self.record_ref(
+                        cx.file(),
+                        name_span,
+                        crate::refs::SymbolId::Action { component: ComponentId(comp_idx), index: action },
+                        crate::refs::RefKind::Call,
+                        Some(name),
+                    );
+                }
                 let count = self.receive_count(component, action);
                 let arguments = self.in_order(cx, span, name, arguments, count, move |checker: &Self, index| {
                     (checker.receive(component, action, index), checker.receives_why(component, action, index))
@@ -1785,6 +1927,15 @@ impl<'a> Checker<'a> {
                 Some(Step::Action { span, action, arguments })
             }
             Found::Member(Member::Prop(prop)) => {
+                if let Some(comp_idx) = cx.component() {
+                    self.record_ref(
+                        cx.file(),
+                        name_span,
+                        crate::refs::SymbolId::Prop { component: ComponentId(comp_idx), index: prop },
+                        crate::refs::RefKind::Call,
+                        Some(name),
+                    );
+                }
                 let takes = self.prop_takes(cx, name, name_span, prop)?;
                 let count = takes.len();
                 let expected = self.action_prop_why(cx.component(), prop);
@@ -1794,6 +1945,13 @@ impl<'a> Checker<'a> {
                 Some(Step::Prop { span, prop, arguments })
             }
             Found::Item(Item::Send(send)) => {
+                self.record_ref(
+                    cx.file(),
+                    name_span,
+                    crate::refs::SymbolId::Send(SendId(send)),
+                    crate::refs::RefKind::Call,
+                    Some(name),
+                );
                 if !self.submitted(cx, send, call.span, arguments) {
                     return None;
                 }
@@ -2145,8 +2303,30 @@ impl<'a> Checker<'a> {
             return None;
         }
         match found {
-            Found::Member(Member::Action(action)) => return Some(Runnable::Action(action)),
-            Found::Member(Member::Prop(prop)) => return Some(Runnable::Prop(prop)),
+            Found::Member(Member::Action(action)) => {
+                if let Some(comp_idx) = cx.component() {
+                    self.record_ref(
+                        cx.file(),
+                        name_span(value),
+                        crate::refs::SymbolId::Action { component: ComponentId(comp_idx), index: action },
+                        crate::refs::RefKind::Call,
+                        Some(name),
+                    );
+                }
+                return Some(Runnable::Action(action));
+            }
+            Found::Member(Member::Prop(prop)) => {
+                if let Some(comp_idx) = cx.component() {
+                    self.record_ref(
+                        cx.file(),
+                        name_span(value),
+                        crate::refs::SymbolId::Prop { component: ComponentId(comp_idx), index: prop },
+                        crate::refs::RefKind::Call,
+                        Some(name),
+                    );
+                }
+                return Some(Runnable::Prop(prop));
+            }
             Found::Nothing if name == words::ONCE => self.once_inside(cx, name_span(value)),
             Found::Nothing => {
                 let at = name_span(value);
@@ -2350,6 +2530,12 @@ impl<'a> Checker<'a> {
                     self.refuse(file, name_span, ids::PROPS_TWICE, message, ids::PROPS_TWICE.remedy());
                     continue;
                 }
+            }
+            let prop_sym = crate::refs::SymbolId::Prop { component: ComponentId(component), index: prop };
+            if name.is_some() {
+                self.record_ref(file, name_span, prop_sym, crate::refs::RefKind::PropArg, None);
+            } else {
+                self.record_shorthand_prop(file, name_span, prop_sym, name_text);
             }
             let ty = props.get(prop).map_or_else(poison, |field| field.ty.clone());
             if matches!(filler, Filler::Preview { .. }) && matches!(bare(&ty), Ty::Action(_)) {
@@ -2787,7 +2973,16 @@ impl<'a> Checker<'a> {
             let at = Span::new(hearing.span.start, hearing.event.span.end);
             let found = self.files.get(file).and_then(|info| info.scope.get(name)).copied();
             let event = match found {
-                Some(Item::Event(event)) => event,
+                Some(Item::Event(event)) => {
+                    self.record_ref(
+                        file,
+                        hearing.event.span,
+                        crate::refs::SymbolId::Event(event),
+                        crate::refs::RefKind::EventRef,
+                        Some(name),
+                    );
+                    event
+                }
                 Some(Item::Broken) => continue,
                 // A line the reader refused at the top of the file may
                 // have declared it.

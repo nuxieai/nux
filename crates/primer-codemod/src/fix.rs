@@ -119,6 +119,7 @@ pub fn fix_folder(files: &[(String, String)], options: &FixOptions<'_>) -> FixRe
             collect_redundant_some: false,
             library_package: None,
             library_exports: None,
+            collect_refs: false,
         };
 
         let mut edits_by_index: BTreeMap<usize, Vec<FileEdit>> = BTreeMap::new();
@@ -236,6 +237,7 @@ pub fn fix_folder(files: &[(String, String)], options: &FixOptions<'_>) -> FixRe
             collect_redundant_some: false,
             library_package: None,
             library_exports: None,
+            collect_refs: false,
         };
         match check_with_options(&handed, check_opts, options.root) {
             Err(refused) => {

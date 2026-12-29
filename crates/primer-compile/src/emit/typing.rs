@@ -90,7 +90,7 @@ pub(super) enum Untyped {
     /// takes in one run (`most`), on some path: a second call of an action
     /// prop (`action.per_run`), or a count past a limit (`limit.per_run`),
     /// as `kind` says ([`super::code::Code`]'s paths).
-    PerRun { kind: Kind, what: &'static str, most: u32 },
+    PerRun { kind: Kind, what: &'static str, observed: u32, most: u32 },
     /// A length of time from `since` used as the machine's rule of time
     /// does not take: combined with another, scaled or negated, which it
     /// trips on (`since.combined`), or, where the body is read again as

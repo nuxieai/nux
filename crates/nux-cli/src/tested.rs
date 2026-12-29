@@ -223,6 +223,78 @@ fn count_kind(all: usize, failed: usize, one: &str, many: &str) -> String {
     }
 }
 
+pub(crate) fn test_result_json(test: &Tested) -> String {
+    let failure = test.failure.as_ref().map_or_else(
+        || "null".to_string(),
+        |failure| {
+            let found: Vec<String> = failure.found.iter().map(|line| json_string(line)).collect();
+            format!(
+                "{{{},\"expected\":{},\"found\":[{}],\"text\":{}}}",
+                place(&failure.at),
+                json_string(&failure.expected),
+                found.join(","),
+                json_string(&failure.to_string())
+            )
+        },
+    );
+    let screen = if test.needs_screen.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = test
+            .needs_screen
+            .iter()
+            .map(|item| format!("{{\"step\":{},\"line\":{}}}", json_string(item.step), item.line))
+            .collect();
+        format!(",\"needs_screen\":[{}]", items.join(","))
+    };
+    let instances = if test.properties.is_empty() {
+        String::new()
+    } else {
+        let mut grouped: BTreeMap<(&str, &str), BTreeMap<&str, BTreeMap<&str, String>>> = BTreeMap::new();
+        for prop in &test.properties {
+            if let Some(encoded) = json_value(&prop.value) {
+                grouped
+                    .entry((prop.path.as_str(), prop.component.as_str()))
+                    .or_default()
+                    .entry(prop.object.as_str())
+                    .or_default()
+                    .insert(prop.key.as_str(), encoded);
+            }
+        }
+        if grouped.is_empty() {
+            String::new()
+        } else {
+            let entries: Vec<String> = grouped
+                .into_iter()
+                .map(|((path, component), objects)| {
+                    let obj_fields: Vec<String> = objects
+                        .into_iter()
+                        .map(|(object, props)| {
+                            let fields: Vec<String> = props
+                                .into_iter()
+                                .map(|(key, val)| format!("{}:{val}", json_string(key)))
+                                .collect();
+                            format!("{}:{{{}}}", json_string(object), fields.join(","))
+                        })
+                        .collect();
+                    format!(
+                        "{{\"path\":{},\"component\":{},\"objects\":{{{}}}}}",
+                        json_string(path),
+                        json_string(component),
+                        obj_fields.join(",")
+                    )
+                })
+                .collect();
+            format!(",\"instances\":[{}]", entries.join(","))
+        }
+    };
+    format!(
+        "{{\"name\":{},\"kind\":{},\"failure\":{failure}{screen}{instances}}}",
+        json_string(&test.name),
+        json_string(test.kind)
+    )
+}
+
 /// The JSON form: the fields of a compile with nothing refused, then the
 /// warnings and how many more were found, then `tests`, followed by a line
 /// break. A failure gives where it is written, what it expected as text,
@@ -233,76 +305,7 @@ pub(crate) fn json(
     media: &[MediaSummaryRow],
     options: &ReportOptions,
 ) -> String {
-    let tests: Vec<String> = tested
-        .iter()
-        .map(|test| {
-            let failure = test.failure.as_ref().map_or_else(
-                || "null".to_string(),
-                |failure| {
-                    let found: Vec<String> = failure.found.iter().map(|line| json_string(line)).collect();
-                    format!(
-                        "{{{},\"expected\":{},\"found\":[{}],\"text\":{}}}",
-                        place(&failure.at),
-                        json_string(&failure.expected),
-                        found.join(","),
-                        json_string(&failure.to_string())
-                    )
-                },
-            );
-            let screen = if test.needs_screen.is_empty() {
-                String::new()
-            } else {
-                let items: Vec<String> = test
-                    .needs_screen
-                    .iter()
-                    .map(|item| format!("{{\"step\":{},\"line\":{}}}", json_string(item.step), item.line))
-                    .collect();
-                format!(",\"needs_screen\":[{}]", items.join(","))
-            };
-            let instances = if test.properties.is_empty() {
-                String::new()
-            } else {
-                let mut grouped: BTreeMap<(&str, &str), BTreeMap<&str, BTreeMap<&str, String>>> = BTreeMap::new();
-                for prop in &test.properties {
-                    if let Some(encoded) = json_value(&prop.value) {
-                        grouped
-                            .entry((prop.path.as_str(), prop.component.as_str()))
-                            .or_default()
-                            .entry(prop.object.as_str())
-                            .or_default()
-                            .insert(prop.key.as_str(), encoded);
-                    }
-                }
-                if grouped.is_empty() {
-                    String::new()
-                } else {
-                    let entries: Vec<String> = grouped
-                        .into_iter()
-                        .map(|((path, component), objects)| {
-                            let obj_fields: Vec<String> = objects
-                                .into_iter()
-                                .map(|(object, props)| {
-                                    let fields: Vec<String> = props
-                                        .into_iter()
-                                        .map(|(key, val)| format!("{}:{val}", json_string(key)))
-                                        .collect();
-                                    format!("{}:{{{}}}", json_string(object), fields.join(","))
-                                })
-                                .collect();
-                            format!(
-                                "{{\"path\":{},\"component\":{},\"objects\":{{{}}}}}",
-                                json_string(path),
-                                json_string(component),
-                                obj_fields.join(",")
-                            )
-                        })
-                        .collect();
-                    format!(",\"instances\":[{}]", entries.join(","))
-                }
-            };
-            format!("{{\"name\":{},\"kind\":{},\"failure\":{failure}{screen}{instances}}}", json_string(&test.name), json_string(test.kind))
-        })
-        .collect();
+    let tests: Vec<String> = tested.iter().map(test_result_json).collect();
     let media_field = if media.is_empty() {
         String::new()
     } else {
@@ -456,7 +459,7 @@ fn write_settings_object(out: &mut String, fields: &BTreeMap<String, MediaSettin
     out.push('}');
 }
 
-fn write_media_step_json(out: &mut String, step: &MediaStep) {
+pub(crate) fn write_media_step_json(out: &mut String, step: &MediaStep) {
     let _ = write!(
         out,
         "{{\"key\":{},\"resource\":{},\"step\":{},\"kind\":{},\"file\":{},\"line\":{},\"model\":{},\"prompt\":{},\"settings\":",

@@ -595,3 +595,25 @@ fn a_guard_deeper_than_its_when_is_written() {
     assert!(height(&task.waits) > height(&task.when) + 1, "{} and {}", height(&task.waits), height(&task.when));
     written(main_only(source)).unwrap_or_else(|ids| panic!("{ids:?}"));
 }
+
+#[test]
+fn limit_work_in_emitter_reports_active_span_stage_phase_and_top_phases() {
+    use primer_compile::syntax::{Pos, Span};
+    let count = 60;
+    let facts: String = (1..count).map(|i| format!("derive f{i} = f{0} + f{0}\n", i - 1)).collect();
+    let shown = format!("{SHOWN}      if f{} > 0\n        text \"Many\"\n", count - 1);
+    let (result, work) = emitted(main_only(format!("{STARTED}derive f0 = 1\n{facts}{SHOWS}{shown}")));
+    assert!(work.exhausted(), "{work:?}");
+    let refusals = result.expect_err("emitter exhausted").refusals;
+    let [out] = refusals.as_slice() else { panic!("expected 1 limit.work, got {refusals:#?}") };
+    assert_eq!(out.id, "limit.work");
+    assert_ne!(
+        out.at,
+        Span::new(Pos::new(1, 1), Pos::new(1, 1)),
+        "expected active expression/component span rather than 1:1: {out:#?}"
+    );
+    assert!(out.message.contains("writing"), "expected stage `writing`: {}", out.message);
+    assert!(out.message.contains("phase `"), "expected active phase: {}", out.message);
+    assert!(out.message.contains("work units allowed"), "expected spent vs budget: {}", out.message);
+    assert!(out.message.contains("top phases:"), "expected top phases breakdown: {}", out.message);
+}

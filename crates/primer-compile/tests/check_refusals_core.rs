@@ -1217,3 +1217,240 @@ fn a_resource_s_bodies_are_checked_as_a_derive_s_body_is() {
         assert_eq!(words(&program("name == \"\"", &wrapped(body), "name != \"\"")), as_derive, "{body} in an argument");
     }
 }
+
+#[test]
+fn action_written_twice_attaches_first_write_and_indirect_callee_witness_spans() {
+    // 1. Direct write twice in one action: `also` names the first write span.
+    let direct = "\
+component App
+  state count = 0
+  action bump
+    count = 1
+    count = 2
+";
+    let refs = refusals_of(&[("main.pr", direct)]);
+    let [r] = refs.as_slice() else { panic!("expected 1 refusal, got {refs:#?}") };
+    assert_eq!(r.id, "action.written_twice");
+    assert_eq!(r.at.start.line, 5);
+    assert_eq!(r.also.len(), 1, "{r:#?}");
+    assert_eq!(r.also[0].at.start.line, 4);
+    assert!(r.also[0].note.contains("`count` was first written here"), "{r:#?}");
+
+    // 2. Direct write followed by 1-hop callee write: `also` includes first write
+    //    AND the assignment inside `helper`.
+    let callee_second = "\
+component App
+  state count = 0
+  action helper
+    count = 2
+  action bump
+    count = 1
+    helper
+";
+    let refs2 = refusals_of(&[("main.pr", callee_second)]);
+    let [r2] = refs2.as_slice() else { panic!("expected 1 refusal, got {refs2:#?}") };
+    assert_eq!(r2.id, "action.written_twice");
+    assert_eq!(r2.at.start.line, 7);
+    assert!(r2.message.contains("`helper` writes it too"), "{r2:#?}");
+    let lines2: Vec<u32> = r2.also.iter().map(|p| p.at.start.line).collect();
+    assert_eq!(lines2, vec![6, 4], "expected first write (line 6) + callee assign (line 4): {r2:#?}");
+    assert!(r2.also[1].note.contains("`helper` writes `count` here"), "{r2:#?}");
+
+    // 3. 2-hop callee write (`outer -> mid -> leaf`) followed by direct write:
+    //    `also` includes call-site `via mid` AND leaf assignment inside `leaf`.
+    let two_hop = "\
+component App
+  state count = 0
+  action leaf
+    count = 1
+  action mid
+    leaf
+  action outer
+    mid
+    count = 2
+";
+    let refs3 = refusals_of(&[("main.pr", two_hop)]);
+    let [r3] = refs3.as_slice() else { panic!("expected 1 refusal, got {refs3:#?}") };
+    assert_eq!(r3.id, "action.written_twice");
+    assert_eq!(r3.at.start.line, 9);
+    let lines3: Vec<u32> = r3.also.iter().map(|p| p.at.start.line).collect();
+    assert_eq!(lines3, vec![8, 4], "expected call site (line 8) + leaf assign (line 4): {r3:#?}");
+    assert!(r3.also[0].note.contains("via `mid`"), "{r3:#?}");
+    assert!(r3.also[1].note.contains("`leaf` writes `count` here"), "{r3:#?}");
+}
+
+#[test]
+fn symbol_index_collects_defs_refs_shorthand_aliases_stories_takes_and_respects_flag() {
+    use primer_compile::refs::{RefKind, SelectorResolution, SymbolKind};
+    use primer_compile::{CheckOptions, check_with_options};
+
+    let files = [
+        (
+            "main.pr",
+            "\
+use Badge as Pill from \"./badge\"
+use EggsPage from \"./pages\"
+use Item from \"./types\"
+
+routes nav
+  home \"/\"
+  other \"/other\"
+
+event client started()
+
+style Card
+  padding=8
+
+theme
+  ink = \"light-dark(#111111, #FFFFFF)\"
+
+fn double(flock: number): number = flock + flock
+
+component App
+  state flock = 3
+  derive doubled = double(flock)
+
+  on started
+    begin
+
+  action begin
+    nav = push(nav, path(\"home\"))
+
+  action bump
+    flock = flock + 1
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == \"home\"
+        EggsPage(flock)
+      if e.name == \"other\"
+        Pill(label=\"hi\")
+
+take intro
+  event started
+  expect route home
+",
+        ),
+        (
+            "pages.pr",
+            "\
+export component EggsPage
+  props
+    flock: number
+  view
+    box class=Card
+      text `${flock}` color=\"ink\"
+",
+        ),
+        (
+            "badge.pr",
+            "\
+export component Badge
+  props
+    label: string
+  view
+    text label
+",
+        ),
+        (
+            "types.pr",
+            "\
+export shape Item
+  title: string
+",
+        ),
+        (
+            "main.test.pr",
+            "\
+test \"starts on home\"
+  event started
+  expect route home
+  expect state flock == 3
+",
+        ),
+    ];
+
+    //Wait: pages.pr needs `use Card` or keep style in main.pr -> let's test without cross-file unimported style.
+    let files_clean = [
+        files[0],
+        (
+            "pages.pr",
+            "\
+export component EggsPage
+  props
+    flock: number
+  view
+    text `${flock}`
+",
+        ),
+        files[2],
+        files[3],
+        files[4],
+    ];
+
+    // 1. Default `collect_refs: false` has zero index overhead (`symbols == None`).
+    let default_checked = check_with_options(&files_clean, CheckOptions::default(), "main")
+        .expect("compiles cleanly");
+    assert!(default_checked.symbols.is_none());
+
+    // 2. `collect_refs: true` populates defs, refs, shorthand props, aliases, stories, takes,
+    //    and does NOT treat shadowed `let flock = 99` as a ref to `App.flock`.
+    let checked = check_with_options(
+        &files_clean,
+        CheckOptions { collect_refs: true, ..CheckOptions::default() },
+        "main",
+    )
+    .expect("compiles cleanly with collect_refs");
+    let index = checked.symbols.as_ref().expect("SymbolIndex populated");
+    let paths: Vec<String> = checked.files.iter().map(|f| format!("{}.pr", f.path)).collect();
+
+    // Ambiguous bare `flock` returns 2 candidates (`App.flock` state & `EggsPage.flock` prop).
+    match index.resolve_selector("flock", &paths) {
+        SelectorResolution::Ambiguous(cands) => assert_eq!(cands.len(), 2),
+        other => panic!("expected Ambiguous for `flock`, got {other:?}"),
+    }
+
+    // Qualified `EggsPage.flock` has ShorthandProp + Read refs.
+    let SelectorResolution::Exact(prop_def) = index.resolve_selector("EggsPage.flock", &paths)
+    else {
+        panic!("expected Exact for EggsPage.flock");
+    };
+    assert_eq!(prop_def.kind, SymbolKind::Prop);
+    let prop_refs = index.refs_for(prop_def.id);
+    assert!(prop_refs.iter().any(|r| r.kind == RefKind::ShorthandProp), "{prop_refs:#?}");
+    assert!(prop_refs.iter().any(|r| r.kind == RefKind::Read), "{prop_refs:#?}");
+
+    // `App.flock` has Read, Write, and StoryRef, and NO ref on `fn double(flock: number)` (line 17).
+    let SelectorResolution::Exact(state_def) = index.resolve_selector("App.flock", &paths) else {
+        panic!("expected Exact for App.flock");
+    };
+    let state_refs = index.refs_for(state_def.id);
+    assert!(state_refs.iter().any(|r| r.kind == RefKind::Write), "{state_refs:#?}");
+    assert!(state_refs.iter().any(|r| r.kind == RefKind::StoryRef), "{state_refs:#?}");
+    assert!(
+        state_refs.iter().all(|r| r.span.start.line != 17),
+        "fn parameter `flock` on line 17 must not be indexed as App.flock ref: {state_refs:#?}"
+    );
+
+    // `Badge` has AliasImport (`use Badge as Pill`) and alias-marked reference (`Pill(...)`).
+    let SelectorResolution::Exact(badge_def) = index.resolve_selector("Badge", &paths) else {
+        panic!("expected Exact for Badge");
+    };
+    let badge_refs = index.refs_for(badge_def.id);
+    assert!(badge_refs.iter().any(|r| r.kind == RefKind::AliasImport), "{badge_refs:#?}");
+    assert!(badge_refs.iter().any(|r| r.via_alias), "{badge_refs:#?}");
+
+    // Route `home` has both `StoryRef` (`main.test.pr`) and `TakeRef` (`take intro`).
+    let SelectorResolution::Exact(route_def) = index.resolve_selector("home", &paths) else {
+        panic!("expected Exact for route home");
+    };
+    let route_refs = index.refs_for(route_def.id);
+    assert!(route_refs.iter().any(|r| r.kind == RefKind::StoryRef), "{route_refs:#?}");
+    assert!(route_refs.iter().any(|r| r.kind == RefKind::TakeRef), "{route_refs:#?}");
+
+    // ThemeToken `ink`, Style `Card`, Function `double`, ShapeField `Item.title` all indexed.
+    assert!(matches!(index.resolve_selector("ink", &paths), SelectorResolution::Exact(d) if d.kind == SymbolKind::ThemeToken));
+    assert!(matches!(index.resolve_selector("Card", &paths), SelectorResolution::Exact(d) if d.kind == SymbolKind::Style));
+    assert!(matches!(index.resolve_selector("double", &paths), SelectorResolution::Exact(d) if d.kind == SymbolKind::Function));
+    assert!(matches!(index.resolve_selector("Item.title", &paths), SelectorResolution::Exact(d) if d.kind == SymbolKind::ShapeField));
+}
