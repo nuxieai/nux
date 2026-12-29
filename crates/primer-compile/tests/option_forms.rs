@@ -4950,12 +4950,37 @@ fn wave_b1_tagged_enum_all_refusal_contracts() {
         "bare payload case must suggest both `creating(draft)` and `creating(_)`: {r:#?}"
     );
 
-    // 6. Mismatched shared-arm binder names and types.
+    // 6. Mismatched shared-arm binder names, extra bindings after a zero-binder case,
+    //    and mismatched binder types (both expression match and export operation match).
     let mismatch_names = format!(
         "{base_panel}\ncomponent App\n  state panel: Panel = closed\n  derive s = match panel {{ case searching(q), creating(d) => q, case closed => \"\", case running(l, _) => l }}\n"
     );
     let r = support::refused(&[("main.pr", mismatch_names.as_str())], "main");
     assert!(!r.is_empty(), "mismatched shared-arm binder names must be refused");
+
+    let extra_after_unit = format!(
+        "{base_panel}\ncomponent App\n  state panel: Panel = closed\n  derive s = match panel {{ case closed, creating(x) => \"yes\", case searching(y) => y, case running(l, _) => l }}\n"
+    );
+    let r = support::refused(&[("main.pr", extra_after_unit.as_str())], "main");
+    assert!(
+        r.iter().any(|e| e.id == "match.case_form" && e.message.contains("bind nothing")),
+        "shared arm introducing bindings after a zero-binder case must refuse with match.case_form: {r:#?}"
+    );
+
+    let extra_after_unit_op = format!(
+        "{base_panel}\nshape Out\n  s: string\nexport operation bad_shared(flag: boolean): Out\n  let p: Panel = flag ? creating(\"A\") : closed\n  match p\n    case closed, creating(x)\n      Out(s=\"yes\")\n    case searching(y)\n      Out(s=y)\n    case running(l, _)\n      Out(s=l)\ncomponent App\n"
+    );
+    let r = support::refused(&[("main.pr", extra_after_unit_op.as_str())], "main");
+    assert!(
+        r.iter().any(|e| e.id == "match.case_form" && e.message.contains("bind nothing")),
+        "export operation shared arm introducing bindings after zero-binder case must refuse: {r:#?}"
+    );
+
+    let unit_empty_parens_pat = format!(
+        "{base_panel}\ncomponent App\n  state panel: Panel = closed\n  derive s = match panel {{ case closed() => \"\", case creating(d) => d, case searching(q) => q, case running(l, _) => l }}\n"
+    );
+    let r = support::refused(&[("main.pr", unit_empty_parens_pat.as_str())], "main");
+    assert!(!r.is_empty(), "empty parens on unit variant pattern `case closed()` must be refused");
 
     let mismatch_types = format!(
         "{base_panel}\ncomponent App\n  state panel: Panel = closed\n  derive s = match panel {{ case searching(x), running(_, x) => \"\", case closed => \"\", case creating(_) => \"\" }}\n"
@@ -5253,5 +5278,52 @@ component Screen
     assert!(
         !diff_schema.schema.changed_persist.is_empty(),
         "changing a persisted tagged enum variant must appear in schema.changed_persist: {diff_schema:#?}"
+    );
+
+    // Semantic diff: changing WHICH payload field is consumed in BOTH an action `match`
+    // and a derive/expression `match` MUST produce a non-empty SemanticDiff, while
+    // renaming binders or dropping an unused sibling binder stays empty!
+    let pair_base = r#"enum Pair
+  both(first: string, second: string)
+  empty
+
+send report(msg: string)  needs server
+
+event client go()
+
+component App
+  state pair: Pair = both("a", "b")
+  derive picked = match pair { case both(a, b) => a, case empty => "" }
+  on go
+    run
+  action run
+    report(picked)
+    match pair
+      case both(a, _)
+        report(a)
+      case empty
+"#;
+    let pair_renamed_unused = pair_base
+        .replace("case both(a, b) => a", "case both(x, _) => x")
+        .replace("case both(a, _)\n        report(a)", "case both(y, _)\n        report(y)");
+    let pair_action_swap = pair_base.replace("case both(a, _)\n        report(a)", "case both(_, a)\n        report(a)");
+    let pair_expr_swap = pair_base.replace("case both(a, b) => a", "case both(_, a) => a");
+
+    let c_pair_base = check(&[("main.pr", pair_base)], "main").unwrap();
+    let c_pair_ren = check(&[("main.pr", pair_renamed_unused.as_str())], "main").unwrap();
+    let c_pair_act = check(&[("main.pr", pair_action_swap.as_str())], "main").unwrap();
+    let c_pair_expr = check(&[("main.pr", pair_expr_swap.as_str())], "main").unwrap();
+
+    assert!(
+        diff_programs(&c_pair_base, &c_pair_ren).is_empty(),
+        "renaming binders and ignoring unused sibling field must produce empty SemanticDiff"
+    );
+    assert!(
+        !diff_programs(&c_pair_base, &c_pair_act).is_empty(),
+        "changing which payload field an action match consumes (`both(a, _)` -> `both(_, a)`) must produce non-empty SemanticDiff"
+    );
+    assert!(
+        !diff_programs(&c_pair_base, &c_pair_expr).is_empty(),
+        "changing which payload field an expression match consumes (`both(a, b) => a` -> `both(_, a) => a`) must produce non-empty SemanticDiff"
     );
 }

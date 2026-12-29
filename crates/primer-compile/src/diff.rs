@@ -1021,6 +1021,11 @@ struct NormVisited {
     /// Entries temporarily masked to `None` preserve de Bruijn distances while
     /// preventing caller argument thunks from capturing callee lambda binders.
     matched_binders: Vec<Option<usize>>,
+    /// Payload slot provenance for tagged-enum expression match binders
+    /// (`binder_id -> (enclosing_arm_depth, "Enum[variant#field_idx|...]")`)
+    /// so `diff_programs` is invariant to binder renames and unused sibling
+    /// wildcards while catching changes to which payload field is consumed.
+    matched_binder_slots: BTreeMap<usize, (usize, String)>,
     /// Per-function bitmask indicating which parameters are read more than once
     /// in the function body (so `hash_expr` memoizes multi-use parameters while
     /// streaming single-use parameters inline for exact beta-equivalence).
@@ -3406,7 +3411,14 @@ impl<'a> Extractor<'a> {
                         acc.guards.insert(branch_path.join(" & "));
                         let mut case_locals = locals.clone();
                         for (b_idx, &(local, _)) in case.bindings.iter().enumerate() {
-                            case_locals.insert(local, format!("case_field({fp}::{pat}#{b_idx})"));
+                            let binding_fp = match &case.pattern {
+                                Pattern::TaggedVariant { of, alts } => {
+                                    let slots = self.norm_tagged_binding_slots(*of, alts, b_idx);
+                                    format!("case_field({fp}::{slots})")
+                                }
+                                _ => format!("case_field({fp}::{pat}#{b_idx})"),
+                            };
+                            case_locals.insert(local, binding_fp);
                         }
                         self.walk_steps(
                             comp_id,
@@ -3901,7 +3913,13 @@ impl<'a> Extractor<'a> {
                         let mut case_locals = step_locals.clone();
                         for (b_idx, &(local, _)) in case.bindings.iter().enumerate() {
                             if let Some(slot) = case_locals.get_mut(local) {
-                                *slot = format!("case_field({fp}::{pat}#{b_idx})");
+                                *slot = match &case.pattern {
+                                    Pattern::TaggedVariant { of, alts } => {
+                                        let slots = self.norm_tagged_binding_slots(*of, alts, b_idx);
+                                        format!("case_field({fp}::{slots})")
+                                    }
+                                    _ => format!("case_field({fp}::{pat}#{b_idx})"),
+                                };
                             }
                         }
                         self.walk_server_step_list(
@@ -5073,12 +5091,16 @@ impl<'a> Extractor<'a> {
                     } else if let Some(pos) =
                         visited.matched_binders.iter().rposition(|&b| b == Some(*id))
                     {
-                        let db = visited
-                            .matched_binders
-                            .len()
-                            .saturating_sub(1)
-                            .saturating_sub(pos);
-                        format!("$matched@{db}")
+                        if let Some((arm_depth, slots)) = visited.matched_binder_slots.get(id) {
+                            format!("$case@{arm_depth}::{slots}")
+                        } else {
+                            let db = visited
+                                .matched_binders
+                                .len()
+                                .saturating_sub(1)
+                                .saturating_sub(pos);
+                            format!("$matched@{db}")
+                        }
                     } else {
                         "$matched".to_owned()
                     }
@@ -5272,10 +5294,16 @@ impl<'a> Extractor<'a> {
                     .map(|c| {
                         let pat = self.norm_pattern(&value.ty, &c.pattern);
                         let saved = visited.matched_binders.len();
+                        let mut saved_slots: Vec<(usize, Option<(usize, String)>)> = Vec::new();
                         if let Some(id) = c.declares {
                             visited.matched_binders.push(Some(id));
                         }
-                        for &(id, _) in &c.bindings {
+                        for (b_idx, &(id, _)) in c.bindings.iter().enumerate() {
+                            if let Pattern::TaggedVariant { of, alts } = &c.pattern {
+                                let slots = self.norm_tagged_binding_slots(*of, alts, b_idx);
+                                let prev = visited.matched_binder_slots.insert(id, (saved, slots));
+                                saved_slots.push((id, prev));
+                            }
                             visited.matched_binders.push(Some(id));
                         }
                         let val = self.norm_expr_inner(
@@ -5288,6 +5316,16 @@ impl<'a> Extractor<'a> {
                             visited,
                         );
                         visited.matched_binders.truncate(saved);
+                        for (id, prev) in saved_slots.into_iter().rev() {
+                            match prev {
+                                Some(old) => {
+                                    visited.matched_binder_slots.insert(id, old);
+                                }
+                                None => {
+                                    visited.matched_binder_slots.remove(&id);
+                                }
+                            }
+                        }
                         format!("{pat}=>{val}")
                     })
                     .collect();
@@ -6195,13 +6233,19 @@ impl<'a> Extractor<'a> {
                     } else if let Some(pos) =
                         visited.matched_binders.iter().rposition(|&b| b == Some(*id))
                     {
-                        let db = visited
-                            .matched_binders
-                            .len()
-                            .saturating_sub(1)
-                            .saturating_sub(pos);
-                        mix(hash, b"MATCHED_DB:");
-                        mix(hash, &db.to_le_bytes());
+                        if let Some((arm_depth, slots)) = visited.matched_binder_slots.get(id) {
+                            mix(hash, b"CASE_SLOT:");
+                            mix(hash, &arm_depth.to_le_bytes());
+                            mix_str(hash, b"::", slots);
+                        } else {
+                            let db = visited
+                                .matched_binders
+                                .len()
+                                .saturating_sub(1)
+                                .saturating_sub(pos);
+                            mix(hash, b"MATCHED_DB:");
+                            mix(hash, &db.to_le_bytes());
+                        }
                     } else {
                         mix(hash, b"MATCHED:");
                     }
@@ -6289,14 +6333,30 @@ impl<'a> Extractor<'a> {
                 for case in cases {
                     mix_str(hash, b"ARM:", &self.norm_pattern(&value.ty, &case.pattern));
                     let saved = visited.matched_binders.len();
+                    let mut saved_slots: Vec<(usize, Option<(usize, String)>)> = Vec::new();
                     if let Some(id) = case.declares {
                         visited.matched_binders.push(Some(id));
                     }
-                    for &(id, _) in &case.bindings {
+                    for (b_idx, &(id, _)) in case.bindings.iter().enumerate() {
+                        if let Pattern::TaggedVariant { of, alts } = &case.pattern {
+                            let slots = self.norm_tagged_binding_slots(*of, alts, b_idx);
+                            let prev = visited.matched_binder_slots.insert(id, (saved, slots));
+                            saved_slots.push((id, prev));
+                        }
                         visited.matched_binders.push(Some(id));
                     }
                     self.hash_expr(comp_id, prop_env, bound_params, locals, &case.value, visited, hash);
                     visited.matched_binders.truncate(saved);
+                    for (id, prev) in saved_slots.into_iter().rev() {
+                        match prev {
+                            Some(old) => {
+                                visited.matched_binder_slots.insert(id, old);
+                            }
+                            None => {
+                                visited.matched_binder_slots.remove(&id);
+                            }
+                        }
+                    }
                 }
             }
             ExprKind::Given { value, equal } => {
@@ -6673,6 +6733,34 @@ impl<'a> Extractor<'a> {
                     .join("|")
             }
         }
+    }
+
+    fn norm_tagged_binding_slots(
+        &self,
+        of: checked::TaggedEnumId,
+        alts: &[checked::TaggedVariantAlt],
+        b_idx: usize,
+    ) -> String {
+        let ename = self
+            .checked
+            .tagged_enums
+            .get(of.0)
+            .map_or("?", |e| e.name.text.as_str());
+        let mut slots: Vec<String> = alts
+            .iter()
+            .filter_map(|alt| {
+                let fidx = alt.field_indices.get(b_idx)?;
+                let vname = self
+                    .checked
+                    .tagged_enums
+                    .get(of.0)
+                    .and_then(|e| e.variants.get(alt.variant))
+                    .map_or("?", |v| v.name.text.as_str());
+                Some(format!("{vname}#{fidx}"))
+            })
+            .collect();
+        slots.sort_unstable();
+        format!("{ename}[{}]", slots.join("|"))
     }
 }
 

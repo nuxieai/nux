@@ -3906,7 +3906,7 @@ impl<'a> Checker<'a> {
                                             wildcard_spans.push((item_span, true));
                                         }
                                         syn::Pattern::Name(name) => {
-                                            match self.check_tagged_variant_pattern(cx, enum_id, item_span, None, name.as_str(), item_span, &[], false) {
+                                            match self.check_tagged_variant_pattern(cx, enum_id, item_span, None, name.as_str(), item_span, None, false) {
                                                 Some((vid, _)) => {
                                                     if !covered.insert(vid) {
                                                         refused_case = true;
@@ -3949,7 +3949,7 @@ impl<'a> Checker<'a> {
                                             }
                                         }
                                         syn::Pattern::Variant { qualifier, name, binders } => {
-                                            match self.check_tagged_variant_pattern(cx, enum_id, item_span, qualifier.as_deref(), name.text.as_str(), name.span, binders.as_deref().unwrap_or(&[]), false) {
+                                            match self.check_tagged_variant_pattern(cx, enum_id, item_span, qualifier.as_deref(), name.text.as_str(), name.span, binders.as_deref(), false) {
                                                 Some((vid, bound)) => {
                                                     if !covered.insert(vid) {
                                                         refused_case = true;
@@ -3977,12 +3977,14 @@ impl<'a> Checker<'a> {
                                                         }
                                                         let mut field_indices = Vec::new();
                                                         let mut ok = by_name.len() == canon.len();
+                                                        let mut type_mismatched = false;
                                                         if ok {
                                                             for (cname, cty) in self.meter.each(canon) {
                                                                 match by_name.get(cname.text.as_str()) {
                                                                     Some((fidx, fty)) if fty == cty => field_indices.push(*fidx),
                                                                     Some((_, fty)) => {
                                                                         ok = false;
+                                                                        type_mismatched = true;
                                                                         self.refuse(
                                                                             cx.file(),
                                                                             item_span,
@@ -4005,16 +4007,30 @@ impl<'a> Checker<'a> {
                                                                 }
                                                             }
                                                         }
-                                                        if !ok && field_indices.len() != canon.len() {
+                                                        if !ok {
                                                             refused_case = true;
-                                                            self.refuse(
-                                                                cx.file(),
-                                                                item_span,
-                                                                ids::MATCH_CASE_FORM,
-                                                                format!("every case in a shared `{}` arm must bind the exact same names with matching types", words::CASE),
-                                                                ids::MATCH_CASE_FORM.remedy(),
-                                                            );
-                                                        } else if ok {
+                                                            if !type_mismatched {
+                                                                let message = if canon.is_empty() {
+                                                                    format!(
+                                                                        "earlier cases in this shared `{}` arm bind nothing, so `{}` cannot introduce bindings",
+                                                                        words::CASE,
+                                                                        name.text,
+                                                                    )
+                                                                } else {
+                                                                    format!(
+                                                                        "every case in a shared `{}` arm must bind the exact same names with matching types",
+                                                                        words::CASE,
+                                                                    )
+                                                                };
+                                                                self.refuse(
+                                                                    cx.file(),
+                                                                    item_span,
+                                                                    ids::MATCH_CASE_FORM,
+                                                                    message,
+                                                                    ids::MATCH_CASE_FORM.remedy(),
+                                                                );
+                                                            }
+                                                        } else {
                                                             alts.push(out::TaggedVariantAlt { variant: vid, field_indices });
                                                         }
                                                     } else {

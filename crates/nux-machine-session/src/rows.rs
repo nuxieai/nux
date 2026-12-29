@@ -194,7 +194,11 @@ fn nodes<'t>(t: &'t Tables, top: Vec<(&'t str, TypeId, &Value)>) -> Option<Vec<A
                     return None;
                 }
                 for (field, value) in fields.iter().zip(held.iter().skip(1)).rev() {
-                    pending.push((t.string(field.name)?, field.ty, value));
+                    let fname = t.string(field.name)?;
+                    if fname == "case" {
+                        return None;
+                    }
+                    pending.push((fname, field.ty, value));
                 }
                 nodes.push(Argument {
                     name: name.to_owned(),

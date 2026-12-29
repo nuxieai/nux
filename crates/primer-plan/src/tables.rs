@@ -2135,12 +2135,15 @@ impl Tables {
                     pending.extend(items.iter().map(|item| (item, *value_ty)));
                 }
                 (TypeKind::TaggedEnum { .. }, Value::Record(items)) => {
-                    if let Some(Value::Text(tag)) = items.first()
-                        && let Some((_, variant)) = self.find_variant(ty, tag)
-                    {
-                        for (item, field_id) in items.iter().skip(1).zip(variant.fields.iter()) {
-                            pending.push((item, self.variant_fields.get(field_id.index())?.ty));
-                        }
+                    let Some(Value::Text(tag)) = items.first() else {
+                        return None;
+                    };
+                    let (_, variant) = self.find_variant(ty, tag)?;
+                    if (variant.fields.len as usize).checked_add(1) != Some(items.len()) {
+                        return None;
+                    }
+                    for (item, field_id) in items.iter().skip(1).zip(variant.fields.iter()) {
+                        pending.push((item, self.variant_fields.get(field_id.index())?.ty));
                     }
                 }
                 _ => {}
