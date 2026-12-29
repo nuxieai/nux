@@ -2953,7 +2953,7 @@ impl<'a> Checker<'a> {
     fn scroll_timelines_in(&mut self, file: usize, view: &mut [ViewNode]) {
         let mut declared: HashMap<String, (Span, Span, FollowAxis, f32)> = HashMap::new();
         self.collect_scroll_timelines(file, view, &mut declared);
-        self.resolve_scroll_timelines(file, view, &declared);
+        self.resolve_scroll_timelines(file, view, &declared, false);
     }
 
     fn collect_scroll_timelines(&mut self, file: usize, nodes: &[ViewNode], declared: &mut HashMap<String, (Span, Span, FollowAxis, f32)>) {
@@ -2998,17 +2998,18 @@ impl<'a> Checker<'a> {
                         self.collect_scroll_timelines(file, core::slice::from_ref(&case.shows), declared);
                     }
                 }
-                ViewNode::Use(_) | ViewNode::For(_) => {}
-                ViewNode::Children { fallback, .. } => {
-                    if !fallback.is_empty() {
-                        self.collect_scroll_timelines(file, fallback, declared);
-                    }
-                }
+                ViewNode::Use(_) | ViewNode::For(_) | ViewNode::Children { .. } => {}
             }
         }
     }
 
-    fn resolve_scroll_timelines(&mut self, file: usize, nodes: &mut [ViewNode], declared: &HashMap<String, (Span, Span, FollowAxis, f32)>) {
+    fn resolve_scroll_timelines(
+        &mut self,
+        file: usize,
+        nodes: &mut [ViewNode],
+        declared: &HashMap<String, (Span, Span, FollowAxis, f32)>,
+        in_single_node_arm: bool,
+    ) {
         for node in self.meter.each(nodes.iter_mut()) {
             match node {
                 ViewNode::Element(element) => {
@@ -3016,17 +3017,17 @@ impl<'a> Checker<'a> {
                     if let Some(svg) = &mut element.svg {
                         self.resolve_parts_follow(file, &mut svg.parts, declared);
                     }
-                    self.resolve_scroll_timelines(file, &mut element.children, declared);
+                    self.resolve_scroll_timelines(file, &mut element.children, declared, false);
                 }
                 ViewNode::If { then, otherwise, .. } => {
-                    self.resolve_scroll_timelines(file, core::slice::from_mut(then.as_mut()), declared);
+                    self.resolve_scroll_timelines(file, core::slice::from_mut(then.as_mut()), declared, true);
                     if let Some(otherwise) = otherwise {
-                        self.resolve_scroll_timelines(file, core::slice::from_mut(otherwise.as_mut()), declared);
+                        self.resolve_scroll_timelines(file, core::slice::from_mut(otherwise.as_mut()), declared, true);
                     }
                 }
                 ViewNode::Match { cases, .. } => {
                     for case in self.meter.each(cases.iter_mut()) {
-                        self.resolve_scroll_timelines(file, core::slice::from_mut(&mut case.shows), declared);
+                        self.resolve_scroll_timelines(file, core::slice::from_mut(&mut case.shows), declared, true);
                     }
                 }
                 ViewNode::Use(used) => {
@@ -3055,7 +3056,20 @@ impl<'a> Checker<'a> {
                 }
                 ViewNode::Children { fallback, .. } => {
                     if !fallback.is_empty() {
-                        self.resolve_scroll_timelines(file, fallback, declared);
+                        let packs_into_synth = in_single_node_arm
+                            && !(fallback.len() == 1
+                                && matches!(
+                                    fallback.first(),
+                                    Some(ViewNode::Element(_) | ViewNode::Use(_) | ViewNode::Children { .. })
+                                ));
+                        if packs_into_synth {
+                            self.scroll_timelines_in(file, fallback);
+                        } else {
+                            self.meter.charge(declared.len().saturating_add(1));
+                            let mut fb_declared = declared.clone();
+                            self.collect_scroll_timelines(file, fallback, &mut fb_declared);
+                            self.resolve_scroll_timelines(file, fallback, &fb_declared, in_single_node_arm);
+                        }
                     }
                 }
             }

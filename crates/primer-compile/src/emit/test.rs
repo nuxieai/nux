@@ -1533,10 +1533,13 @@ impl<'p> Emit<'p> {
                     }
                     None => match self.view_objects.get(&(row_of_lines, line.element)).copied() {
                         Some(object) => Words::Read { object, key: line.key.to_owned() },
+                        None if self.is_slot_specialized(row_of_lines) => continue,
                         None => return Err(self.fault("a line of text read as the view runs with no object")),
                     },
                 };
-                let under = self.sides(row_of_lines, &line.under, &holder_file)?;
+                let Some(under) = self.sides(row_of_lines, &line.under, &holder_file)? else {
+                    continue;
+                };
                 lines.push(TextPart { words, under, file: holder_file.clone(), line: line.element.start.line, paragraph: line.paragraph });
             }
             self.meter.charge(declared.name.text.len().saturating_add(holder_file.len()));
@@ -2001,18 +2004,30 @@ impl<'p> Emit<'p> {
     }
 
     /// Each view `if` side and `match` case, by its region and arm.
-    fn sides(&mut self, row: ComponentId, under: &'p [Under], file: &str) -> Result<Vec<IfSide>, Stop> {
+    fn sides(&mut self, row: ComponentId, under: &'p [Under], file: &str) -> Result<Option<Vec<IfSide>>, Stop> {
         let mut sides = Vec::new();
         for side in self.m().each(under) {
             let Some(region) = self.view_regions.get(&(row, side.span)).copied() else {
+                if self.is_slot_specialized(row) {
+                    return Ok(None);
+                }
                 return Err(self.fault("a view's `if` or `match` with no region"));
+            };
+            let arm = if self.is_flipped_if(row, side.span) {
+                if side.arm == 1 {
+                    0
+                } else {
+                    return Ok(None);
+                }
+            } else {
+                side.arm
             };
             let case = side.case.as_ref().map_or(0, String::len);
             let chain: usize = self.m().each(&side.chain).map(|(condition, _)| condition.len()).sum();
             self.meter.charge(side.condition.len().saturating_add(file.len()).saturating_add(case).saturating_add(chain));
             sides.push(IfSide {
                 region,
-                arm: side.arm,
+                arm,
                 condition: side.condition.clone(),
                 case: side.case.clone(),
                 file: file.to_owned(),
@@ -2020,7 +2035,7 @@ impl<'p> Emit<'p> {
                 chain: side.chain.clone(),
             });
         }
-        Ok(sides)
+        Ok(Some(sides))
     }
 
     /// `expect state read == value`: the row the read starts at, each part

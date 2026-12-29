@@ -195,6 +195,9 @@ struct Candidate {
     scope_chains: Vec<Vec<String>>,
     under: Vec<(usize, usize, Under)>,
     for_keys: Vec<Ty>,
+    /// True when this candidate sits inside an overridden `children` fallback
+    /// (or an unplaced slot fill) that slot specialization prunes.
+    pruned: bool,
 }
 
 /// Reason a candidate's enclosing `for` loops did not match `key=...`.
@@ -2158,12 +2161,15 @@ impl<'a> Checker<'a> {
             let mut scopes = Vec::new();
             let mut under = Vec::new();
             let mut for_keys = Vec::new();
+            let empty_filled = std::collections::BTreeSet::new();
             self.note_component_ids(component, &id.text, &mut visited_ids, &mut tag_hit, &mut left_out);
             self.collect_candidates(
                 component,
                 component,
                 &info.view,
                 &id.text,
+                &empty_filled,
+                false,
                 &mut active_comps,
                 &mut steps,
                 &mut scopes,
@@ -2193,10 +2199,13 @@ impl<'a> Checker<'a> {
 
         // In `take`, bare-ID PRMR v4 playback cannot distinguish a standalone
         // element from a `for` row sharing the same `id` on the same screen, so
-        // check per-screen ambiguity across all raw candidates BEFORE key-depth
+        // check per-screen ambiguity across active candidates BEFORE key-depth
         // filtering.
-        if is_take && !self.check_screen_ambiguity(file, id, &candidates, true) {
-            return None;
+        if is_take {
+            let active_take = self.active_candidates_per_screen(&candidates);
+            if !self.check_screen_ambiguity_refs(file, id, &active_take, true) {
+                return None;
+            }
         }
 
         // 2. Progressive scope filter (`in "<scope>"` ordered subsequence match)
@@ -2288,6 +2297,7 @@ impl<'a> Checker<'a> {
             }
             matched
         };
+        let scoped = self.filter_active_candidates_per_screen(scoped);
 
         // 3. Key compatibility filter (`key=<lit>[, <lit>...]`).
         let mut compatible: Vec<(Candidate, Vec<RowKeyLiteral>)> = Vec::new();
@@ -2482,11 +2492,6 @@ impl<'a> Checker<'a> {
             }
             None => {}
         }
-    }
-
-    fn check_screen_ambiguity(&mut self, file: usize, id: &'a syn::Text, candidates: &[Candidate], is_take: bool) -> bool {
-        let refs: Vec<&Candidate> = self.meter.each(candidates).collect();
-        self.check_screen_ambiguity_refs(file, id, &refs, is_take)
     }
 
     fn check_screen_ambiguity_refs(&mut self, file: usize, id: &'a syn::Text, candidates: &[&Candidate], is_take: bool) -> bool {
@@ -2892,17 +2897,20 @@ impl<'a> Checker<'a> {
         Seen { file, at: on.tag.span, note: format!("`{}` is written here", id.text) }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_candidate(
         &self,
         screen: usize,
         view: usize,
         element: &ElementDecl,
+        filled_slots: &std::collections::BTreeSet<Option<String>>,
+        pruned: bool,
         steps: Vec<RawStep>,
         scopes: Vec<String>,
         under: Vec<(usize, usize, Under)>,
         for_keys: Vec<Ty>,
     ) -> Candidate {
-        let lines = self.text_lines(element);
+        let lines = self.text_lines(element, filled_slots);
         let input = (element.tag.text == words::INPUT)
             .then(|| element.input.as_ref().map_or((words::MAXLENGTH_MOST, true), |input| (input.maxlength, input.submit.is_some())));
         let focusable = matches!(
@@ -2928,7 +2936,85 @@ impl<'a> Checker<'a> {
             scope_chains: vec![scopes],
             under,
             for_keys,
+            pruned,
         }
+    }
+
+    fn active_candidates_per_screen<'b>(&self, candidates: &'b [Candidate]) -> Vec<&'b Candidate> {
+        let mut has_active: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        for cand in self.meter.each(candidates) {
+            if !cand.pruned {
+                has_active.insert(cand.screen);
+            }
+        }
+        self.meter
+            .each(candidates)
+            .filter(|cand| !cand.pruned || !has_active.contains(&cand.screen))
+            .collect()
+    }
+
+    fn filter_active_candidates_per_screen(&self, candidates: Vec<Candidate>) -> Vec<Candidate> {
+        let mut has_active: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        for cand in self.meter.each(&candidates) {
+            if !cand.pruned {
+                has_active.insert(cand.screen);
+            }
+        }
+        self.meter
+            .each(candidates)
+            .filter(|cand| !cand.pruned || !has_active.contains(&cand.screen))
+            .collect()
+    }
+
+    fn test_nodes_survive_filled(
+        &self,
+        nodes: &[ViewNode],
+        filled_slots: &std::collections::BTreeSet<Option<String>>,
+        depth: usize,
+    ) -> bool {
+        if depth > 16 || self.meter.out() {
+            return true;
+        }
+        for node in self.meter.each(nodes) {
+            match node {
+                ViewNode::Children { slot, fallback, .. } => {
+                    let key = slot.as_ref().map(|n| n.text.clone());
+                    if filled_slots.contains(&key)
+                        || self.test_nodes_survive_filled(fallback, filled_slots, depth.saturating_add(1))
+                    {
+                        return true;
+                    }
+                }
+                ViewNode::If { then, otherwise, .. } => {
+                    if self.test_nodes_survive_filled(core::slice::from_ref(then.as_ref()), filled_slots, depth.saturating_add(1))
+                        || otherwise
+                            .as_deref()
+                            .is_some_and(|o| self.test_nodes_survive_filled(core::slice::from_ref(o), filled_slots, depth.saturating_add(1)))
+                    {
+                        return true;
+                    }
+                }
+                ViewNode::Element(_) | ViewNode::Use(_) | ViewNode::Match { .. } | ViewNode::For(_) => return true,
+            }
+        }
+        false
+    }
+
+    fn filled_slots_for_use(
+        &self,
+        used: &crate::checked::UseDecl,
+        caller_filled: &std::collections::BTreeSet<Option<String>>,
+    ) -> std::collections::BTreeSet<Option<String>> {
+        let mut out = std::collections::BTreeSet::new();
+        if !used.children.is_empty() && self.test_nodes_survive_filled(&used.children, caller_filled, 0) {
+            out.insert(None);
+        }
+        for sf in self.meter.each(&used.named_slots) {
+            if !sf.nodes.is_empty() && self.test_nodes_survive_filled(&sf.nodes, caller_filled, 0) {
+                out.insert(Some(sf.name.text.clone()));
+            }
+        }
+        out
     }
 
     /// Inserts `cand` into `out` in O(1) via `cand_index`, merging `scope_chains`
@@ -2943,6 +3029,7 @@ impl<'a> Checker<'a> {
         let key: CandidateKey = (cand.screen, cand.view, cand.element, cand.steps.clone());
         if let Some(&existing_idx) = cand_index.get(&key) {
             let existing = &mut out[existing_idx];
+            existing.pruned &= cand.pruned;
             for chain in self.meter.each(cand.scope_chains) {
                 if !self.meter.each(&existing.scope_chains).any(|c| c == &chain) {
                     self.meter.charge(chain.len().saturating_add(1));
@@ -3112,6 +3199,9 @@ impl<'a> Checker<'a> {
                         direct_children.push(used.component.0);
                     }
                     self.scan_component_ids_and_children(&used.children, intern, owners, own, seen_children, direct_children);
+                    for sf in self.meter.each(&used.named_slots) {
+                        self.scan_component_ids_and_children(&sf.nodes, intern, owners, own, seen_children, direct_children);
+                    }
                 }
                 ViewNode::For(row) => {
                     if row.inline {
@@ -3124,6 +3214,9 @@ impl<'a> Checker<'a> {
                             direct_children.push(row.row.component.0);
                         }
                         self.scan_component_ids_and_children(&row.row.children, intern, owners, own, seen_children, direct_children);
+                        for sf in self.meter.each(&row.row.named_slots) {
+                            self.scan_component_ids_and_children(&sf.nodes, intern, owners, own, seen_children, direct_children);
+                        }
                     }
                 }
                 ViewNode::If { then, otherwise, .. } => {
@@ -3137,7 +3230,9 @@ impl<'a> Checker<'a> {
                         self.scan_component_ids_and_children(core::slice::from_ref(&case.shows), intern, owners, own, seen_children, direct_children);
                     }
                 }
-                ViewNode::Children { .. } => {}
+                ViewNode::Children { fallback, .. } => {
+                    self.scan_component_ids_and_children(fallback, intern, owners, own, seen_children, direct_children);
+                }
             }
         }
     }
@@ -3161,7 +3256,12 @@ impl<'a> Checker<'a> {
     /// enclosing `for` loop's span & key type and every enclosing `id`-bearing
     /// component use's span & scope name. Returns one empty placement when
     /// `comp` declares `slot` without rendering `children`.
-    fn receiver_slot_placements(&self, comp: usize, target_slot: Option<&str>) -> Vec<ReceiverSlotPlacement> {
+    fn receiver_slot_placements(
+        &self,
+        comp: usize,
+        target_slot: Option<&str>,
+        filled_slots: &std::collections::BTreeSet<Option<String>>,
+    ) -> (Vec<ReceiverSlotPlacement>, bool) {
         let mut out: Vec<ReceiverSlotPlacement> = Vec::new();
         let mut seen: std::collections::HashSet<(Vec<(FileId, Span)>, Vec<(FileId, Span)>, Vec<String>)> = std::collections::HashSet::new();
         let mut cur_for_loops: Vec<((FileId, Span), Ty)> = Vec::new();
@@ -3171,6 +3271,7 @@ impl<'a> Checker<'a> {
         self.collect_receiver_slot_placements(
             comp,
             target_slot,
+            filled_slots,
             &mut cur_for_loops,
             &mut cur_uses,
             &mut cur_scopes,
@@ -3178,14 +3279,15 @@ impl<'a> Checker<'a> {
             &mut seen,
             &mut out,
         );
-        if out.is_empty() {
+        let placed = !out.is_empty();
+        if !placed {
             out.push(ReceiverSlotPlacement {
                 for_loops: Vec::new(),
                 pinned_uses: Vec::new(),
                 scopes: Vec::new(),
             });
         }
-        out
+        (out, placed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3193,6 +3295,7 @@ impl<'a> Checker<'a> {
         &self,
         comp: usize,
         target_slot: Option<&str>,
+        filled_slots: &std::collections::BTreeSet<Option<String>>,
         cur_for_loops: &mut Vec<((FileId, Span), Ty)>,
         cur_uses: &mut Vec<(FileId, Span)>,
         cur_scopes: &mut Vec<String>,
@@ -3207,7 +3310,7 @@ impl<'a> Checker<'a> {
         let Some(info) = self.components.get(comp) else { return };
         let file = FileId(info.file);
         visited.push(comp);
-        self.scan_receiver_slot_placements(file, target_slot, &info.view, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+        self.scan_receiver_slot_placements(file, target_slot, filled_slots, &info.view, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
         visited.pop();
     }
 
@@ -3216,6 +3319,7 @@ impl<'a> Checker<'a> {
         &self,
         file: FileId,
         target_slot: Option<&str>,
+        filled_slots: &std::collections::BTreeSet<Option<String>>,
         nodes: &[ViewNode],
         cur_for_loops: &mut Vec<((FileId, Span), Ty)>,
         cur_uses: &mut Vec<(FileId, Span)>,
@@ -3227,7 +3331,8 @@ impl<'a> Checker<'a> {
         for node in self.meter.each(nodes) {
             match node {
                 ViewNode::Children { slot, fallback, .. } => {
-                    if slot.as_ref().map(|n| n.text.as_str()) == target_slot {
+                    let key = slot.as_ref().map(|n| n.text.clone());
+                    if key.as_deref() == target_slot {
                         let for_spans: Vec<(FileId, Span)> = self.meter.each(cur_for_loops.iter()).map(|(site, _)| *site).collect();
                         let scope_bytes: usize = self.meter.each(cur_scopes.iter()).map(String::len).sum();
                         self.meter.charge(for_spans.len().saturating_add(cur_uses.len()).saturating_add(scope_bytes).saturating_add(1));
@@ -3239,23 +3344,22 @@ impl<'a> Checker<'a> {
                                 scopes: cur_scopes.clone(),
                             });
                         }
-                    }
-                    if !fallback.is_empty() {
-                        self.scan_receiver_slot_placements(file, target_slot, fallback, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                    } else if !filled_slots.contains(&key) && !fallback.is_empty() {
+                        self.scan_receiver_slot_placements(file, target_slot, filled_slots, fallback, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                     }
                 }
                 ViewNode::Element(el) => {
-                    self.scan_receiver_slot_placements(file, target_slot, &el.children, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                    self.scan_receiver_slot_placements(file, target_slot, filled_slots, &el.children, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                 }
                 ViewNode::If { then, otherwise, .. } => {
-                    self.scan_receiver_slot_placements(file, target_slot, core::slice::from_ref(then.as_ref()), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                    self.scan_receiver_slot_placements(file, target_slot, filled_slots, core::slice::from_ref(then.as_ref()), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                     if let Some(otherwise) = otherwise {
-                        self.scan_receiver_slot_placements(file, target_slot, core::slice::from_ref(otherwise.as_ref()), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                        self.scan_receiver_slot_placements(file, target_slot, filled_slots, core::slice::from_ref(otherwise.as_ref()), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                     }
                 }
                 ViewNode::Match { cases, .. } => {
                     for case in self.meter.each(cases) {
-                        self.scan_receiver_slot_placements(file, target_slot, core::slice::from_ref(&case.shows), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                        self.scan_receiver_slot_placements(file, target_slot, filled_slots, core::slice::from_ref(&case.shows), cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                     }
                 }
                 ViewNode::Use(used) => {
@@ -3267,6 +3371,7 @@ impl<'a> Checker<'a> {
                     } else {
                         false
                     };
+                    let inner_filled = self.filled_slots_for_use(used, filled_slots);
                     if self.nodes_contain_slot(&used.children, target_slot) {
                         let mut outer_placements = Vec::new();
                         let mut outer_seen = std::collections::HashSet::new();
@@ -3276,6 +3381,7 @@ impl<'a> Checker<'a> {
                         self.collect_receiver_slot_placements(
                             used.component.0,
                             None,
+                            &inner_filled,
                             &mut outer_fors,
                             &mut outer_uses,
                             &mut outer_scopes,
@@ -3291,7 +3397,7 @@ impl<'a> Checker<'a> {
                             cur_for_loops.extend(outer.for_loops);
                             cur_uses.extend(outer.pinned_uses); // unmetered: charged above
                             cur_scopes.extend(outer.scopes); // unmetered: charged above
-                            self.scan_receiver_slot_placements(file, target_slot, &used.children, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                            self.scan_receiver_slot_placements(file, target_slot, filled_slots, &used.children, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                             cur_for_loops.truncate(saved_fors);
                             cur_uses.truncate(saved_uses);
                             cur_scopes.truncate(saved_scopes);
@@ -3307,6 +3413,7 @@ impl<'a> Checker<'a> {
                             self.collect_receiver_slot_placements(
                                 used.component.0,
                                 Some(slot_fill.name.text.as_str()),
+                                &inner_filled,
                                 &mut outer_fors,
                                 &mut outer_uses,
                                 &mut outer_scopes,
@@ -3322,7 +3429,7 @@ impl<'a> Checker<'a> {
                                 cur_for_loops.extend(outer.for_loops);
                                 cur_uses.extend(outer.pinned_uses); // unmetered: charged above
                                 cur_scopes.extend(outer.scopes); // unmetered: charged above
-                                self.scan_receiver_slot_placements(file, target_slot, &slot_fill.nodes, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                                self.scan_receiver_slot_placements(file, target_slot, filled_slots, &slot_fill.nodes, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                                 cur_for_loops.truncate(saved_fors);
                                 cur_uses.truncate(saved_uses);
                                 cur_scopes.truncate(saved_scopes);
@@ -3337,7 +3444,7 @@ impl<'a> Checker<'a> {
                 ViewNode::For(row) => {
                     cur_for_loops.push(((file, row.span), row.key.ty.clone()));
                     if row.inline {
-                        self.scan_receiver_slot_placements(file, target_slot, &row.body, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                        self.scan_receiver_slot_placements(file, target_slot, filled_slots, &row.body, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                     } else {
                         let pushed_scope = if let Some(named) = &row.row.id {
                             self.meter.charge(named.text.len().saturating_add(1));
@@ -3346,6 +3453,7 @@ impl<'a> Checker<'a> {
                         } else {
                             false
                         };
+                        let inner_filled = self.filled_slots_for_use(&row.row, filled_slots);
                         if self.nodes_contain_slot(&row.row.children, target_slot) {
                             let mut outer_placements = Vec::new();
                             let mut outer_seen = std::collections::HashSet::new();
@@ -3355,6 +3463,7 @@ impl<'a> Checker<'a> {
                             self.collect_receiver_slot_placements(
                                 row.row.component.0,
                                 None,
+                                &inner_filled,
                                 &mut outer_fors,
                                 &mut outer_uses,
                                 &mut outer_scopes,
@@ -3370,7 +3479,7 @@ impl<'a> Checker<'a> {
                                 cur_for_loops.extend(outer.for_loops);
                                 cur_uses.extend(outer.pinned_uses); // unmetered: charged above
                                 cur_scopes.extend(outer.scopes); // unmetered: charged above
-                                self.scan_receiver_slot_placements(file, target_slot, &row.row.children, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                                self.scan_receiver_slot_placements(file, target_slot, filled_slots, &row.row.children, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                                 cur_for_loops.truncate(saved_fors);
                                 cur_uses.truncate(saved_uses);
                                 cur_scopes.truncate(saved_scopes);
@@ -3386,6 +3495,7 @@ impl<'a> Checker<'a> {
                                 self.collect_receiver_slot_placements(
                                     row.row.component.0,
                                     Some(slot_fill.name.text.as_str()),
+                                    &inner_filled,
                                     &mut outer_fors,
                                     &mut outer_uses,
                                     &mut outer_scopes,
@@ -3401,7 +3511,7 @@ impl<'a> Checker<'a> {
                                     cur_for_loops.extend(outer.for_loops);
                                     cur_uses.extend(outer.pinned_uses); // unmetered: charged above
                                     cur_scopes.extend(outer.scopes); // unmetered: charged above
-                                    self.scan_receiver_slot_placements(file, target_slot, &slot_fill.nodes, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
+                                    self.scan_receiver_slot_placements(file, target_slot, filled_slots, &slot_fill.nodes, cur_for_loops, cur_uses, cur_scopes, visited, seen, out);
                                     cur_for_loops.truncate(saved_fors);
                                     cur_uses.truncate(saved_uses);
                                     cur_scopes.truncate(saved_scopes);
@@ -3464,6 +3574,8 @@ impl<'a> Checker<'a> {
         comp: usize,
         nodes: &[ViewNode],
         id: &str,
+        filled_slots: &std::collections::BTreeSet<Option<String>>,
+        pruned: bool,
         active_comps: &mut Vec<usize>,
         steps: &mut Vec<RawStep>,
         scopes: &mut Vec<String>,
@@ -3482,6 +3594,8 @@ impl<'a> Checker<'a> {
                 comp,
                 node,
                 id,
+                filled_slots,
+                pruned,
                 active_comps,
                 steps,
                 scopes,
@@ -3504,6 +3618,8 @@ impl<'a> Checker<'a> {
         comp: usize,
         node: &ViewNode,
         id: &str,
+        filled_slots: &std::collections::BTreeSet<Option<String>>,
+        pruned: bool,
         active_comps: &mut Vec<usize>,
         steps: &mut Vec<RawStep>,
         scopes: &mut Vec<String>,
@@ -3524,6 +3640,8 @@ impl<'a> Checker<'a> {
                         screen,
                         comp,
                         element,
+                        filled_slots,
+                        pruned,
                         steps.clone(),
                         scopes.clone(),
                         under.clone(),
@@ -3536,6 +3654,8 @@ impl<'a> Checker<'a> {
                     comp,
                     &element.children,
                     id,
+                    filled_slots,
+                    pruned,
                     active_comps,
                     steps,
                     scopes,
@@ -3550,6 +3670,7 @@ impl<'a> Checker<'a> {
                 );
             }
             ViewNode::Use(used) => {
+                let child_filled = self.filled_slots_for_use(used, filled_slots);
                 if used.id.as_ref().is_some_and(|named| named.text == id) {
                     let part_refused = core::cell::Cell::new(false);
                     let lead = crate::checked::leads(
@@ -3572,10 +3693,13 @@ impl<'a> Checker<'a> {
                                     cand_steps.push(RawStep::UseComponent { span });
                                 }
                                 self.meter.charge(cand_steps.len().saturating_add(under.len()).saturating_add(scopes.len()).saturating_add(1));
+                                let lead_filled = if view == used.component.0 { &child_filled } else { filled_slots };
                                 let cand = self.make_candidate(
                                     screen,
                                     view,
                                     element,
+                                    lead_filled,
+                                    pruned,
                                     cand_steps,
                                     scopes.clone(),
                                     under.clone(),
@@ -3596,7 +3720,7 @@ impl<'a> Checker<'a> {
                     false
                 };
                 if !used.children.is_empty() {
-                    let placements = self.receiver_slot_placements(used.component.0, None);
+                    let (placements, placed) = self.receiver_slot_placements(used.component.0, None, &child_filled);
                     for placement in self.meter.each(placements) {
                         let saved_keys = for_keys.len();
                         let saved_scopes = scopes.len();
@@ -3618,6 +3742,8 @@ impl<'a> Checker<'a> {
                             comp,
                             &used.children,
                             id,
+                            filled_slots,
+                            pruned || !placed,
                             active_comps,
                             steps,
                             scopes,
@@ -3639,7 +3765,7 @@ impl<'a> Checker<'a> {
                     if slot_fill.nodes.is_empty() {
                         continue;
                     }
-                    let placements = self.receiver_slot_placements(used.component.0, Some(slot_fill.name.text.as_str()));
+                    let (placements, placed) = self.receiver_slot_placements(used.component.0, Some(slot_fill.name.text.as_str()), &child_filled);
                     for placement in self.meter.each(placements) {
                         let saved_keys = for_keys.len();
                         let saved_scopes = scopes.len();
@@ -3661,6 +3787,8 @@ impl<'a> Checker<'a> {
                             comp,
                             &slot_fill.nodes,
                             id,
+                            filled_slots,
+                            pruned || !placed,
                             active_comps,
                             steps,
                             scopes,
@@ -3695,6 +3823,8 @@ impl<'a> Checker<'a> {
                         target_comp,
                         &child_info.view,
                         id,
+                        &child_filled,
+                        pruned,
                         active_comps,
                         steps,
                         scopes,
@@ -3729,6 +3859,8 @@ impl<'a> Checker<'a> {
                         comp,
                         &row.body,
                         id,
+                        filled_slots,
+                        pruned,
                         active_comps,
                         steps,
                         scopes,
@@ -3743,6 +3875,7 @@ impl<'a> Checker<'a> {
                     );
                     steps.pop();
                 } else {
+                    let row_filled = self.filled_slots_for_use(&row.row, filled_slots);
                     if row.row.id.as_ref().is_some_and(|named| named.text == id) {
                         let part_refused = core::cell::Cell::new(false);
                         let lead = crate::checked::leads(
@@ -3774,10 +3907,13 @@ impl<'a> Checker<'a> {
                                         cand_steps.push(RawStep::UseComponent { span });
                                     }
                                     self.meter.charge(cand_steps.len().saturating_add(under.len()).saturating_add(scopes.len()).saturating_add(1));
+                                    let lead_filled = if view == row.row.component.0 { &row_filled } else { filled_slots };
                                     let cand = self.make_candidate(
                                         screen,
                                         view,
                                         element,
+                                        lead_filled,
+                                        pruned,
                                         cand_steps,
                                         scopes.clone(),
                                         under.clone(),
@@ -3798,7 +3934,7 @@ impl<'a> Checker<'a> {
                         false
                     };
                     if !row.row.children.is_empty() {
-                        let placements = self.receiver_slot_placements(row.row.component.0, None);
+                        let (placements, placed) = self.receiver_slot_placements(row.row.component.0, None, &row_filled);
                         for placement in self.meter.each(placements) {
                             let saved_keys = for_keys.len();
                             let saved_scopes = scopes.len();
@@ -3821,6 +3957,8 @@ impl<'a> Checker<'a> {
                                 comp,
                                 &row.row.children,
                                 id,
+                                filled_slots,
+                                pruned || !placed,
                                 active_comps,
                                 steps,
                                 scopes,
@@ -3842,7 +3980,7 @@ impl<'a> Checker<'a> {
                         if slot_fill.nodes.is_empty() {
                             continue;
                         }
-                        let placements = self.receiver_slot_placements(row.row.component.0, Some(slot_fill.name.text.as_str()));
+                        let (placements, placed) = self.receiver_slot_placements(row.row.component.0, Some(slot_fill.name.text.as_str()), &row_filled);
                         for placement in self.meter.each(placements) {
                             let saved_keys = for_keys.len();
                             let saved_scopes = scopes.len();
@@ -3865,6 +4003,8 @@ impl<'a> Checker<'a> {
                                 comp,
                                 &slot_fill.nodes,
                                 id,
+                                filled_slots,
+                                pruned || !placed,
                                 active_comps,
                                 steps,
                                 scopes,
@@ -3905,6 +4045,8 @@ impl<'a> Checker<'a> {
                             row_comp,
                             &row_info.view,
                             id,
+                            &row_filled,
+                            pruned,
                             active_comps,
                             steps,
                             scopes,
@@ -3926,13 +4068,17 @@ impl<'a> Checker<'a> {
                 }
                 for_keys.pop();
             }
-            ViewNode::Children { fallback, .. } => {
+            ViewNode::Children { slot, fallback, .. } => {
                 if !fallback.is_empty() {
+                    let key = slot.as_ref().map(|n| n.text.clone());
+                    let overridden = filled_slots.contains(&key);
                     self.collect_candidates(
                         screen,
                         comp,
                         fallback,
                         id,
+                        filled_slots,
+                        pruned || overridden,
                         active_comps,
                         steps,
                         scopes,
@@ -3955,6 +4101,8 @@ impl<'a> Checker<'a> {
                     comp,
                     then,
                     id,
+                    filled_slots,
+                    pruned,
                     active_comps,
                     steps,
                     scopes,
@@ -3975,6 +4123,8 @@ impl<'a> Checker<'a> {
                         comp,
                         otherwise,
                         id,
+                        filled_slots,
+                        pruned,
                         active_comps,
                         steps,
                         scopes,
@@ -3999,6 +4149,8 @@ impl<'a> Checker<'a> {
                         comp,
                         &case.shows,
                         id,
+                        filled_slots,
+                        pruned,
                         active_comps,
                         steps,
                         scopes,
@@ -4168,7 +4320,7 @@ impl<'a> Checker<'a> {
     /// in the order written, with each view `if` between the two. Content
     /// is a `string`, so each such content is a line; an element that
     /// holds no text line has none.
-    fn text_lines(&self, element: &ElementDecl) -> Vec<TextLine> {
+    fn text_lines(&self, element: &ElementDecl, filled_slots: &std::collections::BTreeSet<Option<String>>) -> Vec<TextLine> {
         if let Some(input) = &element.input {
             return vec![text_line(element.span, &input.value, Vec::new(), primer_plan::property::words::VALUE)];
         }
@@ -4181,7 +4333,7 @@ impl<'a> Checker<'a> {
             self.runs_of(element, &[], &mut lines);
             return lines;
         }
-        self.lines_inside(&element.children, &mut Vec::new(), &mut lines);
+        self.lines_inside(&element.children, filled_slots, &mut Vec::new(), &mut lines);
         lines
     }
 
@@ -4202,33 +4354,51 @@ impl<'a> Checker<'a> {
 
     /// Each `text` line of `nodes` and below, in order, with the view `if`s
     /// between the element read and it (`under`).
-    fn lines_inside(&self, nodes: &[ViewNode], under: &mut Vec<Under>, lines: &mut Vec<TextLine>) {
+    fn lines_inside(
+        &self,
+        nodes: &[ViewNode],
+        filled_slots: &std::collections::BTreeSet<Option<String>>,
+        under: &mut Vec<Under>,
+        lines: &mut Vec<TextLine>,
+    ) {
         for node in self.meter.each(nodes) {
-            self.lines_of(node, under, lines);
+            self.lines_of(node, filled_slots, under, lines);
         }
     }
 
-    /// The lines of one node: an element's, each side of an `if`'s, and
-    /// none of a use or of a `for`'s rows, whose words are their own
-    /// view's, shown in their own instances.
-    fn lines_of(&self, node: &ViewNode, under: &mut Vec<Under>, lines: &mut Vec<TextLine>) {
+    /// The lines of one node: an element's, each side of an `if`'s, active
+    /// `children` fallbacks spliced into this container, and none of a use or
+    /// of a `for`'s rows, whose words are their own view's.
+    fn lines_of(
+        &self,
+        node: &ViewNode,
+        filled_slots: &std::collections::BTreeSet<Option<String>>,
+        under: &mut Vec<Under>,
+        lines: &mut Vec<TextLine>,
+    ) {
         match node {
-            ViewNode::Element(element) => self.line_of(element, under, lines),
-            ViewNode::Use(_) | ViewNode::For(_) | ViewNode::Children { .. } => {}
+            ViewNode::Element(element) => self.line_of(element, filled_slots, under, lines),
+            ViewNode::Use(_) | ViewNode::For(_) => {}
+            ViewNode::Children { slot, fallback, .. } => {
+                let key = slot.as_ref().map(|n| n.text.clone());
+                if !filled_slots.contains(&key) && !fallback.is_empty() {
+                    self.lines_inside(fallback, filled_slots, under, lines);
+                }
+            }
             ViewNode::If { span, written, then, otherwise, .. } => {
                 under.push(Under { span: *span, arm: 0, condition: written.clone(), case: None, chain: Vec::new() });
-                self.lines_of(then, under, lines);
+                self.lines_of(then, filled_slots, under, lines);
                 under.pop();
                 if let Some(otherwise) = otherwise {
                     under.push(Under { span: *span, arm: 1, condition: written.clone(), case: None, chain: Vec::new() });
-                    self.lines_of(otherwise, under, lines);
+                    self.lines_of(otherwise, filled_slots, under, lines);
                     under.pop();
                 }
             }
             ViewNode::Match { span, chosen, cases, .. } => {
                 for (arm, case) in self.meter.each(cases.iter().enumerate()) {
                     under.push(self.under_case(*span, chosen, cases, arm, case));
-                    self.lines_of(&case.shows, under, lines);
+                    self.lines_of(&case.shows, filled_slots, under, lines);
                     under.pop();
                 }
             }
@@ -4237,7 +4407,13 @@ impl<'a> Checker<'a> {
 
     /// `element`'s own line when it is a `text` that shows text, and the
     /// lines inside it.
-    fn line_of(&self, element: &ElementDecl, under: &mut Vec<Under>, lines: &mut Vec<TextLine>) {
+    fn line_of(
+        &self,
+        element: &ElementDecl,
+        filled_slots: &std::collections::BTreeSet<Option<String>>,
+        under: &mut Vec<Under>,
+        lines: &mut Vec<TextLine>,
+    ) {
         if element.paragraph() {
             self.runs_of(element, under, lines);
             return;
@@ -4248,7 +4424,7 @@ impl<'a> Checker<'a> {
                 lines.push(line);
             }
         }
-        self.lines_inside(&element.children, under, lines);
+        self.lines_inside(&element.children, filled_slots, under, lines);
     }
 
     /// `expect text "id" == "words"`: the element, and the words written

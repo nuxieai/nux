@@ -1704,6 +1704,29 @@ component App
 
     let xfer_forward_enhanced = shell("component Inner\n  slot\n  view\n    column\n      children\n        text \"FB\"\ncomponent Outer transferable\n  slot\n  view\n    Inner\n      children\ncomponent Home\n  view\n    Outer");
     refused_nth(&xfer_forward_enhanced, "transferable.slot", "Inner", 1);
+
+    // 8. Codex R1 regressions:
+    //    (a) Scroll timeline inside a removable fallback cannot be referenced outside it.
+    let fb_scroll_orphan = shell("keyframes fade\n  0% opacity=0\n  100% opacity=1\ncomponent Card\n  slot lead\n  view\n    column\n      children lead\n        scroll scroll-timeline=\"--info y\"\n          text \"DefaultScroll\"\n      box animation=\"fade 1s linear\" animation-timeline=\"--info\"\ncomponent Home\n  view\n    Card\n      slot lead\n        text \"Override\"");
+    refused(&fb_scroll_orphan, "animation-timeline.unknown", "\"--info\"");
+
+    //    (b) Conditional forwarding `if show { children label }` with `label` omitted
+    //        leaves the inner fallback text intact for `button.unnamed`.
+    let cond_fwd_btn_ok = shell("component Inner\n  props\n    go: action\n  slot caption\n  view\n    button press=go\n      children caption\n        text \"FallbackBtn\"\ncomponent Wrap\n  props\n    go: action\n    show: boolean = true\n  slot label\n  view\n    Inner(go=go)\n      slot caption\n        if show\n          children label\ncomponent Home\n  state n = 0\n  action noop\n    n = n + 1\n  view\n    Wrap(go=noop)");
+    clean(&[("main.pr", &cond_fwd_btn_ok)]);
+
+    //    (c) Overridden nested fallback slot cannot supply a button's accessible name.
+    let overridden_nested_slot_unnamed = shell("component Card\n  slot lead\n  slot backup\n  view\n    children lead\n      children backup\ncomponent ActionBtn\n  props\n    go: action\n  slot\n  view\n    button press=go\n      children\ncomponent Home\n  state n = 0\n  action noop\n    n = n + 1\n  view\n    ActionBtn(go=noop)\n      Card\n        slot lead\n          box\n        slot backup\n          text \"NeverMounted\"");
+    refused(&overridden_nested_slot_unnamed, "button.unnamed", "ActionBtn(go=noop)");
+
+    //    (d) `Card` inside caller's `stack` allows a `for` inside `slot leading`
+    //        when `Card` renders `children leading` inside a `column`.
+    let card_in_stack_col_slot_ok = shell("component Card\n  slot leading\n  view\n    column\n      children leading\ncomponent Home\n  state items: string[] = [\"a\", \"b\"]\n  view\n    stack\n      Card\n        slot leading\n          for item in items key=item\n            text item");
+    clean(&[("main.pr", &card_in_stack_col_slot_ok)]);
+
+    //    (e) Exit animation eligibility is tracked per-slot, not per-component.
+    let exit_anim_sibling_slot_refused = shell("keyframes out\n  0% opacity=1\n  100% opacity=0\ncomponent Card\n  props\n    show: boolean = true\n  slot lead\n  slot badge\n  view\n    column\n      children lead\n      if show\n        children badge\ncomponent Home\n  view\n    Card\n      slot lead\n        box -primer-exit-animation=\"out 200ms ease\"");
+    refused(&exit_anim_sibling_slot_refused, "exit-animation.place", "\"out 200ms ease\"");
 }
 
 
