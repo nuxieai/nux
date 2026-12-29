@@ -163,7 +163,7 @@ component Welcome
     drawings: &[],
 };
 
-/// A component with `slot` placing passed `children` in its view.
+/// A component with `slot` placing passed `children` in its view via `has_slot()`.
 pub(super) const SLOT_EXAMPLE: Program = Program {
     files: &[File {
         path: "main.pr",
@@ -188,7 +188,8 @@ component Card
   slot
   view
     column padding=16
-      children
+      if has_slot()
+        children
 
 component Home
   props
