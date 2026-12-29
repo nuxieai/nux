@@ -9192,4 +9192,128 @@ component Home
         !sem_diff.is_empty() && diff_text.contains("fb_btn"),
         "overriding forwarded empty placeholders must report removal of `fb_btn`:\n{diff_text}"
     );
+
+    // 4. Codex R1 regressions:
+    //    (a) `expect missing` on overridden fallback inside a forwarded named fill AND inside an inline `for`;
+    //    (b) flipped `if` (`else` promoted to arm 0) inside a forwarded named fill emits arm 0;
+    //    (c) reachability index finds components used exclusively inside named fills and fallbacks;
+    //    (d) shared `id` between fallback and active replacement disambiguates without `test.ambiguous_id`;
+    //    (e) container `expect text` reads surviving fallback text.
+    let r1_main = r##"routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Badge
+  view
+    text "FromBadge" id="badge_label"
+
+component FallbackBadge
+  view
+    text "FromFbBadge" id="fb_badge_label"
+
+component InnerSlot
+  slot body
+  view
+    column
+      children body
+
+component WrapForwarded
+  props
+    show: boolean = false
+  slot badge
+  slot empty_slot
+  view
+    InnerSlot
+      slot body
+        column
+          children badge
+            text "FwdOverriddenFb" id="fwd_fb"
+          if show
+            children empty_slot
+          else
+            text "PromotedElse" id="promoted_else"
+
+component WrapForFb
+  props
+    items: string[] = ["k1"]
+  slot badge
+  view
+    column
+      for item in items key=item
+        column
+          children badge
+            text "ForOverriddenFb" id="for_fb"
+
+component CardWithSharedId
+  slot
+  slot badge
+  slot caption
+  view
+    column
+      children badge
+        text "FallbackShared" id="shared_lbl"
+      column id="title_box"
+        children caption
+          text "FallbackTitle"
+      children
+        FallbackBadge
+
+component Home
+  view
+    column
+      WrapForwarded id="wf"
+        slot badge
+          text "RealBadge" id="real_badge"
+      WrapForFb id="wfor"
+        slot badge
+          text "RealForBadge" id="real_for_badge"
+      CardWithSharedId id="card_over"
+        slot badge
+          text "CustomShared" id="shared_lbl"
+      CardWithSharedId id="card_badge_comp"
+        slot badge
+          Badge
+"##;
+    let r1_test = r##"test "codex r1 named slots regressions"
+  event started
+  expect missing "fwd_fb" in "wf"
+  expect missing "for_fb" in "wfor" key="k1"
+  expect has "promoted_else" in "wf"
+  expect text "promoted_else" in "wf" == "PromotedElse"
+  expect has "badge_label" in "card_badge_comp"
+  expect has "fb_badge_label" in "card_over"
+  expect text "shared_lbl" in "card_over" == "CustomShared"
+  expect text "title_box" in "card_over" == "FallbackTitle"
+"##;
+    let r1_files = [("main.pr", r1_main), ("main.test.pr", r1_test)];
+    let r1_checked = primer_compile::check(&r1_files, "main")
+        .unwrap_or_else(|e| panic!("codex r1 check failed:\n{}", e.text(&r1_files)));
+    let r1_host = primer_compile::emit_for_host(&r1_checked, &r1_files, &HEADER)
+        .unwrap_or_else(|e| panic!("codex r1 emit_for_host failed:\n{}", e.text(&r1_files)));
+    assert_eq!(r1_host.tests.len(), 1);
+    let promoted = r1_host.tests[0]
+        .steps
+        .iter()
+        .find_map(|s| match &s.act {
+            primer_compile::Act::ExpectHas(el) if el.id == "promoted_else" => Some(el),
+            _ => None,
+        })
+        .expect("ExpectHas promoted_else");
+    assert_eq!(promoted.on.len(), 1);
+    assert!(
+        promoted.on[0].nested_under.iter().all(|(_, side)| side.arm == 0)
+            && promoted.on[0].under.iter().all(|side| side.arm == 0),
+        "promoted else inside forwarded fill must use arm 0: {:?}",
+        promoted.on[0]
+    );
 }

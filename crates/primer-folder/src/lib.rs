@@ -1658,7 +1658,12 @@ fn collect_shader_specs(program: &Checked) -> std::collections::BTreeMap<String,
                     }
                     walk_nodes(&el.children, out);
                 }
-                ViewNode::Use(u) => walk_nodes(&u.children, out),
+                ViewNode::Use(u) => {
+                    walk_nodes(&u.children, out);
+                    for sf in &u.named_slots {
+                        walk_nodes(&sf.nodes, out);
+                    }
+                }
                 ViewNode::If { then, otherwise, .. } => {
                     walk_nodes(std::slice::from_ref(then.as_ref()), out);
                     if let Some(other) = otherwise {
@@ -1673,8 +1678,13 @@ fn collect_shader_specs(program: &Checked) -> std::collections::BTreeMap<String,
                 ViewNode::For(f) => {
                     walk_nodes(&f.body, out);
                     walk_nodes(&f.row.children, out);
+                    for sf in &f.row.named_slots {
+                        walk_nodes(&sf.nodes, out);
+                    }
                 }
-                ViewNode::Children { .. } => {}
+                ViewNode::Children { fallback, .. } => {
+                    walk_nodes(fallback, out);
+                }
             }
         }
     }
@@ -2421,5 +2431,68 @@ component App
                 panic!("65-char local let should lower to bounded var, got:\n{}", r.text(&[("main.pr", &long_local_src)]));
             }
         }
+    }
+
+    #[test]
+    fn collect_shader_specs_discovers_shaders_in_named_slots_and_fallbacks() {
+        let shader = r#"
+@fragment
+fn fs_main(in: NuxVert) -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}
+"#;
+        let main = r#"use shader from "nux/graphics"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Card
+  slot lead
+  slot fallback_only
+  view
+    column
+      children lead
+      children fallback_only
+        shader "shaders/fb.wgsl" width=40 height=40 geometry="grid(4, 4)"
+
+component Home
+  view
+    Card
+      slot lead
+        shader "shaders/lead.wgsl" width=40 height=40 geometry="grid(8, 8)"
+"#;
+        let files = [
+            ("main.pr", main),
+            ("shaders/lead.wgsl", shader),
+            ("shaders/fb.wgsl", shader),
+        ];
+        let checked = primer_compile::check(&files, "main")
+            .unwrap_or_else(|e| panic!("shader slots check failed:\n{}", e.text(&files)));
+        let specs = collect_shader_specs(&checked);
+        assert_eq!(
+            specs.get("shaders/lead.wgsl"),
+            Some(&ShaderCompileSpec::Hook {
+                hook_kind: scripted_resource_compiler::ShaderHookKind::Surface,
+                geometry: scripted_resource_compiler::ShaderGeometryKind::Grid,
+            })
+        );
+        assert_eq!(
+            specs.get("shaders/fb.wgsl"),
+            Some(&ShaderCompileSpec::Hook {
+                hook_kind: scripted_resource_compiler::ShaderHookKind::Surface,
+                geometry: scripted_resource_compiler::ShaderGeometryKind::Grid,
+            })
+        );
     }
 }

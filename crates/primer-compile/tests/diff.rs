@@ -1965,3 +1965,128 @@ component App
     );
 }
 
+#[test]
+fn named_slots_effects_resolved_at_render_placements() {
+    let base = r#"
+routes nav
+  home "/"
+
+send ping(tag: string)  needs client
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  action act_a
+    ping(tag="a")
+  action act_b
+    ping(tag="b")
+  view
+    for e in stack(nav) key=e.id
+      Home(act_a=act_a, act_b=act_b)
+
+component Card
+  props
+    flag: boolean = true
+  slot lead
+  slot backup
+  view
+    column
+      if flag
+        children lead
+          children backup
+
+component Home
+  props
+    act_a: action
+    act_b: action
+  view
+    Card
+      slot lead
+        button id="lead_btn" press=act_a
+          text "Lead"
+      slot backup
+        button id="bak_btn" press=act_a
+          text "Backup"
+"#;
+    // 1. Flipping `if flag` -> `if not flag` around `children lead` MUST surface in diff.
+    let flipped_guard = base.replace("if flag", "if not flag");
+    let c_base = check_ok(&[("main.pr", base)]);
+    let c_flip = check_ok(&[("main.pr", &flipped_guard)]);
+    assert!(
+        !diff_programs(&c_base, &c_flip).is_empty(),
+        "changing receiver guard around `children lead` must surface in semantic diff"
+    );
+
+    // 2. Removing `children lead` placement MUST surface removal of `lead_btn`.
+    let removed_slot = base.replace("      if flag\n        children lead\n          children backup\n", "      text \"Static\"\n");
+    let c_removed = check_ok(&[("main.pr", &removed_slot)]);
+    assert!(
+        !diff_programs(&c_base, &c_removed).is_empty(),
+        "removing `children lead` placement must surface in semantic diff"
+    );
+
+    // 3. Changing `bak_btn`'s action in an overridden fallback slot MUST produce an EMPTY diff.
+    let changed_dead_backup = base.replace("button id=\"bak_btn\" press=act_a", "button id=\"bak_btn\" press=act_b");
+    let c_dead = check_ok(&[("main.pr", &changed_dead_backup)]);
+    assert!(
+        diff_programs(&c_base, &c_dead).is_empty(),
+        "editing a button inside an overridden fallback slot must produce an empty diff:\n{}",
+        diff_programs(&c_base, &c_dead).text()
+    );
+
+    // 4. Conditional empty forwarding (`if show { children label }`) with `label` omitted
+    //    must NOT hide the receiver's fallback button effects.
+    let cond_fwd_base = r#"
+routes nav
+  home "/"
+send ping(tag: string)  needs client
+event client started()
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  action act_a
+    ping(tag="a")
+  action act_b
+    ping(tag="b")
+  view
+    for e in stack(nav) key=e.id
+      Home(act_a=act_a, act_b=act_b)
+component Inner
+  props
+    go: action
+  slot caption
+  view
+    children caption
+      button id="fb_btn" press=go
+        text "FB"
+component Wrap
+  props
+    go: action
+    show: boolean = true
+  slot label
+  view
+    Inner(go=go)
+      slot caption
+        if show
+          children label
+component Home
+  props
+    act_a: action
+    act_b: action
+  view
+    Wrap(go=act_a)
+"#;
+    let cond_fwd_changed = cond_fwd_base.replace("Wrap(go=act_a)", "Wrap(go=act_b)");
+    let c_cf_a = check_ok(&[("main.pr", cond_fwd_base)]);
+    let c_cf_b = check_ok(&[("main.pr", &cond_fwd_changed)]);
+    assert!(
+        !diff_programs(&c_cf_a, &c_cf_b).is_empty(),
+        "omitting conditionally forwarded slot must keep inner fallback button visible in semantic diff"
+    );
+}
+

@@ -581,7 +581,7 @@ pub(crate) fn unnamed(meter: &Meter, element: &ElementDecl) -> bool {
 pub(crate) fn button_direct_name_slots<'e>(
     meter: &Meter,
     element: &'e ElementDecl,
-    renders_children: &dyn Fn(usize, Option<&str>) -> bool,
+    renders_children: &dyn Fn(&UseDecl, Option<&str>) -> bool,
 ) -> Option<Vec<(Option<String>, &'e [ViewNode])>> {
     if !element.read_as_button() || element.label().is_some() {
         return None;
@@ -622,7 +622,7 @@ pub(crate) fn button_direct_name_slots<'e>(
 pub(crate) fn nodes_direct_name_info<'e>(
     meter: &Meter,
     nodes: &'e [ViewNode],
-    renders_children: &dyn Fn(usize, Option<&str>) -> bool,
+    renders_children: &dyn Fn(&UseDecl, Option<&str>) -> bool,
 ) -> (bool, Vec<(Option<String>, &'e [ViewNode])>) {
     if nodes.is_empty() {
         return (false, Vec::new());
@@ -667,7 +667,7 @@ fn pushed<'e>(
     parent: Option<usize>,
     veil: &Hidden,
     texts: &Hidden,
-    renders_children: Option<&dyn Fn(usize, Option<&str>) -> bool>,
+    renders_children: Option<&dyn Fn(&UseDecl, Option<&str>) -> bool>,
 ) {
     // In reverse, so the first is read first.
     for node in meter.each(nodes.iter().rev()) {
@@ -684,7 +684,7 @@ fn pushed_node<'e>(
     parent: Option<usize>,
     veil: &Hidden,
     texts: &Hidden,
-    renders_children: Option<&dyn Fn(usize, Option<&str>) -> bool>,
+    renders_children: Option<&dyn Fn(&UseDecl, Option<&str>) -> bool>,
 ) {
     meter.charge(veil.ways.len().saturating_add(texts.ways.len()));
     match node {
@@ -693,12 +693,12 @@ fn pushed_node<'e>(
             if let Some(renders) = renders_children {
                 let mut pushed_any = false;
                 for sf in meter.each(used.named_slots.iter().rev()) {
-                    if !sf.nodes.is_empty() && renders(used.component.0, Some(sf.name.text.as_str())) {
+                    if !sf.nodes.is_empty() && renders(used, Some(sf.name.text.as_str())) {
                         pushed(meter, pending, &sf.nodes, parent, veil, texts, renders_children);
                         pushed_any = true;
                     }
                 }
-                if !used.children.is_empty() && renders(used.component.0, None) {
+                if !used.children.is_empty() && renders(used, None) {
                     pushed(meter, pending, &used.children, parent, veil, texts, renders_children);
                     pushed_any = true;
                 }
@@ -715,12 +715,12 @@ fn pushed_node<'e>(
             } else if let Some(renders) = renders_children {
                 let mut pushed_any = false;
                 for sf in meter.each(row.row.named_slots.iter().rev()) {
-                    if !sf.nodes.is_empty() && renders(row.row.component.0, Some(sf.name.text.as_str())) {
+                    if !sf.nodes.is_empty() && renders(&row.row, Some(sf.name.text.as_str())) {
                         pushed(meter, pending, &sf.nodes, parent, veil, texts, renders_children);
                         pushed_any = true;
                     }
                 }
-                if !row.row.children.is_empty() && renders(row.row.component.0, None) {
+                if !row.row.children.is_empty() && renders(&row.row, None) {
                     pushed(meter, pending, &row.row.children, parent, veil, texts, renders_children);
                     pushed_any = true;
                 }
@@ -761,7 +761,7 @@ fn pushed_node<'e>(
 fn walk<'e>(
     meter: &Meter,
     program: Option<&'e Checked>,
-    renders_children: Option<&dyn Fn(usize, Option<&str>) -> bool>,
+    renders_children: Option<&dyn Fn(&UseDecl, Option<&str>) -> bool>,
     mut pending: Vec<Pending<'e>>,
 ) -> Heard<'e> {
     let mut rows: Vec<Row<'e>> = Vec::new();

@@ -36,6 +36,47 @@ pub(super) struct LoweredInfo {
     fallback_components: HashSet<ComponentId>,
 }
 
+/// Specialization context propagated into synthetic `$slot_*` / `$for_*`
+/// components created while lowering a specialized component's view.
+#[derive(Clone, Copy)]
+struct SpecContext<'a> {
+    specialized: bool,
+    flipped: &'a HashSet<Span>,
+}
+
+fn record_owned_flipped_ifs(
+    meter: &Meter,
+    comp_id: ComponentId,
+    nodes: &[ViewNode],
+    flipped: &HashSet<Span>,
+    out: &mut HashSet<(ComponentId, Span)>,
+) {
+    if flipped.is_empty() {
+        return;
+    }
+    for node in meter.each(nodes) {
+        match node {
+            ViewNode::Element(el) => record_owned_flipped_ifs(meter, comp_id, &el.children, flipped, out),
+            ViewNode::If { span, then, otherwise, .. } => {
+                if flipped.contains(span) {
+                    out.insert((comp_id, *span));
+                }
+                record_owned_flipped_ifs(meter, comp_id, core::slice::from_ref(then.as_ref()), flipped, out);
+                if let Some(side) = otherwise {
+                    record_owned_flipped_ifs(meter, comp_id, core::slice::from_ref(side.as_ref()), flipped, out);
+                }
+            }
+            ViewNode::Match { cases, .. } => {
+                for case in meter.each(cases) {
+                    record_owned_flipped_ifs(meter, comp_id, core::slice::from_ref(&case.shows), flipped, out);
+                }
+            }
+            ViewNode::Children { fallback, .. } => record_owned_flipped_ifs(meter, comp_id, fallback, flipped, out),
+            ViewNode::Use(_) | ViewNode::For(_) => {}
+        }
+    }
+}
+
 /// Lower all non-empty `UseDecl::children` and named slots in `program` into
 /// synthetic wholly-made `ComponentDecl`s attached via `UseDecl::slot_fill`
 /// (or via a specialized receiver clone when needed).
@@ -51,6 +92,8 @@ pub(super) fn lower_with_info<'p>(program: &'p Checked, meter: &Meter) -> (Cow<'
     let mut info = LoweredInfo::default();
     let original_count = program.components.len();
     let mut extra: Vec<ComponentDecl> = Vec::new();
+    let empty_flipped: HashSet<Span> = HashSet::new();
+    let plain_ctx = SpecContext { specialized: false, flipped: &empty_flipped };
     for comp_idx in meter.each(0..original_count) {
         if receiver_uses_enhanced_slots(program, meter, comp_idx) {
             continue;
@@ -68,6 +111,7 @@ pub(super) fn lower_with_info<'p>(program: &'p Checked, meter: &Meter) -> (Cow<'
             &mut extra,
             &mut out.matched,
             &mut info,
+            plain_ctx,
             &mut view,
             0,
             0,
@@ -131,6 +175,8 @@ pub(super) fn lower_with_info<'p>(program: &'p Checked, meter: &Meter) -> (Cow<'
             &mut fwd_spans,
             &mut flipped,
         );
+        let flipped_set: HashSet<Span> = meter.each(flipped).collect();
+        let spec_ctx = SpecContext { specialized: true, flipped: &flipped_set };
         lower_nodes(
             program,
             meter,
@@ -139,6 +185,7 @@ pub(super) fn lower_with_info<'p>(program: &'p Checked, meter: &Meter) -> (Cow<'
             &mut extra,
             &mut out.matched,
             &mut info,
+            spec_ctx,
             &mut view,
             0,
             0,
@@ -146,9 +193,7 @@ pub(super) fn lower_with_info<'p>(program: &'p Checked, meter: &Meter) -> (Cow<'
         comp.view = view;
         let cid = ComponentId(comp_idx);
         info.specialized.insert(cid);
-        for span in meter.each(flipped) {
-            info.flipped_ifs.insert((cid, span));
-        }
+        record_owned_flipped_ifs(meter, cid, &comp.view, &flipped_set, &mut info.flipped_ifs);
     }
     out.components.append(&mut extra);
     if !info.fallback_components.is_empty() {
@@ -354,6 +399,7 @@ fn lower_nodes(
     extra: &mut Vec<ComponentDecl>,
     matched_exprs: &mut [Option<Expr>],
     info: &mut LoweredInfo,
+    spec_ctx: SpecContext<'_>,
     nodes: &mut [ViewNode],
     in_for: u32,
     spec_depth: usize,
@@ -364,10 +410,10 @@ fn lower_nodes(
     for node in meter.each(nodes.iter_mut()) {
         match node {
             ViewNode::Element(el) => {
-                lower_nodes(program, meter, caller, base_components, extra, matched_exprs, info, &mut el.children, in_for, spec_depth);
+                lower_nodes(program, meter, caller, base_components, extra, matched_exprs, info, spec_ctx, &mut el.children, in_for, spec_depth);
             }
             ViewNode::Use(used) => {
-                lower_use(program, meter, caller, base_components, extra, matched_exprs, info, used, in_for, spec_depth);
+                lower_use(program, meter, caller, base_components, extra, matched_exprs, info, spec_ctx, used, in_for, spec_depth);
             }
             ViewNode::For(row) => {
                 lower_for(
@@ -378,6 +424,7 @@ fn lower_nodes(
                     extra,
                     matched_exprs,
                     info,
+                    spec_ctx,
                     row,
                     in_for,
                     spec_depth,
@@ -392,6 +439,7 @@ fn lower_nodes(
                     extra,
                     matched_exprs,
                     info,
+                    spec_ctx,
                     core::slice::from_mut(then.as_mut()),
                     in_for,
                     spec_depth,
@@ -405,6 +453,7 @@ fn lower_nodes(
                         extra,
                         matched_exprs,
                         info,
+                        spec_ctx,
                         core::slice::from_mut(otherwise.as_mut()),
                         in_for,
                         spec_depth,
@@ -421,6 +470,7 @@ fn lower_nodes(
                         extra,
                         matched_exprs,
                         info,
+                        spec_ctx,
                         core::slice::from_mut(case.shows.as_mut()),
                         in_for,
                         spec_depth,
@@ -428,7 +478,7 @@ fn lower_nodes(
                 }
             }
             ViewNode::Children { fallback, .. } => {
-                lower_nodes(program, meter, caller, base_components, extra, matched_exprs, info, fallback, in_for, spec_depth);
+                lower_nodes(program, meter, caller, base_components, extra, matched_exprs, info, spec_ctx, fallback, in_for, spec_depth);
             }
         }
     }
@@ -443,6 +493,7 @@ fn lower_for(
     extra: &mut Vec<ComponentDecl>,
     matched_exprs: &mut [Option<Expr>],
     info: &mut LoweredInfo,
+    spec_ctx: SpecContext<'_>,
     rows: &mut ForDecl,
     in_for: u32,
     spec_depth: usize,
@@ -456,6 +507,7 @@ fn lower_for(
             extra,
             matched_exprs,
             info,
+            spec_ctx,
             &mut rows.row,
             in_for.saturating_add(1),
             spec_depth,
@@ -517,6 +569,7 @@ fn lower_for(
         extra,
         matched_exprs,
         info,
+        spec_ctx,
         &mut body,
         0,
         spec_depth,
@@ -529,6 +582,11 @@ fn lower_for(
     synth.name.text = final_name.clone();
     synth.slot_uses = forwarded_uses;
     synth.view = body;
+    let synth_cid = ComponentId(synth_index);
+    if spec_ctx.specialized {
+        info.specialized.insert(synth_cid);
+        record_owned_flipped_ifs(meter, synth_cid, &synth.view, spec_ctx.flipped, &mut info.flipped_ifs);
+    }
     extra.push(synth);
 
     rows.row = UseDecl {
@@ -537,7 +595,7 @@ fn lower_for(
             span: rows.span,
             text: final_name,
         },
-        component: ComponentId(synth_index),
+        component: synth_cid,
         id: None,
         shared_element: None,
         fills: cap.fills,
@@ -565,6 +623,7 @@ fn lower_for(
             extra,
             matched_exprs,
             info,
+            spec_ctx,
             &mut rows.row,
             in_for.saturating_add(1),
             spec_depth,
@@ -591,6 +650,7 @@ fn build_slot_fill_component(
     extra: &mut Vec<ComponentDecl>,
     matched_exprs: &mut [Option<Expr>],
     info: &mut LoweredInfo,
+    spec_ctx: SpecContext<'_>,
     slot_span: Span,
     name_span: Span,
     mut body: Vec<ViewNode>,
@@ -651,7 +711,7 @@ fn build_slot_fill_component(
         tests: Vec::new(),
         animator: None,
     };
-    lower_nodes(program, meter, &synth, base_components, extra, matched_exprs, info, &mut body, 0, spec_depth);
+    lower_nodes(program, meter, &synth, base_components, extra, matched_exprs, info, spec_ctx, &mut body, 0, spec_depth);
     let mut forwarded_uses = Vec::new();
     collect_slot_target_uses(meter, base_components, extra, &body, &mut forwarded_uses);
 
@@ -678,6 +738,11 @@ fn build_slot_fill_component(
     synth.name.text = synth_name.clone();
     synth.slot_uses = forwarded_uses;
     synth.view = body;
+    let synth_cid = ComponentId(synth_index);
+    if spec_ctx.specialized {
+        info.specialized.insert(synth_cid);
+        record_owned_flipped_ifs(meter, synth_cid, &synth.view, spec_ctx.flipped, &mut info.flipped_ifs);
+    }
     let local_synth_idx = extra.len();
     extra.push(synth);
     if needs_carrier
@@ -704,7 +769,7 @@ fn build_slot_fill_component(
     }
 
     BuiltSlotFill {
-        id: ComponentId(synth_index),
+        id: synth_cid,
         name: synth_name,
         props: spec_props,
         fills: cap.fills,
@@ -765,6 +830,7 @@ fn lower_use(
     extra: &mut Vec<ComponentDecl>,
     matched_exprs: &mut [Option<Expr>],
     info: &mut LoweredInfo,
+    spec_ctx: SpecContext<'_>,
     used: &mut UseDecl,
     in_for: u32,
     spec_depth: usize,
@@ -778,7 +844,7 @@ fn lower_use(
         return;
     }
     if enhanced {
-        lower_enhanced_use(program, meter, caller, base_components, extra, matched_exprs, info, used, in_for, spec_depth);
+        lower_enhanced_use(program, meter, caller, base_components, extra, matched_exprs, info, spec_ctx, used, in_for, spec_depth);
         return;
     }
     let children = core::mem::take(&mut used.children);
@@ -799,6 +865,7 @@ fn lower_use(
         extra,
         matched_exprs,
         info,
+        spec_ctx,
         used.span,
         used.name.span,
         children,
@@ -839,6 +906,8 @@ fn lower_use(
     );
 
     let mut spec_view = core::mem::take(&mut spec_comp.view);
+    let empty_flipped: HashSet<Span> = HashSet::new();
+    let receiver_ctx = SpecContext { specialized: false, flipped: &empty_flipped };
     lower_nodes(
         program,
         meter,
@@ -847,6 +916,7 @@ fn lower_use(
         extra,
         matched_exprs,
         info,
+        receiver_ctx,
         &mut spec_view,
         0,
         spec_depth.saturating_add(1),
@@ -916,6 +986,7 @@ fn lower_enhanced_use(
     extra: &mut Vec<ComponentDecl>,
     matched_exprs: &mut [Option<Expr>],
     info: &mut LoweredInfo,
+    spec_ctx: SpecContext<'_>,
     used: &mut UseDecl,
     in_for: u32,
     spec_depth: usize,
@@ -942,7 +1013,7 @@ fn lower_enhanced_use(
     let default_children = core::mem::take(&mut used.children);
     if !default_children.is_empty() {
         let built = build_slot_fill_component(
-            program, meter, caller, base_components, extra, matched_exprs, info,
+            program, meter, caller, base_components, extra, matched_exprs, info, spec_ctx,
             used.span, used.name.span, default_children, None, true, in_for, spec_depth,
         );
         let forward_fills = append_forwarded_slot_props(meter, &mut spec_comp, built.props);
@@ -963,7 +1034,7 @@ fn lower_enhanced_use(
         }
         let slot_name = named.name.text.clone();
         let built = build_slot_fill_component(
-            program, meter, caller, base_components, extra, matched_exprs, info,
+            program, meter, caller, base_components, extra, matched_exprs, info, spec_ctx,
             named.span, used.name.span, named.nodes, None, true, in_for, spec_depth,
         );
         let forward_fills = append_forwarded_slot_props(meter, &mut spec_comp, built.props);
@@ -1002,6 +1073,8 @@ fn lower_enhanced_use(
         &mut forward_use_spans,
         &mut flipped,
     );
+    let flipped_set: HashSet<Span> = meter.each(flipped).collect();
+    let receiver_spec_ctx = SpecContext { specialized: true, flipped: &flipped_set };
     lower_nodes(
         program,
         meter,
@@ -1010,6 +1083,7 @@ fn lower_enhanced_use(
         extra,
         matched_exprs,
         info,
+        receiver_spec_ctx,
         &mut spec_view,
         0,
         spec_depth.saturating_add(1),
@@ -1024,12 +1098,10 @@ fn lower_enhanced_use(
     let spec_name = format!("{}$spec_{}", receiver.name.text, extra.len());
     meter.charge(spec_name.len().saturating_add(1));
     spec_comp.name.text = spec_name;
-    extra.push(spec_comp);
     let spec_cid = ComponentId(spec_index);
     info.specialized.insert(spec_cid);
-    for span in meter.each(flipped) {
-        info.flipped_ifs.insert((spec_cid, span));
-    }
+    record_owned_flipped_ifs(meter, spec_cid, &spec_comp.view, &flipped_set, &mut info.flipped_ifs);
+    extra.push(spec_comp);
 
     used.component = spec_cid;
     if any_has_children {
@@ -1363,7 +1435,9 @@ fn pack_branch_node(
         tests: Vec::new(),
         animator: None,
     };
-    lower_nodes(program, meter, &synth, base_components, extra, matched_exprs, info, &mut nodes, 0, spec_depth);
+    let sub_flipped_set: HashSet<Span> = meter.each(sub_flipped).collect();
+    let fb_spec_ctx = SpecContext { specialized: true, flipped: &sub_flipped_set };
+    lower_nodes(program, meter, &synth, base_components, extra, matched_exprs, info, fb_spec_ctx, &mut nodes, 0, spec_depth);
     let mut slot_uses = sub_direct;
     if !sub_fwd.is_empty() {
         collect_forwarded_slot_uses(meter, &nodes, &sub_fwd, &mut slot_uses);
@@ -1375,13 +1449,11 @@ fn pack_branch_node(
     synth.slot_uses = slot_uses;
     synth.view = nodes;
     let has_slot_uses = !synth.slot_uses.is_empty();
-    extra.push(synth);
     let fb_id = ComponentId(synth_index);
     info.specialized.insert(fb_id);
     info.fallback_components.insert(fb_id);
-    for fspan in meter.each(sub_flipped) {
-        info.flipped_ifs.insert((fb_id, fspan));
-    }
+    record_owned_flipped_ifs(meter, fb_id, &synth.view, &sub_flipped_set, &mut info.flipped_ifs);
+    extra.push(synth);
     if !in_use_children && has_slot_uses {
         direct_slot_uses.push((span, fb_id));
     }
