@@ -40,5 +40,5 @@ pub(crate) const WORDS: &[Word] = &[
     ),
     word(IN, Place::View, "In a `for`, stands between the item's name and the list.", ROWS),
     word(CHILDREN, Place::View, "Places the elements passed beneath a use of this component (which must declare `slot`).", SLOT_EXAMPLE),
-    word(OVERRIDE, Place::View, "Overrides look, visibility, press, or static content on a targeted element inside one component use (`override \"id\"`).", SLOT_EXAMPLE),
+    word(OVERRIDE, Place::View, "Overrides look, visibility, press, or static content on a targeted element inside one component use (`override \"id\"`).", OVERRIDE_EXAMPLE),
 ];
