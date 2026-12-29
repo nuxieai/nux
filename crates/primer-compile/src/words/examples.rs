@@ -208,6 +208,50 @@ component Home
     drawings: &[],
 };
 
+/// A component use overriding a targeted element inside a single copy.
+pub(super) const OVERRIDE_EXAMPLE: Program = Program {
+    files: &[File {
+        path: "main.pr",
+        text: "\
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  on opened
+    start
+  action start
+    nav = push(nav, path(\"home\"))
+  action close
+    exit
+  view
+    for e in stack(nav) key=e.id
+      Home(close=close)
+
+component Card
+  view
+    column padding=16
+      text \"Pro\" id=\"title\"
+
+component Home
+  props
+    close: action
+  view
+    column
+      Card border-radius=12
+        override \"title\"
+          text \"Annual\"
+          color=#2563EB
+      button press=close
+        text \"Done\"
+",
+    }],
+    root: "main",
+    assets: &[],
+    drawings: &[],
+};
+
 /// A router: a page pushed, another pushed over it that an edge swipe
 /// pops, a sheet over the first that a swipe closes, and its test.
 pub(super) const SHOP: Program = Program {
