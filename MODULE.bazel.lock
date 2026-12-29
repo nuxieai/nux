@@ -206,7 +206,7 @@
     "//bazel:browser-tools.bzl%browser_tools": {
       "general": {
         "bzlTransitiveDigest": "Qz9n6koqt32R2ZTVeaDiEpxZiLvT+7SZFHoxjdncuK8=",
-        "usagesDigest": "vSWh1XsKs4SQZG4zYUHu751/xWE+nvOPV3KgqgBJHSs=",
+        "usagesDigest": "TItmQauXb265eMCXuEahpE98OMi5i1d0K5A48qaPLN8=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
           "runtime_browser_tools": {
@@ -219,7 +219,7 @@
     "//bazel:immediate-abort-sysroot.bzl%immediate_abort_sysroot": {
       "general": {
         "bzlTransitiveDigest": "jhqxg2pEXD82qBA5e56eqzwxMSEvOQiZGWmXI6lMaFo=",
-        "usagesDigest": "ZDATIS58Kv3EKwVqOZdl1aq5bqRulhPYSuJ79DMoutI=",
+        "usagesDigest": "W4bIKfHC2+m1+K4r6C/vF06tc8FKrQFyQhMP6v5wZ+g=",
         "recordedInputs": [
           "REPO_MAPPING:,rules_rust rules_rust+"
         ],
@@ -262,7 +262,7 @@
     "//bazel:shader-sources.bzl%shader_sources": {
       "general": {
         "bzlTransitiveDigest": "awgPw/DTB/MZLE7g5XbtQ/Yk9gasO3auOqAkkZZbims=",
-        "usagesDigest": "fvtSVsRHnDCRgYxxUJn+sKCtT0fS1O1+/WIfNYqW+x4=",
+        "usagesDigest": "vLqwc1q634H6SHacsaOj5KV34tHu/VGxosJ9tuAV138=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
           "runtime_shader_sources": {
@@ -275,7 +275,7 @@
     "//bazel:shader-tools.bzl%shader_tools": {
       "general": {
         "bzlTransitiveDigest": "DK8jVVKhnpmX7a7maEgk3D1b5IpRZZUh5MdNU83U2/0=",
-        "usagesDigest": "ZCSOv8tqaBnY4LQ5OMFaz00C9pCToBUxYew8+T8u5eQ=",
+        "usagesDigest": "Cd1QKCWy85bbOMcT5H4j4EXEisuGnWkOBw7uwRVkOYY=",
         "recordedInputs": [
           "REPO_MAPPING:,runtime_shader_ply +shader_tools+runtime_shader_ply"
         ],
@@ -324,7 +324,7 @@
     "//bazel:wasm-c-tools.bzl%wasm_c_tools": {
       "general": {
         "bzlTransitiveDigest": "3pPr8Pn3AHzu9grczMDdPuFVDQG79AH9EPB8uH8p4Qk=",
-        "usagesDigest": "MTHCeOtesa0jE+RPT7lDO403EkjS5+QWDrT4xcF+0Xc=",
+        "usagesDigest": "AbzldhomKHO4Za0xB3boZIpgcpc0Wpb2+ucrIHLgi9g=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
           "nuxie_wasm_c_tools": {
@@ -359,7 +359,7 @@
     "@@rules_android_ndk+//:extension.bzl%android_ndk_repository_extension": {
       "general": {
         "bzlTransitiveDigest": "j+NMXk5/a1vnDypModKL+ToEo/4o7DJeXSFhTfbJ7rI=",
-        "usagesDigest": "8DfT39yn+6xcxWXEwNlhtGd3w3AV+sq4AzbvidQnzwM=",
+        "usagesDigest": "OCDRao1r4y67+YLLZv4LXLAWefVfiHxY3KHArxU7KjU=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
           "androidndk": {
