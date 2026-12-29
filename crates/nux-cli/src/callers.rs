@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use primer_compile::json_string;
-use primer_compile::refs::{RefKind, SelectorResolution, SymbolDef, SymbolRef};
+use primer_compile::refs::{RefKind, SelectorResolution, SymbolDef, SymbolIndex, SymbolRef};
 
 use crate::check::{
     LIB_FLAG, PLATFORM_FLAG, ROOT_FLAG, STANDALONE_FLAG, is_flag, parse_lib_arg,
@@ -213,7 +213,7 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
             REFUSED
         }
         SelectorResolution::Ambiguous(candidates) => {
-            write_ambiguous(out, asked.json, &asked.symbol, &candidates, &file_paths);
+            write_ambiguous(out, asked.json, &asked.symbol, index, &candidates, &file_paths);
             REFUSED
         }
         SelectorResolution::Exact(def) => {
@@ -301,27 +301,11 @@ fn write_not_found(out: &mut dyn Write, json: bool, selector: &str, message: &st
     }
 }
 
-fn disambiguated_candidate_selector(
-    candidate: &SymbolDef,
-    file: &str,
-    candidates: &[&SymbolDef],
-) -> String {
-    let dup_qname = candidates
-        .iter()
-        .filter(|other| other.qualified_name == candidate.qualified_name)
-        .count()
-        > 1;
-    if candidate.owner.is_none() || dup_qname {
-        format!("{file}::{}", candidate.qualified_name)
-    } else {
-        candidate.qualified_name.clone()
-    }
-}
-
 fn write_ambiguous(
     out: &mut dyn Write,
     json: bool,
     selector: &str,
+    index: &SymbolIndex,
     candidates: &[&SymbolDef],
     file_paths: &[String],
 ) {
@@ -343,7 +327,7 @@ fn write_ambiguous(
             let file = file_paths
                 .get(c.file.0)
                 .map_or("<unknown>", String::as_str);
-            let qualified_hint = disambiguated_candidate_selector(c, file, candidates);
+            let qualified_hint = index.disambiguated_selector(c, candidates, file_paths);
             let _ = write!(
                 buf,
                 "{{\"qualified_name\":{},\"kind\":{},\"file\":{},\"line\":{},\"column\":{}}}",
@@ -366,7 +350,7 @@ fn write_ambiguous(
             let file = file_paths
                 .get(c.file.0)
                 .map_or("<unknown>", String::as_str);
-            let qualified_hint = disambiguated_candidate_selector(c, file, candidates);
+            let qualified_hint = index.disambiguated_selector(c, candidates, file_paths);
             let _ = writeln!(
                 out,
                 "  {} ({}) at {}:{}:{}",

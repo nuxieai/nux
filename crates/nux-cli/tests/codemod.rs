@@ -855,3 +855,141 @@ export shape Item
     fs::set_permissions(&z_path, fs::Permissions::from_mode(0o644)).unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn nux_callers_and_rename_disambiguate_same_owner_route_and_action_via_kind_prefix() {
+    let dir = temp_dir("callers-kind-disambig");
+    let main_src = "\
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    home
+
+  action home
+    nav = push(nav, path(\"home\"))
+
+  view
+    for e in stack(nav) key=e.id
+      Page
+
+component Page
+  view
+    text \"Hi\"
+";
+    fs::write(dir.join("main.pr"), main_src).unwrap();
+    let dir_str = dir.to_str().unwrap();
+
+    // 1. `nux callers home` returns uniquely resolvable `route:App.home` and `action:App.home`.
+    let (amb_code, amb_out) = invoke(&["callers", dir_str, "home", "--json"]);
+    assert_eq!(amb_code, REFUSED, "bare `home` must be ambiguous:\n{amb_out}");
+    let amb_json: serde_json::Value = serde_json::from_str(&amb_out).expect("json");
+    let names: Vec<&str> = amb_json["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["qualified_name"].as_str())
+        .collect();
+    assert!(names.contains(&"route:App.home"), "expected route:App.home: {names:?}");
+    assert!(names.contains(&"action:App.home"), "expected action:App.home: {names:?}");
+
+    // 2. Passing suggested `route:App.home` to `nux callers` resolves cleanly.
+    let (rc_code, rc_out) = invoke(&["callers", dir_str, "route:App.home", "--json"]);
+    assert_eq!(rc_code, CLEAN, "`route:App.home` must resolve cleanly:\n{rc_out}");
+    let rc_json: serde_json::Value = serde_json::from_str(&rc_out).expect("json");
+    assert_eq!(rc_json["definition"]["kind"].as_str(), Some("route"));
+
+    // 3. Passing suggested `action:App.home` to `nux rename --write` renames only the action.
+    let (rn_code, rn_out) = invoke(&["rename", dir_str, "action:App.home", "go_home", "--write", "--json"]);
+    assert_eq!(rn_code, CLEAN, "`action:App.home` rename must succeed:\n{rn_out}");
+    let updated = fs::read_to_string(dir.join("main.pr")).unwrap();
+    assert!(updated.contains("action go_home"), "{updated}");
+    assert!(updated.contains("  home \"/\""), "{updated}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn nux_rename_write_rolls_back_owner_readonly_first_file_when_second_commit_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let dir = temp_dir("rename-rollback-0466");
+    let main_src = "\
+use Item from \"./z\"
+
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  state cur = Item(title=\"a\")
+
+  on started
+    begin
+
+  action begin
+    nav = push(nav, path(\"home\"))
+
+  view
+    for e in stack(nav) key=e.id
+      Page(title=cur.title)
+
+component Page
+  props
+    title: string
+  view
+    text title
+";
+    let z_src = "\
+export shape Item
+  title: string
+";
+    let main_path = dir.join("main.pr");
+    let z_path = dir.join("z.pr");
+    fs::write(&main_path, main_src).unwrap();
+    fs::write(&z_path, z_src).unwrap();
+
+    // Exact macOS failure repro: first file (`main.pr`) is mode 0466 (owner lacks write bit,
+    // so `fs::write` rollback would fail), second file (`z.pr`) is immutable (`chflags uchg`)
+    // so committing the second file fails after `main.pr` has already been swapped!
+    fs::set_permissions(&main_path, fs::Permissions::from_mode(0o466)).unwrap();
+    let chflags_ok = Command::new("chflags")
+        .arg("uchg")
+        .arg(&z_path)
+        .status()
+        .is_ok_and(|s| s.success());
+    if chflags_ok {
+        let dir_str = dir.to_str().unwrap();
+        let (code, out) = invoke(&["rename", dir_str, "Item", "Record", "--write", "--json"]);
+        assert_ne!(code, CLEAN, "rename --write with immutable second file must fail:\n{out}");
+        assert_eq!(
+            fs::read_to_string(&main_path).unwrap(),
+            main_src,
+            "owner-readonly first file `main.pr` must be rolled back via backup rename"
+        );
+        assert_eq!(
+            fs::read_to_string(&z_path).unwrap(),
+            z_src,
+            "immutable `z.pr` must remain unmodified"
+        );
+        let mode = fs::metadata(&main_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o466, "original permissions on `main.pr` must be preserved");
+        let leftover: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".nux-rename-"))
+            .collect();
+        assert!(leftover.is_empty(), "no leftover temp/backup files: {leftover:?}");
+
+        let _ = Command::new("chflags").arg("nouchg").arg(&z_path).status();
+    }
+
+    fs::set_permissions(&main_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}

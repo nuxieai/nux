@@ -359,11 +359,13 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> i32 {
     CLEAN
 }
 
-/// Stages all modified files into sibling temp files and commits them via
-/// `fs::rename`, with pre-flight symlink/read-only validation and full
-/// rollback of already-committed files if any write or rename fails.
+/// Stages all modified files into sibling temp files, moves originals aside to
+/// sibling backups before swapping new files into place via `fs::rename`, and
+/// restores originals via `fs::rename` (preserving original inodes and modes,
+/// even when the owner lacks write bits such as `0466`) on any commit failure.
+/// Any rollback error is reported explicitly rather than silently discarded.
 fn write_folder_files_atomically(folder: &Path, changes: &[FileChange]) -> Result<(), Said> {
-    let mut targets: Vec<(PathBuf, Option<fs::Permissions>, &FileChange)> =
+    let mut targets: Vec<(PathBuf, Option<fs::Permissions>, bool, &FileChange)> =
         Vec::with_capacity(changes.len());
 
     // 1. Pre-flight validate every target path before touching disk.
@@ -372,7 +374,7 @@ fn write_folder_files_atomically(folder: &Path, changes: &[FileChange]) -> Resul
             .path
             .split('/')
             .fold(folder.to_path_buf(), |acc, part| acc.join(part));
-        let perms = match fs::symlink_metadata(&disk_path) {
+        let (perms, existed) = match fs::symlink_metadata(&disk_path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
                     return Err(Said::about(
@@ -391,21 +393,29 @@ fn write_folder_files_atomically(folder: &Path, changes: &[FileChange]) -> Resul
                         ),
                     ));
                 }
-                Some(meta.permissions())
+                (Some(meta.permissions()), true)
             }
-            Err(_) => None,
+            Err(_) => (None, false),
         };
-        targets.push((disk_path, perms, change));
+        targets.push((disk_path, perms, existed, change));
     }
 
-    // 2. Stage every updated file to a unique sibling temporary file.
+    // 2. Stage every updated file to a unique sibling temporary file and reserve
+    //    a non-colliding sibling backup path for each existing target.
+    struct StagedFile<'a> {
+        new_tmp: PathBuf,
+        bak_path: Option<PathBuf>,
+        disk_path: PathBuf,
+        change: &'a FileChange,
+    }
+
     let pid = std::process::id();
-    let mut staged: Vec<(PathBuf, PathBuf, &FileChange)> = Vec::with_capacity(targets.len());
-    for (idx, (disk_path, perms, change)) in targets.into_iter().enumerate() {
+    let mut staged: Vec<StagedFile<'_>> = Vec::with_capacity(targets.len());
+    for (idx, (disk_path, perms, existed, change)) in targets.into_iter().enumerate() {
         let parent = disk_path.parent().unwrap_or(folder);
         let mut created: Option<(PathBuf, fs::File)> = None;
         for attempt in 0u32..64 {
-            let candidate = parent.join(format!(".nux-rename-{pid}-{idx}-{attempt}.tmp"));
+            let candidate = parent.join(format!(".nux-rename-{pid}-{idx}-new-{attempt}.tmp"));
             match OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -417,7 +427,9 @@ fn write_folder_files_atomically(folder: &Path, changes: &[FileChange]) -> Resul
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(err) => {
-                    cleanup_temp_files(&staged);
+                    for s in &staged {
+                        let _ = fs::remove_file(&s.new_tmp);
+                    }
                     return Err(Said::about(
                         &said::NOT_WRITTEN,
                         change.path.clone(),
@@ -429,8 +441,10 @@ fn write_folder_files_atomically(folder: &Path, changes: &[FileChange]) -> Resul
                 }
             }
         }
-        let Some((tmp_path, mut tmp_file)) = created else {
-            cleanup_temp_files(&staged);
+        let Some((new_tmp, mut tmp_file)) = created else {
+            for s in &staged {
+                let _ = fs::remove_file(&s.new_tmp);
+            }
             return Err(Said::about(
                 &said::NOT_WRITTEN,
                 change.path.clone(),
@@ -445,8 +459,10 @@ fn write_folder_files_atomically(folder: &Path, changes: &[FileChange]) -> Resul
             .and_then(|()| tmp_file.flush())
         {
             drop(tmp_file);
-            let _ = fs::remove_file(&tmp_path);
-            cleanup_temp_files(&staged);
+            let _ = fs::remove_file(&new_tmp);
+            for s in &staged {
+                let _ = fs::remove_file(&s.new_tmp);
+            }
             return Err(Said::about(
                 &said::NOT_WRITTEN,
                 change.path.clone(),
@@ -458,43 +474,141 @@ fn write_folder_files_atomically(folder: &Path, changes: &[FileChange]) -> Resul
         }
         drop(tmp_file);
         if let Some(orig_perms) = perms {
-            let _ = fs::set_permissions(&tmp_path, orig_perms);
+            let _ = fs::set_permissions(&new_tmp, orig_perms);
         }
-        staged.push((tmp_path, disk_path, change));
+
+        let bak_path = if existed {
+            let mut chosen: Option<PathBuf> = None;
+            for attempt in 0u32..64 {
+                let candidate = parent.join(format!(".nux-rename-{pid}-{idx}-bak-{attempt}.tmp"));
+                if fs::symlink_metadata(&candidate).is_err() {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            let Some(chosen) = chosen else {
+                let _ = fs::remove_file(&new_tmp);
+                for s in &staged {
+                    let _ = fs::remove_file(&s.new_tmp);
+                }
+                return Err(Said::about(
+                    &said::NOT_WRITTEN,
+                    change.path.clone(),
+                    format!(
+                        "`{}` could not allocate a backup path; no files were modified",
+                        change.path
+                    ),
+                ));
+            };
+            Some(chosen)
+        } else {
+            None
+        };
+
+        staged.push(StagedFile {
+            new_tmp,
+            bak_path,
+            disk_path,
+            change,
+        });
     }
 
-    // 3. Commit every staged file via atomic same-filesystem rename; roll back
-    //    any already-committed files if a later rename fails.
-    let mut committed: Vec<(PathBuf, &FileChange)> = Vec::with_capacity(staged.len());
+    // 3. Commit every staged file by moving the original aside to `bak_path`
+    //    and moving `new_tmp` into `disk_path`. If any step fails, restore
+    //    every already-committed (or backed-up) file via `fs::rename`, never
+    //    ignoring rollback errors.
+    let mut committed: Vec<CommittedFile<'_>> = Vec::with_capacity(staged.len());
     let mut staged_iter = staged.into_iter();
-    while let Some((tmp_path, disk_path, change)) = staged_iter.next() {
-        if let Err(err) = fs::rename(&tmp_path, &disk_path) {
-            let _ = fs::remove_file(&tmp_path);
-            for (remaining_tmp, _, _) in staged_iter {
-                let _ = fs::remove_file(&remaining_tmp);
+    while let Some(item) = staged_iter.next() {
+        let mut moved_to_backup = false;
+        if let Some(bak) = &item.bak_path {
+            if let Err(err) = fs::rename(&item.disk_path, bak) {
+                let _ = fs::remove_file(&item.new_tmp);
+                for remaining in staged_iter {
+                    let _ = fs::remove_file(&remaining.new_tmp);
+                }
+                return Err(rollback_committed(
+                    item.change.path.as_str(),
+                    &err,
+                    committed,
+                ));
             }
-            for (prev_path, prev_change) in committed.into_iter().rev() {
-                let _ = fs::write(&prev_path, prev_change.before.as_bytes());
+            moved_to_backup = true;
+        }
+        if let Err(err) = fs::rename(&item.new_tmp, &item.disk_path) {
+            let _ = fs::remove_file(&item.new_tmp);
+            for remaining in staged_iter {
+                let _ = fs::remove_file(&remaining.new_tmp);
             }
-            return Err(Said::about(
-                &said::NOT_WRITTEN,
-                change.path.clone(),
-                format!(
-                    "`{}` could not be committed: {err}; earlier writes were rolled back",
-                    change.path
-                ),
+            if moved_to_backup {
+                committed.push(CommittedFile {
+                    disk_path: item.disk_path,
+                    bak_path: item.bak_path,
+                    change: item.change,
+                });
+            }
+            return Err(rollback_committed(
+                item.change.path.as_str(),
+                &err,
+                committed,
             ));
         }
-        committed.push((disk_path, change));
+        committed.push(CommittedFile {
+            disk_path: item.disk_path,
+            bak_path: item.bak_path,
+            change: item.change,
+        });
+    }
+
+    // 4. All files committed cleanly — remove original backups.
+    for item in committed {
+        if let Some(bak) = item.bak_path {
+            let _ = fs::remove_file(&bak);
+        }
     }
 
     Ok(())
 }
 
-fn cleanup_temp_files(staged: &[(PathBuf, PathBuf, &FileChange)]) {
-    for (tmp_path, _, _) in staged {
-        let _ = fs::remove_file(tmp_path);
+struct CommittedFile<'a> {
+    disk_path: PathBuf,
+    bak_path: Option<PathBuf>,
+    change: &'a FileChange,
+}
+
+fn rollback_committed(
+    failed_path: &str,
+    commit_err: &std::io::Error,
+    committed: Vec<CommittedFile<'_>>,
+) -> Said {
+    let mut rollback_failures: Vec<String> = Vec::new();
+    for prev in committed.into_iter().rev() {
+        match prev.bak_path {
+            Some(bak) => {
+                if let Err(rb_err) = fs::rename(&bak, &prev.disk_path) {
+                    rollback_failures.push(format!(
+                        "`{}`: {rb_err} (original backup preserved at `{}`)",
+                        prev.change.path,
+                        bak.display()
+                    ));
+                }
+            }
+            None => {
+                if let Err(rb_err) = fs::remove_file(&prev.disk_path) {
+                    rollback_failures.push(format!("`{}`: {rb_err}", prev.change.path));
+                }
+            }
+        }
     }
+    let message = if rollback_failures.is_empty() {
+        format!("`{failed_path}` could not be committed: {commit_err}; earlier writes were rolled back")
+    } else {
+        format!(
+            "`{failed_path}` could not be committed: {commit_err}; rollback ALSO failed for {}",
+            rollback_failures.join(", ")
+        )
+    };
+    Said::about(&said::NOT_WRITTEN, failed_path.to_owned(), message)
 }
 
 fn refusal_tag(refusal: &RenameRefusal) -> &'static str {
@@ -661,4 +775,82 @@ fn render_ok_text(report: &RenameReport, wrote: bool, explicit_diff: bool) -> St
         let _ = writeln!(out, "Re-run with `--write` to save changes.");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    #[test]
+    fn rollback_committed_restores_backup_and_reports_rollback_errors_explicitly() {
+        let dir = std::env::temp_dir().join(format!(
+            "nux-rename-unit-rollback-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let disk_path = dir.join("a.pr");
+        let bak_path = dir.join(".a.bak.tmp");
+        fs::write(&disk_path, "new content").unwrap();
+        fs::write(&bak_path, "original content").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&disk_path, fs::Permissions::from_mode(0o466)).unwrap();
+            fs::set_permissions(&bak_path, fs::Permissions::from_mode(0o466)).unwrap();
+        }
+        let change = FileChange {
+            index: 0,
+            path: "a.pr".to_owned(),
+            before: "original content".to_owned(),
+            after: "new content".to_owned(),
+            edits_applied: 1,
+            labels: vec!["rename".to_owned()],
+        };
+
+        // 1. Successful rollback restores exact original file via rename even when mode is 0466.
+        let said_ok = rollback_committed(
+            "b.pr",
+            &std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+            vec![CommittedFile {
+                disk_path: disk_path.clone(),
+                bak_path: Some(bak_path.clone()),
+                change: &change,
+            }],
+        );
+        assert!(
+            said_ok.message().contains("earlier writes were rolled back"),
+            "{}",
+            said_ok.message()
+        );
+        assert_eq!(fs::read_to_string(&disk_path).unwrap(), "original content");
+        assert!(!bak_path.exists());
+
+        // 2. When backup rename itself fails (e.g. backup vanished), rollback failure is reported explicitly.
+        let missing_bak = dir.join(".missing.bak.tmp");
+        let said_fail = rollback_committed(
+            "b.pr",
+            &std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+            vec![CommittedFile {
+                disk_path: disk_path.clone(),
+                bak_path: Some(missing_bak),
+                change: &change,
+            }],
+        );
+        assert!(
+            said_fail.message().contains("rollback ALSO failed"),
+            "expected explicit rollback error, got: {}",
+            said_fail.message()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&disk_path, fs::Permissions::from_mode(0o644));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
