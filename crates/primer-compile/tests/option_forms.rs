@@ -5326,4 +5326,44 @@ component App
         !diff_programs(&c_pair_base, &c_pair_expr).is_empty(),
         "changing which payload field an expression match consumes (`both(a, b) => a` -> `both(_, a) => a`) must produce non-empty SemanticDiff"
     );
+
+    // Nested 3-deep `Pair` matches: dropping an unused outer binder (`both(a, b)` -> `both(a, _)`)
+    // MUST stay empty, and simultaneously switching the innermost result from the middle match's
+    // first field (`c`) to the inner match's first field (`e`) MUST produce a non-empty SemanticDiff!
+    let nested_base = r#"enum Pair
+  both(first: string, second: string)
+  empty
+
+send report(msg: string)  needs server
+
+event client go()
+
+component App
+  state p1: Pair = both("1a", "1b")
+  state p2: Pair = both("2a", "2b")
+  state p3: Pair = both("3a", "3b")
+  derive res =
+    match p1
+      case both(a, b) => match p2 { case both(c, d) => match p3 { case both(e, f) => c, case empty => "" }, case empty => "" }
+      case empty => ""
+  on go
+    run
+  action run
+    report(res)
+"#;
+    let nested_drop_unused = nested_base.replace("case both(a, b) =>", "case both(a, _) =>");
+    let nested_drop_and_retarget = nested_drop_unused.replace("case both(e, f) => c", "case both(e, f) => e");
+
+    let c_nest_base = check(&[("main.pr", nested_base)], "main").unwrap();
+    let c_nest_drop = check(&[("main.pr", nested_drop_unused.as_str())], "main").unwrap();
+    let c_nest_swap = check(&[("main.pr", nested_drop_and_retarget.as_str())], "main").unwrap();
+
+    assert!(
+        diff_programs(&c_nest_base, &c_nest_drop).is_empty(),
+        "dropping an unused outer binder in nested matches must NOT produce a spurious SemanticDiff"
+    );
+    assert!(
+        !diff_programs(&c_nest_base, &c_nest_swap).is_empty(),
+        "dropping an unused outer binder while retargeting innermost return from middle match to inner match MUST produce a non-empty SemanticDiff"
+    );
 }

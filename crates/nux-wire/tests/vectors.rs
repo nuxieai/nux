@@ -549,7 +549,36 @@ fn wire_version_stays_7_and_round_trips_tagged_enum_state() {
         Value::Record(vec![Value::text("creating"), Value::text("Notes")]),
         Value::Record(vec![Value::text("creating"), number(1.0), number(3.0)]),
         Value::text("closed"),
+        Value::None,
     ] {
         assert!(!t.fits(&bad, panel), "invalid tagged enum value {bad:?} must fail Tables::fits");
+    }
+
+    // With a router present, `Tables::largest_kept` must also fail closed (`None`)
+    // on non-record and malformed tagged-enum values (matching Lean `largestKept`).
+    let mut br = primer_plan::Builder::new("app", "tagged_router_kept", 1);
+    let _router = br.router("nav");
+    let home_comp = br.component("Home");
+    br.stack_route("home", "/", &[], home_comp, primer_plan::Presentation::Cover);
+    let text_r = br.text();
+    let panel_r = br.tagged_enum(&[("closed", &[]), ("creating", &[("draft", text_r)])]);
+    let _slot_r = br.slot("panel", panel_r, |e| {
+        e.text("closed").record(1);
+    });
+    let plan_r = primer_plan::Plan::load(br.finish(), &primer_plan::Provides::nothing()).unwrap();
+    let tr = plan_r.tables();
+    assert_eq!(tr.largest_kept(&Value::Record(vec![Value::text("closed")]), panel_r), Some(0));
+    for bad in [
+        Value::None,
+        Value::text("closed"),
+        Value::Record(vec![]),
+        Value::Record(vec![Value::text("ghost")]),
+        Value::Record(vec![Value::text("creating")]),
+    ] {
+        assert_eq!(
+            tr.largest_kept(&bad, panel_r),
+            None,
+            "malformed/non-record tagged enum {bad:?} must fail closed in largest_kept"
+        );
     }
 }

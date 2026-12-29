@@ -1021,6 +1021,9 @@ struct NormVisited {
     /// Entries temporarily masked to `None` preserve de Bruijn distances while
     /// preventing caller argument thunks from capturing callee lambda binders.
     matched_binders: Vec<Option<usize>>,
+    /// Lexical nesting depth of enclosing `ExprKind::Match` arms, tracked
+    /// independently of how many payload binders each arm introduces.
+    match_arm_depth: usize,
     /// Payload slot provenance for tagged-enum expression match binders
     /// (`binder_id -> (enclosing_arm_depth, "Enum[variant#field_idx|...]")`)
     /// so `diff_programs` is invariant to binder renames and unused sibling
@@ -1055,8 +1058,8 @@ enum ParamScope<'e, 'b> {
         caller_params: &'b ParamScope<'e, 'b>,
         caller_locals: &'b BTreeMap<usize, String>,
         caller_binders_len: usize,
-        norm_cache: RefCell<BTreeMap<(usize, usize), String>>,
-        hash_cache: RefCell<BTreeMap<(usize, usize), u64>>,
+        norm_cache: RefCell<BTreeMap<(usize, usize, usize), String>>,
+        hash_cache: RefCell<BTreeMap<(usize, usize, usize), u64>>,
     },
 }
 
@@ -4937,7 +4940,7 @@ impl<'a> Extractor<'a> {
                     } => match args.get(*idx).copied() {
                         Some(Some(arg_expr)) => {
                             let cur_len = visited.matched_binders.len();
-                            let key = (*idx, cur_len);
+                            let key = (*idx, cur_len, visited.match_arm_depth);
                             if let Some(cached) = norm_cache.borrow().get(&key).cloned() {
                                 cached
                             } else {
@@ -5092,7 +5095,11 @@ impl<'a> Extractor<'a> {
                         visited.matched_binders.iter().rposition(|&b| b == Some(*id))
                     {
                         if let Some((arm_depth, slots)) = visited.matched_binder_slots.get(id) {
-                            format!("$case@{arm_depth}::{slots}")
+                            let rel_arm = visited
+                                .match_arm_depth
+                                .saturating_sub(1)
+                                .saturating_sub(*arm_depth);
+                            format!("$case@{rel_arm}::{slots}")
                         } else {
                             let db = visited
                                 .matched_binders
@@ -5294,6 +5301,8 @@ impl<'a> Extractor<'a> {
                     .map(|c| {
                         let pat = self.norm_pattern(&value.ty, &c.pattern);
                         let saved = visited.matched_binders.len();
+                        let this_arm_depth = visited.match_arm_depth;
+                        visited.match_arm_depth = visited.match_arm_depth.saturating_add(1);
                         let mut saved_slots: Vec<(usize, Option<(usize, String)>)> = Vec::new();
                         if let Some(id) = c.declares {
                             visited.matched_binders.push(Some(id));
@@ -5301,7 +5310,7 @@ impl<'a> Extractor<'a> {
                         for (b_idx, &(id, _)) in c.bindings.iter().enumerate() {
                             if let Pattern::TaggedVariant { of, alts } = &c.pattern {
                                 let slots = self.norm_tagged_binding_slots(*of, alts, b_idx);
-                                let prev = visited.matched_binder_slots.insert(id, (saved, slots));
+                                let prev = visited.matched_binder_slots.insert(id, (this_arm_depth, slots));
                                 saved_slots.push((id, prev));
                             }
                             visited.matched_binders.push(Some(id));
@@ -5315,6 +5324,7 @@ impl<'a> Extractor<'a> {
                             depth.saturating_add(1),
                             visited,
                         );
+                        visited.match_arm_depth = this_arm_depth;
                         visited.matched_binders.truncate(saved);
                         for (id, prev) in saved_slots.into_iter().rev() {
                             match prev {
@@ -6049,7 +6059,7 @@ impl<'a> Extractor<'a> {
                             let cur_len = visited.matched_binders.len();
                             let is_multi = multi_use.get(*idx).copied().unwrap_or(false);
                             if is_multi {
-                                let key = (*idx, cur_len);
+                                let key = (*idx, cur_len, visited.match_arm_depth);
                                 if let Some(&cached) = hash_cache.borrow().get(&key) {
                                     mix(hash, b"PARAM_MEMO:");
                                     mix(hash, &cached.to_le_bytes());
@@ -6234,8 +6244,12 @@ impl<'a> Extractor<'a> {
                         visited.matched_binders.iter().rposition(|&b| b == Some(*id))
                     {
                         if let Some((arm_depth, slots)) = visited.matched_binder_slots.get(id) {
+                            let rel_arm = visited
+                                .match_arm_depth
+                                .saturating_sub(1)
+                                .saturating_sub(*arm_depth);
                             mix(hash, b"CASE_SLOT:");
-                            mix(hash, &arm_depth.to_le_bytes());
+                            mix(hash, &rel_arm.to_le_bytes());
                             mix_str(hash, b"::", slots);
                         } else {
                             let db = visited
@@ -6333,6 +6347,8 @@ impl<'a> Extractor<'a> {
                 for case in cases {
                     mix_str(hash, b"ARM:", &self.norm_pattern(&value.ty, &case.pattern));
                     let saved = visited.matched_binders.len();
+                    let this_arm_depth = visited.match_arm_depth;
+                    visited.match_arm_depth = visited.match_arm_depth.saturating_add(1);
                     let mut saved_slots: Vec<(usize, Option<(usize, String)>)> = Vec::new();
                     if let Some(id) = case.declares {
                         visited.matched_binders.push(Some(id));
@@ -6340,12 +6356,13 @@ impl<'a> Extractor<'a> {
                     for (b_idx, &(id, _)) in case.bindings.iter().enumerate() {
                         if let Pattern::TaggedVariant { of, alts } = &case.pattern {
                             let slots = self.norm_tagged_binding_slots(*of, alts, b_idx);
-                            let prev = visited.matched_binder_slots.insert(id, (saved, slots));
+                            let prev = visited.matched_binder_slots.insert(id, (this_arm_depth, slots));
                             saved_slots.push((id, prev));
                         }
                         visited.matched_binders.push(Some(id));
                     }
                     self.hash_expr(comp_id, prop_env, bound_params, locals, &case.value, visited, hash);
+                    visited.match_arm_depth = this_arm_depth;
                     visited.matched_binders.truncate(saved);
                     for (id, prev) in saved_slots.into_iter().rev() {
                         match prev {

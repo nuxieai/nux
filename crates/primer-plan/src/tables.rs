@@ -2146,6 +2146,7 @@ impl Tables {
                         pending.push((item, self.variant_fields.get(field_id.index())?.ty));
                     }
                 }
+                (TypeKind::TaggedEnum { .. }, _) => return None,
                 _ => {}
             }
         }
