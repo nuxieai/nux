@@ -2012,7 +2012,7 @@ impl<'p> Emit<'p> {
             program,
             unlowered: program,
             b,
-            types: types::Types::new(program.enums.len(), program.shapes.len()),
+            types: types::Types::new(program.enums.len(), program.shapes.len(), program.tagged_enums.len()),
             meter,
             strings: RefCell::new(strings),
             hosts: known::Hosts::default(),
@@ -2197,6 +2197,7 @@ impl<'p> Emit<'p> {
                 format!("{}{}{}{}", words::ENUM, words::ENUM_OPEN, members.join(", "), words::ENUM_CLOSE) // unmetered: each member charged as it is quoted
             }
             Ty::Shape(of) => program.shapes.get(of.0).map_or(words::SHAPE, |s| s.name.text.as_str()).to_string(),
+            Ty::TaggedEnum(of) => program.tagged_enums.get(of.0).map_or(words::ENUM, |e| e.name.text.as_str()).to_string(),
             Ty::List(inner) => format!("{}{}{}", self.show(inner), words::OPEN_LIST, words::CLOSE_LIST),
             Ty::Optional(inner) => format!("{}{}{}{}", words::OPTION, words::ENUM_OPEN, self.show(inner), words::ENUM_CLOSE),
             Ty::Map { key, value } => {
@@ -4891,6 +4892,8 @@ fn table_words(table: Table) -> &'static str {
         Table::Fields => "the fields of its shapes, sends and actions",
         Table::Rules => "the rules of its shapes' fields",
         Table::EnumValues => "its enum values",
+        Table::Variants => "the cases of its enums",
+        Table::VariantFields => "the fields of its enum cases",
         Table::Features => "the features it uses",
         Table::Slots => "its states and props",
         Table::Derives => "its derives",
@@ -4964,6 +4967,7 @@ fn covered(program: &Checked) {
         enums: _,      // a type the first time one is read (`types::enum_type`), printed as written (`show`), and its first value a place's empty value (`types::empty_value`)
         sets: _,       // the checker's own: the plan holds no type for a set
         shapes: _,     // a type the first time one is read (`types::shape_type`)
+        tagged_enums: _, // a type the first time one is read (`types::tagged_enum_type`)
         resources: _,  // a row of what the host answers, the first time one is read (`known::host`)
         externs: _,    // `extern_for`, a row for each tuple of shapes its calls state
         sends: _,      // `extern_for`, a row for each tuple of shapes its calls state
@@ -4980,6 +4984,7 @@ fn covered(program: &Checked) {
         steps: _,        // the server program (`steps::server`), never the Experience plan
         call_tests: _,   // the server program's tests (`steps::call_tests`)
         matched: _,      // what a view's case name reads, worked out at the start of each body that reads it (`Emit::hoisted`)
+        matched_extract: _, // tagged-enum extraction metadata for hoisted view case binders (`Emit::hoist`)
         media_steps: _,  // returned on `ForHost` for `primer-folder` and the authority
         media_step_places: _, // source spans for `warnings::media_unused_resource`
         used_media_steps: _, // used publish-time media steps for `warnings::media_unused_resource`
@@ -5100,7 +5105,9 @@ fn covered_tests(tests: &[TestDecl]) {
                 | TestDoes::ExpectHeld(_)
                 | TestDoes::ExpectEnded
                 | TestDoes::ExpectState { read: _, equal: _, value: _ } // the root's slot, derive row, mutation row or read row, a constant
+                | TestDoes::ExpectStateIs { read: _, of: _, variant: _ }
                 | TestDoes::ExpectSaved { state: _, name: _, at: _, equal: _, value: _ } // the root's slot, a constant
+                | TestDoes::ExpectSavedIs { state: _, name: _, at: _, of: _, variant: _ }
                 | TestDoes::ExpectAsked { mutation: _, name: _, failed: _, not: _ } // the root's mutation row
                 | TestDoes::ExpectRead { read: _, name: _, is: _, not: _ } // the root's read row
                 | TestDoes::ExpectSent { send: _, fields: _ } // the send's row, made by a line of the program (`test::sent_row`), constants

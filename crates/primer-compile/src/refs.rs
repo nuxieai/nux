@@ -5,7 +5,8 @@
 //! ordinary compiles incur zero allocation overhead.
 
 use crate::checked::{
-    ComponentId, ExternId, FactId, FileId, FunctionId, ResourceId, SendId, ShapeId, TokenId,
+    ComponentId, ExternId, FactId, FileId, FunctionId, ResourceId, SendId, ShapeId, TaggedEnumId,
+    TokenId,
 };
 use crate::syntax::Span;
 
@@ -25,6 +26,8 @@ pub enum SymbolId {
     Prop { component: ComponentId, index: usize },
     Shape(ShapeId),
     ShapeField { shape: ShapeId, index: usize },
+    TaggedEnum(TaggedEnumId),
+    EnumVariant { of: TaggedEnumId, index: usize },
     TypeAlias(usize),
     Function(FunctionId),
     Fact(FactId),
@@ -51,6 +54,8 @@ pub enum SymbolKind {
     Prop,
     Shape,
     ShapeField,
+    TaggedEnum,
+    EnumVariant,
     TypeAlias,
     Function,
     Fact,
@@ -77,6 +82,8 @@ impl SymbolId {
             Self::Prop { .. } => SymbolKind::Prop,
             Self::Shape(_) => SymbolKind::Shape,
             Self::ShapeField { .. } => SymbolKind::ShapeField,
+            Self::TaggedEnum(_) => SymbolKind::TaggedEnum,
+            Self::EnumVariant { .. } => SymbolKind::EnumVariant,
             Self::TypeAlias(_) => SymbolKind::TypeAlias,
             Self::Function(_) => SymbolKind::Function,
             Self::Fact(_) => SymbolKind::Fact,
@@ -105,6 +112,8 @@ impl SymbolKind {
             Self::Prop => "prop",
             Self::Shape => "shape",
             Self::ShapeField => "shape_field",
+            Self::TaggedEnum => "enum",
+            Self::EnumVariant => "variant",
             Self::TypeAlias => "type",
             Self::Function => "fn",
             Self::Fact => "derive",
@@ -126,7 +135,10 @@ impl SymbolKind {
         }
         matches!(
             (self, label),
-            (Self::Fact, "fact") | (Self::ShapeField, "field")
+            (Self::Fact, "fact")
+                | (Self::ShapeField, "field")
+                | (Self::TaggedEnum, "tagged_enum")
+                | (Self::EnumVariant, "case")
         )
     }
 }
@@ -146,6 +158,10 @@ fn is_valid_kind_label(label: &str) -> bool {
             | "shape"
             | "shape_field"
             | "field"
+            | "enum"
+            | "tagged_enum"
+            | "variant"
+            | "case"
             | "type"
             | "fn"
             | "extern"

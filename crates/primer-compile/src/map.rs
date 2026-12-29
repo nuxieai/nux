@@ -241,7 +241,7 @@ fn index_view_nodes<'s>(nodes: &'s [syn::Node], source: &mut Source<'s>) {
                 source.elements.insert(element.span, element);
                 index_view_nodes(&element.children, source);
             }
-            syn::Node::If { span, then, otherwise, .. } => {
+            syn::Node::If { span, then, otherwise, .. } | syn::Node::IfCase { span, then, otherwise, .. } => {
                 source.regions.insert(*span, node);
                 index_view_nodes(then, source);
                 if let Some(otherwise) = otherwise {
@@ -1918,7 +1918,9 @@ fn take_step_kind(does: &syn::Does) -> &'static str {
         | syn::Does::ExpectHeld(_)
         | syn::Does::ExpectEnded
         | syn::Does::ExpectState { .. }
+        | syn::Does::ExpectStateIs { .. }
         | syn::Does::ExpectSaved { .. }
+        | syn::Does::ExpectSavedIs { .. }
         | syn::Does::ExpectAsked { .. }
         | syn::Does::ExpectText { .. }
         | syn::Does::ExpectHas(_)
@@ -1958,7 +1960,7 @@ fn find_stack_for<'s>(nodes: &'s [syn::Node]) -> Option<(&'s str, &'s [syn::Node
                     return Some(found);
                 }
             }
-            syn::Node::If { then, otherwise, .. } => {
+            syn::Node::If { then, otherwise, .. } | syn::Node::IfCase { then, otherwise, .. } => {
                 if let Some(found) = find_stack_for(then) {
                     return Some(found);
                 }
@@ -2394,7 +2396,7 @@ fn argument_type(ty: &Ty) -> ArgumentType {
         Ty::Duration => ArgumentType::Duration,
         Ty::Moment => ArgumentType::Moment,
         Ty::Action(_) => ArgumentType::Action,
-        Ty::Shape(_) | Ty::List(_) | Ty::Optional(_) | Ty::Map { .. } | Ty::Router | Ty::Place | Ty::Entry | Ty::Params | Ty::Stated | Ty::Refused => ArgumentType::Other,
+        Ty::Shape(_) | Ty::TaggedEnum(_) | Ty::List(_) | Ty::Optional(_) | Ty::Map { .. } | Ty::Router | Ty::Place | Ty::Entry | Ty::Params | Ty::Stated | Ty::Refused => ArgumentType::Other,
     }
 }
 

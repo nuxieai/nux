@@ -52,6 +52,27 @@ fn spelled(plan: &Plan, ty: TypeId) -> String {
                 values.iter().filter_map(|value| t.enum_values.get(value.index())).map(|value| t.string(value.name).unwrap_or("?")).collect();
             format!("enum({})", values.join(" "))
         }
+        Some(TypeKind::TaggedEnum { variants }) => {
+            let variants: Vec<String> = variants
+                .iter()
+                .filter_map(|vid| t.variants.get(vid.index()))
+                .map(|variant| {
+                    let name = t.string(variant.name).unwrap_or("?");
+                    let fields: Vec<String> = variant
+                        .fields
+                        .iter()
+                        .filter_map(|fid| t.variant_fields.get(fid.index()))
+                        .map(|f| format!("{}: {}", t.string(f.name).unwrap_or("?"), spelled(plan, f.ty)))
+                        .collect();
+                    if fields.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{name}({})", fields.join(", "))
+                    }
+                })
+                .collect();
+            format!("tagged_enum({})", variants.join(" | "))
+        }
         Some(TypeKind::Map { key, value }) => format!("map({} -> {})", spelled(plan, *key), spelled(plan, *value)),
         Some(kind @ (TypeKind::Number | TypeKind::Boolean | TypeKind::Text | TypeKind::Duration | TypeKind::Moment)) => format!("{kind:?}"),
         None => "?".to_owned(),

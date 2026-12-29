@@ -773,6 +773,79 @@ fn adapt_value_within(
             Some(Value::Record(adapted_values))
         }
 
+        (TypeKind::TaggedEnum { .. }, TypeKind::TaggedEnum { .. }, Value::Record(old_values)) => {
+            let Some(Value::Text(tag)) = old_values.first() else {
+                return None;
+            };
+            let (_, old_variant) = old_t.find_variant(old_ty, tag)?;
+            let (_, new_variant) = new_t.find_variant(new_ty, tag)?;
+            let old_fields = old_t.variant_fields_range(old_variant.fields)?;
+            let new_fields = new_t.variant_fields_range(new_variant.fields)?;
+            if old_fields.len().checked_add(1) != Some(old_values.len()) {
+                return None;
+            }
+            let tag_units = 1u32.saturating_add(u32::try_from(tag.len()).ok()?);
+            charge_value_size(remaining, 1u32.saturating_add(tag_units))?;
+            let mut local_cuts = Vec::new();
+            let mut adapted_values = Vec::with_capacity(new_fields.len().min(*remaining as usize).saturating_add(1));
+            adapted_values.push(Value::Text(tag.clone()));
+
+            for new_field in new_fields {
+                let field_name = new_t.string(new_field.name)?;
+                let field_path = format!("{path}.{tag}.{field_name}");
+                let old_match = old_fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, f)| old_t.string(f.name) == Some(field_name));
+                match old_match {
+                    Some((old_idx, old_field)) => {
+                        let old_val = old_values.get(old_idx.checked_add(1)?)?;
+                        let adapted = adapt_value_within(
+                            old_t,
+                            old_field.ty,
+                            new_t,
+                            new_field.ty,
+                            old_val,
+                            &field_path,
+                            &mut local_cuts,
+                            remaining,
+                        )?;
+                        adapted_values.push(adapted);
+                    }
+                    None => {
+                        if matches!(new_t.type_kind(new_field.ty), Some(TypeKind::Optional(_))) {
+                            charge_value_size(remaining, 1)?;
+                            adapted_values.push(Value::None);
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+            }
+
+            // Record every removed field of the active variant as ShapeFieldCut.
+            for (old_idx, old_field) in old_fields.iter().enumerate() {
+                let Some(old_field_name) = old_t.string(old_field.name) else {
+                    continue;
+                };
+                let still_exists = new_fields
+                    .iter()
+                    .any(|f| new_t.string(f.name) == Some(old_field_name));
+                if !still_exists
+                    && let Some(old_val) = old_values.get(old_idx.saturating_add(1))
+                {
+                    local_cuts.push(SetAsideEntry {
+                        kind: SetAsideKind::ShapeFieldCut,
+                        name: format!("{path}.{tag}.{old_field_name}"),
+                        value: old_val.clone(),
+                    });
+                }
+            }
+
+            cuts.extend(local_cuts);
+            Some(Value::Record(adapted_values))
+        }
+
         _ => None,
     }
 }
@@ -1690,6 +1763,40 @@ fn same_type_structure(old_t: &Tables, old_ty: TypeId, new_t: &Tables, new_ty: T
             same_type_structure(old_t, *ok, new_t, *nk, depth.saturating_add(1))
                 && same_type_structure(old_t, *ov, new_t, *nv, depth.saturating_add(1))
         }
+        (TypeKind::TaggedEnum { .. }, TypeKind::TaggedEnum { .. }) => {
+            let (Some(old_variants), Some(new_variants)) = (old_t.variants_of(old_ty), new_t.variants_of(new_ty)) else {
+                return false;
+            };
+            if old_variants.len() != new_variants.len() {
+                return false;
+            }
+            old_variants.iter().all(|ov| {
+                let Some(vname) = old_t.string(ov.name) else {
+                    return false;
+                };
+                let Some((_, nv)) = new_t.find_variant(new_ty, vname) else {
+                    return false;
+                };
+                let (Some(of), Some(nf)) = (
+                    old_t.variant_fields_range(ov.fields),
+                    new_t.variant_fields_range(nv.fields),
+                ) else {
+                    return false;
+                };
+                if of.len() != nf.len() {
+                    return false;
+                }
+                of.iter().all(|old_f| {
+                    let Some(fname) = old_t.string(old_f.name) else {
+                        return false;
+                    };
+                    nf.iter().any(|new_f| {
+                        new_t.string(new_f.name) == Some(fname)
+                            && same_type_structure(old_t, old_f.ty, new_t, new_f.ty, depth.saturating_add(1))
+                    })
+                })
+            })
+        }
         _ => false,
     }
 }
@@ -2440,5 +2547,169 @@ mod tests {
         assert!(big_list.measure().unwrap().size <= MAX_VALUE_SIZE);
         let adapted = adapt_saved_slots(&v1, &v2, &[(s1, big_list)]);
         assert!(adapted.is_empty(), "widened list exceeding MAX_VALUE_SIZE must short-circuit and drop");
+    }
+
+    #[test]
+    fn move_version_adapts_tagged_enum_variants_and_rejects_removed_active_variant() {
+        // v1 declares three TaggedEnum slots:
+        // - `active_ok`: live variant `creating(draft: string, legacy: number)` -> survives variant reorder,
+        //   field reorder, added optional field `hint: option<string>`, removed `legacy` (SetAsideKind::ShapeFieldCut),
+        //   AND deleted/changed inactive variant `old_unused`.
+        // - `removed_active`: live variant `removed_live(code: number)` -> variant removed in v2 -> SlotUnfit!
+        // - `bad_field`: live variant `running(seconds: number)` -> `seconds` changed to `string` -> SlotUnfit!
+        let v1 = {
+            let mut b = Builder::new("app", "tagged_enum_move", 1);
+            let text = b.text();
+            let num = b.number();
+            let panel1 = b.tagged_enum(&[
+                ("closed", &[]),
+                ("creating", &[("draft", text), ("legacy", num)]),
+                ("old_unused", &[("note", text)]),
+            ]);
+            let live_rm1 = b.tagged_enum(&[
+                ("idle", &[]),
+                ("removed_live", &[("code", num)]),
+            ]);
+            let live_bad1 = b.tagged_enum(&[
+                ("idle", &[]),
+                ("running", &[("seconds", num)]),
+            ]);
+
+            let s_ok = b.slot("active_ok", panel1, |e| {
+                e.text("creating").text("Notes").number(7.0).record(3);
+            });
+            b.slot_saved(s_ok);
+            let s_rm = b.slot("removed_active", live_rm1, |e| {
+                e.text("removed_live").number(42.0).record(2);
+            });
+            b.slot_saved(s_rm);
+            let s_bad = b.slot("bad_field", live_bad1, |e| {
+                e.text("running").number(9.0).record(2);
+            });
+            b.slot_saved(s_bad);
+
+            let start = b.action("start", &[], &[], |_| {});
+            let entry = b.entry(start, &[]);
+            b.entry_on_event(entry, Place::Server, "go");
+            let notify = b.declare_told("notify", &[("tag", text)], Place::Server);
+            let fire = b.action("fire", &[], &[], |e| {
+                e.text("alive").send(notify, 1);
+            });
+            b.task("keep_alive", |e| { e.boolean(true); }, TaskSchedule::After(10_000), fire);
+            load(b.finish())
+        };
+
+        let v2 = {
+            let mut b = Builder::new("app", "tagged_enum_move", 2);
+            let text = b.text();
+            let opt_text = b.optional(text);
+            // Variants reordered (`creating` first), `old_unused` removed, `searching` added,
+            // `creating` adds `hint: option<string>` before `draft` and removes `legacy`.
+            let panel2 = b.tagged_enum(&[
+                ("creating", &[("hint", opt_text), ("draft", text)]),
+                ("searching", &[("q", text)]),
+                ("closed", &[]),
+            ]);
+            // `removed_live` removed in v2!
+            let live_rm2 = b.tagged_enum(&[("idle", &[])]);
+            // `running.seconds` changed incompatibly from number -> string!
+            let live_bad2 = b.tagged_enum(&[
+                ("idle", &[]),
+                ("running", &[("seconds", text)]),
+            ]);
+
+            let s_ok = b.slot("active_ok", panel2, |e| {
+                e.text("closed").record(1);
+            });
+            b.slot_saved(s_ok);
+            let s_rm = b.slot("removed_active", live_rm2, |e| {
+                e.text("idle").record(1);
+            });
+            b.slot_saved(s_rm);
+            let s_bad = b.slot("bad_field", live_bad2, |e| {
+                e.text("idle").record(1);
+            });
+            b.slot_saved(s_bad);
+
+            let start = b.action("start", &[], &[], |_| {});
+            let entry = b.entry(start, &[]);
+            b.entry_on_event(entry, Place::Server, "go");
+            let notify = b.declare_told("notify", &[("tag", text)], Place::Server);
+            let fire = b.action("fire", &[], &[], |e| {
+                e.text("alive").send(notify, 1);
+            });
+            b.task("keep_alive", |e| { e.boolean(true); }, TaskSchedule::After(10_000), fire);
+            load(b.finish())
+        };
+
+        let rec = Record::new(&v1, RecordId(1)).unwrap();
+        let ev = Event {
+            now: Moment(100),
+            side: Side::Server,
+            plan: v1.name(),
+            generation: 0,
+            kind: EventKind::Start {
+                entry: EntryId(0),
+                fields: Vec::new(),
+            },
+        };
+        let rec = step(&v1, rec, View::default(), ev).record;
+        let preview = preview_move(&v1, &v2, &rec);
+        let outcome = move_record(&v1, &v2, &rec, Moment(2_000)).unwrap();
+        assert_eq!(outcome.set_aside, preview);
+
+        // 1. Active `creating` adapted by name: `hint` defaulted to None, `draft` preserved,
+        //    `legacy` recorded as ShapeFieldCut, deleted inactive `old_unused` ignored.
+        assert_eq!(
+            outcome.record.state().slots()[0],
+            Value::Record(vec![Value::text("creating"), Value::None, Value::text("Notes")]),
+            "active variant must adapt by variant & field names across reorder"
+        );
+        assert!(
+            outcome.set_aside.iter().any(|e| {
+                e.kind == SetAsideKind::ShapeFieldCut
+                    && e.name == "active_ok.creating.legacy"
+                    && e.value == Value::Number(Number::new(7.0).unwrap())
+            }),
+            "removed active variant field must be set aside as ShapeFieldCut: {:?}",
+            outcome.set_aside
+        );
+
+        // 2. Removed active variant fails adaptation -> reset to v2 default & recorded as SlotUnfit.
+        assert_eq!(
+            outcome.record.state().slots()[1],
+            Value::Record(vec![Value::text("idle")])
+        );
+        assert!(
+            outcome.set_aside.iter().any(|e| e.kind == SetAsideKind::SlotUnfit && e.name == "removed_active"),
+            "removed live variant must trip SlotUnfit: {:?}",
+            outcome.set_aside
+        );
+
+        // 3. Incompatible active payload field fails adaptation -> reset to v2 default & recorded as SlotUnfit.
+        assert_eq!(
+            outcome.record.state().slots()[2],
+            Value::Record(vec![Value::text("idle")])
+        );
+        assert!(
+            outcome.set_aside.iter().any(|e| e.kind == SetAsideKind::SlotUnfit && e.name == "bad_field"),
+            "incompatible active variant field must trip SlotUnfit: {:?}",
+            outcome.set_aside
+        );
+
+        // 4. `adapt_saved_slots` matches: adapts `active_ok` cleanly and drops the two incompatible slots.
+        let adapted = adapt_saved_slots(
+            &v1,
+            &v2,
+            &[
+                (SlotId(0), Value::Record(vec![Value::text("creating"), Value::text("Notes"), Value::Number(Number::new(7.0).unwrap())])),
+                (SlotId(1), Value::Record(vec![Value::text("removed_live"), Value::Number(Number::new(42.0).unwrap())])),
+                (SlotId(2), Value::Record(vec![Value::text("running"), Value::Number(Number::new(9.0).unwrap())])),
+            ],
+        );
+        assert_eq!(
+            adapted,
+            vec![(SlotId(0), Value::Record(vec![Value::text("creating"), Value::None, Value::text("Notes")]))]
+        );
     }
 }

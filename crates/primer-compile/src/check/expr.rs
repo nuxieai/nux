@@ -243,6 +243,7 @@ impl<'a> Checker<'a> {
                 format!("{}{}{}{}", words::ENUM, words::ENUM_OPEN, members.join(", "), words::ENUM_CLOSE) // unmetered: each member charged as it is quoted
             }
             Ty::Shape(shape) => self.shapes.get(shape.0).map_or_else(String::new, |info| info.syntax.name.text.clone()),
+            Ty::TaggedEnum(decl) => self.tagged_enums.get(decl.0).map_or_else(String::new, |info| info.syntax.name.text.clone()),
             Ty::List(inner) => format!("{}[]", self.show(inner)),
             Ty::Optional(inner) => format!("{}{}{}{}", words::OPTION, words::ENUM_OPEN, self.show(inner), words::ENUM_CLOSE),
             Ty::Map { key, value } => {
@@ -445,6 +446,8 @@ impl<'a> Checker<'a> {
                 self.option_call(cx, span, name, arguments, want)
             }
             syn::ExprKind::Call { name, arguments } => self.call(cx, span, name, arguments, want),
+            syn::ExprKind::QualifiedCall { target, name, arguments } => self.qualified_call(cx, span, target, name, arguments),
+            syn::ExprKind::Is { value, qualifier, variant } => self.is_variant_expr(cx, span, value, qualifier.as_deref(), variant),
             syn::ExprKind::Not(inner) => {
                 let inner = self.condition(cx, inner, Condition::Not);
                 typed(Ty::Boolean, ExprKind::Not(Box::new(inner)))
@@ -746,7 +749,7 @@ impl<'a> Checker<'a> {
                 return Found::Item(Item::Broken);
             }
             return match file.and_then(|info| info.scope.get(name)) {
-                Some(item @ (Item::Shape(_) | Item::TypeAlias(_) | Item::Broken)) => Found::Item(*item),
+                Some(item @ (Item::Shape(_) | Item::TaggedEnum(_) | Item::TypeAlias(_) | Item::Broken)) => Found::Item(*item),
                 Some(_) => Found::Nothing,
                 None if file_lost => Found::Item(Item::Broken),
                 None => Found::Nothing,
@@ -1074,6 +1077,12 @@ impl<'a> Checker<'a> {
             return super::poisoned(span);
         }
         if let Found::Nothing = found {
+            // Contextual bare enum case (never shadowing any visible binding):
+            if let Some(&Ty::TaggedEnum(enum_id)) = want_ty.map(bare)
+                && let Some(expr) = self.bare_tagged_variant_unit(cx, span, name, enum_id)
+            {
+                return expr;
+            }
             // A value of the enum the place wants, written bare: it is
             // quoted text, and a bare word is a name.
             if let Some(of) = self.member_written_bare(name, want_ty) {
@@ -1204,6 +1213,7 @@ impl<'a> Checker<'a> {
                 Item::Broken
                 | Item::Function(_)
                 | Item::Shape(_)
+                | Item::TaggedEnum(_)
                 | Item::TypeAlias(_)
                 | Item::Extern(_)
                 | Item::Send(_)
@@ -1317,6 +1327,13 @@ impl<'a> Checker<'a> {
             ),
             Found::Item(Item::Function(_) | Item::Shape(_)) => {
                 role(format!(": it is called, not read: `{name}(…)`"), Remedy::written(Written::CallableRead, format!("Call it with what it takes: `{name}(…)`.")))
+            }
+            Found::Item(Item::TaggedEnum(decl)) => {
+                let example = self.tagged_enums.get(decl).and_then(|info| info.variants.first()).map_or("case", |v| v.syntax.name.text.as_str());
+                role(
+                    format!(": it is an `{}`, not a value; write one of its cases such as `{name}.{example}`", words::ENUM),
+                    ids::NAME_WRONG_ROLE.remedy(),
+                )
             }
             Found::Item(Item::Extern(declared)) if self.is_source(declared) => {
                 let asked = source_asked();
@@ -1485,10 +1502,22 @@ impl<'a> Checker<'a> {
     ) -> Expr {
         let span = expr.span;
         let written = of;
+        // Qualified enum unit variant (`Panel.closed` or `Sheet.closed` through an alias).
+        if !optional_dot
+            && let Some(enum_id) = self.resolve_tagged_enum_target(cx, of)
+        {
+            if let syn::ExprKind::Name(qname) = &of.kind {
+                self.record_tagged_enum_qualifier(cx, of.span, qname);
+            }
+            return self.qualified_tagged_variant_unit(cx, span, enum_id, name);
+        }
         let of = self.part(cx, of, Some(name.text.as_str()));
         if optional_dot {
             if is_poison(&of.ty) {
                 return super::poisoned(span);
+            }
+            if let Ty::TaggedEnum(enum_id) = of.ty {
+                return self.refuse_tagged_enum_field(cx, span, written, enum_id, name.text.as_str());
             }
             if !matches!(of.ty, Ty::Optional(_)) {
                 self.question_dot_never(cx, span, written, name);
@@ -1567,6 +1596,9 @@ impl<'a> Checker<'a> {
                 Some(found) => found,
                 None => return super::poisoned(span),
             },
+            Ty::TaggedEnum(enum_id) => {
+                return self.refuse_tagged_enum_field(cx, span, written, *enum_id, field_name);
+            }
             ty => {
                 let shown = self.show(ty);
                 let a = super::article(&shown);
@@ -1686,8 +1718,8 @@ impl<'a> Checker<'a> {
                     kind: ExprKind::Match {
                         value: Box::new(leaf),
                         cases: vec![
-                            out::Case { span, pattern: none_pattern, value: none_value, declares: None },
-                            out::Case { span, pattern: out::Pattern::Else, value: some_value, declares: Some(id) },
+                            out::Case { span, pattern: none_pattern, value: none_value, declares: None, bindings: Vec::new() },
+                            out::Case { span, pattern: out::Pattern::Else, value: some_value, declares: Some(id), bindings: Vec::new() },
                         ],
                     },
                 }
@@ -1730,6 +1762,54 @@ impl<'a> Checker<'a> {
         let fix = Remedy::written(Written::QuestionDotNever, fix);
         let write = read.filter(|_| was.is_some()).map(|text| ids::Edit { at: span, text });
         self.raise(Raised { write, ..Raised::new(file, span, ids::OPTION_QUESTION_DOT, message, fix) });
+    }
+
+    fn refuse_tagged_enum_field(
+        &mut self,
+        cx: &Cx<'a>,
+        span: Span,
+        written: &'a syn::Expr,
+        enum_id: out::TaggedEnumId,
+        field_name: &str,
+    ) -> Expr {
+        let enum_name = self.tagged_enums.get(enum_id.0).map_or("enum", |info| info.syntax.name.text.as_str()).to_string();
+        let carriers: Vec<String> = self
+            .tagged_enums
+            .get(enum_id.0)
+            .map(|info| {
+                self.meter
+                    .each(&info.variants)
+                    .filter(|v| self.meter.each(&v.fields).any(|f| f.name.text == field_name))
+                    .map(|v| {
+                        let params: Vec<&str> = self.meter.each(&v.fields).map(|f| f.name.text.as_str()).collect();
+                        self.meter.charge(params.len());
+                        format!("{}({})", v.syntax.name.text, params.join(", ")) // unmetered: charged above
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let subject = super::expected::spelled(written).unwrap_or_else(|| "value".to_string());
+        let message = if !carriers.is_empty() {
+            let first = carriers.first().map(String::as_str).unwrap_or("…");
+            self.meter.charge(carriers.len());
+            format!(
+                "`{enum_name}` is an `{}` and has no direct field `.{field_name}` (only {} carries `{field_name}`); narrow with `{} {} {first} = {subject}` or `{} {subject}`",
+                words::ENUM,
+                carriers.join(", "), // unmetered: charged above
+                words::IF,
+                words::CASE,
+                words::MATCH,
+            )
+        } else {
+            format!(
+                "`{enum_name}` is an `{}` and has no field `.{field_name}`; inspect cases with `{} {}` or `{}`",
+                words::ENUM,
+                words::IF,
+                words::CASE,
+                words::MATCH,
+            )
+        };
+        self.refused_with(cx, span, ids::TYPE_MISMATCH, message, ids::TYPE_MISMATCH.remedy())
     }
 
     /// Refuses a read of an item of `of`, an option, written `form`
@@ -1992,6 +2072,8 @@ impl<'a> Checker<'a> {
             words::app::BUILTIN_COUNT => words::app::BUILTIN_COUNT,
             words::app::BUILTIN_CONTAINS => words::app::BUILTIN_CONTAINS,
             words::app::BUILTIN_REMOVE => words::app::BUILTIN_REMOVE,
+            words::app::BUILTIN_APPEND => words::app::BUILTIN_APPEND,
+            words::app::BUILTIN_TOGGLE => words::app::BUILTIN_TOGGLE,
             _ => return None,
         };
         if matches!(
@@ -2104,6 +2186,12 @@ impl<'a> Checker<'a> {
                 self.refused_with(cx, span, ids::ENV_IN_LOGIC, message, ids::ENV_IN_LOGIC.remedy())
             }
             Found::Nothing => {
+                // Contextual bare enum payload constructor (never shadowing any visible binding or builtin).
+                if let Some(&Ty::TaggedEnum(enum_id)) = want.map(|w| bare(w.ty()))
+                    && self.tagged_enums.get(enum_id.0).is_some_and(|info| info.by_name.contains_key(text))
+                {
+                    return self.tagged_variant_call(cx, span, enum_id, name, arguments);
+                }
                 let answer = |checker: &mut Self| {
                     if checker.foreign(cx.file(), text, || crate::foreign::name(text, name.span, first_name(arguments))) {
                         return Unknown::Answered;
@@ -2194,6 +2282,13 @@ impl<'a> Checker<'a> {
                 ": it runs on a line of an action, and gives no value".to_string(),
                 Remedy::written(Written::RunsCalled, format!("Run `{name}(…)` on a line of an action; a value here comes from a function or a shape.")),
             ),
+            Found::Item(Item::TaggedEnum(decl)) => {
+                let example = self.tagged_enums.get(decl).and_then(|info| info.variants.first()).map_or("case", |v| v.syntax.name.text.as_str());
+                role(
+                    format!(": it is an `{}`, not a function; write one of its cases such as `{name}.{example}`", words::ENUM),
+                    ids::NAME_WRONG_ROLE.remedy(),
+                )
+            }
             _ => role(
                 ", and only a function or a shape is called for a value".to_string(),
                 Remedy::one_of(Written::NotCallable, "", &[format!("read `{name}` without `( )`"), "call a function or a shape here".to_string()], "."),
@@ -2678,13 +2773,17 @@ impl<'a> Checker<'a> {
                     },
                 }
             }
-            words::app::BUILTIN_CONTAINS | words::app::BUILTIN_REMOVE => {
+            words::app::BUILTIN_CONTAINS
+            | words::app::BUILTIN_REMOVE
+            | words::app::BUILTIN_APPEND
+            | words::app::BUILTIN_TOGGLE => {
                 let is_contains = name == words::app::BUILTIN_CONTAINS;
+                let needs_eq = name != words::app::BUILTIN_APPEND;
                 let [syn::Argument { name: None, value: list_arg, .. }, syn::Argument { name: None, value: val_arg, .. }] = arguments else {
                     let message = format!("`{name}` takes a list and a value: `{name}(xs, val)`");
                     return self.refused_with(cx, span, ids::SYNTAX_EXPECTED, message, ids::SYNTAX_EXPECTED.remedy());
                 };
-                let remove_list_hint = if !is_contains
+                let list_hint = if !is_contains
                     && want.is_some_and(|w| matches!(bare(w.ty()), Ty::List(_)))
                 {
                     want.map(Want::hint)
@@ -2692,12 +2791,17 @@ impl<'a> Checker<'a> {
                     None
                 };
                 let is_empty_list_lit = matches!(&list_arg.kind, syn::ExprKind::List(items) if items.is_empty());
-                let (list, val) = if is_empty_list_lit && remove_list_hint.is_none() {
+                let (list, val) = if is_empty_list_lit && list_hint.is_none() {
                     let val = self.expr(cx, val_arg, None);
                     if is_poison(&val.ty) {
                         return super::poisoned(span);
                     }
-                    if !self.check_collection_comparable(cx.file(), span, &val.ty) {
+                    let elem_ok = if needs_eq {
+                        self.check_collection_comparable(cx.file(), span, &val.ty)
+                    } else {
+                        self.check_collection_storable(cx.file(), span, &val.ty)
+                    };
+                    if !elem_ok {
                         return super::poisoned(span);
                     }
                     let list_ty = Ty::List(Box::new(val.ty.clone()));
@@ -2708,8 +2812,8 @@ impl<'a> Checker<'a> {
                     (list, val)
                 } else {
                     let list = match &list_arg.kind {
-                        syn::ExprKind::Name(_) if remove_list_hint.is_none() => self.part(cx, list_arg, None),
-                        _ => self.expr(cx, list_arg, remove_list_hint),
+                        syn::ExprKind::Name(_) if list_hint.is_none() => self.part(cx, list_arg, None),
+                        _ => self.expr(cx, list_arg, list_hint),
                     };
                     let unguarded = matches!(list.ty, Ty::Optional(_));
                     let elem_ty = match bare(&list.ty).clone() {
@@ -2727,7 +2831,12 @@ impl<'a> Checker<'a> {
                             return self.refused_with(cx, list_arg.span, ids::TYPE_MISMATCH, message, ids::TYPE_MISMATCH.remedy());
                         }
                     };
-                    if !self.check_collection_comparable(cx.file(), span, &elem_ty) {
+                    let elem_ok = if needs_eq {
+                        self.check_collection_comparable(cx.file(), span, &elem_ty)
+                    } else {
+                        self.check_collection_storable(cx.file(), span, &elem_ty)
+                    };
+                    if !elem_ok {
                         return super::poisoned(span);
                     }
                     let val = self.value(cx, val_arg, &elem_ty, Expected::by(Plain::CollectionValue(name)));
@@ -2736,23 +2845,59 @@ impl<'a> Checker<'a> {
                     }
                     (list, val)
                 };
-                if is_contains {
-                    Expr {
+                match name {
+                    words::app::BUILTIN_CONTAINS => Expr {
                         span,
                         ty: Ty::Boolean,
                         kind: ExprKind::Call(Call::BuiltinContains { list: Box::new(list), value: Box::new(val) }),
+                    },
+                    words::app::BUILTIN_REMOVE => {
+                        let ty = list.ty.clone();
+                        Expr {
+                            span,
+                            ty,
+                            kind: ExprKind::Call(Call::BuiltinRemove { list: Box::new(list), value: Box::new(val) }),
+                        }
                     }
-                } else {
-                    let ty = list.ty.clone();
-                    Expr {
-                        span,
-                        ty,
-                        kind: ExprKind::Call(Call::BuiltinRemove { list: Box::new(list), value: Box::new(val) }),
+                    words::app::BUILTIN_APPEND => {
+                        let ty = list.ty.clone();
+                        Expr {
+                            span,
+                            ty,
+                            kind: ExprKind::Call(Call::BuiltinAppend { list: Box::new(list), value: Box::new(val) }),
+                        }
+                    }
+                    _ => {
+                        let ty = list.ty.clone();
+                        Expr {
+                            span,
+                            ty,
+                            kind: ExprKind::Call(Call::BuiltinToggle { list: Box::new(list), value: Box::new(val) }),
+                        }
                     }
                 }
             }
             _ => super::poisoned(span),
         }
+    }
+
+    /// Rejects element types that cannot be stored in a list (`Router`, `Action`, `Place`)
+    /// for `append`.
+    fn check_collection_storable(&mut self, file: usize, span: Span, elem_ty: &Ty) -> bool {
+        if holds_router(elem_ty) {
+            self.handed_refused(file, span, true, Handed::Held);
+            return false;
+        }
+        if holds_action(elem_ty) {
+            let message = "actions cannot be kept in a list".to_string();
+            self.refuse(file, span, ids::ACTION_HELD, message, ids::ACTION_HELD.remedy());
+            return false;
+        }
+        if matches!(bare(elem_ty), Ty::Place) {
+            self.ruled(file, span, ids::LOCATION_VALUE, ids::LOCATION_VALUE.remedy());
+            return false;
+        }
+        true
     }
 
     /// Rejects non-comparable element types (`Router`, `Entry`, `Action`, `Location`)
@@ -3073,7 +3218,7 @@ impl<'a> Checker<'a> {
         match self.find(cx, name, Space::Value) {
             Found::Item(Item::Fact(fact)) => Some(Read::Fact(out::FactId(fact))),
             Found::Item(Item::Resource(resource)) => Some(Read::Resource(out::ResourceId(resource))),
-            Found::Item(Item::Shape(_) | Item::TypeAlias(_) | Item::Extern(_) | Item::Send(_) | Item::Function(_) | Item::Component(_) | Item::Style(_) | Item::Event(_) | Item::Tag(_) | Item::Broken) => None,
+            Found::Item(Item::Shape(_) | Item::TaggedEnum(_) | Item::TypeAlias(_) | Item::Extern(_) | Item::Send(_) | Item::Function(_) | Item::Component(_) | Item::Style(_) | Item::Event(_) | Item::Tag(_) | Item::Broken) => None,
             Found::Local(_) | Found::Member(_) | Found::Nothing => None,
         }
     }
@@ -3164,6 +3309,9 @@ impl<'a> Checker<'a> {
                     })
                 })
             }
+            ExprKind::Call(Call::TaggedVariant { arguments, .. }) => {
+                self.meter.each(arguments.iter()).find_map(|arg| self.not_written_out(arg))
+            }
             _ => Some(expr.span),
         }
     }
@@ -3225,6 +3373,7 @@ impl<'a> Checker<'a> {
                 | ExprKind::Unwrap(of)
                 | ExprKind::Not(of)
                 | ExprKind::Negative(of)
+                | ExprKind::IsVariant { value: of, .. }
                 | ExprKind::As(of)
                 | ExprKind::Given { value: of, .. } => work.push((of, outer_span)),
                 ExprKind::Index { of, index } => {
@@ -3239,6 +3388,11 @@ impl<'a> Checker<'a> {
                     }
                     if let Some(base) = spread.as_deref() {
                         work.push((base, outer_span));
+                    }
+                }
+                ExprKind::Call(Call::TaggedVariant { arguments, .. }) => {
+                    for arg in self.meter.each(arguments.iter().rev()) {
+                        work.push((arg, outer_span));
                     }
                 }
                 ExprKind::Call(
@@ -3267,7 +3421,12 @@ impl<'a> Checker<'a> {
                     work.push((body, outer_span));
                     work.push((list, outer_span));
                 }
-                ExprKind::Call(Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value }) => {
+                ExprKind::Call(
+                    Call::BuiltinContains { list, value }
+                    | Call::BuiltinRemove { list, value }
+                    | Call::BuiltinAppend { list, value }
+                    | Call::BuiltinToggle { list, value },
+                ) => {
                     work.push((value, outer_span));
                     work.push((list, outer_span));
                 }
@@ -3909,6 +4068,15 @@ impl<'a> Checker<'a> {
     fn stated(&mut self, cx: &mut Cx<'a>, call: Span, callee: Callee, index: usize, argument: &'a syn::Argument, arguments: &[&'a syn::Argument]) -> Expr {
         let value = self.expr(cx, &argument.value, None);
         if let Ty::Shape(shape) = value.ty {
+            if self.shape_tagged_enums.get(shape.0).copied().unwrap_or(false) {
+                let shape_name = self.shapes.get(shape.0).map_or("shape", |info| info.syntax.name.text.as_str());
+                let message = format!(
+                    "`{shape_name}` holds a named `{}`, which cannot cross a host boundary yet",
+                    words::ENUM
+                );
+                self.refuse(cx.file(), argument.value.span, ids::TYPE_MISMATCH, message, ids::TYPE_MISMATCH.remedy());
+                return super::poisoned(argument.value.span);
+            }
             if let Some(handed) = self.handed_mut(callee) {
                 handed.hand(index, shape);
             }
@@ -4174,15 +4342,10 @@ impl<'a> Checker<'a> {
             }
             syn::ExprKind::If { then, otherwise, .. } => self.placeless(cx, then, hidden) && self.placeless(cx, otherwise, hidden),
             syn::ExprKind::Match { cases, .. } => self.meter.each(cases).all(|case| {
-                let bound = match &case.pattern {
-                    syn::Pattern::Some(bound) => Some(bound.text.as_str()),
-                    _ => None,
-                };
-                if let Some(bound) = bound {
-                    hidden.push(bound);
-                }
+                let before = hidden.len();
+                super::collect_pattern_binders(self.meter, &case.pattern, hidden);
                 let placeless = self.placeless(cx, &case.value, hidden);
-                hidden.truncate(hidden.len().saturating_sub(usize::from(bound.is_some())));
+                hidden.truncate(before);
                 placeless
             }),
             syn::ExprKind::Binary { operator, left, right } => match operator {
@@ -4206,6 +4369,34 @@ impl<'a> Checker<'a> {
             syn::ExprKind::Call { name, arguments } if name.text == words::SOME && self.option_word(cx, &name.text) => {
                 matches!(arguments.as_slice(), [syn::Argument { name: None, value, .. }] if self.placeless(cx, value, hidden))
             }
+            // An unresolved bare call may be a contextual tagged-enum variant
+            // constructor (e.g. `creating("Notes")` beside `panel == ...`).
+            syn::ExprKind::Call { name, .. } => {
+                let text = name.text.as_str();
+                matches!(self.find(cx, text, Space::Value), Found::Nothing)
+                    && self.word(cx, text).is_none()
+                    && !self.option_word(cx, text)
+                    && self.collection_builtin_word(cx, text).is_none()
+                    && !asked_word(text)
+                    && !matches!(
+                        text,
+                        words::VALID
+                            | words::PROBLEM
+                            | words::PARSE_DIGITS
+                            | words::PARSE_INT
+                            | words::PARSE_NUMBER
+                            | words::LIGHT_DARK
+                            | words::ENV
+                            | words::CALC
+                            | words::app::BUILTIN_LENGTH
+                            | words::app::BUILTIN_ABS
+                            | words::app::BUILTIN_MAP
+                            | words::app::BUILTIN_FILTER
+                            | words::app::BUILTIN_ROUND
+                            | words::app::BUILTIN_SUM
+                            | words::app::BUILTIN_SORT_BY
+                    )
+            }
             // Each of these gives its own type: its literal's, its callee's,
             // what it reads, a boolean or text; or it is refused.
             syn::ExprKind::Number(_)
@@ -4219,7 +4410,8 @@ impl<'a> Checker<'a> {
             | syn::ExprKind::Boolean(_)
             | syn::ExprKind::Field { .. }
             | syn::ExprKind::Index { .. }
-            | syn::ExprKind::Call { .. }
+            | syn::ExprKind::QualifiedCall { .. }
+            | syn::ExprKind::Is { .. }
             | syn::ExprKind::Lambda { .. }
             | syn::ExprKind::Not(_) => false,
         }
@@ -4228,9 +4420,9 @@ impl<'a> Checker<'a> {
     /// When an expression is typed among others that must agree with it:
     /// 0, it gives its own type; 1, it takes its place's type, and is
     /// quoted text when its place gives none ([`Self::defaulted`]), or a
-    /// bare word nothing in reach names, refused as a name when its place
-    /// gives no type; 2, it takes its place's type and has none of its
-    /// own, as `none`. Lower first, each later one handed what those
+    /// bare word/call nothing in reach names, refused as a name when its
+    /// place gives no type; 2, it takes its place's type and has none of
+    /// its own, as `none`. Lower first, each later one handed what those
     /// before it give.
     pub(super) fn rank(&self, cx: &Cx<'a>, expr: &syn::Expr) -> u8 {
         self.rank_within(cx, expr, &mut Vec::new())
@@ -4241,7 +4433,7 @@ impl<'a> Checker<'a> {
     fn rank_within<'e>(&self, cx: &Cx<'a>, expr: &'e syn::Expr, hidden: &mut Vec<&'e str>) -> u8 {
         if !self.placeless(cx, expr, hidden) {
             0
-        } else if matches!(expr.kind, syn::ExprKind::Name(_)) || self.defaulted(expr) {
+        } else if matches!(expr.kind, syn::ExprKind::Name(_) | syn::ExprKind::Call { .. }) || self.defaulted(expr) {
             1
         } else {
             2
@@ -4304,7 +4496,7 @@ impl<'a> Checker<'a> {
         &mut self,
         cx: &mut Cx<'a>,
         written: &[&'a syn::Expr],
-        bound: &[Option<&'a str>],
+        bound: &[Vec<&'a str>],
         mut typed: impl FnMut(&mut Self, &mut Cx<'a>, usize, Option<Want<'_, 'a>>) -> Expr,
     ) -> Vec<Expr> {
         self.meter.charge(written.len());
@@ -4314,8 +4506,10 @@ impl<'a> Checker<'a> {
             .each(written.iter().enumerate())
             .map(|(index, value)| {
                 let mut hidden = Vec::new();
-                if let Some(name) = bound.get(index).copied().flatten() {
-                    hidden.push(name);
+                if let Some(names) = bound.get(index) {
+                    for &name in self.meter.each(names) {
+                        hidden.push(name);
+                    }
                 }
                 self.rank_within(cx, value, &mut hidden)
             })
@@ -4515,8 +4709,8 @@ impl<'a> Checker<'a> {
             kind: ExprKind::Match {
                 value: Box::new(left_expr),
                 cases: vec![
-                    out::Case { span: none_value.span, pattern: none_pattern, value: none_value, declares: None },
-                    out::Case { span: some_value.span, pattern: out::Pattern::Else, value: some_value, declares: Some(id) },
+                    out::Case { span: none_value.span, pattern: none_pattern, value: none_value, declares: None, bindings: Vec::new() },
+                    out::Case { span: some_value.span, pattern: out::Pattern::Else, value: some_value, declares: Some(id), bindings: Vec::new() },
                 ],
             },
         }
@@ -4942,28 +5136,28 @@ impl<'a> Checker<'a> {
         // unmetered: one for each case, which `cases` charges as it decides it
         let heads: Vec<CaseAt<'a>> = cases.iter().enumerate().map(|(index, case)| CaseAt { at: chooser.cases.get(index).map_or(case.span, |written| written.at), pattern: &case.pattern, sets: None, asks: Some(&case.value) }).collect();
         let decided = self.cases(cx, value, &heads, chooser, Place::Value);
-        // The local each `case some(v)` declares, in reach in its case's
-        // value.
-        // unmetered: one for each case, which `cases` charged as it decided it
-        let binds: Vec<Option<(&'a str, Matched<'a>)>> = cases.iter().enumerate().map(|(index, case)| self.matched_local(&decided, index, &case.pattern, value)).collect();
-        // What was refused before the cases' values, so a `match` on a
-        // value that is never `none` is given its edit only when they are
-        // refused nothing.
+        // The local(s) each case declares (`case some(v)` or tagged-enum payload binders).
+        let mut opt_binds: Vec<Option<(&'a str, Matched<'a>)>> = Vec::new();
+        let mut tag_binds: Vec<Vec<(&'a str, Matched<'a>)>> = Vec::new();
+        for (index, case) in self.meter.each(cases.iter().enumerate()) {
+            if decided.tagged_enum.is_some() {
+                opt_binds.push(None);
+                tag_binds.push(self.tagged_matched_locals(&decided, index, value));
+            } else {
+                opt_binds.push(self.matched_local(&decided, index, &case.pattern, value));
+                tag_binds.push(Vec::new());
+            }
+        }
         let before = self.refusals.len();
-        // The cases' values agree among themselves, unless the place gives
-        // their type.
         let written: Vec<&'a syn::Expr> = self.meter.each(cases.iter()).map(|case| &case.value).collect();
-        // Where the place gives the type, each case is the value of the
-        // place, held to what it expects; one that does not fit leaves the
-        // `match` refused.
         let mut fit = true;
         let values = match want {
             Some(Want::Need(need)) => {
                 let mut values = Vec::new();
-                for (value, bind) in self.meter.each(written.iter().zip(&binds)) {
-                    let local = declare(cx, bind.as_ref());
-                    let (typed, fits) = self.branch_value(cx, value, need.within(Part::Case));
-                    leave(cx, local);
+                for (index, expr) in self.meter.each(written.iter().enumerate()) {
+                    let pushed = enter_arm_binds(cx, opt_binds.get(index).and_then(Option::as_ref), tag_binds.get(index).map(Vec::as_slice).unwrap_or(&[]));
+                    let (typed, fits) = self.branch_value(cx, expr, need.within(Part::Case));
+                    leave_arm_binds(cx, pushed);
                     fit &= fits;
                     values.push(typed);
                 }
@@ -4971,21 +5165,33 @@ impl<'a> Checker<'a> {
             }
             Some(hint @ (Want::Hint(_) | Want::StrictHint(_))) => {
                 let mut values = Vec::new();
-                for (value, bind) in self.meter.each(written.iter().zip(&binds)) {
-                    let local = declare(cx, bind.as_ref());
-                    values.push(self.expr(cx, value, Some(hint)));
-                    leave(cx, local);
+                for (index, expr) in self.meter.each(written.iter().enumerate()) {
+                    let pushed = enter_arm_binds(cx, opt_binds.get(index).and_then(Option::as_ref), tag_binds.get(index).map(Vec::as_slice).unwrap_or(&[]));
+                    values.push(self.expr(cx, expr, Some(hint)));
+                    leave_arm_binds(cx, pushed);
                 }
                 values
             }
             None => {
-                // unmetered: one for each case, which `cases` charged as it decided it
-                let names: Vec<Option<&'a str>> = binds.iter().map(|bind| bind.as_ref().map(|(name, _)| *name)).collect();
+                let names: Vec<Vec<&'a str>> = self
+                    .meter
+                    .each(opt_binds.iter().zip(&tag_binds))
+                    .map(|(opt, tags)| {
+                        let mut v = Vec::new();
+                        if let Some((name, _)) = opt {
+                            v.push(*name);
+                        }
+                        for (name, _) in self.meter.each(tags) {
+                            v.push(*name);
+                        }
+                        v
+                    })
+                    .collect();
                 self.agree(cx, &written, &names, |checker, cx, index, want| match written.get(index) {
-                    Some(value) => {
-                        let local = declare(cx, binds.get(index).and_then(Option::as_ref));
-                        let typed = checker.expr(cx, value, want);
-                        leave(cx, local);
+                    Some(expr) => {
+                        let pushed = enter_arm_binds(cx, opt_binds.get(index).and_then(Option::as_ref), tag_binds.get(index).map(Vec::as_slice).unwrap_or(&[]));
+                        let typed = checker.expr(cx, expr, want);
+                        leave_arm_binds(cx, pushed);
                         typed
                     }
                     None => super::poisoned(span),
@@ -5014,9 +5220,16 @@ impl<'a> Checker<'a> {
         }
         let Decided { subject, patterns, some_first, .. } = decided;
         let mut out = Vec::new();
-        for (((case, pattern), value), bind) in self.meter.each(cases.iter().zip(patterns).zip(values).zip(&binds)) {
+        for ((((case, pattern), value), opt_bind), tbinds) in self.meter.each(cases.iter().zip(patterns).zip(values).zip(&opt_binds).zip(&tag_binds)) {
             let value = turned(&result, value);
-            out.push(out::Case { span: case.span, pattern, value, declares: bind.as_ref().map(|(_, matched)| matched.id) });
+            let bindings: Vec<(usize, Ty)> = self.meter.each(tbinds).map(|(_, m)| (m.id, m.ty.clone())).collect();
+            out.push(out::Case {
+                span: case.span,
+                pattern,
+                value,
+                declares: opt_bind.as_ref().map(|(_, matched)| matched.id),
+                bindings,
+            });
         }
         if some_first {
             out.reverse();
@@ -5040,10 +5253,13 @@ impl<'a> Checker<'a> {
     /// they cover every value. Whether every case is covered is
     /// [`Self::exhaustive`].
     #[inline(never)]
-    pub(super) fn cases(&mut self, cx: &mut Cx<'a>, value: &'a syn::Expr, cases: &[CaseAt<'a>], chooser: &syn::Chooser, place: Place) -> Decided {
+    pub(super) fn cases(&mut self, cx: &mut Cx<'a>, value: &'a syn::Expr, cases: &[CaseAt<'a>], chooser: &syn::Chooser, place: Place) -> Decided<'a> {
         let subject = self.expr(cx, value, None);
         if let Ty::Enum(enumeration) = subject.ty {
             return self.enum_cases(cx, subject, enumeration, cases, chooser, place);
+        }
+        if let Ty::TaggedEnum(enum_id) = subject.ty {
+            return self.tagged_enum_cases(cx, subject, enum_id, cases, chooser, place);
         }
         if matches!(subject.ty, Ty::Text | Ty::Number) {
             // unmetered: the cases, walked again below and charged there
@@ -5134,6 +5350,8 @@ impl<'a> Checker<'a> {
             some_first: false,
             declares,
             enum_of: None,
+            tagged_enum: None,
+            arm_bindings: Vec::new(),
             open: false,
             covered: HashSet::new(),
         }
@@ -5146,7 +5364,7 @@ impl<'a> Checker<'a> {
     /// final arm, `_` inside an OR list, `else`, wrong-type patterns, and
     /// duplicate literals.
     #[inline(never)]
-    fn open_value_cases(&mut self, cx: &mut Cx<'a>, subject: Expr, cases: &[CaseAt<'a>], chooser: &syn::Chooser, place: Place) -> Decided {
+    fn open_value_cases(&mut self, cx: &mut Cx<'a>, subject: Expr, cases: &[CaseAt<'a>], chooser: &syn::Chooser, place: Place) -> Decided<'a> {
         use words::{CASE, LAMBDA, MATCH};
         let file = cx.file();
         let is_text = subject.ty == Ty::Text;
@@ -5307,6 +5525,8 @@ impl<'a> Checker<'a> {
             some_first: false,
             declares,
             enum_of: None,
+            tagged_enum: None,
+            arm_bindings: Vec::new(),
             open: true,
             covered: HashSet::new(),
         }
@@ -5318,7 +5538,7 @@ impl<'a> Checker<'a> {
     /// wildcards `_`/`else` (`match.enum_wildcard`), and malformed heads
     /// (`match.case_form`) are refused.
     #[inline(never)]
-    fn enum_cases(&mut self, cx: &mut Cx<'a>, subject: Expr, enumeration: out::EnumId, cases: &[CaseAt<'a>], chooser: &syn::Chooser, place: Place) -> Decided {
+    fn enum_cases(&mut self, cx: &mut Cx<'a>, subject: Expr, enumeration: out::EnumId, cases: &[CaseAt<'a>], chooser: &syn::Chooser, place: Place) -> Decided<'a> {
         use words::{CASE, LAMBDA, MATCH};
         let file = cx.file();
         let mut covered: HashSet<usize> = HashSet::new();
@@ -5471,6 +5691,8 @@ impl<'a> Checker<'a> {
             some_first: false,
             declares,
             enum_of: Some(enumeration),
+            tagged_enum: None,
+            arm_bindings: Vec::new(),
             open: false,
             covered,
         }
@@ -5486,6 +5708,833 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Resolves `name` in value position to a declared `enum Name` (or a `type`
+    /// alias targeting one) without letting a type shadow a visible local/member.
+    pub(super) fn resolve_tagged_enum_name(&self, cx: &Cx<'a>, name: &str) -> Option<out::TaggedEnumId> {
+        match self.find(cx, name, Space::Value) {
+            Found::Item(Item::TaggedEnum(id)) => Some(out::TaggedEnumId(id)),
+            Found::Item(Item::TypeAlias(alias)) => match self.type_aliases.get(alias).map(|info| &info.state) {
+                Some(super::AliasState::Resolved(Some(Ty::TaggedEnum(id)))) => Some(*id),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Resolves `name` in type position (after `is` or `case`) to a declared
+    /// `enum Name` or alias targeting one.
+    pub(super) fn resolve_tagged_enum_type_name(&self, cx: &Cx<'a>, name: &str) -> Option<out::TaggedEnumId> {
+        match self.find(cx, name, Space::Type) {
+            Found::Item(Item::TaggedEnum(id)) => Some(out::TaggedEnumId(id)),
+            Found::Item(Item::TypeAlias(alias)) => match self.type_aliases.get(alias).map(|info| &info.state) {
+                Some(super::AliasState::Resolved(Some(Ty::TaggedEnum(id)))) => Some(*id),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn resolve_tagged_enum_target(&self, cx: &Cx<'a>, expr: &'a syn::Expr) -> Option<out::TaggedEnumId> {
+        let syn::ExprKind::Name(name) = &expr.kind else { return None };
+        self.resolve_tagged_enum_name(cx, name)
+    }
+
+    fn near_tagged_variant(&self, enum_id: out::TaggedEnumId, text: &str) -> Option<String> {
+        let info = self.tagged_enums.get(enum_id.0)?;
+        let mut close = self
+            .meter
+            .each(&info.variants)
+            .filter(|v| super::near::near(text, &v.syntax.name.text));
+        match (close.next(), close.next()) {
+            (Some(one), None) => Some(one.syntax.name.text.clone()),
+            _ => None,
+        }
+    }
+
+    fn tagged_variant_list(&self, enum_id: out::TaggedEnumId) -> String {
+        let Some(info) = self.tagged_enums.get(enum_id.0) else { return String::new() };
+        let names: Vec<String> = self
+            .meter
+            .each(&info.variants)
+            .map(|v| format!("`{}`", v.syntax.name.text))
+            .collect();
+        self.meter.charge(names.len());
+        names.join(", ") // unmetered: charged above
+    }
+
+    fn tagged_variant_signature(&self, enum_id: out::TaggedEnumId, variant: usize) -> String {
+        let Some(v) = self.tagged_enums.get(enum_id.0).and_then(|info| info.variants.get(variant)) else {
+            return String::new();
+        };
+        let parts: Vec<String> = self
+            .meter
+            .each(&v.fields)
+            .map(|f| format!("{}: {}", f.name.text, self.show(&f.ty)))
+            .collect();
+        self.meter.charge(parts.len());
+        parts.join(", ") // unmetered: charged above
+    }
+
+    fn bare_tagged_variant_unit(&mut self, cx: &mut Cx<'a>, span: Span, name: &str, enum_id: out::TaggedEnumId) -> Option<Expr> {
+        let info = self.tagged_enums.get(enum_id.0)?;
+        let &variant = info.by_name.get(name)?;
+        let enum_name = info.syntax.name.text.clone();
+        let arity = info.variants.get(variant).map_or(0, |v| v.fields.len());
+        if arity > 0 {
+            let sig = self.tagged_variant_signature(enum_id, variant);
+            let message = format!(
+                "`{enum_name}.{name}` requires {arity} {} ({sig}): write `{name}(…)`",
+                if arity == 1 { "value" } else { "values" },
+            );
+            self.refuse(cx.file(), span, ids::CALL_ARGUMENTS, message, ids::CALL_ARGUMENTS.remedy());
+            return Some(super::poisoned(span));
+        }
+        self.record_ref_in_scope(
+            cx.file(),
+            cx.names(),
+            span,
+            crate::refs::SymbolId::EnumVariant { of: enum_id, index: variant },
+            crate::refs::RefKind::Construct,
+            None,
+        );
+        Some(Expr {
+            span,
+            ty: Ty::TaggedEnum(enum_id),
+            kind: ExprKind::Call(Call::TaggedVariant { of: enum_id, variant, arguments: Vec::new() }),
+        })
+    }
+
+    fn qualified_tagged_variant_unit(&mut self, cx: &mut Cx<'a>, span: Span, enum_id: out::TaggedEnumId, name: &'a syn::Name) -> Expr {
+        let Some(info) = self.tagged_enums.get(enum_id.0) else { return super::poisoned(span) };
+        let enum_name = info.syntax.name.text.clone();
+        let Some(&variant) = info.by_name.get(name.text.as_str()) else {
+            let listed = self.tagged_variant_list(enum_id);
+            let message = format!("`{}` is not a case of `{enum_name}`; expected one of {listed}", name.text);
+            let write = self.near_tagged_variant(enum_id, &name.text).map(|near| ids::Edit { at: name.span, text: near });
+            self.raise(Raised { write, ..Raised::new(cx.file(), name.span, ids::ENUM_NOT_MEMBER, message, ids::ENUM_NOT_MEMBER.remedy()) });
+            return super::poisoned(span);
+        };
+        let arity = info.variants.get(variant).map_or(0, |v| v.fields.len());
+        if arity > 0 {
+            let sig = self.tagged_variant_signature(enum_id, variant);
+            let message = format!(
+                "`{enum_name}.{}` requires {arity} {} ({sig}): write `{enum_name}.{}(…)`",
+                name.text,
+                if arity == 1 { "value" } else { "values" },
+                name.text,
+            );
+            return self.refused_with(cx, span, ids::CALL_ARGUMENTS, message, ids::CALL_ARGUMENTS.remedy());
+        }
+        self.record_ref_in_scope(
+            cx.file(),
+            cx.names(),
+            name.span,
+            crate::refs::SymbolId::EnumVariant { of: enum_id, index: variant },
+            crate::refs::RefKind::Construct,
+            None,
+        );
+        Expr {
+            span,
+            ty: Ty::TaggedEnum(enum_id),
+            kind: ExprKind::Call(Call::TaggedVariant { of: enum_id, variant, arguments: Vec::new() }),
+        }
+    }
+
+    fn qualified_call(
+        &mut self,
+        cx: &mut Cx<'a>,
+        span: Span,
+        target: &'a syn::Expr,
+        name: &'a syn::Name,
+        arguments: &'a [syn::Argument],
+    ) -> Expr {
+        if let Some(enum_id) = self.resolve_tagged_enum_target(cx, target) {
+            if let syn::ExprKind::Name(qname) = &target.kind {
+                self.record_tagged_enum_qualifier(cx, target.span, qname);
+            }
+            return self.tagged_variant_call(cx, span, enum_id, name, arguments);
+        }
+        let target_text = super::expected::spelled(target).unwrap_or_else(|| "value".to_string());
+        let message = format!(
+            "`{target_text}.{}(…)` is not a callable method: only declared `{}` cases are called as `Enum.case(…)`",
+            name.text,
+            words::ENUM,
+        );
+        self.refused_with(cx, span, ids::NAME_WRONG_ROLE, message, ids::NAME_WRONG_ROLE.remedy())
+    }
+
+    fn tagged_variant_call(
+        &mut self,
+        cx: &mut Cx<'a>,
+        span: Span,
+        enum_id: out::TaggedEnumId,
+        name: &'a syn::Name,
+        arguments: &'a [syn::Argument],
+    ) -> Expr {
+        let (enum_file, enum_name, variant_opt) = {
+            let Some(info) = self.tagged_enums.get(enum_id.0) else { return super::poisoned(span) };
+            (
+                info.file,
+                info.syntax.name.text.clone(),
+                info.by_name.get(name.text.as_str()).copied(),
+            )
+        };
+        let qualified = format!("`{enum_name}.{}`", name.text);
+        if self.refuse_spread_arguments(cx.file(), arguments, &qualified) {
+            return super::poisoned(span);
+        }
+        let Some(variant) = variant_opt else {
+            let listed = self.tagged_variant_list(enum_id);
+            let message = format!("`{}` is not a case of `{enum_name}`; expected one of {listed}", name.text);
+            let write = self.near_tagged_variant(enum_id, &name.text).map(|near| ids::Edit { at: name.span, text: near });
+            self.raise(Raised { write, ..Raised::new(cx.file(), name.span, ids::ENUM_NOT_MEMBER, message, ids::ENUM_NOT_MEMBER.remedy()) });
+            return super::poisoned(span);
+        };
+        let Some(info) = self.tagged_enums.get(enum_id.0) else { return super::poisoned(span) };
+        let fields: Vec<out::FieldDecl> = info.variants.get(variant).map(|v| v.fields.clone()).unwrap_or_default();
+        let field_syntaxes: Vec<&'a syn::VariantField> = info
+            .variants
+            .get(variant)
+            .map(|v| self.meter.each(&v.syntax.fields).collect())
+            .unwrap_or_default();
+        self.meter.charge(fields.len());
+        if fields.is_empty() {
+            let message = format!(
+                "`{enum_name}.{}` takes no payload: write `{}` or `{enum_name}.{}` without `( )`",
+                name.text, name.text, name.text
+            );
+            return self.refused_with(cx, span, ids::CALL_ARGUMENTS, message, ids::CALL_ARGUMENTS.remedy());
+        }
+        let mut refused = false;
+        for arg in self.meter.each(arguments) {
+            if let Some(arg_name) = &arg.name {
+                refused = true;
+                let message = format!(
+                    "`{enum_name}.{}` takes positional payload arguments, not `{} = …`",
+                    name.text, arg_name.text
+                );
+                self.refuse(cx.file(), arg_name.span, ids::CALL_ARGUMENTS, message, ids::CALL_ARGUMENTS.remedy());
+            }
+        }
+        if arguments.len() != fields.len() {
+            refused = true;
+            let sig = self.tagged_variant_signature(enum_id, variant);
+            let message = format!(
+                "`{enum_name}.{}` takes {} {} ({sig}), and {} {} given",
+                name.text,
+                fields.len(),
+                if fields.len() == 1 { "value" } else { "values" },
+                arguments.len(),
+                if arguments.len() == 1 { "was" } else { "were" },
+            );
+            self.refuse(cx.file(), span, ids::CALL_ARGUMENTS, message, ids::CALL_ARGUMENTS.remedy());
+        }
+        let mut checked_args = Vec::new();
+        for (idx, (arg, field)) in self.meter.each(arguments.iter().zip(fields.iter()).enumerate()) {
+            let expected = match field_syntaxes.get(idx) {
+                Some(fsyn) => Expected::declared(Set::Field { shape: name.text.as_str() }, enum_file, &fsyn.name),
+                None => Expected::by(Plain::Given),
+            };
+            checked_args.push(self.value(cx, &arg.value, &field.ty, expected));
+        }
+        if refused {
+            return super::poisoned(span);
+        }
+        self.record_ref_in_scope(
+            cx.file(),
+            cx.names(),
+            name.span,
+            crate::refs::SymbolId::EnumVariant { of: enum_id, index: variant },
+            crate::refs::RefKind::Construct,
+            None,
+        );
+        Expr {
+            span,
+            ty: Ty::TaggedEnum(enum_id),
+            kind: ExprKind::Call(Call::TaggedVariant { of: enum_id, variant, arguments: checked_args }),
+        }
+    }
+
+    fn is_variant_expr(
+        &mut self,
+        cx: &mut Cx<'a>,
+        span: Span,
+        value: &'a syn::Expr,
+        qualifier: Option<&'a syn::Name>,
+        variant: &'a syn::Name,
+    ) -> Expr {
+        let subject = self.expr(cx, value, None);
+        if is_poison(&subject.ty) {
+            return super::poisoned(span);
+        }
+        let Ty::TaggedEnum(enum_id) = subject.ty else {
+            let shown = self.show(&subject.ty);
+            let a = super::article(&shown);
+            let message = format!("`{}` tests a case of a declared `{}`, and this is {a} `{shown}`", words::IS, words::ENUM);
+            return self.refused_with(cx, span, ids::TYPE_MISMATCH, message, ids::TYPE_MISMATCH.remedy());
+        };
+        let enum_name = self.tagged_enums.get(enum_id.0).map_or("enum", |info| info.syntax.name.text.as_str()).to_string();
+        if let Some(qual) = qualifier {
+            match self.resolve_tagged_enum_type_name(cx, &qual.text) {
+                Some(qid) if qid == enum_id => {
+                    self.record_tagged_enum_qualifier(cx, qual.span, &qual.text);
+                }
+                Some(other) => {
+                    let other_name = self.tagged_enums.get(other.0).map_or(qual.text.as_str(), |info| info.syntax.name.text.as_str());
+                    let message = format!("`{}` is of type `{enum_name}`, not `{other_name}`", qual.text);
+                    return self.refused_with(cx, qual.span, ids::TYPE_MISMATCH, message, ids::TYPE_MISMATCH.remedy());
+                }
+                None => {
+                    let message = format!("`{}` does not name `{enum_name}`", qual.text);
+                    return self.refused_with(cx, qual.span, ids::TYPE_MISMATCH, message, ids::TYPE_MISMATCH.remedy());
+                }
+            }
+        }
+        let Some(&vid) = self.tagged_enums.get(enum_id.0).and_then(|info| info.by_name.get(variant.text.as_str())) else {
+            let listed = self.tagged_variant_list(enum_id);
+            let message = format!("`{}` is not a case of `{enum_name}`; expected one of {listed}", variant.text);
+            let write = self.near_tagged_variant(enum_id, &variant.text).map(|near| ids::Edit { at: variant.span, text: near });
+            self.raise(Raised { write, ..Raised::new(cx.file(), variant.span, ids::MATCH_UNKNOWN_CASE, message, ids::MATCH_UNKNOWN_CASE.remedy()) });
+            return super::poisoned(span);
+        };
+        self.record_ref_in_scope(
+            cx.file(),
+            cx.names(),
+            variant.span,
+            crate::refs::SymbolId::EnumVariant { of: enum_id, index: vid },
+            crate::refs::RefKind::IsTest,
+            None,
+        );
+        Expr {
+            span,
+            ty: Ty::Boolean,
+            kind: ExprKind::IsVariant { value: Box::new(subject), of: enum_id, variant: vid },
+        }
+    }
+
+    /// Checks a single variant pattern `(qualifier, name, binders)` against `enum_id`.
+    /// Returns `Some((variant_idx, non_discard_binders))` where each binder is `(syn::Name, field_index, Ty)`.
+    pub(super) fn check_tagged_variant_pattern(
+        &mut self,
+        cx: &Cx<'a>,
+        enum_id: out::TaggedEnumId,
+        pat_span: Span,
+        qualifier: Option<&'a syn::Name>,
+        variant_name: &str,
+        variant_span: Span,
+        binders: &'a [syn::Name],
+        in_if_case: bool,
+    ) -> Option<(usize, Vec<(&'a syn::Name, usize, Ty)>)> {
+        let file = cx.file();
+        let enum_name = self.tagged_enums.get(enum_id.0).map_or("enum", |info| info.syntax.name.text.as_str()).to_string();
+        if let Some(qual) = qualifier {
+            match self.resolve_tagged_enum_type_name(cx, &qual.text) {
+                Some(qid) if qid == enum_id => {
+                    self.record_tagged_enum_qualifier(cx, qual.span, &qual.text);
+                }
+                Some(other) => {
+                    let other_name = self.tagged_enums.get(other.0).map_or(qual.text.as_str(), |info| info.syntax.name.text.as_str());
+                    let message = format!("`{}` names `{other_name}`, not `{enum_name}`", qual.text);
+                    self.refuse(file, qual.span, ids::TYPE_MISMATCH, message, ids::TYPE_MISMATCH.remedy());
+                    return None;
+                }
+                None => {
+                    let message = format!("`{}` does not name `{enum_name}`", qual.text);
+                    self.refuse(file, qual.span, ids::TYPE_MISMATCH, message, ids::TYPE_MISMATCH.remedy());
+                    return None;
+                }
+            }
+        }
+        let Some(&vid) = self.tagged_enums.get(enum_id.0).and_then(|info| info.by_name.get(variant_name)) else {
+            let listed = self.tagged_variant_list(enum_id);
+            let message = format!("`{variant_name}` is not a case of `{enum_name}`; expected one of {listed}");
+            let write = self.near_tagged_variant(enum_id, variant_name).map(|near| ids::Edit { at: variant_span, text: near });
+            self.raise(Raised { write, ..Raised::new(file, variant_span, ids::MATCH_UNKNOWN_CASE, message, ids::MATCH_UNKNOWN_CASE.remedy()) });
+            return None;
+        };
+        self.record_ref_in_scope(
+            file,
+            cx.names(),
+            variant_span,
+            crate::refs::SymbolId::EnumVariant { of: enum_id, index: vid },
+            crate::refs::RefKind::Pattern,
+            None,
+        );
+        let fields: Vec<out::FieldDecl> = self
+            .tagged_enums
+            .get(enum_id.0)
+            .and_then(|info| info.variants.get(vid))
+            .map(|v| v.fields.clone())
+            .unwrap_or_default();
+        self.meter.charge(fields.len());
+        if fields.is_empty() && !binders.is_empty() {
+            let message = format!(
+                "`{enum_name}.{variant_name}` carries no payload: write `{variant_name}` without `( )`"
+            );
+            self.refuse(file, pat_span, ids::MATCH_CASE_FORM, message, ids::MATCH_CASE_FORM.remedy());
+            return None;
+        }
+        if !fields.is_empty() && binders.is_empty() {
+            let names_list: Vec<&str> = self.meter.each(&fields).map(|f| f.name.text.as_str()).collect();
+            let underscores: Vec<&str> = self.meter.each(&fields).map(|_| "_").collect();
+            self.meter.charge(names_list.len().saturating_mul(2));
+            let bound = format!("{variant_name}({})", names_list.join(", ")); // unmetered: charged above
+            let ignored = format!("{variant_name}({})", underscores.join(", ")); // unmetered: charged above
+            let kw = if in_if_case { format!("{} {}", words::IF, words::CASE) } else { words::CASE.to_string() };
+            let message = format!(
+                "`{enum_name}.{variant_name}` carries payload values: write `{kw} {bound}` to bind them or `{kw} {ignored}` to ignore them"
+            );
+            self.refuse(file, pat_span, ids::MATCH_CASE_FORM, message, ids::MATCH_CASE_FORM.remedy());
+            return None;
+        }
+        if binders.len() != fields.len() {
+            let sig = self.tagged_variant_signature(enum_id, vid);
+            let message = format!(
+                "`{enum_name}.{variant_name}` carries {} {} ({sig}), and {} {} given",
+                fields.len(),
+                if fields.len() == 1 { "value" } else { "values" },
+                binders.len(),
+                if binders.len() == 1 { "pattern was" } else { "patterns were" },
+            );
+            self.refuse(file, pat_span, ids::MATCH_CASE_FORM, message, ids::MATCH_CASE_FORM.remedy());
+            return None;
+        }
+        let mut seen_names: HashSet<&str> = HashSet::new();
+        let mut bound_out = Vec::new();
+        let mut bad = false;
+        for (field_idx, (binder, field)) in self.meter.each(binders.iter().zip(fields.iter()).enumerate()) {
+            if binder.text == "_" {
+                continue;
+            }
+            if !seen_names.insert(binder.text.as_str()) {
+                bad = true;
+                let message = format!("`{}` is bound twice in the same `{}` pattern", binder.text, words::CASE);
+                self.refuse(file, binder.span, ids::SYNTAX_TWICE, message, ids::SYNTAX_TWICE.remedy());
+                continue;
+            }
+            self.not_reserved(file, binder, super::names::Declares::Value);
+            if !self.case_name_free(cx, binder) {
+                bad = true;
+                continue;
+            }
+            bound_out.push((binder, field_idx, field.ty.clone()));
+        }
+        if bad {
+            return None;
+        }
+        Some((vid, bound_out))
+    }
+
+    /// Exhaustive `match` cases on a declared `enum Name` (`Ty::TaggedEnum`).
+    #[inline(never)]
+    fn tagged_enum_cases(
+        &mut self,
+        cx: &mut Cx<'a>,
+        subject: Expr,
+        enum_id: out::TaggedEnumId,
+        cases: &[CaseAt<'a>],
+        chooser: &syn::Chooser,
+        place: Place,
+    ) -> Decided<'a> {
+        use words::{CASE, LAMBDA, MATCH};
+        let file = cx.file();
+        let ty = Ty::TaggedEnum(enum_id);
+        let enum_name = self.tagged_enums.get(enum_id.0).map_or("enum", |info| info.syntax.name.text.as_str()).to_string();
+        let variant_count = self.tagged_enums.get(enum_id.0).map_or(0, |info| info.variants.len());
+        let mut covered: HashSet<usize> = HashSet::new();
+        let mut first_seen: HashMap<usize, Span> = HashMap::new();
+        let mut patterns = Vec::new();
+        let mut arm_bindings: Vec<Vec<(&'a syn::Name, Ty)>> = Vec::new();
+        let mut refused = false;
+        let mut wildcard_spans: Vec<(Span, bool)> = Vec::new();
+
+        for held in self.meter.each(chooser.held.iter()) {
+            refused = true;
+            self.raise(super::from_reader(file, held.clone()));
+        }
+        for (index, case) in self.meter.each(cases.iter().enumerate()) {
+            let is_wildcard = matches!(case.pattern, syn::Pattern::Else)
+                || matches!(case.pattern, syn::Pattern::Name(name) if name == "_");
+            if !is_wildcard
+                && let Some(written) = chooser.cases.get(index)
+            {
+                let one_line = written.value.is_some() || matches!(written.lines, Some(syn::CaseLines::One(_))) || place == Place::Value;
+                let joined = match written.mark {
+                    syn::CaseMark::Lambda => one_line,
+                    syn::CaseMark::None => !one_line,
+                    syn::CaseMark::Arrow | syn::CaseMark::Colon => false,
+                };
+                if !written.word || !joined {
+                    let head = self.written_at(file, written.head).filter(|text| !text.contains('\n'));
+                    let (at, was) = match head {
+                        Some(was) => (written.head, was.to_string()),
+                        None => (case.at, written.pattern.clone()),
+                    };
+                    let now = if one_line {
+                        format!("{CASE} {} {LAMBDA}", written.pattern)
+                    } else {
+                        format!("{CASE} {}", written.pattern)
+                    };
+                    let message = format!("a case of a `{MATCH}` on `{enum_name}` is written `{CASE} …`, and this one is written `{was}`");
+                    let fix = case_form_remedy(format!("Write `{now}` in place of `{was}`."));
+                    self.refuse(file, at, ids::MATCH_CASE_FORM, message, fix);
+                    refused = true;
+                }
+            }
+            let items: Vec<(Span, &'a syn::Pattern)> = match case.pattern {
+                syn::Pattern::Or(items) => self.meter.each(items.iter()).map(|(s, p)| (*s, p)).collect(),
+                _ => vec![(case.at, case.pattern)],
+            };
+            let mut alts: Vec<out::TaggedVariantAlt> = Vec::new();
+            let mut canonical: Option<Vec<(&'a syn::Name, Ty)>> = None;
+            for (item_span, item_pat) in self.meter.each(items) {
+                match item_pat {
+                    syn::Pattern::Name(name) if name == "_" => {
+                        refused = true;
+                        wildcard_spans.push((item_span, false));
+                    }
+                    syn::Pattern::Else => {
+                        refused = true;
+                        wildcard_spans.push((item_span, true));
+                    }
+                    syn::Pattern::Name(name) => {
+                        match self.check_tagged_variant_pattern(cx, enum_id, item_span, None, name.as_str(), item_span, &[], false) {
+                            Some((vid, bound)) => {
+                                if !covered.insert(vid) {
+                                    refused = true;
+                                    let also = first_seen
+                                        .get(&vid)
+                                        .map(|&at| vec![Seen { file, at, note: format!("`{name}` is first handled here") }])
+                                        .unwrap_or_default();
+                                    let message = format!("`{name}` is already handled by an earlier case in this `{MATCH}`");
+                                    self.raise(Raised { also, ..Raised::new(file, item_span, ids::MATCH_DUPLICATE_CASE, message, ids::MATCH_DUPLICATE_CASE.remedy()) });
+                                } else {
+                                    first_seen.insert(vid, item_span);
+                                }
+                                if let Some(canon) = &canonical {
+                                    if !canon.is_empty() {
+                                        refused = true;
+                                        let expected_names: Vec<&str> = self.meter.each(canon).map(|(n, _)| n.text.as_str()).collect();
+                                        self.meter.charge(expected_names.len());
+                                        let message = format!(
+                                            "every case in a shared `{CASE}` arm must bind the same names ({}) with matching types, and `{name}` binds none",
+                                            expected_names.join(", "), // unmetered: charged above
+                                        );
+                                        self.refuse(file, item_span, ids::MATCH_CASE_FORM, message, ids::MATCH_CASE_FORM.remedy());
+                                    } else {
+                                        alts.push(out::TaggedVariantAlt { variant: vid, field_indices: Vec::new() });
+                                    }
+                                } else {
+                                    canonical = Some(bound.into_iter().map(|(n, _, t)| (n, t)).collect()); // unmetered: empty for unit case
+                                    alts.push(out::TaggedVariantAlt { variant: vid, field_indices: Vec::new() });
+                                }
+                            }
+                            None => refused = true,
+                        }
+                    }
+                    syn::Pattern::Variant { qualifier, name, binders } => {
+                        match self.check_tagged_variant_pattern(
+                            cx,
+                            enum_id,
+                            item_span,
+                            qualifier.as_deref(),
+                            name.text.as_str(),
+                            name.span,
+                            binders.as_deref().unwrap_or(&[]),
+                            false,
+                        ) {
+                            Some((vid, bound)) => {
+                                if !covered.insert(vid) {
+                                    refused = true;
+                                    let also = first_seen
+                                        .get(&vid)
+                                        .map(|&at| vec![Seen { file, at, note: format!("`{}` is first handled here", name.text) }])
+                                        .unwrap_or_default();
+                                    let message = format!("`{}` is already handled by an earlier case in this `{MATCH}`", name.text);
+                                    self.raise(Raised { also, ..Raised::new(file, item_span, ids::MATCH_DUPLICATE_CASE, message, ids::MATCH_DUPLICATE_CASE.remedy()) });
+                                } else {
+                                    first_seen.insert(vid, item_span);
+                                }
+                                if let Some(canon) = &canonical {
+                                    let mut by_name: HashMap<&str, (usize, Ty)> = HashMap::new();
+                                    for (bname, fidx, fty) in self.meter.each(&bound) {
+                                        by_name.insert(bname.text.as_str(), (*fidx, fty.clone()));
+                                    }
+                                    let mut field_indices = Vec::new();
+                                    let mut ok = by_name.len() == canon.len();
+                                    if ok {
+                                        for (cname, cty) in self.meter.each(canon) {
+                                            match by_name.get(cname.text.as_str()) {
+                                                Some((fidx, fty)) if fty == cty => field_indices.push(*fidx),
+                                                Some((_, fty)) => {
+                                                    ok = false;
+                                                    let message = format!(
+                                                        "shared `{CASE}` binding `{}` has type `{}` here but `{}` in an earlier case of this arm",
+                                                        cname.text,
+                                                        self.show(fty),
+                                                        self.show(cty),
+                                                    );
+                                                    self.refuse(file, item_span, ids::TYPE_MISMATCH, message, ids::TYPE_MISMATCH.remedy());
+                                                    break;
+                                                }
+                                                None => {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !ok && field_indices.len() != canon.len() {
+                                        refused = true;
+                                        let expected_names: Vec<&str> = self.meter.each(canon).map(|(n, _)| n.text.as_str()).collect();
+                                        self.meter.charge(expected_names.len());
+                                        let message = format!(
+                                            "every case in a shared `{CASE}` arm must bind the exact same names ({}) with matching types",
+                                            expected_names.join(", "), // unmetered: charged above
+                                        );
+                                        self.refuse(file, item_span, ids::MATCH_CASE_FORM, message, ids::MATCH_CASE_FORM.remedy());
+                                    } else if ok {
+                                        alts.push(out::TaggedVariantAlt { variant: vid, field_indices });
+                                    }
+                                } else {
+                                    let mut canon_vec = Vec::new();
+                                    let mut field_indices = Vec::new();
+                                    for (bname, fidx, fty) in self.meter.each(bound) {
+                                        canon_vec.push((bname, fty));
+                                        field_indices.push(fidx);
+                                    }
+                                    canonical = Some(canon_vec);
+                                    alts.push(out::TaggedVariantAlt { variant: vid, field_indices });
+                                }
+                            }
+                            None => refused = true,
+                        }
+                    }
+                    _ => {
+                        refused = true;
+                        let listed = self.tagged_variant_list(enum_id);
+                        let message = format!("a case of a `{MATCH}` on `{enum_name}` must name one of {listed}");
+                        self.refuse(file, item_span, ids::MATCH_CASE_FORM, message, ids::MATCH_CASE_FORM.remedy());
+                    }
+                }
+            }
+            patterns.push(out::Pattern::TaggedVariant { of: enum_id, alts });
+            arm_bindings.push(canonical.unwrap_or_default());
+        }
+        for (wspan, is_else) in self.meter.each(wildcard_spans) {
+            let missing: Vec<String> = self
+                .tagged_enums
+                .get(enum_id.0)
+                .map(|info| {
+                    self.meter
+                        .each(info.variants.iter().enumerate())
+                        .filter_map(|(vid, v)| (!covered.contains(&vid)).then(|| format!("`{}`", v.syntax.name.text)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.meter.charge(missing.len());
+            let word = if is_else { words::ELSE } else { "_" };
+            let message = if missing.is_empty() {
+                format!("a `{MATCH}` on `{enum_name}` takes no wildcard `{word}`: every case is already listed explicitly")
+            } else {
+                format!(
+                    "a `{MATCH}` on `{enum_name}` takes no wildcard `{word}`: list missing cases explicitly ({})",
+                    missing.join(", "), // unmetered: charged above
+                )
+            };
+            self.refuse(file, wspan, ids::MATCH_ENUM_WILDCARD, message, ids::MATCH_ENUM_WILDCARD.remedy());
+        }
+        let closed = covered.len() == variant_count;
+        self.meter.charge(cases.len());
+        let declares = vec![false; cases.len()]; // unmetered: charged above
+        Decided {
+            subject,
+            patterns,
+            ty,
+            maybe: false,
+            by_value: false,
+            valid: !refused,
+            closed,
+            refused,
+            none_seen: false,
+            else_seen: false,
+            option: false,
+            some_first: false,
+            declares,
+            enum_of: None,
+            tagged_enum: Some(enum_id),
+            arm_bindings,
+            open: false,
+            covered,
+        }
+    }
+
+    /// Allocates `Read::Matched` locals for one arm of an expression `match`
+    /// on a declared `enum Name`.
+    pub(super) fn tagged_matched_locals(
+        &mut self,
+        decided: &Decided<'a>,
+        index: usize,
+        value: &'a syn::Expr,
+    ) -> Vec<(&'a str, Matched<'a>)> {
+        let Some(bindings) = decided.arm_bindings.get(index) else { return Vec::new() };
+        let mut out = Vec::new();
+        for (name, ty) in self.meter.each(bindings) {
+            let id = self.alloc_matched(None, None);
+            out.push((
+                name.text.as_str(),
+                Matched {
+                    subject: value,
+                    ty: ty.clone(),
+                    id,
+                    refused: is_poison(&decided.subject.ty),
+                    fact: None,
+                },
+            ));
+        }
+        out
+    }
+
+    /// Type-checks `if case <pattern> = <expr>` across actions, views, and operations.
+    pub(super) fn check_if_case_head(&mut self, cx: &mut Cx<'a>, head: &'a syn::IfCaseHead) -> CheckedIfCase<'a> {
+        let file = cx.file();
+        let subject = self.expr(cx, &head.value, None);
+        let fallback_binders = |pat: &'a syn::Pattern| -> Vec<(&'a syn::Name, usize, Ty)> {
+            match pat {
+                syn::Pattern::Variant { binders, .. } => binders
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter() // unmetered: single pattern's binders on error path
+                    .enumerate()
+                    .filter(|(_, b)| b.text != "_")
+                    .map(|(i, b)| (b, i, poison()))
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        if is_poison(&subject.ty) {
+            return CheckedIfCase {
+                subject,
+                of: out::TaggedEnumId(0),
+                variant: 0,
+                binders: fallback_binders(&head.pattern),
+                refused: true,
+            };
+        }
+        let Ty::TaggedEnum(enum_id) = subject.ty else {
+            let shown = self.show(&subject.ty);
+            let a = super::article(&shown);
+            let message = if matches!(subject.ty, Ty::Optional(_)) {
+                format!(
+                    "`{} {}` matches a case of a declared `{}`, and this is {a} `{shown}` (use `{}` with `{} {}(v)` and `{} {}` for options)",
+                    words::IF,
+                    words::CASE,
+                    words::ENUM,
+                    words::MATCH,
+                    words::CASE,
+                    words::SOME,
+                    words::CASE,
+                    words::NONE,
+                )
+            } else {
+                format!(
+                    "`{} {}` matches a case of a declared `{}`, and this is {a} `{shown}`",
+                    words::IF,
+                    words::CASE,
+                    words::ENUM,
+                )
+            };
+            self.refuse(file, head.value.span, ids::TYPE_MISMATCH, message, ids::TYPE_MISMATCH.remedy());
+            return CheckedIfCase {
+                subject,
+                of: out::TaggedEnumId(0),
+                variant: 0,
+                binders: fallback_binders(&head.pattern),
+                refused: true,
+            };
+        };
+        match &head.pattern {
+            syn::Pattern::Variant { qualifier, name, binders } => {
+                match self.check_tagged_variant_pattern(
+                    cx,
+                    enum_id,
+                    head.pattern_at,
+                    qualifier.as_deref(),
+                    name.text.as_str(),
+                    name.span,
+                    binders.as_deref().unwrap_or(&[]),
+                    true,
+                ) {
+                    Some((variant, bound)) => CheckedIfCase {
+                        subject,
+                        of: enum_id,
+                        variant,
+                        binders: bound,
+                        refused: false,
+                    },
+                    None => CheckedIfCase {
+                        subject,
+                        of: enum_id,
+                        variant: 0,
+                        binders: fallback_binders(&head.pattern),
+                        refused: true,
+                    },
+                }
+            }
+            syn::Pattern::Name(name) => {
+                match self.check_tagged_variant_pattern(cx, enum_id, head.pattern_at, None, name.as_str(), head.pattern_at, &[], true) {
+                    Some((variant, bound)) => CheckedIfCase {
+                        subject,
+                        of: enum_id,
+                        variant,
+                        binders: bound,
+                        refused: false,
+                    },
+                    None => CheckedIfCase {
+                        subject,
+                        of: enum_id,
+                        variant: 0,
+                        binders: Vec::new(),
+                        refused: true,
+                    },
+                }
+            }
+            syn::Pattern::Or(_) => {
+                let message = format!(
+                    "`{} {}` matches a single case: use `{}` to match multiple cases at once",
+                    words::IF,
+                    words::CASE,
+                    words::MATCH,
+                );
+                self.refuse(file, head.pattern_at, ids::MATCH_CASE_FORM, message, ids::MATCH_CASE_FORM.remedy());
+                CheckedIfCase {
+                    subject,
+                    of: enum_id,
+                    variant: 0,
+                    binders: Vec::new(),
+                    refused: true,
+                }
+            }
+            _ => {
+                let listed = self.tagged_variant_list(enum_id);
+                let enum_name = self.tagged_enums.get(enum_id.0).map_or("enum", |info| info.syntax.name.text.as_str());
+                let message = format!(
+                    "`{} {}` on `{enum_name}` expects one of {listed}",
+                    words::IF,
+                    words::CASE,
+                );
+                self.refuse(file, head.pattern_at, ids::MATCH_CASE_FORM, message, ids::MATCH_CASE_FORM.remedy());
+                CheckedIfCase {
+                    subject,
+                    of: enum_id,
+                    variant: 0,
+                    binders: Vec::new(),
+                    refused: true,
+                }
+            }
+        }
+    }
+
     /// The cases of a `match` that takes an option apart, `case some(v)`
     /// and `case none`, each once and in either order, decided for the
     /// value matched, `subject`, of type `ty` with its option left out.
@@ -5495,7 +6544,7 @@ impl<'a> Checker<'a> {
     /// any other way on an option is refused for its form
     /// (`match.case_form`), and one written twice (`syntax.twice`).
     #[inline(never)]
-    fn option_cases(&mut self, cx: &mut Cx<'a>, subject: Expr, ty: Ty, cases: &[CaseAt<'a>], chooser: &syn::Chooser, place: Place) -> Decided {
+    fn option_cases(&mut self, cx: &mut Cx<'a>, subject: Expr, ty: Ty, cases: &[CaseAt<'a>], chooser: &syn::Chooser, place: Place) -> Decided<'a> {
         let maybe = matches!(subject.ty, Ty::Optional(_));
         let file = cx.file();
         let (mut some_seen, mut none_seen, mut refused) = (false, false, false);
@@ -5555,6 +6604,8 @@ impl<'a> Checker<'a> {
             some_first,
             declares,
             enum_of: None,
+            tagged_enum: None,
+            arm_bindings: Vec::new(),
             open: false,
             covered: HashSet::new(),
         }
@@ -5565,7 +6616,7 @@ impl<'a> Checker<'a> {
     /// ([`Matched`]). None for a case that is no `case some(v)`, or whose
     /// name was refused where it is written. An `else` on an option,
     /// refused for its form, declares the name of the value matched.
-    pub(super) fn matched_local(&mut self, decided: &Decided, index: usize, pattern: &'a syn::Pattern, value: &'a syn::Expr) -> Option<(&'a str, Matched<'a>)> {
+    pub(super) fn matched_local(&mut self, decided: &Decided<'a>, index: usize, pattern: &'a syn::Pattern, value: &'a syn::Expr) -> Option<(&'a str, Matched<'a>)> {
         let name = match (pattern, &value.kind) {
             (syn::Pattern::Some(name), _) => name.text.as_str(),
             // An `else` on an option, refused for its form ([`Self::cases`]).
@@ -5729,7 +6780,7 @@ impl<'a> Checker<'a> {
     /// ([`MAX_ARMS`]). Every edit listed is then read in place in its file
     /// by the reader before it is offered ([`crate::read::Judge`]), so
     /// `else if` lines past [`crate::limits::MAX_ELSE_IFS`] are not.
-    pub(super) fn by_value(&mut self, file: usize, chooser: &syn::Chooser, decided: &Decided, place: Place, fits: bool) {
+    pub(super) fn by_value(&mut self, file: usize, chooser: &syn::Chooser, decided: &Decided<'a>, place: Place, fits: bool) {
         use words::MATCH;
         let shown = self.show(&decided.ty);
         let subject = if chooser.subject.is_empty() { "the value matched".to_string() } else { format!("`{}`", chooser.subject) };
@@ -5859,8 +6910,28 @@ impl<'a> Checker<'a> {
 
     /// Refuses a `match` on an `option<T>` or closed `enum<…>` whose cases
     /// do not cover every value (`match.not_exhaustive`).
-    pub(super) fn exhaustive(&mut self, cx: &Cx<'a>, span: Span, decided: &Decided) {
+    pub(super) fn exhaustive(&mut self, cx: &Cx<'a>, span: Span, decided: &Decided<'a>) {
         if decided.refused {
+            return;
+        }
+        if let Some(enum_id) = decided.tagged_enum {
+            let missing: Vec<String> = self
+                .tagged_enums
+                .get(enum_id.0)
+                .map(|info| {
+                    self.meter
+                        .each(info.variants.iter().enumerate())
+                        .filter_map(|(vid, v)| (!decided.covered.contains(&vid)).then(|| format!("`{}`", v.syntax.name.text)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if missing.is_empty() {
+                return;
+            }
+            self.meter.charge(missing.len());
+            let missing_list = missing.join(", "); // unmetered: charged above
+            let message = format!("this `{}` does not cover {missing_list}", words::MATCH);
+            self.refuse(cx.file(), span, ids::MATCH_NOT_EXHAUSTIVE, message, ids::MATCH_NOT_EXHAUSTIVE.remedy());
             return;
         }
         if let Some(enumeration) = decided.enum_of {
@@ -5956,6 +7027,9 @@ pub(super) fn steps_set(steps: &[syn::Step], name: &str) -> bool {
         syn::Step::If { condition, then, otherwise, .. } => {
             expr_asks(condition, name) || steps_set(then, name) || otherwise.as_ref().is_some_and(|otherwise| steps_set(&otherwise.steps, name))
         }
+        syn::Step::IfCase { head, then, otherwise, .. } => {
+            expr_asks(&head.value, name) || steps_set(then, name) || otherwise.as_ref().is_some_and(|otherwise| steps_set(&otherwise.steps, name))
+        }
         syn::Step::Match { value, cases, .. } => expr_asks(value, name) || cases.iter().any(|case| steps_set(&case.steps, name)), // unmetered: as above
     })
 }
@@ -5973,7 +7047,10 @@ fn expr_asks(expr: &syn::Expr, name: &str) -> bool {
             }
             arguments.iter().any(|arg| expr_asks(&arg.value, name)) // unmetered: the case's expressions, charged as checked
         }
-        syn::ExprKind::Field { of, .. } | syn::ExprKind::Not(of) | syn::ExprKind::Negative(of) => expr_asks(of, name),
+        syn::ExprKind::Field { of, .. } | syn::ExprKind::Is { value: of, .. } | syn::ExprKind::Not(of) | syn::ExprKind::Negative(of) => expr_asks(of, name),
+        syn::ExprKind::QualifiedCall { target, arguments, .. } => {
+            expr_asks(target, name) || arguments.iter().any(|arg| expr_asks(&arg.value, name)) // unmetered: the case's expressions, charged as checked
+        }
         syn::ExprKind::Index { of, index, .. } => expr_asks(of, name) || expr_asks(index, name),
         syn::ExprKind::Binary { left, right, .. } => expr_asks(left, name) || expr_asks(right, name),
         syn::ExprKind::If { condition, then, otherwise } => expr_asks(condition, name) || expr_asks(then, name) || expr_asks(otherwise, name),
@@ -6003,7 +7080,7 @@ pub(super) enum Place {
 /// A `match`'s value and cases as [`Checker::cases`] decides them: the
 /// value matched, typed; and each case's pattern, in order. And what
 /// [`Checker::exhaustive`] and [`Checker::by_value`] ask of them.
-pub(super) struct Decided {
+pub(super) struct Decided<'a> {
     pub subject: Expr,
     pub patterns: Vec<out::Pattern>,
     /// The type matched, its `?` left out.
@@ -6033,15 +7110,30 @@ pub(super) struct Decided {
     /// caller puts the `none` case first, where the `match` written with
     /// `none` and `else` has it.
     pub some_first: bool,
-    /// For each case, whether it is a `case some(v)` that declares its
-    /// local ([`Checker::matched_local`]).
-    pub declares: Vec<bool>,
-    /// When matching a closed `enum<…>`, the enum matched.
-    pub enum_of: Option<out::EnumId>,
-    /// When matching an open `string` or `number` subject (requiring trailing `case _`).
-    pub open: bool,
-    /// For a closed `enum<…>` match, the set indices covered across all arms.
-    pub covered: HashSet<usize>,
+    /// For each case, whether it declares a local (`case some(v)` or `else`
+    /// on an option).
+    declares: Vec<bool>,
+    /// When matching a closed `enum<…>`, its id.
+    enum_of: Option<out::EnumId>,
+    /// When matching a declared `enum Name`, its id.
+    pub tagged_enum: Option<out::TaggedEnumId>,
+    /// For each arm of a declared `enum Name` match, the canonical non-discard
+    /// binders `(name, ty)` in arm order matching `TaggedVariantAlt::field_indices`.
+    pub arm_bindings: Vec<Vec<(&'a syn::Name, Ty)>>,
+    /// Whether matching an open `string` or `number` subject.
+    open: bool,
+    /// Covered enum member or variant indices.
+    covered: HashSet<usize>,
+}
+
+/// Checked head of an `if case <pattern> = <expr>` branch.
+pub(super) struct CheckedIfCase<'a> {
+    pub subject: Expr,
+    pub of: out::TaggedEnumId,
+    pub variant: usize,
+    /// Non-discard binders `(name, field_index, field_ty)` in pattern order.
+    pub binders: Vec<(&'a syn::Name, usize, Ty)>,
+    pub refused: bool,
 }
 
 /// What a source is for, after "`product` is a `source`": the one saying
@@ -6071,7 +7163,7 @@ pub(super) fn offers_whole_edit(chooser: &syn::Chooser, ty: &Ty) -> bool {
 /// Whether a function's body reads a declaration at the top of a file of
 /// `class`: a shape or a function.
 pub(super) fn function_reads(class: Class) -> bool {
-    matches!(class, Class::Shape | Class::Function)
+    matches!(class, Class::Shape | Class::TaggedEnum | Class::TypeAlias | Class::Function)
 }
 
 /// What a sum or a product of two values gives.
@@ -6284,18 +7376,28 @@ pub(super) fn known_some(read: Expr) -> Expr {
     }
 }
 
-/// Enters a case of a `match` that gives a value: the local its `case
-/// some(v)` declares, `bind`, when it does; for [`leave`] to undo after
-/// the case.
-fn declare<'a>(cx: &mut Cx<'a>, bind: Option<&(&'a str, Matched<'a>)>) -> Option<&'a str> {
-    let &(name, ref matched) = bind?;
-    cx.declare_matched(name, matched.clone());
-    Some(name)
+/// Enters a case of a `match` that gives a value: pushes option or tagged-enum
+/// binders and returns how many were pushed so [`leave_arm_binds`] pops them.
+fn enter_arm_binds<'a>(
+    cx: &mut Cx<'a>,
+    opt: Option<&(&'a str, Matched<'a>)>,
+    tags: &[(&'a str, Matched<'a>)],
+) -> usize {
+    let mut pushed = 0usize;
+    if let Some(&(name, ref matched)) = opt {
+        cx.declare_matched(name, matched.clone());
+        pushed = pushed.saturating_add(1);
+    }
+    for (name, matched) in tags { // unmetered: binders of one case, charged as decided
+        cx.declare_matched(name, matched.clone());
+        pushed = pushed.saturating_add(1);
+    }
+    pushed
 }
 
-/// Leaves the case [`declare`] entered.
-fn leave(cx: &mut Cx<'_>, local: Option<&str>) {
-    if local.is_some() {
+/// Leaves the case [`enter_arm_binds`] entered.
+fn leave_arm_binds(cx: &mut Cx<'_>, count: usize) {
+    for _ in 0..count { // unmetered: binders of one case, charged as decided
         cx.leave_matched();
     }
 }
@@ -6361,6 +7463,7 @@ pub(super) fn origin(kind: &ExprKind) -> Origin {
         ExprKind::Template(_) => Origin::Never,
         ExprKind::Not(_) => Origin::Never,
         ExprKind::Negative(_) => Origin::Never,
+        ExprKind::IsVariant { value: _, of: _, variant: _ } => Origin::Never,
         // An enum's value as text or as a value of a wider enum.
         // A value turned, or held as an option (`some(v)`): where the
         // value comes from.
@@ -6416,6 +7519,7 @@ pub(super) fn origin(kind: &ExprKind) -> Origin {
             // The program's own function, its result type declared.
             Call::Function { function: _, arguments: _ } => Origin::May,
             Call::Shape { shape: _, spread: _, fields: _ } => Origin::May,
+            Call::TaggedVariant { of: _, variant: _, arguments: _ } => Origin::May,
             Call::Router(RouterCall::New) => Origin::May,
             Call::Router(RouterCall::Change { change: _, router: _, place: _ }) => Origin::May,
             Call::Router(RouterCall::Top { router: _ }) => Origin::May,
@@ -6446,7 +7550,9 @@ pub(super) fn origin(kind: &ExprKind) -> Origin {
             Call::BuiltinAll { list: _, item_id: _, body: _ } => Origin::Never,
             Call::BuiltinCount { list: _, item_id: _, body: _ } => Origin::Never,
             Call::BuiltinContains { list: _, value: _ } => Origin::Never,
-            Call::BuiltinRemove { list: _, value: _ } => Origin::May,
+            Call::BuiltinRemove { list: _, value: _ }
+            | Call::BuiltinAppend { list: _, value: _ }
+            | Call::BuiltinToggle { list: _, value: _ } => Origin::May,
             Call::BuiltinRound { value: _, digits: _ } => Origin::Never,
             Call::BuiltinSum { list: _, field: _ } => Origin::Never,
             Call::BuiltinSortBy { list: _, field: _, desc: _ } => Origin::May,

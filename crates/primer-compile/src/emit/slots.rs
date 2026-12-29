@@ -855,6 +855,7 @@ fn charge_expr_clone(meter: &Meter, root: &Expr) -> bool {
             | ExprKind::Unwrap(of)
             | ExprKind::Not(of)
             | ExprKind::Negative(of)
+            | ExprKind::IsVariant { value: of, .. }
             | ExprKind::Given { value: of, .. }
             | ExprKind::As(of) => {
                 stack.push(of);
@@ -890,6 +891,11 @@ fn charge_expr_clone(meter: &Meter, root: &Expr) -> bool {
                     }
                     stack.extend(meter.each(fields).filter_map(crate::checked::ShapeField::explicit));
                 }
+                Call::TaggedVariant { arguments, .. } => {
+                    for arg in meter.each(arguments) {
+                        stack.push(arg);
+                    }
+                }
                 Call::Since(of)
                 | Call::Valid { of, .. }
                 | Call::Problem { of, .. }
@@ -915,7 +921,10 @@ fn charge_expr_clone(meter: &Meter, root: &Expr) -> bool {
                     stack.push(list);
                     stack.push(body);
                 }
-                Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value } => {
+                Call::BuiltinContains { list, value }
+                | Call::BuiltinRemove { list, value }
+                | Call::BuiltinAppend { list, value }
+                | Call::BuiltinToggle { list, value } => {
                     stack.push(list);
                     stack.push(value);
                 }
@@ -2614,6 +2623,7 @@ impl<'a> Capture<'a> {
             | ExprKind::Unwrap(of)
             | ExprKind::Not(of)
             | ExprKind::Negative(of)
+            | ExprKind::IsVariant { value: of, .. }
             | ExprKind::Given { value: of, .. }
             | ExprKind::As(of) => self.rewrite_expr(of),
             ExprKind::Index { of, index } => self.rewrite_expr(of) | self.rewrite_expr(index),
@@ -2625,7 +2635,16 @@ impl<'a> Capture<'a> {
                 let mut changed = self.rewrite_expr(value);
                 for case in self.meter.each(cases.iter_mut()) {
                     let bound = case.declares.filter(|id| self.bound_matched.insert(*id));
+                    let mut bound_tags = Vec::new();
+                    for &(id, _) in self.meter.each(&case.bindings) {
+                        if self.bound_matched.insert(id) {
+                            bound_tags.push(id);
+                        }
+                    }
                     changed |= self.rewrite_expr(&mut case.value);
+                    for id in self.meter.each(bound_tags) {
+                        self.bound_matched.remove(&id);
+                    }
                     if let Some(id) = bound {
                         self.bound_matched.remove(&id);
                     }
@@ -2649,6 +2668,13 @@ impl<'a> Capture<'a> {
                         if let crate::checked::ShapeField::Explicit(expr) = field {
                             changed |= self.rewrite_expr(expr);
                         }
+                    }
+                    changed
+                }
+                Call::TaggedVariant { arguments, .. } => {
+                    let mut changed = false;
+                    for arg in self.meter.each(arguments.iter_mut()) {
+                        changed |= self.rewrite_expr(arg);
                     }
                     changed
                 }
@@ -2681,7 +2707,10 @@ impl<'a> Capture<'a> {
                     }
                     c1 || c2
                 }
-                Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value } => {
+                Call::BuiltinContains { list, value }
+                | Call::BuiltinRemove { list, value }
+                | Call::BuiltinAppend { list, value }
+                | Call::BuiltinToggle { list, value } => {
                     let c1 = self.rewrite_expr(list);
                     let c2 = self.rewrite_expr(value);
                     c1 || c2

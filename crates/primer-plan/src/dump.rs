@@ -558,6 +558,7 @@ fn write_dump(out: &mut dyn Write, t: &Tables) -> fmt::Result {
                 w.su("map key=t", key.0);
                 w.su(" value=t", value.0);
             }
+            TypeKind::TaggedEnum { variants } => w.rows("tagged_enum variants=", *variants),
         }
         w.nl()?;
     }
@@ -595,6 +596,20 @@ fn write_dump(out: &mut dyn Write, t: &Tables) -> fmt::Result {
         w.row("enum_value", i);
         w.su(" of=t", v.of.0);
         w.su(" name=s", v.name.0);
+        w.nl()?;
+    }
+    for (i, v) in t.variants.iter().enumerate() {
+        w.row("variant", i);
+        w.su(" enum=t", v.enum_ty.0);
+        w.su(" name=s", v.name.0);
+        w.rows(" fields=", v.fields);
+        w.nl()?;
+    }
+    for (i, f) in t.variant_fields.iter().enumerate() {
+        w.row("variant_field", i);
+        w.su(" variant=v", f.variant.0);
+        w.su(" name=s", f.name.0);
+        w.su(" type=t", f.ty.0);
         w.nl()?;
     }
     for (i, f) in t.features.iter().enumerate() {

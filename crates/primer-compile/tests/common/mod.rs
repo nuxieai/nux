@@ -136,6 +136,19 @@ pub fn tree(expr: &Expr) -> String {
             text.push(')');
             text
         }
+        ExprKind::QualifiedCall { target, name, arguments } => {
+            let mut text = format!("(qcall {} {}", tree(target), name.text);
+            for argument in arguments {
+                text.push(' ');
+                text.push_str(&argument_tree(argument));
+            }
+            text.push(')');
+            text
+        }
+        ExprKind::Is { value, qualifier, variant } => match qualifier {
+            Some(q) => format!("(is {} {}.{})", tree(value), q.text, variant.text),
+            None => format!("(is {} {})", tree(value), variant.text),
+        },
         ExprKind::Lambda { receives, value } => format!("(=> {} {})", receives.text, tree(value)),
         ExprKind::Not(of) => format!("(not {})", tree(of)),
         ExprKind::Negative(of) => format!("(- {})", tree(of)),
@@ -161,6 +174,16 @@ fn pattern_tree(pattern: &Pattern) -> String {
         Pattern::None => "none".to_string(),
         Pattern::Else => "else".to_string(),
         Pattern::Some(name) => format!("some({})", name.text),
+        Pattern::Variant { qualifier, name, binders } => {
+            let head = match qualifier {
+                Some(q) => format!("{}.{}", q.text, name.text),
+                None => name.text.clone(),
+            };
+            match binders {
+                Some(bs) => format!("{head}({})", bs.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join(", ")),
+                None => head,
+            }
+        }
         Pattern::Or(items) => items.iter().map(|(_, p)| pattern_tree(p)).collect::<Vec<_>>().join(", "),
     }
 }

@@ -408,6 +408,7 @@ pub(super) mod type_kind {
     pub(in super::super) const LIST: u8 = 8;
     pub(in super::super) const OPTIONAL: u8 = 9;
     pub(in super::super) const MAP: u8 = 10;
+    pub(in super::super) const TAGGED_ENUM: u8 = 11;
 }
 
 /// The numbers of a rule's kinds. What a case carries follows its number

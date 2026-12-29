@@ -129,6 +129,7 @@ pub(crate) const WORDS: &[Word] = &[
         NAVIGATED,
     ),
     word(SHAPE, Place::Top, "Declares a record shape whose fields are `name: type` (or `name: type = default`) lines; `option<T>` fields default to `none`.", STREAK),
+    word(ENUM, Place::Top, "Declares a closed associated-value enum at the top of a file, one case per indented line: `enum Panel`.", TAGGED_ENUMS),
     word(TYPE, Place::Top, "Declares a structural compile-time alias for a type: `type Status = enum<\"draft\", \"running\">`.", TYPE_ALIASES_AND_COALESCE),
     word(RESOURCE, Place::Top, "Declares a host resource with `needs`: `resource year: Year  needs server` or `needs client`.", HOST),
     word(SEND, Place::Top, "Declares a host call or server step block: `send log(name: string, props?)  needs server`; `: Type` gives its answer.", HOST),

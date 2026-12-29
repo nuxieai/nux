@@ -487,6 +487,22 @@ fn prop(t: &Tables, ty: TypeId, value: &Value) -> Option<Prop> {
             Prop::Fields(named)
         }
         (TypeKind::List(item), Value::List(items)) => Prop::List(items.iter().map(|each| prop(t, *item, each)).collect::<Option<Vec<_>>>()?),
+        (TypeKind::TaggedEnum { .. }, Value::Record(items)) => {
+            let Some(Value::Text(tag)) = items.first() else {
+                return None;
+            };
+            let (_, variant) = t.find_variant(ty, tag)?;
+            let fields = t.variant_fields_range(variant.fields)?;
+            if fields.len().checked_add(1) != Some(items.len()) {
+                return None;
+            }
+            let mut named = BTreeMap::new();
+            named.insert("case".to_owned(), Prop::Text(tag.clone()));
+            for (field, item) in fields.iter().zip(items.iter().skip(1)) {
+                named.insert(t.string(field.name)?.to_owned(), prop(t, field.ty, item)?);
+            }
+            Prop::Fields(named)
+        }
         _ => return None,
     })
 }

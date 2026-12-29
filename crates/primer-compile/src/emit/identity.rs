@@ -118,6 +118,11 @@ mod tag {
     pub(super) const BUILTIN_REMOVE: u8 = 81;
     pub(super) const CASE_TEXT: u8 = 82;
     pub(super) const CASE_NUMBER: u8 = 83;
+    pub(super) const BUILTIN_APPEND: u8 = 84;
+    pub(super) const BUILTIN_TOGGLE: u8 = 85;
+    pub(super) const IS_VARIANT: u8 = 86;
+    pub(super) const TAGGED_VARIANT: u8 = 87;
+    pub(super) const CASE_TAGGED_VARIANT: u8 = 88;
 }
 
 fn put(out: &mut Vec<u8>, tag: u8) {
@@ -379,6 +384,15 @@ impl<'p> Emit<'p> {
                         }
                     }
                 }
+                Call::TaggedVariant { of, variant, arguments } => {
+                    put(out, tag::TAGGED_VARIANT);
+                    id(out, of.0);
+                    id(out, *variant);
+                    id(out, arguments.len());
+                    for arg in self.m().each(arguments) {
+                        self.structure(out, arg, component);
+                    }
+                }
                 Call::Pending(mutation) => {
                     put(out, tag::PENDING);
                     id(out, *mutation);
@@ -488,6 +502,16 @@ impl<'p> Emit<'p> {
                     self.structure(out, list, component);
                     self.structure(out, value, component);
                 }
+                Call::BuiltinAppend { list, value } => {
+                    put(out, tag::BUILTIN_APPEND);
+                    self.structure(out, list, component);
+                    self.structure(out, value, component);
+                }
+                Call::BuiltinToggle { list, value } => {
+                    put(out, tag::BUILTIN_TOGGLE);
+                    self.structure(out, list, component);
+                    self.structure(out, value, component);
+                }
                 Call::BuiltinRound { value: of, .. }
                 | Call::BuiltinSum { list: of, .. }
                 | Call::BuiltinSortBy { list: of, .. } => {
@@ -568,6 +592,12 @@ impl<'p> Emit<'p> {
                 self.structure(out, then, component);
                 self.structure(out, otherwise, component);
             }
+            ExprKind::IsVariant { value, of, variant } => {
+                put(out, tag::IS_VARIANT);
+                id(out, of.0);
+                id(out, *variant);
+                self.structure(out, value, component);
+            }
             ExprKind::Match { value, cases } => {
                 put(out, tag::MATCH);
                 self.structure(out, value, component);
@@ -582,6 +612,18 @@ impl<'p> Emit<'p> {
                             id(out, values.len());
                             for &v in self.m().each(values) {
                                 id(out, v);
+                            }
+                        }
+                        Pattern::TaggedVariant { of, alts } => {
+                            put(out, tag::CASE_TAGGED_VARIANT);
+                            id(out, of.0);
+                            id(out, alts.len());
+                            for alt in self.m().each(alts) {
+                                id(out, alt.variant);
+                                id(out, alt.field_indices.len());
+                                for &fidx in self.m().each(&alt.field_indices) {
+                                    id(out, fidx);
+                                }
                             }
                         }
                         Pattern::Text(values) => {
@@ -600,15 +642,17 @@ impl<'p> Emit<'p> {
                             }
                         }
                     }
-                    match case.declares {
-                        Some(named) => {
-                            put(out, tag::CASE_NAMES);
-                            self.case_names.borrow_mut().push(named);
-                            self.structure(out, &case.value, component);
-                            self.case_names.borrow_mut().pop();
-                        }
-                        None => self.structure(out, &case.value, component),
+                    let pushed_start = self.case_names.borrow().len();
+                    if let Some(named) = case.declares {
+                        put(out, tag::CASE_NAMES);
+                        self.case_names.borrow_mut().push(named);
                     }
+                    for &(mid, _) in self.m().each(&case.bindings) {
+                        put(out, tag::CASE_NAMES);
+                        self.case_names.borrow_mut().push(mid);
+                    }
+                    self.structure(out, &case.value, component);
+                    self.case_names.borrow_mut().truncate(pushed_start);
                 }
             }
             ExprKind::Refused => put(out, tag::REFUSED),

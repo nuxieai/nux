@@ -24,6 +24,8 @@ component App
   derive high_count = count(scores, n => n >= 2)
   derive has_two = contains(scores, 2)
   derive without_two = remove(scores, 2)
+  derive with_four = append(scores, 4)
+  derive toggled = toggle(scores, 2)
   derive renamed = Profile(..profile, name=\"Grace\")
   derive tier = match high_count { case 0 => \"none\", case 1, 2 => \"few\", case _ => \"many\" }
   on opened
@@ -3945,6 +3947,84 @@ test \"overlay and focus\"
   expect focused \"email\"
   blur \"email\"
   expect focused none
+",
+        },
+    ],
+    root: "main",
+    assets: &[],
+    drawings: &[],
+};
+
+pub(super) const TAGGED_ENUMS: Program = Program {
+    files: &[
+        File {
+            path: "main.pr",
+            text: "\
+enum Panel
+  closed
+  creating(draft: string)
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+component App
+  state panel: Panel = closed
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path(\"home\"))
+
+  action start_note
+    panel = creating(\"Notes\")
+
+  action clear_if_creating
+    if case creating(draft) = panel
+      if draft != \"\"
+        panel = Panel.closed
+
+  derive label = match panel { case closed => \"Closed\", case creating(draft) => draft }
+  derive active = panel is creating
+
+  view
+    for e in stack(nav) key=e.id
+      Home(panel=panel, label=label, active=active, on_start=start_note, on_clear=clear_if_creating)
+
+component Home
+  props
+    panel: Panel
+    label: string
+    active: boolean
+    on_start: action
+    on_clear: action
+
+  view
+    column
+      text label id=\"label\"
+      if case creating(draft) = panel
+        text draft id=\"draft\"
+      if active
+        button id=\"clear\" press=on_clear
+          text \"Clear\"
+      else
+        button id=\"start\" press=on_start
+          text \"New\"
+",
+        },
+        File {
+            path: "main.test.pr",
+            text: "\
+test \"tagged enum transitions\"
+  event opened
+  expect state panel is closed
+  tap \"start\"
+  expect state panel is creating
+  expect state panel == creating(\"Notes\")
+  tap \"clear\"
+  expect state panel == Panel.closed
 ",
         },
     ],

@@ -24,6 +24,7 @@ fn names(file: &File) -> Vec<&str> {
         .map(|declaration| match declaration {
             Declaration::Component(declared) => declared.name.text.as_str(),
             Declaration::Shape(declared) => declared.name.text.as_str(),
+            Declaration::Enum(declared) => declared.name.text.as_str(),
             Declaration::TypeAlias(declared) => declared.name.text.as_str(),
             Declaration::Resource(declared) => declared.name.text.as_str(),
             Declaration::Send(declared) => declared.name.text.as_str(),
@@ -61,7 +62,7 @@ fn ids(nodes: &[Node], into: &mut Vec<String>) {
                 }
                 ids(&element.children, into);
             }
-            Node::If { then, otherwise, .. } => {
+            Node::If { then, otherwise, .. } | Node::IfCase { then, otherwise, .. } => {
                 ids(then, into);
                 ids(otherwise.as_ref().map_or(&[][..], |branch| branch.nodes.as_slice()), into);
             }

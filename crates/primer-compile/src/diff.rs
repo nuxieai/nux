@@ -1198,6 +1198,20 @@ fn apply_symbol_rename_to_checked(
             }
             rename_copied_spread_field_in_checked(checked, shape, index, new_name);
         }
+        SymbolId::TaggedEnum(tid) => {
+            if let Some(decl) = checked.tagged_enums.get_mut(tid.0) {
+                decl.name.text = new_name.to_owned();
+            }
+        }
+        SymbolId::EnumVariant { of, index } => {
+            if let Some(variant) = checked
+                .tagged_enums
+                .get_mut(of.0)
+                .and_then(|e| e.variants.get_mut(index))
+            {
+                variant.name.text = new_name.to_owned();
+            }
+        }
         SymbolId::Function(fid) => {
             if let Some(func) = checked.functions.get_mut(fid.0) {
                 func.name.text = new_name.to_owned();
@@ -1404,6 +1418,7 @@ fn rename_route_name_comparisons_in_expr(expr: &mut Expr, old_name: &str, new_na
         | ExprKind::Unwrap(of)
         | ExprKind::Not(of)
         | ExprKind::Negative(of)
+        | ExprKind::IsVariant { value: of, .. }
         | ExprKind::Given { value: of, .. }
         | ExprKind::As(of) => rename_route_name_comparisons_in_expr(of, old_name, new_name),
         ExprKind::Index { of, index } => {
@@ -1466,7 +1481,15 @@ fn rename_route_name_comparisons_in_expr(expr: &mut Expr, old_name: &str, new_na
                 rename_route_name_comparisons_in_expr(list, old_name, new_name);
                 rename_route_name_comparisons_in_expr(body, old_name, new_name);
             }
-            Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value } => {
+            Call::TaggedVariant { arguments, .. } => {
+                for arg in arguments {
+                    rename_route_name_comparisons_in_expr(arg, old_name, new_name);
+                }
+            }
+            Call::BuiltinContains { list, value }
+            | Call::BuiltinRemove { list, value }
+            | Call::BuiltinAppend { list, value }
+            | Call::BuiltinToggle { list, value } => {
                 rename_route_name_comparisons_in_expr(list, old_name, new_name);
                 rename_route_name_comparisons_in_expr(value, old_name, new_name);
             }
@@ -1848,7 +1871,15 @@ fn rename_copied_spread_field_in_checked(
                     visit_expr(list, target_shape, target_index, new_name);
                     visit_expr(body, target_shape, target_index, new_name);
                 }
-                Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value } => {
+                Call::TaggedVariant { arguments, .. } => {
+                    for arg in arguments {
+                        visit_expr(arg, target_shape, target_index, new_name);
+                    }
+                }
+                Call::BuiltinContains { list, value }
+                | Call::BuiltinRemove { list, value }
+                | Call::BuiltinAppend { list, value }
+                | Call::BuiltinToggle { list, value } => {
                     visit_expr(list, target_shape, target_index, new_name);
                     visit_expr(value, target_shape, target_index, new_name);
                 }
@@ -1887,6 +1918,7 @@ fn rename_copied_spread_field_in_checked(
             | ExprKind::Unwrap(of)
             | ExprKind::Not(of)
             | ExprKind::Negative(of)
+            | ExprKind::IsVariant { value: of, .. }
             | ExprKind::Given { value: of, .. }
             | ExprKind::As(of) => visit_expr(of, target_shape, target_index, new_name),
             ExprKind::Index { of, index } => {
@@ -3373,6 +3405,9 @@ impl<'a> Extractor<'a> {
                         branch_path.push(format!("match({fp}=={pat})"));
                         acc.guards.insert(branch_path.join(" & "));
                         let mut case_locals = locals.clone();
+                        for (b_idx, &(local, _)) in case.bindings.iter().enumerate() {
+                            case_locals.insert(local, format!("case_field({fp}::{pat}#{b_idx})"));
+                        }
                         self.walk_steps(
                             comp_id,
                             action,
@@ -3864,6 +3899,11 @@ impl<'a> Extractor<'a> {
                         branch_path.push(format!("match({fp}=={pat})"));
                         acc.guards.insert(branch_path.join(" & "));
                         let mut case_locals = step_locals.clone();
+                        for (b_idx, &(local, _)) in case.bindings.iter().enumerate() {
+                            if let Some(slot) = case_locals.get_mut(local) {
+                                *slot = format!("case_field({fp}::{pat}#{b_idx})");
+                            }
+                        }
                         self.walk_server_step_list(
                             decl,
                             &mut case_locals,
@@ -4996,18 +5036,40 @@ impl<'a> Extractor<'a> {
                 }
                 Read::Matched(id) => {
                     if let Some(subj) = self.checked.matched_subject(*id) {
-                        format!(
-                            "matched({})",
-                            self.norm_expr_inner(
-                                comp_id,
-                                prop_env,
-                                bound_params,
-                                locals,
-                                subj,
-                                depth.saturating_add(1),
-                                visited,
-                            )
-                        )
+                        let subj_norm = self.norm_expr_inner(
+                            comp_id,
+                            prop_env,
+                            bound_params,
+                            locals,
+                            subj,
+                            depth.saturating_add(1),
+                            visited,
+                        );
+                        if let Some(Some(checked::MatchedExtract { enum_id, from, .. })) =
+                            self.checked.matched_extract.get(*id)
+                        {
+                            let ename = self
+                                .checked
+                                .tagged_enums
+                                .get(enum_id.0)
+                                .map_or("?", |e| e.name.text.as_str());
+                            let mut slots: Vec<String> = from
+                                .iter()
+                                .map(|(vid, fidx)| {
+                                    let vname = self
+                                        .checked
+                                        .tagged_enums
+                                        .get(enum_id.0)
+                                        .and_then(|e| e.variants.get(*vid))
+                                        .map_or("?", |v| v.name.text.as_str());
+                                    format!("{vname}#{fidx}")
+                                })
+                                .collect();
+                            slots.sort_unstable();
+                            format!("matched({subj_norm}::{ename}[{}])", slots.join("|"))
+                        } else {
+                            format!("matched({subj_norm})")
+                        }
                     } else if let Some(pos) =
                         visited.matched_binders.iter().rposition(|&b| b == Some(*id))
                     {
@@ -5110,6 +5172,31 @@ impl<'a> Extractor<'a> {
                     visited,
                 )
             ),
+            ExprKind::IsVariant { value, of, variant } => {
+                let ename = self
+                    .checked
+                    .tagged_enums
+                    .get(of.0)
+                    .map_or("?", |e| e.name.text.as_str());
+                let vname = self
+                    .checked
+                    .tagged_enums
+                    .get(of.0)
+                    .and_then(|e| e.variants.get(*variant))
+                    .map_or("?", |v| v.name.text.as_str());
+                format!(
+                    "({} is {ename}.{vname})",
+                    self.norm_expr_inner(
+                        comp_id,
+                        prop_env,
+                        bound_params,
+                        locals,
+                        value,
+                        depth.saturating_add(1),
+                        visited,
+                    )
+                )
+            }
             ExprKind::Binary {
                 operator,
                 left,
@@ -5184,6 +5271,13 @@ impl<'a> Extractor<'a> {
                     .iter()
                     .map(|c| {
                         let pat = self.norm_pattern(&value.ty, &c.pattern);
+                        let saved = visited.matched_binders.len();
+                        if let Some(id) = c.declares {
+                            visited.matched_binders.push(Some(id));
+                        }
+                        for &(id, _) in &c.bindings {
+                            visited.matched_binders.push(Some(id));
+                        }
                         let val = self.norm_expr_inner(
                             comp_id,
                             prop_env,
@@ -5193,6 +5287,7 @@ impl<'a> Extractor<'a> {
                             depth.saturating_add(1),
                             visited,
                         );
+                        visited.matched_binders.truncate(saved);
                         format!("{pat}=>{val}")
                     })
                     .collect();
@@ -5347,6 +5442,38 @@ impl<'a> Extractor<'a> {
                     .map(|(k, v)| format!("{k}={v}"))
                     .collect();
                 format!("{name}({})", parts.join(","))
+            }
+            Call::TaggedVariant { of, variant, arguments } => {
+                let ename = self
+                    .checked
+                    .tagged_enums
+                    .get(of.0)
+                    .map_or("?", |e| e.name.text.as_str());
+                let vname = self
+                    .checked
+                    .tagged_enums
+                    .get(of.0)
+                    .and_then(|e| e.variants.get(*variant))
+                    .map_or("?", |v| v.name.text.as_str());
+                if arguments.is_empty() {
+                    format!("{ename}.{vname}")
+                } else {
+                    let parts: Vec<String> = arguments
+                        .iter()
+                        .map(|arg| {
+                            self.norm_expr_inner(
+                                comp_id,
+                                prop_env,
+                                bound_params,
+                                locals,
+                                arg,
+                                depth.saturating_add(1),
+                                visited,
+                            )
+                        })
+                        .collect();
+                    format!("{ename}.{vname}({})", parts.join(","))
+                }
             }
             Call::Pending(m) => format!(
                 "pending({})",
@@ -5563,6 +5690,16 @@ impl<'a> Extractor<'a> {
                 self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited),
                 self.norm_expr_inner(comp_id, prop_env, bound_params, locals, value, depth, visited)
             ),
+            Call::BuiltinAppend { list, value } => format!(
+                "append({},{})",
+                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited),
+                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, value, depth, visited)
+            ),
+            Call::BuiltinToggle { list, value } => format!(
+                "toggle({},{})",
+                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, list, depth, visited),
+                self.norm_expr_inner(comp_id, prop_env, bound_params, locals, value, depth, visited)
+            ),
             Call::BuiltinRound { value, digits } => format!(
                 "round({},{digits:?})",
                 self.norm_expr_inner(comp_id, prop_env, bound_params, locals, value, depth, visited)
@@ -5641,6 +5778,7 @@ impl<'a> Extractor<'a> {
             | ExprKind::As(of)
             | ExprKind::Not(of)
             | ExprKind::Negative(of)
+            | ExprKind::IsVariant { value: of, .. }
             | ExprKind::Given { value: of, .. } => self.count_param_reads(of, counts, seen_matched),
             ExprKind::Index { of, index } => {
                 self.count_param_reads(of, counts, seen_matched);
@@ -5685,6 +5823,11 @@ impl<'a> Extractor<'a> {
                         }
                     }
                 }
+                Call::TaggedVariant { arguments, .. } => {
+                    for arg in arguments {
+                        self.count_param_reads(arg, counts, seen_matched);
+                    }
+                }
                 Call::Since(e)
                 | Call::Valid { of: e, .. }
                 | Call::Problem { of: e, .. }
@@ -5705,7 +5848,9 @@ impl<'a> Extractor<'a> {
                 | Call::BuiltinAll { list: a, body: b, .. }
                 | Call::BuiltinCount { list: a, body: b, .. }
                 | Call::BuiltinContains { list: a, value: b }
-                | Call::BuiltinRemove { list: a, value: b } => {
+                | Call::BuiltinRemove { list: a, value: b }
+                | Call::BuiltinAppend { list: a, value: b }
+                | Call::BuiltinToggle { list: a, value: b } => {
                     self.count_param_reads(a, counts, seen_matched);
                     self.count_param_reads(b, counts, seen_matched);
                 }
@@ -6021,6 +6166,32 @@ impl<'a> Extractor<'a> {
                     if let Some(subj) = self.checked.matched_subject(*id) {
                         mix(hash, b"MATCHED:");
                         self.hash_expr(comp_id, prop_env, bound_params, locals, subj, visited, hash);
+                        if let Some(Some(checked::MatchedExtract { enum_id, from, .. })) =
+                            self.checked.matched_extract.get(*id)
+                        {
+                            let ename = self
+                                .checked
+                                .tagged_enums
+                                .get(enum_id.0)
+                                .map_or("?", |e| e.name.text.as_str());
+                            mix_str(hash, b"::", ename);
+                            let mut slots: Vec<String> = from
+                                .iter()
+                                .map(|(vid, fidx)| {
+                                    let vname = self
+                                        .checked
+                                        .tagged_enums
+                                        .get(enum_id.0)
+                                        .and_then(|e| e.variants.get(*vid))
+                                        .map_or("?", |v| v.name.text.as_str());
+                                    format!("{vname}#{fidx}")
+                                })
+                                .collect();
+                            slots.sort_unstable();
+                            for slot in slots {
+                                mix_str(hash, b"#", &slot);
+                            }
+                        }
                     } else if let Some(pos) =
                         visited.matched_binders.iter().rposition(|&b| b == Some(*id))
                     {
@@ -6074,6 +6245,22 @@ impl<'a> Extractor<'a> {
                 mix(hash, b"NEG:");
                 self.hash_expr(comp_id, prop_env, bound_params, locals, inner, visited, hash);
             }
+            ExprKind::IsVariant { value, of, variant } => {
+                let ename = self
+                    .checked
+                    .tagged_enums
+                    .get(of.0)
+                    .map_or("?", |e| e.name.text.as_str());
+                let vname = self
+                    .checked
+                    .tagged_enums
+                    .get(of.0)
+                    .and_then(|e| e.variants.get(*variant))
+                    .map_or("?", |v| v.name.text.as_str());
+                mix_str(hash, b"ISV:", ename);
+                mix_str(hash, b".", vname);
+                self.hash_expr(comp_id, prop_env, bound_params, locals, value, visited, hash);
+            }
             ExprKind::Binary {
                 operator,
                 left,
@@ -6101,7 +6288,15 @@ impl<'a> Extractor<'a> {
                 self.hash_expr(comp_id, prop_env, bound_params, locals, value, visited, hash);
                 for case in cases {
                     mix_str(hash, b"ARM:", &self.norm_pattern(&value.ty, &case.pattern));
+                    let saved = visited.matched_binders.len();
+                    if let Some(id) = case.declares {
+                        visited.matched_binders.push(Some(id));
+                    }
+                    for &(id, _) in &case.bindings {
+                        visited.matched_binders.push(Some(id));
+                    }
                     self.hash_expr(comp_id, prop_env, bound_params, locals, &case.value, visited, hash);
+                    visited.matched_binders.truncate(saved);
                 }
             }
             ExprKind::Given { value, equal } => {
@@ -6206,6 +6401,25 @@ impl<'a> Extractor<'a> {
                     for (fname, fh) in pairs {
                         mix_str(hash, b"SF:", &fname);
                         mix(hash, &fh.to_le_bytes());
+                    }
+                }
+                Call::TaggedVariant { of, variant, arguments } => {
+                    let ename = self
+                        .checked
+                        .tagged_enums
+                        .get(of.0)
+                        .map_or("?", |e| e.name.text.as_str());
+                    let vname = self
+                        .checked
+                        .tagged_enums
+                        .get(of.0)
+                        .and_then(|e| e.variants.get(*variant))
+                        .map_or("?", |v| v.name.text.as_str());
+                    mix_str(hash, b"TAGV:", ename);
+                    mix_str(hash, b".", vname);
+                    for arg in arguments {
+                        mix(hash, b",");
+                        self.hash_expr(comp_id, prop_env, bound_params, locals, arg, visited, hash);
                     }
                 }
                 Call::Pending(m) => mix_str(
@@ -6375,6 +6589,18 @@ impl<'a> Extractor<'a> {
                     mix(hash, b",");
                     self.hash_expr(comp_id, prop_env, bound_params, locals, value, visited, hash);
                 }
+                Call::BuiltinAppend { list, value } => {
+                    mix(hash, b"APPEND:");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
+                    mix(hash, b",");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, value, visited, hash);
+                }
+                Call::BuiltinToggle { list, value } => {
+                    mix(hash, b"TOGGLE:");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, list, visited, hash);
+                    mix(hash, b",");
+                    self.hash_expr(comp_id, prop_env, bound_params, locals, value, visited, hash);
+                }
                 Call::BuiltinRound { value, digits } => {
                     mix_str(hash, b"RND:", &format!("{digits:?}"));
                     self.hash_expr(comp_id, prop_env, bound_params, locals, value, visited, hash);
@@ -6410,6 +6636,25 @@ impl<'a> Extractor<'a> {
                     .collect();
                 names.sort_unstable();
                 names.join("|")
+            }
+            Pattern::TaggedVariant { of, alts } => {
+                let ename = self
+                    .checked
+                    .tagged_enums
+                    .get(of.0)
+                    .map_or("?", |e| e.name.text.as_str());
+                let mut names: Vec<&str> = alts
+                    .iter()
+                    .filter_map(|alt| {
+                        self.checked
+                            .tagged_enums
+                            .get(of.0)
+                            .and_then(|e| e.variants.get(alt.variant))
+                            .map(|v| v.name.text.as_str())
+                    })
+                    .collect();
+                names.sort_unstable();
+                format!("{ename}::{}", names.join("|"))
             }
             Pattern::Text(values) => {
                 let mut parts: Vec<String> = values.iter().map(|s| format!("{s:?}")).collect();
@@ -6672,6 +6917,29 @@ fn norm_ty(
             visited_shapes.remove(s);
             let body: Vec<String> = fields.into_iter().map(|(k, v)| format!("{k}:{v}")).collect();
             format!("{}{{{}}}", sh.name.text, body.join(","))
+        }
+        Ty::TaggedEnum(e) => {
+            let Some(en) = checked.tagged_enums.get(e.0) else {
+                return "enum?".to_owned();
+            };
+            let mut variants: Vec<String> = en
+                .variants
+                .iter()
+                .map(|v| {
+                    if v.fields.is_empty() {
+                        v.name.text.clone()
+                    } else {
+                        let fs: Vec<String> = v
+                            .fields
+                            .iter()
+                            .map(|f| format!("{}:{}", f.name.text, norm_ty(checked, &f.ty, visited_shapes)))
+                            .collect();
+                        format!("{}({})", v.name.text, fs.join(","))
+                    }
+                })
+                .collect();
+            variants.sort();
+            format!("enum {}{{{}}}", en.name.text, variants.join("|"))
         }
         Ty::List(inner) => format!("list<{}>", norm_ty(checked, inner, visited_shapes)),
         Ty::Optional(inner) => format!("option<{}>", norm_ty(checked, inner, visited_shapes)),

@@ -262,6 +262,8 @@ pub enum TestDoes {
     /// holds the value (`equal`) or not, and the value written out, typed
     /// as what the read reaches.
     ExpectState { read: HeldRead, equal: bool, value: Expr },
+    /// `expect state panel is creating` or `expect state panel is Panel.creating`.
+    ExpectStateIs { read: HeldRead, of: TaggedEnumId, variant: usize },
     /// `expect saved goal == value`, or `!=`: a state of the root, by
     /// position, as written and where its name is written (`at`), whether
     /// the server has the value for it (`equal`) or not, and the value
@@ -269,6 +271,8 @@ pub enum TestDoes {
     /// known once the plan is finished, where `test.saved` is raised for
     /// one that is not.
     ExpectSaved { state: usize, name: String, at: Span, equal: bool, value: Expr },
+    /// `expect saved panel is creating` or `expect saved panel is Panel.creating`.
+    ExpectSavedIs { state: usize, name: String, at: Span, of: TaggedEnumId, variant: usize },
     /// `expect state failed(bought)`, `expect state not pending(bought)`:
     /// a mutation of the root by position, whether `failed` (or
     /// `pending`) is asked, and whether `not` is written before it.

@@ -10,7 +10,7 @@ use super::{
 use crate::limits::MAX_VALUE_SIZE;
 use crate::tables::{
     ActionRow, AnsweredBy, DeriveRow, EnumValueRow, ExternRow, FeatureRow, FieldRow, MutationRow, PreparedRow, ReadRow,
-    RefreshRow, RuleKind, RuleRow, SlotRow, Tables, TypeKind, WriteRow,
+    RefreshRow, RuleKind, RuleRow, SlotRow, Tables, TypeKind, VariantFieldRow, VariantRow, WriteRow,
 };
 
 /// Every table and pool, in order.
@@ -24,6 +24,10 @@ pub(super) fn write_plan(w: &mut W, tables: &Tables) -> Result<(), BytesError> {
         enum_values,
         // Worked out when a plan loads, never written.
         word_order: _,
+        variants,
+        variant_fields,
+        // Worked out when a plan loads, never written.
+        variant_order: _,
         features,
         slots,
         derives,
@@ -103,6 +107,8 @@ pub(super) fn write_plan(w: &mut W, tables: &Tables) -> Result<(), BytesError> {
     w.list("fields", fields, MOST_ROWS, write_field)?;
     w.list("rules", rules, MOST_ROWS, write_rule)?;
     w.list("enum_values", enum_values, MOST_ROWS, write_enum_value)?;
+    w.list("variants", variants, MOST_ROWS, write_variant)?;
+    w.list("variant_fields", variant_fields, MOST_ROWS, write_variant_field)?;
     w.list("features", features, MOST_ROWS, write_feature)?;
     w.list("slots", slots, MOST_ROWS, write_slot)?;
     w.list("derives", derives, MOST_ROWS, write_derive)?;
@@ -192,6 +198,8 @@ pub(super) fn read_plan(r: &mut R<'_>) -> ReadResult<Tables> {
     r.rows_into("fields", &mut t.fields, read_field)?;
     r.rows_into("rules", &mut t.rules, read_rule)?;
     r.rows_into("enum_values", &mut t.enum_values, read_enum_value)?;
+    r.rows_into("variants", &mut t.variants, read_variant)?;
+    r.rows_into("variant_fields", &mut t.variant_fields, read_variant_field)?;
     r.rows_into("features", &mut t.features, read_feature)?;
     r.rows_into("slots", &mut t.slots, read_slot)?;
     r.rows_into("derives", &mut t.derives, read_derive)?;
@@ -302,6 +310,10 @@ fn write_type(w: &mut W, kind: &TypeKind) -> Result<(), BytesError> {
             write_id(w, *key);
             write_id(w, *value);
         }
+        TypeKind::TaggedEnum { variants } => {
+            w.u8(n::TAGGED_ENUM);
+            write_rows(w, *variants);
+        }
     }
     Ok(())
 }
@@ -326,6 +338,7 @@ fn read_type(r: &mut R<'_>) -> ReadResult<TypeKind> {
             let value = read_id(r)?;
             TypeKind::Map { key, value }
         }
+        n::TAGGED_ENUM => TypeKind::TaggedEnum { variants: read_rows(r)? },
         found => return r.unknown(TagTable::TypeKind, found),
     })
 }
@@ -399,6 +412,38 @@ fn read_enum_value(r: &mut R<'_>) -> ReadResult<EnumValueRow> {
     let of = read_id(r)?;
     let name = read_id(r)?;
     Ok(EnumValueRow { of, name })
+}
+
+fn write_variant(w: &mut W, row: &VariantRow) -> Result<(), BytesError> {
+    // A new field? Write it here and in the reader below, then see README.md in this folder.
+    let VariantRow { enum_ty, name, fields } = row;
+    write_id(w, *enum_ty);
+    write_id(w, *name);
+    write_rows(w, *fields);
+    Ok(())
+}
+
+fn read_variant(r: &mut R<'_>) -> ReadResult<VariantRow> {
+    let enum_ty = read_id(r)?;
+    let name = read_id(r)?;
+    let fields = read_rows(r)?;
+    Ok(VariantRow { enum_ty, name, fields })
+}
+
+fn write_variant_field(w: &mut W, row: &VariantFieldRow) -> Result<(), BytesError> {
+    // A new field? Write it here and in the reader below, then see README.md in this folder.
+    let VariantFieldRow { variant, name, ty } = row;
+    write_id(w, *variant);
+    write_id(w, *name);
+    write_id(w, *ty);
+    Ok(())
+}
+
+fn read_variant_field(r: &mut R<'_>) -> ReadResult<VariantFieldRow> {
+    let variant = read_id(r)?;
+    let name = read_id(r)?;
+    let ty = read_id(r)?;
+    Ok(VariantFieldRow { variant, name, ty })
 }
 
 fn write_feature(w: &mut W, row: &FeatureRow) -> Result<(), BytesError> {

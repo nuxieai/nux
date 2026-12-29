@@ -25,9 +25,9 @@ use crate::refusals::{
 };
 use crate::syntax::{
     Action, Animator, AnimatorLine, AnimatorLineKind, Asked, Attribute, BlendEntry, Broken, Case, Comment, Component, Declaration, Derive, Does, Duration, Element, ElementTarget,
-    Event, FailsCode, Expr, ExprKind, Field, File, Font, FontFace, Frame, FrameAt, Function, Goal, GoalLimit, GoalLimitKind, GoalTarget, Haptic, HapticBody, HapticTrack, Heading, HeadingAttribute, HeadingValue, Keyframes, Hearing, Layer, Limit, Made, Member, Mode, Move, ModeAt, Mutation, Name, Need, NeedsClause, Node, Nodes, Operation, OperationCase, OperationStep, OperationSteps, Parsed, Person, PersonGiven, Pos, Preference, Refused, Resource, RouteSurface, RouteTable, Preview,
+    EnumDecl, EnumVariant, Event, FailsCode, Expr, ExprKind, Field, File, Font, FontFace, Frame, FrameAt, Function, Goal, GoalLimit, GoalLimitKind, GoalTarget, Haptic, HapticBody, HapticTrack, Heading, HeadingAttribute, HeadingValue, IfCaseHead, Keyframes, Hearing, Layer, Limit, Made, Member, Mode, Move, ModeAt, Mutation, Name, Need, NeedsClause, Node, Nodes, Operation, OperationCase, OperationStep, OperationSteps, Parsed, Person, PersonGiven, Pos, Preference, Refused, Resource, RouteSurface, RouteTable, Preview,
      Runs, Schedule, Send, SendBody, Shape, Span, State, Step, StepPacing, StepPacingKind, Steps, Style, StylePart, TableRow, Tag, TagEvent, Take, Task, Test, TestStep, Text, Theme, ThemeToken,
-    StepCase, ThenAt, TypeAlias, Typed, Unit, Use, UseName, NodeCase, Chooses, Chooser, CaseWritten, CaseLines, Binds, Operator,
+    StepCase, ThenAt, TypeAlias, Typed, Unit, Use, UseName, VariantField, NodeCase, Chooses, Chooser, CaseWritten, CaseLines, Binds, Operator,
 };
 use crate::take_clock::SwipeDirection;
 use crate::words::{self, StepWord};
@@ -74,12 +74,10 @@ pub(crate) const MEMBERS: &[&str] = &[
 ];
 
 /// The words an author is told a line at the top of a file starts with:
-/// [`TOP`] less `enum`, which is read there only to be refused
-/// (`enum.declaration`), and `routes`, which the reader reads there on its
-/// own arm ([`Reader::declaration`]). `test` is told apart, as a test
-/// file's.
+/// [`TOP`] plus `routes`, which the reader reads there on its own arm
+/// ([`Reader::declaration`]). `test` is told apart, as a test file's.
 fn top_offered() -> Vec<&'static str> {
-    TOP.iter().copied().filter(|word| *word != words::ENUM).chain([words::ROUTES]).collect()
+    TOP.iter().copied().chain([words::ROUTES]).collect()
 }
 
 /// The words an author is told a line in a component starts with:
@@ -710,6 +708,11 @@ enum Otherwise<T> {
     If(Span, T),
 }
 
+enum IfHead {
+    Cond(Expr),
+    Case(Box<IfCaseHead>),
+}
+
 /// Whether a line starts `else if`.
 fn else_if(line: &Line) -> bool {
     start(line).is_ok_and(|mut cursor| cursor.eat_word(words::ELSE) && cursor.is_word(words::IF))
@@ -718,36 +721,48 @@ fn else_if(line: &Line) -> bool {
 /// The `else` of the `if` the next `else` line pairs with, among `steps`:
 /// the last line's, or, after `chain` `else if`s, the last of them.
 fn open_steps(steps: &mut [Step], chain: usize) -> Option<&mut Option<Steps>> {
-    let Some(Step::If { otherwise, .. }) = steps.last_mut() else { return None };
-    let mut at = otherwise;
+    let mut at = match steps.last_mut()? {
+        Step::If { otherwise, .. } | Step::IfCase { otherwise, .. } => otherwise,
+        _ => return None,
+    };
     for _ in 0..chain {
         let Some(Steps { steps, .. }) = at else { return None };
-        let Some(Step::If { otherwise, .. }) = steps.last_mut() else { return None };
-        at = otherwise;
+        at = match steps.last_mut()? {
+            Step::If { otherwise, .. } | Step::IfCase { otherwise, .. } => otherwise,
+            _ => return None,
+        };
     }
     Some(at)
 }
 
 /// [`open_steps`], for the lines of a view.
 fn open_nodes(nodes: &mut [Node], chain: usize) -> Option<&mut Option<Nodes>> {
-    let Some(Node::If { otherwise, .. }) = nodes.last_mut() else { return None };
-    let mut at = otherwise;
+    let mut at = match nodes.last_mut()? {
+        Node::If { otherwise, .. } | Node::IfCase { otherwise, .. } => otherwise,
+        _ => return None,
+    };
     for _ in 0..chain {
         let Some(Nodes { nodes, .. }) = at else { return None };
-        let Some(Node::If { otherwise, .. }) = nodes.last_mut() else { return None };
-        at = otherwise;
+        at = match nodes.last_mut()? {
+            Node::If { otherwise, .. } | Node::IfCase { otherwise, .. } => otherwise,
+            _ => return None,
+        };
     }
     Some(at)
 }
 
 /// [`open_steps`], for the lines of an `export operation`.
 fn open_operation_steps(steps: &mut [OperationStep], chain: usize) -> Option<&mut Option<OperationSteps>> {
-    let Some(OperationStep::If { otherwise, .. }) = steps.last_mut() else { return None };
-    let mut at = otherwise;
+    let mut at = match steps.last_mut()? {
+        OperationStep::If { otherwise, .. } | OperationStep::IfCase { otherwise, .. } => otherwise,
+        _ => return None,
+    };
     for _ in 0..chain {
         let Some(OperationSteps { steps, .. }) = at else { return None };
-        let Some(OperationStep::If { otherwise, .. }) = steps.last_mut() else { return None };
-        at = otherwise;
+        at = match steps.last_mut()? {
+            OperationStep::If { otherwise, .. } | OperationStep::IfCase { otherwise, .. } => otherwise,
+            _ => return None,
+        };
     }
     Some(at)
 }
@@ -1015,6 +1030,7 @@ fn binds(value: &Expr) -> Binds {
         ExprKind::If { .. } | ExprKind::Lambda { .. } | ExprKind::Match { .. } => Binds::Choice,
         ExprKind::Binary { operator: Operator::Otherwise | Operator::Or | Operator::And, .. } => Binds::Loose,
         ExprKind::Binary { operator: Operator::Equal | Operator::NotEqual | Operator::Less | Operator::AtMost | Operator::Greater | Operator::AtLeast, .. }
+        | ExprKind::Is { .. }
         | ExprKind::Not(_) => Binds::Compared,
         _ => Binds::Tight,
     }
@@ -1153,7 +1169,9 @@ fn case_head(case: &Line, chooses: Chooses, option: bool) -> Read<CaseHead> {
                 crate::syntax::Pattern::Text(_)
                     | crate::syntax::Pattern::Number(_)
                     | crate::syntax::Pattern::Or(_)
-            ) || matches!(&start.pattern, crate::syntax::Pattern::Name(name) if name == "_")));
+                    | crate::syntax::Pattern::Variant { .. }
+                    | crate::syntax::Pattern::Name(_)
+            )));
     if case.children.is_empty() && !empty_allowed {
         return Err(Refused::case_empty(start.at, chooses));
     }
@@ -1364,10 +1382,34 @@ fn frame_head_refused(head: &str) -> String {
     }
 }
 
-/// Whether the cases beneath a `match`, `cases`, take apart an option:
-/// one of them is written `case some(v)`.
+/// Whether the cases beneath a `match`, `cases`, take apart an option or a
+/// tagged enum (so a case may hold nothing and show nothing): one of them is
+/// written `case some(v)`, or a variant pattern `case Variant(...)`, or
+/// multiple `case <name>` arms.
 fn option_cases(cases: &[Line]) -> bool {
-    cases.iter().any(|case| case_start(case).is_ok_and(|(_, start)| matches!(start.pattern, crate::syntax::Pattern::Some(_))))
+    let any_some_or_variant = cases.iter().any(|case| {
+        case_start(case).is_ok_and(|(_, start)| {
+            matches!(
+                start.pattern,
+                crate::syntax::Pattern::Some(_) | crate::syntax::Pattern::Variant { .. }
+            )
+        })
+    });
+    if any_some_or_variant {
+        return true;
+    }
+    cases.len() >= 2
+        && cases.iter().all(|case| {
+            case_start(case).is_ok_and(|(_, start)| {
+                start.word
+                    && matches!(
+                        start.pattern,
+                        crate::syntax::Pattern::Name(_)
+                            | crate::syntax::Pattern::Variant { .. }
+                            | crate::syntax::Pattern::Or(_)
+                    )
+            })
+        })
 }
 
 /// The rest of `line` from `at`, a place on it where a token starts, as a
@@ -1658,7 +1700,7 @@ macro_rules! owns_beneath {
         })*
     };
 }
-owns_beneath!(Field, TagEvent, Vec<Attribute>, Schedule, Heard, TestStep, ThemeToken, FontFace, Answer, Name, BlendEntry);
+owns_beneath!(Field, EnumVariant, TagEvent, Vec<Attribute>, Schedule, Heard, TestStep, ThemeToken, FontFace, Answer, Name, BlendEntry);
 
 /// The line beneath `on`: the action, and how often it may start an
 /// Experience ([`heard_line`]).
@@ -1889,7 +1931,7 @@ impl Reader<'_> {
                 childless(line, &format!("a `{}`", words::TYPE))?;
                 Declaration::TypeAlias(TypeAlias { span, name, is, comments: noted(line) })
             }
-            words::ENUM => return Err(enum_declared(cursor, line)),
+            words::ENUM => Declaration::Enum(self.enum_decl(cursor, line)?),
             words::FN => Declaration::Function(function(cursor, line)?),
             words::OPERATION => Declaration::Operation(self.operation(cursor, line, inline_needs)?),
             words::DERIVE => Declaration::Derive(derive(cursor, line).map_err(|refused| persist_refused(line, refused, PERSIST_DERIVE))?),
@@ -1936,6 +1978,57 @@ impl Reader<'_> {
             },
         };
         Ok(if exported { Top::Exported(declaration) } else { Top::Declared(declaration) })
+    }
+
+    /// Top-level `enum Name` declaration with 1+ indented variant lines
+    /// (`closed`, `creating(draft: string)`). Inline `enum Name a b` and
+    /// Swift-style `case a` child lines are refused with `enum.declaration`.
+    fn enum_decl(&mut self, mut cursor: Cursor, line: &Line) -> Read<EnumDecl> {
+        let swift_cases = line.children.iter().any(|child| {
+            start(child).is_ok_and(|c| c.is_word(words::CASE) && c.name_follows())
+        });
+        if cursor.has_third() || swift_cases {
+            return Err(enum_declared(cursor, line));
+        }
+        cursor.expect_word(words::ENUM)?;
+        let name = cursor.name("the enum's name")?;
+        cursor.finish()?;
+        if line.children.is_empty() {
+            return Err(cursor.expected(SYNTAX_NOTHING_BENEATH, "at least one case indented beneath the `enum`"));
+        }
+        let mut variants = Vec::new();
+        for child in &line.children {
+            let read = self.enum_variant(child);
+            if let Some(variant) = self.keep(child, read) {
+                variants.push(variant);
+            }
+        }
+        Ok(EnumDecl { span: line.block(), name, variants, comments: noted(line) })
+    }
+
+    fn enum_variant(&mut self, line: &Line) -> Read<EnumVariant> {
+        let mut cursor = start(line)?;
+        let name = cursor.name("a case's name")?;
+        let mut fields = Vec::new();
+        if cursor.eat(words::OPEN) {
+            if cursor.is_mark(words::CLOSE) {
+                return Err(Refused::new(
+                    SYNTAX_EXPECTED,
+                    cursor.wrong(),
+                    format!("a case with no fields is written without `()`: write `{}`", name.text),
+                ));
+            }
+            while cursor.another(words::CLOSE, fields.is_empty())? {
+                let field_start = cursor.here();
+                let fname = cursor.name("the field's name")?;
+                cursor.expect(words::COLON)?;
+                let fty = cursor.a_type()?;
+                fields.push(VariantField { span: cursor.since(field_start), name: fname, is: fty });
+            }
+        }
+        cursor.finish()?;
+        childless(line, "a case of an `enum`")?;
+        Ok(EnumVariant { span: line.block(), name, fields, comments: noted(line) })
     }
 
     /// `resource`, `send` and `source`, at the top of a file or in a
@@ -2056,9 +2149,12 @@ impl Reader<'_> {
                         *open = Some(OperationSteps { span, steps: nested, comments: noted(line) });
                         before = None;
                     }
-                    (Some(Otherwise::If(span, condition)), Some(open)) => {
+                    (Some(Otherwise::If(span, head)), Some(open)) => {
                         let then = self.beneath(chain.saturating_add(1), |reader| reader.operation_steps(&line.children));
-                        let step = OperationStep::If { span: line.block(), condition, then, otherwise: None, comments: noted(line) };
+                        let step = match head {
+                            IfHead::Cond(condition) => OperationStep::If { span: line.block(), condition, then, otherwise: None, comments: noted(line) },
+                            IfHead::Case(head) => OperationStep::IfCase { span: line.block(), head, then, otherwise: None, comments: noted(line) },
+                        };
                         *open = Some(OperationSteps { span, steps: vec![step], comments: Vec::new() });
                         before = Some(true);
                         chain = chain.saturating_add(1);
@@ -2098,6 +2194,21 @@ impl Reader<'_> {
             return Ok(OperationStep::Expr { span, value, comments });
         }
         if cursor.eat_word(words::IF) {
+            if cursor.at_if_case() {
+                let head = cursor.if_case_head()?;
+                if_then(line, &cursor)?;
+                cursor.finish()?;
+                if line.children.is_empty() {
+                    return Err(cursor.expected(SYNTAX_NOTHING_BENEATH, "the steps indented beneath `if case`"));
+                }
+                return Ok(OperationStep::IfCase {
+                    span,
+                    head: Box::new(head),
+                    then: self.operation_steps(&line.children),
+                    otherwise: None,
+                    comments: noted(line),
+                });
+            }
             let condition = cursor.expression()?;
             if_then(line, &cursor)?;
             cursor.finish()?;
@@ -2650,7 +2761,6 @@ impl Reader<'_> {
         let word = cursor.first_name().unwrap_or_default().to_string();
         let span = line.block();
         let member = match word.as_str() {
-            words::ENUM => return Err(enum_declared(cursor, line)),
             words::PROPS => {
                 cursor.expect_word(words::PROPS)?;
                 cursor.finish()?;
@@ -2945,9 +3055,12 @@ impl Reader<'_> {
                         *open = Some(Steps { span, steps, comments: noted(line) });
                         before = None;
                     }
-                    (Some(Otherwise::If(span, condition)), Some(open)) => {
+                    (Some(Otherwise::If(span, head)), Some(open)) => {
                         let then = self.beneath(chain.saturating_add(1), |reader| reader.steps(&line.children));
-                        let step = Step::If { span: line.block(), condition, then, otherwise: None, comments: noted(line) };
+                        let step = match head {
+                            IfHead::Cond(condition) => Step::If { span: line.block(), condition, then, otherwise: None, comments: noted(line) },
+                            IfHead::Case(head) => Step::IfCase { span: line.block(), head, then, otherwise: None, comments: noted(line) },
+                        };
                         *open = Some(Steps { span, steps: vec![step], comments: Vec::new() });
                         before = Some(true);
                         chain = chain.saturating_add(1);
@@ -2992,13 +3105,20 @@ impl Reader<'_> {
     /// so this goes with it. An `else if` after `chain` others, beneath as
     /// many as [`MAX_ELSE_IFS`] allows in all, is refused, and the lines
     /// of the chain after it go with it.
-    fn otherwise(&mut self, line: &Line, before: Option<bool>, chain: usize) -> Read<Option<Otherwise<Expr>>> {
+    fn otherwise(&mut self, line: &Line, before: Option<bool>, chain: usize) -> Read<Option<Otherwise<IfHead>>> {
         let mut cursor = start(line)?;
         cursor.expect_word(words::ELSE)?;
         let condition = if cursor.eat_word(words::IF) {
-            let condition = cursor.expression()?;
-            if_then(line, &cursor)?;
-            Some(condition)
+            let head = if cursor.at_if_case() {
+                let head = cursor.if_case_head()?;
+                if_then(line, &cursor)?;
+                IfHead::Case(Box::new(head))
+            } else {
+                let condition = cursor.expression()?;
+                if_then(line, &cursor)?;
+                IfHead::Cond(condition)
+            };
+            Some(head)
         } else {
             None
         };
@@ -3099,6 +3219,12 @@ impl Reader<'_> {
             return Ok(Step::Call { span, call, comments: noted(line) });
         }
         if cursor.eat_word(words::IF) {
+            if cursor.at_if_case() {
+                let head = cursor.if_case_head()?;
+                if_then(line, &cursor)?;
+                cursor.finish()?;
+                return Ok(Step::IfCase { span, head: Box::new(head), then: self.steps(&line.children), otherwise: None, comments: noted(line) });
+            }
             let condition = cursor.expression()?;
             if_then(line, &cursor)?;
             cursor.finish()?;
@@ -3238,10 +3364,18 @@ impl Reader<'_> {
                         *open = Some(Nodes { span, nodes, comments: noted(line) });
                         before = None;
                     }
-                    (Some(Otherwise::If(span, condition)), Some(open)) => {
-                        let written = condition_written(line, condition.span, &[words::ELSE, words::IF]);
+                    (Some(Otherwise::If(span, head)), Some(open)) => {
                         let then = self.beneath(chain.saturating_add(1), |reader| reader.nodes(&beneath, None));
-                        let node = Node::If { span: line.block(), keep: false, condition, written, then, otherwise: None, comments: noted(line) };
+                        let node = match head {
+                            IfHead::Cond(condition) => {
+                                let written = condition_written(line, condition.span, &[words::ELSE, words::IF]);
+                                Node::If { span: line.block(), keep: false, condition, written, then, otherwise: None, comments: noted(line) }
+                            }
+                            IfHead::Case(head) => {
+                                let written = condition_written(line, Span::new(head.pattern_at.start, head.value.span.end), &[words::ELSE, words::IF]);
+                                Node::IfCase { span: line.block(), keep: false, head, written, then, otherwise: None, comments: noted(line) }
+                            }
+                        };
                         *open = Some(Nodes { span, nodes: vec![node], comments: Vec::new() });
                         before = Some(true);
                         chain = chain.saturating_add(1);
@@ -3264,12 +3398,26 @@ impl Reader<'_> {
         nodes
     }
 
+    #[inline(never)]
+    fn node_if_case(&mut self, line: &Line, mut cursor: Cursor, span: Span, keep: bool) -> Read<Node> {
+        let head = Box::new(cursor.if_case_head()?);
+        if_then(line, &cursor)?;
+        cursor.finish()?;
+        let words_prefix: &[&str] = if keep { &[words::KEEP, words::IF] } else { &[words::IF] };
+        let written = condition_written(line, Span::new(head.pattern_at.start, head.value.span.end), words_prefix);
+        let beneath: Vec<&Line> = line.children.iter().collect();
+        Ok(Node::IfCase { span, keep, head, written, then: self.nodes(&beneath, None), otherwise: None, comments: noted(line) })
+    }
+
     fn node(&mut self, line: &Line, holder: Option<&Holder>) -> Read<Node> {
         let span = line.block();
         let mut cursor = start(line)?;
         if cursor.is_word(words::KEEP) && cursor.is_word_at(1, words::IF) {
             cursor.eat_word(words::KEEP);
             cursor.eat_word(words::IF);
+            if cursor.at_if_case() {
+                return self.node_if_case(line, cursor, span, true);
+            }
             let condition = cursor.expression()?;
             if_then(line, &cursor)?;
             cursor.finish()?;
@@ -3278,6 +3426,9 @@ impl Reader<'_> {
             return Ok(Node::If { span, keep: true, condition, written, then: self.nodes(&beneath, None), otherwise: None, comments: noted(line) });
         }
         if cursor.eat_word(words::IF) {
+            if cursor.at_if_case() {
+                return self.node_if_case(line, cursor, span, false);
+            }
             let condition = cursor.expression()?;
             if_then(line, &cursor)?;
             cursor.finish()?;
@@ -5804,6 +5955,10 @@ fn expectation(cursor: &mut Cursor) -> Read<Does> {
             return Err(Refused::new(SYNTAX_EXPECTED, read.span, message));
         }
         held(&read)?;
+        if cursor.eat_word(words::IS) {
+            let (qualifier, variant) = cursor.is_variant_target()?;
+            return Ok(Does::ExpectStateIs { read, qualifier, variant });
+        }
         let equal = words::spelled(crate::syntax::Operator::Equal);
         let unequal = words::spelled(crate::syntax::Operator::NotEqual);
         let equal_to = if cursor.eat(equal) {
@@ -5819,6 +5974,11 @@ fn expectation(cursor: &mut Cursor) -> Read<Does> {
     }
     if cursor.eat_word(words::SAVED) {
         let name = cursor.name(&format!("a root state marked `{}`, by its name", words::PERSIST))?;
+        if cursor.eat_word(words::IS) {
+            let (qualifier, variant) = cursor.is_variant_target()?;
+            let read = Expr { span: name.span, kind: ExprKind::Name(name.text) };
+            return Ok(Does::ExpectSavedIs { read, qualifier, variant });
+        }
         let equal = words::spelled(crate::syntax::Operator::Equal);
         let unequal = words::spelled(crate::syntax::Operator::NotEqual);
         let equal_to = if cursor.eat(equal) {

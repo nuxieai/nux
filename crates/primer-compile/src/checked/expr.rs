@@ -65,6 +65,7 @@ impl Expr {
             | ExprKind::Negative(_)
             | ExprKind::Boolean(_)
             | ExprKind::Not(_)
+            | ExprKind::IsVariant { .. }
             | ExprKind::Given { .. }
             | ExprKind::None
             | ExprKind::Duration(_)
@@ -142,6 +143,10 @@ pub enum Step {
 pub struct StepCase {
     pub span: Span,
     pub pattern: Pattern,
+    /// For `Pattern::TaggedVariant`: `(local, ty)` for each non-discard binder
+    /// bound by this arm, in canonical arm order matching `alt.field_indices`.
+    /// In component actions, `local` is `Read::Let(local)`; in server steps, `Read::Parameter(local)`.
+    pub bindings: Vec<(usize, Ty)>,
     pub steps: Vec<Step>,
 }
 
@@ -206,6 +211,8 @@ pub enum ExprKind {
     Call(Call),
     Not(Box<Expr>),
     Negative(Box<Expr>),
+    /// `panel is creating` / `panel is Panel.creating`: tag check returning `boolean`.
+    IsVariant { value: Box<Expr>, of: TaggedEnumId, variant: usize },
     Binary { operator: Operator, left: Box<Expr>, right: Box<Expr> },
     If { condition: Box<Expr>, then: Box<Expr>, otherwise: Box<Expr> },
     /// The cases in the order written; the first that holds is taken.
@@ -332,6 +339,7 @@ impl Expr {
             | ExprKind::Unwrap(of)
             | ExprKind::Not(of)
             | ExprKind::Negative(of)
+            | ExprKind::IsVariant { value: of, .. }
             | ExprKind::Given { value: of, .. }
             | ExprKind::As(of) => visit(of),
             ExprKind::Index { of, index } => {
@@ -363,6 +371,7 @@ impl Expr {
                         }
                     }
                 }
+                Call::TaggedVariant { arguments, .. } => arguments.iter().for_each(visit), // unmetered: the variant's own arguments, each typed and charged once
                 Call::Since(of)
                 | Call::Valid { of, .. }
                 | Call::Problem { of, .. }
@@ -386,7 +395,10 @@ impl Expr {
                     visit(list);
                     visit(body);
                 }
-                Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value } => {
+                Call::BuiltinContains { list, value }
+                | Call::BuiltinRemove { list, value }
+                | Call::BuiltinAppend { list, value }
+                | Call::BuiltinToggle { list, value } => {
                     visit(list);
                     visit(value);
                 }
@@ -473,6 +485,8 @@ pub enum Call {
     /// A shape written out, its fields in the shape's order, with optional
     /// leading `..base` spread base (evaluated once).
     Shape { shape: ShapeId, spread: Option<Box<Expr>>, fields: Vec<ShapeField> },
+    /// A tagged-enum variant constructor: `Panel.creating("Notes")` or `closed`.
+    TaggedVariant { of: TaggedEnumId, variant: usize, arguments: Vec<Expr> },
     /// `pending(bought)`: whether a send into the mutation, by position,
     /// is out or waits its turn.
     Pending(usize),
@@ -536,6 +550,10 @@ pub enum Call {
     BuiltinContains { list: Box<Expr>, value: Box<Expr> },
     /// `remove(xs, val)` -> `T[]` (compile-only over single-eval `SetLocal` + `Filter`).
     BuiltinRemove { list: Box<Expr>, value: Box<Expr> },
+    /// `append(xs, val)` -> `T[]` (lowered to `Builtin::Append`).
+    BuiltinAppend { list: Box<Expr>, value: Box<Expr> },
+    /// `toggle(xs, val)` -> `T[]` (single-eval `SetLocal` + `contains ? remove : append`).
+    BuiltinToggle { list: Box<Expr>, value: Box<Expr> },
     /// `round(x[, digits])` (operation-only pure builtin).
     BuiltinRound { value: Box<Expr>, digits: Option<u8> },
     /// `sum(xs[, x => x.field])` (operation-only pure builtin).
@@ -554,6 +572,19 @@ pub struct Case {
     /// what the `match` matched by ([`Read::Matched`]), in this case's
     /// value or, in a view, in what this case shows.
     pub declares: Option<usize>,
+    /// For `Pattern::TaggedVariant` in an expression `match`: `(matched_id, ty)`
+    /// for each non-discard binder bound by this arm, in canonical arm order
+    /// matching `alt.field_indices`.
+    pub bindings: Vec<(usize, Ty)>,
+}
+
+/// One alternative inside a [`Pattern::TaggedVariant`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaggedVariantAlt {
+    pub variant: usize,
+    /// Payload field index `0..variant.fields.len()` for each non-discard
+    /// binder of the arm, in canonical arm binder order.
+    pub field_indices: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -570,6 +601,9 @@ pub enum Pattern {
     /// `case "a"` or `case "a", "b"` on a closed `enum<…>`: the enum id and
     /// each matched member's position in its set ([`Checked::sets`]).
     Enum { of: EnumId, values: Vec<usize> },
+    /// `case closed`, `case creating(draft)`, or `case searching(q), creating(q)`
+    /// on a declared [`Ty::TaggedEnum`].
+    TaggedVariant { of: TaggedEnumId, alts: Vec<TaggedVariantAlt> },
     /// `case "a"` or `case "a", "b"` on an open `string` subject.
     Text(Vec<String>),
     /// `case 1` or `case 1, 2` on an open `number` subject (with `-0.0`
@@ -593,7 +627,9 @@ pub fn cuts(steps: &[Step]) -> bool {
 pub fn cuts_runtime(steps: &[Step], awaited: &[Awaited]) -> bool {
     steps.iter().any(|step| match step { // unmetered: each line once, charged as it was checked
         Step::SendInto { mutation, .. } => awaited.get(*mutation).is_none_or(|waits| waits.media_asset.is_none()),
-        Step::If { then, otherwise, .. } => cuts_runtime(then, awaited) || otherwise.as_deref().is_some_and(|other| cuts_runtime(other, awaited)),
+        Step::If { then, otherwise, .. } => {
+            cuts_runtime(then, awaited) || otherwise.as_deref().is_some_and(|other| cuts_runtime(other, awaited))
+        }
         Step::Match { cases, .. } => cases.iter().any(|case| cuts_runtime(&case.steps, awaited)), // unmetered: as above
         _ => false,
     })

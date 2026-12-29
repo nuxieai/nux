@@ -117,6 +117,12 @@ enum AnswerAgainst {
     Stated(Vec<Ty>),
 }
 
+/// Whether `expect saved` compares against a value (`==` / `!=`) or a tagged-enum variant (`is`).
+enum SavedCheck<'a> {
+    Equal { equal: bool, value: &'a syn::Expr },
+    Is { qualifier: Option<&'a syn::Name>, variant: &'a syn::Name },
+}
+
 /// Lazily-built per-component reachability index for test-step element `id`
 /// lookups: scans each presented-reachable component once to record direct ID
 /// owners and reverse component-use edges, then resolves each unique queried
@@ -806,7 +812,15 @@ impl<'a> Checker<'a> {
             syn::Does::ExpectHeld(side) => Some(TestDoes::ExpectHeld(side.side)),
             syn::Does::ExpectEnded => Some(TestDoes::ExpectEnded),
             syn::Does::ExpectState { read, equal, value } => self.expected_state(root, file, site, step.span, read, *equal, value),
-            syn::Does::ExpectSaved { read, equal, value } => self.expected_saved(root, file, site, read, *equal, value),
+            syn::Does::ExpectStateIs { read, qualifier, variant } => {
+                self.expected_state_is(root, file, site, step.span, read, qualifier.as_ref(), variant)
+            }
+            syn::Does::ExpectSaved { read, equal, value } => {
+                self.expected_saved(root, file, site, read, SavedCheck::Equal { equal: *equal, value })
+            }
+            syn::Does::ExpectSavedIs { read, qualifier, variant } => {
+                self.expected_saved(root, file, site, read, SavedCheck::Is { qualifier: qualifier.as_ref(), variant })
+            }
             syn::Does::ExpectAsked { not, ask } => self.expected_asked(file, site, *not, ask),
             syn::Does::ExpectText { target, value } => self.expected_text(file, presented, target, value, is_take),
             syn::Does::ExpectHas(target) => self.test_element(file, presented, target, is_take).map(TestDoes::ExpectHas),
@@ -1874,6 +1888,7 @@ impl<'a> Checker<'a> {
                 | ExprKind::Unwrap(of)
                 | ExprKind::Not(of)
                 | ExprKind::Negative(of)
+                | ExprKind::IsVariant { value: of, .. }
                 | ExprKind::As(of)
                 | ExprKind::Given { value: of, .. } => pending.push(of),
                 ExprKind::Index { of, index } => {
@@ -1900,6 +1915,7 @@ impl<'a> Checker<'a> {
                     }
                     pending.extend(self.meter.each(fields).filter_map(crate::checked::ShapeField::explicit));
                 }
+                ExprKind::Call(Call::TaggedVariant { arguments, .. }) => pending.extend(self.meter.each(arguments)),
                 ExprKind::Call(
                     Call::Since(of)
                     | Call::Valid { of, .. }
@@ -1927,7 +1943,12 @@ impl<'a> Checker<'a> {
                     pending.push(list);
                     pending.push(body);
                 }
-                ExprKind::Call(Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value }) => {
+                ExprKind::Call(
+                    Call::BuiltinContains { list, value }
+                    | Call::BuiltinRemove { list, value }
+                    | Call::BuiltinAppend { list, value }
+                    | Call::BuiltinToggle { list, value },
+                ) => {
                     pending.push(list);
                     pending.push(value);
                 }
@@ -3931,7 +3952,7 @@ impl<'a> Checker<'a> {
                     }
                     self.ids_in(&element.children, visit);
                 }
-                syn::Node::If { then, otherwise, .. } => {
+                syn::Node::If { then, otherwise, .. } | syn::Node::IfCase { then, otherwise, .. } => {
                     self.ids_in(then, visit);
                     if let Some(otherwise) = otherwise {
                         self.ids_in(&otherwise.nodes, visit);
@@ -5878,12 +5899,99 @@ impl<'a> Checker<'a> {
         Some(TestDoes::ExpectState { read: held, equal, value: checked })
     }
 
-    /// `expect saved goal == value`: a state of the root by its name
-    /// (`test.saved` for any other name), and the value the server has for
-    /// it, typed as the state and written out. Whether the state is saved
-    /// is known once the plan is finished, where `test.saved` is raised
-    /// for one that is not.
-    fn expected_saved(&mut self, root: usize, file: usize, site: Site, read: &'a syn::Expr, equal: bool, value: &'a syn::Expr) -> Option<TestDoes> {
+    /// Resolves `(qualifier, variant)` for `expect state/saved <read> is [Enum.]Variant`.
+    fn check_expect_is_variant(
+        &mut self,
+        cx: &Cx<'a>,
+        file: usize,
+        ty: &Ty,
+        read_span: syn::Span,
+        qualifier: Option<&'a syn::Name>,
+        variant: &'a syn::Name,
+    ) -> Option<(crate::checked::TaggedEnumId, usize)> {
+        if is_poison(ty) {
+            return None;
+        }
+        let Ty::TaggedEnum(enum_id) = *ty else {
+            let shown = self.show(ty);
+            let a = super::article(&shown);
+            let message = format!(
+                "`{} {}` tests a case of a declared `{}`, and this is {a} `{shown}`",
+                words::EXPECT,
+                words::IS,
+                words::ENUM,
+            );
+            self.refuse(file, read_span, ids::TYPE_MISMATCH, message, ids::TYPE_MISMATCH.remedy());
+            return None;
+        };
+        let enum_name = self.tagged_enums.get(enum_id.0).map_or("enum", |info| info.syntax.name.text.as_str()).to_string();
+        if let Some(qual) = qualifier {
+            match self.resolve_tagged_enum_type_name(cx, &qual.text) {
+                Some(qid) if qid == enum_id => {
+                    self.record_tagged_enum_qualifier(cx, qual.span, &qual.text);
+                }
+                Some(other) => {
+                    let other_name = self.tagged_enums.get(other.0).map_or(qual.text.as_str(), |info| info.syntax.name.text.as_str());
+                    let message = format!("`{}` names `{other_name}`, not `{enum_name}`", qual.text);
+                    self.refuse(file, qual.span, ids::TYPE_MISMATCH, message, ids::TYPE_MISMATCH.remedy());
+                    return None;
+                }
+                None => {
+                    let message = format!("`{}` does not name `{enum_name}`", qual.text);
+                    self.refuse(file, qual.span, ids::TYPE_MISMATCH, message, ids::TYPE_MISMATCH.remedy());
+                    return None;
+                }
+            }
+        }
+        let Some(&vid) = self.tagged_enums.get(enum_id.0).and_then(|info| info.by_name.get(variant.text.as_str())) else {
+            let names: Vec<String> = self
+                .tagged_enums
+                .get(enum_id.0)
+                .map(|info| self.meter.each(&info.variants).map(|v| format!("`{}`", v.syntax.name.text)).collect())
+                .unwrap_or_default();
+            self.meter.charge(names.len());
+            let message = format!(
+                "`{}` is not a case of `{enum_name}`; expected one of {}",
+                variant.text,
+                names.join(", "), // unmetered: charged above
+            );
+            self.refuse(file, variant.span, ids::MATCH_UNKNOWN_CASE, message, ids::MATCH_UNKNOWN_CASE.remedy());
+            return None;
+        };
+        self.record_ref_in_scope(
+            file,
+            cx.names(),
+            variant.span,
+            crate::refs::SymbolId::EnumVariant { of: enum_id, index: vid },
+            crate::refs::RefKind::IsTest,
+            None,
+        );
+        Some((enum_id, vid))
+    }
+
+    /// `expect state read is [Enum.]Variant`.
+    fn expected_state_is(
+        &mut self,
+        root: usize,
+        file: usize,
+        site: Site,
+        line: syn::Span,
+        read: &'a syn::Expr,
+        qualifier: Option<&'a syn::Name>,
+        variant: &'a syn::Name,
+    ) -> Option<TestDoes> {
+        let mut cx = self.written_in(site, file);
+        let (held, _) = self.held_read(&mut cx, root, file, line, read)?;
+        let (of, vid) = self.check_expect_is_variant(&cx, file, &held.ty, read.span, qualifier, variant)?;
+        Some(TestDoes::ExpectStateIs { read: held, of, variant: vid })
+    }
+
+    /// `expect saved goal == value` or `expect saved panel is creating`: a
+    /// state of the root by its name (`test.saved` for any other name),
+    /// compared against a written-out value or a variant tag. Whether the
+    /// state is saved is known once the plan is finished, where `test.saved`
+    /// is raised for one that is not.
+    fn expected_saved(&mut self, root: usize, file: usize, site: Site, read: &'a syn::Expr, check: SavedCheck<'a>) -> Option<TestDoes> {
         let before = self.refusals.len();
         let mut cx = self.written_in(site, file);
         let syn::ExprKind::Name(name) = &read.kind else { return None };
@@ -5915,23 +6023,32 @@ impl<'a> Checker<'a> {
         );
         let info = self.components.get(root)?;
         let (ty, root_file) = (info.state_types.get(index).cloned().flatten()?, info.file);
-        let expected = Expected::declared(Set::Expect { read }, root_file, &state.name);
-        let checked = self.value(&mut cx, value, &ty, expected);
-        if is_poison(&checked.ty) || self.refusals.len() > before {
-            return None;
+        match check {
+            SavedCheck::Is { qualifier, variant } => {
+                let (of, vid) = self.check_expect_is_variant(&cx, file, &ty, read.span, qualifier, variant)?;
+                self.meter.charge(name.len());
+                Some(TestDoes::ExpectSavedIs { state: index, name: name.clone(), at: read.span, of, variant: vid })
+            }
+            SavedCheck::Equal { equal, value } => {
+                let expected = Expected::declared(Set::Expect { read }, root_file, &state.name);
+                let checked = self.value(&mut cx, value, &ty, expected);
+                if is_poison(&checked.ty) || self.refusals.len() > before {
+                    return None;
+                }
+                if let Some(at) = self.not_written_out(&checked) {
+                    let message = format!(
+                        "`{} {}` compares what the server has with a value written out: a literal, an enum value, `{}`, or a list or shape of them",
+                        words::EXPECT,
+                        words::SAVED,
+                        words::NONE
+                    );
+                    self.refuse(file, at, ids::TEST_VALUE_NOT_FIXED, message, ids::TEST_VALUE_NOT_FIXED.remedy());
+                    return None;
+                }
+                self.meter.charge(name.len());
+                Some(TestDoes::ExpectSaved { state: index, name: name.clone(), at: read.span, equal, value: checked })
+            }
         }
-        if let Some(at) = self.not_written_out(&checked) {
-            let message = format!(
-                "`{} {}` compares what the server has with a value written out: a literal, an enum value, `{}`, or a list or shape of them",
-                words::EXPECT,
-                words::SAVED,
-                words::NONE
-            );
-            self.refuse(file, at, ids::TEST_VALUE_NOT_FIXED, message, ids::TEST_VALUE_NOT_FIXED.remedy());
-            return None;
-        }
-        self.meter.charge(name.len());
-        Some(TestDoes::ExpectSaved { state: index, name: name.clone(), at: read.span, equal, value: checked })
     }
 
     /// `expect state [not] pending(m)` or `expect state [not] failed(m)`:
@@ -6334,6 +6451,7 @@ fn declared_word(declaration: &syn::Declaration) -> &'static str {
     match declaration {
         syn::Declaration::Component(_) => words::COMPONENT,
         syn::Declaration::Shape(_) => words::SHAPE,
+        syn::Declaration::Enum(_) => words::ENUM,
         syn::Declaration::TypeAlias(_) => words::TYPE,
         syn::Declaration::Resource(_) => words::RESOURCE,
         syn::Declaration::Send(_) => words::SEND,
@@ -6600,7 +6718,9 @@ fn step_kind_name(does: &syn::Does) -> &'static str {
         | syn::Does::ExpectHeld(_)
         | syn::Does::ExpectEnded
         | syn::Does::ExpectState { .. }
+        | syn::Does::ExpectStateIs { .. }
         | syn::Does::ExpectSaved { .. }
+        | syn::Does::ExpectSavedIs { .. }
         | syn::Does::ExpectAsked { .. }
         | syn::Does::ExpectText { .. }
         | syn::Does::ExpectHas(_)

@@ -75,6 +75,9 @@ pub(crate) const BUILTIN_ALL: &str = "all";
 pub(crate) const BUILTIN_COUNT: &str = "count";
 pub(crate) const BUILTIN_CONTAINS: &str = "contains";
 pub(crate) const BUILTIN_REMOVE: &str = "remove";
+/// Bounded collection mutation helpers (PRMP v43).
+pub(crate) const BUILTIN_APPEND: &str = "append";
+pub(crate) const BUILTIN_TOGGLE: &str = "toggle";
 /// Pure operation-only expression helpers lowered directly to bounded operation IR.
 pub(crate) const BUILTIN_ROUND: &str = "round";
 pub(crate) const BUILTIN_SUM: &str = "sum";

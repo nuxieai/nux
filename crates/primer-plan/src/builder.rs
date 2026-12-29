@@ -21,14 +21,14 @@ use crate::ids::{
     EntryId, EnumValueId, EventArgumentId, ExitConstantId, ExitId, ExitObjectId, ExitTargetId, ExternId, FactId, FeatureId, FieldId, HandedId, HandlerId,
     InputId,
     MutationId, ObjectId, OwnSlotId, PreparedId, PropId, ReadId, RegionId, ResourceId, RouteId, RoutePropId, RowId, Rows, SlotId,
-    StackPropId, StackRouteId, StrId, SwipeControlId, SwipeSideId, TaskId, TypeId, WriteId, ElementId, FollowId, MotionId,
+    StackPropId, StackRouteId, StrId, SwipeControlId, SwipeSideId, TaskId, TypeId, VariantFieldId, VariantId, WriteId, ElementId, FollowId, MotionId,
 };
 use crate::instr::{Builtin, Code, EnvField, Instr, RouterOp};
 use crate::known::{FactCall, FactRef, FactRow, ResourceRow, Schedule, TaskRow};
 use crate::load::MACHINE_LEVEL;
 use crate::tables::{
     ActionRow, AnsweredBy, DeriveRow, EnumValueRow, ExternRow, FAILURE_CODES, FeatureRow, FieldRow, Header, Home, Mode, MutationRow,
-    Place, PlanKind, PreparedRow, ReadRow, RefreshRow, RuleKind, RuleRow, SlotRow, Tables, TypeKind, WriteRow,
+    Place, PlanKind, PreparedRow, ReadRow, RefreshRow, RuleKind, RuleRow, SlotRow, Tables, TypeKind, VariantFieldRow, VariantRow, WriteRow,
 };
 use crate::property::ValueKind;
 use crate::value::Value;
@@ -191,7 +191,7 @@ impl SharedTypeKey {
             TypeKind::List(item) => Some(Self::List(item)),
             TypeKind::Optional(item) => Some(Self::Optional(item)),
             TypeKind::Map { key, value } => Some(Self::Map { key, value }),
-            TypeKind::Enum { .. } | TypeKind::Shape { .. } => None,
+            TypeKind::Enum { .. } | TypeKind::Shape { .. } | TypeKind::TaggedEnum { .. } => None,
         }
     }
 }
@@ -307,6 +307,9 @@ impl Builder {
                 rules: Vec::new(),
                 enum_values: Vec::new(),
                 word_order: Vec::new(),
+                variants: Vec::new(),
+                variant_fields: Vec::new(),
+                variant_order: Vec::new(),
                 features: Vec::new(),
                 slots: Vec::new(),
                 derives: Vec::new(),
@@ -507,6 +510,34 @@ impl Builder {
     /// A shape with these fields, in order.
     pub fn shape(&mut self, fields: &[(&str, TypeId)]) -> TypeId {
         self.shape_labelled(None, &fields.iter().map(|(name, ty)| (*name, *ty, None)).collect::<Vec<_>>())
+    }
+
+    /// A nominal tagged enum with these variants and their payload fields, in order.
+    pub fn tagged_enum(&mut self, variants: &[(&str, &[(&str, TypeId)])]) -> TypeId {
+        let id = TypeId(number_of(self.t.types.len()));
+        let start = number_of(self.t.variants.len());
+        for (variant_name, payload_fields) in variants {
+            let variant_id = VariantId(number_of(self.t.variants.len()));
+            let name = self.string(variant_name);
+            let fields_start = number_of(self.t.variant_fields.len());
+            for (field_name, field_ty) in *payload_fields {
+                let field_name = self.string(field_name);
+                self.t.variant_fields.push(VariantFieldRow {
+                    variant: variant_id,
+                    name: field_name,
+                    ty: *field_ty,
+                });
+            }
+            let fields: Rows<VariantFieldId> = Rows::new(fields_start, number_of(payload_fields.len()));
+            self.t.variants.push(VariantRow {
+                enum_ty: id,
+                name,
+                fields,
+            });
+        }
+        let variants: Rows<VariantId> = Rows::new(start, number_of(variants.len()));
+        self.t.types.push(TypeKind::TaggedEnum { variants });
+        id
     }
 
     /// A shape with an optional human-readable label and fields with optional

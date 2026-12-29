@@ -9,7 +9,7 @@ use crate::flow::{ArmPropFill, EngineValue, Fill, PropType, RegionKind, Shows};
 use crate::ids::{
     ActionId, ArmId, ArmPropId, BindingId, ComponentActionId, ComponentId, DeriveId, EngineEventId, EntryId, EnumValueId, ExitAnimationId, ExternId, FactId,
     ElementId, HandlerId, InputId, MotionId, MutationId, ObjectId, ReadId, RegionId, ResourceId, RouteId, RoutePropId, RowId, SlotId,
-    StackPropId, StrId, TypeId,
+    StackPropId, StrId, TypeId, VariantFieldId, VariantId,
 };
 use crate::load_externs::{check_extern_rows, check_needed_externs};
 use crate::load_flow::check_flow;
@@ -23,7 +23,7 @@ use crate::load_element::{Content, Made, SiteObjects, SiteOverrides, check_eleme
 use crate::load_view::{ArmAt, Under, object_arms};
 use crate::instr::{Builtin, Code, EnvField, Instr, RouterOp};
 use crate::known::{FactRef, Schedule};
-use crate::limits::{LOAD_WORK_PER_UNIT, MAX_LOCALS, MAX_NESTING, MAX_STACK, PlanLimits};
+use crate::limits::{LOAD_WORK_PER_UNIT, MAX_LOCALS, MAX_NESTING, MAX_STACK, MAX_VALUE_DEPTH, PlanLimits};
 use crate::tables::{ActionRow, FieldRow, Place, PlanKind, Tables, TypeKind, search_steps};
 use crate::value::Measure;
 
@@ -649,6 +649,8 @@ pub enum Table {
     Fields,
     Rules,
     EnumValues,
+    Variants,
+    VariantFields,
     Features,
     Slots,
     Derives,
@@ -732,6 +734,8 @@ impl Table {
             Table::Fields => "fields",
             Table::Rules => "rules",
             Table::EnumValues => "enum_values",
+            Table::Variants => "variants",
+            Table::VariantFields => "variant_fields",
             Table::Features => "features",
             Table::Slots => "slots",
             Table::Derives => "derives",
@@ -1422,6 +1426,214 @@ fn word_order(t: &Tables, meter: &mut Meter) -> LoadResult<Vec<EnumValueId>> {
     Ok(order)
 }
 
+/// `Tables::variant_order`: the rows of `variants`, each tagged enum's own rows
+/// put in the text order of their variant names. Also checks that each tagged
+/// enum's variant names are distinct and each variant's payload field names are
+/// distinct.
+fn variant_order(t: &Tables, meter: &mut Meter) -> LoadResult<Vec<VariantId>> {
+    meter.charge(t.variants.len().saturating_add(t.variant_fields.len()), Table::Variants, 0)?;
+    let mut order: Vec<VariantId> = (0..t.variants.len())
+        .filter_map(|row| u32::try_from(row).ok())
+        .map(VariantId)
+        .collect();
+    for (row, kind) in t.types.iter().enumerate() {
+        let TypeKind::TaggedEnum { variants } = kind else {
+            continue;
+        };
+        let Some(own) = variants.end().and_then(|end| order.get_mut(variants.start as usize..end as usize)) else {
+            return meter.fail(Table::Types, row, "variants", Problem::OutOfRange);
+        };
+        let size = own
+            .iter()
+            .map(|variant| {
+                t.variants
+                    .get(variant.index())
+                    .and_then(|v| t.string(v.name))
+                    .map_or(0, str::len)
+                    .saturating_add(1)
+            })
+            .fold(0usize, usize::saturating_add);
+        meter.charge(size.saturating_mul(search_steps(own.len()).saturating_add(1)), Table::Types, row)?;
+        t.order_variants(own);
+        meter.charge(size, Table::Types, row)?;
+        for pair in own.windows(2) {
+            let [one, other] = pair else {
+                continue;
+            };
+            if t.variant_name(*one) == t.variant_name(*other) {
+                return meter.fail(Table::Variants, one.index().max(other.index()), "name", Problem::Duplicate);
+            }
+        }
+    }
+    // Check unique payload field names per variant.
+    for (v_row, variant) in t.variants.iter().enumerate() {
+        if variant.fields.len <= 1 {
+            continue;
+        }
+        let mut field_ids: Vec<VariantFieldId> = variant.fields.iter().collect();
+        let size = field_ids
+            .iter()
+            .map(|fid| {
+                t.variant_fields
+                    .get(fid.index())
+                    .and_then(|f| t.string(f.name))
+                    .map_or(0, str::len)
+                    .saturating_add(1)
+            })
+            .fold(0usize, usize::saturating_add);
+        meter.charge(size.saturating_mul(search_steps(field_ids.len()).saturating_add(1)), Table::Variants, v_row)?;
+        crate::compact_sort::sort_by(&mut field_ids, |a, b| {
+            let na = t.variant_fields.get(a.index()).and_then(|f| t.string(f.name));
+            let nb = t.variant_fields.get(b.index()).and_then(|f| t.string(f.name));
+            na.cmp(&nb)
+        });
+        meter.charge(size, Table::Variants, v_row)?;
+        for pair in field_ids.windows(2) {
+            let [one, other] = pair else {
+                continue;
+            };
+            let na = t.variant_fields.get(one.index()).and_then(|f| t.string(f.name));
+            let nb = t.variant_fields.get(other.index()).and_then(|f| t.string(f.name));
+            if na == nb {
+                return meter.fail(Table::VariantFields, one.index().max(other.index()), "name", Problem::Duplicate);
+            }
+        }
+    }
+    Ok(order)
+}
+
+/// Validates that the unified type graph across `Shape`, `TaggedEnum`, `List`,
+/// `Optional`, and `Map` is acyclic (`Problem::Recursive`), that nominal
+/// nesting depth across `Shape ∪ TaggedEnum` does not exceed
+/// [`MAX_VALUE_DEPTH`], and that total container nesting depth does not exceed
+/// `2 * MAX_VALUE_DEPTH + 2` (matching `load_router::MAX_TAG_DEPTH`) so every
+/// recursive type walker stays bounded (`Problem::TooDeep`).
+fn check_type_graph(t: &Tables, meter: &mut Meter) -> LoadResult<()> {
+    const MAX_TOTAL_TYPE_DEPTH: u32 = MAX_VALUE_DEPTH.saturating_mul(2).saturating_add(2);
+    let count = t.types.len();
+    meter.charge(
+        count
+            .saturating_add(t.fields.len())
+            .saturating_add(t.variants.len())
+            .saturating_add(t.variant_fields.len()),
+        Table::Types,
+        0,
+    )?;
+    // 0 = unvisited, 1 = visiting, 2 = done
+    let mut state = vec![0u8; count];
+    let mut nominal_depth = vec![0u32; count];
+    let mut total_depth = vec![0u32; count];
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    for start in 0..count {
+        if state.get(start).copied().unwrap_or(2) != 0 {
+            continue;
+        }
+        stack.push((start, false));
+        while let Some((ty, expanded)) = stack.pop() {
+            meter.charge(1, Table::Types, ty)?;
+            if expanded {
+                let (nom, tot) = match t.types.get(ty) {
+                    Some(
+                        TypeKind::Number
+                        | TypeKind::Boolean
+                        | TypeKind::Text
+                        | TypeKind::Duration
+                        | TypeKind::Moment
+                        | TypeKind::Enum { .. },
+                    )
+                    | None => (0, 0),
+                    Some(TypeKind::List(inner) | TypeKind::Optional(inner) | TypeKind::Map { value: inner, .. }) => (
+                        nominal_depth.get(inner.index()).copied().unwrap_or(0),
+                        total_depth.get(inner.index()).copied().unwrap_or(0).saturating_add(1),
+                    ),
+                    Some(TypeKind::Shape { fields, .. }) => {
+                        let mut max_nom = 0u32;
+                        let mut max_tot = 0u32;
+                        for fid in fields.iter() {
+                            if let Some(f) = t.fields.get(fid.index()) {
+                                max_nom = max_nom.max(nominal_depth.get(f.ty.index()).copied().unwrap_or(0));
+                                max_tot = max_tot.max(total_depth.get(f.ty.index()).copied().unwrap_or(0));
+                            }
+                        }
+                        (max_nom.saturating_add(1), max_tot.saturating_add(1))
+                    }
+                    Some(TypeKind::TaggedEnum { variants }) => {
+                        let mut max_nom = 0u32;
+                        let mut max_tot = 0u32;
+                        for vid in variants.iter() {
+                            if let Some(v) = t.variants.get(vid.index()) {
+                                for fid in v.fields.iter() {
+                                    if let Some(f) = t.variant_fields.get(fid.index()) {
+                                        max_nom = max_nom.max(nominal_depth.get(f.ty.index()).copied().unwrap_or(0));
+                                        max_tot = max_tot.max(total_depth.get(f.ty.index()).copied().unwrap_or(0));
+                                    }
+                                }
+                            }
+                        }
+                        (max_nom.saturating_add(1), max_tot.saturating_add(1))
+                    }
+                };
+                if nom > MAX_VALUE_DEPTH || tot > MAX_TOTAL_TYPE_DEPTH {
+                    return meter.fail(Table::Types, ty, "type", Problem::TooDeep);
+                }
+                if let Some(slot) = nominal_depth.get_mut(ty) {
+                    *slot = nom;
+                }
+                if let Some(slot) = total_depth.get_mut(ty) {
+                    *slot = tot;
+                }
+                if let Some(slot) = state.get_mut(ty) {
+                    *slot = 2;
+                }
+                continue;
+            }
+            match state.get(ty).copied().unwrap_or(2) {
+                2 => continue,
+                1 => return meter.fail(Table::Types, ty, "type", Problem::Recursive),
+                _ => {}
+            }
+            if let Some(slot) = state.get_mut(ty) {
+                *slot = 1;
+            }
+            stack.push((ty, true));
+            let mut visit_child = |child: TypeId| -> LoadResult<()> {
+                let idx = child.index();
+                match state.get(idx).copied().unwrap_or(2) {
+                    1 => return meter.fail(Table::Types, ty, "type", Problem::Recursive),
+                    0 => stack.push((idx, false)),
+                    _ => {}
+                }
+                Ok(())
+            };
+            match t.types.get(ty) {
+                Some(TypeKind::List(inner) | TypeKind::Optional(inner) | TypeKind::Map { value: inner, .. }) => {
+                    visit_child(*inner)?;
+                }
+                Some(TypeKind::Shape { fields, .. }) => {
+                    for fid in fields.iter() {
+                        if let Some(f) = t.fields.get(fid.index()) {
+                            visit_child(f.ty)?;
+                        }
+                    }
+                }
+                Some(TypeKind::TaggedEnum { variants }) => {
+                    for vid in variants.iter() {
+                        if let Some(v) = t.variants.get(vid.index()) {
+                            for fid in v.fields.iter() {
+                                if let Some(f) = t.variant_fields.get(fid.index()) {
+                                    visit_child(f.ty)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Every named feature is provided. Each distinct name is looked up once,
 /// however many rows repeat it.
 fn check_features(t: &Tables, provides: &Provides, meter: &mut Meter) -> Result<(), LoadError> {
@@ -1530,6 +1742,8 @@ fn check_size_inner(t: &Tables, size: &mut Size) -> LoadResult<()> {
         (Table::Fields, t.fields.len()),
         (Table::Rules, t.rules.len()),
         (Table::EnumValues, t.enum_values.len()),
+        (Table::Variants, t.variants.len()),
+        (Table::VariantFields, t.variant_fields.len()),
         (Table::Features, t.features.len()),
         (Table::Slots, t.slots.len()),
         (Table::Derives, t.derives.len()),
@@ -1861,6 +2075,19 @@ fn check_tables(draft: &mut Tables, meter: &mut Meter, limits: PlanLimits) -> Lo
                     return meter.fail(Table::Types, row, "key", Problem::WrongKind);
                 }
             }
+            TypeKind::TaggedEnum { variants } => {
+                if variants.len == 0 {
+                    return meter.fail(Table::Types, row, "variants", Problem::WrongCount);
+                }
+                meter.need(variants.within(t.variants.len()), Table::Types, row, "variants")?;
+                for variant in variants.iter() {
+                    meter.charge(1, Table::Types, row)?;
+                    let owned = t.variants.get(variant.index()).is_some_and(|v| v.enum_ty.index() == row);
+                    if !owned {
+                        return meter.fail(Table::Types, row, "variants", Problem::NotOwned);
+                    }
+                }
+            }
         }
     }
 
@@ -1893,7 +2120,41 @@ fn check_tables(draft: &mut Tables, meter: &mut Meter, limits: PlanLimits) -> Lo
         }
     }
     let order = word_order(t, meter)?;
+    for (row, variant) in t.variants.iter().enumerate() {
+        meter.charge(1, Table::Variants, row)?;
+        meter.need(variant.enum_ty.index() < types, Table::Variants, row, "enum_ty")?;
+        meter.need(variant.name.index() < strings, Table::Variants, row, "name")?;
+        match t.type_kind(variant.enum_ty) {
+            Some(TypeKind::TaggedEnum { variants }) if inside(row, variants.start, variants.len) => {}
+            Some(TypeKind::TaggedEnum { .. }) => return meter.fail(Table::Variants, row, "enum_ty", Problem::NotOwned),
+            _ => return meter.fail(Table::Variants, row, "enum_ty", Problem::WrongKind),
+        }
+        meter.need(variant.fields.within(t.variant_fields.len()), Table::Variants, row, "fields")?;
+        for field in variant.fields.iter() {
+            meter.charge(1, Table::Variants, row)?;
+            let owned = t.variant_fields.get(field.index()).is_some_and(|f| f.variant.index() == row);
+            if !owned {
+                return meter.fail(Table::Variants, row, "fields", Problem::NotOwned);
+            }
+        }
+    }
+    for (row, field) in t.variant_fields.iter().enumerate() {
+        meter.charge(1, Table::VariantFields, row)?;
+        meter.need(field.variant.index() < t.variants.len(), Table::VariantFields, row, "variant")?;
+        meter.need(field.name.index() < strings, Table::VariantFields, row, "name")?;
+        meter.need(field.ty.index() < types, Table::VariantFields, row, "type")?;
+        let owned = t
+            .variants
+            .get(field.variant.index())
+            .is_some_and(|v| inside(row, v.fields.start, v.fields.len));
+        if !owned {
+            return meter.fail(Table::VariantFields, row, "variant", Problem::NotOwned);
+        }
+    }
+    let variants_ordered = variant_order(t, meter)?;
+    check_type_graph(t, meter)?;
     draft.word_order = order;
+    draft.variant_order = variants_ordered;
     let t: &Tables = draft;
     for (row, slot) in t.slots.iter().enumerate() {
         meter.charge(1, Table::Slots, row)?;

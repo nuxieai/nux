@@ -277,7 +277,10 @@ fn reading_inward_goes_no_deeper_than_the_value_on_a_type_that_holds_itself() {
     assert_eq!(node, TypeId(2));
     b.rule(node, "label", Required);
     let tables = b.finish();
-    Plan::load(tables.clone(), &Provides::nothing()).unwrap();
+    assert!(matches!(
+        Plan::load(tables.clone(), &Provides::nothing()),
+        Err(primer_plan::LoadError::Malformed(m)) if m.table == primer_plan::Table::Types && m.problem == primer_plan::Problem::Recursive
+    ));
     let chain = |last: &str| {
         let third = Value::Record(vec![text(last), Value::None]);
         let second = Value::Record(vec![text("b"), some(third)]);

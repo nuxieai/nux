@@ -772,7 +772,11 @@ impl Walk<'_> {
                 self.core(at, &read.ty);
                 self.expr(at, value);
             }
+            TestDoes::ExpectStateIs { read, .. } => {
+                self.core(at, &read.ty);
+            }
             TestDoes::ExpectSaved { state: _, name: _, at: _, equal: _, value } => self.expr(at, value),
+            TestDoes::ExpectSavedIs { .. } => {}
             TestDoes::ExpectSent { send, fields } => {
                 let declared = self.program.sends.get(send.0).map_or(0, |declared| declared.parameters.len());
                 for field in fields {
@@ -1229,7 +1233,7 @@ impl Walk<'_> {
                 }
                 Step::Match { span: _, subject, cases } => {
                     self.expr(at, subject);
-                    for StepCase { span: _, pattern: _, steps } in cases {
+                    for StepCase { span: _, pattern: _, steps, bindings: _ } in cases {
                         self.steps(at, steps);
                     }
                 }
@@ -1329,6 +1333,7 @@ impl Walk<'_> {
             }
             ExprKind::Unwrap(inner) | ExprKind::Not(inner) | ExprKind::Negative(inner) | ExprKind::As(inner) | ExprKind::Given { value: inner, .. } => self.expr(at, inner),
             ExprKind::Call(call) => self.call(at, call, ty),
+            ExprKind::IsVariant { value, .. } => self.expr(at, value),
             ExprKind::Binary { operator: _, left, right } => {
                 self.expr(at, left);
                 self.expr(at, right);
@@ -1340,14 +1345,15 @@ impl Walk<'_> {
             }
             ExprKind::Match { value, cases } => {
                 self.expr(at, value);
-                for Case { span: _, pattern, value, declares: _ } in cases {
+                for Case { span: _, pattern, value, declares: _, bindings: _ } in cases {
                     match pattern {
                         Pattern::None
                         | Pattern::NotGiven
                         | Pattern::Else
                         | Pattern::Enum { .. }
                         | Pattern::Text(_)
-                        | Pattern::Number(_) => {}
+                        | Pattern::Number(_)
+                        | Pattern::TaggedVariant { .. } => {}
                     }
                     self.expr(at, value);
                 }
@@ -1389,7 +1395,15 @@ impl Walk<'_> {
                 self.expr(at, list);
                 self.expr(at, body);
             }
-            Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value } => {
+            Call::TaggedVariant { arguments, .. } => {
+                for arg in arguments {
+                    self.expr(at, arg);
+                }
+            }
+            Call::BuiltinContains { list, value }
+            | Call::BuiltinRemove { list, value }
+            | Call::BuiltinAppend { list, value }
+            | Call::BuiltinToggle { list, value } => {
                 self.expr(at, list);
                 self.expr(at, value);
             }
@@ -1522,6 +1536,7 @@ fn reads_fact_outside_since(program: &Checked, derives: &[DeriveDecl], expr: &Ex
                 left.push(of)
             }
             ExprKind::Index { of, index } => left.extend([&**of, &**index]),
+            ExprKind::IsVariant { value, .. } => left.push(value),
             ExprKind::Binary { operator: _, left: first, right } => left.extend([&**first, &**right]),
             ExprKind::If { condition, then, otherwise } => left.extend([&**condition, &**then, &**otherwise]),
             ExprKind::Match { value, cases } => {
@@ -1529,6 +1544,11 @@ fn reads_fact_outside_since(program: &Checked, derives: &[DeriveDecl], expr: &Ex
                     left.push(value);
                 }
                 matched.extend(cases.iter().filter_map(|case| case.declares).map(|id| (id, &**value)));
+                for case in cases {
+                    for (id, _) in &case.bindings {
+                        matched.insert(*id, &**value);
+                    }
+                }
                 left.extend(cases.iter().map(|case| &case.value));
             }
             ExprKind::Call(call) => match call {
@@ -1567,7 +1587,11 @@ fn reads_fact_outside_since(program: &Checked, derives: &[DeriveDecl], expr: &Ex
                     left.push(list);
                     left.push(body);
                 }
-                Call::BuiltinContains { list, value } | Call::BuiltinRemove { list, value } => {
+                Call::TaggedVariant { arguments, .. } => left.extend(arguments),
+                Call::BuiltinContains { list, value }
+                | Call::BuiltinRemove { list, value }
+                | Call::BuiltinAppend { list, value }
+                | Call::BuiltinToggle { list, value } => {
                     left.push(list);
                     left.push(value);
                 }
@@ -1601,7 +1625,7 @@ fn chooses_by_value(case: &Case) -> bool {
     match &case.pattern {
         Pattern::None | Pattern::NotGiven => false,
         Pattern::Else => case.declares.is_none_or(|id| !reads_case_name(&case.value, id)),
-        Pattern::Enum { .. } | Pattern::Text(_) | Pattern::Number(_) => true,
+        Pattern::Enum { .. } | Pattern::Text(_) | Pattern::Number(_) | Pattern::TaggedVariant { .. } => true,
     }
 }
 
@@ -1627,7 +1651,7 @@ fn bare(ty: &Ty) -> &Ty {
 /// A core type: what a value has. No action, nothing refused.
 fn core(ty: &Ty) -> bool {
     match ty {
-        Ty::Number | Ty::Boolean | Ty::Text | Ty::Duration | Ty::Moment | Ty::Enum(_) | Ty::Shape(_) => true,
+        Ty::Number | Ty::Boolean | Ty::Text | Ty::Duration | Ty::Moment | Ty::Enum(_) | Ty::Shape(_) | Ty::TaggedEnum(_) => true,
         Ty::List(inner) | Ty::Optional(inner) => core(inner),
         Ty::Map { key: Key::Enum(_), value } => core(value),
         Ty::Action(_) | Ty::Router | Ty::Place | Ty::Entry | Ty::Params | Ty::Stated | Ty::Refused => false,
@@ -1650,6 +1674,7 @@ fn of_the_router(ty: &Ty) -> bool {
         | Ty::Moment
         | Ty::Enum(_)
         | Ty::Shape(_)
+        | Ty::TaggedEnum(_)
         | Ty::Map { .. }
         | Ty::Action(_)
         | Ty::Stated
@@ -1665,7 +1690,7 @@ fn prop_type(ty: &Ty) -> bool {
 /// A type in a function's signature.
 fn signature_type(ty: &Ty) -> bool {
     match ty {
-        Ty::Number | Ty::Boolean | Ty::Text | Ty::Duration | Ty::Moment | Ty::Enum(_) | Ty::Shape(_) => true,
+        Ty::Number | Ty::Boolean | Ty::Text | Ty::Duration | Ty::Moment | Ty::Enum(_) | Ty::Shape(_) | Ty::TaggedEnum(_) => true,
         Ty::List(inner) | Ty::Optional(inner) => signature_type(inner),
         Ty::Map { key: Key::Enum(_), value } => signature_type(value),
         Ty::Action(_) | Ty::Router | Ty::Place | Ty::Entry | Ty::Params | Ty::Stated | Ty::Refused => false,
@@ -1903,8 +1928,20 @@ impl Shower<'_> {
             ExprKind::Call(Call::BuiltinAny { list, body, .. }) => format!("any({}, {})", self.expr(list), self.expr(body)),
             ExprKind::Call(Call::BuiltinAll { list, body, .. }) => format!("all({}, {})", self.expr(list), self.expr(body)),
             ExprKind::Call(Call::BuiltinCount { list, body, .. }) => format!("count({}, {})", self.expr(list), self.expr(body)),
+            ExprKind::Call(Call::TaggedVariant { of, variant, arguments }) => {
+                let declared = &self.program.tagged_enums[of.0];
+                let var = &declared.variants[*variant];
+                if arguments.is_empty() {
+                    format!("{}.{}", declared.name.text, var.name.text)
+                } else {
+                    let shown: Vec<String> = arguments.iter().map(|arg| self.expr(arg)).collect();
+                    format!("{}.{}({})", declared.name.text, var.name.text, shown.join(", "))
+                }
+            }
             ExprKind::Call(Call::BuiltinContains { list, value }) => format!("contains({}, {})", self.expr(list), self.expr(value)),
             ExprKind::Call(Call::BuiltinRemove { list, value }) => format!("remove({}, {})", self.expr(list), self.expr(value)),
+            ExprKind::Call(Call::BuiltinAppend { list, value }) => format!("append({}, {})", self.expr(list), self.expr(value)),
+            ExprKind::Call(Call::BuiltinToggle { list, value }) => format!("toggle({}, {})", self.expr(list), self.expr(value)),
             ExprKind::Call(Call::BuiltinRound { value, digits }) => format!("round({}, {digits:?})", self.expr(value)),
             ExprKind::Call(Call::BuiltinSum { list, field }) => format!("sum({}, {field:?})", self.expr(list)),
             ExprKind::Call(Call::BuiltinSortBy { list, field, desc }) => format!("sort_by({}, {field:?}, {desc})", self.expr(list)),
@@ -1925,6 +1962,10 @@ impl Shower<'_> {
                 RouterCall::Depth { router } => format!("depth({})", self.expr(router)),
                 RouterCall::Query { entry, name } => format!("query({}, {name:?})", self.expr(entry)),
             },
+            ExprKind::IsVariant { value, of, variant } => {
+                let declared = &self.program.tagged_enums[of.0];
+                format!("({} is {}.{})", self.expr(value), declared.name.text, declared.variants[*variant].name.text)
+            }
             ExprKind::Not(inner) => format!("not {}", self.expr(inner)),
             ExprKind::Negative(inner) => format!("-{}", self.expr(inner)),
             ExprKind::As(inner) => format!("as({})", self.expr(inner)),
@@ -1956,6 +1997,13 @@ impl Shower<'_> {
             }
             Pattern::Text(values) => values.iter().map(|v| format!("{v:?}")).collect::<Vec<_>>().join(", "),
             Pattern::Number(values) => values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", "),
+            Pattern::TaggedVariant { of, alts } => {
+                let declared = &self.program.tagged_enums[of.0];
+                alts.iter()
+                    .map(|alt| format!("{}.{}", declared.name.text, declared.variants[alt.variant].name.text))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
         }
     }
 }

@@ -793,6 +793,24 @@ impl<'p> Emit<'p> {
                     }
                     out.push_str(words::CLOSE);
                 }
+                Call::TaggedVariant { of, variant, arguments } => {
+                    let Some(declared) = program.tagged_enums.get(of.0) else { return };
+                    let Some(vdecl) = declared.variants.get(*variant) else { return };
+                    out.push_str(&declared.name.text);
+                    out.push_str(words::DOT);
+                    out.push_str(&vdecl.name.text);
+                    if !arguments.is_empty() {
+                        out.push_str(words::OPEN);
+                        for (idx, arg) in self.m().each(arguments.iter().enumerate()) {
+                            if idx > 0 {
+                                out.push_str(words::COMMA);
+                                out.push(' ');
+                            }
+                            self.print(out, arg, component);
+                        }
+                        out.push_str(words::CLOSE);
+                    }
+                }
                 Call::Pending(mutation) | Call::Failed(mutation) | Call::Failure(mutation) => {
                     let word = match call {
                         Call::Pending(_) => words::PENDING,
@@ -857,6 +875,8 @@ impl<'p> Emit<'p> {
                 | Call::BuiltinCount { .. }
                 | Call::BuiltinContains { .. }
                 | Call::BuiltinRemove { .. }
+                | Call::BuiltinAppend { .. }
+                | Call::BuiltinToggle { .. }
                 | Call::BuiltinRound { .. }
                 | Call::BuiltinSum { .. }
                 | Call::BuiltinSortBy { .. } => out.push_str(words::REST),
@@ -871,6 +891,21 @@ impl<'p> Emit<'p> {
             ExprKind::Negative(inner) => {
                 out.push_str(words::MINUS);
                 self.print(out, inner, component);
+            }
+            ExprKind::IsVariant { value, of, variant } => {
+                out.push_str(words::OPEN);
+                self.print(out, value, component);
+                out.push(' ');
+                out.push_str(words::IS);
+                out.push(' ');
+                if let Some(declared) = program.tagged_enums.get(of.0) {
+                    out.push_str(&declared.name.text);
+                    out.push_str(words::DOT);
+                    if let Some(vdecl) = declared.variants.get(*variant) {
+                        out.push_str(&vdecl.name.text);
+                    }
+                }
+                out.push_str(words::CLOSE);
             }
             ExprKind::Binary { operator, left, right } => {
                 out.push_str(words::OPEN);
@@ -938,6 +973,25 @@ impl<'p> Emit<'p> {
                                 }
                                 let shown = members.get(v).and_then(|m| words::quoted(m)).unwrap_or_else(|| words::REST.to_string());
                                 out.push_str(&shown);
+                            }
+                        }
+                        Pattern::TaggedVariant { of, alts } => {
+                            let variants = self.program.tagged_enums.get(of.0).map(|e| e.variants.as_slice()).unwrap_or(&[]);
+                            for (ai, alt) in self.m().each(alts.iter().enumerate()) {
+                                if ai > 0 {
+                                    out.push_str(words::COMMA);
+                                    out.push(' ');
+                                }
+                                if let Some(v) = variants.get(alt.variant) {
+                                    out.push_str(&v.name.text);
+                                    if !v.fields.is_empty() {
+                                        out.push_str(words::OPEN);
+                                        out.push_str(words::REST);
+                                        out.push_str(words::CLOSE);
+                                    }
+                                } else {
+                                    out.push_str(words::REST);
+                                }
                             }
                         }
                         Pattern::Text(values) => {

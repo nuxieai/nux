@@ -1793,6 +1793,28 @@ impl Machine<'_, '_> {
                             other => return self.fail_wrong(pc, "text", other),
                         }
                     }
+                    Builtin::Append => {
+                        let val = self.pop(pc, floor)?;
+                        let list = self.pop(pc, floor)?;
+                        let mut list_val = list.value;
+                        let Value::List(_) = list_val else {
+                            return self.fail_wrong(pc, "list", &list_val);
+                        };
+                        let mut items = take_items(&mut list_val).unwrap_or_default();
+                        let work = u32::try_from(items.len()).unwrap_or(u32::MAX).saturating_add(1);
+                        self.spend(work, pc)?;
+                        // Exact Measure::holding over existing items plus `val`:
+                        // list.measure = { size: 1 + sum(item.size), depth: 1 + max(item.depth) (or 1 if empty) }.
+                        let measure = Measure {
+                            size: list.measure.size.saturating_add(val.measure.size),
+                            depth: list.measure.depth.max(val.measure.depth.saturating_add(1)),
+                        };
+                        if !measure.admitted_with(self.budget.max_value_size()) {
+                            return self.fail(pc, TripKind::ValueLimit);
+                        }
+                        items.push(val.value);
+                        self.push(Value::List(items), measure, pc)?;
+                    }
                     Builtin::Length | Builtin::Abs | Builtin::NumberText => {
                         let argument = self.pop_value(pc, floor)?;
                         match (builtin, &argument) {

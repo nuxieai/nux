@@ -449,7 +449,7 @@ pub(crate) fn router_holds(t: &Tables, meter: &mut Meter) -> LoadResult<Option<H
         return Ok(None);
     };
     let count = t.types.len();
-    meter.charge(count.saturating_add(t.fields.len()), Table::Types, 0)?;
+    meter.charge(count.saturating_add(t.fields.len()).saturating_add(t.variant_fields.len()), Table::Types, 0)?;
     // For each type, the types that hold it.
     let mut holders: Vec<Vec<u32>> = vec![Vec::new(); count];
     let mut add = |inner: TypeId, holder: usize| {
@@ -463,6 +463,17 @@ pub(crate) fn router_holds(t: &Tables, meter: &mut Meter) -> LoadResult<Option<H
             TypeKind::Shape { .. } => {
                 for field in t.fields_of(TypeId(u32::try_from(row).unwrap_or(u32::MAX))).unwrap_or_default() {
                     add(field.ty, row);
+                }
+            }
+            TypeKind::TaggedEnum { variants } => {
+                for vid in variants.iter() {
+                    if let Some(v) = t.variants.get(vid.index()) {
+                        for fid in v.fields.iter() {
+                            if let Some(f) = t.variant_fields.get(fid.index()) {
+                                add(f.ty, row);
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
@@ -515,6 +526,17 @@ fn kept_types(t: &Tables, types: RouterTypes) -> Vec<bool> {
                     add(field.ty, row);
                 }
             }
+            TypeKind::TaggedEnum { variants } => {
+                for vid in variants.iter() {
+                    if let Some(v) = t.variants.get(vid.index()) {
+                        for fid in v.fields.iter() {
+                            if let Some(f) = t.variant_fields.get(fid.index()) {
+                                add(f.ty, row);
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -554,7 +576,15 @@ pub(crate) fn kept_slots(t: &Tables, meter: &mut Meter) -> LoadResult<Vec<SlotId
     let Some(types) = router_types(t) else {
         return Ok(Vec::new());
     };
-    meter.charge(t.types.len().saturating_add(t.fields.len()).saturating_add(t.slots.len()), Table::Types, 0)?;
+    meter.charge(
+        t.types
+            .len()
+            .saturating_add(t.fields.len())
+            .saturating_add(t.variant_fields.len())
+            .saturating_add(t.slots.len()),
+        Table::Types,
+        0,
+    )?;
     let held = kept_types(t, types);
     let router = t.router.map(|router| router.slot);
     Ok(t.slots
@@ -1177,6 +1207,29 @@ pub(crate) fn check_router_code(
                     return misused(pc);
                 }
             }
+            Instr::Call(number) if Builtin::from_number(number) == Some(Builtin::Append) => {
+                let list_tag = tag_at(base);
+                let elem_tag = tag_at(top);
+                let list_elem = match list_tag {
+                    None => None,
+                    Some(Tag::List(inner)) => Some(&**inner),
+                    Some(Tag::Empty) => Some(&Tag::Empty),
+                    Some(_) => return misused(pc),
+                };
+                if elem_tag.is_some_and(|tag| !tag.holdable()) {
+                    return misused(pc);
+                }
+                let joined = match look.join(list_elem, elem_tag) {
+                    Ok(joined) => joined,
+                    Err(()) => return misused(pc),
+                };
+                if let Some(tag) = joined {
+                    match tag.list() {
+                        Some(tag) if tag.depth() <= MAX_TAG_DEPTH => push = Some(tag),
+                        _ => return misused(pc),
+                    }
+                }
+            }
             Instr::Router(op) => {
                 let want: &[Tag] = match op {
                     _ if !meter.take(pops) => return Err((pc, Problem::TooMuchWork)),
@@ -1392,9 +1445,18 @@ pub(crate) fn check_router_handing(t: &Tables, meter: &mut Meter) -> LoadResult<
     let Some(holds) = router_holds(t, meter)? else {
         return Ok(());
     };
-    meter.charge(t.types.len().saturating_add(t.fields.len()), Table::Types, 0)?;
+    meter.charge(t.types.len().saturating_add(t.fields.len()).saturating_add(t.variant_fields.len()), Table::Types, 0)?;
     let kept = kept_types(t, holds.types);
     let marked = |ty: TypeId| kept.get(ty.index()).copied().unwrap_or(false);
+    // Tagged enums may not hold router/place/entry payloads.
+    for (row, kind) in t.types.iter().enumerate() {
+        if matches!(kind, TypeKind::TaggedEnum { .. }) {
+            let ty = TypeId(u32::try_from(row).unwrap_or(u32::MAX));
+            if holds.held(ty) || marked(ty) {
+                return meter.fail(Table::Types, row, "variants", Problem::RouterMisused);
+            }
+        }
+    }
     let holds = Some(&holds);
     let takes = |action: ActionId, from: usize, meter: &mut Meter, table: Table, row: usize| -> LoadResult<bool> {
         let params = t.params(action).unwrap_or_default();

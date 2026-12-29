@@ -83,6 +83,10 @@ impl Ord for EnumId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ShapeId(pub usize);
 
+/// A position in [`Checked::tagged_enums`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TaggedEnumId(pub usize);
+
 /// A position in [`Checked::resources`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ResourceId(pub usize);
@@ -163,6 +167,8 @@ pub struct Checked {
     /// written ([`Checked::enums`]), and none for a set.
     pub sets: Vec<EnumSet>,
     pub shapes: Vec<ShapeDecl>,
+    /// Declared closed associated-value enums (`enum Name`), in declaration order.
+    pub tagged_enums: Vec<TaggedEnumDecl>,
     pub resources: Vec<ResourceDecl>,
     /// The sends with an answer type, which are sent into a mutation, and
     /// the sources, which a resource of the root asks.
@@ -236,6 +242,10 @@ pub struct Checked {
     /// its name by ([`Read::Matched`]): none for an id a `match` written in
     /// a value or in lines gives ([`matched_subject`]).
     pub matched: Vec<Option<Expr>>,
+    /// Parallel to [`Self::matched`]: `None` for option `case some(v)` unwrap,
+    /// or `Some(MatchedExtract)` for a tagged-enum view binder extracting a
+    /// payload field from `matched[id]`.
+    pub matched_extract: Vec<Option<MatchedExtract>>,
     /// Publish-time media steps discovered by compiling the folder.
     pub media_steps: Vec<crate::media::MediaStep>,
     /// Source `(file, span, root_read_idx)` for each entry in [`Self::media_steps`],
@@ -416,6 +426,7 @@ impl Checked {
         match ty {
             Ty::Router | Ty::Entry | Ty::Params => true,
             Ty::Shape(shape) => self.shapes.get(shape.0).is_some_and(|shape| shape.holds_entry),
+            Ty::TaggedEnum(id) => self.tagged_enums.get(id.0).is_some_and(|decl| decl.holds_entry),
             Ty::Optional(inner) | Ty::List(inner) => self.unsaveable(inner),
             Ty::Map { value, .. } => self.unsaveable(value),
             _ => false,
@@ -427,6 +438,10 @@ impl Checked {
     /// count the checker held every type to, at most
     /// [`primer_plan::limits::MAX_VALUE_DEPTH`] (`limit.type_nesting`).
     pub fn depth(&self, ty: &Ty) -> u32 {
-        crate::check::types::depth_by(ty, &|shape| self.shapes.get(shape).map(|shape| shape.depth))
+        crate::check::types::depth_by(
+            ty,
+            &|shape| self.shapes.get(shape).map(|shape| shape.depth),
+            &|decl| self.tagged_enums.get(decl).map(|decl| decl.depth),
+        )
     }
 }

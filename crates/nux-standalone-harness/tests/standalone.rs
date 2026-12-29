@@ -3251,3 +3251,223 @@ component Screen
     let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
     assert!(passed(&tested), "Wave A1 end-to-end failures:\n{}", failures.join("\n\n"));
 }
+
+#[test]
+fn wave_b1_enums_append_toggle_views_in_place_and_keep_if_case_e2e() {
+    let main_pr = r#"enum Panel
+  closed
+  creating(draft: string)
+  searching(query: string)
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state panel: Panel = closed  persist
+  state tags: string[] = ["alpha"]
+  state opt_nums: option<number>[] = []
+  state eval_count = 0
+
+  derive is_open = not (panel is closed)
+  derive active_text = match panel { case creating(d), searching(d) => d, case closed => "none" }
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path("home"))
+
+  action open_creating(seed: string)
+    panel = creating(seed)
+
+  action edit_draft(next: string)
+    panel = Panel.creating(next)
+
+  action open_searching(q: string)
+    panel = searching(q)
+
+  action close_panel
+    panel = closed
+
+  action add_tag(t: string)
+    tags = append(tags, t)
+
+  action flip_tag(t: string)
+    tags = toggle(tags, t)
+
+  action push_opt(n: number)
+    opt_nums = append(opt_nums, n)
+
+  view
+    for e in stack(nav) key=e.id
+      Screen(
+        panel=panel,
+        tags=tags,
+        opt_len=length(opt_nums),
+        is_open=is_open,
+        active_text=active_text,
+        on_open_creating=open_creating,
+        on_edit_draft=edit_draft,
+        on_open_searching=open_searching,
+        on_close=close_panel,
+        on_add_tag=add_tag,
+        on_flip_tag=flip_tag,
+        on_push_opt=push_opt
+      )
+
+component InlineCounter
+  state clicks = 0
+  action bump
+    clicks = clicks + 1
+  view
+    column
+      text `inline:${clicks}` id="inline_count"
+      button id="inline_bump" press=bump
+        text "Bump"
+
+component KeptClosedCounter
+  state clicks = 0
+  action bump
+    clicks = clicks + 1
+  view
+    column
+      text `kept_closed:${clicks}` id="kept_closed_count"
+      button id="kept_closed_bump" press=bump
+        text "Bump"
+
+component KeptCreatingCounter
+  state clicks = 0
+  action bump
+    clicks = clicks + 1
+  view
+    column
+      text `kept_creating:${clicks}` id="kept_creating_count"
+      button id="kept_creating_bump" press=bump
+        text "Bump"
+
+component Screen
+  props
+    panel: Panel
+    tags: string[]
+    opt_len: number
+    is_open: boolean
+    active_text: string
+    on_open_creating: action(string)
+    on_edit_draft: action(string)
+    on_open_searching: action(string)
+    on_close: action
+    on_add_tag: action(string)
+    on_flip_tag: action(string)
+    on_push_opt: action(number)
+  view
+    column
+      text `${is_open ? "open" : "shut"}:${active_text}` id="summary"
+      text `${length(tags)}:${opt_len}` id="counts"
+
+      // 1. In-place view update on same active variant: editing `draft` while in `creating`
+      //    MUST preserve focus on `draft_input` AND preserve child `InlineCounter` local state!
+      if case creating(draft) = panel
+        column
+          input id="draft_input" label="Draft" value=draft change=on_edit_draft
+          InlineCounter()
+      else if case searching(q) = panel
+        text `search:${q}` id="search_view"
+      else
+        text "closed_view" id="closed_view"
+
+      // 2. Retained `keep if case` with zero binders and wildcard payload:
+      //    starts hidden (panel is closed initially -> creating(_) does not match),
+      //    never faults on non-match, and preserves child state across hide/show transitions!
+      keep if case closed = panel
+        KeptClosedCounter()
+      keep if case creating(_) = panel
+        KeptCreatingCounter()
+
+      button id="btn_open_create" press=on_open_creating("a")
+        text "Create"
+      button id="btn_open_search" press=on_open_searching("rust")
+        text "Search"
+      button id="btn_close" press=on_close
+        text "Close"
+      button id="btn_append" press=on_add_tag("beta")
+        text "Append"
+      button id="btn_toggle_beta" press=on_flip_tag("beta")
+        text "Toggle Beta"
+      button id="btn_push_opt" press=on_push_opt(7)
+        text "Push Opt"
+"#;
+    let test_pr = r#"test "wave B1 enums, append/toggle, in-place payload updates, and keep if case retention"
+  event opened
+  expect state panel is closed
+  expect state panel == closed
+  expect state panel == Panel.closed
+  expect text "summary" == "shut:none"
+  expect has "closed_view"
+  expect text "kept_closed_count" == "kept_closed:0"
+  tap "kept_closed_bump"
+  expect text "kept_closed_count" == "kept_closed:1"
+
+  // Transition to `creating("a")`: `kept_closed` hides, `kept_creating` mounts for first time.
+  tap "btn_open_create"
+  expect state panel is creating
+  expect state panel is Panel.creating
+  expect state panel == creating("a")
+  expect state panel == Panel.creating("a")
+  expect text "summary" == "open:a"
+  expect text "inline_count" == "inline:0"
+  expect text "kept_creating_count" == "kept_creating:0"
+  tap "inline_bump"
+  tap "kept_creating_bump"
+  expect text "inline_count" == "inline:1"
+  expect text "kept_creating_count" == "kept_creating:1"
+
+  // Focus `draft_input` and type while staying in `creating`:
+  // MUST update in place WITHOUT losing focus OR resetting `inline_count`!
+  focus "draft_input"
+  expect focused "draft_input"
+  type "draft_input" "ab"
+  expect state panel == creating("ab")
+  expect text "summary" == "open:ab"
+  expect focused "draft_input"
+  expect text "inline_count" == "inline:1"
+
+  // Switch to `searching("rust")`, then back to `closed` and `creating("a")`:
+  // `kept_closed` and `kept_creating` retain their local click counts across hide/show!
+  tap "btn_open_search"
+  expect state panel is searching
+  expect text "search_view" == "search:rust"
+  tap "btn_close"
+  expect state panel is closed
+  expect text "kept_closed_count" == "kept_closed:1"
+  tap "btn_open_create"
+  expect state panel == creating("a")
+  expect text "kept_creating_count" == "kept_creating:1"
+
+  // `append`, `toggle`, and `option<T>[]` auto-lifting
+  expect text "counts" == "1:0"
+  tap "btn_append"
+  expect text "counts" == "2:0"
+  tap "btn_toggle_beta"
+  expect text "counts" == "1:0"
+  tap "btn_toggle_beta"
+  expect text "counts" == "2:0"
+  tap "btn_push_opt"
+  expect text "counts" == "2:1"
+"#;
+    let files = [("main.pr", main_pr), ("main.test.pr", test_pr)];
+    let built = match compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(b) => b,
+        Compiled::Refused(r) => panic!("Wave B1 end-to-end fixture refused:\n{}", r.text(&files)),
+    };
+    let tested = test_folder(&built, &files, "wave-b1-e2e");
+    let failures: Vec<String> = tested.iter().filter_map(|t| t.failure.as_ref().map(ToString::to_string)).collect();
+    assert!(passed(&tested), "Wave B1 end-to-end failures:\n{}", failures.join("\n\n"));
+}

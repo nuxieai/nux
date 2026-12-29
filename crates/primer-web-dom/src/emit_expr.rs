@@ -14,16 +14,35 @@ use crate::json::{js_number, js_string};
 
 /// Tracks named ES imports from `@nuxie/nux-web-rt` and pooled long string
 /// literals (`>= 64` bytes -> module-level `const _strN = ...;`).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct EmitCtx {
     uses: BTreeSet<&'static str>,
     strings: Vec<String>,
     string_ids: BTreeMap<String, usize>,
+    max_value_size: u32,
+}
+
+impl Default for EmitCtx {
+    fn default() -> Self {
+        Self {
+            uses: BTreeSet::new(),
+            strings: Vec::new(),
+            string_ids: BTreeMap::new(),
+            max_value_size: primer_plan::limits::MAX_VALUE_SIZE,
+        }
+    }
 }
 
 impl EmitCtx {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn with_max_value_size(max_value_size: u32) -> Self {
+        Self {
+            max_value_size,
+            ..Self::default()
+        }
+    }
+
+    pub fn max_value_size(&self) -> u32 {
+        self.max_value_size
     }
 
     /// Marks `sym` as used and returns its bare identifier for direct named import.
@@ -1004,6 +1023,12 @@ fn apply_pure_instr(
                     let arg = stack.pop()?;
                     let sym = ctx.use_rt("parseNumber");
                     ExprVal::dyn_val(format!("{sym}({})", arg.code))
+                }
+                Some(Builtin::Append) => {
+                    let val = stack.pop()?;
+                    let list = stack.pop()?;
+                    let sym = ctx.use_rt("appendChecked");
+                    ExprVal::dyn_val(format!("{sym}({}, {}, {})", list.code, val.code, ctx.max_value_size()))
                 }
                 None => {
                     let _ = stack.pop()?;

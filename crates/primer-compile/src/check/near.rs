@@ -983,6 +983,7 @@ impl<'a> Checker<'a> {
     pub(super) fn declared_at(&self, item: Item) -> Option<(usize, &'a syn::Name)> {
         match item {
             Item::Shape(at) => self.shapes.get(at).map(|info| (info.file, &info.syntax.name)),
+            Item::TaggedEnum(at) => self.tagged_enums.get(at).map(|info| (info.file, &info.syntax.name)),
             Item::TypeAlias(at) => self.type_aliases.get(at).map(|info| (info.file, &info.syntax.name)),
             Item::Resource(at) => self.resources.get(at).map(|info| (info.file, &info.syntax.name)),
             Item::Extern(at) => self.externs.get(at).map(|info| (info.file, &info.syntax.name)),
@@ -1200,7 +1201,7 @@ impl<'a> Checker<'a> {
         let declared = file.syntax.declarations.iter().filter_map(declared_name); // unmetered: walked through `each` below
         let brought = file.syntax.uses.iter().flat_map(|used| used.names.iter().map(syn::UseName::local)); // unmetered: walked through `each` below
         for name in self.meter.each(declared.chain(brought)) {
-            if let Some(&item @ (Item::Shape(_) | Item::TypeAlias(_))) = file.scope.get(name.text.as_str()) {
+            if let Some(&item @ (Item::Shape(_) | Item::TaggedEnum(_) | Item::TypeAlias(_))) = file.scope.get(name.text.as_str()) {
                 if seen.insert(item) {
                     visit(name.text.as_str(), What::Item(item));
                 }
@@ -1354,6 +1355,7 @@ pub(super) fn declared_name(declaration: &syn::Declaration) -> Option<&syn::Name
     Some(match declaration {
         syn::Declaration::Component(component) => &component.name,
         syn::Declaration::Shape(shape) => &shape.name,
+        syn::Declaration::Enum(decl) => &decl.name,
         syn::Declaration::TypeAlias(alias) => &alias.name,
         syn::Declaration::Resource(resource) => &resource.name,
         syn::Declaration::Send(send) => &send.name,

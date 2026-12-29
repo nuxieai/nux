@@ -50,6 +50,9 @@ inductive TypeKind where
   | optional (item : Nat)
   /-- A map keyed by an enum: a record with one value per key. -/
   | map (key value : Nat)
+  /-- A nominal tagged union (`enum Name`): its variants are these rows of
+  `variants`. A value is a record `[text variantName, ...fields]`. -/
+  | taggedEnum (variants : Rows)
 
 /-- How a route is presented. The step only carries it to the host. -/
 inductive Presentation where
@@ -229,6 +232,16 @@ inductive Instr where
 
 structure FieldRow where
   shape : Nat
+  name : Nat
+  ty : Nat
+
+structure VariantRow where
+  enumTy : Nat
+  name : Nat
+  fields : Rows
+
+structure VariantFieldRow where
+  variant : Nat
   name : Nat
   ty : Nat
 
@@ -506,6 +519,8 @@ structure Plan where
   types : Array TypeKind
   /-- Each row of `enum_values`: the string its word is. -/
   enumValues : Array Nat := #[]
+  variants : Array VariantRow := #[]
+  variantFields : Array VariantFieldRow := #[]
   fields : Array FieldRow
   /-- The rules fields hold their values to, in any order. -/
   rules : Array RuleRow := #[]
@@ -787,6 +802,11 @@ def makesLocation (p : Plan) : List Value → Bool
   | [route, .list params, .text _] => p.makesPlace route params
   | _ => false
 
+/-- Finds a variant row of a tagged enum by its variant name string. -/
+def findVariant? (p : Plan) (variants : Rows) (tag : String) : Option VariantRow :=
+  (rows p.variants variants).bind fun vs =>
+    vs.find? fun v => p.strings[v.name]? == some tag
+
 mutual
 /-- Whether a value is a value of type `ty`. A type row that does not exist
 fits nothing. In a plan with a router, a value of its entries' type fits
@@ -812,6 +832,10 @@ def fits (p : Plan) : Value → Nat → Bool
       match p.types[key]? with
       | some (.enum values) => items.length == values.len && fitsAll p items value
       | _ => false
+    | some (.taggedEnum variants), .record (.text tag :: rest) =>
+      match p.findVariant? variants tag with
+      | some row => rest.length == row.fields.len && fitsVariantFields p rest row.fields.start
+      | none => false
     | _, _ => false
 
 def fitsAll (p : Plan) : List Value → Nat → Bool
@@ -824,6 +848,14 @@ def fitsFields (p : Plan) : List Value → Nat → Bool
   | v :: vs, field =>
     match p.fields[field]? with
     | some row => fits p v row.ty && fitsFields p vs (field + 1)
+    | none => false
+
+/-- Each active payload item fits the variant field row at its position from `field`. -/
+def fitsVariantFields (p : Plan) : List Value → Nat → Bool
+  | [], _ => true
+  | v :: vs, field =>
+    match p.variantFields[field]? with
+    | some row => fits p v row.ty && fitsVariantFields p vs (field + 1)
     | none => false
 end
 
@@ -850,6 +882,10 @@ def largestKept (p : Plan) : Value → Nat → Option Nat
       | some (.list item), .list items => largestKeptAll p items item
       | some (.optional inner), .some item => largestKept p item inner
       | some (.map _ value), .record items => largestKeptAll p items value
+      | some (.taggedEnum variants), .record (.text tag :: rest) =>
+        match p.findVariant? variants tag with
+        | some row => largestKeptVariantFields p rest row.fields.start
+        | none => some 0
       | _, _ => some 0
 
 def largestKeptAll (p : Plan) : List Value → Nat → Option Nat
@@ -865,6 +901,16 @@ def largestKeptFields (p : Plan) : List Value → Nat → Option Nat
     match p.fields[field]? with
     | some row =>
       match largestKept p v row.ty, largestKeptFields p vs (field + 1) with
+      | some a, some b => some (max a b)
+      | _, _ => none
+    | none => none
+
+def largestKeptVariantFields (p : Plan) : List Value → Nat → Option Nat
+  | [], _ => some 0
+  | v :: vs, field =>
+    match p.variantFields[field]? with
+    | some row =>
+      match largestKept p v row.ty, largestKeptVariantFields p vs (field + 1) with
       | some a, some b => some (max a b)
       | _, _ => none
     | none => none
@@ -894,6 +940,9 @@ def keptMarks (p : Plan) : Array Bool :=
         | some (.list inner) => marks.getD inner false
         | some (.map _ value) => marks.getD value false
         | some (.shape fields) => ((rows p.fields fields).getD []).any fun f => marks.getD f.ty false
+        | some (.taggedEnum variants) =>
+          ((rows p.variants variants).getD []).any fun v =>
+            ((rows p.variantFields v.fields).getD []).any fun f => marks.getD f.ty false
         | _ => false
   let rec go : Nat → Array Bool → Array Bool
     | 0, marks => marks

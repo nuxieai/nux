@@ -96,7 +96,7 @@ fn in_nodes(nodes: &[syn::Node], named: &mut Vec<(&'static str, String)>) {
                 }
                 in_nodes(&element.children, named);
             }
-            syn::Node::If { then, otherwise, .. } => {
+            syn::Node::If { then, otherwise, .. } | syn::Node::IfCase { then, otherwise, .. } => {
                 in_nodes(then, named);
                 if let Some(otherwise) = otherwise {
                     in_nodes(&otherwise.nodes, named);

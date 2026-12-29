@@ -116,7 +116,7 @@ fn read_nodes(nodes: &[syn::Node], components: &BTreeSet<String>, in_drawing: bo
                 let paragraph = !in_drawing && element.tag.text == "text" && element.content.is_none() && !element.children.is_empty();
                 read_nodes(&element.children, components, in_drawing || element.tag.text == "svg" || paragraph, out);
             }
-            syn::Node::If { then, otherwise, .. } => {
+            syn::Node::If { then, otherwise, .. } | syn::Node::IfCase { then, otherwise, .. } => {
                 read_nodes(then, components, in_drawing, out);
                 if let Some(otherwise) = otherwise {
                     read_nodes(&otherwise.nodes, components, in_drawing, out);

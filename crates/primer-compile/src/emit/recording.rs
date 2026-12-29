@@ -700,7 +700,9 @@ fn lower_act(act: &Act) -> TakeAction {
         | Act::ExpectOwed(_)
         | Act::ExpectHeld(_)
         | Act::ExpectState { .. }
+        | Act::ExpectStateIs { .. }
         | Act::ExpectSaved { .. }
+        | Act::ExpectSavedIs { .. }
         | Act::ExpectAsked { .. }
         | Act::ExpectRead { .. }
         | Act::ExpectConstant { .. }

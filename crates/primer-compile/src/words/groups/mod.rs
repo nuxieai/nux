@@ -260,6 +260,7 @@ pub(crate) mod internal {
     pub(crate) use super::marks::TEMPLATE_VALUE;
     pub(crate) use super::marks::TEMPLATE_VALUE_CLOSE;
     pub(crate) use super::marks::TEMPLATE_VALUE_OPEN;
+    pub(crate) use super::operators::IS;
     pub(crate) use super::operators::LEVELS;
     pub(crate) use super::operators::NOT_LEVEL;
     pub(crate) use super::operators::OPERATORS;

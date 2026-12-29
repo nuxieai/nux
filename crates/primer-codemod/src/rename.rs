@@ -586,6 +586,12 @@ fn validate_new_name(def: &SymbolDef, new_name: &str) -> Result<(), RenameRefusa
             reason: format!("`{new_name}` collides with a built-in component placement attribute"),
         });
     }
+    if def.kind == SymbolKind::EnumVariant && matches!(new_name, "_" | "some" | "none" | "else") {
+        return Err(RenameRefusal::InvalidIdentifier {
+            new_name: new_name.to_owned(),
+            reason: format!("`{new_name}` is reserved in enum case patterns"),
+        });
+    }
     if def.kind == SymbolKind::Route {
         if words::is_special_route_name(&def.name) {
             return Err(RenameRefusal::InvalidIdentifier {
@@ -667,6 +673,24 @@ fn check_static_collisions(
                         reason: format!(
                             "shape `{}` already has field `{new_name}`",
                             def.owner.as_deref().unwrap_or("shape")
+                        ),
+                    });
+                }
+            }
+        }
+        SymbolId::EnumVariant { of, .. } => {
+            for other in &index.defs {
+                if other.id == def.id {
+                    continue;
+                }
+                if matches!(other.id, SymbolId::EnumVariant { of: other_of, .. } if other_of == of)
+                    && other.name == new_name
+                {
+                    return Err(RenameRefusal::Collision {
+                        new_name: new_name.to_owned(),
+                        reason: format!(
+                            "enum `{}` already has case `{new_name}`",
+                            def.owner.as_deref().unwrap_or("enum")
                         ),
                     });
                 }
@@ -895,7 +919,7 @@ fn verify_no_scope_capture(
 }
 
 fn normalize_child_qname(after_qname: &str, def: &SymbolDef, new_name: &str) -> String {
-    if matches!(def.kind, SymbolKind::Component | SymbolKind::Shape)
+    if matches!(def.kind, SymbolKind::Component | SymbolKind::Shape | SymbolKind::TaggedEnum)
         && let Some(rest) = after_qname.strip_prefix(new_name).and_then(|s| s.strip_prefix('.'))
     {
         return format!("{}.{rest}", def.name);
@@ -1834,5 +1858,201 @@ component Page
         assert!(after_act.contains("action go_home"), "{after_act}");
         assert!(after_act.contains("    go_home"), "{after_act}");
         assert!(after_act.contains("  home \"/\""), "route must stay `home`:\n{after_act}");
+    }
+
+    #[test]
+    fn rename_tagged_enum_and_scoped_single_variant_preserves_other_enum() {
+        let types_pr = "\
+export enum Panel
+  closed
+  creating(draft: string)
+  searching(query: string)
+
+export enum Modal
+  closed
+  creating(title: string)
+";
+        let main_pr = "\
+use Panel as Sheet from \"./types\"
+use Modal from \"./types\"
+
+routes nav
+  home \"/\"
+
+event client opened()
+
+shape Out
+  label: string
+
+export operation describe(flag: boolean): Out
+  let p: Sheet = flag ? Sheet.creating(\"Op\") : closed
+  let label =
+    match p
+      case closed => \"none\"
+      case creating(d) => d
+      case searching(q) => q
+  Out(label=label)
+
+component App
+  state panel: Sheet = Sheet.creating(\"Notes\")
+  state modal: Modal = Modal.creating(\"Confirm\")
+  state other_label = \"\"
+  derive is_p = panel is creating
+  derive is_p_qual = panel is Sheet.creating
+  derive is_m = modal is creating
+  derive inline_p = match panel { case creating(q), searching(q) => q, case closed => \"\" }
+  derive block_p =
+    match panel
+      case closed => \"idle\"
+      case creating(d) => d
+      case searching(q) => q
+
+  on opened
+    start
+
+  action start
+    nav = push(nav, path(\"home\"))
+
+  action pick_local
+    let local_p = Sheet.creating(\"Draft\")
+    if case creating(d) = local_p
+      panel = Sheet.creating(d)
+
+  action update
+    match panel
+      case closed
+        panel = creating(\"Fresh\")
+      case creating(d)
+        panel = searching(d)
+      case searching(q)
+        panel = closed
+    match modal
+      case closed
+        modal = Modal.creating(\"Again\")
+      case creating(t)
+        other_label = t
+
+  view
+    for e in stack(nav) key=e.id
+      Screen(panel=panel, modal=modal, on_update=update)
+
+component Screen
+  props
+    panel: Sheet
+    modal: Modal
+    on_update: action
+  view
+    column
+      if case creating(d) = panel
+        text d id=\"p_draft\"
+      keep if case creating(_) = panel
+        text \"retained\" id=\"p_kept\"
+      match panel
+        case closed => text \"Closed\" id=\"p_closed\"
+        case creating(d) => text d id=\"p_open\"
+        case searching(q) => text q id=\"p_search\"
+      match modal
+        case closed => text \"MClosed\" id=\"m_closed\"
+        case creating(t) => text t id=\"m_open\"
+      button id=\"go\" press=on_update
+        text \"Go\"
+";
+        let test_pr = "\
+test \"panel and modal creating\"
+  event opened
+  expect state panel is creating
+  expect state panel is Sheet.creating
+  expect state panel == creating(\"Notes\")
+  expect state panel == Sheet.creating(\"Notes\")
+  expect state modal is creating
+  expect state modal == Modal.creating(\"Confirm\")
+";
+        let files = vec![
+            ("types.pr".to_owned(), types_pr.to_owned()),
+            ("main.pr".to_owned(), main_pr.to_owned()),
+            ("main.test.pr".to_owned(), test_pr.to_owned()),
+        ];
+
+        // 1. Bare `creating` is ambiguous between `Panel.creating` and `Modal.creating`.
+        let amb = rename_folder(&files, &opts(), "creating", "authoring")
+            .expect_err("bare `creating` must be ambiguous across Panel and Modal");
+        let RenameRefusal::Ambiguous { candidates, .. } = amb else {
+            panic!("expected Ambiguous, got {amb:?}");
+        };
+        let hints: Vec<&str> = candidates.iter().map(|c| c.qualified_name.as_str()).collect();
+        assert!(hints.contains(&"Panel.creating"), "{hints:?}");
+        assert!(hints.contains(&"Modal.creating"), "{hints:?}");
+
+        // 2. Scoped `Panel.creating` -> `authoring` updates every Panel.creating site
+        //    (decl, bare & qualified constructors, `is`, all 5 match sites, `if case`,
+        //    shared OR arm, stories) and leaves Modal.creating 100% untouched!
+        let r = rename_folder(&files, &opts(), "Panel.creating", "authoring")
+            .expect("scoped Panel.creating -> authoring must succeed with zero semantic drift");
+        let after_types = &r.files.iter().find(|f| f.path == "types.pr").unwrap().after;
+        let after_main = &r.files.iter().find(|f| f.path == "main.pr").unwrap().after;
+        let after_test = &r.files.iter().find(|f| f.path == "main.test.pr").unwrap().after;
+
+        assert!(after_types.contains("export enum Panel\n  closed\n  authoring(draft: string)"), "{after_types}");
+        assert!(after_types.contains("export enum Modal\n  closed\n  creating(title: string)"), "Modal.creating must remain untouched:\n{after_types}");
+        assert!(after_main.contains("Sheet.authoring(\"Op\")"), "{after_main}");
+        assert!(after_main.contains("Sheet.authoring(\"Notes\")"), "{after_main}");
+        assert!(after_main.contains("panel is authoring"), "{after_main}");
+        assert!(after_main.contains("panel is Sheet.authoring"), "{after_main}");
+        assert!(after_main.contains("case authoring(q), searching(q) => q"), "{after_main}");
+        assert!(after_main.contains("if case authoring(d) = local_p"), "{after_main}");
+        assert!(after_main.contains("keep if case authoring(_) = panel"), "{after_main}");
+        assert!(after_main.contains("Modal.creating(\"Confirm\")"), "Modal constructor must stay creating:\n{after_main}");
+        assert!(after_main.contains("modal is creating"), "Modal `is` must stay creating:\n{after_main}");
+        assert!(after_main.contains("Modal.creating(\"Again\")"), "Modal action constructor must stay creating:\n{after_main}");
+        assert!(after_test.contains("expect state panel is authoring"), "{after_test}");
+        assert!(after_test.contains("expect state panel is Sheet.authoring"), "{after_test}");
+        assert!(after_test.contains("expect state panel == authoring(\"Notes\")"), "{after_test}");
+        assert!(after_test.contains("expect state panel == Sheet.authoring(\"Notes\")"), "{after_test}");
+        assert!(after_test.contains("expect state modal is creating"), "{after_test}");
+        assert!(after_test.contains("expect state modal == Modal.creating(\"Confirm\")"), "{after_test}");
+
+        // 3. Renaming `Panel` -> `Drawer` updates decl + `use Panel as Sheet` while preserving alias `Sheet`.
+        let r_enum = rename_folder(&files, &opts(), "Panel", "Drawer")
+            .expect("renaming Panel -> Drawer must succeed");
+        let after_types2 = &r_enum.files.iter().find(|f| f.path == "types.pr").unwrap().after;
+        let after_main2 = &r_enum.files.iter().find(|f| f.path == "main.pr").unwrap().after;
+        assert!(after_types2.contains("export enum Drawer"), "{after_types2}");
+        assert!(after_main2.contains("use Drawer as Sheet from \"./types\""), "{after_main2}");
+        assert!(after_main2.contains("Sheet.creating(\"Notes\")"), "alias Sheet must be preserved:\n{after_main2}");
+
+        // 4. Refusals: collision with existing variant, reserved word, and lexical scope capture.
+        assert!(matches!(
+            rename_folder(&files, &opts(), "Panel.creating", "closed"),
+            Err(RenameRefusal::Collision { .. })
+        ));
+        assert!(matches!(
+            rename_folder(&files, &opts(), "Panel.creating", "none"),
+            Err(RenameRefusal::InvalidIdentifier { .. })
+        ));
+        assert!(matches!(
+            rename_folder(&files, &opts(), "Panel.creating", "some"),
+            Err(RenameRefusal::InvalidIdentifier { .. })
+        ));
+        let capture_files = vec![(
+            "main.pr".to_owned(),
+            "\
+enum Panel
+  closed
+  creating(draft: string)
+
+component App
+  state shadow = 1
+  state panel: Panel = closed
+  action go
+    panel = creating(\"hi\")
+"
+            .to_owned(),
+        )];
+        let cap_err = rename_folder(&capture_files, &opts(), "Panel.creating", "shadow")
+            .expect_err("renaming bare variant to an in-scope state name must fail closed");
+        assert!(
+            matches!(cap_err, RenameRefusal::ScopeCapture { .. } | RenameRefusal::RecompileFailed(_)),
+            "expected scope capture or recompile refusal, got {cap_err:?}"
+        );
     }
 }

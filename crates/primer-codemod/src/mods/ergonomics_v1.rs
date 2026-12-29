@@ -96,6 +96,9 @@ fn collect_file_declared_names(file: &File) -> BTreeSet<String> {
             Declaration::Shape(s) => {
                 names.insert(s.name.text.clone());
             }
+            Declaration::Enum(e) => {
+                names.insert(e.name.text.clone());
+            }
             Declaration::TypeAlias(t) => {
                 names.insert(t.name.text.clone());
             }
@@ -147,6 +150,27 @@ struct ComponentRefs {
     all_used_names: BTreeSet<String>,
 }
 
+fn collect_pattern_binders(pattern: &Pattern, out: &mut BTreeSet<String>) {
+    match pattern {
+        Pattern::Some(name) => {
+            out.insert(name.text.clone());
+        }
+        Pattern::Variant { binders: Some(binders), .. } => {
+            for b in binders {
+                if b.text != "_" {
+                    out.insert(b.text.clone());
+                }
+            }
+        }
+        Pattern::Or(alts) => {
+            for (_, alt) in alts {
+                collect_pattern_binders(alt, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_expr_refs(expr: &Expr, out: &mut BTreeSet<String>) {
     match &expr.kind {
         ExprKind::Name(name) => {
@@ -156,6 +180,18 @@ fn collect_expr_refs(expr: &Expr, out: &mut BTreeSet<String>) {
             out.insert(name.text.clone());
             for arg in arguments {
                 collect_expr_refs(&arg.value, out);
+            }
+        }
+        ExprKind::QualifiedCall { target, arguments, .. } => {
+            collect_expr_refs(target, out);
+            for arg in arguments {
+                collect_expr_refs(&arg.value, out);
+            }
+        }
+        ExprKind::Is { value, qualifier, .. } => {
+            collect_expr_refs(value, out);
+            if let Some(q) = qualifier {
+                out.insert(q.text.clone());
             }
         }
         ExprKind::Template(parts) => {
@@ -238,6 +274,14 @@ fn collect_view_refs(nodes: &[Node], out: &mut BTreeSet<String>) {
                     collect_view_refs(&els.nodes, out);
                 }
             }
+            Node::IfCase { head, then, otherwise, .. } => {
+                collect_expr_refs(&head.value, out);
+                collect_pattern_binders(&head.pattern, out);
+                collect_view_refs(then, out);
+                if let Some(els) = otherwise {
+                    collect_view_refs(&els.nodes, out);
+                }
+            }
             Node::For { list, attributes, body, .. } => {
                 collect_expr_refs(list, out);
                 for attr in attributes {
@@ -305,12 +349,18 @@ fn collect_action_call_refs(
                     collect_action_call_refs(&els.steps, other_refs, all_names);
                 }
             }
+            Step::IfCase { head, then, otherwise, .. } => {
+                collect_expr_refs(&head.value, all_names);
+                collect_pattern_binders(&head.pattern, all_names);
+                collect_action_call_refs(then, other_refs, all_names);
+                if let Some(els) = otherwise {
+                    collect_action_call_refs(&els.steps, other_refs, all_names);
+                }
+            }
             Step::Match { value, cases, .. } => {
                 collect_expr_refs(value, all_names);
                 for case in cases {
-                    if let Pattern::Some(b) = &case.pattern {
-                        all_names.insert(b.text.clone());
-                    }
+                    collect_pattern_binders(&case.pattern, all_names);
                     collect_action_call_refs(&case.steps, other_refs, all_names);
                 }
             }
@@ -438,6 +488,18 @@ fn expr_reads_any(
                     .iter()
                     .any(|arg| expr_reads_any(&arg.value, targets, shadowed))
         }
+        ExprKind::QualifiedCall { target, arguments, .. } => {
+            expr_reads_any(target, targets, shadowed)
+                || arguments
+                    .iter()
+                    .any(|arg| expr_reads_any(&arg.value, targets, shadowed))
+        }
+        ExprKind::Is { value, qualifier, .. } => {
+            expr_reads_any(value, targets, shadowed)
+                || qualifier
+                    .as_ref()
+                    .is_some_and(|q| !shadowed.contains(&q.text) && targets.contains(q.text.as_str()))
+        }
         ExprKind::Template(parts) => parts.iter().any(|part| match part {
             TemplatePart::Text(_) => false,
             TemplatePart::Value(v) => expr_reads_any(v, targets, shadowed),
@@ -467,13 +529,9 @@ fn expr_reads_any(
                 return true;
             }
             cases.iter().any(|case| {
-                if let Pattern::Some(binder) = &case.pattern {
-                    let mut inner = shadowed.clone();
-                    inner.insert(binder.text.clone());
-                    expr_reads_any(&case.value, targets, &inner)
-                } else {
-                    expr_reads_any(&case.value, targets, shadowed)
-                }
+                let mut inner = shadowed.clone();
+                collect_pattern_binders(&case.pattern, &mut inner);
+                expr_reads_any(&case.value, targets, &inner)
             })
         }
         ExprKind::Number(_)
@@ -553,15 +611,27 @@ fn steps_reference_any(
                     return true;
                 }
             }
+            Step::IfCase { head, then, otherwise, .. } => {
+                if expr_reads_any(&head.value, targets, &shadowed) {
+                    return true;
+                }
+                let mut case_shadowed = shadowed.clone();
+                collect_pattern_binders(&head.pattern, &mut case_shadowed);
+                if steps_reference_any(then, targets, &case_shadowed)
+                    || otherwise
+                        .as_ref()
+                        .is_some_and(|els| steps_reference_any(&els.steps, targets, &shadowed))
+                {
+                    return true;
+                }
+            }
             Step::Match { value, cases, .. } => {
                 if expr_reads_any(value, targets, &shadowed) {
                     return true;
                 }
                 for case in cases {
                     let mut case_shadowed = shadowed.clone();
-                    if let Pattern::Some(binder) = &case.pattern {
-                        case_shadowed.insert(binder.text.clone());
-                    }
+                    collect_pattern_binders(&case.pattern, &mut case_shadowed);
                     if steps_reference_any(&case.steps, targets, &case_shadowed) {
                         return true;
                     }
@@ -587,6 +657,11 @@ fn steps_write_or_query_target(steps: &[Step], name: &str) -> bool {
                 }
                 arguments.iter().any(|arg| expr_queries(&arg.value, target))
             }
+            ExprKind::QualifiedCall { target: base, arguments, .. } => {
+                expr_queries(base, target)
+                    || arguments.iter().any(|arg| expr_queries(&arg.value, target))
+            }
+            ExprKind::Is { value, .. } => expr_queries(value, target),
             ExprKind::Template(parts) => parts.iter().any(|p| match p {
                 TemplatePart::Text(_) => false,
                 TemplatePart::Value(v) => expr_queries(v, target),
@@ -659,6 +734,16 @@ fn steps_write_or_query_target(steps: &[Step], name: &str) -> bool {
                     return true;
                 }
             }
+            Step::IfCase { head, then, otherwise, .. } => {
+                if expr_queries(&head.value, name)
+                    || steps_write_or_query_target(then, name)
+                    || otherwise
+                        .as_ref()
+                        .is_some_and(|els| steps_write_or_query_target(&els.steps, name))
+                {
+                    return true;
+                }
+            }
             Step::Match { value, cases, .. } => {
                 if expr_queries(value, name)
                     || cases
@@ -684,6 +769,7 @@ fn step_span(step: &Step) -> Span {
         | Step::Fire { span, .. }
         | Step::Haptic { span, .. }
         | Step::If { span, .. }
+        | Step::IfCase { span, .. }
         | Step::Match { span, .. } => *span,
     }
 }

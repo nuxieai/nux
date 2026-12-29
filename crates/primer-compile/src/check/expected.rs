@@ -643,6 +643,7 @@ impl<'a> Checker<'a> {
             | Ty::Duration
             | Ty::Moment
             | Ty::Shape(_)
+            | Ty::TaggedEnum(_)
             | Ty::List(_)
             | Ty::Map { .. }
             | Ty::Optional(_)

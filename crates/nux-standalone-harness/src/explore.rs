@@ -1468,6 +1468,25 @@ fn default_value_for_type(
             }
             Some(Value::Record(vals))
         }
+        TypeKind::TaggedEnum { .. } => {
+            let first = t.variants_of(ty)?.first()?;
+            let tag = t.string(first.name)?;
+            let fields = t.variant_fields_range(first.fields)?;
+            if fields.len() > *budget {
+                return None;
+            }
+            let mut vals = Vec::with_capacity(fields.len().saturating_add(1));
+            vals.push(Value::Text(tag.to_owned()));
+            for field in fields {
+                vals.push(default_value_for_type(
+                    plan,
+                    field.ty,
+                    depth.saturating_add(1),
+                    budget,
+                )?);
+            }
+            Some(Value::Record(vals))
+        }
     }
 }
 
@@ -1921,7 +1940,9 @@ fn is_expect_act(act: &Act) -> bool {
             | Act::ExpectHeld(_)
             | Act::ExpectEnded
             | Act::ExpectState { .. }
+            | Act::ExpectStateIs { .. }
             | Act::ExpectSaved { .. }
+            | Act::ExpectSavedIs { .. }
             | Act::ExpectAsked { .. }
             | Act::ExpectRead { .. }
             | Act::ExpectConstant { .. }

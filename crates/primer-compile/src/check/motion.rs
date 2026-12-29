@@ -424,7 +424,7 @@ impl<'a> Checker<'a> {
                         }
                         stack.extend(el.children.iter()); // unmetered: charged as popped above
                     }
-                    syn::Node::If { then, otherwise, .. } => {
+                    syn::Node::If { then, otherwise, .. } | syn::Node::IfCase { then, otherwise, .. } => {
                         stack.extend(then.iter()); // unmetered: charged as popped above
                         if let Some(otherwise) = otherwise {
                             stack.extend(otherwise.nodes.iter()); // unmetered: charged as popped above

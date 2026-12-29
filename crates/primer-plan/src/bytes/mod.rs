@@ -88,7 +88,7 @@
 //! After the header, each table is a list of its rows, in this order; the
 //! router and the goal are optionals, not lists:
 //!
-//! `types`, `fields`, `rules`, `enum_values`, `features`, `slots`, `derives`,
+//! `types`, `fields`, `rules`, `enum_values`, `variants`, `variant_fields`, `features`, `slots`, `derives`,
 //! `actions`, `writes`, `components`, `props`, `component_slots`,
 //! `component_actions`, `bindings`, `regions`, `arms`, `object_arms`,
 //! `elements`, `element_objects`, `constants`, `binding_targets`, `site_constants`, `site_targets`,
@@ -115,6 +115,8 @@
 //! | `fields` | `shape`, a type row; `name`, a string; `ty`, a type row; `label`, an optional string |
 //! | `rules` | `field`, a field row; `kind`, a case of [rule kind](#rule-kind) |
 //! | `enum_values` | `of`, a type row; `name`, a string |
+//! | `variants` | `enum_ty`, a type row; `name`, a string; `fields`, rows of `variant_fields` |
+//! | `variant_fields` | `variant`, a variant row; `name`, a string; `ty`, a type row |
 //! | `features` | `name`, a string |
 //! | `slots` | `name`, a string; `ty`, a type row; `start`, code; `in_record`, a yes or no; `saved`, a yes or no; `persist`, a yes or no |
 //! | `derives` | `name`, a string; `ty`, a type row; `body`, code; `fact`, a yes or no |
@@ -192,7 +194,7 @@
 //! 1 number, 2 boolean, 3 text, 4 duration, 5 moment: nothing more.
 //! 6 enum: its values, rows. 7 shape: its fields, rows, then `label`, an optional string. 8 list: its item, a
 //! type row. 9 optional: what it holds, a type row. 10 map: its key, then
-//! its value, each a type row.
+//! its value, each a type row. 11 tagged enum: its variants, rows of `variants`.
 //!
 //! ## Rule kind
 //!
@@ -426,7 +428,7 @@
 //! | 78 | `haptic` | `has_intensity`, a yes or no |
 //!
 //! A built-in, by the number `call` carries: 0 `length`, 1 `abs`,
-//! 2 `number_text`, 3 `parse_digits`, 4 `parse_int`, 5 `parse_number`. The form carries the number as it is; a number no
+//! 2 `number_text`, 3 `parse_digits`, 4 `parse_int`, 5 `parse_number`, 6 `append`. The form carries the number as it is; a number no
 //! built-in has is the loader's to refuse.
 //!
 //! The router's functions: 1 `router_new`; 2 `path`: a stack route row,
@@ -550,8 +552,11 @@ pub use write::Writer;
 /// and `overlays` (`OverlayRow`) tables for component-/row-scoped anchored
 /// overlays alongside declarative control `focus=`/`blur=`; version 42 adds
 /// `Mode::Drop` (tag 4) as the single-flight default mutation concurrency mode
-/// alongside explicit `latest` (`Mode::Newest`, tag 1).
-pub const PLAN_FORMAT_VERSION: u16 = 42;
+/// alongside explicit `latest` (`Mode::Newest`, tag 1); version 43 adds
+/// `Builtin::Append` (number 6), `TypeKind::TaggedEnum` (tag 11), and the
+/// `variants` (`VariantRow`) and `variant_fields` (`VariantFieldRow`) tables
+/// for associated-value enums.
+pub const PLAN_FORMAT_VERSION: u16 = 43;
 
 /// The first four bytes of a plan.
 pub const PLAN_MAGIC: [u8; 4] = *b"PRMP";

@@ -502,3 +502,54 @@ fn a_v3_saved_record_is_refused_with_unknown_version() {
         })
     );
 }
+
+/// Wave B1: `WIRE_VERSION` MUST stay `7`, and persisted `TypeKind::TaggedEnum`
+/// values (encoded as hybrid `Value::Record([Value::Text(tag), payload...])`)
+/// round-trip losslessly over wire v7 and validate fail-closed against `Tables::fits`.
+#[test]
+fn wire_version_stays_7_and_round_trips_tagged_enum_state() {
+    assert_eq!(nux_wire::WIRE_VERSION, 7, "Wave B1 MUST keep WIRE_VERSION at 7");
+
+    let mut b = primer_plan::Builder::new("app", "tagged_wire", 1);
+    let text = b.text();
+    let num = b.number();
+    let panel = b.tagged_enum(&[
+        ("closed", &[]),
+        ("creating", &[("draft", text), ("count", num)]),
+    ]);
+    let slot = b.slot("panel", panel, |e| {
+        e.text("closed").record(1);
+    });
+    b.slot_saved(slot);
+    let plan = primer_plan::Plan::load(b.finish(), &primer_plan::Provides::nothing()).unwrap();
+    let t = plan.tables();
+
+    let live_val = Value::Record(vec![
+        Value::text("creating"),
+        Value::text("Notes"),
+        number(3.0),
+    ]);
+    assert!(t.fits(&live_val, panel), "valid tagged enum record must fit Tables::fits");
+
+    // Round-trip inside a full Saved checkpoint on wire v7.
+    let mut saved = not_started();
+    saved.slots = vec![live_val.clone()];
+    let bytes = encode_saved(&saved).expect("wire v7 encodes Saved with TaggedEnum record");
+    assert_eq!(bytes[5], 7, "header wire version byte must remain 7");
+    let decoded = decode_saved(&bytes).expect("wire v7 decodes Saved with TaggedEnum record");
+    assert_eq!(decoded, saved);
+    assert!(t.fits(&decoded.slots[0], panel));
+
+    // Fail-closed `Tables::fits` rejections for forged/corrupted tagged enum records.
+    for bad in [
+        Value::Record(vec![]),
+        Value::Record(vec![number(0.0)]),
+        Value::Record(vec![Value::text("unknown_variant")]),
+        Value::Record(vec![Value::text("closed"), Value::text("extra")]),
+        Value::Record(vec![Value::text("creating"), Value::text("Notes")]),
+        Value::Record(vec![Value::text("creating"), number(1.0), number(3.0)]),
+        Value::text("closed"),
+    ] {
+        assert!(!t.fits(&bad, panel), "invalid tagged enum value {bad:?} must fail Tables::fits");
+    }
+}

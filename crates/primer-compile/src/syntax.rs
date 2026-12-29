@@ -497,6 +497,8 @@ pub struct Use {
 pub enum Declaration {
     Component(Component),
     Shape(Shape),
+    /// `[export] enum Name` and its indented variant lines.
+    Enum(EnumDecl),
     /// `[export] type Name = Type`: a compile-time structural type alias.
     TypeAlias(TypeAlias),
     Resource(Resource),
@@ -535,6 +537,42 @@ pub struct TypeAlias {
     pub is: Type,
     /// The comments kept with it ([`Comment`]).
     pub comments: Vec<Comment>,
+}
+
+/// `[export] enum Name` and its indented cases (`closed`, `creating(draft: string)`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumDecl {
+    pub span: Span,
+    pub name: Name,
+    pub variants: Vec<EnumVariant>,
+    /// The comments kept with it ([`Comment`]).
+    pub comments: Vec<Comment>,
+}
+
+/// One variant line inside an [`EnumDecl`]: `closed` or `creating(draft: string)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumVariant {
+    pub span: Span,
+    pub name: Name,
+    pub fields: Vec<VariantField>,
+    /// The comments kept with it ([`Comment`]).
+    pub comments: Vec<Comment>,
+}
+
+/// One typed payload field inside an [`EnumVariant`]: `draft: string`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VariantField {
+    pub span: Span,
+    pub name: Name,
+    pub is: Type,
+}
+
+/// `case <pattern> = <value>` header of an `if case`, `else if case`, or `keep if case`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IfCaseHead {
+    pub pattern_at: Span,
+    pub pattern: Pattern,
+    pub value: Expr,
 }
 
 /// `event on_select(id: string)` declared beneath a library `tag <name> host="..."`:
@@ -1181,6 +1219,13 @@ pub enum OperationStep {
         otherwise: Option<OperationSteps>,
         comments: Vec<Comment>,
     },
+    IfCase {
+        span: Span,
+        head: Box<IfCaseHead>,
+        then: Vec<OperationStep>,
+        otherwise: Option<OperationSteps>,
+        comments: Vec<Comment>,
+    },
     Match {
         span: Span,
         subject: Expr,
@@ -1355,6 +1400,7 @@ impl Declaration {
         match self {
             Self::Component(component) => component.span,
             Self::Shape(shape) => shape.span,
+            Self::Enum(decl) => decl.span,
             Self::TypeAlias(alias) => alias.span,
             Self::Resource(resource) => resource.span,
             Self::Send(send) => send.span,
@@ -1443,6 +1489,8 @@ pub enum Step {
     /// `haptic "selection"` or `haptic "medium" intensity=0.85`.
     Haptic { span: Span, preset: Expr, intensity: Option<Expr>, comments: Vec<Comment> },
     If { span: Span, condition: Expr, then: Vec<Step>, otherwise: Option<Steps>, comments: Vec<Comment> },
+    /// `if case <pattern> = <value>` and its lines.
+    IfCase { span: Span, head: Box<IfCaseHead>, then: Vec<Step>, otherwise: Option<Steps>, comments: Vec<Comment> },
     /// `match picked` and its cases, each the lines that run when the
     /// value matched is that case. `broken` is whether a case's line was
     /// refused as it was read, so the cases kept may leave out one
@@ -1871,6 +1919,8 @@ pub enum Node {
     /// failure that names the `if`. `keep` is true for `keep if <cond>`,
     /// which hides arms without resetting component state (`RegionKind::Hidden`).
     If { span: Span, keep: bool, condition: Expr, written: String, then: Vec<Node>, otherwise: Option<Nodes>, comments: Vec<Comment> },
+    /// `if case <pattern> = <value>` or `keep if case <pattern> = <value>` in a view.
+    IfCase { span: Span, keep: bool, head: Box<IfCaseHead>, written: String, then: Vec<Node>, otherwise: Option<Nodes>, comments: Vec<Comment> },
     /// `for plan in plans key=plan.id`, or `for plan, index in plans
     /// key=plan.id`: the lines of `body` once for each item of `list`.
     /// `attributes` are on its line and on attribute lines beneath it, in
@@ -1948,7 +1998,7 @@ impl Nodes {
     /// `if` on a line beneath it is not one.
     pub fn else_if(&self) -> Option<&Node> {
         match self.nodes.as_slice() {
-            [node @ Node::If { span, .. }] if span.start == self.span.start => Some(node),
+            [node @ (Node::If { span, .. } | Node::IfCase { span, .. })] if span.start == self.span.start => Some(node),
             _ => None,
         }
     }
@@ -2373,10 +2423,14 @@ pub enum Does {
     /// is read, a name then its fields and keys (`.label`, `["annual"]`),
     /// whether it is compared with `==` or `!=`, and the value.
     ExpectState { read: Expr, equal: bool, value: Expr },
+    /// `expect state panel is creating` or `expect state panel is Panel.creating`.
+    ExpectStateIs { read: Expr, qualifier: Option<Name>, variant: Name },
     /// `expect saved goal == "calm"`, or `!=`: what the server has of a
     /// root state marked `persist`, read by its name alone (a name
     /// expression), whether it is compared with `==` or `!=`, and the value.
     ExpectSaved { read: Expr, equal: bool, value: Expr },
+    /// `expect saved panel is creating` or `expect saved panel is Panel.creating`.
+    ExpectSavedIs { read: Expr, qualifier: Option<Name>, variant: Name },
     /// `expect state failed(contact)`, `expect state not pending(contact)`,
     /// `expect state current(check)`: a question asked of a mutation or a
     /// resource that asks a source, as written, and whether `not` is
@@ -2538,6 +2592,10 @@ pub enum ExprKind {
     Index { of: Box<Expr>, index: Box<Expr>, at: bool },
     /// A function, an action, a send or a shape written out.
     Call { name: Name, arguments: Vec<Argument> },
+    /// `Enum.Variant(args...)`: qualified enum variant constructor call.
+    QualifiedCall { target: Box<Expr>, name: Name, arguments: Vec<Argument> },
+    /// `panel is creating` or `panel is Panel.creating`: tag test on an enum value.
+    Is { value: Box<Expr>, qualifier: Option<Box<Name>>, variant: Name },
     /// `x => value`.
     Lambda { receives: Name, value: Box<Expr> },
     Not(Box<Expr>),
@@ -2593,6 +2651,9 @@ pub enum Pattern {
     /// `some(v)`: the case of an option that holds a value, which it
     /// names `v` in the case.
     Some(Name),
+    /// `creating(draft)`, `running(_, seconds)`, `Panel.closed`,
+    /// `Panel.creating(draft)`: a tagged-enum case pattern.
+    Variant { qualifier: Option<Box<Name>>, name: Name, binders: Option<Vec<Name>> },
     /// `case "a", "b"`: two or more patterns sharing one arm, each with
     /// its own span.
     Or(Vec<(Span, Pattern)>),

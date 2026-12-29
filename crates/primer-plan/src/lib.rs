@@ -73,7 +73,7 @@ pub use ids::{
     ActionId, AnchorId, ArgumentId, ArmId, ArmPropId, BindingId, ComponentActionId, ComponentId, DataId, DeriveId, EngineEventId,
     EntryId, EntryWaitReadId, EnumValueId, EventArgumentId, ExitId, ExternId, FaceSlotId, FactId, FeatureId, FieldId, HandedId, HandlerId, InputId,
     MutationId, ObjectId, OverlayId, OwnSlotId, PathParamId, PreparedId, PropId, ReadId, RefreshId, RegionId, ResourceId, RouteId,
-    RoutePropId, RowId, Rows, SlotId, StackPropId, StackRouteId, StrId, SwipeControlId, SwipeSideId, TaskId, TypeId, WriteId, DetentId,
+    RoutePropId, RowId, Rows, SlotId, StackPropId, StackRouteId, StrId, SwipeControlId, SwipeSideId, TaskId, TypeId, VariantFieldId, VariantId, WriteId, DetentId,
     ConstantId, ElementId, ElementObjectId, ExitAnimationId, ExitConstantId, ExitObjectId, ExitTargetId, SiteConstantId, FollowConstantId, FollowId, FollowPartId, FollowTargetId, MotionConstantId, MotionId, MotionInputId, MotionPartId, MotionTargetId, MotionTriggerId,
 };
 pub use instr::{Builtin, Code, EnvField, Instr, RouterOp, TextStyle};
@@ -100,7 +100,7 @@ pub use scene::{
 pub use screen_assets::EntryServerDependencies;
 pub use tables::{
     ActionRow, AnswerParts, AnsweredBy, DeriveRow, EnumValueRow, ExternRow, FAILURE_CODES, FeatureRow, FieldRow, Format, FunctionTarget, Goal, Header, Home, MAX_FUNCTION_TARGET_SEGMENT_BYTES, Mode,
-    MutationRow, Place, PlanKind, PreparedRow, RESOURCE_STATES, ReadRow, RefreshRow, RuleKind, RuleRow, SlotRow, Start, Tables, TypeKind, WriteRow,
+    MutationRow, Place, PlanKind, PreparedRow, RESOURCE_STATES, ReadRow, RefreshRow, RuleKind, RuleRow, SlotRow, Start, Tables, TypeKind, VariantFieldRow, VariantRow, WriteRow,
     stack_holds, text_order,
 };
 pub use value::{Measure, Number, Plain, Value};

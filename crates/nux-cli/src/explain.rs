@@ -332,6 +332,7 @@ fn declared_name(declaration: &Declaration) -> &str {
     match declaration {
         Declaration::Component(declared) => &declared.name.text,
         Declaration::Shape(declared) => &declared.name.text,
+        Declaration::Enum(declared) => &declared.name.text,
         Declaration::TypeAlias(declared) => &declared.name.text,
         Declaration::Resource(declared) => &declared.name.text,
         Declaration::Send(declared) => &declared.name.text,
