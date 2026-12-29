@@ -69,6 +69,38 @@ pub struct NamedSlotFill {
     pub nodes: Vec<ViewNode>,
 }
 
+/// Static content replacement inside an `override "<path>"` block.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OverrideContent {
+    Text { span: Span, text: String },
+    Image { span: Span, picture: Picture },
+    Symbol { span: Span, symbol: Symbol },
+}
+
+/// One instance override authored on a component use: either root look/`press=`
+/// overrides written inline on the `use` line (`target == "root"`,
+/// `inline_root == true`) or an `override "<path>"` block beneath the `use`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UseOverride {
+    /// Full span of the `override "..."` block (or the `use` span for inline root overrides).
+    pub span: Span,
+    /// Target path (`"root"`, `"badge"`, `"icon_wrap.glyph"`, …) and its span.
+    pub target: Text,
+    /// True when authored inline on the `use` line rather than an `override "root"` block.
+    pub inline_root: bool,
+    /// Overridden look attributes (longhand-expanded via `apart()`).
+    pub attributes: Vec<AttributeDecl>,
+    /// Optional `press=<action>` override.
+    pub press: Option<Press>,
+    /// Optional static `text`, `image`, or `symbol` content override.
+    pub content: Option<OverrideContent>,
+    /// Recomputed `FaceDecl` when `font`, `font-family`, `font-style`, or `font-weight`
+    /// is overridden on a text-showing target element.
+    pub face: Option<FaceDecl>,
+    /// Overridden `font-family` / `font-style` attributes preserved for map/editor inspection.
+    pub face_from: Vec<AttributeDecl>,
+}
+
 /// What chooses the case a view's [`ViewNode::Match`] shows, as written.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Chosen {
@@ -128,6 +160,10 @@ pub struct UseDecl {
     /// Named `slot <name>` blocks passed beneath this use; lowered during
     /// call-site specialization in `emit/slots.rs`.
     pub named_slots: Vec<NamedSlotFill>,
+    /// Instance overrides authored on this use (inline root look/`press=`
+    /// attributes and `override "<path>"` blocks beneath the use); lowered
+    /// during call-site specialization in `emit/slots.rs`.
+    pub overrides: Vec<UseOverride>,
     /// Lowered slot fill component and its prop fills, populated by `emit/slots.rs`
     /// when mounted via `RegionKind::Children`.
     pub slot_fill: Option<(ComponentId, Vec<Fill>)>,

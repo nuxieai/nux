@@ -9828,3 +9828,127 @@ component Home
     assert!(found_unpruned && found_deadeq && found_nested);
 }
 
+#[test]
+fn instance_overrides_specialize_and_lower_cleanly() {
+    let kit_src = r##"component IconWrap
+  view
+    box id="frame"
+      symbol "close" id="glyph" color=#888888
+
+component PlanCard
+  props
+    title: string
+  view
+    column background-color=#111111 border-radius=8 padding=12
+      row id="head" gap=8
+        IconWrap id="icon_wrap"
+        text title id="title" color=#CCCCCC font-size=14
+      box id="badge" background-color=#222222
+        text "Standard" id="badge_text" color=#AAAAAA
+"##;
+    let main_src = r##"use PlanCard from "kit"
+
+routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Home
+  state picked = "none"
+  state accent = true
+  action pick(which: string)
+    picked = which
+  view
+    column
+      text picked id="picked"
+      PlanCard(title="Monthly") id="monthly" background-color=(accent ? #16A34A : #333333) border-radius=16 press=pick("monthly")
+        override "badge"
+          visibility="hidden"
+        override "title"
+          color=#FFFFFF
+          font-size=18
+      PlanCard(title="Annual") id="annual" border-radius=24 press=pick("annual")
+        override "badge"
+          background-color=#2563EB
+        override "badge_text"
+          text "Best value"
+          color=#FFFFFF
+        override "icon_wrap.glyph"
+          symbol "checkmark"
+          color=#FFFFFF
+"##;
+    let test_src = r##"test "instance overrides specialize per copy"
+  event started
+  expect text "picked" == "none"
+  expect text "badge_text" in "annual" == "Best value"
+  tap "annual"
+  expect text "picked" == "annual"
+  tap "monthly"
+  expect text "picked" == "monthly"
+"##;
+    let files = [
+        ("main.pr", main_src),
+        ("kit.pr", kit_src),
+        ("main.test.pr", test_src),
+    ];
+    let drawings = [
+        primer_compile::Drawing {
+            set: "lucide",
+            name: "check",
+            width: 24.0,
+            height: 24.0,
+            body: r#"<path fill="none" stroke="currentColor" stroke-width="2" d="M20 6L9 17l-5-5"/>"#,
+        },
+        primer_compile::Drawing {
+            set: "lucide",
+            name: "x",
+            width: 24.0,
+            height: 24.0,
+            body: r#"<path fill="none" stroke="currentColor" stroke-width="2" d="M18 6L6 18M6 6l12 12"/>"#,
+        },
+    ];
+    let checked = primer_compile::check_in(&files, &[], &drawings, "main")
+        .unwrap_or_else(|e| panic!("instance overrides check failed:\n{}", e.text(&files)));
+    let host = primer_compile::emit_for_host(&checked, &files, &Header { app: "app", experience: "exp", version: 1 })
+        .unwrap_or_else(|e| panic!("instance overrides emit failed:\n{}", e.text(&files)));
+
+    // Verify two distinct specialized `PlanCard$spec_*` components exist AND
+    // nested `IconWrap$spec_*` was specialized for `annual`'s `override "icon_wrap.glyph"`.
+    let t = host.plan.tables();
+    let spec_cards: Vec<&str> = t
+        .components
+        .iter()
+        .filter_map(|c| t.string(c.name))
+        .filter(|name| name.starts_with("PlanCard$spec_"))
+        .collect();
+    assert_eq!(spec_cards.len(), 2, "expected 2 specialized PlanCard clones, got: {spec_cards:?}");
+    let spec_icons: Vec<&str> = t
+        .components
+        .iter()
+        .filter_map(|c| t.string(c.name))
+        .filter(|name| name.starts_with("IconWrap$spec_"))
+        .collect();
+    assert_eq!(spec_icons.len(), 1, "expected 1 specialized IconWrap clone for annual, got: {spec_icons:?}");
+
+    // Verify test resolved overridden static text `"Best value"` on `badge_text`.
+    let saw_best_value = host.tests[0].steps.iter().any(|step| {
+        matches!(
+            &step.act,
+            primer_compile::Act::ExpectText { element, words }
+                if element.id == "badge_text"
+                    && words == "Best value"
+                    && matches!(&element.on[0].lines[0].words, primer_compile::Words::Written(w) if w == "Best value")
+        )
+    });
+    assert!(saw_best_value, "expected test ExpectText for overridden badge_text == \"Best value\"");
+}
+

@@ -29,10 +29,10 @@ use crate::words;
 /// A drawing read, before its box is known: its set and name, its view
 /// box, and its shapes.
 pub(super) struct Drawn {
-    set: String,
-    name: String,
-    view: (f64, f64),
-    shapes: Vec<SymbolShape>,
+    pub(super) set: String,
+    pub(super) name: String,
+    pub(super) view: (f64, f64),
+    pub(super) shapes: Vec<SymbolShape>,
 }
 
 impl<'a> Checker<'a> {

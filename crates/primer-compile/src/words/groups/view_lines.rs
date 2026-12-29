@@ -15,6 +15,12 @@ pub(crate) const CHILDREN: &str = "children";
 /// `keep if <cond>` in a component's view: hides its elements when false while preserving component state.
 pub(crate) const KEEP: &str = "keep";
 
+/// `override "<path>"` beneath a component use: overrides look, visibility, press, or static content on a targeted element inside that copy.
+pub(crate) const OVERRIDE: &str = "override";
+
+/// `"root"`: target path naming a single-root component's root element inside `override "root"`.
+pub(crate) const ROOT: &str = "root";
+
 pub(crate) const WORDS: &[Word] = &[
     word(IF, Place::View, "Shows the elements indented beneath it only while its condition is true.", PURCHASE),
     word(KEEP, Place::View, "Before a view's `if`: hides its elements when false while keeping component state (`keep if cond`).", CONTROLS),
@@ -34,4 +40,5 @@ pub(crate) const WORDS: &[Word] = &[
     ),
     word(IN, Place::View, "In a `for`, stands between the item's name and the list.", ROWS),
     word(CHILDREN, Place::View, "Places the elements passed beneath a use of this component (which must declare `slot`).", SLOT_EXAMPLE),
+    word(OVERRIDE, Place::View, "Overrides look, visibility, press, or static content on a targeted element inside one component use (`override \"id\"`).", SLOT_EXAMPLE),
 ];

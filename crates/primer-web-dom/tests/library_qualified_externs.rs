@@ -400,3 +400,45 @@ component Home
     );
 }
 
+#[test]
+fn instance_overrides_compile_to_web_dom() {
+    let main_src = r##"routes nav
+  home "/"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path("home"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Card
+  view
+    column background-color=#111111 border-radius=8
+      text "DefaultLabel" id="label" color=#AAAAAA
+
+component Home
+  view
+    column
+      Card border-radius=20
+        override "label"
+          text "OverriddenLabel"
+          color=#FFFFFF
+      Card
+"##;
+    let files = [("main.pr", main_src)];
+    let checked = primer_compile::check(&files, "main").expect("check overrides web dom");
+    let header = Header { app: "test-app", experience: "test-exp", version: 1 };
+    let plan = emit(&checked, &header).expect("emit");
+    let bundle = compile_plan(&plan).expect("web dom compile");
+    assert!(
+        bundle.module_js.contains("OverriddenLabel") && bundle.module_js.contains("DefaultLabel"),
+        "expected both overridden and default label outputs in module_js:\n{}",
+        bundle.module_js
+    );
+}
+

@@ -1479,3 +1479,44 @@ component Home
     assert!(formatted.contains("if has_slot()"));
 }
 
+#[test]
+fn formats_instance_overrides_idempotently() {
+    let src = "\
+routes nav
+  home \"/\"
+
+event client started()
+
+component App
+  on started
+    begin
+  action begin
+    nav = push(nav, path(\"home\"))
+  view
+    for e in stack(nav) key=e.id
+      Home
+
+component Card
+  props
+    title: string
+  view
+    column padding=12
+      text title id=\"title\"
+      box id=\"badge\"
+        text \"Standard\" id=\"badge_text\"
+
+component Home
+  view
+    Card(title=\"Annual\") background-color=#16A34A border-radius=12
+      override \"badge\"
+        visibility=\"hidden\"
+      override \"badge_text\"
+        text \"Best value\"
+        color=#FFFFFF
+";
+    let formatted = assert_idempotent_and_compile_equivalent(src);
+    assert!(formatted.contains("override \"badge\""));
+    assert!(formatted.contains("override \"badge_text\""));
+    assert!(formatted.contains("text \"Best value\""));
+}
+
