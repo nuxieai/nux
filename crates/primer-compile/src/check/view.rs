@@ -698,8 +698,10 @@ impl<'a> Checker<'a> {
     fn check_slot_uses(&mut self) {
         self.check_transferable_slot_forwards();
         let mut called_components: HashSet<usize> = HashSet::new();
-        for &(_, ref edge) in self.meter.each(&self.uses) {
-            called_components.insert(edge.to);
+        for &(holder, ref edge) in self.meter.each(&self.uses) {
+            if self.table.is_none() || holder != self.root {
+                called_components.insert(edge.to);
+            }
         }
         let mut stack_fors: Vec<(usize, Span)> = Vec::new();
         let mut seen_stack_fors: HashSet<(usize, Span)> = HashSet::new();
@@ -1298,14 +1300,14 @@ impl<'a> Checker<'a> {
                 }
                 ViewNode::Element(_) => {}
                 ViewNode::If { then, otherwise, .. } => {
-                    self.check_stack_fors_in_root(file, core::slice::from_ref(then.as_ref()), env, depth.saturating_add(1), seen_stack_fors, stack_fors);
+                    self.check_stack_fors_in_root(file, core::slice::from_ref(then.as_ref()), env, depth, seen_stack_fors, stack_fors);
                     if let Some(side) = otherwise {
-                        self.check_stack_fors_in_root(file, core::slice::from_ref(side.as_ref()), env, depth.saturating_add(1), seen_stack_fors, stack_fors);
+                        self.check_stack_fors_in_root(file, core::slice::from_ref(side.as_ref()), env, depth, seen_stack_fors, stack_fors);
                     }
                 }
                 ViewNode::Match { cases, .. } => {
                     for case in self.meter.each(cases) {
-                        self.check_stack_fors_in_root(file, core::slice::from_ref(&case.shows), env, depth.saturating_add(1), seen_stack_fors, stack_fors);
+                        self.check_stack_fors_in_root(file, core::slice::from_ref(&case.shows), env, depth, seen_stack_fors, stack_fors);
                     }
                 }
                 ViewNode::Children { slot, fallback, .. } => {
@@ -1315,10 +1317,10 @@ impl<'a> Checker<'a> {
                     {
                         if let Some(parent_env) = env.parent {
                             let caller_file = env.use_site.map_or(file, |(f, _, _)| f);
-                            self.check_stack_fors_in_root(caller_file, caller_nodes, parent_env, depth.saturating_add(1), seen_stack_fors, stack_fors);
+                            self.check_stack_fors_in_root(caller_file, caller_nodes, parent_env, depth, seen_stack_fors, stack_fors);
                         }
                     } else if !fallback.is_empty() {
-                        self.check_stack_fors_in_root(file, fallback, env, depth.saturating_add(1), seen_stack_fors, stack_fors);
+                        self.check_stack_fors_in_root(file, fallback, env, depth, seen_stack_fors, stack_fors);
                     }
                 }
                 ViewNode::Use(used) => {

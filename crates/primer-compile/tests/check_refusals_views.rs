@@ -1752,6 +1752,15 @@ component App
     //    (c) Nested root uses (`Wrapper` -> `Card` -> `Card` -> `children lead`) propagate stack context.
     let nested_root_uses_stack = shell("component Card\n  slot lead\n  view\n    children lead\ncomponent Wrapper\n  slot lead\n  view\n    Card\n      slot lead\n        Card\n          slot lead\n            children lead\ncomponent Home\n  state items: string[] = [\"a\", \"b\"]\n  view\n    stack\n      Wrapper\n        slot lead\n          for item in items key=item\n            text item");
     refused(&nested_root_uses_stack, "for.in_stack", "for item");
+
+    // 11. Codex R4 regressions:
+    //    (a) Slotted route component `Home` still has inner `button.unnamed` and `for.in_stack` checked.
+    let slotted_route_home_btn = shell("component IconBtn\n  props\n    go: action\n  slot\n  view\n    button press=go\n      children\ncomponent Home\n  slot unused_title\n  state n = 0\n  action noop\n    n = n + 1\n  view\n    IconBtn(go=noop)\n      box");
+    refused(&slotted_route_home_btn, "button.unnamed", "IconBtn(go=noop)");
+
+    //    (b) Guarded + fallback root-forwarding chain does not exhaust component depth before reaching `for`.
+    let guarded_deep_fwd_stack = shell("component L3\n  slot a\n  slot b\n  view\n    if true\n      children a\n        children b\ncomponent L2\n  slot b\n  view\n    if true\n      L3\n        slot b\n          children b\ncomponent L1\n  slot b\n  view\n    if true\n      L2\n        slot b\n          children b\ncomponent Home\n  state items: string[] = [\"a\", \"b\"]\n  view\n    stack\n      L1\n        slot b\n          for item in items key=item\n            text item");
+    refused(&guarded_deep_fwd_stack, "for.in_stack", "for item");
 }
 
 
