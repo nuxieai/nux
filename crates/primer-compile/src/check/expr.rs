@@ -3767,24 +3767,14 @@ impl<'a> Checker<'a> {
             })
             .collect();
         // Each rank in turn ([`Self::rank`]), handed what those typed
-        // before it give.
+        // before it give. Keeping the exact joined type (without pre-wrapping
+        // it in `optional`) lets `none` still synthesize `option<T>` while
+        // preserving exact strictness for genuine `option<…>` values and
+        // `option<…>[]` elements.
         for rank in 0..3u8 { // unmetered: three ranks, each value typed once among them
-            let (given, strict) = if rank == 0 {
-                (None, false)
-            } else {
-                let raw = self.agreed_so_far(&out);
-                let strict = matches!(raw, Some(Ty::Optional(_)));
-                (raw.map(optional), strict)
-            };
-            let hint = given.as_ref().map(|ty| {
-                if strict {
-                    Want::StrictHint(ty)
-                } else {
-                    Want::Hint(ty)
-                }
-            });
+            let given = if rank == 0 { None } else { self.agreed_so_far(&out) };
             for (index, _) in self.meter.each(ranks.iter().enumerate()).filter(|(_, at)| **at == rank) {
-                let expr = typed(self, cx, index, hint);
+                let expr = typed(self, cx, index, given.as_ref().map(Want::StrictHint));
                 if let Some(slot) = out.get_mut(index) {
                     *slot = Some(expr);
                 }
