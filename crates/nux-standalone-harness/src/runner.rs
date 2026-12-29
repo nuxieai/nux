@@ -114,7 +114,7 @@ fn extern_key(plan: &Plan, ext: ExternId) -> (Option<String>, Place, String) {
     (library, row.place, named(plan, row.name))
 }
 
-fn one_declaration(plan: &Plan, ext: ExternId, other: ExternId) -> bool {
+pub(crate) fn one_declaration(plan: &Plan, ext: ExternId, other: ExternId) -> bool {
     ext == other || extern_key(plan, ext) == extern_key(plan, other)
 }
 
@@ -3822,24 +3822,6 @@ impl<'a> StandaloneSession<'a> {
             .map(|island| island.maxlength)
     }
 
-    pub(crate) fn element_input_value(&self, element: &Element) -> Option<String> {
-        let (on, instance) = self.there(element).ok()?;
-        let path = path_of(on);
-        match property_in_view(
-            self.plan,
-            self.view(),
-            &self.engine,
-            instance,
-            &path,
-            on.view,
-            on.object,
-            VALUE,
-        ) {
-            Some(Value::Text(ref s)) => Some(s.clone()),
-            _ => None,
-        }
-    }
-
     pub(crate) fn tap_element(&mut self, element: &Element) -> Result<(), Vec<String>> {
         let (on, instance) = self.there(element)?;
         let path = path_of(on);
@@ -4228,13 +4210,50 @@ impl<'a> StandaloneSession<'a> {
         probe.engine.follow(&probe.device.alive.view);
         let before = probe.calls_made.len();
         match action {
-            RetriggerAction::Tap(el) => probe.tap_element(el).ok()?,
-            RetriggerAction::TypeEnter(el) => probe.type_element(el, &Typed::Enter).ok()?,
+            RetriggerAction::Tap(el) => {
+                if probe.is_element_disabled(el) {
+                    return None;
+                }
+                probe.tap_element(el).ok()?;
+            }
+            RetriggerAction::TypeEnter(el) => {
+                if probe.is_element_disabled(el) {
+                    return None;
+                }
+                probe.type_element(el, &Typed::Enter).ok()?;
+            }
             RetriggerAction::TypeText { element, text } => {
-                probe.type_element(element, &Typed::Text(text.clone())).ok()?
+                let (on, instance) = probe.there(element).ok()?;
+                let path = path_of(on);
+                if probe.control_is_disabled(instance, &path, on.view, on.object) {
+                    return None;
+                }
+                let most = probe
+                    .plan
+                    .tables()
+                    .islands
+                    .iter()
+                    .find(|island| island.component == on.view && island.object == on.object)
+                    .map(|island| island.maxlength)?;
+                let kept = primer_plan::field::kept(text, most);
+                probe
+                    .tapped(
+                        instance,
+                        on.view,
+                        path,
+                        on.object,
+                        &element.id,
+                        CHANGE,
+                        vec![Value::Text(kept)],
+                    )
+                    .ok()?;
+                probe.tell_settings().ok()?;
             }
             RetriggerAction::Select { element, value } => {
-                probe.select_element(element, value).ok()?
+                if probe.is_element_disabled(element) {
+                    return None;
+                }
+                probe.select_element(element, value).ok()?;
             }
         }
         probe
@@ -4434,8 +4453,8 @@ impl<'a> StandaloneSession<'a> {
             first.and_then(|base| base.checked_add(u64::from(pos)))
         };
 
-        let mut parent_by_artboard: Vec<(&[Step], std::collections::BTreeMap<u64, Option<u64>>)> =
-            Vec::new();
+        type ArtboardParents<'s> = (&'s [Step], std::collections::BTreeMap<u64, Option<u64>>);
+        let mut parent_by_artboard: Vec<ArtboardParents<'_>> = Vec::new();
         for made in &scene.made {
             if !engine.live(top_instance, &made.at) {
                 continue;
@@ -5405,6 +5424,21 @@ pub(crate) struct StepDriver<'a> {
 }
 
 impl<'a> StepDriver<'a> {
+    pub(crate) fn check_step_without_mutating(
+        &self,
+        test: &CompiledTest,
+        step_idx: usize,
+    ) -> bool {
+        let mut copy = StepDriver {
+            session: self.session.clone(),
+            times: self.times.clone(),
+            looked: self.looked.clone(),
+            leading_provide_idx: self.leading_provide_idx,
+            needs_screen: Vec::new(),
+        };
+        copy.run_step(test, step_idx).is_ok()
+    }
+
     pub(crate) fn start(
         plan: &'a Plan,
         names: &'a SceneNames,

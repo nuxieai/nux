@@ -4236,5 +4236,612 @@ test "typing refreshes feed"
     );
 }
 
+fn assert_repro_passes_against(fixed_main_pr: &str, repro_test: &str) {
+    let files = [("main.pr", fixed_main_pr), ("repro.test.pr", repro_test)];
+    let built = match compile(&Folder {
+        root: ROOT,
+        header: HEADER,
+        files: &files,
+        assets: &[],
+        drawings: &[],
+    }) {
+        Compiled::Built(b) => b,
+        Compiled::Refused(r) => {
+            panic!("generated repro failed to compile against fixed program:\n{repro_test}\n{}", r.text(&files))
+        }
+    };
+    let tested = test_folder(&built, &files, "explore-repro-fixed");
+    assert_eq!(tested.len(), 1, "expected 1 test in repro");
+    assert!(
+        tested[0].failure.is_none(),
+        "expected generated repro to PASS once the late-reply bug is fixed:\n{repro_test}\nfailure: {:#?}",
+        tested[0].failure
+    );
+}
+
+/// Regression tests for Codex Review Round 2 findings:
+/// 1. Control-probe comparison prevents dispatch-action self-mutation (e.g.
+///    `page = page + 1`) from falsely attributing unrelated edits or timers to
+///    arg changes while still flagging genuine query edits.
+/// 2. Clock-driven argument changes on non-tap dispatches (`event opened`)
+///    detect stale writes on both late success and late offline failure.
+/// 3. Tapping a `cancel` button that opens a confirmation overlay (`0 -> 1`
+///    overlays) is not misclassified as backing out a step.
+/// 4. Removing scalar-equality fallback prevents an unrelated `notes` input
+///    sharing `"cats"` from falsely triggering `late_reply_stale_write`.
+/// 5. Unnamed stale UI driven by derived state (`derive show_notice = failed(lookup)`)
+///    emits a verified `expect state show_notice == false` repro.
+/// 6. Earlier unasserted `send` calls (both at dispatch and during interleaving)
+///    are checkpointed with `expect sent <name>` so `expect not sent <name>`
+///    strictly isolates the late reply and passes once guarded.
+#[test]
+fn round2_review_regressions_control_probe_clock_event_confirm_overlay_derive_and_send_checkpoints() {
+    // 1. Dispatch action increments `page = page + 1` on each call; unrelated
+    //    `toggle_details` and `heartbeat` timer must emit 0 false stale-write
+    //    findings, while editing `query` still flags genuine stale writes.
+    let self_mutating_pr = r#"
+shape SearchResult
+  title: string
+
+send search_api(q: string, page: number): SearchResult  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state query = "cats"
+  state page = 0
+  state details = false
+  state ticks = 0 persist
+  state result = ""
+  state notice = ""
+  mutation lookup: SearchResult then got_result else got_failed
+
+  on opened
+    open
+
+  task heartbeat when depth(nav) > 0
+    every(5s, bump_ticks)
+
+  action open
+    nav = push(nav, path("home"))
+
+  action bump_ticks
+    ticks = ticks + 1
+
+  action toggle_details
+    details = not details
+
+  action update_query(next: string)
+    query = next
+
+  action run_search
+    page = page + 1
+    notice = ""
+    send lookup = search_api(q=query, page=page)
+
+  action got_result(r: SearchResult)
+    result = r.title
+
+  action got_failed(err: Failure)
+    notice = "Offline"
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(query=query, details=details, result=result, notice=notice, busy=pending(lookup), update=update_query, toggle=toggle_details, go=run_search)
+
+component Home
+  props
+    query: string
+    details: boolean
+    result: string
+    notice: string
+    busy: boolean
+    update: action(string)
+    toggle: action
+    go: action
+  view
+    column
+      input id="query" label="Search" value=query change=update
+      button id="toggle_details" press=toggle
+        text "Details"
+      button id="go" disabled=busy press=go
+        text "Search"
+      if details
+        text "Extra details"
+      if notice != ""
+        text notice id="notice"
+      text result id="result"
+"#;
+    let self_mutating_test = r#"
+test "toggle details and search"
+  event opened
+  tap "go"
+  search_api answers title="Cat Page 1"
+  tap "toggle_details"
+  type "query" "dogs"
+  tap "go"
+  search_api answers title="Dog Page 2"
+"#;
+    let files1 = [("main.pr", self_mutating_pr), ("main.test.pr", self_mutating_test)];
+    let built1 = compile_and_assert_passing(&files1);
+    let report1 = explore_folder(&built1, &files1, ROOT, None, ExploreOptions::default());
+    assert!(
+        !report1.findings.iter().any(|f| {
+            matches!(
+                &f.kind,
+                ExploreFindingKind::LateReplyStaleWrite { interleaving, .. }
+                if interleaving.contains("toggle_details") || interleaving.starts_with("clock +")
+            )
+        }),
+        "unrelated `toggle_details` and `heartbeat` timer must NOT trigger false stale-write findings when `run_search` increments `page`: {:#?}",
+        report1.findings
+    );
+    assert!(
+        report1.findings.iter().any(|f| {
+            f.category == ExploreCategory::LateReplyStaleWrite
+                && f.repro_test.contains("type \"query\" \"dogs\"")
+        }),
+        "genuine `type \"query\" \"dogs\"` edit must still flag stale write: {:#?}",
+        report1.findings
+    );
+
+    // 2. Non-tap dispatch (`event opened`) + armed timer changing `query`
+    //    must detect stale writes on both late success and late offline failure,
+    //    while an unrelated `elapsed` timer emits 0 false positives.
+    let event_clock_pr = r#"
+shape SearchResult
+  title: string
+
+send search_api(q: string): SearchResult  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state query = "cats"
+  state result = ""
+  state notice = ""
+  mutation lookup: SearchResult then got_result else got_failed
+
+  on opened
+    boot
+
+  task switch_query when query == "cats"
+    after(1s, change_query)
+
+  action boot
+    nav = push(nav, path("home"))
+    send lookup = search_api(q=query)
+
+  action change_query
+    query = "dogs"
+
+  action got_result(r: SearchResult)
+    result = r.title
+
+  action got_failed(err: Failure)
+    notice = "Offline"
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(query=query, result=result, notice=notice)
+
+component Home
+  props
+    query: string
+    result: string
+    notice: string
+  view
+    column
+      text query
+      if notice != ""
+        text notice id="notice"
+      text result id="result"
+"#;
+    let event_clock_test = r#"
+test "opened starts search"
+  event opened
+  search_api answers title="Cat Facts"
+  expect state result == "Cat Facts"
+"#;
+    let files2 = [("main.pr", event_clock_pr), ("main.test.pr", event_clock_test)];
+    let built2 = compile_and_assert_passing(&files2);
+    let report2 = explore_folder(&built2, &files2, ROOT, None, ExploreOptions::default());
+    let clock_success = report2
+        .findings
+        .iter()
+        .find(|f| {
+            f.category == ExploreCategory::LateReplyStaleWrite
+                && f.repro_test.contains("clock + 1s")
+                && f.repro_test.contains("search_api answers title=\"Cat Facts\"")
+        })
+        .expect("expected clock-driven stale write on late success for `event opened` dispatch");
+    assert_repro_replays_and_fails_on_expect(event_clock_pr, &clock_success.repro_test);
+    let clock_offline = report2
+        .findings
+        .iter()
+        .find(|f| {
+            f.category == ExploreCategory::LateReplyStaleWrite
+                && f.repro_test.contains("clock + 1s")
+                && f.repro_test.contains("search_api fails \"offline\"")
+        })
+        .expect("expected clock-driven stale write on late offline failure for `event opened` dispatch");
+    assert_repro_replays_and_fails_on_expect(event_clock_pr, &clock_offline.repro_test);
+
+    // 3. `cancel` button opening a confirmation overlay (`0 -> 1` overlays)
+    //    must NOT be misclassified as `StepBackedOut` / `late_reply_route_hijack`.
+    let confirm_overlay_pr = r#"
+shape SaveResult
+  ok: boolean
+
+send save_profile(): SaveResult  needs client
+
+routes nav
+  editor "/"
+  done "/done"
+
+event client opened()
+
+component App
+  state show_confirm = false
+  state notice = ""
+  mutation save: SaveResult then saved else save_failed
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("editor"))
+
+  action submit
+    notice = ""
+    send save = save_profile()
+
+  action ask_cancel
+    show_confirm = true
+
+  action keep_editing
+    show_confirm = false
+
+  action saved(r: SaveResult)
+    if r.ok
+      show_confirm = false
+      nav = push(nav, path("done"))
+
+  action save_failed(err: Failure)
+    notice = "Could not save"
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "editor"
+        Editor(show_confirm=show_confirm, notice=notice, busy=pending(save), submit=submit, ask_cancel=ask_cancel, keep=keep_editing)
+      if e.name == "done"
+        Done()
+
+component Editor
+  props
+    show_confirm: boolean
+    notice: string
+    busy: boolean
+    submit: action
+    ask_cancel: action
+    keep: action
+  view
+    column
+      text "Edit profile"
+      if notice != ""
+        text notice id="notice"
+      button id="cancel" anchor="--cancel" press=ask_cancel label="Cancel"
+        text "Cancel"
+      button id="save" disabled=busy press=submit
+        text "Save"
+      if show_confirm
+        overlay anchor="--cancel" dismiss=keep
+          column
+            text "Discard unsaved changes?"
+            button id="keep" press=keep
+              text "Keep editing"
+
+component Done
+  view
+    column
+      text "Saved!"
+"#;
+    let confirm_overlay_test = r#"
+test "save finishes to done"
+  event opened
+  tap "save"
+  save_profile answers ok=true
+  expect route done
+"#;
+    let files3 = [("main.pr", confirm_overlay_pr), ("main.test.pr", confirm_overlay_test)];
+    let built3 = compile_and_assert_passing(&files3);
+    let report3 = explore_folder(&built3, &files3, ROOT, None, ExploreOptions::default());
+    assert!(
+        !report3.findings.iter().any(|f| {
+            matches!(
+                f.category,
+                ExploreCategory::LateReplyRouteHijack
+                    | ExploreCategory::LateReplyDuplicateNavigation
+                    | ExploreCategory::LateReplyStaleWrite
+            )
+        }),
+        "opening a confirmation overlay via `cancel` must NOT emit false late-reply findings: {:#?}",
+        report3.findings
+    );
+
+    // 4. Unrelated `notes` input sharing `"cats"` with an `event opened`
+    //    `search_api(q=query)` call must NOT trigger false `late_reply_stale_write`.
+    let unrelated_notes_pr = r#"
+shape SearchResult
+  title: string
+
+send search_api(q: string): SearchResult  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state query = "cats"
+  state notes = "cats"
+  state result = ""
+  state notice = ""
+  mutation lookup: SearchResult then got_result else got_failed
+
+  on opened
+    boot
+
+  action boot
+    nav = push(nav, path("home"))
+    send lookup = search_api(q=query)
+
+  action edit_notes(next: string)
+    notes = next
+
+  action got_result(r: SearchResult)
+    result = r.title
+
+  action got_failed(err: Failure)
+    notice = "Offline"
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(notes=notes, result=result, notice=notice, edit_notes=edit_notes)
+
+component Home
+  props
+    notes: string
+    result: string
+    notice: string
+    edit_notes: action(string)
+  view
+    column
+      input id="notes" label="Notes" value=notes change=edit_notes
+      if notice != ""
+        text notice id="notice"
+      text result id="result"
+"#;
+    let unrelated_notes_test = r#"
+test "opened searches while notes edited later"
+  event opened
+  search_api answers title="Cat Facts"
+  type "notes" "dogs"
+  expect state notes == "dogs"
+"#;
+    let files4 = [("main.pr", unrelated_notes_pr), ("main.test.pr", unrelated_notes_test)];
+    let built4 = compile_and_assert_passing(&files4);
+    let report4 = explore_folder(&built4, &files4, ROOT, None, ExploreOptions::default());
+    assert!(
+        !report4
+            .findings
+            .iter()
+            .any(|f| f.category == ExploreCategory::LateReplyStaleWrite),
+        "editing unrelated `notes` initialized to `\"cats\"` must NOT trigger false `late_reply_stale_write`: {:#?}",
+        report4.findings
+    );
+
+    // 5. Unnamed stale banner driven by `derive show_notice = failed(lookup)`
+    //    must emit a verified `expect state show_notice == false` repro that
+    //    passes once stale mutation state is cleared on query change.
+    let derive_banner_buggy = r#"
+shape SearchResult
+  title: string
+
+send search_api(q: string): SearchResult  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state query = "cats"
+  state pending_query = ""
+  state result = ""
+  mutation lookup: SearchResult then got_result
+  derive show_notice = failed(lookup)
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action update_query(next: string)
+    query = next
+
+  action run_search
+    pending_query = query
+    send lookup = search_api(q=query)
+
+  action got_result(r: SearchResult)
+    if pending_query == query
+      result = r.title
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(query=query, result=result, show_notice=show_notice, busy=pending(lookup), update=update_query, go=run_search)
+
+component Home
+  props
+    query: string
+    result: string
+    show_notice: boolean
+    busy: boolean
+    update: action(string)
+    go: action
+  view
+    column
+      input id="query" label="Search" value=query change=update
+      button id="go" disabled=busy press=go
+        text "Search"
+      if show_notice
+        text "Search failed."
+      text result id="result"
+"#;
+    let derive_banner_fixed = derive_banner_buggy.replace(
+        "  derive show_notice = failed(lookup)",
+        "  derive show_notice = failed(lookup) and pending_query == query",
+    );
+    let derive_banner_test = r#"
+test "search cats then dogs with derived banner"
+  event opened
+  type "query" "cats"
+  tap "go"
+  search_api answers title="Cat Facts"
+  type "query" "dogs"
+  tap "go"
+  search_api answers title="Dog Facts"
+"#;
+    let files5 = [("main.pr", derive_banner_buggy), ("main.test.pr", derive_banner_test)];
+    let built5 = compile_and_assert_passing(&files5);
+    let report5 = explore_folder(&built5, &files5, ROOT, None, ExploreOptions::default());
+    let derive_stale = report5
+        .findings
+        .iter()
+        .find(|f| {
+            f.category == ExploreCategory::LateReplyStaleWrite
+                && f.repro_test.contains("search_api fails \"offline\"")
+        })
+        .expect("expected stale write for unnamed banner driven by `derive show_notice = failed(lookup)`");
+    assert!(derive_stale.repro_verified);
+    assert!(
+        derive_stale.repro_test.contains("expect state show_notice == false"),
+        "expected derived-state regression assertion:\n{}",
+        derive_stale.repro_test
+    );
+    assert_repro_replays_and_fails_on_expect(derive_banner_buggy, &derive_stale.repro_test);
+    assert_repro_passes_against(&derive_banner_fixed, &derive_stale.repro_test);
+
+    // 6. Earlier unasserted `send track(...)` at dispatch AND during
+    //    interleaving must be checkpointed with `expect sent track` so
+    //    `expect not sent track` isolates ONLY the late reply and passes once
+    //    the late handler is guarded.
+    let send_checkpoint_buggy = r#"
+shape SearchResult
+  title: string
+
+send search_api(q: string): SearchResult  needs client
+send track(event: string)  needs client
+
+routes nav
+  home "/"
+
+event client opened()
+
+component App
+  state query = "cats"
+  state pending_query = ""
+  state notice = ""
+  mutation lookup: SearchResult then got_result else got_failed
+
+  on opened
+    open
+
+  action open
+    nav = push(nav, path("home"))
+
+  action update_query(next: string)
+    query = next
+    track(event="query_edited")
+
+  action run_search
+    pending_query = query
+    notice = ""
+    track(event="search_started")
+    send lookup = search_api(q=query)
+
+  action got_result(r: SearchResult)
+    track(event="search_finished")
+
+  action got_failed(err: Failure)
+    notice = "Offline"
+
+  view
+    for e in stack(nav) key=e.id
+      if e.name == "home"
+        Home(query=query, notice=notice, busy=pending(lookup), update=update_query, go=run_search)
+
+component Home
+  props
+    query: string
+    notice: string
+    busy: boolean
+    update: action(string)
+    go: action
+  view
+    column
+      input id="query" label="Search" value=query change=update
+      button id="go" disabled=busy press=go
+        text "Search"
+      if notice != ""
+        text notice id="notice"
+"#;
+    let send_checkpoint_fixed = send_checkpoint_buggy.replace(
+        "  action got_result(r: SearchResult)\n    track(event=\"search_finished\")",
+        "  action got_result(r: SearchResult)\n    if pending_query == query\n      track(event=\"search_finished\")",
+    );
+    let send_checkpoint_test = r#"
+test "search emits telemetry without asserting sent"
+  event opened
+  tap "go"
+  search_api answers title="Cat Facts"
+  type "query" "dogs"
+  tap "go"
+  search_api answers title="Dog Facts"
+"#;
+    let files6 = [("main.pr", send_checkpoint_buggy), ("main.test.pr", send_checkpoint_test)];
+    let built6 = compile_and_assert_passing(&files6);
+    let report6 = explore_folder(&built6, &files6, ROOT, None, ExploreOptions::default());
+    let send_stale = report6
+        .findings
+        .iter()
+        .find(|f| {
+            f.category == ExploreCategory::LateReplyStaleWrite
+                && f.repro_test.contains("expect not sent track")
+        })
+        .expect("expected late-send stale write with `expect not sent track`");
+    assert!(send_stale.repro_verified);
+    assert!(
+        send_stale.repro_test.matches("expect sent track").count() >= 2,
+        "expected `expect sent track` checkpoints after both dispatch and interleaving edit:\n{}",
+        send_stale.repro_test
+    );
+    assert_repro_replays_and_fails_on_expect(send_checkpoint_buggy, &send_stale.repro_test);
+    assert_repro_passes_against(&send_checkpoint_fixed, &send_stale.repro_test);
+}
+
+
 
 
