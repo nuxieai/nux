@@ -144,8 +144,7 @@ impl<'a> Checker<'a> {
     fn want_needs_some(&self, want: Option<Want<'_, '_>>) -> bool {
         match want {
             Some(Want::Need(need)) => self.needs_some(need.ty, &need.expected),
-            Some(Want::Hint(ty)) => matches!(ty, Ty::Optional(_)),
-            None => false,
+            Some(Want::Hint(_)) | None => false,
         }
     }
 
@@ -443,7 +442,7 @@ impl<'a> Checker<'a> {
             syn::ExprKind::Call { name, arguments } if self.option_word(cx, &name.text) => {
                 self.option_call(cx, span, name, arguments, want)
             }
-            syn::ExprKind::Call { name, arguments } => self.call(cx, span, name, arguments),
+            syn::ExprKind::Call { name, arguments } => self.call(cx, span, name, arguments, want),
             syn::ExprKind::Not(inner) => {
                 let inner = self.condition(cx, inner, Condition::Not);
                 typed(Ty::Boolean, ExprKind::Not(Box::new(inner)))
@@ -1873,6 +1872,7 @@ impl<'a> Checker<'a> {
             };
         }
         // The place's type, its option left out, hints the value's.
+        let before = self.refusals.len();
         let inner = want.map(|want| bare(want.ty()).clone());
         let held = self.expr(cx, value, inner.as_ref().map(Want::Hint));
         if is_poison(&held.ty) {
@@ -1882,6 +1882,26 @@ impl<'a> Checker<'a> {
             let message = format!("`{word}` holds a value that is never `{}`, and this may be `{0}`: it is an option already", words::NONE);
             let fix = Remedy::written(Written::SomeOfOption, format!("Write the value without `{word}( )`: it is an option already."));
             return self.refused_with(cx, value.span, ids::OPTION_NESTED, message, fix);
+        }
+        if self.collect_redundant_some
+            && !self.edits_off
+            && !self.files.get(cx.file()).is_some_and(|file| file.is_library())
+            && self.refusals.len() == before
+            && let Some(Want::Need(need)) = want
+            && let Ty::Optional(inner_ty) = need.ty
+            && !is_poison(inner_ty)
+            && !matches!(inner_ty.as_ref(), Ty::Stated | Ty::Place)
+            && need
+                .expected
+                .takes_plain(&|file| self.files.get(file).is_some_and(|info| info.is_library()))
+            && self.fits_value(inner_ty, &held.ty) == Fit::Yes
+        {
+            self.redundant_somes.push(out::RedundantSome {
+                file: out::FileId(cx.file()),
+                call_span: span,
+                inner_span: value.span,
+                needs_parens: !is_atomic(value),
+            });
         }
         Expr { span, ty: optional(held.ty.clone()), kind: ExprKind::As(Box::new(held)) }
     }
@@ -1900,7 +1920,7 @@ impl<'a> Checker<'a> {
 
     /// A call that gives a value: a function, a shape written out, or
     /// `pending(x)`, `failed(x)` or `failure(x)` of a mutation.
-    fn call(&mut self, cx: &mut Cx<'a>, span: Span, name: &'a syn::Name, arguments: &'a [syn::Argument]) -> Expr {
+    fn call(&mut self, cx: &mut Cx<'a>, span: Span, name: &'a syn::Name, arguments: &'a [syn::Argument], want: Option<Want<'_, 'a>>) -> Expr {
         let text = name.text.as_str();
         if let Some(expr) = self.router_call(cx, span, name, arguments) {
             return expr;
@@ -1958,7 +1978,7 @@ impl<'a> Checker<'a> {
                         | words::app::BUILTIN_FILTER
                 ) =>
             {
-                self.app_builtin_call(cx, span, text, arguments)
+                self.app_builtin_call(cx, span, text, arguments, want)
             }
             Found::Nothing
                 if matches!(cx.site(), Site::Operation(_))
@@ -2442,7 +2462,7 @@ impl<'a> Checker<'a> {
     /// Pure built-in helpers admitted only under `profile = "app"`:
     /// `length(list)`, `abs(number)`, `map(list, x => expr)`, and
     /// `filter(list, x => pred)`.
-    fn app_builtin_call(&mut self, cx: &mut Cx<'a>, span: Span, name: &str, arguments: &'a [syn::Argument]) -> Expr {
+    fn app_builtin_call(&mut self, cx: &mut Cx<'a>, span: Span, name: &str, arguments: &'a [syn::Argument], want: Option<Want<'_, 'a>>) -> Expr {
         match name {
             words::app::BUILTIN_LENGTH => {
                 let [syn::Argument { name: None, value, .. }] = arguments else {
@@ -2500,20 +2520,57 @@ impl<'a> Checker<'a> {
                     fact: None,
                 };
                 cx.declare_matched(receives.text.as_str(), matched);
-                let body = if is_filter {
-                    self.condition(cx, body_syn, Condition::Value)
+                let map_need = if !is_filter {
+                    match want {
+                        Some(Want::Need(need)) => match bare(need.ty) {
+                            Ty::List(expected_elem) if !is_poison(expected_elem) => {
+                                Some((expected_elem.as_ref().clone(), need.expected.within(Part::Item)))
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    }
                 } else {
-                    self.expr(cx, body_syn, None)
+                    None
+                };
+                let (body, fit_ok) = if is_filter {
+                    (self.condition(cx, body_syn, Condition::Value), true)
+                } else if let Some((ref expected_elem, expected)) = map_need {
+                    let got = self.used(
+                        cx,
+                        body_syn,
+                        Some(Want::new(expected_elem, expected)),
+                        Use::Value,
+                    );
+                    if is_poison(&got.ty) {
+                        (got, false)
+                    } else if self.fit(cx, expected_elem, &got, Some(body_syn), &expected) {
+                        (turned(expected_elem, got), true)
+                    } else {
+                        (got, false)
+                    }
+                } else {
+                    let hint_elem = match want {
+                        Some(Want::Hint(ty)) => match bare(ty) {
+                            Ty::List(elem) if !is_poison(elem) => Some(elem.as_ref().clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    (self.expr(cx, body_syn, hint_elem.as_ref().map(Want::Hint)), true)
                 };
                 cx.leave_matched();
-                if is_poison(&body.ty) {
+                if !fit_ok || is_poison(&body.ty) {
                     return super::poisoned(span);
                 }
                 if is_filter {
                     let ty = list.ty.clone();
                     Expr { span, ty, kind: ExprKind::Call(Call::BuiltinFilter { list: Box::new(list), item_id, body: Box::new(body) }) }
                 } else {
-                    let ty = Ty::List(Box::new(body.ty.clone()));
+                    let ty = match map_need {
+                        Some((expected_elem, _)) => Ty::List(Box::new(expected_elem)),
+                        None => Ty::List(Box::new(body.ty.clone())),
+                    };
                     Expr { span, ty, kind: ExprKind::Call(Call::BuiltinMap { list: Box::new(list), item_id, body: Box::new(body) }) }
                 }
             }

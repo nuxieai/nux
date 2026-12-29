@@ -29,8 +29,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use primer_compile::{
-    MediaKind, MediaSetting, MediaStep, MediaSummaryRow, SvgMetrics, UnusedComponent,
-    UnusedMediaResource, format_media_summary, json_string,
+    MediaKind, MediaSetting, MediaStep, MediaSummaryRow, ServerReadGroup, SvgMetrics,
+    UnusedComponent, UnusedMediaResource, format_media_summary, format_server_read_advisories_text,
+    json_string, server_read_groups_json,
 };
 use primer_compile::warnings::{self, Warnings};
 use primer_folder::{Tested, TestedValue, Written};
@@ -80,6 +81,11 @@ pub(crate) struct ReportOptions {
     pub(crate) explore_min_severity: nux_standalone_harness::ExploreSeverity,
     /// Fail when `explore_report` truncated any search budget (`--fail-on-truncated`).
     pub(crate) fail_on_truncated: bool,
+    /// When `true` (`--advisories`), prints non-blocking structured advisories in text output
+    /// and always emits the `advisories` JSON field.
+    pub(crate) show_advisories: bool,
+    /// Non-blocking independent server-read advisories (`#10`), with `.pr` file paths resolved.
+    pub(crate) server_read_advisories: Vec<ServerReadGroup>,
 }
 
 pub(crate) fn media_kind_name(kind: MediaKind) -> &'static str {
@@ -198,6 +204,11 @@ pub(crate) fn text(
     }
     if let Some(explore) = &options.explore_report {
         out.push_str(&explore.text_with_min_severity(options.explore_min_severity));
+    }
+    if options.show_advisories {
+        out.push_str(&format_server_read_advisories_text(
+            &options.server_read_advisories,
+        ));
     }
     out
 }
@@ -406,8 +417,17 @@ pub(crate) fn json(
         Some(explore) => format!(",\"explore\":{}", explore.json_object()),
         None => String::new(),
     };
+    let advisories_field = if options.show_advisories || !options.server_read_advisories.is_empty()
+    {
+        format!(
+            ",\"advisories\":{{\"independent_server_reads\":{}}}",
+            server_read_groups_json(&options.server_read_advisories)
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "{{\"stage\":\"written\",\"ran_out\":false,\"more\":0,\"refusals\":[],\"faults\":[],{}:{},{}:{},\"tests\":[{}]{media_field}{media_steps_field}{missing_media_field}{unused_media_field}{unused_components_field}{svg_metrics_field}{filter_fields}{explore_field}}}\n",
+        "{{\"stage\":\"written\",\"ran_out\":false,\"more\":0,\"refusals\":[],\"faults\":[],{}:{},{}:{},\"tests\":[{}]{media_field}{media_steps_field}{missing_media_field}{unused_media_field}{unused_components_field}{svg_metrics_field}{filter_fields}{explore_field}{advisories_field}}}\n",
         json_string(warnings::FIELD),
         warnings.json(),
         json_string(warnings::MORE_FIELD),

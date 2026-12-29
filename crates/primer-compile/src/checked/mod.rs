@@ -122,6 +122,19 @@ pub struct UnusedOperationNeed {
     pub edit: Option<crate::refusals::Edit>,
 }
 
+/// One provably redundant `some(x)` wrapper recorded during checking when
+/// [`crate::CheckOptions::collect_redundant_some`] is enabled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedundantSome {
+    pub file: FileId,
+    pub call_span: Span,
+    pub inner_span: Span,
+    /// `true` when `x` is a lower-precedence expression (such as `? :`, `??`,
+    /// binary operators, unary `not`/`-`, `match`, or lambda) whose surrounding
+    /// parentheses must be preserved when removing `some`.
+    pub needs_parens: bool,
+}
+
 /// Style source body + resolved base index captured for incremental lowering probes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProbeStyle {
@@ -186,6 +199,13 @@ pub struct Checked {
     /// Unused capabilities declared in `export operation ... needs ...` clauses
     /// (surfaced by warning `operation.unused_need`).
     pub operation_unused_needs: Vec<UnusedOperationNeed>,
+    /// Non-blocking structured advisories for maximal contiguous groups of
+    /// `>= 2` data-independent server/operation reads (`#10`). Never in
+    /// `warnings::ALL` and never automatically reordered.
+    pub server_read_advisories: Vec<crate::read_deps::ServerReadGroup>,
+    /// Provably redundant `some(x)` wrappers recorded when
+    /// [`crate::CheckOptions::collect_redundant_some`] is `true` (`#11`).
+    pub redundant_somes: Vec<RedundantSome>,
     /// The steps of each `send server` that has lines beneath it, in the
     /// order the sends are declared: what the server program is written
     /// from ([`StepsDecl`]).

@@ -61,8 +61,9 @@ pub use scripted_resource_compiler::{RstbTargetProfile, ShaderGeometryKind, Shad
 pub use nux_machine::{HOLDOUT_VARIANT_ID, PlanExperiment, PlanExperimentVariant};
 pub use primer_compile::{
     CapabilityPattern, CatalogSpec, CoreCapability, DeclaredNeeds, ExternalModule, HostFeatures,
-    PORTABLE_NUX_APP_ITEMS, ShippedAdmission, is_reserved_package_name, is_valid_capability_id,
-    is_valid_host_contract, is_valid_package_name,
+    PORTABLE_NUX_APP_ITEMS, ServerReadCall, ServerReadContainerKind, ServerReadGroup,
+    ShippedAdmission, is_reserved_package_name, is_valid_capability_id, is_valid_host_contract,
+    is_valid_package_name,
 };
 pub use primer_plan::AdmissionBudget;
 pub use primer_plan::Goal;
@@ -1039,6 +1040,8 @@ pub struct Built {
     pub svg_metrics: SvgMetrics,
     /// Summary rows for `nux check`'s media list.
     pub media_summary: Vec<MediaSummaryRow>,
+    /// Non-blocking structured advisories for independent server/operation reads (`#10`).
+    pub server_read_advisories: Vec<ServerReadGroup>,
     /// Compiled recordings beside (never inside) the shipped plan.
     pub recordings: Vec<CompiledRecording>,
     /// The plan and the server program as they loaded, which the tests run
@@ -1449,6 +1452,7 @@ fn finish_compile(
         unused_components: host.unused_components,
         svg_metrics: host.svg_metrics,
         media_summary: host.media_summary,
+        server_read_advisories: host.server_read_advisories,
         recordings: host.recordings,
         loaded: (host.plan, host.server),
     })

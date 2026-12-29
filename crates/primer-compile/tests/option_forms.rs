@@ -3406,3 +3406,293 @@ component App
     let shadowed_state = State::new(&shadowed_plan).expect("shadowed state");
     assert_eq!(shadowed_state.derive(plan_derive(&shadowed_plan, "out")), Some(&Value::number(777.0).unwrap()));
 }
+
+/// Wave D (#11): Option-boundary parity matrix covering ALL 5 fixed compiler
+/// option-lifting gaps plus strict `option.value_needed` preservation.
+#[test]
+fn wave_d_option_boundary_parity_matrix() {
+    use primer_compile::{CatalogSpec, CheckOptions, ExternalPackages, check_with_options};
+
+    // ---- Gap 1: External-library host widget props (`library_widget_prop_attr`) ----
+    let ui_lib = "\
+export shape Row
+  id: string
+
+export tag ui-panel host=\"acme-ui\"
+  title: string
+  subtitle: option<string>
+  count: option<number>
+  active: option<boolean>
+  kind: option<enum<\"a\", \"b\", \"c\">>
+  row: option<Row>
+  items: option<string>[]
+";
+    let widget_ok = "\
+use Row, ui-panel from \"acme/ui\"
+
+routes nav
+  home \"/\"
+
+component App
+  view
+    for e in stack(nav) key=e.id
+      Panel
+
+component Panel
+  state flag = true
+  state narrow: enum<\"a\", \"b\"> = \"a\"
+  view
+    column
+      ui-panel title=narrow subtitle=\"plain\" count=42 active=true kind=narrow row=Row(id=\"r1\") items=[\"x\", none]
+      ui-panel title=\"ok\" subtitle=(flag ? \"yes\" : none) count=(flag ? 7 : none) kind=(flag ? \"b\" : none) items=(flag ? [\"y\", none] : [])
+";
+    let ext = ExternalPackages {
+        prefixes: &["acme"],
+        modules: &[("acme/ui", ui_lib)],
+        ..ExternalPackages::default()
+    };
+    let sandboxed = CheckOptions {
+        external: ext,
+        catalog: CatalogSpec::SANDBOXED,
+        declared_capabilities: Some(&[]),
+        ..CheckOptions::default()
+    };
+    check_with_options(&[("main.pr", widget_ok)], sandboxed, "main")
+        .unwrap_or_else(|r| panic!("Gap 1 widget option lifting must succeed:\n{}", r.text(&[("main.pr", widget_ok)])));
+
+    // Mismatched type and unguarded optional on library widget prop are still refused.
+    let widget_bad_type = "\
+use ui-panel from \"acme/ui\"
+routes nav
+  home \"/\"
+component App
+  view
+    for e in stack(nav) key=e.id
+      Panel
+component Panel
+  view
+    ui-panel title=\"ok\" count=\"not-a-number\"
+";
+    let bad = check_with_options(&[("main.pr", widget_bad_type)], sandboxed, "main")
+        .expect_err("wrong type on widget prop must be refused");
+    assert!(bad.refusals.iter().any(|r| r.id == "type.mismatch"), "{bad:#?}");
+
+    let widget_unguarded = "\
+use ui-panel from \"acme/ui\"
+routes nav
+  home \"/\"
+component App
+  view
+    for e in stack(nav) key=e.id
+      Panel
+component Panel
+  state opt: option<string> = none
+  view
+    ui-panel title=opt
+";
+    let unguarded = check_with_options(&[("main.pr", widget_unguarded)], sandboxed, "main")
+        .expect_err("unguarded optional into required widget prop must be refused");
+    assert!(unguarded.refusals.iter().any(|r| r.id == "optional.unguarded"), "{unguarded:#?}");
+
+    // ---- Gap 2: `export operation` typed `let` & `operation_extern_return_type` ----
+    let ops_lib = "\
+shape Item
+  id: string
+
+source fetch_item(id: string): Item  needs data.read
+source list_items(): Item[]  needs data.read
+";
+    let ops_ok = "\
+use Item, fetch_item, list_items from \"acme/data\"
+
+shape Out
+  label: option<string>
+  found: option<string>
+  nums: option<number>[]
+  rows: option<Item>[]
+
+export operation check_typed_lets(flag: boolean): Out  needs data.read
+  let a: option<string> = \"plain\"
+  let b: option<string> = flag ? \"yes\" : none
+  let xs: option<number>[] = [1, none]
+  let maybe_item: option<Item> = fetch_item(id=\"1\")
+  let found_id: option<string> = match maybe_item { case some(it) => it.id, case none => none }
+  let all = list_items()
+  let opt_rows: option<Item>[] = map(all, it => Item(id=it.id))
+  Out(label=(b ?? a), found=found_id, nums=xs, rows=opt_rows)
+
+component App
+  derive ok = true
+";
+    let ops_ext = ExternalPackages {
+        prefixes: &["acme"],
+        modules: &[("acme/data", ops_lib)],
+        ..ExternalPackages::default()
+    };
+    let ops_opts = CheckOptions {
+        external: ops_ext,
+        catalog: CatalogSpec::SANDBOXED,
+        declared_capabilities: Some(&["data.read"]),
+        ..CheckOptions::default()
+    };
+    check_with_options(&[("main.pr", ops_ok)], ops_opts, "main")
+        .unwrap_or_else(|r| panic!("Gap 2 operation typed lets must succeed:\n{}", r.text(&[("main.pr", ops_ok)])));
+
+    let ops_bad = "\
+shape Out
+  ok: boolean
+export operation bad_let(): Out
+  let x: option<number> = \"nope\"
+  Out(ok=true)
+component App
+  derive ok = true
+";
+    let bad_op = check_with_options(&[("main.pr", ops_bad)], ops_opts, "main")
+        .expect_err("wrong type on operation typed let must be refused");
+    assert!(bad_op.refusals.iter().any(|r| r.id == "type.mismatch"), "{bad_op:#?}");
+
+    // ---- Gap 3: `source`/`send ... needs server` answer expression ----
+    let steps_ok = "\
+use picture from \"nuxie/media\"
+
+shape Art
+  url: option<string>
+
+source always_art(): option<string>  needs server
+  let pic = picture(model=\"xai/grok-imagine-image-2.0\", prompt=\"sunrise\")
+  pic.address
+
+source maybe_art(show: boolean): option<string>  needs server
+  let pic = picture(model=\"xai/grok-imagine-image-2.0\", prompt=\"sunset\")
+  show ? pic.address : none
+
+source maybe_shape(show: boolean): option<Art>  needs server
+  let pic = picture(model=\"xai/grok-imagine-image-2.0\", prompt=\"dawn\")
+  show ? Art(url=pic.address) : none
+
+send wrap_art(): Art  needs server
+  let pic = picture(model=\"xai/grok-imagine-image-2.0\", prompt=\"dusk\")
+  Art(url=pic.address)
+
+component App
+  derive ok = true
+";
+    check(&[("main.pr", steps_ok)], "main")
+        .unwrap_or_else(|r| panic!("Gap 3 server source/send option answer must succeed:\n{}", r.text(&[("main.pr", steps_ok)])));
+
+    // ---- Gap 4: `map(xs, x => ...)` lambda body propagates Want::Need ----
+    let map_ok = "\
+fn lift_all(xs: string[]): option<string>[] = map(xs, x => x)
+fn lift_mixed(xs: string[]): option<string>[] = map(xs, x => x == \"\" ? none : x)
+fn lift_opt_list(xs: string[]): option<option<string>[]> = map(xs, x => x == \"\" ? none : x)
+
+component App
+  state xs: string[] = [\"a\", \"\", \"b\"]
+  derive lifted = lift_all(xs)
+  derive mixed = lift_mixed(xs)
+  derive opt_list = lift_opt_list(xs)
+";
+    let plan = compile(&[("main.pr", map_ok)], "main", &HEADER)
+        .unwrap_or_else(|r| panic!("Gap 4 map option lifting must compile:\n{}", r.text(&[("main.pr", map_ok)])));
+    let state = State::new(&plan).expect("state init");
+    assert_eq!(
+        state.derive(plan_derive(&plan, "lifted")),
+        Some(&Value::List(vec![
+            Value::some(Value::text("a")),
+            Value::some(Value::text("")),
+            Value::some(Value::text("b")),
+        ]))
+    );
+    assert_eq!(
+        state.derive(plan_derive(&plan, "mixed")),
+        Some(&Value::List(vec![
+            Value::some(Value::text("a")),
+            Value::None,
+            Value::some(Value::text("b")),
+        ]))
+    );
+
+    // Wrong map element type refuses once cleanly against the item type.
+    let map_bad = "\
+fn bad_lift(xs: string[]): option<number>[] = map(xs, x => x)
+component App
+  state xs: string[] = [\"a\"]
+  derive bad = bad_lift(xs)
+";
+    let map_refused = support::refused(&[("main.pr", map_bad)], "main");
+    assert_eq!(map_refused.len(), 1, "expected single refusal, got {map_refused:#?}");
+    assert_eq!(map_refused[0].id, "type.mismatch");
+
+    // ---- Gap 5: `want_needs_some` no longer suggests `some(...)` on Want::Hint enum typos ----
+    let hint_typo = "\
+fn pick(plan: option<enum<\"free\", \"pro\">>): option<enum<\"free\", \"pro\">> = plan ?? fro
+component App
+  state plan: option<enum<\"free\", \"pro\">> = none
+  derive chosen = pick(plan)
+";
+    let hint_refused = support::refused(&[("main.pr", hint_typo)], "main");
+    assert_eq!(hint_refused.len(), 1, "{hint_refused:#?}");
+    assert_eq!(hint_refused[0].id, "enum.not_member");
+    assert_eq!(hint_refused[0].write.as_ref().map(|e| e.text.as_str()), Some("\"pro\""));
+
+    let hint_bare = "\
+fn pick(plan: option<enum<\"free\", \"pro\">>): option<enum<\"free\", \"pro\">> = plan ?? pro
+component App
+  state plan: option<enum<\"free\", \"pro\">> = none
+  derive chosen = pick(plan)
+";
+    let bare_refused = support::refused(&[("main.pr", hint_bare)], "main");
+    assert_eq!(bare_refused.len(), 1, "{bare_refused:#?}");
+    assert_eq!(bare_refused[0].id, "value.unquoted");
+    assert_eq!(bare_refused[0].write.as_ref().map(|e| e.text.as_str()), Some("\"pro\""));
+
+    // ---- Intentionally strict `option.value_needed` preserved ----
+    let strict_cases = [
+        ("option == plain", app("", "  state opt: option<string> = none\n  derive eq = opt == \"free\"\n")),
+        ("plain == option", app("", "  state opt: option<string> = none\n  derive eq = \"free\" == opt\n")),
+        ("option != plain", app("", "  state opt: option<string> = none\n  derive eq = opt != \"free\"\n")),
+        ("untyped derive ternary", app("", "  state flag = true\n  derive d = flag ? \"a\" : none\n")),
+        ("untyped derive list", app("", "  derive xs = [1, none]\n")),
+        ("untyped action let", app("", "  state flag = true\n  action go\n    let x = flag ? \"a\" : none\n    let _y = x == none\n")),
+    ];
+    for (label, src) in strict_cases {
+        let refused = support::refused(&[("main.pr", src.as_str())], "main");
+        assert!(
+            refused.iter().any(|r| r.id == "option.value_needed"),
+            "{label}: expected option.value_needed, got {refused:#?}"
+        );
+    }
+
+    // ---- Compiler-checked `collect_redundant_some` flag ----
+    let redundant_src = "\
+shape S
+  x: option<string>
+
+fn drop_map_fn(): option<string>[] = map([\"e\"], s => some(s))
+
+component App
+  state opt: option<string> = some(\"a\")
+  derive keep_untyped = some(\"b\")
+  derive keep_eq = opt == some(\"a\")
+  derive keep_coalesce = opt ?? some(\"c\")
+  derive drop_shape = S(x=some(\"d\"))
+  derive drop_map = drop_map_fn()
+";
+    let default_checked = check(&[("main.pr", redundant_src)], "main").expect("default check");
+    assert!(
+        default_checked.redundant_somes.is_empty(),
+        "collect_redundant_some defaults to false"
+    );
+    let collected = check_with_options(
+        &[("main.pr", redundant_src)],
+        CheckOptions { collect_redundant_some: true, verify_edits: false, ..CheckOptions::default() },
+        "main",
+    )
+    .expect("collected check");
+    assert_eq!(
+        collected.redundant_somes.len(),
+        3,
+        "expected exactly 3 redundant some() calls (state opt, S(x=...), map body), got: {:#?}",
+        collected.redundant_somes
+    );
+}

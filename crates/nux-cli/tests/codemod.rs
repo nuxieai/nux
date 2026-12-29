@@ -398,3 +398,182 @@ component Offer
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn unwrap_some_v1_cli_migrates_external_widgets_and_preserves_zero_semantic_diff() {
+    let dir = temp_dir("unwrap-some-v1-e2e");
+    let lib_dir = dir.join("packages/ui");
+    let app_dir = dir.join("tool");
+    let before_dir = dir.join("tool_before");
+    fs::create_dir_all(&lib_dir).expect("mkdir lib");
+    fs::create_dir_all(&app_dir).expect("mkdir tool");
+    fs::create_dir_all(&before_dir).expect("mkdir before");
+
+    fs::write(
+        lib_dir.join("nux.toml"),
+        "[lib]\nname = \"acme/ui\"\nversion = \"1.0.0\"\nhost = \"acme/workspace@1\"\n",
+    )
+    .expect("write lib toml");
+    fs::write(
+        lib_dir.join("main.pr"),
+        "\
+export tag ui-badge host=\"acme-ui\"
+  label: string
+  subtitle: option<string>
+  active: option<boolean>
+
+export source overview(window_days: number, store: option<string>): number  needs analytics.read
+export source churn(window_days: number, store: option<string>): number  needs analytics.read
+",
+    )
+    .expect("write lib pr");
+
+    let app_toml = "\
+[app]
+name = \"demo-tool\"
+version = \"1.0.0\"
+host = \"acme/workspace@1\"
+catalog = \"sandboxed\"
+
+[capabilities]
+required = [\"analytics.read\"]
+
+[dependencies]
+\"acme/ui\" = { path = \"../packages/ui\" }
+";
+    let app_pr = "\
+use ui-badge, overview, churn from \"acme/ui\"
+
+shape Summary
+  total: number
+  note: option<string>
+
+export operation summarize(window_days: number): Summary  needs analytics.read
+  let a = overview(window_days=window_days, store=some(\"ios\"))
+  let b = churn(window_days=window_days, store=some(\"ios\"))
+  let note: option<string> = some(\"ok\")
+  Summary(total=a + b, note=note)
+
+fn map_opt(): option<string>[] = map([\"x\"], s => some(s))
+
+routes nav
+  home \"/\"
+
+component App
+  view
+    for e in stack(nav) key=e.id
+      Panel
+
+component Panel
+  state opt: option<string> = some(\"init\")
+  state untyped = some(\"keep\")
+  derive eq_keep = opt == some(\"init\")
+  derive coal_keep = opt ?? some(\"fallback\")
+  derive mapped = map_opt()
+  derive shown = opt ?? \"\"
+  view
+    column
+      ui-badge label=\"MRR\" subtitle=some(\"30d\") active=some(opt != none)
+      text shown
+";
+    fs::write(app_dir.join("nux.toml"), app_toml).expect("write app toml");
+    fs::write(app_dir.join("main.pr"), app_pr).expect("write app pr");
+    fs::write(before_dir.join("nux.toml"), app_toml).expect("write before toml");
+    fs::write(before_dir.join("main.pr"), app_pr).expect("write before pr");
+
+    // 1. `--list` advertises `unwrap-some-v1`.
+    let (list_code, list_out) = invoke(&["migrate", "--list", "--json"]);
+    assert_eq!(list_code, CLEAN);
+    let listed: serde_json::Value = serde_json::from_str(&list_out).expect("list json");
+    let ids: Vec<&str> = listed["codemods"]
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"unwrap-some-v1"), "{ids:?}");
+
+    let app_str = app_dir.to_str().expect("path");
+    let before_str = before_dir.to_str().expect("path");
+
+    // 2. Dry-run `--diff` does not touch disk and previews the unwraps.
+    let (dry_code, dry_out) = invoke(&["migrate", "unwrap-some-v1", app_str, "--diff"]);
+    assert_eq!(dry_code, CLEAN, "dry-run failed:\n{dry_out}");
+    assert!(dry_out.contains("-      ui-badge label=\"MRR\" subtitle=some(\"30d\") active=some(opt != none)"), "{dry_out}");
+    assert!(dry_out.contains("+      ui-badge label=\"MRR\" subtitle=\"30d\" active=(opt != none)"), "{dry_out}");
+    assert_eq!(fs::read_to_string(app_dir.join("main.pr")).expect("read"), app_pr);
+
+    // 3. `--write --verify --json` applies edits, verifies post-compile + idempotence + empty semantic diff.
+    let (write_code, write_out) =
+        invoke(&["migrate", "unwrap-some-v1", app_str, "--write", "--verify", "--json"]);
+    assert_eq!(write_code, CLEAN, "write failed:\n{write_out}");
+    let write_json: serde_json::Value = serde_json::from_str(&write_out).expect("json");
+    assert_eq!(write_json["codemod"], "unwrap-some-v1");
+    assert_eq!(write_json["wrote"], true);
+    assert_eq!(write_json["files_changed"], 1);
+
+    let after_pr = fs::read_to_string(app_dir.join("main.pr")).expect("read after");
+    assert!(after_pr.contains("store=\"ios\""), "{after_pr}");
+    assert!(after_pr.contains("let note: option<string> = \"ok\""), "{after_pr}");
+    assert!(after_pr.contains("state opt: option<string> = \"init\""), "{after_pr}");
+    assert!(after_pr.contains("map([\"x\"], s => s)"), "{after_pr}");
+    assert!(after_pr.contains("ui-badge label=\"MRR\" subtitle=\"30d\" active=(opt != none)"), "{after_pr}");
+    // Necessary `some(...)` calls preserved:
+    assert!(after_pr.contains("state untyped = some(\"keep\")"), "{after_pr}");
+    assert!(after_pr.contains("derive eq_keep = opt == some(\"init\")"), "{after_pr}");
+    assert!(after_pr.contains("derive coal_keep = opt ?? some(\"fallback\")"), "{after_pr}");
+
+    // 4. Second run is strictly idempotent (0 changes).
+    let (idem_code, idem_out) =
+        invoke(&["migrate", "unwrap-some-v1", app_str, "--verify", "--json"]);
+    assert_eq!(idem_code, CLEAN, "idempotent pass failed:\n{idem_out}");
+    let idem_json: serde_json::Value = serde_json::from_str(&idem_out).expect("json");
+    assert_eq!(idem_json["files_changed"], 0, "{idem_out}");
+
+    // 5. `nux diff` confirms ZERO semantic drift between before and after.
+    let (diff_code, diff_out) = invoke(&["diff", before_str, app_str, "--json"]);
+    assert_eq!(diff_code, CLEAN, "nux diff failed:\n{diff_out}");
+    let diff_json: serde_json::Value = serde_json::from_str(&diff_out).expect("diff json");
+    assert_eq!(diff_json["entries"].as_array().map(Vec::len), Some(0), "{diff_out}");
+    assert_eq!(diff_json["capabilities"]["added"].as_array().map(Vec::len), Some(0), "{diff_out}");
+    assert_eq!(diff_json["capabilities"]["removed"].as_array().map(Vec::len), Some(0), "{diff_out}");
+
+    // 6. `nux check --advisories` and `--advisories --json` surface independent server-read advisories non-blockingly.
+    let (check_text_code, check_text_out) = invoke(&["check", app_str, "--advisories"]);
+    assert_eq!(check_text_code, CLEAN, "check --advisories failed:\n{check_text_out}");
+    assert!(check_text_out.contains("independent server-read"), "{check_text_out}");
+    assert!(check_text_out.contains("summarize"), "{check_text_out}");
+
+    let (check_json_code, check_json_out) = invoke(&["check", app_str, "--advisories", "--json"]);
+    assert_eq!(check_json_code, CLEAN, "check --advisories --json failed:\n{check_json_out}");
+    let check_json: serde_json::Value = serde_json::from_str(&check_json_out).expect("check json");
+    assert_eq!(check_json["warnings"].as_array().map(Vec::len), Some(0), "{check_json_out}");
+    let reads = check_json["advisories"]["independent_server_reads"]
+        .as_array()
+        .expect("advisories.independent_server_reads");
+    assert_eq!(reads.len(), 1, "{check_json_out}");
+    assert_eq!(reads[0]["file"], "main.pr");
+    assert_eq!(reads[0]["container_kind"], "operation");
+    assert_eq!(reads[0]["container_name"], "summarize");
+    assert_eq!(reads[0]["eligible_for_future_parallelism"], true);
+    assert_eq!(reads[0]["calls"].as_array().map(Vec::len), Some(2));
+
+    // 7. `nux ask <folder> --advisories --json` and plain `nux ask <folder> --json` surface advisories cleanly.
+    let (ask_adv_code, ask_adv_out) = invoke(&["ask", app_str, "--advisories", "--json"]);
+    assert_eq!(ask_adv_code, CLEAN, "ask --advisories failed:\n{ask_adv_out}");
+    let ask_adv_json: serde_json::Value = serde_json::from_str(&ask_adv_out).expect("ask adv json");
+    assert_eq!(
+        ask_adv_json["advisories"]["independent_server_reads"][0]["container_name"],
+        "summarize"
+    );
+
+    let (ask_plain_code, ask_plain_out) = invoke(&["ask", app_str, "--json"]);
+    assert_eq!(ask_plain_code, CLEAN, "ask folder failed:\n{ask_plain_out}");
+    let ask_plain_json: serde_json::Value = serde_json::from_str(&ask_plain_out).expect("ask json");
+    assert_eq!(
+        ask_plain_json["advisories"]["independent_server_reads"][0]["container_name"],
+        "summarize"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

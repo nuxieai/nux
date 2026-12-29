@@ -2467,16 +2467,27 @@ impl<'a> Checker<'a> {
                     app_events.push(ev);
                 }
             } else if let Some(widget_idx) = library_widget_declared
-                && let Some(prop_ty) = self.tags.get(widget_idx).and_then(|info| {
-                    info.widget_props_by_name
-                        .get(name)
-                        .and_then(|&prop_idx| info.widget_props.get(prop_idx))
-                        .map(|field| field.ty.clone())
+                && let Some((tag_file, tag_name, prop_name, prop_ty)) = self.tags.get(widget_idx).and_then(|info| {
+                    let &prop_idx = info.widget_props_by_name.get(name)?;
+                    let field = info.widget_props.get(prop_idx)?;
+                    let syn_name = info
+                        .syntax
+                        .fields
+                        .get(prop_idx)
+                        .filter(|f| f.name.text == name)
+                        .or_else(|| info.syntax.fields.iter().find(|f| f.name.text == name)) // unmetered: bounded widget prop list
+                        .map_or(&attribute.name, |f| &f.name);
+                    Some((info.file, info.syntax.name.text.as_str(), syn_name, field.ty.clone()))
                 })
             {
-                if let Some(attr) =
-                    self.library_widget_prop_attr(component, file, attribute, &prop_ty)
-                {
+                if let Some(attr) = self.library_widget_prop_attr(
+                    component,
+                    tag_file,
+                    tag_name,
+                    prop_name,
+                    attribute,
+                    &prop_ty,
+                ) {
                     app_data_attrs.push(attr);
                 }
             } else if self.allow_host_modules
@@ -9381,38 +9392,39 @@ impl<'a> Checker<'a> {
     }
 
     /// Checks a declared prop on an external-library host widget against its
-    /// declared Primer type (`expected_ty`), preserving full type inference
-    /// (for `none`, empty lists `[]`, enums, and compound shapes) and encoding
-    /// compound values via `DATA_ATTR_KIND_VALUE`.
+    /// declared Primer type (`expected_ty`), using `Want::Need` + `fits_value`
+    /// + `turned` so plain values lift cleanly into `option<T>` props, enums
+    /// widen to `string` or wider enums, and `none`/`[]`/compound values infer
+    /// cleanly (encoding compound/optional values via `DATA_ATTR_KIND_VALUE`).
     fn library_widget_prop_attr(
         &mut self,
         component: usize,
-        file: usize,
+        tag_file: usize,
+        tag_name: &'a str,
+        prop_name: &'a syn::Name,
         attribute: &'a syn::Attribute,
         expected_ty: &Ty,
     ) -> Option<out::AppDataAttr> {
         use primer_plan::property::{ValueKind, app_keys};
         let mut cx = self.cx(Site::Component(component));
-        let expr = self.expr(&mut cx, &attribute.value, Some(Want::Hint(expected_ty)));
-        if is_poison(&expr.ty) || is_poison(expected_ty) {
+        let expected = Expected::declared(
+            super::expected::Set::Prop { component: tag_name },
+            tag_file,
+            prop_name,
+        );
+        let got = self.used(
+            &mut cx,
+            &attribute.value,
+            Some(Want::new(expected_ty, expected)),
+            super::types::Use::Value,
+        );
+        if is_poison(&got.ty) || is_poison(expected_ty) {
             return None;
         }
-        if expr.ty != *expected_ty {
-            let message = format!(
-                "`{}=` takes a `{}`, and this is `{}`",
-                attribute.name.text,
-                self.show(expected_ty),
-                self.show(&expr.ty)
-            );
-            self.refuse(
-                file,
-                attribute.value.span,
-                ids::TYPE_MISMATCH,
-                message,
-                ids::TYPE_MISMATCH.remedy(),
-            );
+        if !self.fit(&cx, expected_ty, &got, Some(&attribute.value), &expected) {
             return None;
         }
+        let expr = super::expr::turned(expected_ty, got);
         let (kind, kind_tag, expr, force_bound) = match &expr.ty {
             Ty::Text => (ValueKind::Text, app_keys::DATA_ATTR_KIND_STRING, expr, false),
             Ty::Number => (ValueKind::Text, app_keys::DATA_ATTR_KIND_NUMBER, expr, false),

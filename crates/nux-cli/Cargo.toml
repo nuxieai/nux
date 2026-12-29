@@ -33,7 +33,7 @@ serde_json = "1"
 outputs = [{ argument = 0, directory = true }]
 
 [package.metadata.bazel.run.bin.nux.commands.check]
-options = { "--json" = 0, "--root" = 1, "--filter" = 1, "--standalone" = 0, "--platform" = 1, "--help" = 0, "-h" = 0 }
+options = { "--json" = 0, "--root" = 1, "--filter" = 1, "--standalone" = 0, "--platform" = 1, "--strict-media" = 0, "--advisories" = 0, "--help" = 0, "-h" = 0 }
 local_options = ["--lib", "--filter"]
 local_if_nux_libraries = true
 inputs = [{ position = 0 }]
@@ -64,8 +64,9 @@ options = { "--check" = 0, "--json" = 0, "--help" = 0, "-h" = 0 }
 local_options = ["--check"]
 
 [package.metadata.bazel.run.bin.nux.commands.migrate]
-options = { "--list" = 0, "--write" = 0, "--diff" = 0, "--verify" = 0, "--markdown" = 0, "--include-refused" = 0, "--json" = 0, "--help" = 0, "-h" = 0 }
-local_options = ["--write"]
+options = { "--list" = 0, "--write" = 0, "--diff" = 0, "--verify" = 0, "--markdown" = 0, "--include-refused" = 0, "--root" = 1, "--standalone" = 0, "--platform" = 1, "--json" = 0, "--help" = 0, "-h" = 0 }
+local_options = ["--write", "--lib"]
+local_if_nux_libraries = true
 
 [package.metadata.bazel]
 test-compile-memory-gib = 2

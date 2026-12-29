@@ -36,7 +36,7 @@ use super::flow::{ActionWork, called};
 use super::graph::{self, Edge};
 use super::names::Declares;
 use super::near::Said;
-use super::types::{Fit, fits, is_poison, poison};
+use super::types::{Fit, is_poison, poison};
 use super::{Checker, Cx, Item, ReadAt, ReadForm, Site};
 use crate::checked::{Awaited, ExternId, FileId, SendId, Step, StepsDecl, StepsOf, Ty, cuts};
 use crate::limits::{MAX_STEPS_AWAITED, MAX_STEPS_DEPTH, MAX_STEPS_LINES};
@@ -257,13 +257,26 @@ impl<'a> Checker<'a> {
             return None;
         }
         cx.answering = Some((written.span, name, ty.clone()));
-        let got = self.expr(cx, written, Some(super::expected::Want::Hint(ty)));
-        if !is_poison(ty) && !is_poison(&got.ty) && fits(ty, &got.ty) != Fit::Yes {
+        let expected = super::expected::Expected::declared(
+            super::expected::Set::Returns,
+            file,
+            &syntax.name,
+        );
+        // Bare `none` as the last line of a non-optional `send` keeps its
+        // targeted `steps.answer` diagnostic rather than `type.mismatch`.
+        let want = if matches!(&written.kind, syn::ExprKind::None) && !matches!(ty, Ty::Optional(_))
+        {
+            super::expected::Want::Hint(ty)
+        } else {
+            super::expected::Want::new(ty, expected)
+        };
+        let got = self.expr(cx, written, Some(want));
+        if !is_poison(ty) && !is_poison(&got.ty) && self.fits_value(ty, &got.ty) != Fit::Yes {
             let message = format!("`{name}` answers a `{}`, and its last line is a `{}`", self.show(ty), self.show(&got.ty));
             self.refuse(file, written.span, ids::STEPS_ANSWER, message, ids::STEPS_ANSWER.remedy());
             return None;
         }
-        Some(got)
+        Some(super::expr::turned(ty, got))
     }
 
     /// What steps that answer give `callee`, where the resolver finds
