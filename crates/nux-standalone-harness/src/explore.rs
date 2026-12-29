@@ -2427,24 +2427,41 @@ impl DepSet {
 struct AbsState {
     stack: Vec<DepSet>,
     locals: Vec<DepSet>,
-    guards: Vec<(usize, DepSet)>,
+    /// Value-producing conditional guards `(join_pc, base_stack_len, cond_dep)`.
+    /// Applied only at `join_pc` when `stack.len() > base_stack_len` (i.e., an
+    /// expression such as `cond ? a : b`, `a and b`, `a or b`, or `opt ?? b`),
+    /// keeping statement-level dispatch guards (`if cond { send ... }`) separate
+    /// from argument value dependencies.
+    expr_guards: Vec<(usize, usize, DepSet)>,
 }
 
 impl AbsState {
-    fn active_guards(&self) -> DepSet {
-        let mut out = DepSet::default();
-        for (_, dep) in &self.guards {
-            out.union_with(dep);
-        }
-        out
-    }
-
-    fn add_guard(&mut self, end: usize, dep: DepSet) {
-        if let Some((_, existing)) = self.guards.iter_mut().find(|(e, _)| *e == end) {
+    fn add_expr_guard(&mut self, join_pc: usize, base_stack_len: usize, dep: DepSet) {
+        if let Some((_, _, existing)) = self
+            .expr_guards
+            .iter_mut()
+            .find(|(j, b, _)| *j == join_pc && *b == base_stack_len)
+        {
             existing.union_with(&dep);
         } else {
-            self.guards.push((end, dep));
+            self.expr_guards.push((join_pc, base_stack_len, dep));
         }
+    }
+
+    fn apply_joined_expr_guards(&mut self, pc: usize) {
+        let mut keep = Vec::with_capacity(self.expr_guards.len());
+        for (join_pc, base_len, dep) in core::mem::take(&mut self.expr_guards) {
+            if join_pc == pc {
+                if let Some(produced) = self.stack.get_mut(base_len..) {
+                    for slot in produced {
+                        slot.union_with(&dep);
+                    }
+                }
+            } else if join_pc > pc {
+                keep.push((join_pc, base_len, dep));
+            }
+        }
+        self.expr_guards = keep;
     }
 }
 
@@ -2461,8 +2478,8 @@ fn merge_abs_state(states: &mut [Option<AbsState>], target: usize, incoming: Abs
             for (dst, src) in existing.locals.iter_mut().zip(&incoming.locals) {
                 dst.union_with(src);
             }
-            for (end, dep) in incoming.guards {
-                existing.add_guard(end, dep);
+            for (join_pc, base_len, dep) in incoming.expr_guards {
+                existing.add_expr_guard(join_pc, base_len, dep);
             }
         }
     }
@@ -2530,16 +2547,177 @@ fn collect_component_props_for_action_prop(
     }
 }
 
+/// Resolves the exact root `ActionId`(s) that executed during `pre_dispatch ->
+/// dispatched` for `act` and contain `Instr::SendInto` targeting `call`.
+fn origin_actions_for_step(
+    plan: &Plan,
+    pre_dispatch: &StandaloneSession<'_>,
+    dispatched: &StandaloneSession<'_>,
+    act: &Act,
+    call: PendingCall,
+) -> BTreeSet<ActionId> {
+    let t = plan.tables();
+    let mut actions: BTreeSet<ActionId> = BTreeSet::new();
+
+    // 1. Entry action when this step started the record (`entry: None -> Some`).
+    if pre_dispatch.record().and_then(Record::entry).is_none()
+        && let Some(entry_id) = dispatched.record().and_then(Record::entry)
+        && let Some(entry_row) = t.entries.get(entry_id.index())
+    {
+        actions.insert(entry_row.action);
+        if let Some(else_act) = entry_row.else_ {
+            actions.insert(else_act);
+        }
+    }
+
+    // 2. Tasks whose `fired` timestamp changed during this step.
+    if let Some(r_after) = dispatched.record() {
+        let before_tasks = pre_dispatch.record().map(Record::tasks);
+        for (idx, after_task) in r_after.tasks().iter().enumerate() {
+            let prev_fired = before_tasks.and_then(|ts| ts.get(idx)).and_then(|tk| tk.fired);
+            if after_task.fired.is_some()
+                && after_task.fired != prev_fired
+                && let Some(task_row) = t.tasks.get(idx)
+            {
+                actions.insert(task_row.action);
+                if let Some(else_act) = task_row.else_ {
+                    actions.insert(else_act);
+                }
+            }
+        }
+    }
+
+    // 3. Direct scene/gesture/key interactions on `pre_dispatch`.
+    for aid in pre_dispatch.step_root_actions(act) {
+        actions.insert(aid);
+    }
+
+    // 4. Mutation `then`/`else`, `Navigate`, `Back`/`Swipe` close actions.
+    match act {
+        Act::Reply { ext, .. } => {
+            if let Some(r_pre) = pre_dispatch.record() {
+                for (mid_idx, mrec) in r_pre.mutations().iter().enumerate() {
+                    if mrec.out.iter().any(|o| one_declaration(plan, o.ext, *ext))
+                        && let Some(mrow) = t.mutations.get(mid_idx)
+                        && let Some(then_act) = mrow.then
+                    {
+                        actions.insert(then_act);
+                    }
+                }
+            }
+        }
+        Act::Fail { ext, .. } => {
+            if let Some(r_pre) = pre_dispatch.record() {
+                for (mid_idx, mrec) in r_pre.mutations().iter().enumerate() {
+                    if mrec.out.iter().any(|o| one_declaration(plan, o.ext, *ext))
+                        && let Some(mrow) = t.mutations.get(mid_idx)
+                        && let Some(else_act) = mrow.else_action
+                    {
+                        actions.insert(else_act);
+                    }
+                }
+            }
+        }
+        Act::Navigate { .. } => {
+            if let Some(entry_id) = t.router.and_then(|r| r.navigate)
+                && let Some(entry_row) = t.entries.get(entry_id.index())
+            {
+                actions.insert(entry_row.action);
+            }
+        }
+        Act::Back | Act::Swipe | Act::SwipeBack => {
+            if let Some(r_pre) = pre_dispatch.record() {
+                for on in r_pre.stack() {
+                    if let nux_machine::Shown::Route(route_id) = on.shown
+                        && let Some(route_row) = t.routes.get(route_id.index())
+                        && let Some(close_act) = route_row.close
+                    {
+                        actions.insert(close_act);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // 5. Owed entry/task actions settled during this step (e.g. `app opens`).
+    if let (Some(r_pre), Some(r_after)) = (pre_dispatch.record(), dispatched.record()) {
+        let pre_owed = r_pre.owed();
+        let after_owed = r_after.owed();
+        if let Some(ref owed_entry) = pre_owed.entry
+            && after_owed.entry.is_none()
+            && let Some((act_id, else_id)) = owed_entry.rows(t, r_pre.entry())
+        {
+            actions.insert(act_id);
+            if let Some(e) = else_id {
+                actions.insert(e);
+            }
+        }
+        for owed_task in &pre_owed.tasks {
+            if !after_owed.tasks.iter().any(|t2| t2.task == owed_task.task)
+                && let Some((act_id, else_id)) = owed_task.rows(t)
+            {
+                actions.insert(act_id);
+                if let Some(e) = else_id {
+                    actions.insert(e);
+                }
+            }
+        }
+    }
+
+    // 6. Newly settled `presentationend=` actions on stack routes.
+    if let Some(r_after) = dispatched.record() {
+        for on in r_after.stack() {
+            if let nux_machine::Shown::Entry(sr_id) = on.shown
+                && pre_dispatch
+                    .record()
+                    .is_none_or(|r_pre| !r_pre.is_presentation_settled(on.instance))
+                && r_after.is_presentation_settled(on.instance)
+                && let Some(sr) = t.stack_routes.get(sr_id.index())
+                && let Some(end_act) = sr.presentationend
+            {
+                actions.insert(end_act);
+            }
+        }
+    }
+
+    if let PendingTarget::Mutation(mid) = call.target {
+        actions.retain(|aid| {
+            t.actions
+                .get(aid.index())
+                .and_then(|row| t.body(row.body))
+                .is_some_and(|body| {
+                    body.iter().any(|instr| {
+                        matches!(
+                            instr,
+                            Instr::SendInto { ext: e, mutation: m }
+                                if *m == mid && one_declaration(plan, *e, call.ext)
+                        )
+                    })
+                })
+        });
+    }
+    actions
+}
+
 /// Statically collects the exact root `SlotId` indices whose values flow into
 /// the argument record of `Instr::SendInto { ext, mutation }` for `(mid, ext)`
-/// (transitively through `derive`, `read`, action parameters, intra-action
-/// slot aliases, and route value props passed to action props).
-fn mutation_arg_root_slots(plan: &Plan, mid: MutationId, ext: ExternId) -> BTreeSet<usize> {
+/// restricted strictly to `origin_actions` (the actual dispatch site(s)),
+/// excluding statement-level dispatch guards (`if cond { send ... }`).
+fn mutation_arg_root_slots(
+    plan: &Plan,
+    origin_actions: &BTreeSet<ActionId>,
+    mid: MutationId,
+    ext: ExternId,
+) -> BTreeSet<usize> {
     let t = plan.tables();
     let mut result_slots: BTreeSet<usize> = BTreeSet::new();
     let mut actions_with_params: Vec<ActionId> = Vec::new();
 
-    for (action_idx, action_row) in t.actions.iter().enumerate() {
+    for &action_id in origin_actions {
+        let Some(action_row) = t.actions.get(action_id.index()) else {
+            continue;
+        };
         let Some(body) = t.body(action_row.body) else {
             continue;
         };
@@ -2559,7 +2737,7 @@ fn mutation_arg_root_slots(plan: &Plan, mid: MutationId, ext: ExternId) -> BTree
             *first = Some(AbsState {
                 stack: Vec::new(),
                 locals: vec![DepSet::default(); usize::from(action_row.body.locals)],
-                guards: Vec::new(),
+                expr_guards: Vec::new(),
             });
         }
         let mut slot_param_aliases: BTreeMap<usize, BTreeSet<u16>> = BTreeMap::new();
@@ -2571,22 +2749,21 @@ fn mutation_arg_root_slots(plan: &Plan, mid: MutationId, ext: ExternId) -> BTree
             let Some(mut st) = states.get_mut(pc).and_then(Option::take) else {
                 continue;
             };
-            st.guards.retain(|(end, _)| *end > pc);
+            st.apply_joined_expr_guards(pc);
             let Some(&instr) = body.get(pc) else {
                 continue;
             };
             let next_pc = pc.saturating_add(1);
-            let active_guards = st.active_guards();
 
             match instr {
                 Instr::Slot(s) => {
-                    let mut dep = active_guards;
+                    let mut dep = DepSet::default();
                     dep.slots.insert(s.index());
                     st.stack.push(dep);
                     merge_abs_state(&mut states, next_pc, st);
                 }
                 Instr::Derive(d) => {
-                    let mut dep = active_guards;
+                    let mut dep = DepSet::default();
                     collect_derive_root_slots(t, d, &mut dep.slots);
                     st.stack.push(dep);
                     merge_abs_state(&mut states, next_pc, st);
@@ -2596,13 +2773,13 @@ fn mutation_arg_root_slots(plan: &Plan, mid: MutationId, ext: ExternId) -> BTree
                 | Instr::ReadFailed(r)
                 | Instr::ReadFailure { read: r, .. }
                 | Instr::ReadCurrent(r) => {
-                    let mut dep = active_guards;
+                    let mut dep = DepSet::default();
                     collect_read_root_slots(t, r, &mut dep.slots);
                     st.stack.push(dep);
                     merge_abs_state(&mut states, next_pc, st);
                 }
                 Instr::Param(p) => {
-                    let mut dep = active_guards;
+                    let mut dep = DepSet::default();
                     dep.params.insert(p);
                     st.stack.push(dep);
                     merge_abs_state(&mut states, next_pc, st);
@@ -2613,14 +2790,12 @@ fn mutation_arg_root_slots(plan: &Plan, mid: MutationId, ext: ExternId) -> BTree
                         .get(usize::from(l))
                         .cloned()
                         .unwrap_or_default();
-                    dep.union_with(&active_guards);
                     dep.locals_read.insert(l);
                     st.stack.push(dep);
                     merge_abs_state(&mut states, next_pc, st);
                 }
                 Instr::SetLocal(l) => {
-                    let mut val = st.stack.pop().unwrap_or_default();
-                    val.union_with(&active_guards);
+                    let val = st.stack.pop().unwrap_or_default();
                     if let Some(slot) = st.locals.get_mut(usize::from(l)) {
                         *slot = val;
                     }
@@ -2643,8 +2818,7 @@ fn mutation_arg_root_slots(plan: &Plan, mid: MutationId, ext: ExternId) -> BTree
                     merge_abs_state(&mut states, next_pc, st);
                 }
                 Instr::SendInto { ext: e, mutation: m } => {
-                    let mut arg_dep = st.stack.pop().unwrap_or_default();
-                    arg_dep.union_with(&active_guards);
+                    let arg_dep = st.stack.pop().unwrap_or_default();
                     if m == mid && one_declaration(plan, e, ext) {
                         result_slots.extend(&arg_dep.slots);
                         send_params.extend(&arg_dep.params);
@@ -2656,8 +2830,8 @@ fn mutation_arg_root_slots(plan: &Plan, mid: MutationId, ext: ExternId) -> BTree
                     merge_abs_state(&mut states, target as usize, st);
                 }
                 Instr::JumpIfFalse(target) => {
-                    let mut cond = st.stack.pop().unwrap_or_default();
-                    cond.union_with(&active_guards);
+                    let cond = st.stack.pop().unwrap_or_default();
+                    let base_len = st.stack.len();
                     let target_pc = target as usize;
                     let else_join = target_pc
                         .checked_sub(1)
@@ -2668,17 +2842,15 @@ fn mutation_arg_root_slots(plan: &Plan, mid: MutationId, ext: ExternId) -> BTree
                         });
                     let mut jump_st = st.clone();
                     if let Some(join_pc) = else_join {
-                        st.add_guard(join_pc, cond.clone());
-                        jump_st.add_guard(join_pc, cond);
-                    } else {
-                        st.add_guard(target_pc, cond);
+                        st.add_expr_guard(join_pc, base_len, cond.clone());
+                        jump_st.add_expr_guard(join_pc, base_len, cond);
                     }
                     merge_abs_state(&mut states, next_pc, st);
                     merge_abs_state(&mut states, target_pc, jump_st);
                 }
                 Instr::JumpIfNone(target) => {
-                    let mut opt = st.stack.pop().unwrap_or_default();
-                    opt.union_with(&active_guards);
+                    let opt = st.stack.pop().unwrap_or_default();
+                    let base_len = st.stack.len();
                     let target_pc = target as usize;
                     let else_join = target_pc
                         .checked_sub(1)
@@ -2689,10 +2861,8 @@ fn mutation_arg_root_slots(plan: &Plan, mid: MutationId, ext: ExternId) -> BTree
                         });
                     let mut jump_st = st.clone();
                     if let Some(join_pc) = else_join {
-                        st.add_guard(join_pc, opt.clone());
-                        jump_st.add_guard(join_pc, opt.clone());
-                    } else {
-                        st.add_guard(target_pc, opt.clone());
+                        st.add_expr_guard(join_pc, base_len, opt.clone());
+                        jump_st.add_expr_guard(join_pc, base_len, opt.clone());
                     }
                     st.stack.push(opt);
                     merge_abs_state(&mut states, next_pc, st);
@@ -2700,7 +2870,6 @@ fn mutation_arg_root_slots(plan: &Plan, mid: MutationId, ext: ExternId) -> BTree
                 }
                 Instr::Map { item, len } | Instr::Filter { item, len } => {
                     let mut combined = st.stack.pop().unwrap_or_default();
-                    combined.union_with(&active_guards);
                     let region_end = next_pc.saturating_add(len as usize).min(body.len());
                     if let Some(region_slice) = body.get(next_pc..region_end) {
                         for r_instr in region_slice {
@@ -2741,7 +2910,7 @@ fn mutation_arg_root_slots(plan: &Plan, mid: MutationId, ext: ExternId) -> BTree
                     let Some((pops, pushes)) = other.stack_effect() else {
                         continue;
                     };
-                    let mut combined = active_guards;
+                    let mut combined = DepSet::default();
                     for _ in 0..pops {
                         if let Some(popped) = st.stack.pop() {
                             combined.union_with(&popped);
@@ -2765,10 +2934,8 @@ fn mutation_arg_root_slots(plan: &Plan, mid: MutationId, ext: ExternId) -> BTree
                 result_slots.insert(*slot_idx);
             }
         }
-        if !send_params.is_empty()
-            && let Ok(action_raw) = u32::try_from(action_idx)
-        {
-            actions_with_params.push(ActionId(action_raw));
+        if !send_params.is_empty() {
+            actions_with_params.push(action_id);
         }
     }
 
@@ -2993,14 +3160,77 @@ fn analyze_stale_write(
         }
         // Derived-state assertions (e.g., `derive show_notice = failed(lookup)`
         // driving an unnamed stale banner): compare against synthetic `r1_idle`
-        // with `pending(target)` and busy locks cleared so pure pending/spinner
-        // transitions never produce false assertions.
+        // with `pending(target)` and busy locks cleared, and prioritize the
+        // leaf derive directly driving the active visible page's route props
+        // over intermediate upstream settlement flags.
         if let (Some(r1), Some(r2)) = (after_interleave.record(), after_reply.record()) {
             let r1_idle = idle_record_for_derives(plan, after_interleave, target, &busy_lock_indices);
             let before_derives = r1_idle
                 .as_ref()
                 .map_or_else(|| r1.state().derives(), |rec| rec.state().derives());
             let use_pending_filter = r1_idle.is_none();
+
+            // Collect derives referenced directly vs transitively by the active
+            // visible page's `Fill::Value` route props on `after_reply`.
+            let mut direct_ui_derives: BTreeSet<usize> = BTreeSet::new();
+            let stack = r2.stack();
+            if let Some(last_idx) = stack.len().checked_sub(1) {
+                let bottom_idx = nux_machine::page::bottom(t, &stack, last_idx).unwrap_or(last_idx);
+                if let Some(visible_page) = stack.get(bottom_idx..) {
+                    let mut collect_direct = |code: Code| {
+                        if let Some(body) = t.body(code) {
+                            for instr in body {
+                                if let Instr::Derive(d) = instr {
+                                    direct_ui_derives.insert(d.index());
+                                }
+                            }
+                        }
+                    };
+                    for on in visible_page {
+                        match on.shown {
+                            nux_machine::Shown::Route(rid) => {
+                                if let Some(route) = t.routes.get(rid.index()) {
+                                    for rp_id in route.props.iter() {
+                                        if let Some(rp) = t.route_props.get(rp_id.index())
+                                            && let Fill::Value(code) = rp.fill
+                                        {
+                                            collect_direct(code);
+                                        }
+                                    }
+                                }
+                            }
+                            nux_machine::Shown::Entry(srid) => {
+                                if let Some(route) = t.stack_routes.get(srid.index()) {
+                                    for sp_id in route.props.iter() {
+                                        if let Some(sp) = t.stack_props.get(sp_id.index())
+                                            && let Fill::Value(code) = sp.fill
+                                        {
+                                            collect_direct(code);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut transitive_ui_derives: BTreeSet<usize> = direct_ui_derives.clone();
+            let mut derive_worklist: Vec<usize> = direct_ui_derives.iter().copied().collect();
+            while let Some(d_idx) = derive_worklist.pop() {
+                if let Some(row) = t.derives.get(d_idx)
+                    && let Some(body) = t.body(row.body)
+                {
+                    for instr in body {
+                        if let Instr::Derive(up) = instr
+                            && transitive_ui_derives.insert(up.index())
+                        {
+                            derive_worklist.push(up.index());
+                        }
+                    }
+                }
+            }
+
+            let mut changed_derives: Vec<usize> = Vec::new();
             for (idx, (v1, v2)) in before_derives.iter().zip(r2.state().derives()).enumerate() {
                 if v1 == v2 {
                     continue;
@@ -3010,7 +3240,35 @@ fn analyze_stale_write(
                 {
                     continue;
                 }
-                if let Some(derive_row) = t.derives.get(idx)
+                if transitive_ui_derives.contains(&idx) {
+                    changed_derives.push(idx);
+                }
+            }
+
+            // Identify changed derives that only feed another changed derive
+            // (intermediate flags like `has_failed` feeding `show_notice`).
+            let mut upstream_of_changed: BTreeSet<usize> = BTreeSet::new();
+            for &d_idx in &changed_derives {
+                if let Some(row) = t.derives.get(d_idx)
+                    && let Some(body) = t.body(row.body)
+                {
+                    for instr in body {
+                        if let Instr::Derive(up) = instr {
+                            upstream_of_changed.insert(up.index());
+                        }
+                    }
+                }
+            }
+
+            changed_derives.sort_by_key(|&idx| {
+                let tier = u8::from(!direct_ui_derives.contains(&idx));
+                let is_upstream = u8::from(upstream_of_changed.contains(&idx));
+                (tier, is_upstream, core::cmp::Reverse(idx))
+            });
+
+            for idx in changed_derives {
+                if let (Some(v1), Some(derive_row)) =
+                    (before_derives.get(idx), t.derives.get(idx))
                     && let Some(derive_name) = t.string(derive_row.name)
                     && let Some(lit) = primer_literal(plan, derive_row.ty, v1)
                 {
@@ -4252,6 +4510,7 @@ impl<'a> StoryExplorer<'a> {
         causal_steps: &[CausalStep],
         trigger_element: Option<&Element>,
         trigger_action: Option<&RetriggerAction>,
+        origin_actions: &BTreeSet<ActionId>,
         prior_typed_inputs: &BTreeMap<String, (Element, String)>,
         orig_args: &[Value],
     ) {
@@ -4380,7 +4639,9 @@ impl<'a> StoryExplorer<'a> {
             _ => None,
         };
         let arg_root_slots = match call.target {
-            PendingTarget::Mutation(mid) => mutation_arg_root_slots(plan, mid, call.ext),
+            PendingTarget::Mutation(mid) => {
+                mutation_arg_root_slots(plan, origin_actions, mid, call.ext)
+            }
             PendingTarget::Read(_) => BTreeSet::new(),
         };
         let mut seen_states: Vec<DismissPostState> = Vec::new();
@@ -4579,6 +4840,7 @@ impl<'a> StoryExplorer<'a> {
         branch_path: &[String],
         causal_steps: &[CausalStep],
         trigger_action: Option<&RetriggerAction>,
+        origin_actions: &BTreeSet<ActionId>,
         orig_args: &[Value],
     ) {
         let Some(wake) = dispatched.record().and_then(Record::wake) else {
@@ -4664,7 +4926,7 @@ impl<'a> StoryExplorer<'a> {
         let args_altered = if dispatched_diff_args || queued_diff_args {
             true
         } else if let PendingTarget::Mutation(mid) = call.target {
-            let arg_root_slots = mutation_arg_root_slots(plan, mid, call.ext);
+            let arg_root_slots = mutation_arg_root_slots(plan, origin_actions, mid, call.ext);
             if let Some(act @ (RetriggerAction::Tap(_) | RetriggerAction::TypeEnter(_))) =
                 trigger_action
             {
@@ -5310,6 +5572,14 @@ impl<'a> StoryExplorer<'a> {
                 .get(&call.id.counter)
                 .cloned()
                 .unwrap_or_default();
+            let origin_actions = self
+                .test
+                .steps
+                .get(step_idx)
+                .map(|written| {
+                    origin_actions_for_step(plan, pre_dispatch, dispatched, &written.act, call)
+                })
+                .unwrap_or_default();
 
             self.probe_dismissal_interleavings(
                 pre_dispatch,
@@ -5340,6 +5610,7 @@ impl<'a> StoryExplorer<'a> {
                 causal_steps,
                 trigger_element,
                 trigger_action,
+                &origin_actions,
                 prior_typed_inputs,
                 &orig_args,
             );
@@ -5358,6 +5629,7 @@ impl<'a> StoryExplorer<'a> {
                 branch_path,
                 causal_steps,
                 trigger_action,
+                &origin_actions,
                 &orig_args,
             );
         }
