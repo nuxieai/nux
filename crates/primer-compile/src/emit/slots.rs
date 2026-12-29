@@ -1438,6 +1438,8 @@ fn patch_element_with_override(
             if el.run {
                 meter.charge(el.run_inherited.len());
                 el.run_inherited.retain(|k| k != name); // unmetered: charged above
+                meter.charge(el.run_own_attributes.len());
+                el.run_own_attributes.retain(|a| a.name.text != name); // unmetered: charged above
             }
             if name == words::FONT_FAMILY || name == words::FONT_STYLE {
                 *touched_face = true;
@@ -1507,6 +1509,19 @@ fn patch_element_with_override(
     }
 }
 
+fn fill_unset_shown(meter: &Meter, own: &Shown, fallback: &Shown) -> Shown {
+    meter.charge(1);
+    match own {
+        Shown::Unset => fallback.clone(),
+        Shown::Chosen { condition, then, otherwise } => Shown::Chosen {
+            condition: condition.clone(),
+            then: Box::new(fill_unset_shown(meter, then, fallback)),
+            otherwise: Box::new(fill_unset_shown(meter, otherwise, fallback)),
+        },
+        _ => own.clone(),
+    }
+}
+
 fn patch_paragraph_runs_with_override(
     meter: &Meter,
     nodes: &mut [ViewNode],
@@ -1518,6 +1533,23 @@ fn patch_paragraph_runs_with_override(
                 for attr in meter.each(inherited) {
                     let name = attr.name.text.as_str();
                     let is_face_from = name == words::FONT_FAMILY || name == words::FONT_STYLE;
+                    if let Some(own_raw) = meter.each(&run_el.run_own_attributes).find(|a| a.name.text == name).cloned() {
+                        if !charge_attribute_clone(meter, &own_raw) || !charge_attribute_clone(meter, attr) {
+                            return;
+                        }
+                        let mut merged = own_raw;
+                        merged.value = fill_unset_shown(meter, &merged.value, &attr.value);
+                        if is_face_from {
+                            meter.charge(run_el.face_from.len());
+                            run_el.face_from.retain(|a| a.name.text != name); // unmetered: charged above
+                            run_el.face_from.push(merged);
+                        } else {
+                            meter.charge(run_el.attributes.len());
+                            run_el.attributes.retain(|a| a.name.text != name); // unmetered: charged above
+                            run_el.attributes.push(merged);
+                        }
+                        continue;
+                    }
                     let existing = if is_face_from {
                         meter.each(&run_el.face_from).any(|a| a.name.text == name)
                     } else {
@@ -1589,7 +1621,13 @@ fn recompute_faces_in_nodes(meter: &Meter, fonts: &[(String, Vec<FaceFile>)], no
             ViewNode::Children { fallback, .. } => {
                 recompute_faces_in_nodes(meter, fonts, fallback);
             }
-            ViewNode::Use(_) | ViewNode::For(_) => {}
+            ViewNode::Use(inner) => {
+                recompute_faces_in_nodes(meter, fonts, &mut inner.children);
+                for sf in meter.each(inner.named_slots.iter_mut()) {
+                    recompute_faces_in_nodes(meter, fonts, &mut sf.nodes);
+                }
+            }
+            ViewNode::For(_) => {}
         }
     }
 }
@@ -2555,6 +2593,11 @@ fn charge_element_clone(meter: &Meter, root: &ElementDecl) -> bool {
             }
         }
         for attr in meter.each(&el.raw_border_widths) {
+            if !charge_attribute_clone(meter, attr) {
+                return false;
+            }
+        }
+        for attr in meter.each(&el.run_own_attributes) {
             if !charge_attribute_clone(meter, attr) {
                 return false;
             }
@@ -3552,6 +3595,9 @@ fn walk_element_fields_mut(meter: &Meter, el: &mut ElementDecl, v: &mut impl Exp
         v.visit_attribute(attr);
     }
     for attr in meter.each(el.raw_border_widths.iter_mut()) {
+        v.visit_attribute(attr);
+    }
+    for attr in meter.each(el.run_own_attributes.iter_mut()) {
         v.visit_attribute(attr);
     }
     if let Some(disabled) = &mut el.disabled {

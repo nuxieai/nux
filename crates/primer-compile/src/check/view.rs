@@ -2867,7 +2867,7 @@ impl<'a> Checker<'a> {
         class_at: Option<Span>,
         run: Option<Vec<AttributeDecl>>,
         attributes: &mut Vec<AttributeDecl>,
-    ) -> Vec<String> {
+    ) -> (Vec<String>, Vec<AttributeDecl>) {
         if let Some(bad) = self.meter.each(&*attributes).find(|attribute| !words::RUN_TAKES.contains(&attribute.name.text.as_str())) {
             let at = class_at.unwrap_or(element.tag.span);
             let message = format!(
@@ -2880,6 +2880,12 @@ impl<'a> Checker<'a> {
         }
         attributes.retain(|attribute| words::RUN_TAKES.contains(&attribute.name.text.as_str()));
         let mut run_inherited = Vec::new();
+        let mut run_own_attributes = Vec::new();
+        for own in self.meter.each(&*attributes) {
+            if super::look::holds_unset(self.meter, &own.value) {
+                run_own_attributes.push(own.clone());
+            }
+        }
         if let Some(inherited) = &run {
             for parent_attr in self.meter.each(inherited) {
                 if let Some(own) = self.meter.each(attributes.iter_mut()).find(|attribute| attribute.name.text == parent_attr.name.text) {
@@ -2893,7 +2899,7 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        run_inherited
+        (run_inherited, run_own_attributes)
     }
 
     /// Moves a paragraph's inherited text looks (`font-size`, `line-height`,
@@ -4353,10 +4359,10 @@ impl<'a> Checker<'a> {
         // unmetered: `zip` joins two options, not lists
         self.gradient_held(file, class_at, disabled.as_ref().zip(disabled_at.map(|attribute| attribute.span)), &attributes);
         self.shadow_inset_consistent(file, disabled.as_ref(), &attributes);
-        let run_inherited = if is_run {
+        let (run_inherited, run_own_attributes) = if is_run {
             self.apply_run_looks(file, element, class_at, run, &mut attributes)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         if let Some(choice) = class.as_ref().filter(|_| input) {
             self.hint_chosen(file, choice, own_color.as_ref(), disabled.as_ref(), class_at, &mut attributes);
@@ -5235,6 +5241,7 @@ impl<'a> Checker<'a> {
             face_from,
             raw_border_widths,
             run_inherited,
+            run_own_attributes,
             animation,
             enter_animation,
             exit_animation,

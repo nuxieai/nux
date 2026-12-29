@@ -92,6 +92,7 @@ struct SlotFills<'v> {
     file: usize,
     default: &'v [ViewNode],
     named: &'v [NamedSlotFill],
+    caller_visited_len: usize,
     parent: Option<&'v SlotFills<'v>>,
 }
 
@@ -102,12 +103,32 @@ struct FoundControl {
 }
 
 struct FontRunMeta {
+    span: Span,
     owns_family: bool,
     owns_style: bool,
     owns_weight: bool,
     family: Option<String>,
     slants: (bool, bool),
     weights: Option<Vec<f64>>,
+}
+
+#[derive(Clone, Default)]
+struct TypoOverrideVals {
+    family: Option<Option<String>>,
+    slants: Option<(bool, bool)>,
+    weights: Option<Option<Vec<f64>>>,
+}
+
+struct TypoTarget {
+    hop_keys: Vec<(usize, Span)>,
+    comp: usize,
+    steps: Vec<ViewStep>,
+    target_span: Span,
+    target_run: bool,
+    target_paragraph: bool,
+    prior_direct: Vec<(usize, Vec<ViewStep>, usize)>,
+    prior_para: Vec<(usize, Vec<ViewStep>, usize)>,
+    ov_idx: usize,
 }
 
 impl<'a> Checker<'a> {
@@ -382,27 +403,46 @@ impl<'a> Checker<'a> {
             return;
         }
         let mut seen_resolved: HashMap<InstanceKey, Span> = HashMap::new();
+        let mut typo_targets: Vec<TypoTarget> = Vec::new();
         let slot_fills = SlotFills {
             owner_comp: owner,
             file,
             default: &used.children,
             named: &used.named_slots,
+            caller_visited_len: 1,
             parent: None,
         };
-        for ov in self.meter.each(used.overrides.iter_mut()) {
-            self.validate_one_override(file, &used_name, target_comp, use_parent_is_stack, &slot_fills, &mut seen_resolved, ov);
+        for (ov_idx, ov) in self.meter.each(used.overrides.iter_mut().enumerate()) {
+            self.validate_one_override(
+                owner,
+                file,
+                &used_name,
+                target_comp,
+                use_parent_is_stack,
+                &slot_fills,
+                &mut seen_resolved,
+                &mut typo_targets,
+                ov_idx,
+                ov,
+            );
+        }
+        if !typo_targets.is_empty() {
+            self.validate_combined_typography(used, &typo_targets);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn validate_one_override(
         &mut self,
+        owner: usize,
         file: usize,
         used_name: &str,
         target_comp: usize,
         use_parent_is_stack: bool,
         slot_fills: &SlotFills<'_>,
         seen_resolved: &mut HashMap<InstanceKey, Span>,
+        typo_targets: &mut Vec<TypoTarget>,
+        ov_idx: usize,
         ov: &mut UseOverride,
     ) {
         let path = ov.target.text.clone();
@@ -476,13 +516,14 @@ impl<'a> Checker<'a> {
         // and excluding branches folded away by concrete `has_slot(...)` fills.
         let nested_controls: Vec<FoundControl> = if ov.press.is_some() {
             let mut found = Vec::new();
-            let mut visited = vec![target_comp];
+            let mut visited = vec![owner, target_comp];
             self.collect_controls_through_hops(
                 &resolved.hops,
                 slot_fills,
                 resolved.comp,
                 &resolved.steps,
                 &mut visited,
+                0,
                 &mut found,
             );
             found
@@ -619,20 +660,56 @@ impl<'a> Checker<'a> {
             }
         }
 
-        // 5. Expand `font` shorthand and validate `font-family` / font-face asset limits
-        //    without cloning dynamic `font-style` expressions per run. Final `FaceDecl`
-        //    selection runs in `emit/slots.rs` after all instance overrides compose.
+        // 5. Expand `font` shorthand and validate `font-family` (`font.runs`);
+        //    combined font-face asset limits run in `validate_combined_typography`
+        //    after all sibling overrides on this use are resolved.
         if target_shows_text {
             self.expand_font_shorthand(&mut ov.attributes);
-            self.check_override_typography(
-                file,
-                resolved.comp,
-                &resolved.steps,
-                target_run,
-                target_paragraph,
-                &prior_direct,
-                &ov.attributes,
-            );
+            if let Some(fam) = self.meter.each(&ov.attributes).find(|a| a.name.text == words::FONT_FAMILY)
+                && self.written_family(&fam.value).is_none()
+            {
+                let message = format!("`{}` here is not a font's name written out", words::FONT_FAMILY);
+                let fix = if target_run {
+                    Remedy::here(
+                        Written::FontRunsRun,
+                        "Write the paragraph once under each side of an `if`, with that run's own `font-family` on each side.",
+                    )
+                } else {
+                    ids::FONT_RUNS.remedy()
+                };
+                self.refuse(file, fam.name.span, ids::FONT_RUNS, message, fix);
+            }
+            let touches_typo = self.meter.each(&ov.attributes).any(|a| {
+                matches!(
+                    a.name.text.as_str(),
+                    words::FONT_FAMILY | words::FONT_STYLE | words::FONT_WEIGHT
+                )
+            });
+            if touches_typo {
+                let mut prior_para = Vec::new();
+                if target_run && !resolved.hops.is_empty() {
+                    for len in self.meter.each((1..resolved.steps.len()).rev()) {
+                        if let Some(anc) = self.borrow_element(resolved.comp, &resolved.steps[..len])
+                            && anc.paragraph()
+                        {
+                            let (_, pp) = self.collect_prior_overrides(&resolved, &hop_keys, anc.span);
+                            prior_para = pp;
+                            break;
+                        }
+                    }
+                }
+                typo_targets.push(TypoTarget {
+                    hop_keys: hop_keys.clone(),
+                    comp: resolved.comp,
+                    steps: resolved.steps.clone(),
+                    target_span,
+                    target_run,
+                    target_paragraph,
+                    prior_direct: prior_direct.clone(),
+                    prior_para,
+                    ov_idx,
+                });
+            }
         }
 
         // 6. Recalculate symbol geometry against the full effective override chain
@@ -725,113 +802,163 @@ impl<'a> Checker<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn check_override_typography(
-        &mut self,
-        file: usize,
-        target_comp: usize,
-        target_steps: &[ViewStep],
-        target_run: bool,
-        target_paragraph: bool,
-        prior_direct: &[(usize, Vec<ViewStep>, usize)],
-        ov_attrs: &[AttributeDecl],
-    ) {
-        let ov_family_attr = self.meter.each(ov_attrs).find(|a| a.name.text == words::FONT_FAMILY);
-        let ov_style_attr = self.meter.each(ov_attrs).find(|a| a.name.text == words::FONT_STYLE);
-        let ov_weight_attr = self.meter.each(ov_attrs).find(|a| a.name.text == words::FONT_WEIGHT);
-        if ov_family_attr.is_none() && ov_style_attr.is_none() && ov_weight_attr.is_none() {
-            return;
-        }
-        let ov_family: Option<Option<String>> = match ov_family_attr {
-            None => None,
-            Some(fam) => match self.written_family(&fam.value) {
-                Some(name) => Some(name),
-                None => {
-                    let message = format!("`{}` here is not a font's name written out", words::FONT_FAMILY);
-                    let fix = if target_run {
-                        Remedy::here(
-                            Written::FontRunsRun,
-                            "Write the paragraph once under each side of an `if`, with that run's own `font-family` on each side.",
-                        )
-                    } else {
-                        ids::FONT_RUNS.remedy()
-                    };
-                    self.refuse(file, fam.name.span, ids::FONT_RUNS, message, fix);
-                    return;
-                }
-            },
-        };
-        // Compute slants and weights ONCE for this override (never cloning the
-        // `font-style` expression per run).
-        let ov_slants: Option<(bool, bool)> = ov_style_attr.map(|s| self.slants(&s.value));
-        let ov_weights: Option<Option<Vec<f64>>> = ov_weight_attr.map(|w| {
+    fn extract_typo_vals(&self, attrs: &[AttributeDecl]) -> TypoOverrideVals {
+        let family = self
+            .meter
+            .each(attrs)
+            .find(|a| a.name.text == words::FONT_FAMILY)
+            .and_then(|fam| self.written_family(&fam.value));
+        let slants = self
+            .meter
+            .each(attrs)
+            .find(|a| a.name.text == words::FONT_STYLE)
+            .map(|s| self.slants(&s.value));
+        let weights = self.meter.each(attrs).find(|a| a.name.text == words::FONT_WEIGHT).map(|w| {
             let mut ws = Vec::new();
             self.weights(&w.value, &mut ws).then_some(ws)
         });
+        TypoOverrideVals { family, slants, weights }
+    }
 
-        // Fold any prior wrapper direct overrides onto this element's typography.
-        let mut prior_family: Option<Option<String>> = None;
-        let mut prior_slants: Option<(bool, bool)> = None;
-        let mut prior_weights: Option<Option<Vec<f64>>> = None;
+    fn merge_typo_vals(base: TypoOverrideVals, top: TypoOverrideVals) -> TypoOverrideVals {
+        TypoOverrideVals {
+            family: top.family.or(base.family),
+            slants: top.slants.or(base.slants),
+            weights: top.weights.or(base.weights),
+        }
+    }
+
+    fn effective_typo_vals(
+        &self,
+        prior_direct: &[(usize, Vec<ViewStep>, usize)],
+        ov_attrs: &[AttributeDecl],
+    ) -> TypoOverrideVals {
+        let mut acc = TypoOverrideVals::default();
         for &(h_comp, ref h_steps, ov_idx) in self.meter.each(prior_direct) {
             let Some(prior_ov) = self.borrow_use(h_comp, h_steps).and_then(|u| u.overrides.get(ov_idx)) else {
                 continue;
             };
-            if let Some(fam) = self.meter.each(&prior_ov.attributes).find(|a| a.name.text == words::FONT_FAMILY)
-                && let Some(name) = self.written_family(&fam.value)
-            {
-                prior_family = Some(name);
-            }
-            if let Some(st) = self.meter.each(&prior_ov.attributes).find(|a| a.name.text == words::FONT_STYLE) {
-                prior_slants = Some(self.slants(&st.value));
-            }
-            if let Some(wt) = self.meter.each(&prior_ov.attributes).find(|a| a.name.text == words::FONT_WEIGHT) {
-                let mut ws = Vec::new();
-                prior_weights = Some(self.weights(&wt.value, &mut ws).then_some(ws));
+            acc = Self::merge_typo_vals(acc, self.extract_typo_vals(&prior_ov.attributes));
+        }
+        Self::merge_typo_vals(acc, self.extract_typo_vals(ov_attrs))
+    }
+
+    /// Validates font-face asset limits using the exact combined typography of
+    /// every paragraph override + direct run override + prior wrapper override
+    /// on `used`, matching the final typography `emit/slots.rs::select_face` uses.
+    fn validate_combined_typography(&mut self, used: &UseDecl, typo_targets: &[TypoTarget]) {
+        let mut para_overrides: HashMap<InstanceKey, TypoOverrideVals> = HashMap::new();
+        let mut direct_run_keys: HashSet<InstanceKey> = HashSet::new();
+        for t in self.meter.each(typo_targets) {
+            let Some(ov) = used.overrides.get(t.ov_idx) else { continue };
+            let key: InstanceKey = (t.hop_keys.clone(), t.comp, t.target_span);
+            if t.target_paragraph {
+                let vals = self.effective_typo_vals(&t.prior_direct, &ov.attributes);
+                para_overrides.insert(key, vals);
+            } else if t.target_run {
+                direct_run_keys.insert(key);
             }
         }
-        let eff_ov_family = ov_family.or(prior_family);
-        let eff_ov_slants = ov_slants.or(prior_slants);
-        let eff_ov_weights = ov_weights.or(prior_weights);
 
-        let mut targets: Vec<(Option<String>, (bool, bool), Option<Vec<f64>>)> = Vec::new();
-        if let Some(target_el) = self.borrow_element(target_comp, target_steps) {
-            if target_paragraph {
+        let mut checks: Vec<(Option<String>, (bool, bool), Option<Vec<f64>>)> = Vec::new();
+        for t in self.meter.each(typo_targets) {
+            let Some(ov) = used.overrides.get(t.ov_idx) else { continue };
+            let eff_ov = self.effective_typo_vals(&t.prior_direct, &ov.attributes);
+            let Some(target_el) = self.borrow_element(t.comp, &t.steps) else { continue };
+            if t.target_paragraph {
                 let mut runs = Vec::new();
                 self.collect_run_font_meta(&target_el.children, &mut runs);
                 for run in self.meter.each(runs) {
-                    let affects = (ov_family_attr.is_some() && !run.owns_family)
-                        || (ov_style_attr.is_some() && !run.owns_style)
-                        || (ov_weight_attr.is_some() && !run.owns_weight);
-                    if !affects {
+                    let run_key: InstanceKey = (t.hop_keys.clone(), t.comp, run.span);
+                    if direct_run_keys.contains(&run_key) {
                         continue;
                     }
                     let fam = if run.owns_family {
                         run.family
                     } else {
-                        eff_ov_family.clone().unwrap_or(run.family)
+                        eff_ov.family.clone().unwrap_or(run.family)
                     };
                     let sl = if run.owns_style {
                         run.slants
                     } else {
-                        eff_ov_slants.unwrap_or(run.slants)
+                        eff_ov.slants.unwrap_or(run.slants)
                     };
                     let wt = if run.owns_weight {
                         run.weights
                     } else {
-                        eff_ov_weights.clone().unwrap_or(run.weights)
+                        eff_ov.weights.clone().unwrap_or(run.weights)
                     };
-                    targets.push((fam, sl, wt));
+                    checks.push((fam, sl, wt));
                 }
+            } else if t.target_run {
+                let mut para_vals = self.effective_typo_vals(&t.prior_para, &[]);
+                for len in self.meter.each((1..t.steps.len()).rev()) {
+                    if let Some(anc) = self.borrow_element(t.comp, &t.steps[..len])
+                        && anc.paragraph()
+                    {
+                        let para_key: InstanceKey = (t.hop_keys.clone(), t.comp, anc.span);
+                        if let Some(pv) = para_overrides.get(&para_key) {
+                            para_vals = Self::merge_typo_vals(para_vals, pv.clone());
+                        }
+                        break;
+                    }
+                }
+                let (base_fam, base_sl, base_wt) = self.element_font_meta(target_el);
+                let run_state = |name: &str, in_face_from: bool| -> (bool, bool) {
+                    let has = if in_face_from {
+                        self.meter.each(&target_el.face_from).any(|a| a.name.text == name)
+                    } else {
+                        self.meter.each(&target_el.attributes).any(|a| a.name.text == name)
+                    };
+                    let partial = self.meter.each(&target_el.run_own_attributes).any(|a| a.name.text == name);
+                    let owns_full = has && !partial && !self.meter.each(&target_el.run_inherited).any(|k| k == name);
+                    (owns_full, partial)
+                };
+                let (owns_fam, _) = run_state(words::FONT_FAMILY, true);
+                let (owns_sl, partial_sl) = run_state(words::FONT_STYLE, true);
+                let (owns_wt, partial_wt) = run_state(words::FONT_WEIGHT, false);
+                let with_para_fam = if owns_fam {
+                    base_fam
+                } else {
+                    para_vals.family.unwrap_or(base_fam)
+                };
+                let with_para_sl = if owns_sl {
+                    base_sl
+                } else if partial_sl {
+                    match para_vals.slants {
+                        Some(ps) => (base_sl.0 || ps.0, base_sl.1 || ps.1),
+                        None => base_sl,
+                    }
+                } else {
+                    para_vals.slants.unwrap_or(base_sl)
+                };
+                let with_para_wt = if owns_wt {
+                    base_wt
+                } else if partial_wt {
+                    match (base_wt, para_vals.weights) {
+                        (Some(mut bw), Some(Some(pw))) => {
+                            bw.extend(self.meter.each(pw));
+                            Some(bw)
+                        }
+                        (_, Some(None)) | (None, _) => None,
+                        (bw, None) => bw,
+                    }
+                } else {
+                    para_vals.weights.unwrap_or(base_wt)
+                };
+                let fam = eff_ov.family.unwrap_or(with_para_fam);
+                let sl = eff_ov.slants.unwrap_or(with_para_sl);
+                let wt = eff_ov.weights.unwrap_or(with_para_wt);
+                checks.push((fam, sl, wt));
             } else {
                 let (base_fam, base_sl, base_wt) = self.element_font_meta(target_el);
-                let fam = eff_ov_family.unwrap_or(base_fam);
-                let sl = eff_ov_slants.unwrap_or(base_sl);
-                let wt = eff_ov_weights.unwrap_or(base_wt);
-                targets.push((fam, sl, wt));
+                let fam = eff_ov.family.unwrap_or(base_fam);
+                let sl = eff_ov.slants.unwrap_or(base_sl);
+                let wt = eff_ov.weights.unwrap_or(base_wt);
+                checks.push((fam, sl, wt));
             }
         }
-        for (fam, sl, wt) in self.meter.each(targets) {
+        for (fam, sl, wt) in self.meter.each(checks) {
             self.check_override_font_fits(fam.as_deref(), sl, wt.as_deref());
         }
     }
@@ -882,9 +1009,11 @@ impl<'a> Checker<'a> {
                         } else {
                             self.meter.each(&run_el.attributes).any(|a| a.name.text == name)
                         };
-                        has && !self.meter.each(&run_el.run_inherited).any(|k| k == name)
+                        let partial = self.meter.each(&run_el.run_own_attributes).any(|a| a.name.text == name);
+                        has && !partial && !self.meter.each(&run_el.run_inherited).any(|k| k == name)
                     };
                     out.push(FontRunMeta {
+                        span: run_el.span,
                         owns_family: owns(words::FONT_FAMILY, true),
                         owns_style: owns(words::FONT_STYLE, true),
                         owns_weight: owns(words::FONT_WEIGHT, false),
@@ -955,6 +1084,7 @@ impl<'a> Checker<'a> {
 
     /// Builds the full nested `SlotFills` chain through every traversed wrapper
     /// `Use` hop before collecting descendant controls under the target element.
+    #[allow(clippy::too_many_arguments)]
     fn collect_controls_through_hops(
         &self,
         hops: &[UseHop],
@@ -962,12 +1092,13 @@ impl<'a> Checker<'a> {
         target_comp: usize,
         target_steps: &[ViewStep],
         visited: &mut Vec<usize>,
+        depth: usize,
         out: &mut Vec<FoundControl>,
     ) {
         if let Some((first, rest)) = hops.split_first() {
             let max_depth = primer_plan::PlanLimits::for_budget(self.budget).max_view_depth as usize;
             self.meter.charge(visited.len().saturating_add(1));
-            if visited.len() >= max_depth || visited.contains(&first.target_comp) { // unmetered: charged above
+            if depth >= max_depth || visited.len() >= max_depth || visited.contains(&first.target_comp) { // unmetered: charged above
                 return;
             }
             let Some(hop_use) = self.borrow_use(first.owner_comp, &first.use_steps) else {
@@ -979,10 +1110,11 @@ impl<'a> Checker<'a> {
                 file: hop_file,
                 default: &hop_use.children,
                 named: &hop_use.named_slots,
+                caller_visited_len: visited.len(),
                 parent: Some(current_slots),
             };
             visited.push(first.target_comp);
-            self.collect_controls_through_hops(rest, &next_slots, target_comp, target_steps, visited, out);
+            self.collect_controls_through_hops(rest, &next_slots, target_comp, target_steps, visited, depth.saturating_add(1), out);
             visited.pop();
             return;
         }
@@ -991,7 +1123,7 @@ impl<'a> Checker<'a> {
         };
         let target_file = self.components.get(target_comp).map_or(current_slots.file, |c| c.file);
         for child in self.meter.each(&target_el.children) {
-            self.controls_under_target(target_file, child, Some(current_slots), visited, out);
+            self.controls_under_target(target_file, child, Some(current_slots), visited, depth, out);
         }
     }
 
@@ -1052,10 +1184,11 @@ impl<'a> Checker<'a> {
                     }
                 }
                 ViewNode::If { condition, then, otherwise, .. } => {
-                    let branch = parent_slots.and_then(|sf| {
-                        let lookup = |s: &Option<String>| self.override_slot_is_filled(s, sf, depth.saturating_add(1));
-                        eval_slot_bool(condition, &lookup, Some(self.meter), depth.saturating_add(1))
-                    });
+                    let lookup = |s: &Option<String>| match parent_slots {
+                        Some(sf) => self.override_slot_is_filled(s, sf, depth.saturating_add(1)),
+                        None => if self.component_declares_slot(owner_comp, s) { None } else { Some(false) },
+                    };
+                    let branch = eval_slot_bool(condition, &lookup, Some(self.meter), depth.saturating_add(1));
                     let res = match branch {
                         Some(true) => self.override_nodes_survive_opt(
                             core::slice::from_ref(then.as_ref()),
@@ -1089,9 +1222,9 @@ impl<'a> Checker<'a> {
                                 None => Some(false),
                             };
                             match (a, b) {
-                                (Some(true), _) | (_, Some(true)) => Some(true),
-                                (None, _) | (_, None) => None,
-                                _ => Some(false),
+                                (Some(true), Some(true)) => Some(true),
+                                (Some(false), Some(false)) => Some(false),
+                                _ => None,
                             }
                         }
                     };
@@ -1102,26 +1235,44 @@ impl<'a> Checker<'a> {
                     }
                 }
                 ViewNode::Match { arm, cases, .. } => {
-                    let reachable = parent_slots.map(|sf| {
-                        let lookup = |s: &Option<String>| self.override_slot_is_filled(s, sf, depth.saturating_add(1));
-                        reachable_slot_arms(arm, cases.len(), &lookup, Some(self.meter), depth.saturating_add(1))
-                    });
+                    let lookup = |s: &Option<String>| match parent_slots {
+                        Some(sf) => self.override_slot_is_filled(s, sf, depth.saturating_add(1)),
+                        None => if self.component_declares_slot(owner_comp, s) { None } else { Some(false) },
+                    };
+                    let reachable = reachable_slot_arms(arm, cases.len(), &lookup, Some(self.meter), depth.saturating_add(1));
+                    let mut all_true = !cases.is_empty();
+                    let mut any_non_false = false;
+                    let mut checked_any = false;
                     for (i, case) in self.meter.each(cases.iter().enumerate()) {
-                        if let Some(ref r) = reachable
-                            && !r.contains(i)
-                        {
+                        if !reachable.contains(i) {
                             continue;
                         }
+                        checked_any = true;
                         match self.override_nodes_survive_opt(
                             core::slice::from_ref(case.shows.as_ref()),
                             parent_slots,
                             owner_comp,
                             depth.saturating_add(1),
                         ) {
-                            Some(true) => return Some(true),
-                            None => saw_unknown = true,
-                            Some(false) => {}
+                            Some(true) => any_non_false = true,
+                            None => {
+                                all_true = false;
+                                any_non_false = true;
+                            }
+                            Some(false) => all_true = false,
                         }
+                    }
+                    if checked_any && all_true && !reachable.pruned() {
+                        // Every arm survives; check if match might not hit any arm only when
+                        // a single folded arm was definitely selected.
+                        if cases.len() == 1 {
+                            return Some(true);
+                        }
+                        saw_unknown = true;
+                    } else if checked_any && all_true && reachable.pruned() {
+                        return Some(true);
+                    } else if any_non_false {
+                        saw_unknown = true;
                     }
                 }
                 ViewNode::Element(_) | ViewNode::Use(_) | ViewNode::For(_) => return Some(true),
@@ -1130,15 +1281,21 @@ impl<'a> Checker<'a> {
         if saw_unknown { None } else { Some(false) }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn controls_under_target(
         &self,
         file: usize,
         node: &ViewNode,
         slots: Option<&SlotFills<'_>>,
         visited: &mut Vec<usize>,
+        depth: usize,
         out: &mut Vec<FoundControl>,
     ) {
         if !self.meter.charge(1) {
+            return;
+        }
+        let max_depth = primer_plan::PlanLimits::for_budget(self.budget).max_view_depth as usize;
+        if depth >= max_depth {
             return;
         }
         match node {
@@ -1148,7 +1305,7 @@ impl<'a> Checker<'a> {
             ViewNode::Element(el) if el.read_as_button() || el.press.is_some() => {}
             ViewNode::Element(el) => {
                 for child in self.meter.each(&el.children) {
-                    self.controls_under_target(file, child, slots, visited, out);
+                    self.controls_under_target(file, child, slots, visited, depth, out);
                 }
             }
             ViewNode::If { condition, then, otherwise, .. } => {
@@ -1157,16 +1314,16 @@ impl<'a> Checker<'a> {
                     eval_slot_bool(condition, &lookup, Some(self.meter), 0)
                 });
                 match branch {
-                    Some(true) => self.controls_under_target(file, then, slots, visited, out),
+                    Some(true) => self.controls_under_target(file, then, slots, visited, depth, out),
                     Some(false) => {
                         if let Some(other) = otherwise {
-                            self.controls_under_target(file, other, slots, visited, out);
+                            self.controls_under_target(file, other, slots, visited, depth, out);
                         }
                     }
                     None => {
-                        self.controls_under_target(file, then, slots, visited, out);
+                        self.controls_under_target(file, then, slots, visited, depth, out);
                         if let Some(other) = otherwise {
-                            self.controls_under_target(file, other, slots, visited, out);
+                            self.controls_under_target(file, other, slots, visited, depth, out);
                         }
                     }
                 }
@@ -1182,17 +1339,16 @@ impl<'a> Checker<'a> {
                     {
                         continue;
                     }
-                    self.controls_under_target(file, &case.shows, slots, visited, out);
+                    self.controls_under_target(file, &case.shows, slots, visited, depth, out);
                 }
             }
             ViewNode::For(row) if row.inline => {
                 for child in self.meter.each(&row.body) {
-                    self.controls_under_target(file, child, slots, visited, out);
+                    self.controls_under_target(file, child, slots, visited, depth, out);
                 }
             }
             ViewNode::Use(one) | ViewNode::For(crate::checked::ForDecl { row: one, .. }) => {
                 let comp = one.component.0;
-                let max_depth = primer_plan::PlanLimits::for_budget(self.budget).max_view_depth as usize;
                 self.meter.charge(visited.len());
                 if visited.len() >= max_depth || visited.contains(&comp) { // unmetered: charged above
                     return;
@@ -1203,12 +1359,13 @@ impl<'a> Checker<'a> {
                     file,
                     default: &one.children,
                     named: &one.named_slots,
+                    caller_visited_len: visited.len(),
                     parent: slots,
                 };
                 if let Some(info) = self.components.get(comp) {
                     visited.push(comp);
                     for child in self.meter.each(&info.view) {
-                        self.controls_under_target(info.file, child, Some(&inner_slots), visited, out);
+                        self.controls_under_target(info.file, child, Some(&inner_slots), visited, depth.saturating_add(1), out);
                     }
                     visited.pop();
                 }
@@ -1226,9 +1383,12 @@ impl<'a> Checker<'a> {
                     if let Some(nodes) = fill_nodes {
                         let survives = self.override_nodes_survive_opt(nodes, sf.parent, sf.owner_comp, 0);
                         if survives != Some(false) {
+                            let restore_len = sf.caller_visited_len.min(visited.len());
+                            let saved = visited.split_off(restore_len);
                             for child in self.meter.each(nodes) {
-                                self.controls_under_target(sf.file, child, sf.parent, visited, out);
+                                self.controls_under_target(sf.file, child, sf.parent, visited, depth.saturating_add(1), out);
                             }
+                            visited.extend(saved);
                             if survives == Some(true) {
                                 return;
                             }
@@ -1236,7 +1396,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 for child in self.meter.each(fallback) {
-                    self.controls_under_target(file, child, slots, visited, out);
+                    self.controls_under_target(file, child, slots, visited, depth, out);
                 }
             }
         }
@@ -1244,7 +1404,13 @@ impl<'a> Checker<'a> {
 
     fn keyed_border_sides_of_element(&self, el: &ElementDecl) -> Vec<(usize, String, String)> {
         let mut out = Vec::new();
-        for anim in self.meter.each(el.keying()) {
+        for anim in self.meter.each(
+            [el.animation.as_ref(), el.enter_animation.as_ref(), el.exit_animation.as_ref()]
+                .into_iter() // unmetered: fixed array of 3
+                .flatten()
+                .chain(el.joins.iter())
+                .chain(el.exit_joins.iter()),
+        ) {
             let block = self.block_name(anim);
             for property in self.meter.each(self.keyed_by(anim)) {
                 let sides: &[usize] = if property == "border-width" {

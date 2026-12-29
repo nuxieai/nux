@@ -362,6 +362,11 @@ pub struct ElementDecl {
     /// attributes or `class=`). Used so paragraph instance overrides preserve
     /// run-local `class=` styles.
     pub run_inherited: Vec<String>,
+    /// On a text run (`run == true`), pre-fill `AttributeDecl`s whose `Shown`
+    /// held a `Shown::Unset` branch (e.g. `class=(cond ? Bold : Dim)`) before
+    /// `apply_run_looks` filled the unset branch from the paragraph, so
+    /// paragraph instance overrides re-fill only the unset branch.
+    pub run_own_attributes: Vec<AttributeDecl>,
     /// `animation=…`: the one animation it plays from when it is shown.
     pub animation: Option<Animation>,
     /// `-primer-enter-animation=…`: one-shot animation played automatically on mount.

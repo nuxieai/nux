@@ -5275,6 +5275,7 @@ fn covered_element(element: &ElementDecl) {
         face_from: _, // where the face is written, for the editor's map
         raw_border_widths: _, // pre-fold border widths preserved for instance overrides (`emit/slots.rs`)
         run_inherited: _, // paragraph-inherited property names on runs for instance overrides (`emit/slots.rs`)
+        run_own_attributes: _, // pre-fill partial run class attributes for instance overrides (`emit/slots.rs`)
         animation: _,       // the scene's own timelines and its layer of the machine (`scene::motion`)
         enter_animation: _, // one-shot enter animation played on mount (`scene::motion`)
         exit_animation: _,  // the exit definition carried on the plan (`scene::motion`)
@@ -5812,6 +5813,7 @@ fn view_uses_device_supports_haptics(nodes: &[ViewNode], device_shape: ShapeId, 
                 face_from,
                 raw_border_widths,
                 run_inherited: _,
+                run_own_attributes,
                 animation: _,
                 enter_animation: _,
                 exit_animation: _,
@@ -5870,6 +5872,11 @@ fn view_uses_device_supports_haptics(nodes: &[ViewNode], device_shape: ShapeId, 
                 }
             }
             for attr in meter.each(raw_border_widths) {
+                if attr_uses_device_supports_haptics(attr, device_shape, meter) {
+                    return true;
+                }
+            }
+            for attr in meter.each(run_own_attributes) {
                 if attr_uses_device_supports_haptics(attr, device_shape, meter) {
                     return true;
                 }
